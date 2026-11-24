@@ -3,8 +3,10 @@
  * category 'subscription' — the template is the only roster and endpoint
  * source. Connect hands the compiled template and the pasted key to the
  * common Provider add command (the same stage the 服务商 template picker
- * uses); disconnect is the ordinary Provider removal. Status projects the
- * committed routing authority; no plan list or credential lives here.
+ * uses); disconnect is the ordinary Provider removal. The template key is the
+ * provider identity end to end: a probed roster replaces the model supply,
+ * never the identity the card projects and disconnect removes. Status projects
+ * the committed routing authority; no plan list or credential lives here.
  */
 import {featureRegistry} from '../../feature-registry';
 import {t} from '../../i18n';
@@ -180,7 +182,18 @@ async function connect(template: PlanTemplate, input: HTMLInputElement, button: 
     const compiled = discovered?.ok && discovered.provider_bundle
       ? discovered : await providerApi.compileTemplate(template.key);
     if (!compiled?.provider_bundle) throw new Error(template.key);
-    staged = await stage(compiled.provider_bundle, apiKey);
+    // The card, its connected projection and disconnect are keyed by the
+    // template key; a probed roster must not import the endpoint's discovered
+    // identity, or the committed provider would read back as signed out.
+    const bundle = compiled.provider_bundle as {
+      provider?: {provider_id?: string};
+      provider_access?: {provider_id?: string};
+    };
+    if (bundle.provider && bundle.provider.provider_id !== template.key) {
+      bundle.provider.provider_id = template.key;
+      if (bundle.provider_access) bundle.provider_access.provider_id = template.key;
+    }
+    staged = await stage(bundle, apiKey);
   } catch (error) {
     globals().showAlert(t('settings.subscriptionPlanConnectFailed', {
       error: error instanceof Error ? error.message : String(error)}));

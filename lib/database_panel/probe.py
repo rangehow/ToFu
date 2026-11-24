@@ -73,15 +73,30 @@ def deployment_mode() -> str:
         return 'unknown'
 
 
-def resolve_tofudb_binary() -> str | None:
-    """Mirror the supervisor's resolution order; None when uninstalled."""
+class EngineUnavailableError(RuntimeError):
+    """A native engine cannot be admitted; ``code`` is stable for the UI."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def resolve_tofudb_binary() -> str:
+    """Mirror the supervisor's resolution order, keeping its refusal reason.
+
+    A missing binary and an uncertified/mismatched binary are both typed
+    ``RuntimeError`` refusals whose text names the remedy. Collapsing them to
+    ``None`` made the switch report a false "engine is not installed"; the
+    operator-facing reason must reach the caller instead.
+    """
     try:
         from lib.storage.supervisor import _resolve_tofudb_binary
 
         return _resolve_tofudb_binary()
-    except Exception as _e:  # noqa: BLE001 - absence is a normal state
-        logger.debug('resolve tofu-db binary failed: %s', _e)
-        return None
+    except RuntimeError as exc:
+        reason = str(exc).strip() or 'tofu-db engine is unavailable for this application'
+        logger.info('[DatabasePanel] tofu-db engine unavailable: %s', reason)
+        raise EngineUnavailableError('engine_unavailable', reason) from exc
 
 
 def _walk_dir_bytes(root: Path) -> int | None:

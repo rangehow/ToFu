@@ -255,6 +255,39 @@ if __name__ == '__main__':
     unittest.main()
 
 
+def test_engine_refusal_preserves_the_admission_reason(monkeypatch):
+    """An uncertified/mismatched engine is not a missing binary: its typed
+    refusal names the remedy, and collapsing it to None hides that reason."""
+    import lib.storage.supervisor as supervisor
+    from serverctl_pkg.native_engine import EngineAdmissionRefusedError
+
+    reason = ('Storage engine 0e96a9e1f86d does not match this application '
+              '(745881327ed8) and is not bound to its storage contract. '
+              'Restart to deploy the certified engine for this source '
+              '(scripts/engine_certify.py certifies it).')
+
+    def refuse():
+        raise EngineAdmissionRefusedError(reason)
+
+    monkeypatch.setattr(supervisor, '_resolve_tofudb_binary', refuse)
+    with pytest.raises(probe.EngineUnavailableError) as refused:
+        probe.resolve_tofudb_binary()
+    assert refused.value.code == 'engine_unavailable'
+    assert reason in str(refused.value)
+    assert 'not installed' not in str(refused.value)
+
+
+def test_engine_resolution_does_not_swallow_other_failures(monkeypatch):
+    import lib.storage.supervisor as supervisor
+
+    def broken():
+        raise OSError('binary store unreadable')
+
+    monkeypatch.setattr(supervisor, '_resolve_tofudb_binary', broken)
+    with pytest.raises(OSError, match='binary store unreadable'):
+        probe.resolve_tofudb_binary()
+
+
 def test_engine_status_reports_the_actual_native_front_from_the_ready_launch(tmp_path, monkeypatch):
     root = tmp_path / 'data'
     root.mkdir()

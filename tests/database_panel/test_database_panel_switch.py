@@ -18,7 +18,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from lib.database_panel import switch
+from lib.database_panel import probe, switch
 
 
 class SwitchValidationTest(unittest.TestCase):
@@ -58,12 +58,28 @@ class SwitchValidationTest(unittest.TestCase):
             switch.request_switch('sqlite')
         self.assertEqual(ctx.exception.code, 'already_active')
 
-    def test_engine_missing_rejected(self):
+    def test_absent_engine_refusal_is_typed_and_keeps_its_reason(self):
+        reason = 'TOFUDB_BIN must name an executable tofu-db binary'
         with patch('lib.database_panel.probe.resolve_tofudb_binary',
-                   return_value=None):
+                   side_effect=probe.EngineUnavailableError('engine_unavailable', reason)):
             with self.assertRaises(switch.SwitchError) as ctx:
                 switch.request_switch('tofudb')
-        self.assertEqual(ctx.exception.code, 'engine_missing')
+        self.assertEqual(ctx.exception.code, 'engine_unavailable')
+        self.assertEqual(str(ctx.exception), reason)
+        self.assertEqual(self.env_writes, [])
+
+    def test_engine_unavailable_keeps_its_typed_code_and_reason(self):
+        reason = ('Storage engine 0e96a9e1f86d does not match this application '
+                  '(745881327ed8) and is not bound to its storage contract. '
+                  'Restart to deploy the certified engine for this source.')
+        with patch('lib.database_panel.probe.resolve_tofudb_binary',
+                   side_effect=probe.EngineUnavailableError('engine_unavailable', reason)):
+            with self.assertRaises(switch.SwitchError) as ctx:
+                switch.request_switch('tofudb')
+        self.assertEqual(ctx.exception.code, 'engine_unavailable')
+        self.assertIn('Restart to deploy the certified engine', str(ctx.exception))
+        self.assertNotIn('not installed', str(ctx.exception))
+        self.assertEqual(self.env_writes, [])
 
     def test_plain_switch_to_tofudb_writes_env(self):
         with patch.object(switch, 'describe',

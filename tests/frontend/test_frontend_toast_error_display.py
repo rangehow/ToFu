@@ -11,6 +11,38 @@ from tests._jsdom import JS_DIR, run_harness
 pytestmark = pytest.mark.unit
 
 
+def test_options_object_second_argument_keeps_message_and_error_variant():
+    """Typed owners use a UI-kit options object; the classic Toast must keep
+    the message and honor the variant, never show "[object Object]"."""
+    body = r'''
+const { setup } = require(process.env.JSDOM_HARNESS);
+const { document, check, report } = setup({
+  root: process.argv[3],
+  html: '<!DOCTYPE html><body><div id="toastContainer"></div></body>',
+  targets: [process.argv[2]],
+  globals: { runtimeScope: {} },
+});
+
+const reason = 'Storage engine 0e96a9e1f86d does not match this application. Restart to deploy the certified engine.';
+showToast(reason, { variant: 'error' });
+const toast = document.querySelector('.toast');
+check('error variant', toast.classList.contains('t-error'));
+check('message text survives', toast.querySelector('.toast-title').textContent === reason);
+check('no object stringification', document.body.textContent.indexOf('[object Object]') === -1);
+
+showToast({ message: 'Internal error', detail: reason }, 'error');
+const envelope = document.querySelectorAll('.toast')[1];
+check('envelope message survives', envelope.querySelector('.toast-title').textContent === 'Internal error');
+check('envelope no object stringification', document.body.textContent.indexOf('[object Object]') === -1);
+report();
+'''
+    run_harness(
+        target_js=str(Path(JS_DIR) / 'core' / 'toast.js'),
+        body_js=body,
+        min_pass=5,
+    )
+
+
 def test_toast_escapes_backend_error_text_without_losing_detail():
     body = r'''
 const { setup } = require(process.env.JSDOM_HARNESS);

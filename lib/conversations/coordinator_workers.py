@@ -743,6 +743,7 @@ def _await_born(task, scope, ids, *, deadline, mode, interruption, repository, s
                 rows[identity] = {
                     'assignment_id': identity, 'task_id': execution.get('taskId'),
                     'attempt_id': execution.get('attemptId'),
+                    'result_revision': execution.get('resultRevision'),
                     'status': 'cancelled' if view['revoked'] else execution.get('status', 'queued'),
                     'review': view.get('review'), 'delivery': view.get('delivery'),
                     'canonical_delivery': view.get('canonicalDelivery', False),
@@ -912,6 +913,15 @@ def _await_born(task, scope, ids, *, deadline, mode, interruption, repository, s
                     'deliveryStatus': (row.get('delivery') or {}).get('status')}
     running = [row['assignment_id'] for row in rows if _phase(row) == 'running']
     delivering = [row['assignment_id'] for row in rows if _phase(row) == 'delivering']
+    # An empty poll still observed these delivering Workers; record that durable
+    # identity so another process's recovery pass can withhold a no-news wake.
+    with reports['lock']:
+        for row in rows:
+            if (row['assignment_id'] in delivering and row.get('attempt_id')
+                    and row.get('result_revision') is not None):
+                durable[row['assignment_id']] = {
+                    'attemptId': row['attempt_id'], 'resultRevision': row['result_revision'],
+                    'deliveryStatus': (row.get('delivery') or {}).get('status')}
     reported = {row['assignment_id'] for row in fresh}
     held = [row['assignment_id'] for row in rows if _phase(row) == 'on_hold']
     unchanged = [row['assignment_id'] for row in rows

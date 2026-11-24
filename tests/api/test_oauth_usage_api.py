@@ -43,8 +43,23 @@ def test_usage_requires_admin_and_exact_parameters(monkeypatch):
     asyncio.run(exercise())
 
 
-def test_usage_reports_unavailable_when_storage_cannot_be_read(monkeypatch):
-    app, _ = _app(monkeypatch)
+@pytest.mark.parametrize('failure', ['storage', 'routing'])
+def test_usage_reports_unavailable_when_the_record_cannot_be_read(monkeypatch, failure):
+    from lib.agent_core.storage_errors import StorageError
+    from lib.model_routing.domain import ModelRoutingError
+    from lib.oauth import account_usage
+
+    app, oauth_accounts = _app(monkeypatch)
+
+    def refuse(*args, **kwargs):
+        raise (StorageError('database_unavailable', 'Storage sidecar is unavailable', True)
+               if failure == 'storage' else
+               ModelRoutingError('model-routing authority is temporarily unavailable'))
+
+    if failure == 'storage':
+        monkeypatch.setattr(account_usage, 'load_subscription_usage', refuse)
+    else:
+        monkeypatch.setattr(oauth_accounts, '_plan_provider_ids', refuse)
 
     async def exercise():
         client = app.test_client()

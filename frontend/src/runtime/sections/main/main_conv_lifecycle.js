@@ -102,9 +102,19 @@ function newChat() {
   topbarEl.textContent = _newChatLabel;
   renderConversationList();
   runtimeScope.DebugPresentationState?.clear();
+  /* The same first-class install CTA as the static shell markup. The devices store hides it once a browser
+     client is connected, including after this welcome screen is rebuilt by a new chat. */
+  const _welcomeBrowserInstallHtml = () =>
+    `<div class="welcome-browser-install" id="welcomeBrowserInstall">` +
+      `<div class="welcome-browser-install__copy">` +
+        `<strong data-i18n="welcome.installBrowserTitle">${escapeHtml(t('welcome.installBrowserTitle'))}</strong>` +
+        `<span data-i18n="welcome.installBrowserBody">${escapeHtml(t('welcome.installBrowserBody'))}</span>` +
+      `</div>` +
+      `<button type="button" class="ui-btn ui-btn--primary welcome-browser-install__action" data-i18n="welcome.installBrowserAction" data-tofu-action="openBrowserExtensionModal()">${escapeHtml(t('welcome.installBrowserAction'))}</button>` +
+    `</div>`;
   /* Welcome screen: show folder indicator when new chat will be assigned to a folder */
   document.getElementById("chatInner").innerHTML =
-    `<div class="welcome" id="welcome"><div class="welcome-icon"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2><div class="feature-pills">${_welcomePillsHtml()}</div></div>`;
+    `<div class="welcome" id="welcome"><div class="welcome-icon"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2><div class="feature-pills">${_welcomePillsHtml()}</div>${_welcomeBrowserInstallHtml()}</div>`;
   paintNewChatFolderBadges(document, _newChatFolder || null);
   buildTurnNav(null);
   renderPendingQueueUI(null);

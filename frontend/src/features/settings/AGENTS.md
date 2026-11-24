@@ -53,8 +53,11 @@
   but its notice only paints the original mount.
 - `kimi-code-login.ts` owns the Kimi Code card (device sign-in, status,
   sign-out). `subscription-plans.ts` owns the coding-plan key cards, one per
-  `subscription` provider template: Connect stages through the existing Provider
-  add command, Disconnect through `prepareProviderRemoval`. Start with
+  `subscription` provider template: Connect probes the plan's authenticated
+  `/models` listing, stages that bundle through the existing Provider add
+  command and lets the server persist a secret-free last-good static roster;
+  a failed probe falls back to the compiled template. Disconnect uses
+  `prepareProviderRemoval`. Start with
   `tests/providers/test_subscription_settings_cards.py`, then the Kimi scenarios
   of `test_settings_import_oauth_lifecycle.py`.
 - `speech-provider.ts` owns pure STT projection, activation and bundle policy;

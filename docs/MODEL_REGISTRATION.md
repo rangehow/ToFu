@@ -127,6 +127,24 @@ Specifications: `tests/oauth/test_codex_subscription_discovery.py`,
 `tests/model_routing/test_codex_account_grants_contract.py`, and
 `tests/model_routing/test_codex_grant_history.py`.
 
+Problem: an installation that has already discovered a newer subscription
+roster could later cold-start from an old authored static table. Decision:
+owner-initiated, authenticated provider listings publish a versioned last-good
+snapshot in the reconstructible config tree; coding-plan Connect writes the
+same secret-free roster as a same-key user-tier template drop-in. Cold-start
+reads the last-good snapshot before the authored static roster, but the
+snapshot is supply evidence only: exact Model facts still come from maintained
+first-party catalogs or sourced research, and every route/grant change passes
+`prepare_registration_document` plus the owner-scoped revision CAS. Explicit
+offering switches, revocations, prior grants and profile overrides remain
+unchanged; unknown or incomplete identities remain non-callable drafts. ETags,
+relays, caches and failed fetches preserve the last-good snapshot without
+issuing new grants. Alternatives rejected: rewriting committed model facts from
+subscription listings, storing tokens in snapshots, persisting registration
+state outside admission, or adding a freshness interval/feature flag.
+Specifications: `tests/providers/test_subscription_catalog_baseline.py` and
+`tests/model_routing/test_subscription_registration_research.py`.
+
 ## Entity meanings
 
 ```text

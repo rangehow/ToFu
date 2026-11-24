@@ -236,7 +236,7 @@ class TestManagerDeviceFlow(unittest.TestCase):
                         return_value=fake_token) as ex, \
              mock.patch('lib.oauth.outbound.provision_oauth_provider',
                         return_value=True) as prov, \
-             mock.patch('lib.oauth.codex_catalog.refresh_codex_subscription_catalog',
+             mock.patch('lib.provider.subscription_catalog.refresh_subscription_catalog',
                         return_value={'ok': True}) as sync_refresh:
             out = mgr.start_device_flow('codex', owner_user_id=1)
             self.assertEqual(out['user_code'], 'CODE-1')
@@ -256,7 +256,9 @@ class TestManagerDeviceFlow(unittest.TestCase):
             while not prov.called and time.time() < deadline:
                 time.sleep(0.02)
             prov.assert_called_once_with('codex', owner_user_id=1)
-            sync_refresh.assert_called_once_with(owner_user_id=1)
+            sync_refresh.assert_called_once()
+            assert sync_refresh.call_args.args[0].owner_user_id == 1
+            assert sync_refresh.call_args.args[1] == 'codex'
 
         status = mgr.get_oauth_status('codex')
         self.assertEqual(status['status'], 'success')

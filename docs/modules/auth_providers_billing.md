@@ -188,19 +188,30 @@ Candidate initialization skips only typed missing/invalid credential secrets and
 
 The native direct-stream relay follows the same steps without persisting a Turn: its server-minted request record owns billing idempotency while the shared `ExecutionSession` owns route disposal and the admission lease. Provider binding uses an execution `ContextVar`, so concurrent asyncio Tasks on one event-loop thread cannot see one another's request-scoped route group.
 
-Problem: a successful Codex login provisioned only the static plan table and
-woke a background catalog worker, so Settings and the provider model picker
-could read old supply before the worker's first poll. Decision: login
-completion and the explicit `GET /api/v4/oauth/status?provider=codex` request
-from opening Settings call
-`lib.oauth.codex_catalog.refresh_codex_subscription_catalog`, which settles an
-owner-bounded authenticated `/models` refresh through the ordinary admission
-CAS before the response. The existing refresher still owns later supply
-changes; no polling interval or tunable discovery gate is introduced. Ordinary
-all-provider status reads and Settings repolls keep their existing read path.
-Alternatives rejected: shortening the background poll, making every status
-repoll do upstream I/O, and making the browser own a second discovery timer.
-Specifications: `tests/oauth/test_codex_subscription_discovery.py` and
+Problem: a subscription login could provision an old authored roster and wait
+for a later worker sweep; only Codex had an owner-initiated `/models` refresh,
+while Claude, Kimi and plan-key subscriptions kept stale first-run templates.
+Decision: `lib/provider/subscription_catalog.py` is the common owner. Every
+successful OAuth login settles that provider's authenticated catalog before its
+readiness response; the one explicit owner-initiated status read from opening
+Settings settles every connected OAuth subscription. Coding-plan Connect probes
+the plan endpoint with its key, then persists the secret-free listing as a
+same-key user-tier template drop-in. Last-good snapshots are keyed by explicit
+owner/tenant and replace authored static cold-start rosters; newer successful
+listings replace them atomically, while failure keeps the last good one. Fresh
+Codex account evidence still uses scoped grants; other OAuth providers receive
+ordinary new-model grants through the same registration CAS. Antigravity's ACP
+card owns no model-routing supply, so it has no roster to refresh. Ordinary
+status repolls and all-provider status reads remain read-only, and the existing
+Codex refresher owns later supply changes; no polling interval, tuning knob or
+new setting is added.
+Alternatives rejected: shortening the background poll, refreshing on every
+status repoll, adding a browser-owned discovery timer, writing tracked source
+templates at runtime, widening unscoped Codex grants, and treating a cached
+listing as registration or consent evidence.
+Specifications: `tests/providers/test_subscription_catalog_baseline.py`,
+`tests/oauth/test_codex_subscription_discovery.py`,
+`tests/providers/test_subscription_settings_cards.py`, and
 `tests/frontend/test_settings_load_lifecycle.py`.
 
 Subscription OAuth follows a separate token lifecycle but converges on the same LLM transport. `provider_ready` requires an eligible OAuth route from the owner-scoped candidate compiler; catalog counts, token validity and live health remain separate facts. `lib/oauth/outbound.py` is the sole owner of upstream identity headers; control-plane and request routes must not copy those rules. Codex refresh tokens rejected with a terminal OAuth code are cleared atomically and not retried; the access token is kept only until its recorded expiry, and later requests require a fresh project sign-in. The browser accepts a relayed `oauth_callback` only from the loopback relay origin of a pending flow echoing its state nonce; `exchange_code` requires an exact state match, the manual-paste path (`manual: true`, implied by `callback_url`) being the sole state-fallback exception.

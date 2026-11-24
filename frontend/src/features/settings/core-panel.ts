@@ -196,17 +196,17 @@ function switchSettingsTab(tabId: string): void {
   }
 }
 
-async function refreshCodexSubscriptionCatalog(session: SettingsReadSession): Promise<void> {
+async function refreshSubscriptionCatalogs(session: SettingsReadSession): Promise<void> {
   const bridge = globals();
   try {
-    // The explicit Codex status read settles authenticated /models supply
-    // server-side; only then is the provider/model list authority read.
+    // One explicit owner-initiated status read settles every connected
+    // subscription's /models supply before the authority is read.
     await bridge.Api?.oauth?.status({
       signal: session.scope.signal,
       query: {provider: 'codex'},
     });
   } catch (error) {
-    bridge.debugLog?.('[Settings] Codex subscription catalog refresh failed: ' + String(error), 'warning');
+    bridge.debugLog?.('[Settings] Subscription catalog refresh failed: ' + String(error), 'warning');
   }
 }
 
@@ -312,7 +312,7 @@ function openSettings(): void {
   // Load the owner model-routing authority independently from miscellaneous
   // server settings.  The two reads may run together, but only v2 is allowed
   // to populate the provider/model editor.
-  const modelRoutingLoad = refreshCodexSubscriptionCatalog(session).then(
+  const modelRoutingLoad = refreshSubscriptionCatalogs(session).then(
     () => loadModelRoutingAuthority());
   void loadServerConfig(session).then(async (cfg) => {
     await modelRoutingLoad;

@@ -84,9 +84,10 @@ def _finalize_login_success(
     try:
         from lib.oauth.outbound import provision_oauth_provider
         provision_oauth_provider(provider, owner_user_id=owner_user_id)
-        if provider == 'codex':
-            from lib.oauth.codex_catalog import refresh_codex_subscription_catalog
-            refresh_codex_subscription_catalog(owner_user_id=owner_user_id)
+        from lib.model_routing import OwnerBoundary
+        from lib.provider.subscription_catalog import refresh_subscription_catalog
+        refresh_subscription_catalog(
+            OwnerBoundary.create(owner_user_id), provider)
     except Exception as e:
         provision_warning = str(e)[:300]
         logger.error('[OAuth] Failed to provision provider for %s: %s',

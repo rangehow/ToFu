@@ -252,9 +252,10 @@ def test_login_completion_refreshes_before_provider_ready_and_does_not_wake_work
         events.append('static-provision')
         return True
 
-    def refresh(*_args, **kwargs):
+    def refresh(boundary, provider):
         events.append('catalog-refresh')
-        assert kwargs['owner_user_id'] == 1
+        assert boundary.owner_user_id == 1
+        assert provider == 'codex'
         return {'ok': True}
 
     def status(*_args, **_kwargs):
@@ -264,7 +265,7 @@ def test_login_completion_refreshes_before_provider_ready_and_does_not_wake_work
     with mock.patch.object(_exchange, '_update_active_flow', return_value=True), \
          mock.patch.object(_exchange, 'audit_log'), \
          mock.patch('lib.oauth.outbound.provision_oauth_provider', side_effect=provision), \
-         mock.patch('lib.oauth.codex_catalog.refresh_codex_subscription_catalog',
+         mock.patch('lib.provider.subscription_catalog.refresh_subscription_catalog',
                     side_effect=refresh) as catalog_refresh, \
          mock.patch('lib.oauth.codex_catalog.trigger_codex_catalog_refresh',
                     side_effect=AssertionError('background wake replaced connect completion')), \
@@ -278,14 +279,14 @@ def test_login_completion_refreshes_before_provider_ready_and_does_not_wake_work
     catalog_refresh.assert_called_once()
 
 
-def test_codex_settings_status_refreshes_before_status_and_others_do_not():
+def test_settings_status_refreshes_all_subscription_catalogs():
     from quart import Quart, g
     import routes.api_v1.oauth as oauth_route
 
     events = []
 
-    def refresh(*, owner_user_id):
-        events.append(('refresh', owner_user_id))
+    def refresh(boundary):
+        events.append(('refresh', boundary.owner_user_id))
         return {'ok': True}
 
     def get_status(*_args, **_kwargs):
@@ -302,8 +303,8 @@ def test_codex_settings_status_refreshes_before_status_and_others_do_not():
         g.auth_ctx = local_admin_context()
         _stamp_principal()
 
-    with mock.patch.object(codex_catalog, 'refresh_codex_subscription_catalog',
-                           side_effect=refresh) as catalog_refresh, \
+    with mock.patch('lib.provider.subscription_catalog.refresh_subscription_catalogs',
+                    side_effect=refresh) as catalog_refresh, \
          mock.patch.object(oauth_route, '_reconcile_oauth_throttled', return_value=None), \
          mock.patch.object(oauth_route, '_with_egress_state', side_effect=lambda status, *_: status), \
          mock.patch.object(oauth_route, '_with_quota_state', side_effect=lambda status, *_: status), \

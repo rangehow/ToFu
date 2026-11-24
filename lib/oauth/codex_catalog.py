@@ -577,6 +577,16 @@ def refresh_codex_model_catalog(*, force: bool = False,
             with _state_lock:
                 global _last_error
                 _last_error = ''
+            if boundary is not None:
+                try:
+                    from lib.oauth.codex import CODEX_OAUTH_CONFIG
+                    from lib.provider.subscription_catalog import save_last_good
+                    source = CODEX_OAUTH_CONFIG['api_base'].rstrip('/') + '/models'
+                    save_last_good(boundary, 'codex', _provider_models(rows),
+                                   source=source, path=_cache_path() + '.static.json')
+                except (ValueError, TypeError, OSError, RuntimeError) as catalog_exc:
+                    logger.warning('[CodexCatalog] static baseline write failed (%s)',
+                                   type(catalog_exc).__name__)
             log = logger.info if catalog_changed else logger.debug
             log('[CodexCatalog] %s %d models%s',
                 'updated' if catalog_changed else 'revalidated', len(rows),

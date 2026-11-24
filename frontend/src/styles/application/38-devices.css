@@ -229,14 +229,24 @@ dialog.devices-wizard-shell { width: min(640px, calc(100vw - 2 * var(--space-4))
 .devices-wizard__panel { display: flex; flex-direction: column; gap: var(--space-3); }
 .devices-wizard__panel > h3 { margin: 0; font-size: var(--font-size-lg); font-weight: var(--weight-semibold); }
 .devices-wizard__panel p { margin: 0; }
-.devices-wizard__kinds { display: flex; flex-direction: column; gap: var(--space-2); }
 .devices-wizard__kind {
   padding: var(--space-2) var(--space-3);
   border: 1px solid var(--border);
   border-radius: var(--radius);
 }
 .devices-wizard__kind--selected { border-color: var(--accent); background: var(--accent-subtle); }
-.devices-wizard__kind > p { padding-left: var(--space-6); }
+.devices-wizard__kind > h4 { margin: 0; font-size: var(--font-size-md); font-weight: var(--weight-semibold); }
+.devices-wizard__notes { display: flex; flex-direction: column; gap: var(--space-2); }
+.devices-wizard__notes > h4 { margin: 0; font-size: var(--font-size-sm); font-weight: var(--weight-semibold); }
+.devices-wizard__note {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.devices-wizard__note > h4 { margin: 0; font-size: var(--font-size-sm); font-weight: var(--weight-semibold); }
+.devices-wizard__note > p { margin-top: var(--space-1); }
+.devices-wizard__note > .devices-wizard__code, .devices-wizard__note > .ui-btn { margin-top: var(--space-2); }
+.devices-wizard__panel > h4 { margin: 0; font-size: var(--font-size-md); font-weight: var(--weight-semibold); }
 .devices-wizard__code { gap: var(--space-2); align-items: flex-start; }
 .devices-wizard__code > code {
   flex: 1;

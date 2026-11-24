@@ -2076,6 +2076,41 @@ body[data-workspace="devices"] .topbar > :not(.toggle-sidebar-btn) { display: no
 @media (min-width: 769px) {
   body[data-workspace="devices"] .topbar { display: none; }
 }
+/* Welcome screen's recommended browser-extension install card.
+ * The shared devices projection hides it once a browser client is connected.
+ * Markup: index.html and runtime/sections/main/main_conv_lifecycle.js. */
+.welcome-browser-install {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-primary);
+  text-align: left;
+}
+.welcome-browser-install[hidden] { display: none; }
+.welcome-browser-install__copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.welcome-browser-install__copy strong {
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-semibold);
+}
+.welcome-browser-install__copy span {
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  line-height: var(--leading-tight);
+}
+@media (max-width: 480px) {
+  .welcome-browser-install { grid-template-columns: minmax(0, 1fr); }
+}
 /* ── 字母配色 — 两处共用同一套渐变。侧栏此前是紫渐变(#8b6cf6→#a78bfa)、欢迎屏是
    豆腐奶油-琥珀金渐变,dark 下实测就是「侧栏紫 Tofu + 欢迎屏金 Tofu」同一品牌两个
    颜色。保留金系(它是豆腐本身的颜色;紫是早年通用 accent 的遗留)。 ── */

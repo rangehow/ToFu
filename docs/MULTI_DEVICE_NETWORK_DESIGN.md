@@ -443,7 +443,7 @@ Proposed extensions:
 | Placement | For | Against |
 |---|---|---|
 | Settings → Devices tab (today) | already exists | buried; settings are for preferences, not a live fleet; no health at a glance |
-| Local Control modal (today, being removed) | close to the composer | modal hides fleet state; it framed control as "local", which the owner rejected |
+| Local Control modal (removed 2026-11-17) | close to the composer | modal hides fleet state; it framed control as "local", which the owner rejected |
 | Sidebar list of devices | always visible | sidebar is for conversations; grows with every device |
 | **Top-level Devices page + sidebar status pill** (recommended) | one place for many servers; health at a glance; room for onboarding and per-device settings; deep-linkable (`page:devices` beside `page:project-brain`) | one more page |
 
@@ -462,9 +462,12 @@ Recommended (wireframes `output/multi_device_design/devices_mockups.html`):
   (direct / internal / browser relay / ssh), version (outdated flag), and the
   effective capabilities as chips (struck = off; amber = allowed here, off on
   the device).
-- **Add device wizard** (one for every kind): choose kind → instructions with
-  the one-shot link, 6-digit code and a one-line command for headless hosts →
-  confirm the detected device → name, preset, shared folders, tags.
+- **Add device wizard**: ONE pairing flow for desktop apps, servers and
+  containers (link + one-line command + 6-digit code) → confirm the detected
+  device → name, preset, shared folders, tags. Browser extensions are not a
+  wizard branch: their install is a first-class welcome-screen CTA. Phones and
+  other Homes are short notes, not selectable device kinds (owner decision
+  2026-11-24; [frontend authority](FRONTEND_ARCHITECTURE.md)).
 - **Device drawer**: health, capability table with *Home ceiling*, *Device*
   (read-only here) and *Effective* columns, shared folders, tags/default,
   recent activity, pause, remove & revoke.
@@ -498,7 +501,10 @@ Each has a recommended default that phases 0–2 assume.
    never merged. *Default: allowed; the web UI gets a Home switcher in phase 5.*
 4. **UI placement.** Top-level Devices page with a sidebar status pill;
    Settings → Devices becomes defaults + link; computer control returns there.
-   *Default: yes.*
+   *Default: yes.* Wizard shape refined by owner decision 2026-11-24: one
+   pairing flow, browser install as a first-class welcome CTA, phone and
+   other-Home notes. The workspace, fleet grouping and per-kind defaults
+   (decision 7) are unchanged.
 5. **Confirm on join.** A redeemed pairing link waits for your confirmation on
    the Devices page. *Default: on* (one extra click per device).
 6. **Who sets capabilities.** Home ceiling ∩ device switch (two-ended), new

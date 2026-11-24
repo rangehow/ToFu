@@ -456,7 +456,7 @@ it.each(['ACK first', 'GET first', 'newer owner revision'])('handles queued Read
   const grant = store.setCeilingTier('mac', 'exec', true, 1);
   await vi.waitFor(() => expect(client.setCeiling).toHaveBeenCalledTimes(1));
   const onClosed = vi.fn();
-  const closeWizard = openAddDeviceWizard(store, { pageBase: () => 'https://test.invalid' }, 'mac', onClosed);
+  const closeWizard = openAddDeviceWizard(store, { pageBase: () => 'https://test.invalid', openBrowserExtension: () => {} }, 'mac', onClosed);
   wizardButton('confirm').click();
   await vi.waitFor(() => expect(wizardButton('done').disabled).toBe(false));
   wizardButton('done').click();
@@ -487,7 +487,7 @@ it('does not finish the wizard or run follow-up writes if newer permissions supe
   const first = deferred<DevicePermissions>();
   client.setCeiling.mockImplementationOnce(() => first.promise);
   const onClosed = vi.fn();
-  const closeWizard = openAddDeviceWizard(store, { pageBase: () => 'https://test.invalid' }, 'mac', onClosed);
+  const closeWizard = openAddDeviceWizard(store, { pageBase: () => 'https://test.invalid', openBrowserExtension: () => {} }, 'mac', onClosed);
   wizardButton('confirm').click();
   await vi.waitFor(() => expect(wizardButton('done').disabled).toBe(false));
   const name = document.querySelector<HTMLInputElement>('.devices-wizard-shell input[type="text"]')!;
@@ -522,7 +522,7 @@ it.each(['conflict', 'lost response'])('keeps queued Read Only after %s and repl
   await vi.waitFor(() => expect(client.setCeiling).toHaveBeenCalledTimes(1));
   close();
 
-  const closeWizard = openAddDeviceWizard(store, { pageBase: () => 'https://test.invalid' }, 'mac');
+  const closeWizard = openAddDeviceWizard(store, { pageBase: () => 'https://test.invalid', openBrowserExtension: () => {} }, 'mac');
   wizardButton('confirm').click();
   await vi.waitFor(() => expect(wizardButton('done').disabled).toBe(false));
   wizardButton('done').click(); // Default Read Only queues behind the first save.

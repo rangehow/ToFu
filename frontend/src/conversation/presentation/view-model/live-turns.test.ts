@@ -6,10 +6,10 @@ import { selectConversationViewModel } from '../conversation-view-model';
 
 const STARTED = 1_793_693_000_000;
 const thinking = (id: string, text = 'reasoning') => ({ type: 'thinking', blockId: `thinking:${id}`, text, llmRound: 0 });
-const call = (id: string, status: string, toolArgs: Record<string, unknown> = {}, tStart = STARTED, name = 'run_command') => ({
+const call = (id: string, status: string, toolArgs: Record<string, unknown> = {}, tStart = STARTED, name = 'run_command', roundExtra: Record<string, unknown> = {}) => ({
   type: 'tool_use', blockId: `tool:${id}`, id, name, input: toolArgs, llmRound: 0,
   result: { status, content: '' },
-  _round: { toolCallId: id, toolName: name, status, tStart, toolArgs },
+  _round: { toolCallId: id, toolName: name, status, tStart, toolArgs, ...roundExtra },
 });
 const receipt = { blockId: 'file-changes', count: 1, state: 'applied', files: [{ path: 'lib/slides/recipe.py' }] };
 
@@ -62,6 +62,56 @@ describe('projected live activity', () => {
       phase: 'tool_exec', tools: ['run_command', 'web_search'], startedAt: STARTED + 1_000,
       detail: 'Executing 3 tools: Reading files, run_command, Searching the web',
       detailKey: 'stream.phase.runningTools', detailArgs: { tools: 'run_command, web_search' },
+    });
+  });
+
+  it('never times a returned async swarm launch as an active call while its workers run', () => {
+    const launch = JSON.stringify({ status: 'async_launched', agents: [{ id: 'backend' }, { id: 'frontend' }] });
+    for (const round of [
+      { query: 'Spawning 2 agents…', tEnd: STARTED + 639, toolContent: launch,
+        _swarm: true, _swarmActive: true,
+        _swarmSnapshot: { settled: false, agents: [{ id: 'backend', status: 'running' }] } },
+      { query: 'Spawning 2 agents…', status: 'searching', toolContent: launch,
+        _swarm: true, _swarmActive: true },
+    ]) {
+      const { kinds, value } = liveStatus([
+        thinking('a'), call('spawn', 'done', {}, STARTED, 'spawn_agents', round), thinking('b'),
+      ], null, {}, 'reasoning');
+      expect(kinds).toContain('live-status');
+      expect(value).toMatchObject({ phase: 'thinking_active' });
+      expect(value?.detailKey).toBeUndefined();
+      expect(value?.startedAt).toBeUndefined();
+      expect(value?.tools).toBeUndefined();
+    }
+  });
+
+  it('clocks only live calls in a batch that also holds a returned launch', () => {
+    const launch = JSON.stringify({ status: 'async_launched', agents: [{ id: 'backend' }] });
+    const { value } = liveStatus([
+      call('spawn', 'done', {}, STARTED - 300_000, 'spawn_agents', {
+        query: 'Spawning 2 agents…', tEnd: STARTED - 299_361, toolContent: launch,
+        _swarm: true, _swarmActive: true,
+      }),
+      call('c2', 'running', {}, STARTED, 'inspect_image'),
+    ], { phase: 'tool_exec', detail: 'Executing 2 tools', tools: ['spawn_agents', 'inspect_image'] });
+    expect(value).toMatchObject({
+      phase: 'tool_exec', tools: ['inspect_image'], startedAt: STARTED,
+      detailKey: 'stream.phase.runningTools', detailArgs: { tools: 'inspect_image' },
+    });
+  });
+
+  it('still names a genuinely in-flight spawn_agents call', () => {
+    const { value } = liveStatus([
+      thinking('a'),
+      call('spawn', 'searching', {}, STARTED, 'spawn_agents', {
+        query: 'Spawning 2 agents…', _swarm: true, _swarmActive: true,
+      }),
+      thinking('b'),
+    ], null, {}, 'reasoning');
+    expect(value).toMatchObject({
+      phase: 'tool_exec', tools: ['spawn_agents'], startedAt: STARTED,
+      detailKey: 'stream.phase.runningToolIntent',
+      detailArgs: { tool: 'spawn_agents', intent: 'Spawning 2 agents…' },
     });
   });
 

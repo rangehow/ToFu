@@ -1,0 +1,99 @@
+{
+  "owner": {
+    "viewport": [
+      856,
+      710
+    ],
+    "documentScrollWidth": 856,
+    "rows": 3,
+    "cardWidths": [
+      196.125,
+      196.125,
+      196.125
+    ],
+    "toggleLefts": [
+      246.125,
+      246.125,
+      246.125
+    ],
+    "idLefts": [
+      318.125,
+      318.125,
+      318.125
+    ],
+    "badgeLefts": [
+      252.125,
+      252.125,
+      252.125
+    ],
+    "longNameTitle": "gpt-6.2-astra",
+    "violations": []
+  },
+  "narrow": {
+    "viewport": [
+      390,
+      844
+    ],
+    "documentScrollWidth": 390,
+    "rows": 3,
+    "cardWidths": [
+      142.5625,
+      142.5625,
+      142.5625
+    ],
+    "toggleLefts": [
+      40,
+      40,
+      40
+    ],
+    "idLefts": [
+      112,
+      112,
+      112
+    ],
+    "badgeLefts": [
+      46,
+      46,
+      46
+    ],
+    "longNameTitle": "gpt-6.2-astra",
+    "violations": []
+  },
+  "narrowWithLongName": {
+    "viewport": [
+      390,
+      844
+    ],
+    "documentScrollWidth": 390,
+    "rows": 3,
+    "cardWidths": [
+      265.25,
+      265.25,
+      265.25
+    ],
+    "toggleLefts": [
+      40,
+      40,
+      40
+    ],
+    "idLefts": [
+      112,
+      112,
+      112
+    ],
+    "badgeLefts": [
+      46,
+      46,
+      46
+    ],
+    "longNameTitle": "gpt-6.2-astra-2026-11-17-preview-with-a-very-long-request-name",
+    "violations": []
+  },
+  "longNameEllipsized": true,
+  "screenshots": [
+    "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-8240092c-669b-5422-9c0a-2b8394ceb-0834052c64/evidence/frontend-provider-layout/provider-settings-after-856x710.png",
+    "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-8240092c-669b-5422-9c0a-2b8394ceb-0834052c64/evidence/frontend-provider-layout/provider-settings-after-856x710-matrix.png",
+    "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-8240092c-669b-5422-9c0a-2b8394ceb-0834052c64/evidence/frontend-provider-layout/provider-settings-after-390x844.png",
+    "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-8240092c-669b-5422-9c0a-2b8394ceb-0834052c64/evidence/frontend-provider-layout/provider-settings-after-390x844-matrix.png"
+  ]
+}

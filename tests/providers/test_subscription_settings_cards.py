@@ -193,6 +193,7 @@ def run_cards(bundle, scenario):
     'plans_connect_stages_key', 'plans_connect_uses_discovered_models',
     'plans_connect_failure_keeps_key', 'plans_disconnect',
     'plans_close_retires_late_catalogue',
+    'plans_refresh_loads_authority_when_none_staged',
 ]))
 def test_subscription_settings_cards(cards_bundle, scenario):
     assert run_cards(cards_bundle, CASES[scenario]) == {'complete': True}
@@ -381,6 +382,19 @@ CASES = {
   const pending = subscriptionPlans.refresh(planPorts); await tick();
   bridge.closeSettings(); gate.resolve(clone(PLAN_TEMPLATES)); await pending;
   assert.equal(byId('oauthPlanKeyCards').childElementCount, 0);
+  out.complete = true;
+''',
+'plans_refresh_loads_authority_when_none_staged': r'''
+  // A fresh page (e.g. after a server restart) has no staged authority yet;
+  // the committed subscription must still project as connected, not as a
+  // lost login.
+  connectPlan('bailian_coding_plan'); server.revision++;
+  bridge._stgModelRouting = null; bridge._stgModelRoutingSavedJson = '';
+  bridge._stgModelRoutingRevision = 0; bridge._stgPendingCredentialSecrets = {};
+  beginSettingsReadSession(); await subscriptionPlans.refresh(planPorts);
+  assert.ok(bridge._stgModelRouting, 'refresh must load the committed authority');
+  assert.match(card('bailian_coding_plan').querySelector('.oauth-status-badge').className, /authenticated/);
+  assert.equal(card('bailian_coding_plan').querySelector('input'), null);
   out.complete = true;
 ''',
 }

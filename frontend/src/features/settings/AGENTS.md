@@ -13,6 +13,9 @@
   `client-downloads.ts` owns desktop/mobile release-card projection.
   `model-routing-authority.ts` owns routing reads, draft/CAS state and
   serialized persistence through those existing live bindings.
+  A never-loaded editor (null document) is not a draft: preserveDraft and
+  keepDirtyDraft reads must load and adopt the committed authority on a fresh
+  page, so subscription cards cannot project a saved login as signed out.
   Credential replacements use the same queue and settle each acknowledged key
   before refreshing the complete authority; Save never clears the whole draft.
 - `save-export.ts` coordinates the Settings save. `save-input.ts` captures

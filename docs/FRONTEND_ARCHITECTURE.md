@@ -2337,6 +2337,22 @@ repaints the composer from the unsaved editor draft. Even synchronous read refus
 retires the shared in-flight promise
 so the next action can retry.
 
+Problem: on a fresh page the never-loaded editor state (null document, saved
+sentinel `''`) compared unequal to its own snapshot JSON (`'null'`), so
+preserveDraft reads refused to load and keepDirtyDraft adoptions refused to
+adopt. The coding-plan cards then rendered a committed subscription as signed
+out after every restart-plus-reload, while the provider tabs loaded the same
+authority correctly later. Decision: a null staged document is not a draft —
+`draftUnchanged` treats it as clean unless credential secrets are pending, and
+the keepDirtyDraft clause only guards an existing document. PreserveDraft
+callers therefore load and adopt the committed authority on a fresh page.
+Alternatives rejected: initializing the saved sentinel to `'null'` (the retained
+dirty-check readers test the sentinel for truthiness); re-rendering plan cards
+on every later adoption (papers over the refused load and leaves other
+preserveDraft readers, e.g. Catpaw, broken on a fresh page). Specification:
+`plans_refresh_loads_authority_when_none_staged` in
+`tests/providers/test_subscription_settings_cards.py`.
+
 Alternatives rejected: another whole-catalog GET wastes the successful PUT
 response; painting only the model list leaves reasoning controls stale; sharing
 the mutable draft with the composer publishes unsaved changes; dropping every

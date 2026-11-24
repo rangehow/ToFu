@@ -1,6 +1,9 @@
-/** Add-device wizard: choose the kind → connect it with a one-shot code, link or one-line command → confirm the
+/** Add-device wizard: connect a machine with one one-shot pairing (link, command or code) → confirm the
  * device that redeemed it → name it and choose what this Home allows.
  *
+ * Desktop apps, servers and containers share ONE pairing; the redeeming node declares its own kind, so the
+ * wizard never asks the owner to classify the machine. Browser extensions, phones and other Homes are not
+ * pairing devices: they are a direct install button and short notes beside the single real flow.
  * The code is minted by the Home (POST /api/v4/desktop/pair-code) and is single-use with a short expiry; a
  * node that redeems it waits as `pending` until the owner confirms here (owner decision 5), so a leaked code
  * cannot silently add a machine. The wizard notices the redeeming node through the live store (the registry
@@ -15,13 +18,12 @@ import type { DevicesSnapshot, DevicesStore } from './live';
 import { PRESETS, TIERS, type DeviceRow, type PresetName } from './model';
 import type { PairCode } from './client';
 
-type Kind = 'computer' | 'server' | 'browser' | 'phone' | 'home';
 type Step = 1 | 2 | 3 | 4;
 
 export interface WizardPorts {
   /** Page base the pairing link is built on (origin + proxy prefix). */
   pageBase(): string;
-  openBrowserExtension?: () => void;
+  openBrowserExtension(): void;
   now?(): number;
 }
 
@@ -60,7 +62,6 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
   const dialog = createDialog({ title: t('devicesPage.wizard.title'), body });
   dialog.el.classList.add('devices-wizard-shell');
   let step: Step = confirmNodeId ? 3 : 1;
-  let kind: Kind = 'server';
   let code: PairCode | null = null;
   let minting = false;
   let mintError = '';
@@ -83,7 +84,7 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
     knownKeys = new Set((store.snapshot().fleet?.rows || []).map(row => row.key));
     render();
     try {
-      code = await store.client.pairCode(kind === 'computer' ? 'computer' : 'server', ports.pageBase());
+      code = await store.client.pairCode(ports.pageBase());
       if (expiryTimer) clearTimeout(expiryTimer);
       expiryTimer = setTimeout(() => { expired = true; render(); }, Math.max(0, code.expires_at * 1000 - now()));
     } catch (error) {
@@ -116,32 +117,38 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
     return bar;
   };
 
-  const chooseKind = () => {
+  const note = (title: string, body: string, detail: string, action?: HTMLElement, extra?: HTMLElement) => {
+    const row = el('div', 'devices-wizard__note');
+    row.append(el('h4', '', title), el('p', 'devices-muted', body), el('p', 'devices-muted', detail));
+    if (extra) row.append(extra);
+    if (action) row.append(action);
+    return row;
+  };
+
+  const chooseAction = () => {
     const panel = el('div', 'devices-wizard__panel');
     panel.append(el('h3', '', t('devicesPage.wizard.step1')));
-    const group = el('div', 'devices-wizard__kinds');
-    group.setAttribute('role', 'radiogroup');
-    group.setAttribute('aria-label', t('devicesPage.wizard.step1'));
-    const options: Array<[Kind, string, string]> = [
-      ['computer', t('devicesPage.wizard.kindComputer'), t('devicesPage.wizard.kindComputerBody')],
-      ['server', t('devicesPage.wizard.kindServer'), t('devicesPage.wizard.kindServerBody')],
-      ['browser', t('devicesPage.wizard.kindBrowser'), t('devicesPage.wizard.kindBrowserBody')],
-      ['phone', t('devicesPage.wizard.kindPhone'), t('devicesPage.wizard.kindPhoneBody')],
-      ['home', t('devicesPage.wizard.kindHome'), t('devicesPage.wizard.kindHomeBody')],
-    ];
-    for (const [value, label, description] of options) {
-      const option = el('div', 'devices-wizard__kind');
-      const choice = createChoice({ type: 'radio', name: 'devicesWizardKind', value, label, checked: kind === value,
-        onChange: checked => { if (checked) { kind = value; render(); } } });
-      option.append(choice.el, el('p', 'devices-muted', description));
-      if (kind === value) option.classList.add('devices-wizard__kind--selected');
-      group.append(option);
-    }
-    panel.append(group, footer(
+    const machine = el('div', 'devices-wizard__kind devices-wizard__kind--selected');
+    machine.append(el('h4', '', t('devicesPage.wizard.machineTitle')),
+      el('p', 'devices-muted', t('devicesPage.wizard.machineBody')),
+      el('p', 'devices-muted', `${t('devicesPage.wizard.kindComputerBody')} ${t('devicesPage.wizard.kindServerBody')}`));
+    panel.append(machine);
+
+    const notes = el('div', 'devices-wizard__notes');
+    notes.append(el('h4', '', t('devicesPage.wizard.notesTitle')));
+    notes.append(note(t('devicesPage.wizard.kindBrowser'), t('devicesPage.wizard.kindBrowserBody'),
+      t('devicesPage.wizard.browserBody'),
+      createButton({ label: t('devicesPage.wizard.browserOpen'), variant: 'secondary', size: 'sm',
+        onClick: () => { dialog.close(); ports.openBrowserExtension(); } })));
+    notes.append(note(t('devicesPage.wizard.kindPhone'), t('devicesPage.wizard.kindPhoneBody'),
+      t('devicesPage.wizard.phoneBody'), undefined, codeBlock(ports.pageBase() || window.location.origin)));
+    notes.append(note(t('devicesPage.wizard.kindHome'), t('devicesPage.wizard.kindHomeBody'),
+      t('devicesPage.wizard.homeBody')));
+    panel.append(notes, footer(
       createButton({ label: t('devicesPage.cancel'), variant: 'ghost', onClick: () => dialog.close() }),
       createButton({ label: t('devicesPage.wizard.next'), variant: 'primary', onClick: () => {
         step = 2;
-        if (kind === 'computer' || kind === 'server') void mint(); else render();
+        void mint();
       } }),
     ));
     return panel;
@@ -149,29 +156,8 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
 
   const connect = () => {
     const panel = el('div', 'devices-wizard__panel');
-    panel.append(el('h3', '', kind === 'server' ? t('devicesPage.wizard.step2Server') : t('devicesPage.wizard.step2')));
+    panel.append(el('h3', '', t('devicesPage.wizard.step2')));
     const back = createButton({ label: t('devicesPage.wizard.back'), variant: 'ghost', onClick: () => { step = 1; render(); } });
-    if (kind === 'browser') {
-      panel.append(el('p', '', t('devicesPage.wizard.browserBody')));
-      const actions = [back];
-      if (ports.openBrowserExtension) {
-        const open = ports.openBrowserExtension;
-        actions.push(createButton({ label: t('devicesPage.wizard.browserOpen'), variant: 'primary',
-          onClick: () => { dialog.close(); open(); } }));
-      }
-      panel.append(footer(...actions));
-      return panel;
-    }
-    if (kind === 'phone') {
-      panel.append(el('p', '', t('devicesPage.wizard.phoneBody')), codeBlock(ports.pageBase() || window.location.origin),
-        footer(back, createButton({ label: t('devicesPage.wizard.done'), variant: 'primary', onClick: () => dialog.close() })));
-      return panel;
-    }
-    if (kind === 'home') {
-      panel.append(el('p', '', t('devicesPage.wizard.homeBody')),
-        footer(back, createButton({ label: t('devicesPage.wizard.done'), variant: 'primary', onClick: () => dialog.close() })));
-      return panel;
-    }
     if (minting || (!code && !mintError)) {
       const loading = el('div', 'ui-row');
       loading.append(createSpinner({ size: 'sm', label: t('devicesPage.wizard.minting') }), el('span', '', t('devicesPage.wizard.minting')));
@@ -187,13 +173,11 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
       ? t('devicesPage.wizard.expired') : t('devicesPage.wizard.expires', { time: clockTime(code.expires_at * 1000) }));
     panel.append(expiry);
     if (!expired) {
-      if (kind === 'server') {
-        panel.append(codeBlock(headlessCommand(code), 'devices-wizard__command'));
-        panel.append(el('p', 'devices-muted', t('devicesPage.wizard.orCode')));
-      } else {
-        panel.append(el('p', '', t('devicesPage.wizard.computerBody')), codeBlock(code.link));
-        panel.append(el('p', 'devices-muted', t('devicesPage.wizard.orCode')));
-      }
+      panel.append(el('h4', '', t('devicesPage.wizard.kindComputer')),
+        el('p', '', t('devicesPage.wizard.computerBody')), codeBlock(code.link));
+      panel.append(el('h4', '', t('devicesPage.wizard.kindServer')),
+        el('p', '', t('devicesPage.wizard.step2Server')), codeBlock(headlessCommand(code), 'devices-wizard__command'));
+      panel.append(el('p', 'devices-muted', t('devicesPage.wizard.orCode')));
       const digits = el('div', 'devices-wizard__digits', `${code.code.slice(0, 3)} ${code.code.slice(3)}`);
       digits.setAttribute('aria-label', t('devicesPage.wizard.codeLabel', { code: code.code.split('').join(' ') }));
       panel.append(digits, el('p', 'devices-muted', t('devicesPage.wizard.reach')));
@@ -386,7 +370,7 @@ export function openAddDeviceWizard(store: DevicesStore, ports: WizardPorts, con
     observe(snapshot);
     const focused = document.activeElement instanceof HTMLInputElement && body.contains(document.activeElement)
       ? document.activeElement.name || document.activeElement.id : '';
-    const panel = step === 1 ? chooseKind() : step === 2 ? connect() : step === 3 ? review(snapshot) : allow(snapshot);
+    const panel = step === 1 ? chooseAction() : step === 2 ? connect() : step === 3 ? review(snapshot) : allow(snapshot);
     body.replaceChildren(stepper(), panel);
     if (focused) body.querySelector<HTMLInputElement>(`input[name="${CSS.escape(focused)}"]:checked, #${CSS.escape(focused)}`)?.focus();
   }

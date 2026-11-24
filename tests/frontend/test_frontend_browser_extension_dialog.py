@@ -9,6 +9,10 @@ WHAT THIS GUARDS
    or mobile row, no Local Control dialog, no remote-device picker; Settings →
    Devices keeps only defaults and a link; the node's #tofu-agent-relay deep
    link starts the Devices feature's browser relay.
+1b. Owner decision 2026-11-24: the welcome screen (static and new-chat render)
+   carries the first-class browser-extension install CTA, both READMEs name
+   live install surfaces, and the Devices wizard has ONE kind-free pairing
+   flow instead of five device-kind radios.
 2. The browser extension dialog that remains shows ONE instruction chosen by
    detected state, paints a followable floor before any response, keeps it on
    a failed status call, and stops polling when closed.
@@ -88,6 +92,45 @@ def test_agent_relay_deep_link_starts_the_devices_relay():
     branch = branch[:branch.index('} catch')]
     assert "import('./features/devices/relay')" in branch
     assert 'ensureRelay' in branch
+
+
+# ── 1b. First-use install CTA and the one pairing flow (2026-11-24) ─────
+
+def test_welcome_install_cta_ships_in_both_welcome_render_sites():
+    """The static shell and the new-chat render must not drift apart: the
+    recommendation is the first-class path to #browserExtensionModal."""
+    html = INDEX_HTML.read_text(encoding='utf-8')
+    dynamic = Path(runtime_section_path('main/main_conv_lifecycle.js')).read_text(encoding='utf-8')
+    keys = ('welcome.installBrowserTitle', 'welcome.installBrowserBody',
+            'welcome.installBrowserAction')
+    for source in (html, dynamic):
+        assert source.count('id="welcomeBrowserInstall"') == 1
+        assert 'data-tofu-action="openBrowserExtensionModal()"' in source
+        assert 'class="ui-btn ui-btn--primary welcome-browser-install__action"' in source
+        for key in keys:
+            assert f'data-i18n="{key}"' in source, f'{key} is not localized here'
+    assert 'Settings → Local Control' not in html
+
+
+def test_readmes_point_at_live_install_surfaces():
+    english = (ROOT / 'README.md').read_text(encoding='utf-8')
+    chinese = (ROOT / 'README_CN.md').read_text(encoding='utf-8')
+    for text in (english, chinese):
+        assert 'Local Control' not in text and '本机控制' not in text, (
+            'the README still sends first-time users to the removed Local Control dialog')
+    assert 'Settings → Search & Web Access' in english
+    assert '设置 → 搜索' in chinese
+    assert '安装浏览器扩展' in chinese
+
+
+def test_add_device_wizard_has_one_kind_free_pairing_flow():
+    wizard = (ROOT / 'frontend/src/features/devices/wizard.ts').read_text(encoding='utf-8')
+    client = (ROOT / 'frontend/src/features/devices/client.ts').read_text(encoding='utf-8')
+    assert 'devicesWizardKind' not in wizard, 'five device-kind radios came back'
+    assert 'radiogroup' not in wizard, 'device-kind radio group came back'
+    assert "store.client.pairCode(ports.pageBase())" in wizard
+    assert 'codeBlock(code.link)' in wizard and 'codeBlock(headlessCommand(code)' in wizard
+    assert 'pairCode(base: string)' in client
 
 
 # ── 2. The browser extension dialog ──────────────────────────────────────

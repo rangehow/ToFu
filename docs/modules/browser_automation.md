@@ -23,7 +23,29 @@ This domain lets an authenticated owner use one connected Chromium extension for
 | Site observations, verified knowledge and health | `lib/browser/site_observations.py`, `lib/site_knowledge/`, `lib/site_doctor/` |
 | Model-facing browser tools | `lib/tools/browser.py`, `lib/browser/dispatch.py` |
 | Settings/status UI | browser settings (`frontend/src/features/settings/browser-access.ts`) and the browser extension dialog (`frontend/src/runtime/sections/browser-extension.js`) |
+| First-use install recommendation | welcome CTA (`index.html`, `frontend/src/runtime/sections/main/main_conv_lifecycle.js`), hidden from the shared devices projection by `frontend/src/features/devices-pill.ts` |
 | Extension installation/release | `browser_extension/`, extension release scripts |
+
+### First-use install placement (owner decision 2026-11-24)
+
+Problem: the extension is recommended after first login, but every install
+path was deep — Settings → Search & Web Access, an adapter upgrade nudge, or
+the Devices add-device wizard's fake "a browser" branch. The welcome screen
+only had passive capability pills.
+Decision: the welcome screen carries a first-class install CTA that opens the
+existing `#browserExtensionModal`, in both the static shell markup and the
+new-chat render; `features/devices-pill.ts` hides it from the same shared
+devices projection once a browser client is connected, and re-applies that
+state after a new chat rebuilds the screen. An unavailable or failed browser
+status read keeps the CTA visible rather than guessing that it is installed.
+Settings → Search retains the canonical install/upgrade action for upgrades
+and recovery. The Devices wizard no longer pretends a browser is a pairing
+kind; its install note is a direct button.
+Alternatives rejected: a composer button (recreates the removed Local Control
+surface), a second browser-status poll (duplicates the store's authority),
+and a flag-hidden CTA that keeps shipping dead code.
+Verify `tests/frontend/test_frontend_browser_extension_dialog.py`,
+`frontend/src/features/devices-pill.test.ts` and `npm run check:i18n`.
 
 The extension uses a minimal two-color **T** monogram rather than a detailed
 mascot, keeping it legible at toolbar size without borrowing a browser vendor's

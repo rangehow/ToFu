@@ -196,7 +196,12 @@ successful OAuth login settles that provider's authenticated catalog before its
 readiness response; the one explicit owner-initiated status read from opening
 Settings settles every connected OAuth subscription. Coding-plan Connect probes
 the plan endpoint with its key, then persists the secret-free listing as a
-same-key user-tier template drop-in. Last-good snapshots are keyed by explicit
+same-key user-tier template drop-in. The staged provider keeps the template key
+identity: the card's connected projection and disconnect are keyed by that
+template, so importing the probe's discovered `byo-…` identity would project a
+committed login as signed out and block reconnect on the existing endpoint
+(alternative rejected: matching the card by connection URL instead, which
+leaves disconnect and the provider identity split across two keys). Last-good snapshots are keyed by explicit
 owner/tenant and replace authored static cold-start rosters; newer successful
 listings replace them atomically, while failure keeps the last good one. Fresh
 Codex account evidence still uses scoped grants; other OAuth providers receive

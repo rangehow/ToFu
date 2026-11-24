@@ -339,7 +339,10 @@ CASES = {
 ''',
 'plans_connect_uses_discovered_models': r'''
   probeBundle = {ok: true, provider_bundle: {provider: {provider_id: 'bailian_discovered'},
+    provider_access: {provider_access_id: 'bailian_discovered-access', provider_id: 'bailian_discovered'},
     connections: [], credentials: [], offerings: []}};
+  let captured = null; const originalStage = planPorts.stage;
+  planPorts.stage = async (bundle, apiKey) => { captured = clone(bundle); return originalStage(bundle, apiKey); };
   beginSettingsReadSession(); await subscriptionPlans.refresh(planPorts);
   const input = card('bailian_coding_plan').querySelector('input');
   input.value = 'sk-sp-synthetic-plan-key';
@@ -347,7 +350,15 @@ CASES = {
   assert.deepEqual(probes, [['https://bailian.fixture.invalid/v1',
     'sk-sp-synthetic-plan-key', '']]);
   assert.deepEqual(compiled, []);
-  assert.deepEqual(staged, [['bailian_discovered', 'sk-sp-synthetic-plan-key']]);
+  // The card, its connected projection and disconnect are keyed by the
+  // template key: a probed roster must not import the endpoint's discovered
+  // identity, or the committed login would read back as signed out.
+  assert.deepEqual(staged, [['bailian_coding_plan', 'sk-sp-synthetic-plan-key']]);
+  assert.equal(captured.provider.provider_id, 'bailian_coding_plan');
+  assert.equal(captured.provider_access.provider_id, 'bailian_coding_plan');
+  assert.match(card('bailian_coding_plan').querySelector('.oauth-status-badge').className, /authenticated/);
+  assert.equal(card('bailian_coding_plan').querySelector('input'), null);
+  planPorts.stage = originalStage;
   out.complete = true;
 ''',
 'plans_connect_failure_keeps_key': r'''

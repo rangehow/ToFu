@@ -59,7 +59,9 @@
   `subscription` provider template: Connect probes the plan's authenticated
   `/models` listing, stages that bundle through the existing Provider add
   command and lets the server persist a secret-free last-good static roster;
-  a failed probe falls back to the compiled template. Disconnect uses
+  a failed probe falls back to the compiled template. The staged provider
+  keeps the template key identity — the probe supplies the roster, never the
+  identity the card projects and disconnect removes. Disconnect uses
   `prepareProviderRemoval`. Start with
   `tests/providers/test_subscription_settings_cards.py`, then the Kimi scenarios
   of `test_settings_import_oauth_lifecycle.py`.

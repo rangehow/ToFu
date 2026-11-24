@@ -46,6 +46,19 @@ OUTPUT_LIMIT_EXHAUSTED_MESSAGE = (
     'Model repeatedly reached the output-token limit without '
     'a usable answer or a complete tool call.'
 )
+# The generic abnormal_stop hint ("reply may be truncated, click Retry") is
+# wrong here: nothing was truncated and a plain Retry replays the same
+# reasoning-only stall. A custom hint carries no hintKey, so the frontend
+# renders this verbatim instead of the generic stream-cut guidance.
+OUTPUT_LIMIT_EXHAUSTED_HINT = (
+    '• 这不是网络中断：模型把整轮输出预算都用在思考上，没有产出答复或工具调用。\n'
+    '• 直接 Retry 很可能重复同样结果。请降低或关闭思考（thinking）、换一个模型，'
+    '或把任务拆小后再试。\n'
+    '• This is not a network cut: the model spent the whole output budget on '
+    'reasoning and produced no answer or tool call.\n'
+    '• A plain Retry will likely repeat it. Lower or disable thinking, switch '
+    'models, or split the task, then retry.'
+)
 
 
 def abnormal_terminal_kind(assistant_msg, finish_reason, task, usage=None):
@@ -190,6 +203,7 @@ def _continue_from_output_limit(assistant_msg, task, *, round_num, model,
             message=OUTPUT_LIMIT_EXHAUSTED_MESSAGE,
             detail=('The cut response and completed tool results were preserved. '
                     'The existing two-attempt terminal recovery budget is exhausted.'),
+            hint=OUTPUT_LIMIT_EXHAUSTED_HINT,
             model=model, context=f'round-{round_num}', source='llm-stream',
             raw=(f'bucket=output_limit attempts={attempts}/'
                  f'{ABNORMAL_TERMINAL_RECOVERY_MAX} '

@@ -3200,6 +3200,12 @@ const _CLOSE_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" 
    leading separators/whitespace. */
 function _stripEmoji(s) {
   if (!s) return '';
+  if (typeof s !== 'string') {
+    if (!s || typeof s !== 'object') return String(s);
+    const message = typeof s.message === 'string' ? s.message
+      : (typeof s.detail === 'string' ? s.detail : '');
+    return message ? _stripEmoji(message) : '';
+  }
   return String(s)
     .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2190}-\u{21FF}\u{2B00}-\u{2BFF}\u{FE0F}\u{2122}\u{2139}\u{2705}\u{2714}\u{2716}\u{274C}\u{2757}\u{26A0}]/gu, '')
     .replace(/^[\s\-–—:·•]+/, '')
@@ -3239,6 +3245,15 @@ const _CONV_SRC_SVG = '<svg viewBox="0 0 24 24" width="12" height="12" fill="non
 function showToast(iconOrMsg, titleOrType, detail, durationMs, opts) {
   const c = document.getElementById('toastContainer');
   if (!c) return;
+
+  /* Typed owners may pass a UI-kit options object as the second argument.
+     It is a variant selector, never a full-form title: keep the message and
+     honor the variant instead of stringifying the object into the toast. */
+  if (titleOrType && typeof titleOrType === 'object') {
+    const variant = titleOrType.variant;
+    titleOrType = typeof variant === 'string' && variant in _toastTypes
+      ? variant : 'info';
+  }
 
   /* ── Detect which API form ── */
   const isSimple = !titleOrType || (typeof titleOrType === 'string' && titleOrType in _toastTypes);

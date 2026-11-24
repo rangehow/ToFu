@@ -304,6 +304,38 @@ export function apiFailure(error: unknown): ApiFailure {
   };
 }
 
+/** One readable, copyable diagnosis for any failed API call.
+ *
+ * `readHttpFailure` already composes problem detail, envelope detail/hint and
+ * request IDs onto `Error.message`; normalizing the same fields here covers
+ * legacy string errors and raw envelope objects. A wire object is never
+ * stringified, so no caller can display `[object Object]`.
+ */
+export function apiFailureMessage(error: unknown): string {
+  const failure = apiFailure(error);
+  const lines: string[] = [];
+  const add = (value: unknown): void => {
+    if (typeof value !== 'string') return;
+    const text = value.trim();
+    if (!text || text === '[object Object]') return;
+    if (lines.some(line => line.includes(text))) return;
+    const broader = lines.findIndex(line => text.includes(line));
+    if (broader !== -1) { lines[broader] = text; return; }
+    lines.push(text);
+  };
+  if (error instanceof Error) add(error.message);
+  add(failure.problem?.detail);
+  add(failure.envelope?.detail);
+  add(failure.envelope?.message);
+  add(failure.envelope?.hint);
+  const cause = error && typeof error === 'object'
+    ? error as Record<string, unknown> : {};
+  const body = cause.body && typeof cause.body === 'object'
+    ? cause.body as Record<string, unknown> : null;
+  if (typeof body?.error === 'string') add(body.error);
+  return lines.join('\n') || 'Unknown error';
+}
+
 const STATUS_ERROR_CODES: Readonly<Record<number, string>> = {
   400: 'bad_request', 401: 'unauthorized', 402: 'payment_required', 403: 'forbidden',
   404: 'not_found', 405: 'method_not_allowed', 409: 'conflict', 413: 'payload_too_large',

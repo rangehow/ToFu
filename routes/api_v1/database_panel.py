@@ -314,7 +314,10 @@ def database_backend_switch():
     except switch.SwitchError as exc:
         status = 409 if exc.code in (
             'already_active', 'migration_running') else 400
-        return api_error(str(exc), status=status, kind=exc.code)
+        # ``error_code`` is an additive legacy-body field and the v4 Problem
+        # ``code``; ``kind`` is ignored for string errors and silently lost
+        # typed backend refusals on the canonical /api/v4 path.
+        return api_error(str(exc), status=status, error_code=exc.code)
     except Exception as exc:
         return api_internal_error(exc, context="api_v1.database.backend")
 

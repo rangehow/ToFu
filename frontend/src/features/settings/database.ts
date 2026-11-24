@@ -8,6 +8,7 @@
  * module only renders state and issues bounded API calls.
  */
 
+import { apiFailureMessage } from '../../api/errors';
 import { featureRegistry } from '../../feature-registry';
 import { createButton, createChoice, createDialog, createField } from '../../ui';
 
@@ -142,7 +143,7 @@ interface DatabaseWindow {
   };
   t?: (key: string, values?: Record<string, unknown>) => string;
   showConfirm?: (message: string, options?: { danger?: boolean }) => Promise<boolean>;
-  showToast?: (message: string, options?: Record<string, unknown>) => void;
+  showToast?: (message: string, type?: 'info' | 'error') => void;
   restartServer?: () => void;
   _populateDatabaseTab?: () => void;
   _destroyDatabaseTab?: () => void;
@@ -165,8 +166,8 @@ function t(key: string, values?: Record<string, unknown>): string {
   return translate ? translate(key, values) : key;
 }
 
-function toast(message: string): void {
-  globals().showToast?.(message, { variant: 'info' });
+function toast(message: string, type: 'info' | 'error' = 'info'): void {
+  globals().showToast?.(message, type);
 }
 
 function el<T extends HTMLElement>(id: string): T | null {
@@ -446,8 +447,7 @@ async function confirmSwitch(): Promise<void> {
       await refreshStatus();
     }
   } catch (error) {
-    toast(String((error as { body?: { error?: string } })?.body?.error
-      || (error as Error).message || error));
+    toast(apiFailureMessage(error), 'error');
   }
 }
 
@@ -961,12 +961,11 @@ function renderPaths(): void {
 }
 
 function reportPathError(error: unknown, saved = false): void {
-  const detail = String((error as { body?: { error?: string } })?.body?.error
-    || (error as Error)?.message || error);
+  const detail = apiFailureMessage(error);
   _pathError = t(saved ? 'settings.dbPathSavedRefreshFailed' : 'settings.dbPathFailed', {
     error: detail,
   });
-  toast(_pathError);
+  toast(_pathError, 'error');
   renderPaths();
 }
 

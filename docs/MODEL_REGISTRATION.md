@@ -86,13 +86,21 @@ incomplete history is not proof of novelty. A reserved pending wire must have
 been observed in complete history, and ambiguity cancels a reservation.
 Problem: catalog presence and successful probes are supply evidence, not
 consent; the borrowed Codex login can switch outside application locks.
-Decision: the personal owner may explicitly establish a complete baseline
-from a fresh, unconditional first-party catalog response authenticated by a
-bearer whose own account matches the dispatched account header. The baseline
-records current supply and retained denials, never grants it. A repeated
-opt-in does not reset a complete baseline. Opt-out ends new automatic grants
-and cancels pending reservations across the owner's accounts; previously issued
-grants remain revocable separately. This does not reconstruct pre-baseline history.
+Decision: connecting the subscription or explicitly opening its Settings page
+is an owner-initiated grant action: its fresh, unconditional first-party
+catalog response, authenticated by a bearer whose own account matches the
+dispatched account header, establishes a complete baseline when no history
+exists. Idle polls, ETags (`304`), desktop relays, static tables and cached
+listings are not owner actions and cannot establish or advance the baseline.
+The baseline records current supply and retained denials; it does not itself
+grant anything. After the shared admission boundary marks an exact visible
+wire ready, first-discovered supply receives an account-scoped wire grant so
+new subscription models are usable without per-model manual activation. The
+explicit model-routing `codex_registration_enabled` command remains available:
+enabling is idempotent and opting out ends new automatic grants and cancels
+pending reservations across the owner's accounts while keeping issued grants
+revocable separately. Retained history always wins over a new baseline, and
+pre-baseline history is not reconstructed.
 
 During refresh, only a current direct `200` catalog with unambiguous slugs and
 an exact bearer account can advance that account's opted-in history. ETags
@@ -111,9 +119,11 @@ may use the automatic grant; explicit manual wire denials are not bypassed.
 Recreating a previously baselined credential after logout clears its pending
 reservations and does not seed legacy grants: the retained history cannot
 identify which former grants were manual, so those must be explicitly restored.
-Alternatives rejected: inferring owner consent from a good catalog, using a
-cached account as proof, or fencing shared credentials with application locks.
-Specifications: `tests/oauth/test_codex_registration_flow.py`,
+Alternatives rejected: inferring consent from an idle catalog poll or cache,
+adding a polling interval or per-model activation setting, widening legacy
+unscoped grants, or fencing shared credentials with application locks.
+Specifications: `tests/oauth/test_codex_subscription_discovery.py`,
+`tests/oauth/test_codex_registration_flow.py`,
 `tests/model_routing/test_codex_account_grants_contract.py`, and
 `tests/model_routing/test_codex_grant_history.py`.
 

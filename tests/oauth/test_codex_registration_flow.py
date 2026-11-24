@@ -134,11 +134,11 @@ def test_pending_waits_for_ready_binding_and_keeps_offering_id(registration):
     assert result.document['codex_seen_history'][0]['pending_wire_model_ids'] == []
 
 
-@pytest.mark.parametrize('case', ['wrong_bearer', 'lossy_response', 'not_opted_in', 'opted_out', 'revoked', 'wrong_revision'])
+@pytest.mark.parametrize('case', ['wrong_bearer', 'lossy_response', 'opted_out', 'revoked', 'wrong_revision'])
 def test_unproven_or_revoked_supply_does_not_grant(registration, monkeypatch, case):
     reg = registration
     first = reg.refresh()
-    current = _opt_in(reg) if case != 'not_opted_in' else first
+    current = _opt_in(reg)
     if case == 'wrong_bearer':
         reg.token['access_token'] = _bearer('other-account')
     elif case == 'lossy_response':

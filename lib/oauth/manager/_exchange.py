@@ -84,15 +84,20 @@ def _finalize_login_success(
     try:
         from lib.oauth.outbound import provision_oauth_provider
         provision_oauth_provider(provider, owner_user_id=owner_user_id)
-        from lib.oauth.outbound import managed_oauth_provider_status
-        provider_ready = managed_oauth_provider_status(
-            provider, owner_user_id=owner_user_id).get('provider_ready', False)
         if provider == 'codex':
-            from lib.oauth.codex_catalog import trigger_codex_catalog_refresh
-            trigger_codex_catalog_refresh()
+            from lib.oauth.codex_catalog import refresh_codex_subscription_catalog
+            refresh_codex_subscription_catalog(owner_user_id=owner_user_id)
     except Exception as e:
         provision_warning = str(e)[:300]
         logger.error('[OAuth] Failed to provision provider for %s: %s',
+                     provider, e, exc_info=True)
+    try:
+        from lib.oauth.outbound import managed_oauth_provider_status
+        provider_ready = managed_oauth_provider_status(
+            provider, owner_user_id=owner_user_id).get('provider_ready', False)
+    except Exception as e:
+        provision_warning = provision_warning or str(e)[:300]
+        logger.error('[OAuth] Failed to read provider readiness for %s: %s',
                      provider, e, exc_info=True)
     return {
         'ok': True,

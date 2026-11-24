@@ -695,6 +695,8 @@ success envelopes in lockstep with the contract. Regenerate with
 | `POST /api/v4/model-routing/migration/plan` | Produces a redacted, non-writing import plan and entity counts. |
 | `POST /api/v4/model-routing/migration/commit` | Re-plans, validates, stores encrypted secrets, and commits once; failure keeps the old authority inactive and stores a recovery receipt. |
 
+`GET /api/v4/oauth/status?provider=codex` is the explicit owner-initiated Codex status read from opening Settings. It completes one owner-bounded, authenticated catalog discovery before projecting status; ordinary all-provider status reads and repolls do not perform upstream discovery. On the first such response with no retained `codex_seen_history`, the server records a complete account-scoped baseline and grants newly discovered, registered, visible wires to the exact bearer account through the shared registration CAS. Retained opt-outs, revocations, disabled Offerings and prior observations are never overwritten; the explicit `codex_registration_enabled` command remains the owner opt-in/opt-out control for later automatic grants.
+
 Full-document and provider-bundle edits may omit account-bound Codex grants to preserve them, or submit a subset to revoke automatic access to specific wires for that credential across accounts. They cannot create or widen account-bound grants.
 
 A full-document or Provider bundle write rejects `providers[].models`,

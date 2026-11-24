@@ -870,18 +870,131 @@ _UPSERT_TRANSIENT_KINDS = frozenset({
 _UPSERT_MAX_ATTEMPTS = 3
 
 
+def _default_grant_new_codex_supply(previous, candidate, evidence):
+    """Grant novel, ready subscription wires to the observed bearer account.
+
+    A first owner-initiated catalog response establishes default-on supply.
+    Existing grants, disabled offerings, prior observations and explicit
+    revocations are owner policy and are never resurrected. Incomplete or
+    ambiguous identities stay outside the executable credential graph; the
+    shared registration admission has already marked their state.
+    """
+    from lib.model_routing.registration import model_registration_ready
+
+    fingerprint = evidence.account_fingerprint
+    if (not isinstance(fingerprint, str) or len(fingerprint) != 64
+            or any(char not in '0123456789abcdef' for char in fingerprint)):
+        return
+    accesses = {row['provider_access_id'] for row in candidate['provider_accesses']
+                if row['provider_id'] == 'oauth_codex'}
+    histories = previous.get('codex_seen_history', ())
+    seen_models = {(row['creator_id'], row['model_id'])
+                   for history in histories for row in history['models']}
+    seen_wires = {wire for history in histories
+                  for wire in history['wire_model_ids']}
+    denied_models = {(row['creator_id'], row['model_id'])
+                     for row in previous.get('revocation_history', ())
+                     if row['model_revoked']}
+    denied_wires = {wire for row in previous.get('revocation_history', ())
+                    for wire in row['excluded_wire_model_ids']}
+    disabled_models = set()
+    previously_granted = set()
+    for offering in previous['offerings']:
+        if offering['provider_access_id'] not in accesses:
+            continue
+        ref = offering.get('model')
+        if ref and not offering['enabled']:
+            disabled_models.add((ref['creator_id'], ref['model_id']))
+    for credential in previous['credentials']:
+        if credential['provider_access_id'] not in accesses:
+            continue
+        auth = credential['authorization']
+        for grant in auth['models']:
+            previously_granted.add((grant['creator_id'], grant['model_id']))
+        for grants in auth.get('codex_account_grants', {}).values():
+            for grant in grants:
+                previously_granted.add((grant['creator_id'], grant['model_id']))
+    ready_models = {(row['creator_id'], row['model_id'])
+                    for row in candidate['models']
+                    if model_registration_ready(row)}
+    offerings = {row['offering_id']: row for row in candidate['offerings']
+                 if row['provider_access_id'] in accesses}
+    connections = {row['connection_id']: row for row in candidate['connections']
+                   if row['enabled']}
+    credentials_by_access = {access: [] for access in accesses}
+    for credential in candidate['credentials']:
+        if credential['provider_access_id'] in credentials_by_access:
+            credentials_by_access[credential['provider_access_id']].append(credential)
+
+    def exact_deployment_count(key, wire):
+        count = 0
+        for deployment in candidate['deployments']:
+            if deployment['wire_model_id'] != wire:
+                continue
+            ref = (offerings.get(deployment['offering_id']) or {}).get('model') or {}
+            if (ref.get('creator_id'), ref.get('model_id')) == key:
+                count += 1
+        return count
+
+    for deployment in candidate['deployments']:
+        if deployment.get('registration_issues'):
+            continue
+        offering = offerings.get(deployment['offering_id'])
+        ref = (offering or {}).get('model') or {}
+        key = (ref.get('creator_id'), ref.get('model_id'))
+        wire = deployment['wire_model_id']
+        if (not offering or not offering['enabled'] or offering.get('stale')
+                or offering.get('identity_state') != 'confirmed'
+                or not offering.get('capabilities')
+                or key not in ready_models or wire != key[1]
+                or key in disabled_models | seen_models | denied_models | previously_granted
+                or wire not in evidence.visible_wires or wire not in evidence.wires
+                or wire in seen_wires | denied_wires
+                or deployment['connection_id'] not in connections
+                or exact_deployment_count(key, wire) != 1):
+            continue
+        for credential in credentials_by_access[offering['provider_access_id']]:
+            if not credential['enabled'] or credential['kind'] != 'oauth':
+                continue
+            auth = credential['authorization']
+            if deployment['connection_id'] not in auth['connection_ids']:
+                continue
+            if any((grant['creator_id'], grant['model_id']) == key
+                   for grant in auth['models']):
+                continue
+            scoped = auth.get('codex_account_grants', {}).get(fingerprint, ())
+            if any((grant['creator_id'], grant['model_id'],
+                    grant['wire_model_id']) == (*key, wire) for grant in scoped):
+                continue
+            auth.setdefault('codex_account_grants', {}).setdefault(
+                fingerprint, []).append({
+                    'creator_id': key[0], 'model_id': key[1],
+                    'wire_model_id': wire,
+                })
+
+
 def _admit_codex_registration(candidate, current, boundary):
     from lib.model_routing.registration import prepare_registration_document
+    from lib.oauth.codex_baseline import baseline_codex_history
     from lib.oauth.codex_catalog import staged_codex_registration_evidence
     from lib.oauth.codex_history_runtime import apply_codex_history, has_complete_codex_history
 
     evidence = staged_codex_registration_evidence()
     if (evidence is None or evidence.boundary != boundary
-            or evidence.observed_revision != current.revision
-            or not has_complete_codex_history(current.document, evidence.account_fingerprint)):
+            or evidence.observed_revision != current.revision):
         return candidate
     admitted = prepare_registration_document(candidate, previous=current.document)
-    apply_codex_history(current.document, admitted, evidence)
+    # A first account-bound /models response is the owner's subscription
+    # connect signal. Any retained history, including complete=False from an
+    # explicit opt-out, wins over establishing another baseline.
+    if not current.document.get('codex_seen_history'):
+        baseline_codex_history(
+            admitted, account_fingerprint=evidence.account_fingerprint,
+            catalog_rows=[{'slug': wire} for wire in sorted(evidence.wires)],
+            preserve_complete=True)
+    if has_complete_codex_history(admitted, evidence.account_fingerprint):
+        apply_codex_history(current.document, admitted, evidence)
+        _default_grant_new_codex_supply(current.document, admitted, evidence)
     return admitted
 
 

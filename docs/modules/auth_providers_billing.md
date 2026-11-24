@@ -188,6 +188,21 @@ Candidate initialization skips only typed missing/invalid credential secrets and
 
 The native direct-stream relay follows the same steps without persisting a Turn: its server-minted request record owns billing idempotency while the shared `ExecutionSession` owns route disposal and the admission lease. Provider binding uses an execution `ContextVar`, so concurrent asyncio Tasks on one event-loop thread cannot see one another's request-scoped route group.
 
+Problem: a successful Codex login provisioned only the static plan table and
+woke a background catalog worker, so Settings and the provider model picker
+could read old supply before the worker's first poll. Decision: login
+completion and the explicit `GET /api/v4/oauth/status?provider=codex` request
+from opening Settings call
+`lib.oauth.codex_catalog.refresh_codex_subscription_catalog`, which settles an
+owner-bounded authenticated `/models` refresh through the ordinary admission
+CAS before the response. The existing refresher still owns later supply
+changes; no polling interval or tunable discovery gate is introduced. Ordinary
+all-provider status reads and Settings repolls keep their existing read path.
+Alternatives rejected: shortening the background poll, making every status
+repoll do upstream I/O, and making the browser own a second discovery timer.
+Specifications: `tests/oauth/test_codex_subscription_discovery.py` and
+`tests/frontend/test_settings_load_lifecycle.py`.
+
 Subscription OAuth follows a separate token lifecycle but converges on the same LLM transport. `provider_ready` requires an eligible OAuth route from the owner-scoped candidate compiler; catalog counts, token validity and live health remain separate facts. `lib/oauth/outbound.py` is the sole owner of upstream identity headers; control-plane and request routes must not copy those rules. Codex refresh tokens rejected with a terminal OAuth code are cleared atomically and not retried; the access token is kept only until its recorded expiry, and later requests require a fresh project sign-in. The browser accepts a relayed `oauth_callback` only from the loopback relay origin of a pending flow echoing its state nonce; `exchange_code` requires an exact state match, the manual-paste path (`manual: true`, implied by `callback_url`) being the sole state-fallback exception.
 Problem: the two OAuth status cards separately read, normalize and index the
 same owner routing aggregate. Decision: `managed_oauth_provider_statuses` shares

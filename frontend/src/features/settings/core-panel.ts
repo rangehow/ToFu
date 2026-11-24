@@ -17,7 +17,7 @@ import {isMessagingPlatform, openMessagingPlatform} from './messaging-platforms'
 import {notifyMcpSettingsVisibility} from './mcp-settings-reads';
 import { loadModelRoutingAuthority, refreshCommittedModelRouting, persistModelRoutingNow } from './model-routing-authority';
 import type { ModelRoutingAuthorityPorts, ModelRoutingModelRow } from './model-routing-authority';
-import {beginSettingsReadSession, currentSettingsReadSession} from './panel-read-session';
+import {beginSettingsReadSession, currentSettingsReadSession, type SettingsReadSession} from './panel-read-session';
 import {loadServerConfig, type CoreServerConfig} from './server-config-reader';
 import {renderSettingsDesktopCard, renderSettingsClientInfo} from './client-downloads';
 import { _i18nLang, t } from '../../i18n';
@@ -40,6 +40,7 @@ interface ProjectedModelEntry {
 }
 
 type CorePanelGlobals = Window & ModelRoutingAuthorityPorts & {
+  Api?: {oauth?: {status(options: {signal?: AbortSignal; query?: Record<string, unknown>}): Promise<unknown>}};
   config?: Record<string, unknown>;
   _featureFlags?: {
     trading_enabled?: boolean;
@@ -195,6 +196,20 @@ function switchSettingsTab(tabId: string): void {
   }
 }
 
+async function refreshCodexSubscriptionCatalog(session: SettingsReadSession): Promise<void> {
+  const bridge = globals();
+  try {
+    // The explicit Codex status read settles authenticated /models supply
+    // server-side; only then is the provider/model list authority read.
+    await bridge.Api?.oauth?.status({
+      signal: session.scope.signal,
+      query: {provider: 'codex'},
+    });
+  } catch (error) {
+    bridge.debugLog?.('[Settings] Codex subscription catalog refresh failed: ' + String(error), 'warning');
+  }
+}
+
 function refreshSubscriptionModelCatalog(session = currentSettingsReadSession()): Promise<CoreServerConfig | null> {
   const bridge = globals();
   return Promise.all([
@@ -297,7 +312,8 @@ function openSettings(): void {
   // Load the owner model-routing authority independently from miscellaneous
   // server settings.  The two reads may run together, but only v2 is allowed
   // to populate the provider/model editor.
-  const modelRoutingLoad = loadModelRoutingAuthority();
+  const modelRoutingLoad = refreshCodexSubscriptionCatalog(session).then(
+    () => loadModelRoutingAuthority());
   void loadServerConfig(session).then(async (cfg) => {
     await modelRoutingLoad;
     if (!session.isCurrent()) return;

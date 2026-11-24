@@ -141,6 +141,12 @@ def oauth_status():
     owner_user_id = request_principal().require_owner(
         context='OAuth status')
     owner_scope = str(owner_user_id)
+    provider = request.args.get('provider', '')
+    if provider == 'codex':
+        # Settings requests the Codex card explicitly. Complete its live
+        # supply before projecting the card, rather than waiting for a poll.
+        from lib.oauth.codex_catalog import refresh_codex_subscription_catalog
+        refresh_codex_subscription_catalog(owner_user_id=owner_user_id)
     try:
         from lib.oauth.manager import get_all_oauth_status, get_oauth_status
         from lib.oauth.token_store import token_snapshot
@@ -148,7 +154,6 @@ def oauth_status():
         # and the reset offer of this response.
         with token_snapshot():
             reconciled = _reconcile_oauth_throttled(owner_user_id)
-            provider = request.args.get('provider', '')
             if provider:
                 from lib.oauth.outbound import OAUTH_PROVIDERS
                 if provider not in OAUTH_PROVIDERS:

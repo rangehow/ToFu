@@ -766,6 +766,24 @@ def start_codex_catalog_refresher(*, force_initial: bool = False,
     return True
 
 
+def refresh_codex_subscription_catalog(*, owner_user_id: int,
+                                      tenant_id: str | None = None) -> dict:
+    """Settle one owner-initiated catalog discovery before its response.
+
+    Login completion and opening subscription settings call this instead of
+    waiting for the periodic worker's first poll. The worker still owns later
+    supply changes; its first pass starts from the already committed catalog.
+    """
+    from lib.model_routing import OwnerBoundary
+
+    boundary = OwnerBoundary.create(owner_user_id, tenant_id)
+    result = refresh_codex_model_catalog(force=True, boundary=boundary)
+    if result.get('skipped') != 'not_authenticated':
+        start_codex_catalog_refresher(owner_user_id=owner_user_id,
+                                     tenant_id=tenant_id)
+    return result
+
+
 def forget_pending_codex_catalog() -> None:
     """Forget unadmitted rows after an explicit logout (not transient loss)."""
     global _pending_catalog
@@ -823,5 +841,6 @@ __all__ = [
     'start_codex_catalog_refresher',
     'stop_codex_catalog_refresher',
     'forget_pending_codex_catalog',
+    'refresh_codex_subscription_catalog',
     'trigger_codex_catalog_refresh',
 ]

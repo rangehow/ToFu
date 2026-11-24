@@ -459,9 +459,12 @@ in-process shim?
   The binding costs nothing measurable against platform round trips.
 - Deployment: adapters run in the execution host (`scheduled_jobs`,
   `lib/server/server_background_services.py`), started and reconciled by the
-  scheduler tick, while account commands arrive in the API host; Node exists
-  only where the 大象 skill provides it (`PinnedHelperSource`); the export
-  ships no `channel.*` entries.
+  scheduler tick. A queued channel item enqueued in the API host or an execution
+  shard wakes that host immediately with the `channel_outbox_wake` owner control
+  (`contracts/command_control_v1.json`); the maintenance tick remains lifecycle
+  reconciliation, not the reply's first forwarding opportunity. Account commands
+  arrive in the API host; Node exists only where the 大象 skill provides it
+  (`PinnedHelperSource`); the export ships no `channel.*` entries.
 - Lifecycle owners: the 大象 bridge and the MCP stdio clients already follow
   `docs/DEFENSIVE_PATTERNS.md` (spawn helpers from the loaded source, dispose
   to quiescence, observe worker exit separately from completion).

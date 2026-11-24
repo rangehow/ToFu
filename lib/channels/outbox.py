@@ -23,10 +23,11 @@ with its own state (channel protocol P4/P5).
 
 Entry points: ``enqueue``, ``approve``, ``discard``, ``execute``,
 ``confirm_echo``, ``sent_message``, ``record_robot_texts``, ``record_robot_posted``, ``robot_echo``,
-``register_executor``/``kick``. The sender port is the
+``register_executor``/``kick``/``wake_local_executors``. The sender port is the
 running adapter of the item's channel (``send``, ``history_since``); each
-adapter executes only its own channel's items. This module performs no I/O of
-its own besides the store.
+adapter executes only its own channel's items. This module performs no durable
+I/O of its own besides the store; a split-process wake hint goes through the
+private execution control, never through a second durable state machine.
 """
 from __future__ import annotations
 
@@ -102,16 +103,43 @@ def register_executor(owner: int, wake: Callable[[], None] | None, *, channel: s
             _EXECUTORS[(int(owner), channel)] = wake
 
 
-def kick(owner: int, channel: str | None = None) -> None:
-    """Wake this process's executor of ``channel`` (every channel when None).
-
-    Other processes pick work up on their tick.
-    """
+def wake_local_executors(owner: int, channel: str | None = None) -> bool:
+    """Wake this process's executor of ``channel`` (every channel when None)."""
     with _EXECUTORS_GUARD:
         wakes = [wake for (key_owner, key_channel), wake in _EXECUTORS.items()
                  if key_owner == int(owner) and channel in (None, key_channel)]
     for wake in wakes:
         wake()
+    return bool(wakes)
+
+
+def _hosts_channel_executors() -> bool:
+    """Whether this process owns the scheduled channel adapter sessions."""
+    from lib.process_roles import CAPABILITY_SCHEDULED_JOBS, process_role_has
+    from runtime_guards import load_deployment_configuration
+    return process_role_has(load_deployment_configuration().process_role,
+                            CAPABILITY_SCHEDULED_JOBS)
+
+
+def _wake_resident_executors(owner: int) -> None:
+    """Wake the resident scheduled-jobs owner after a committed enqueue."""
+    project = os.environ.get('TOFU_PROJECT_PATH')
+    if not project:
+        return
+    from lib.tasks_pkg.command_control_runtime import wake_resident_channel_outbox
+    wake_resident_channel_outbox(project, int(owner))
+
+
+def kick(owner: int, channel: str | None = None) -> None:
+    """Wake local executors and the resident owner when processes are split."""
+    wake_local_executors(int(owner), channel)
+    try:
+        if _hosts_channel_executors():
+            return
+        _wake_resident_executors(int(owner))
+    except Exception:
+        logger.debug('[Channels] resident channel executor wake unavailable owner=%s',
+                     owner, exc_info=True)
 
 
 def _admission(store: ChannelStore, key: ThreadKey, account: dict[str, Any], *, authority: str,
@@ -1548,4 +1576,4 @@ def execute(owner: int, sender: OutboxSender, *, channel: str,
 
 __all__ = ['DEFERRED_SEND_CODES', 'DEFINITE_SEND_FAILURES', 'OutboxSender', 'ROBOT_ECHO', 'approve', 'confirm_echo',
            'discard', 'enqueue', 'execute', 'kick', 'part_marker', 'record_robot_posted', 'record_robot_texts',
-           'register_executor', 'robot_echo', 'split_marker']
+           'register_executor', 'robot_echo', 'split_marker', 'wake_local_executors']

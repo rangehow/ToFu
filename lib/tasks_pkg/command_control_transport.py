@@ -117,6 +117,8 @@ def _valid_result(method, result):
         return isinstance(result, dict) and set(result) == {'scheduled'} and type(result['scheduled']) is bool
     if method == 'device_policy_reconcile':
         return isinstance(result, dict) and set(result) == {'applied'} and type(result['applied']) is bool
+    if method == 'channel_outbox_wake':
+        return isinstance(result, dict) and set(result) == {'woken'} and type(result['woken']) is bool
     if method in OWNER_METHODS:
         return (isinstance(result, dict) and set(result) == {'swarms', 'backgroundCommands'}
                 and all(isinstance(rows, list) and all(isinstance(row, dict) for row in rows)

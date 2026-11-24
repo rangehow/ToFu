@@ -6962,5 +6962,13 @@
   "wu.gateTitle": "Проверьте структуру, чтобы начать (можно оставить замечания)",
   "wu.pageN": "Страница {n}",
   "wu.sceneEdit": "Изменить",
-  "wu.sceneRegen": "Отрисовать заново"
+  "wu.sceneRegen": "Отрисовать заново",
+  "settings.subscriptionUsageHeading": "Использование (локальная запись)",
+  "settings.subscriptionUsageEquivalent": "Эквивалент по ценам API",
+  "settings.subscriptionUsageTokens": "Токены",
+  "settings.subscriptionUsageRequests": "Запросы",
+  "settings.subscriptionUsageNote": "Стоимость токенов по публичным ценам API — не счёт провайдера.",
+  "settings.subscriptionUsageChart": "Эквивалент в USD за последние {n} дней",
+  "settings.subscriptionUsageDay": "{date}: {cost} · {tokens} токенов",
+  "settings.subscriptionUsageTile": "≈{cost} · {tokens} токенов"
 }

@@ -47,6 +47,7 @@ def test_control_round_trip_checks_incarnation_owner_and_exact_call():
     {'method': 'retained_source_fingerprint', 'taskId': '', 'params': {'path': '/not-allowed'}},
     {'method': 'background_activity'},  # An owner method names no task.
     {'method': 'background_activity', 'taskId': '', 'params': {'agent_id': 'a'}},
+    {'method': 'channel_outbox_wake'},
     {'method': 'task_view', 'params': {'agent_id': 'a'}}, {'method': 'task_abort', 'taskId': ''},
     {'method': 'guidance_answer'}, {'method': 'guidance_answer', 'params': {'response': ' '}},
     {'method': 'guidance_answer', 'params': {'response': 3}},
@@ -143,6 +144,10 @@ def test_listener_shutdown_joins_entered_callback_and_closes_admission():
     # An MCP reconcile is queued or refused; never absent, never an activity view.
     ('mcp_reconcile', '', None), ('mcp_reconcile', '', {'scheduled': 'yes'}),
     ('mcp_reconcile', '', {'swarms': [], 'backgroundCommands': []}),
+    # A channel wake is a typed owner result, never null or an activity view.
+    ('channel_outbox_wake', '', None), ('channel_outbox_wake', '', {}),
+    ('channel_outbox_wake', '', {'woken': 'yes'}),
+    ('channel_outbox_wake', '', {'woken': True, 'applied': True}),
 ])
 def test_remote_response_requires_the_requested_operation_result(method, task_id, result):
     from lib.tasks_pkg.command_control_transport import CommandControlServer, call, CommandControlUnavailable
@@ -158,6 +163,31 @@ def test_remote_response_requires_the_requested_operation_result(method, task_id
         finally:
             await server.close()
     asyncio.run(run())
+
+
+def test_channel_outbox_wake_wakes_the_resident_owner(monkeypatch):
+    from lib.tasks_pkg import command_controls
+    from lib.tasks_pkg.command_control_transport import CommandControlServer, call
+    wakes = []
+
+    def wake(owner):
+        wakes.append(owner)
+        return True
+
+    monkeypatch.setattr('lib.channels.outbox.wake_local_executors', wake)
+
+    async def run():
+        server = CommandControlServer('incarnation', command_controls.apply_command_control)
+        endpoint = await server.start()
+        try:
+            result = await asyncio.to_thread(call, endpoint, 'channel_outbox_wake', '',
+                                             user_id=41, params={})
+            assert result == {'woken': True}
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+    assert wakes == [41]
 
 
 def test_swarm_controls_and_owner_view_round_trip_exact_arguments():

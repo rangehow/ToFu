@@ -45,6 +45,16 @@ def _error(error):
     raise error
 
 
+def _plan_provider_ids(boundary):
+    """Committed provider ids that name a coding-plan (subscription) template."""
+    from lib.provider.provider_template_recipes import load_provider_templates
+    plan_keys = {row['key'] for row in load_provider_templates()
+                 if row.get('category') == 'subscription'}
+    providers = ModelRoutingRepository().get(boundary).document.get('providers') or []
+    return sorted({row['provider_id'] for row in providers
+                   if isinstance(row, dict) and row.get('provider_id') in plan_keys})
+
+
 def register_accounts(blueprint):
     @blueprint.route('/api/v1/oauth/accounts', methods=['GET'])
     @require_scope('admin')
@@ -65,6 +75,24 @@ def register_accounts(blueprint):
             inventory['usage'] = {'source': 'local_record', 'provider': 'codex',
                                   'status': 'unavailable'}
         return api_ok(inventory)
+
+    @blueprint.route('/api/v1/oauth/usage', methods=['GET'])
+    @require_scope('admin')
+    @api_meta(summary='Local subscription usage record per login', tags=['capabilities'], scope='admin')
+    def oauth_subscription_usage():
+        if request.args:
+            return api_bad_request('Unexpected usage parameters')
+        boundary = _identity()
+        try:
+            from lib.oauth.account_usage import load_subscription_usage
+
+            usage = load_subscription_usage(
+                boundary.owner_user_id,
+                plan_provider_ids=_plan_provider_ids(boundary))
+        except (StorageError, RuntimeError, ModelRoutingError) as error:  # local analytics must not hide account management
+            logger.warning('[OAuth] local subscription usage unavailable: %s', error)
+            usage = {'source': 'local_record', 'status': 'unavailable'}
+        return api_ok(usage)
 
     @blueprint.route('/api/v1/oauth/accounts/commands', methods=['POST'])
     @require_scope('admin')

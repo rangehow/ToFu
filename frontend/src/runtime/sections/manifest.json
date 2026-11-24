@@ -959,6 +959,12 @@
      ]
     },
     {
+     "source": "frontend/src/features/settings/subscription-usage.ts",
+     "bindings": [
+      "subscriptionUsage"
+     ]
+    },
+    {
      "source": "frontend/src/features/settings/model-routing-authority.ts",
      "bindings": [
       "runModelRoutingMutation"

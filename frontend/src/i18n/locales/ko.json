@@ -6962,5 +6962,13 @@
   "wu.gateTitle": "개요를 검토한 후 생성 시작(수정 의견 제출 가능)",
   "wu.pageN": "{n}페이지",
   "wu.sceneEdit": "편집",
-  "wu.sceneRegen": "다시 렌더링"
+  "wu.sceneRegen": "다시 렌더링",
+  "settings.subscriptionUsageHeading": "사용량(로컬 기록)",
+  "settings.subscriptionUsageEquivalent": "API 가격 환산액",
+  "settings.subscriptionUsageTokens": "토큰",
+  "settings.subscriptionUsageRequests": "요청",
+  "settings.subscriptionUsageNote": "공개 API 가격으로 환산한 토큰 가치이며, 공급자 청구가 아닙니다.",
+  "settings.subscriptionUsageChart": "최근 {n}일 환산액(USD)",
+  "settings.subscriptionUsageDay": "{date}: {cost} · {tokens} 토큰",
+  "settings.subscriptionUsageTile": "≈{cost} · {tokens} 토큰"
 }

@@ -6962,5 +6962,13 @@
   "settings.oauthAccountUsage": "{requests} requests · {tokens} tokens",
   "settings.oauthAccountUsageCost": "{requests} requests · {tokens} tokens · ${cost}",
   "settings.oauthAccountLastUsed": "Last used {time}",
-  "settings.oauthAccountUnknownUsage": "Unknown account: {requests} requests · {tokens} tokens"
+  "settings.oauthAccountUnknownUsage": "Unknown account: {requests} requests · {tokens} tokens",
+  "settings.subscriptionUsageHeading": "Usage (local record)",
+  "settings.subscriptionUsageEquivalent": "API-price equivalent",
+  "settings.subscriptionUsageTokens": "Tokens",
+  "settings.subscriptionUsageRequests": "Requests",
+  "settings.subscriptionUsageNote": "Token value at public API prices — not provider billing.",
+  "settings.subscriptionUsageChart": "Equivalent USD, last {n} days",
+  "settings.subscriptionUsageDay": "{date}: {cost} · {tokens} tokens",
+  "settings.subscriptionUsageTile": "≈{cost} · {tokens} tokens"
 }

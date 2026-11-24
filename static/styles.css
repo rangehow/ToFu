@@ -533,6 +533,9 @@
 /* Evidence is a footnote to the tasks, never the first thing read. */
 .coordinator-progress-evidence-scope { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); padding-block-start: var(--space-2); border-top: 1px solid var(--border); color: var(--text-tertiary); font-size: var(--font-size-xs); overflow-wrap: anywhere; }
 .coordinator-progress-evidence-scope code { align-self: flex-start; max-width: 100%; padding: 0 var(--space-1); border-radius: var(--radius); background: var(--bg-tertiary); color: var(--text-tertiary); font-variant-numeric: tabular-nums; overflow-x: auto; }
+.coordinator-progress-live-receipt-fact { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); min-width: 0; max-width: 100%; }
+.coordinator-progress-evidence-details { min-width: 0; max-width: 100%; font-size: var(--font-size-xs); }
+.coordinator-progress-evidence-details > code { display: block; max-width: 100%; padding: 0 var(--space-1); border-radius: var(--radius); background: var(--bg-tertiary); color: var(--text-tertiary); font-variant-numeric: tabular-nums; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: auto; }
 .coordinator-progress-task { position: relative; display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-1) var(--space-2); border-radius: var(--radius); min-width: 0; font-size: var(--font-size-md); line-height: var(--leading-title); }
 /* One first-line box tall, so the glyph centers on the title's first line. */
 .coordinator-progress-glyph { flex: none; display: inline-flex; align-items: center; height: calc(var(--font-size-md) * var(--leading-title)); color: var(--text-tertiary); }

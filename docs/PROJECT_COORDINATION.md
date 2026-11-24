@@ -2421,16 +2421,25 @@ are rechecked after hydration; a concurrent change returns unknown empty evidenc
 request, Stop, authorization, review or delivery authority.
 
 The card reuses the existing translated assignment, bounded-view and execution
-labels. Its visible code fields retain exact `scope`, `coverage`, request/source
-identity and each linked assignment's phase; these are protocol values, not
-translated title matches. Missing assignment data is stated once on the card's
-coverage line with the shared unavailable label; a per-task line exists only
+labels. Exact `scope`, `coverage`, request/source identity and each linked
+assignment's phase remain protocol values in collapsed diagnostic disclosures,
+never inline progress copy or translated title matches. A readable request with
+no linked receipts means coverage is unknown: the coverage line states
+observed-work-only, not "execution progress unavailable"; only an unread
+request may claim assignment data is missing. A per-task line exists only
 when the observed receipts give it contrast, marking every task they do not
-name. A board with no receipt at all draws no per-task line, so its absence is
-never repeated per task. Authored board status remains separate. An ended receipt uses the conservative
+name with the worker-conversation label. A board with no receipt at all draws
+no per-task line, so its absence is never repeated per task. Authored board
+status remains separate. An ended receipt uses the conservative
 unknown display label while retaining its exact `phase=ended` field, never an
 outcome-completed label. This source-only presentation requires no pending locale
 additions or translation fallback to pass committed generator validation.
+
+Problem: a missing task-to-assignment link is unknown coverage, not unavailable
+execution progress; an inline protocol dump made that distinction invisible.
+Decision: keep the authored board as the visible progress view and exact audit
+identities behind closed, standard disclosures. Rejected: retroactive title
+matching, backfilling dispatch requests, or another coverage index.
 
 Problem: a model-authored board alone cannot prove current Worker activity.
 Decision: preserve latest-request evidence and add a separately identified positive

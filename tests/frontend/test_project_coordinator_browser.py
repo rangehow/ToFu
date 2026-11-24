@@ -1260,6 +1260,9 @@ def test_board_positive_receipt_is_separate_from_manual_progress(page, monkeypat
     board = page.locator('#presenceStrip .coordinator-progress')
     board.locator('summary.coordinator-progress-head').click()
     receipt = board.locator('[data-assignment-id="synthetic-assignment"]')
+    details = board.locator('details.coordinator-progress-evidence-details')
+    expect(details.first.locator('code')).to_be_hidden()
+    details.evaluate_all('(nodes) => nodes.forEach(node => { node.open = true; })')
     expect(receipt).to_contain_text('Showing recorded assignments. Completion is not delivery. · Running')
     expect(receipt).to_contain_text('"assignmentId":"synthetic-assignment"')
     expect(receipt).to_contain_text('"requestId":"synthetic-request"')
@@ -1269,11 +1272,12 @@ def test_board_positive_receipt_is_separate_from_manual_progress(page, monkeypat
     expect(older_receipt).to_contain_text('"phase":"unknown"')
     rows = board.locator('.coordinator-progress-task')
     expect(rows.nth(0).locator('[data-assignment-id]')).to_have_count(2)
-    expect(rows.nth(1)).to_contain_text('Execution progress unavailable')
+    expect(rows.nth(1)).to_contain_text('Worker conversation unavailable')
     expect(rows.nth(1).locator('[data-assignment-id]')).to_have_count(0)
     expect(board.locator('.coordinator-progress-evidence-scope')).to_contain_text('Some records or links are outside this bounded view.')
     expect(board.locator('.coordinator-progress-evidence-scope')).to_contain_text('"coverage":"unknown"')
     expect(board.locator('.coordinator-progress-evidence-scope')).to_contain_text('"sourceTurnId":"synthetic-source"')
+    details.evaluate_all('(nodes) => nodes.forEach(node => { node.open = false; })')
     for width in (1440, 390):
         page.set_viewport_size({'width': width, 'height': 960})
         if width < 600:

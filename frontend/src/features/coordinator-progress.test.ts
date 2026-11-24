@@ -270,8 +270,13 @@ it('distinguishes exact positive receipts from authored progress without claimin
       assignmentId: 'assignment-b', phase }));
     expect(card.el.querySelector('.coordinator-progress-evidence-scope')?.textContent).toContain('"coverage":"unknown"');
     expect(card.el.querySelector('.coordinator-progress-evidence-scope')?.textContent).toContain('"requestId":"request-b"');
+    const details = card.el.querySelectorAll<HTMLDetailsElement>('.coordinator-progress-evidence-details');
+    expect(details).toHaveLength(2);
+    expect([...details].every(detail => !detail.open)).toBe(true);
+    expect(card.el.querySelector('.coordinator-progress-evidence-scope > details > code')?.textContent)
+      .toContain('"requestId":"request-b"');
     expect(rows[0].getAttribute('data-status')).toBe('in_progress');
-    expect(rows[1].textContent).toContain('projectCoordination.graph.progressUnknown');
+    expect(rows[1].textContent).toContain('projectCoordination.graph.missingConversation');
     expect(rows[1].querySelector('[data-assignment-id]')).toBeNull();
     expect(card.el.textContent).not.toMatch(/no owner|unowned/i);
   }
@@ -315,7 +320,7 @@ it('shows two exact request receipts for one task without counting them or repla
   expect(card.el.querySelector('.coordinator-progress-tally')?.textContent).toBe('coordinatorProgress.sidebar.pending:{"count":2}');
   expect(rows[0].querySelector('.coordinator-progress-task-count')).toBeNull();
   expect(rows[1].querySelector('[data-assignment-id]')).toBeNull();
-  expect(rows[1].textContent).toContain('projectCoordination.graph.progressUnknown');
+  expect(rows[1].textContent).toContain('projectCoordination.graph.missingConversation');
   expect(card.el.textContent).not.toMatch(/no owner|unowned/i);
   const workerButtons = rows[0].querySelectorAll<HTMLButtonElement>('.coordinator-progress-live-receipt button');
   workerButtons[0].click(); workerButtons[1].click();
@@ -344,8 +349,8 @@ it('states unavailable assignment data once when the board observed no receipts 
   expect(card.el.querySelectorAll('.coordinator-progress-live-receipt')).toHaveLength(0);
   expect(card.el.textContent).not.toContain('projectCoordination.graph.progressUnknown');
   const coverage = card.el.querySelector('.coordinator-progress-evidence-scope');
-  expect(coverage?.textContent).toContain('projectCoordination.graph.assignmentsUnavailable');
-  expect(coverage?.textContent).toContain('"requestId":null');
+  expect(coverage?.textContent).toBe('projectCoordination.graph.assignmentsUnavailable');
+  expect(coverage?.querySelector('details, code')).toBeNull();
   expect([...card.el.querySelectorAll('.coordinator-progress-task')].map(row => row.getAttribute('data-status')))
     .toEqual(['in_progress', 'waiting']);
   card.render({ kind: 'board', board: current, taskKeys: [KEY_A, KEY_B] }, actions());
@@ -360,9 +365,15 @@ it('does not claim assignment data is unavailable when the request itself was re
     scope: 'latest_request', coverage: 'unknown', requestId: 'request-b', sourceTurnId: 'turn-b', rows: [],
   } }, actions());
   const coverage = card.el.querySelector('.coordinator-progress-evidence-scope');
-  expect(coverage?.textContent).toContain('projectCoordination.graph.progressUnknown');
+  expect(coverage?.textContent).toContain('projectCoordination.graph.workCoverage');
+  expect(card.el.textContent).not.toContain('projectCoordination.graph.progressUnknown');
   expect(coverage?.textContent).not.toContain('projectCoordination.graph.assignmentsUnavailable');
-  expect(coverage?.textContent).toContain('"requestId":"request-b"');
+  const details = coverage?.querySelector<HTMLDetailsElement>('details.coordinator-progress-evidence-details');
+  expect(details?.open).toBe(false);
+  expect(details?.querySelector('summary')?.textContent).toBe('projectCoordination.graph.details');
+  expect(details?.querySelector('code')?.textContent).toContain('"requestId":"request-b"');
+  expect([...coverage!.childNodes].filter(node => node.nodeType === 3).map(node => node.textContent).join(''))
+    .not.toContain('"requestId"');
 });
 
 it('never links either request by task title or by a missing task key', () => {
@@ -380,6 +391,6 @@ it('never links either request by task title or by a missing task key', () => {
     expect(card.el.querySelector('[data-assignment-id]')).toBeNull();
     expect(card.el.querySelector('.coordinator-progress-task-title')?.textContent).toBe(KEY_A);
     if (taskKeys?.length) expect(card.el.querySelector('.coordinator-progress-live-receipt')?.textContent)
-      .toBe('projectCoordination.graph.progressUnknown');
+      .toBe('projectCoordination.graph.missingConversation');
   }
 });

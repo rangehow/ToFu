@@ -270,6 +270,7 @@ __pycache__/
 !/scripts/gen_channels_contract.py
 !/scripts/gen_world_art.py
 !/scripts/gen_execution_account_frontier.py
+!/scripts/gen_oauth_usage.py
 !/scripts/gen_worker_control.py
 !/scripts/gen_native_token_count_abi.py
 !/scripts/gen_native_usage_aggregate.py

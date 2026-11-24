@@ -6978,6 +6978,14 @@
     "devicesPage.wizard.notesTitle": "a2392c84673e552f",
     "welcome.installBrowserTitle": "b82ba72ac2b1b062",
     "welcome.installBrowserBody": "dd2fa9647a060014",
-    "welcome.installBrowserAction": "a3682382e5f4cbe6"
+    "welcome.installBrowserAction": "a3682382e5f4cbe6",
+    "settings.subscriptionUsageHeading": "798bd4a7bacda3cb",
+    "settings.subscriptionUsageEquivalent": "f55d1cffa1ee87ee",
+    "settings.subscriptionUsageTokens": "256e19a2dc12bc90",
+    "settings.subscriptionUsageRequests": "ac9f14d7034fa6d8",
+    "settings.subscriptionUsageNote": "ac098d7b48c37854",
+    "settings.subscriptionUsageChart": "0cc41c16c920c78e",
+    "settings.subscriptionUsageDay": "1e584799a93a2b73",
+    "settings.subscriptionUsageTile": "24870629d5327549"
   }
 }

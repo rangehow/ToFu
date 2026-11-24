@@ -6961,5 +6961,13 @@
   "wu.gateTitle": "アウトラインを確認して生成を開始（フィードバックも可）",
   "wu.pageN": "{n}ページ",
   "wu.sceneEdit": "編集",
-  "wu.sceneRegen": "再レンダリング"
+  "wu.sceneRegen": "再レンダリング",
+  "settings.subscriptionUsageHeading": "使用量（ローカル記録）",
+  "settings.subscriptionUsageEquivalent": "API価格換算額",
+  "settings.subscriptionUsageTokens": "Tokens",
+  "settings.subscriptionUsageRequests": "リクエスト",
+  "settings.subscriptionUsageNote": "公開API価格で換算したトークン価値であり、プロバイダーの請求ではありません。",
+  "settings.subscriptionUsageChart": "直近 {n} 日間の換算額（USD）",
+  "settings.subscriptionUsageDay": "{date}：{cost} · {tokens} tokens",
+  "settings.subscriptionUsageTile": "≈{cost} · {tokens} tokens"
 }

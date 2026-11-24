@@ -1,4 +1,5 @@
 """The served subscription directory reveals only the selected provider's detail."""
+from datetime import date
 from urllib.parse import urlparse
 
 import pytest
@@ -37,6 +38,16 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
                 {'account_id': 'work', 'alias': 'Work', 'status': 'authorized'},
                 {'account_id': 'personal', 'alias': 'Personal', 'status': 'needs_reauth'},
             ]})
+        if parsed.path == '/api/v4/oauth/usage':
+            day = {'requests': 3, 'tokens': 1_234_567, 'costUsd': 12.34}
+            login = {'requests': 3, 'tokens': 1_234_567, 'costUsd': 12.34, 'pricedRequests': 3,
+                     'firstUsedAtMs': 1_762_000_000_000, 'lastUsedAtMs': 1_764_000_000_000,
+                     'days': {date.today().isoformat(): day}}
+            return success(route, {'source': 'local_record',
+                                   'providers': {'claude': login, 'codex': login},
+                                   'plans': {'bailian_coding_plan': login},
+                                   'window': {'fromMs': 1_762_000_000_000, 'toMs': 1_764_000_000_000},
+                                   'conversationsScanned': 2, 'truncated': False})
         if parsed.path == '/api/v4/oauth/antigravity':
             return success(route, {'state': 'missing_cli'})
         if parsed.path == '/api/v4/providers/catpaw/local-import':
@@ -72,7 +83,9 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
         expect(overview.get_by_role('button', name='Antigravity')).to_contain_text('CLI not installed')
         expect(overview.get_by_role('button', name='Kimi Code')).to_contain_text('3')
         expect(overview.get_by_role('button', name='Claude')).to_be_visible()
+        expect(overview.get_by_role('button', name='Claude')).to_contain_text('$12.34')
         expect(plan).to_be_visible()
+        expect(plan).to_contain_text('$12.34')
         expect(overview.get_by_role('button', name='Pay as you go')).to_have_count(0)
         expect(overview).not_to_contain_text('work@example.test')
         expect(detail).to_be_hidden()
@@ -87,6 +100,8 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
         expect(detail.get_by_text('work@example.test')).to_be_visible()
         expect(detail.get_by_text('80%', exact=False)).to_be_visible()
         expect(detail.get_by_text('Personal', exact=True)).to_be_visible()
+        expect(detail.locator('#oauthCodexCard').get_by_text('Usage (local record)')).to_be_visible()
+        assert detail.locator('#oauthCodexCard svg.oauth-usage-chart rect').count() == 14
         expect(detail.get_by_role('heading', name='Claude')).to_have_count(0)
         expect(overview).to_be_hidden()
         assert inventory_reads == ['GET']

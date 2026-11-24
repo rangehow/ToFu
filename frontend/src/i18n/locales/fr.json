@@ -6961,5 +6961,13 @@
   "wu.gateTitle": "Validez le plan pour lancer la génération (modifications possibles)",
   "wu.pageN": "Page {n}",
   "wu.sceneEdit": "Modifier",
-  "wu.sceneRegen": "Refaire le rendu"
+  "wu.sceneRegen": "Refaire le rendu",
+  "settings.subscriptionUsageHeading": "Utilisation (registre local)",
+  "settings.subscriptionUsageEquivalent": "Équivalent prix API",
+  "settings.subscriptionUsageTokens": "Tokens",
+  "settings.subscriptionUsageRequests": "Requêtes",
+  "settings.subscriptionUsageNote": "Valeur des tokens aux prix publics des API — pas une facturation du fournisseur.",
+  "settings.subscriptionUsageChart": "Équivalent USD, {n} derniers jours",
+  "settings.subscriptionUsageDay": "{date} : {cost} · {tokens} tokens",
+  "settings.subscriptionUsageTile": "≈{cost} · {tokens} tokens"
 }

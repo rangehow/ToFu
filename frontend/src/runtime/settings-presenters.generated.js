@@ -11,6 +11,7 @@ import { renderCodexSharedLogin } from '../features/settings/codex-shared-login'
 import { catpawSettings } from '../features/settings/catpaw-settings';
 import { kimiCodeLogin } from '../features/settings/kimi-code-login';
 import { subscriptionPlans } from '../features/settings/subscription-plans';
+import { subscriptionUsage } from '../features/settings/subscription-usage';
 import { runModelRoutingMutation } from '../features/settings/model-routing-authority';
 import { createProviderMutations } from '../features/settings/provider-mutations';
 import { createProviderKeyEditor } from '../features/settings/provider-key-editor';
@@ -4464,7 +4465,10 @@ function _loadOAuthStatus(fromRepoll) {
     _autoConfigureOAuthProvider('codex', result, view);
   });
   var feedback = document.getElementById('oauthStatusFeedback');
-  if (!fromRepoll) subscriptionPlans.refresh(_planPorts());
+  if (!fromRepoll) {
+    subscriptionPlans.refresh(_planPorts());
+    subscriptionUsage.refresh();
+  }
   return view.loadStatus({
     read: function(options) { return Api.oauth.status(options); },
     loading: function() {

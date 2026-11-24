@@ -47,6 +47,9 @@
     },
     {
       "path": "15-subscription-navigation.css"
+    },
+    {
+      "path": "16-subscription-usage.css"
     }
   ],
   "sourceEntry": "settings.generated.css",

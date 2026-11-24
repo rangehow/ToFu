@@ -45,6 +45,13 @@
   close; committed routing refreshes preserve current drafts and credentials.
   `codex-shared-login.ts` captures separate commit and presentation callbacks.
   Device observation is per provider; a card retires only its own.
+- `subscription-usage.ts` owns the local usage record presentation: one
+  `/api/v4/oauth/usage` read per opening paints tile summaries and per-login
+  detail blocks (public-price equivalent, 14-day chart). It reads only the
+  projection, never credentials; container observers re-paint retained
+  summaries when the directory or plan presenters rebuild their lists.
+  Start with `subscription-usage.test.ts`, then
+  `tests/frontend/test_settings_subscription_directory_browser.py`.
 - `subscription-navigation.ts` owns the brand directory, focus and selection;
   `oauth-accounts.ts` mounts the revisioned inventory only in ChatGPT detail.
   The directory reads rendered badges, never provider credentials or endpoints.

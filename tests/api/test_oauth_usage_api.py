@@ -1,0 +1,106 @@
+"""Public v4 subscription usage projection: local record, owner-scoped."""
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+pytestmark = pytest.mark.unit
+
+
+def _app(monkeypatch):
+    from quart import g, request
+    from lib.api_keys import local_admin_context
+    from lib.api_v4 import attach_v4_envelope, copy_blueprint_to_v4
+    from lib.app.app_factory import create_base_app
+    from lib.http_transport.error_handlers import register_http_error_handlers
+    from lib.identity import PrincipalContext
+    from routes.api_v1.oauth import api_v1_oauth_bp
+    from routes.api_v1 import oauth_accounts
+
+    app = create_base_app(__name__, {'TESTING': True})
+    register_http_error_handlers(app)
+    app.register_blueprint(attach_v4_envelope(copy_blueprint_to_v4(api_v1_oauth_bp, name='oauth_usage_test_v4')))
+
+    @app.before_request
+    async def identity_fixture():
+        if request.headers.get('X-Fixture-Anonymous'):
+            return
+        g.auth_ctx = local_admin_context()
+        g.principal_context = PrincipalContext.user(subject_id='usage-fixture', owner_user_id=31,
+                                                    tenant_id='usage-api-fixture')
+
+    return app, oauth_accounts
+
+
+def test_usage_requires_admin_and_exact_parameters(monkeypatch):
+    app, _ = _app(monkeypatch)
+
+    async def exercise():
+        client = app.test_client()
+        assert (await client.get('/api/v4/oauth/usage', headers={'X-Fixture-Anonymous': '1'})).status_code == 401
+        assert (await client.get('/api/v4/oauth/usage?provider=codex')).status_code == 400
+
+    asyncio.run(exercise())
+
+
+def test_usage_reports_unavailable_when_storage_cannot_be_read(monkeypatch):
+    app, _ = _app(monkeypatch)
+
+    async def exercise():
+        client = app.test_client()
+        resp = await client.get('/api/v4/oauth/usage')
+        assert resp.status_code == 200
+        assert (await resp.get_json())['data'] == {'source': 'local_record', 'status': 'unavailable'}
+
+    asyncio.run(exercise())
+
+
+def test_usage_projects_logins_and_configured_plans(monkeypatch):
+    from lib.oauth import account_usage
+    from lib.provider import provider_template_recipes
+
+    app, oauth_accounts = _app(monkeypatch)
+    monkeypatch.setattr(oauth_accounts, 'ModelRoutingRepository', lambda: SimpleNamespace(
+        get=lambda boundary: SimpleNamespace(document={'providers': [
+            {'provider_id': 'glm-coding-plan'}, {'provider_id': 'ordinary-api-key'}]})))
+    monkeypatch.setattr(provider_template_recipes, 'load_provider_templates', lambda: [
+        {'key': 'glm-coding-plan', 'category': 'subscription'},
+        {'key': 'ordinary-api-key', 'category': 'relay'},
+        {'key': 'absent-plan', 'category': 'subscription'},
+    ])
+    captured = {}
+    summary = {'source': 'local_record',
+               'providers': {'claude': {'requests': 2, 'tokens': 30, 'costUsd': 0.5,
+                                        'pricedRequests': 2, 'firstUsedAtMs': 1, 'lastUsedAtMs': 2,
+                                        'days': {'1970-01-01': {'requests': 2, 'tokens': 30, 'costUsd': 0.5}}}},
+               'plans': {'glm-coding-plan': {'requests': 1, 'tokens': 15, 'costUsd': 0.1,
+                                             'pricedRequests': 1, 'firstUsedAtMs': 1, 'lastUsedAtMs': 1,
+                                             'days': {}}},
+               'window': {'fromMs': 1, 'toMs': 2}, 'conversationsScanned': 1, 'truncated': False}
+
+    def fake_load(owner_user_id, *, plan_provider_ids=(), **kwargs):
+        captured['owner'] = owner_user_id
+        captured['plans'] = list(plan_provider_ids)
+        return summary
+
+    monkeypatch.setattr(account_usage, 'load_subscription_usage', fake_load)
+
+    async def exercise():
+        client = app.test_client()
+        resp = await client.get('/api/v4/oauth/usage')
+        assert resp.status_code == 200
+        assert (await resp.get_json())['data'] == summary
+
+    asyncio.run(exercise())
+    assert captured == {'owner': 31, 'plans': ['glm-coding-plan']}
+
+
+def test_generated_client_matches_the_contract():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run([sys.executable, str(root / 'scripts/gen_oauth_usage.py'), '--check'],
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr

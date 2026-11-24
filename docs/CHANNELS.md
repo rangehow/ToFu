@@ -312,7 +312,16 @@ provider message ID
 and client UUID for echo suppression and recall. Messages are sent as markdown
 (大象 quote replies through `reply_message`; GitHub has no quote replies, so
 `reply_to` is refused there). Each running adapter registers one executor per
-(owner, channel) and executes only its own channel's items. A send that
+(owner, channel) and executes only its own channel's items. A queued enqueue
+wakes that executor in the same process immediately. When a Turn settles in an
+API host or execution shard while the adapters live in the resident
+scheduled-jobs owner, ``outbox.kick`` sends one ``channel_outbox_wake`` over
+the private execution control
+([`contracts/command_control_v1.json`](../contracts/command_control_v1.json))
+so the resident owner wakes its process-local executors at settlement. A
+missing wake only leaves the durable item for the existing supervisor
+reconciliation tick; it never changes reply policy, approvals or user state,
+and introduces no polling interval, batch window or cooldown. A send that
 settles `failed` or `unknown` also becomes one Router Watchdog fault signal per
 item and state ([ROUTER.md](ROUTER.md) R7); the outbox's own handling is
 unchanged. Router-generated receipts, content, progress, replies and terminal

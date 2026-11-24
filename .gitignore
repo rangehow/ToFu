@@ -268,6 +268,7 @@ __pycache__/
 !/scripts/gen_packaged_local_models.py
 !/scripts/gen_working_facts_contract.py
 !/scripts/gen_channels_contract.py
+!/scripts/gen_command_control.py
 !/scripts/gen_world_art.py
 !/scripts/gen_execution_account_frontier.py
 !/scripts/gen_worker_control.py

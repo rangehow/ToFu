@@ -84,6 +84,31 @@ describe('message translation attribution', () => {
   });
 });
 
+describe('fixed coordinator control status', () => {
+  it('shows a localized status instead of the machine-translated control sentence', () => {
+    const node = document.createElement('div');
+    document.body.appendChild(node);
+    const block: TextBlockViewModel = { kind: 'text', blockId: 'answer', source: {}, identitySource: 'contract',
+      markdown: 'Waiting for my Workers: their next settlement or delivery change, or a message to me, resumes me.',
+      displayMarkdown: '等待我的工人：他们的下一个定居点……', displayMode: 'translated',
+      terminal: true, deliverable: true, resumable: false };
+    const turn = { actor: 'assistant', source: { projection: {
+      translation: { skippedReason: 'coordinator_idle_wait' } } } } as unknown as ConversationTurnViewModel;
+    const ports: ClassicConversationRendererPorts = {
+      renderSafeMarkdownHtml: text => `<p>${text}</p>`,
+      localizedText: (key, fallback) => key === 'conversation.coordinatorIdleWait'
+        ? '正在等待工作者结果；结果落定、交付变化或消息到达后会自动继续。' : fallback,
+    };
+    renderTextBlock(node, block, ports, turn);
+    expect(node.querySelector('.conversation-coordinator-idle-wait')?.textContent)
+      .toBe('正在等待工作者结果；结果落定、交付变化或消息到达后会自动继续。');
+    expect(node.querySelector('.md-content')?.textContent).not.toContain('定居点');
+    expect(node.querySelector('.conversation-coordinator-idle-wait')?.getAttribute('title'))
+      .toBe(block.markdown);
+    expect(node.querySelector('details')).toBeNull();
+  });
+});
+
 describe('live status explicit fallback action', () => {
   it('names from/to/provider as plain text and emits the exact Turn intent', () => {
     const node = document.createElement('div');

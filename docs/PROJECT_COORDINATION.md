@@ -794,7 +794,11 @@ settlement resumes the Coordinator by itself: each belongs to an open request
 (`_settlement_resumes`). At the round's end, `finish_after_idle_coordinator_wait`
 ends the Turn cleanly when every call of the round is such a wait, with the
 reply `Waiting for my Workers: …` when the model wrote none; a round with any
-other call keeps its model round. The next settlement or delivery change
+other call keeps its model round. That fixed control sentence is not prose for
+the translator: its completed Turn records
+`translation.skippedReason=coordinator_idle_wait`, and the browser renders the
+localized wait status while keeping the original as its tooltip. The next
+settlement or delivery change
 (including a held receipt, below) derives the continuation wake, whose input
 lists the Worker states that need the lead, and a project message wakes it
 ("Messages wake an idle lead"). The structure is the bound: no interval, count

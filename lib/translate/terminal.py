@@ -229,6 +229,24 @@ def _translate_settled_turns(task: dict[str, Any]) -> None:
                     or content_guard_refusal_recorded(projection)):
                 continue
 
+            from lib.tasks_pkg.orchestrator._tool_loop_breaker import IDLE_COORDINATOR_WAIT_TEXT
+            if (turn_id == root_turn_id and content == IDLE_COORDINATOR_WAIT_TEXT
+                    and (task.get("_toolLoopCleanFinish") or {}).get("reason")
+                    == "coordinator_idle_wait"):
+                # A fixed harness status, not prose: never spend a model
+                # translation on it (and never show its mistranslation).
+                from lib.translate.commit import mark_turn_translation_complete
+
+                mark_turn_translation_complete(
+                    conversation_id, turn_id, user_id=user_id,
+                    reason="coordinator_idle_wait")
+                _push_noop(
+                    conversation_id, turn_id,
+                    str(task.get("_assistantMsgId") or "") if turn_id == root_turn_id else "",
+                    user_id=user_id,
+                )
+                continue
+
             from lib.translate.skip_policy import (
                 should_skip_automatic_translation,
             )

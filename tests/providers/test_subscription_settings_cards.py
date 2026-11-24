@@ -97,9 +97,11 @@ let deviceResponse = () => ({ok: true, status: 200,
 // ── Coding plans: committed routing authority and template catalogue ──
 const PLAN_TEMPLATES = [
   {key: 'bailian_coding_plan', name: 'Bailian Coding Plan', brand: 'qwen', category: 'subscription',
+   base_url: 'https://bailian.fixture.invalid/v1',
    catalog_source: {url: 'https://docs.fixture.invalid/bailian'},
    subscription: {key_console_url: 'https://console.fixture.invalid/bailian'}},
   {key: 'minimax_mplan', name: 'MiniMax M Plan', brand: 'minimax', category: 'subscription',
+   base_url: 'https://minimax.fixture.invalid/v1',
    subscription: {key_console_url: 'javascript:alert(1)'}},
   {key: 'pay_as_you_go', name: 'Pay as you go', brand: 'openai', category: 'official'},
 ];
@@ -121,8 +123,8 @@ function connectPlan(key) {
   }
 }
 adopt(); bridge._stgPendingCredentialSecrets = {};
-const compiled = [], staged = [], deletes = [];
-let stageResult = true, renders = 0;
+const compiled = [], staged = [], deletes = [], probes = [];
+let stageResult = true, renders = 0, probeBundle = null;
 bridge._adoptModelRoutingResponse = () => true;
 bridge._renderModelRoutingTabs = () => { renders++; };
 bridge.showConfirm = async () => { confirmations++; return confirmAnswer; };
@@ -140,6 +142,10 @@ bridge.Api = {
     compileTemplate: async key => {
       compiled.push(key);
       return {provider_bundle: {provider: {provider_id: key}, connections: [], credentials: [], offerings: []}};
+    },
+    probe: async (baseUrl, apiKey, modelsPath) => {
+      probes.push([baseUrl, apiKey, modelsPath]);
+      return probeBundle ? clone(probeBundle) : null;
     },
   },
   modelRouting: {
@@ -184,7 +190,8 @@ def run_cards(bundle, scenario):
     'kimi_signed_out', 'kimi_device_login_connects', 'kimi_unsafe_verification_link',
     'kimi_login_refused', 'kimi_close_during_login', 'kimi_expired_login', 'kimi_logout',
     'kimi_copy_code', 'plans_render_subscription_templates', 'plans_key_required',
-    'plans_connect_stages_key', 'plans_connect_failure_keeps_key', 'plans_disconnect',
+    'plans_connect_stages_key', 'plans_connect_uses_discovered_models',
+    'plans_connect_failure_keeps_key', 'plans_disconnect',
     'plans_close_retires_late_catalogue',
 ]))
 def test_subscription_settings_cards(cards_bundle, scenario):
@@ -327,6 +334,19 @@ CASES = {
   assert.ok(connected.querySelector('.oauth-provider-actions button'));
   assert.ok(card('minimax_mplan').querySelector('input'));
   assert.deepEqual(alerts, []);
+  out.complete = true;
+''',
+'plans_connect_uses_discovered_models': r'''
+  probeBundle = {ok: true, provider_bundle: {provider: {provider_id: 'bailian_discovered'},
+    connections: [], credentials: [], offerings: []}};
+  beginSettingsReadSession(); await subscriptionPlans.refresh(planPorts);
+  const input = card('bailian_coding_plan').querySelector('input');
+  input.value = 'sk-sp-synthetic-plan-key';
+  card('bailian_coding_plan').querySelector('button').click(); await settle();
+  assert.deepEqual(probes, [['https://bailian.fixture.invalid/v1',
+    'sk-sp-synthetic-plan-key', '']]);
+  assert.deepEqual(compiled, []);
+  assert.deepEqual(staged, [['bailian_discovered', 'sk-sp-synthetic-plan-key']]);
   out.complete = true;
 ''',
 'plans_connect_failure_keeps_key': r'''

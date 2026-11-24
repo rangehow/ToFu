@@ -19,6 +19,7 @@ interface PlanTemplate {
   name?: string;
   brand?: string;
   category?: string;
+  base_url?: string;
   catalog_source?: {url?: string};
   subscription?: {key_console_url?: string};
 }
@@ -31,6 +32,7 @@ interface Globals {
     providers: {
       templates(): Promise<unknown>;
       compileTemplate(key: string): Promise<{provider_bundle?: unknown} | null>;
+      probe?(baseUrl: string, apiKey: string, modelsPath: string): Promise<{ok?: boolean; provider_bundle?: unknown} | null>;
     };
     modelRouting: {deleteProvider(providerId: string, revision: number): Promise<ProviderDeleteResponse | null>};
   };
@@ -166,7 +168,17 @@ async function connect(template: PlanTemplate, input: HTMLInputElement, button: 
   button.disabled = true;
   let staged = false;
   try {
-    const compiled = await globals().Api.providers.compileTemplate(template.key);
+    const providerApi = globals().Api.providers;
+    let discovered: {ok?: boolean; provider_bundle?: unknown} | null = null;
+    if (template.base_url && typeof providerApi.probe === 'function') {
+      try {
+        discovered = await providerApi.probe(template.base_url, apiKey, '');
+      } catch {
+        discovered = null;
+      }
+    }
+    const compiled = discovered?.ok && discovered.provider_bundle
+      ? discovered : await providerApi.compileTemplate(template.key);
     if (!compiled?.provider_bundle) throw new Error(template.key);
     staged = await stage(compiled.provider_bundle, apiKey);
   } catch (error) {

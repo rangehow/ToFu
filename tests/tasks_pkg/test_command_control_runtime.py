@@ -1,4 +1,5 @@
 """Only the verified private resident incarnation can receive remote controls."""
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -290,3 +291,29 @@ def test_retained_source_fingerprint_round_trips_only_to_the_verified_resident()
 
     asyncio.run(exercise())
     assert calls == [('retained_source_fingerprint', '', 41, {})]
+
+
+def test_resident_channel_outbox_wake_uses_the_verified_endpoint(monkeypatch):
+    from lib.tasks_pkg import command_control_runtime as module
+    from lib.tasks_pkg.command_controls import apply_command_control
+    from lib.tasks_pkg.command_control_transport import CommandControlServer
+    wakes = []
+    monkeypatch.setattr('lib.channels.outbox.wake_local_executors',
+                        lambda owner: wakes.append(owner) or True)
+
+    async def exercise():
+        server = CommandControlServer('current', apply_command_control)
+        endpoint = await server.start()
+        try:
+            def execution_service(project, executable):
+                assert project == 'fixture-project'
+                return _ready_service(endpoint)
+            monkeypatch.setattr('serverctl_pkg.execution_service.ExecutionService',
+                                execution_service)
+            assert await asyncio.to_thread(module.wake_resident_channel_outbox,
+                                           'fixture-project', 41) == {'woken': True}
+        finally:
+            await server.close()
+
+    asyncio.run(exercise())
+    assert wakes == [41]

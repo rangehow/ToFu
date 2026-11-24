@@ -111,6 +111,12 @@ interface ReadPolicy {
 
 function draftUnchanged(origin: ReturnType<typeof draftSnapshot>): boolean {
   const bridge = globals();
+  // No staged document means no draft to protect: the never-loaded sentinel
+  // (saved='') must not read as a dirty edit, or a fresh page could never
+  // load the committed authority through a preserveDraft reader.
+  if (!bridge._stgModelRouting) {
+    return !Object.keys(bridge._stgPendingCredentialSecrets || {}).length;
+  }
   return bridge._stgModelRouting === origin.document
     && JSON.stringify(origin.document) === origin.saved
     && !Object.keys(bridge._stgPendingCredentialSecrets || {}).length;
@@ -154,7 +160,7 @@ function adoptRoutingAuthority(
   bridge._adoptModelRoutingResponse?.(response);
   // Composer follows committed authority. Newer editor work retains its CAS.
   if (draftChangedSince(origin, policy.keepSecrets) || (preserveDraft && !draftUnchanged(origin))
-      || (policy.keepDirtyDraft && origin.json !== origin.saved)) return acknowledgedRevisionHeld(policy);
+      || (policy.keepDirtyDraft && !!origin.document && origin.json !== origin.saved)) return acknowledgedRevisionHeld(policy);
   bridge._stgModelRouting = JSON.parse(JSON.stringify(document));
   bridge._stgModelRoutingRevision = revision;
   bridge._stgModelRoutingSavedJson = JSON.stringify(bridge._stgModelRouting);

@@ -25,7 +25,7 @@ for (const name of ['window','document','localStorage','HTMLElement','HTMLInputE
   global[name] = name === 'window' ? dom.window : dom.window[name];
 }
 const {bridge,runModelRoutingMutation} = require(BUILT);
-const requests = {config:[],health:[],desktop:[]}, projections = [], prices=[];
+const requests = {config:[],health:[],desktop:[],oauth:[],routing:[]}, projections = [], prices=[];
 const deferred = () => {let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return {resolve,reject,promise};};
 const read = (kind, options) => {const request=deferred();requests[kind].push({...request,options});return request.promise;};
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
@@ -36,8 +36,21 @@ bridge._setModelPricingCache = value => prices.push(value.tag);
 bridge._renderModelRoutingTabs=()=>{};bridge._renderPresetsTab=()=>{};
 bridge.Api={serverConfig:{get:opts=>read('config',opts)},health:{info:opts=>read('health',opts)},
   desktop:{status:(arch,opts)=>read('desktop',opts)},
-  modelRouting:{get:async()=>({revision:1,model_routing:{contract_version:'tofu.model-routing/v2',revision:1}})}};
+  oauth:{status:async()=>({})},
+  modelRouting:{get:()=>{requests.routing.push(1);return Promise.resolve({revision:1,model_routing:{contract_version:'tofu.model-routing/v2',revision:1}});}}};
 async function main() {
+  if (SCENARIO==='subscription_discovery_first') {
+    const discovery=deferred();
+    bridge.Api.oauth.status=opts=>{requests.oauth.push(opts);return discovery.promise;};
+    bridge.openSettings();await tick();
+    assert.equal(requests.oauth.length,1,'opening Settings requests Codex discovery');
+    assert.deepEqual(requests.oauth[0].query,{provider:'codex'});
+    assert.equal(requests.routing.length,0,'model list waits for discovery, not a background poll');
+    discovery.resolve({codex:{model_ids:['gpt-6.2-astra']}});await tick();await tick();
+    assert.equal(requests.routing.length,1,'the refreshed authority is read once discovery settles');
+    dom.window.close();
+    return;
+  }
   bridge.openSettings();await tick();
   if (SCENARIO==='closed' || SCENARIO==='pagehide') {
     if (SCENARIO==='closed') bridge.closeSettings();
@@ -152,8 +165,9 @@ main().catch(error=>{console.error(error);process.exitCode=1;dom.window.close();
 
 
 @pytest.mark.parametrize('scenario', ['closed', 'pagehide', 'stale_success', 'stale_failure',
-    'coalesced', 'save_waits', 'save_read_failure', 'close_before_save', 'accepted_write',
-    'export_isolated', 'mobile_removed', 'reentrant_open', 'update_pill_live', 'update_pill_absent'])
+    'subscription_discovery_first', 'coalesced', 'save_waits', 'save_read_failure',
+    'close_before_save', 'accepted_write', 'export_isolated', 'mobile_removed',
+    'reentrant_open', 'update_pill_live', 'update_pill_absent'])
 def test_settings_initial_reads_retire(settings_bundle, scenario):
     script = HARNESS.replace('BUILT', json.dumps(str(settings_bundle))).replace(
         'ROOT', json.dumps(str(ROOT))).replace('SCENARIO', json.dumps(scenario))

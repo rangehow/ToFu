@@ -478,6 +478,21 @@ Offerings, because a flat plan has no per-token price and the tier would enrol
 plan models in unpinned background pools. Plan keys and endpoints are not
 interchangeable with the same vendor's pay-as-you-go keys and base URLs.
 
+Problem: an authored subscription roster becomes stale while the provider's
+authenticated `/models` listing is fresh at Connect time. Decision:
+`subscription-plans.ts` probes the plan endpoint with the pasted key before
+staging; `lib/provider/subscription_catalog.py` writes the secret-free
+normalized listing as a same-key JSON drop-in under
+`<config_path>/provider_templates/`. The existing hot-reloaded four-layer
+catalog makes that last-good snapshot the static cold-start list until the next
+successful probe. The probe response, not the snapshot, stages the current
+account, and the snapshot never carries the key or claims official Model
+facts. A missing or malformed snapshot falls back to the authored template.
+Alternatives rejected: editing tracked package data at runtime, deriving
+wire IDs from another provider's catalog, and adding a TTL or opt-in flag.
+Specification: `tests/providers/test_subscription_catalog_baseline.py` and
+`tests/providers/test_subscription_settings_cards.py`.
+
 | Template | OpenAI-compatible endpoint | Source |
 |---|---|---|
 | `kimi_code` | `https://api.kimi.com/coding/v1` | [Kimi Code models](https://www.kimi.com/code/docs/en/kimi-code/models.html) |

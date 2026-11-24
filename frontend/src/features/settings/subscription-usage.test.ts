@@ -1,0 +1,128 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { OAuthUsageSummary } from '../../api/oauth-usage.generated';
+import { subscriptionUsage } from './subscription-usage';
+
+const { request, session } = vi.hoisted(() => ({
+  request: vi.fn(),
+  session: { isCurrent: () => true, scope: new AbortController() },
+}));
+vi.mock('../../api/transport', async (original) => ({
+  ...await original<typeof import('../../api/transport')>(), request,
+}));
+vi.mock('../../i18n', () => ({
+  t: (key: string, args?: Record<string, unknown>) => (args ? `${key}:${JSON.stringify(args)}` : key),
+}));
+vi.mock('./panel-read-session', () => ({ currentSettingsReadSession: () => session }));
+
+const USAGE_PATH = '/api/v4/oauth/usage';
+
+function login(costUsd: number, requests = 3, priced = requests) {
+  const today = new Date().toISOString().slice(0, 10);
+  return {
+    requests, tokens: 1_234_567, costUsd, pricedRequests: priced,
+    firstUsedAtMs: Date.UTC(2026, 10, 1), lastUsedAtMs: Date.UTC(2026, 10, 24),
+    days: { [today]: { requests, tokens: 1_234_567, costUsd } },
+  };
+}
+
+function summary(): OAuthUsageSummary {
+  return {
+    source: 'local_record',
+    providers: { claude: login(12.34), codex: login(56.78), kimi: login(0, 3, 0) },
+    plans: { 'glm-coding-plan': login(4.5, 1) },
+    window: { fromMs: Date.UTC(2026, 10, 1), toMs: Date.UTC(2026, 10, 24) },
+    conversationsScanned: 4, truncated: false,
+  };
+}
+
+function tile(controls: string): HTMLButtonElement {
+  const button = document.createElement('button');
+  button.className = 'oauth-subscription-tile';
+  button.setAttribute('aria-controls', controls);
+  return button;
+}
+
+function card(id: string, planKey?: string): HTMLElement {
+  const section = document.createElement('section');
+  section.id = id;
+  if (planKey) section.dataset.planKey = planKey;
+  return section;
+}
+
+beforeEach(() => {
+  session.scope = new AbortController();
+  const signIn = document.createElement('div');
+  signIn.id = 'oauthSignInTiles';
+  signIn.append(tile('oauthDetailClaude'), tile('oauthDetailCodex'), tile('oauthDetailKimi'),
+                tile('oauthDetailAntigravity'));
+  const planTiles = document.createElement('div');
+  planTiles.id = 'oauthPlanTiles';
+  planTiles.append(tile('oauthPlanDetail-glm-coding-plan'));
+  const planCards = document.createElement('div');
+  planCards.id = 'oauthPlanKeyCards';
+  planCards.append(card('oauthPlanDetail-glm-coding-plan', 'glm-coding-plan'));
+  document.body.replaceChildren(signIn, planTiles, planCards,
+                                card('oauthClaudeCard'), card('oauthCodexCard'), card('oauthKimiCard'));
+  request.mockReset().mockImplementation(async (path: string) => {
+    if (path === USAGE_PATH) return summary();
+    throw new Error(`unexpected path ${path}`);
+  });
+});
+
+afterEach(() => {
+  session.scope.abort();
+  document.body.replaceChildren();
+});
+
+describe('subscription usage projection', () => {
+  it('paints a tile summary and a detail block per login', async () => {
+    await subscriptionUsage.refresh();
+    const tiles = document.querySelectorAll('.oauth-subscription-usage');
+    expect(tiles.length).toBe(4); // claude, codex, kimi, one plan; antigravity has no record
+    for (const line of tiles) expect(line.textContent).toContain('$');
+    for (const id of ['oauthClaudeCard', 'oauthCodexCard', 'oauthKimiCard', 'oauthPlanDetail-glm-coding-plan']) {
+      const block = document.querySelector(`#${id} > .oauth-usage`);
+      expect(block).not.toBeNull();
+      expect(block!.querySelectorAll('.oauth-usage-stat').length).toBe(3);
+      expect(block!.querySelectorAll('svg.oauth-usage-chart rect').length).toBe(14);
+    }
+    expect(document.querySelector('#oauthClaudeCard .oauth-usage-value')!.textContent).toBe('$12.34');
+  });
+
+  it('shows a dash instead of a zero equivalent when nothing was priced', async () => {
+    await subscriptionUsage.refresh();
+    expect(document.querySelector('#oauthKimiCard .oauth-usage-value')!.textContent).toBe('—');
+  });
+
+  it('is idempotent across repeat reads and tile rebuilds', async () => {
+    await subscriptionUsage.refresh();
+    await subscriptionUsage.refresh();
+    expect(document.querySelectorAll('#oauthSignInTiles .oauth-subscription-usage').length).toBe(3);
+    expect(document.querySelectorAll('#oauthClaudeCard > .oauth-usage').length).toBe(1);
+    // A presenter rebuilding the tile list keeps the retained summary.
+    const signIn = document.getElementById('oauthSignInTiles')!;
+    signIn.replaceChildren(tile('oauthDetailClaude'));
+    await vi.waitFor(() => {
+      expect(signIn.querySelectorAll('.oauth-subscription-usage').length).toBe(1);
+    });
+  });
+
+  it('paints nothing when the record is unavailable or the read fails', async () => {
+    request.mockImplementation(async () => ({ source: 'local_record', status: 'unavailable' }));
+    await subscriptionUsage.refresh();
+    expect(document.querySelector('.oauth-usage')).toBeNull();
+    expect(document.querySelector('.oauth-subscription-usage')).toBeNull();
+    request.mockImplementation(async () => { throw new Error('offline'); });
+    await subscriptionUsage.refresh();
+    expect(document.querySelector('.oauth-usage')).toBeNull();
+  });
+
+  it('retires its presentation when the panel read session aborts', async () => {
+    await subscriptionUsage.refresh();
+    expect(document.querySelector('.oauth-usage')).not.toBeNull();
+    session.scope.abort();
+    expect(document.querySelector('.oauth-usage')).toBeNull();
+    expect(document.querySelector('.oauth-subscription-usage')).toBeNull();
+  });
+});

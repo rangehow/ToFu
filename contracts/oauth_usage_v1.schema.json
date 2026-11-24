@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Subscription usage local record API",
+  "$defs": {
+    "OAuthUsageBucket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requests", "tokens", "costUsd", "pricedRequests", "firstUsedAtMs", "lastUsedAtMs"],
+      "properties": {
+        "requests": {"type": "integer", "minimum": 0},
+        "tokens": {"type": "integer", "minimum": 0},
+        "costUsd": {"type": "number", "minimum": 0},
+        "pricedRequests": {"type": "integer", "minimum": 0},
+        "firstUsedAtMs": {"type": ["integer", "null"]},
+        "lastUsedAtMs": {"type": ["integer", "null"]}
+      }
+    },
+    "OAuthUsageDay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requests", "tokens", "costUsd"],
+      "properties": {
+        "requests": {"type": "integer", "minimum": 0},
+        "tokens": {"type": "integer", "minimum": 0},
+        "costUsd": {"type": "number", "minimum": 0}
+      }
+    },
+    "OAuthLoginUsage": {
+      "description": "One subscription login or coding plan: the same local-record bucket plus a UTC day breakdown.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requests", "tokens", "costUsd", "pricedRequests", "firstUsedAtMs", "lastUsedAtMs", "days"],
+      "properties": {
+        "requests": {"type": "integer", "minimum": 0},
+        "tokens": {"type": "integer", "minimum": 0},
+        "costUsd": {"type": "number", "minimum": 0},
+        "pricedRequests": {"type": "integer", "minimum": 0},
+        "firstUsedAtMs": {"type": ["integer", "null"]},
+        "lastUsedAtMs": {"type": ["integer", "null"]},
+        "days": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthUsageDay"}}
+      }
+    },
+    "OAuthUsageSummary": {
+      "description": "Tofu's local request record per subscription login; dollar figures are public-price equivalents, never provider billing.",
+      "type": "object",
+      "required": ["source"],
+      "properties": {
+        "source": {"const": "local_record"},
+        "status": {"const": "unavailable"},
+        "providers": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthLoginUsage"}},
+        "plans": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthLoginUsage"}},
+        "window": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["fromMs", "toMs"],
+          "properties": {"fromMs": {"type": "integer"}, "toMs": {"type": "integer"}}
+        },
+        "conversationsScanned": {"type": "integer", "minimum": 0},
+        "truncated": {"type": "boolean"}
+      }
+    }
+  },
+  "x-paths": {"usage": "/api/v4/oauth/usage"},
+  "x-response": "OAuthUsageSummary"
+}

@@ -6961,5 +6961,13 @@
   "settings.oauthAccountUsage": "{requests} 次请求 · {tokens} tokens",
   "settings.oauthAccountUsageCost": "{requests} 次请求 · {tokens} tokens · ${cost}",
   "settings.oauthAccountLastUsed": "最后使用 {time}",
-  "settings.oauthAccountUnknownUsage": "未知账户：{requests} 次请求 · {tokens} tokens"
+  "settings.oauthAccountUnknownUsage": "未知账户：{requests} 次请求 · {tokens} tokens",
+  "settings.subscriptionUsageHeading": "用量（本地记录）",
+  "settings.subscriptionUsageEquivalent": "折算金额",
+  "settings.subscriptionUsageTokens": "Tokens",
+  "settings.subscriptionUsageRequests": "请求",
+  "settings.subscriptionUsageNote": "按公开 API 价格折算的 token 价值，不是供应商账单。",
+  "settings.subscriptionUsageChart": "近 {n} 天折算金额（美元）",
+  "settings.subscriptionUsageDay": "{date}：{cost} · {tokens} tokens",
+  "settings.subscriptionUsageTile": "≈{cost} · {tokens} tokens"
 }

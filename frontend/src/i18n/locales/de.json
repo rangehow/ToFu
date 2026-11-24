@@ -6961,5 +6961,13 @@
   "wu.gateTitle": "Gliederung prüfen und Generierung starten (Feedback willkommen)",
   "wu.pageN": "Seite {n}",
   "wu.sceneEdit": "Bearbeiten",
-  "wu.sceneRegen": "Neu rendern"
+  "wu.sceneRegen": "Neu rendern",
+  "settings.subscriptionUsageHeading": "Nutzung (lokale Aufzeichnung)",
+  "settings.subscriptionUsageEquivalent": "API-Preis-Gegenwert",
+  "settings.subscriptionUsageTokens": "Tokens",
+  "settings.subscriptionUsageRequests": "Anfragen",
+  "settings.subscriptionUsageNote": "Token-Wert zu öffentlichen API-Preisen – keine Provider-Abrechnung.",
+  "settings.subscriptionUsageChart": "Gegenwert in USD, letzte {n} Tage",
+  "settings.subscriptionUsageDay": "{date}: {cost} · {tokens} Tokens",
+  "settings.subscriptionUsageTile": "≈{cost} · {tokens} Tokens"
 }

@@ -5896,4 +5896,61 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   color: var(--s-ink-soft);
   font-size: var(--font-size-sm);
   line-height: var(--leading-title);
+}/* Local usage record on the subscription directory tiles and detail cards. */
+.oauth-subscription-grid > .oauth-subscription-tile:has(.oauth-subscription-usage) {
+  grid-template-areas: 'icon name arrow' 'icon status arrow' 'icon usage arrow';
+}
+.oauth-subscription-usage {
+  grid-area: usage;
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--leading-tight);
+}
+.oauth-usage {
+  margin-block-start: var(--space-3);
+  padding: var(--space-3);
+  border: var(--s-border-sm);
+  border-radius: var(--s-radius);
+  background: color-mix(in srgb, var(--s-cream) 40%, var(--s-white));
+}
+.oauth-usage-heading {
+  margin: 0 0 var(--space-2);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-semibold);
+  color: var(--s-ink);
+}
+.oauth-usage-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  margin-block-end: var(--space-2);
+}
+.oauth-usage-stat { display: grid; gap: var(--space-1); }
+.oauth-usage-value {
+  color: var(--s-ink);
+  font-weight: var(--weight-bold);
+  font-size: var(--font-size-lg);
+  line-height: var(--leading-title);
+  font-variant-numeric: tabular-nums;
+}
+.oauth-usage-label {
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+}
+.oauth-usage-chart {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-block: var(--space-1) var(--space-2);
+}
+.oauth-usage-chart-bar { fill: var(--s-gold); }
+.oauth-usage-chart-zero { fill: var(--s-line-strong); }
+.oauth-usage-chart-base { stroke: var(--s-line-strong); stroke-width: 1; }
+.oauth-usage-chart-label { fill: var(--s-ink-soft); font-size: 8px; }
+.oauth-usage-note {
+  margin: var(--space-1) 0 0;
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  line-height: var(--leading-body);
 }

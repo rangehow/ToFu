@@ -385,6 +385,10 @@ Measurement (synthetic, Python 3.12.13): with a 250 ms fetch delay, 30 cold reso
 Quota-window rollover and manually redeemable reset credits are distinct.
 Their owner-scoped cache, refresh, Push, logout, and notification lifecycle is
 specified in [`../CODEX_ACCOUNT_USAGE.md`](../runbooks/CODEX_ACCOUNT_USAGE.md).
+The same runbook owns the per-login local usage projection
+(`GET /api/v4/oauth/usage`, `lib/oauth/account_usage.py`): one witnessed scan
+feeds both the Codex account attribution and the subscription-directory
+provider/plan totals with their public-price token equivalents.
 
 ## Billing flow
 `lib.cost.compute_cost` is the rate engine used by charging and user-visible

@@ -794,7 +794,11 @@ settlement resumes the Coordinator by itself: each belongs to an open request
 (`_settlement_resumes`). At the round's end, `finish_after_idle_coordinator_wait`
 ends the Turn cleanly when every call of the round is such a wait, with the
 reply `Waiting for my Workers: …` when the model wrote none; a round with any
-other call keeps its model round. The next settlement or delivery change
+other call keeps its model round. That fixed control sentence is not prose for
+the translator: its completed Turn records
+`translation.skippedReason=coordinator_idle_wait`, and the browser renders the
+localized wait status while keeping the original as its tooltip. The next
+settlement or delivery change
 (including a held receipt, below) derives the continuation wake, whose input
 lists the Worker states that need the lead, and a project message wakes it
 ("Messages wake an idle lead"). The structure is the bound: no interval, count
@@ -1029,12 +1033,17 @@ unborn, starts no Turn while every Worker of its request that needs the lead
 (needs review, held, interrupted, ended) was reported at its current settlement
 and another Worker of the request is still running or delivering. That
 Worker's settlement is new evidence and wakes the lead; a queued wake is kept,
-not revoked, and is born then. Without a pending Worker, or for a commitment or
-decision wake, the wake starts as before. Project-message wakes already name
-the newest pending message, and a Turn that read its messages leaves none
-pending ("Messages wake an idle lead"). Alternatives rejected: time windows
-around the Turn end (a tuned interval); dropping queued wakes (loses the
-request's continuation). Specification:
+not revoked, and is born then. The hint is process-local, so a completed
+predecessor's durable Turn settlement is also read: its
+`coordinatorWorkerObservations` carries the same identities and delivery
+receipts to a recovery pass running in another process. An empty poll records
+its pending delivering Workers there too, so a delivering-only frontier that
+was already seen defers the wake instead of spending a poll-only Turn. Without a
+pending Worker, or for a commitment or decision wake, the wake starts as
+before. Project-message wakes already name the newest pending message, and a
+Turn that read its messages leaves none pending ("Messages wake an idle lead").
+Alternatives rejected: time windows around the Turn end (a tuned interval);
+dropping queued wakes (loses the request's continuation). Specification:
 `tests/project_mod/test_coordinator_wake_lane_events.py`.
 
 #### Failed results wakes are not idle waits

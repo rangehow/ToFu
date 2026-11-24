@@ -3565,13 +3565,12 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   text-align: left;
   position: sticky; left: 0; z-index: 4 !important;
   background: var(--s-cream);
-  /* Shrink-to-fit: the table's min-width:100% surplus must go to the
-     credential columns, not the label column. auto layout ignores td
-     max-width, so width:1% is the working constraint; min-width keeps a
-     floor for short ids; long ids widen the column past that floor —
-     request names are never abbreviated, the matrix scroller takes over. */
-  width: 1%;
+  /* The identity column gets a readable share of the matrix instead of
+     shrinking to its minimum content width. Long ids stay inside the card
+     with an ellipsis and retain their full value in the existing title. */
+  width: 50%;
   min-width: 170px;
+  box-sizing: border-box;
 }
 /* Credential column headers: a static label (序号 + kind) with a reserved
    right lane for the column probe trigger. */
@@ -3605,9 +3604,10 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   position: sticky; left: 0;
   background: var(--s-white);
   text-align: left;
-  /* Same shrink-to-fit contract as .stg-mx-corner (see above). */
-  width: 1%;
+  /* Same readable identity-column width as .stg-mx-corner (see above). */
+  width: 50%;
   min-width: 170px;
+  box-sizing: border-box;
   z-index: 1;
   /* Reserve a right lane for the row probe button so it never overlaps id text. */
   padding-right: 28px !important;
@@ -3628,6 +3628,44 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   margin-right: 5px;
   vertical-align: -3px;
   flex-shrink: 0;
+}
+/* One identity line, one badge line and one metadata line per model card.
+   Separate flex rows keep the switch, badges and long ids in consistent,
+   non-overlapping boxes; only the id ellipsizes, with its exact value exposed
+   through the existing title. */
+.stg-mx-model-card {
+  display: grid;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+  width: 100%;
+}
+.stg-mx-identity {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+}
+.stg-mx-identity > * {
+  margin: 0;
+  vertical-align: middle;
+}
+.stg-mx-badges {
+  display: flex; flex-wrap: wrap; align-items: center;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+}
+.stg-mx-badges:empty { display: none; }
+.stg-mx-badges > * {
+  margin: 0; vertical-align: middle; flex: none;
+}
+.stg-mx-identity .stg-mx-gtoggle { flex: none; transform: none; }
+.stg-mx-identity .stg-mx-mid {
+  flex: 1 1 auto;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .stg-mx-mid {
   font-family: 'JetBrains Mono', monospace;
@@ -3713,19 +3751,24 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 }
 
 /* ── Root-row meta line: capability chips + context / release / pricing,
-   on its own line under the id, aligned past the toggle + brand icon ── */
+   on its own line under the identity/badge rows; cards share one wrapping
+   left edge instead of squeezing metadata into the model id's inline flow. ── */
 .stg-mx-meta {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 3px var(--space-2);
-  max-width: 340px; margin: 3px 0 1px 34px;
+  display: flex; flex-wrap: wrap; align-items: center;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0; width: 100%; margin: 0;
   font-size: 10px; color: var(--s-ink-soft);
 }
-.stg-mx-meta .stg-cap { padding: 1px 7px; font-size: 9px; }
+.stg-mx-meta .stg-cap { flex: none; padding: 1px 7px; font-size: 9px; }
 .stg-mx-meta-bit {
+  min-width: 0;
   font-family: 'JetBrains Mono', monospace;
   font-size: 9.5px; font-weight: 600;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
-.stg-mx-meta-bit.stg-mx-price { display: inline-flex; align-items: baseline; }
+.stg-mx-meta-bit.stg-mx-price {
+  display: inline-flex; flex-wrap: wrap; align-items: baseline;
+}
 .stg-mx-aliascount {
   margin-left: 5px;
   font-size: 8.5px; font-weight: 800; line-height: 1;
@@ -3754,7 +3797,7 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   font-size: 8px; font-weight: 800; line-height: 1;
   text-transform: uppercase; letter-spacing: 0.04em;
   padding: 1px 5px; border-radius: 3px;
-  border: 1.5px dashed var(--s-ink-soft); color: var(--s-ink-soft);
+  border: 1.5px solid var(--s-line-strong); color: var(--s-ink-soft);
   background: none;
   vertical-align: 1px;
 }
@@ -3928,11 +3971,11 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
   padding-left: 6px;
   border-radius: 4px;
   background: var(--s-white);
-  opacity: 0; transition: opacity 0.12s;
+  opacity: 0; pointer-events: none; transition: opacity 0.12s;
 }
-.stg-mx-model:hover .stg-mx-rowacts,
+.stg-mx-row:hover .stg-mx-rowacts,
 .stg-mx-rowacts:focus-within,
-.stg-mx-rowacts:has(.probing) { opacity: 1; }
+.stg-mx-rowacts:has(.probing) { opacity: 1; pointer-events: auto; }
 .stg-mx-model.logical .stg-mx-rowacts { background: var(--s-cream); }
 .stg-mx-rowacts .stg-mx-zap.row { position: static; margin: 0; opacity: 1; }
 /* Mini square action button — the zap's sibling in the lane. */

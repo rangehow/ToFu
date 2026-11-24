@@ -6972,6 +6972,12 @@
     "settings.oauthAccountLastUsed": "93593ea575685cab",
     "settings.oauthAccountUnknownUsage": "047b2f3f0f9b18e7",
     "settings.oauthDeviceEgressBlocked": "aa3934df361c8ae9",
-    "settings.oauthDeviceEgressNetwork": "6120a960797924e5"
+    "settings.oauthDeviceEgressNetwork": "6120a960797924e5",
+    "devicesPage.wizard.machineTitle": "5efe089bf664f419",
+    "devicesPage.wizard.machineBody": "05a47d91160c8abf",
+    "devicesPage.wizard.notesTitle": "a2392c84673e552f",
+    "welcome.installBrowserTitle": "b82ba72ac2b1b062",
+    "welcome.installBrowserBody": "dd2fa9647a060014",
+    "welcome.installBrowserAction": "a3682382e5f4cbe6"
   }
 }

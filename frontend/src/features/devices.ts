@@ -22,9 +22,13 @@ function pageBase(): string {
   return origin + window.location.pathname.replace(/\/(?:index\.html)?$/, '');
 }
 
-function openBrowserExtension(): (() => void) | undefined {
-  const open = window.TofuModules?.resolveAction('openBrowserExtensionModal');
-  return typeof open === 'function' ? () => { void open(); } : undefined;
+function openBrowserExtension(): () => void {
+  return () => {
+    const open = window.TofuModules?.resolveAction('openBrowserExtensionModal');
+    if (typeof open === 'function') { void open(); return; }
+    void openBrowserAccessSettings().catch((error: unknown) =>
+      console.warn('[devices] browser setup is unavailable', error));
+  };
 }
 
 export function _mountDevicesPage(): void {

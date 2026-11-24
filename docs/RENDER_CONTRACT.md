@@ -1213,7 +1213,9 @@ first reports the Turn's own activity (`projectLiveActivity` in
 active read “Running {tool}: {intent}” (or the active tool list) with an
 elapsed clock from the earliest backend `tStart`; this also decorates a
 `tool_exec` frame, which is sent once per batch and goes stale as parallel calls
-finish. Otherwise the frame that cleared the phase names the stream: the
+finish. Only in-flight calls qualify: a terminal `tEnd` or a spawn launch
+receipt outranks any still-active swarm presentation flag. Otherwise the frame
+that cleared the phase names the stream: the
 reducer records, beside `livePhase`, which projection accumulator that frame's
 patch appended to (`TurnState.liveContentGrowth`: `thinking` → `reasoning`,
 `content` → `answer`, neither → `none`; a coalesced frame growing both is
@@ -1267,6 +1269,20 @@ whenever any block streams leaves a long reply with no live surface in view; a
 client stopwatch restarts on every reload, unlike the backend `tStart`.
 Specs: `presentation/view-model/live-turns.test.ts` and
 `ui/renderers/text-blocks.test.ts`.
+
+**Problem (owner report 2026-11-24):** `spawn_agents` returned an
+`async_launched` receipt in under a second, but its detached swarm kept the
+launch round `_swarmActive` for minutes. Every reasoning delta cleared the
+phase, so `projectLiveActivity` repeatedly re-reported “Running spawn_agents:
+Spawning 2 agents…” with a clock anchored to the long-finished call's
+`tStart`, hiding the main Turn's actual work. **Decision:** a tool call with a
+terminal `tEnd` or a `swarmLaunchReceipt` is never projected as active;
+launch-tool completion is not child completion, and the swarm panel owns the
+session's still-running workers. **Alternatives rejected:** clearing
+`_swarmActive` when the launch returns (it is the panel's session evidence and
+would hide live workers); a per-worker backend heartbeat (duplicates facts
+already in the projection); bounding the clock (hides the wrong call instead
+of removing it). Specs: `presentation/view-model/live-turns.test.ts`.
 
 **Problem (owner report 2026-11-05):** while reasoning streamed, the row read
 “Waiting for an execution status update…”. Streaming was inferred from block

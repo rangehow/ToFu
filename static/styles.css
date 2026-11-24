@@ -533,6 +533,9 @@
 /* Evidence is a footnote to the tasks, never the first thing read. */
 .coordinator-progress-evidence-scope { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); padding-block-start: var(--space-2); border-top: 1px solid var(--border); color: var(--text-tertiary); font-size: var(--font-size-xs); overflow-wrap: anywhere; }
 .coordinator-progress-evidence-scope code { align-self: flex-start; max-width: 100%; padding: 0 var(--space-1); border-radius: var(--radius); background: var(--bg-tertiary); color: var(--text-tertiary); font-variant-numeric: tabular-nums; overflow-x: auto; }
+.coordinator-progress-live-receipt-fact { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-2); min-width: 0; max-width: 100%; }
+.coordinator-progress-evidence-details { min-width: 0; max-width: 100%; font-size: var(--font-size-xs); }
+.coordinator-progress-evidence-details > code { display: block; max-width: 100%; padding: 0 var(--space-1); border-radius: var(--radius); background: var(--bg-tertiary); color: var(--text-tertiary); font-variant-numeric: tabular-nums; white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: auto; }
 .coordinator-progress-task { position: relative; display: flex; align-items: flex-start; gap: var(--space-2); padding: var(--space-1) var(--space-2); border-radius: var(--radius); min-width: 0; font-size: var(--font-size-md); line-height: var(--leading-title); }
 /* One first-line box tall, so the glyph centers on the title's first line. */
 .coordinator-progress-glyph { flex: none; display: inline-flex; align-items: center; height: calc(var(--font-size-md) * var(--leading-title)); color: var(--text-tertiary); }
@@ -2072,6 +2075,41 @@ body[data-workspace="devices"] .main > :not(#devicesPageContainer):not(.topbar) 
 body[data-workspace="devices"] .topbar > :not(.toggle-sidebar-btn) { display: none; }
 @media (min-width: 769px) {
   body[data-workspace="devices"] .topbar { display: none; }
+}
+/* Welcome screen's recommended browser-extension install card.
+ * The shared devices projection hides it once a browser client is connected.
+ * Markup: index.html and runtime/sections/main/main_conv_lifecycle.js. */
+.welcome-browser-install {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-primary);
+  text-align: left;
+}
+.welcome-browser-install[hidden] { display: none; }
+.welcome-browser-install__copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.welcome-browser-install__copy strong {
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-semibold);
+}
+.welcome-browser-install__copy span {
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+  line-height: var(--leading-tight);
+}
+@media (max-width: 480px) {
+  .welcome-browser-install { grid-template-columns: minmax(0, 1fr); }
 }
 /* ── 字母配色 — 两处共用同一套渐变。侧栏此前是紫渐变(#8b6cf6→#a78bfa)、欢迎屏是
    豆腐奶油-琥珀金渐变,dark 下实测就是「侧栏紫 Tofu + 欢迎屏金 Tofu」同一品牌两个

@@ -40,6 +40,17 @@ import { deliverableAge } from './lead-deliverables/model';
  * card does not load the helper module. */
 const OTHER_TASKS = 'other';
 
+function protocolDetails(payload: object, requestId?: string | null): HTMLDetailsElement {
+  const details = document.createElement('details');
+  details.className = 'coordinator-progress-evidence-details';
+  details.append(createDisclosureSummary(document, t('projectCoordination.graph.details')));
+  const code = document.createElement('code');
+  if (requestId) code.dataset.requestId = requestId;
+  code.textContent = JSON.stringify(payload);
+  details.append(code);
+  return details;
+}
+
 export type CoordinatorProgressView =
   | { kind: 'board'; board: CoordinatorProgressBoard; translation?: CoordinatorProgressTranslation;
       /** History identity of each board task, in board order (progressState.taskKeys). */
@@ -419,18 +430,17 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
           seenAssignments.add(receipt.assignmentId);
           return true;
         }).map(receipt => ({ ...receipt, requestId: request.requestId, sourceTurnId: request.sourceTurnId }))) : [];
-      const coverage = document.createElement('small');
+      const coverage = document.createElement('div');
       coverage.className = 'coordinator-progress-evidence-scope';
-      // A read request proves dispatch data was readable; only an unread one may claim it is missing.
+      // A readable request means linked assignment coverage is unknown, never that the authored board is unavailable.
       coverage.append(document.createTextNode(receipts.length
         ? `${t('projectCoordination.graph.assignmentCoverage')} ${t('projectCoordination.graph.bounded')}`
-        : view.workEvidence?.requestId ? t('projectCoordination.graph.progressUnknown')
+        : view.workEvidence?.requestId ? t('projectCoordination.graph.workCoverage')
           : t('projectCoordination.graph.assignmentsUnavailable')));
-      const scope = document.createElement('code');
-      if (view.workEvidence?.requestId) scope.dataset.requestId = view.workEvidence.requestId;
-      scope.textContent = JSON.stringify({ scope: 'latest_request', coverage: 'unknown',
-        requestId: view.workEvidence?.requestId ?? null, sourceTurnId: view.workEvidence?.sourceTurnId ?? null });
-      coverage.append(document.createTextNode(' '), scope);
+      if (view.workEvidence?.requestId) coverage.append(protocolDetails({
+        scope: view.workEvidence.scope, coverage: view.workEvidence.coverage,
+        requestId: view.workEvidence.requestId, sourceTurnId: view.workEvidence.sourceTurnId,
+      }, view.workEvidence.requestId));
       contentNodes.push(...groups.nodes, coverage);
       // A per-task line is the contrast against observed receipts; with none the
       // coverage line below states it once instead of on every row.
@@ -441,11 +451,12 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
         const key = row.dataset.taskKey;
         if (!key) continue;
         const taskReceipts = receipts.filter(receipt => receipt.taskKeys.includes(key));
-        const facts = document.createElement('span');
+        const facts = document.createElement('div');
         facts.className = 'coordinator-progress-live-receipt';
-        if (!taskReceipts.length) facts.textContent = t('projectCoordination.graph.progressUnknown');
+        if (!taskReceipts.length) facts.textContent = t('projectCoordination.graph.missingConversation');
         for (const receipt of taskReceipts) {
-          const fact = document.createElement('span');
+          const fact = document.createElement('div');
+          fact.className = 'coordinator-progress-live-receipt-fact';
           fact.dataset.assignmentId = receipt.assignmentId;
           if (receipt.requestId) fact.dataset.requestId = receipt.requestId;
           const labels = {
@@ -456,11 +467,8 @@ export function createCoordinatorProgress(ports: CoordinatorProgressPorts): Coor
             ended: 'projectCoordination.graph.status.unknown', unknown: 'projectCoordination.graph.status.unknown',
           } as const;
           fact.textContent = `${t('projectCoordination.graph.assignmentCoverage')} · ${t(labels[receipt.phase])}`;
-          const identity = document.createElement('code');
-          if (receipt.requestId) identity.dataset.requestId = receipt.requestId;
-          identity.textContent = JSON.stringify({ requestId: receipt.requestId, sourceTurnId: receipt.sourceTurnId,
-            assignmentId: receipt.assignmentId, phase: receipt.phase });
-          fact.append(document.createTextNode(' '), identity);
+          fact.append(protocolDetails({ requestId: receipt.requestId, sourceTurnId: receipt.sourceTurnId,
+            assignmentId: receipt.assignmentId, phase: receipt.phase }, receipt.requestId));
           facts.append(fact);
           if (actionPorts.openWorker) facts.append(createButton({
             label: t('projectCoordination.openWorker'), size: 'sm', variant: 'ghost',

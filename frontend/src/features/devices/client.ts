@@ -30,7 +30,7 @@ export interface DevicesClient {
   browsers(signal: AbortSignal): Promise<Source<WireBrowserClient[]>>;
   waits(signal: AbortSignal): Promise<Source<WireWait[]>>;
   home(signal: AbortSignal): Promise<Source<HomeFacts>>;
-  pairCode(kind: 'computer' | 'server', base: string): Promise<PairCode>;
+  pairCode(base: string): Promise<PairCode>;
   confirm(nodeId: string, name: string): Promise<unknown>;
   reject(nodeId: string): Promise<unknown>;
   rename(nodeId: string, name: string): Promise<unknown>;
@@ -104,8 +104,9 @@ export function createDevicesClient(request: Request = transportRequest): Device
         storage: typeof health?.storage?.backend === 'string' ? health.storage.backend : undefined,
       };
     }),
-    pairCode: (kind, base) => request<PairCode>('/api/v4/desktop/pair-code', {
-      method: 'POST', json: { kind }, query: base ? { base } : {}, onError: 'throw',
+    // The mint route ignores a body kind: the redeeming node declares its own kind.
+    pairCode: base => request<PairCode>('/api/v4/desktop/pair-code', {
+      method: 'POST', query: base ? { base } : {}, onError: 'throw',
     }),
     confirm: (nodeId, name) => send(`/api/v4/desktop/nodes/${path(nodeId)}/confirm`, 'POST', name ? { name } : {}),
     reject: nodeId => send(`/api/v4/desktop/nodes/${path(nodeId)}/reject`, 'POST'),

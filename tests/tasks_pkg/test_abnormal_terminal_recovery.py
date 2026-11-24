@@ -192,6 +192,13 @@ def test_output_limit_budget_counts_consecutive_stops_without_progress(phases):
     assert exhausted['last_finish_reason'] == 'abnormal_stop'
     assert task['error']['kind'] == 'abnormal_stop'
     assert 'output-token limit' in task['error']['message']
+    # The exhausted output-limit envelope must not inherit the generic
+    # abnormal_stop "reply may be truncated / click Retry" hint: nothing was
+    # truncated and a plain Retry replays the reasoning-only stall. A custom
+    # hint carries no hintKey so the frontend renders it verbatim.
+    assert 'hintKey' not in task['error']
+    assert 'thinking' in task['error']['hint']
+    assert 'truncated' not in task['error']['hint']
     assert [event['attempt'] for event in phases] == [1, 2, 1, 2]
     assert all(event['max'] == 2 for event in phases)
 

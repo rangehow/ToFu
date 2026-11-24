@@ -13,6 +13,9 @@
   `client-downloads.ts` owns desktop/mobile release-card projection.
   `model-routing-authority.ts` owns routing reads, draft/CAS state and
   serialized persistence through those existing live bindings.
+  A never-loaded editor (null document) is not a draft: preserveDraft and
+  keepDirtyDraft reads must load and adopt the committed authority on a fresh
+  page, so subscription cards cannot project a saved login as signed out.
   Credential replacements use the same queue and settle each acknowledged key
   before refreshing the complete authority; Save never clears the whole draft.
 - `save-export.ts` coordinates the Settings save. `save-input.ts` captures
@@ -63,7 +66,9 @@
   `subscription` provider template: Connect probes the plan's authenticated
   `/models` listing, stages that bundle through the existing Provider add
   command and lets the server persist a secret-free last-good static roster;
-  a failed probe falls back to the compiled template. Disconnect uses
+  a failed probe falls back to the compiled template. The staged provider
+  keeps the template key identity — the probe supplies the roster, never the
+  identity the card projects and disconnect removes. Disconnect uses
   `prepareProviderRemoval`. Start with
   `tests/providers/test_subscription_settings_cards.py`, then the Kimi scenarios
   of `test_settings_import_oauth_lifecycle.py`.

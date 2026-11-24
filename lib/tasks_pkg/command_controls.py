@@ -154,6 +154,13 @@ def reconcile_device_policy(*, user_id: int, deadline_unix_ms: int | None = None
     return {'applied': True}
 
 
+def wake_channel_outbox(*, user_id: int, deadline_unix_ms: int | None = None) -> dict:
+    """Wake this process's channel executors after another process enqueued work."""
+    _admit(deadline_unix_ms)
+    from lib.channels import outbox
+    return {'woken': outbox.wake_local_executors(user_id)}
+
+
 def merge_background_activity(*views):
     """Union per-process views; one swarm run or command appears once."""
     merged = {'swarms': [], 'backgroundCommands': []}
@@ -193,4 +200,6 @@ def apply_command_control(method, task_id, *, user_id, deadline_unix_ms=None, **
         return reconcile_mcp_server(user_id=user_id, deadline_unix_ms=deadline_unix_ms, **params)
     if method == 'device_policy_reconcile' and not params and task_id == '':
         return reconcile_device_policy(user_id=user_id, deadline_unix_ms=deadline_unix_ms)
+    if method == 'channel_outbox_wake' and not params and task_id == '':
+        return wake_channel_outbox(user_id=user_id, deadline_unix_ms=deadline_unix_ms)
     raise ValueError('Unsupported execution command control')

@@ -224,8 +224,10 @@ def stream_chat(body, *, on_thinking=None, on_content=None,
             _fire_attempt_restart('model-limit clamp retry')
             continue
         except REQUEST_REPAIR_ERRORS as e:
-            # Repairs are restrict-only and once per kind; an unrepairable or
-            # repeated rejection keeps its BadRequestError dispatch handling.
+            # Body repairs only remove optional state; a generated required
+            # header is added only for a provider-named safe carrier. Each
+            # repair kind runs once; a repeated rejection keeps its
+            # BadRequestError dispatch handling.
             reason = repair_rejected_request(
                 body, e, _repair_state, log_prefix=log_prefix)
             if not reason or attempt >= retries:

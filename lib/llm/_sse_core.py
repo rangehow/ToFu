@@ -86,6 +86,7 @@ from lib.llm.llm_errors import (
 from lib.llm.request_repair import (
     apply_learned_request_facts,
     mark_status_line_refusal,
+    merge_required_request_headers,
 )
 from lib.log import get_logger
 from lib.model_info import (
@@ -443,9 +444,10 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
     # reusing an already-trimmed wire body would silently lose the immutable
     # executable catalog on the next attempt.
     body = dict(body)
-    # Restrict-only route/conversation evidence, applied to this copy before
-    # any protocol translation reads the canonical fields.
-    apply_learned_request_facts(body)
+    # Route/conversation evidence, applied to this copy before any protocol
+    # translation reads the canonical fields. The returned required headers
+    # ride the final header map even though private body fields are stripped.
+    _required_headers = apply_learned_request_facts(body)
     _route_output_limit_key = str(
         body.get('_route_output_limit_key') or '')
     _raw_archive_context = body.get('_raw_archive_context')
@@ -751,6 +753,7 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
     merge_cache_affinity_headers(
         hdrs, _route_inference_profile, protocol=api_protocol, oauth=oauth,
         key=_cache_affinity_key)
+    merge_required_request_headers(hdrs, _required_headers)
     if oauth != 'codex':
         # Gateway trace correlation. chatgpt.com has no consumer for it, and
         # first-party Codex requests never carry it; plan.trace_id still
@@ -1496,8 +1499,8 @@ class SSEAccumulator:
                 if not self.produced_output():
                     raise
                 # The provider already generated for this attempt, so this is
-                # not an up-front request rejection: a restrict-only retry
-                # would discard delivered output and learn a false fact.
+                # not an up-front request rejection: a repair/restart would
+                # discard delivered output and learn a false fact.
                 raise BadRequestError(str(error)) from error
         _detected_limit = _parse_token_limit_from_error(err_text, _model_id)
         if _detected_limit:

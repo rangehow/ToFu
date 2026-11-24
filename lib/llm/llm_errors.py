@@ -15,6 +15,7 @@ Public exceptions
 - :class:`ContextCompactionError` — local automatic compaction failure
 - :class:`InvalidImageError` — HTTP 400 from image content rejection
 - :class:`InvalidEncryptedContentError` — rejected Responses state; never replay unchanged
+- :class:`MissingRequestHeaderError` — a safe generated session/request header is required
 - :class:`StreamOnlyError` — HTTP 400 from non-streaming on stream-only models
 
 Public classifier
@@ -581,8 +582,26 @@ class ThinkingBlockBindingError(BadRequestError):
     """
 
 
+class MissingRequestHeaderError(BadRequestError):
+    """HTTP 400 naming one request header the route requires.
+
+    ``header`` is a lowercase, syntactically valid header name that can carry
+    an opaque generated identifier (session, request, trace, correlation or
+    idempotency). Credential-bearing and transport-reserved names are never
+    typed as repairable. The stream/chat loops retry the same request once
+    with a generated value and learn a route-scoped requirement; when the
+    error escapes it keeps ordinary ``BadRequestError`` dispatch handling.
+    """
+
+    def __init__(self, message, *, header, error_code=''):
+        super().__init__(message)
+        self.header = header
+        self.error_code = error_code
+
+
 REQUEST_REPAIR_ERRORS = (UnsupportedRequestParameterError,
-                         ThinkingBlockBindingError)
+                         ThinkingBlockBindingError,
+                         MissingRequestHeaderError)
 
 
 class EndpointUnreachableError(Exception):
@@ -1114,6 +1133,45 @@ _UNSUPPORTED_PARAMETER_CODES = frozenset({
     'unsupported_parameter', 'unknown_parameter'})
 _ERROR_CODE_RE = re.compile(r'[A-Za-z0-9_.:-]{1,64}')
 
+# A missing required header is repairable only when a fresh opaque identifier
+# can satisfy it. The name vocabulary stays semantic and provider-agnostic:
+# session/request/trace/correlation/idempotency carriers, never credentials,
+# cookies, framing or routing-selection headers.
+_HEADER_NAME_RE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}")
+_GENERATED_HEADER_UNSAFE = (
+    'auth', 'key', 'token', 'secret', 'password', 'cookie', 'credential',
+    'signature', 'proxy', 'host', 'content-length', 'transfer-encoding',
+)
+_GENERATED_HEADER_SUFFIXES = (
+    'session', 'session-id', 'sessionid',
+    'request-id', 'requestid',
+    'trace-id', 'traceid',
+    'correlation-id', 'correlationid',
+    'idempotency-key',
+)
+_MISSING_HEADER_NAME = r'''["'`]?(?P<name>[!#$%&*+.^_|~0-9A-Za-z-]{1,128})["'`]?'''
+_MISSING_HEADER_STOPWORDS = frozenset({
+    'a', 'an', 'header', 'is', 'missing', 'required', 'request', 'the',
+})
+_MISSING_HEADER_PHRASES = (
+    re.compile(r'\bmissing\s+(?:required\s+)?(?:request\s+)?header\s*[:=\-]?\s*'
+               + _MISSING_HEADER_NAME, re.IGNORECASE),
+    re.compile(r'\brequired\s+(?:request\s+)?header\s*[:=\-]?\s*'
+               + _MISSING_HEADER_NAME, re.IGNORECASE),
+    re.compile(r'\bmissing\s+(?!required\b)' + _MISSING_HEADER_NAME
+               + r'\s+(?:request\s+)?header\b', re.IGNORECASE),
+    re.compile(r'\bheader\s+' + _MISSING_HEADER_NAME
+               + r'\s+(?:is\s+)?(?:missing|required|absent)\b', re.IGNORECASE),
+    re.compile(r'(?<![A-Za-z0-9_-])' + _MISSING_HEADER_NAME
+               + r'\s+header\s+(?:is\s+)?(?:missing|required|absent)\b',
+               re.IGNORECASE),
+    re.compile(r'\brequest\s+is\s+missing\s+' + _MISSING_HEADER_NAME,
+               re.IGNORECASE),
+    re.compile(r'(?<![A-Za-z0-9_-])' + _MISSING_HEADER_NAME
+               + r'\s+(?:is\s+)?(?:required|missing|absent)\b',
+               re.IGNORECASE),
+)
+
 _THINKING_BINDING_MISMATCH_RE = re.compile(
     r'messages\.\d+\.content\.\d+:\s*Invalid `signature` in `thinking` block\.'
     r'\s*The block is bound to a different conversation')
@@ -1169,6 +1227,67 @@ def _unsupported_request_parameter(text):
     if param is None:
         return None
     return param, code
+
+
+def _safe_generated_header_name(name):
+    """Return a normalized opaque-id header name, or '' when unsupported."""
+    if not isinstance(name, str):
+        return ''
+    name = name.strip()
+    if not name or not _HEADER_NAME_RE.fullmatch(name):
+        return ''
+    lower = name.lower()
+    canonical = lower.replace('_', '-')
+    if canonical.endswith('idempotency-key'):
+        prefix = canonical[:-len('idempotency-key')]
+        if any(marker in prefix for marker in _GENERATED_HEADER_UNSAFE):
+            return ''
+        return lower
+    if any(marker in lower for marker in _GENERATED_HEADER_UNSAFE):
+        return ''
+    if any(canonical.endswith(suffix.replace('_', '-'))
+           for suffix in _GENERATED_HEADER_SUFFIXES):
+        return lower
+    return ''
+
+
+def _missing_request_header(text):
+    """Return ``(generated_header_name, error_code)`` for one required header.
+
+    Only a deterministic 400 body that names exactly one safe opaque-id header
+    is repairable. Multiple names, credential/framing headers and free-text
+    hints without a named header stay a generic BadRequestError.
+    """
+    if not isinstance(text, str) or not text:
+        return None
+    error, message = _provider_error_projection(text)
+    names = {match.group('name') for phrase in _MISSING_HEADER_PHRASES
+             for match in phrase.finditer(message)}
+    code = ''
+    if error is not None:
+        raw_code = error.get('code')
+        raw_type = error.get('type')
+        raw_param = error.get('param')
+        for candidate in (raw_code, raw_type):
+            if (isinstance(candidate, str)
+                    and _ERROR_CODE_RE.fullmatch(candidate)):
+                code = candidate
+                break
+        if isinstance(raw_param, str) and raw_param:
+            if names or any(marker in str(raw_code or raw_type or '').lower()
+                            for marker in ('missing', 'required')):
+                names.add(raw_param)
+    safe = set()
+    for raw_name in names:
+        if str(raw_name).strip().lower() in _MISSING_HEADER_STOPWORDS:
+            continue
+        name = _safe_generated_header_name(raw_name)
+        if not name:
+            return None
+        safe.add(name)
+    if len(safe) != 1:
+        return None
+    return next(iter(safe)), code
 
 
 def _is_thinking_binding_mismatch(text):
@@ -1524,7 +1643,8 @@ def _classify_http_error(status_code: int, err_msg: str, model: str,
         StreamOnlyError, ModelRouteMissingError, BadRequestError,
         ModelRouteUnavailableError,
         UnsupportedRequestParameterError, ThinkingBlockBindingError,
-        InvalidEncryptedContentError, RetryableAPIError, or generic Exception.
+        MissingRequestHeaderError, InvalidEncryptedContentError,
+        RetryableAPIError, or generic Exception.
     """
     # Exact structured state rejection outranks HTTP status and heuristic
     # text matchers. Never log/retain a message that may contain ciphertext.
@@ -1674,6 +1794,14 @@ def _classify_http_error(status_code: int, err_msg: str, model: str,
                            display_msg[:_ERR_BODY_LIMIT])
             raise UnsupportedRequestParameterError(
                 display_msg, param=_param, error_code=_code)
+        _missing_header = _missing_request_header(err_msg)
+        if _missing_header is not None:
+            _header, _code = _missing_header
+            logger.warning('%s Route requires request header %s (HTTP 400, '
+                           'code=%s): %s', log_prefix, _header,
+                           _code or '-', display_msg[:_ERR_BODY_LIMIT])
+            raise MissingRequestHeaderError(
+                display_msg, header=_header, error_code=_code)
         if _is_image_error(err_msg):
             logger.warning('%s Image content error (HTTP 400): %s',
                            log_prefix, err_msg[:_ERR_BODY_LIMIT])

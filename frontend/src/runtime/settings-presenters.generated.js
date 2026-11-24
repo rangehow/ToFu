@@ -2367,11 +2367,13 @@ function _renderMatrixRow(providerId, entry, id, rowPos, rowCount, credentials, 
     labelCell = '<td class="stg-mx-model alias' + (globallyOff ? ' model-off' : '') +
         (isLastInGroup ? ' last' : '') +
         '" style="--alias-hue:' + hue + '">' +
+      '<div class="stg-mx-model-card"><div class="stg-mx-identity">' +
       '<span class="stg-mx-tree">' + connector + '</span>' +
       '<span class="stg-mx-aliasidx">' + rowPos + '</span>' +
       '<span class="stg-mx-brand">' + brandSvg + '</span>' +
       '<span class="stg-mx-mid alias-id" data-request-deployment="' +
         escapeHtml((_stgModelRouting.deployments[depIndex] || {}).deployment_id || '') + '" title="' + escapeHtml(id) + '">' + escapeHtml(id) + '</span>' +
+      '</div></div>' +
       '<span class="stg-mx-rowacts">' + rowProbeBtn +
         (depIndex != null
           ? '<button type="button" class="stg-mx-act del" title="' + escapeHtml(t('settings.matrixRemoveAliasHint')) + '" ' +
@@ -2402,6 +2404,7 @@ function _renderMatrixRow(providerId, entry, id, rowPos, rowCount, credentials, 
     labelCell = '<td class="stg-mx-model root' + (isLogicalHead ? ' logical' : '') +
         (globallyOff ? ' model-off' : '') + (entry.pending ? ' pending' : '') +
         (entry.retired ? ' retired' : '') + '">' +
+      '<div class="stg-mx-model-card"><div class="stg-mx-identity">' +
       '<label class="stg-toggle stg-mx-gtoggle" title="' + escapeHtml(t('settings.matrixGlobalToggle')) + '" data-tofu-action="event.stopPropagation();">' +
         '<input type="checkbox"' + (globallyOff ? '' : ' checked') +
           ' data-tofu-action-change="_setModelRoutingCollectionField(\'offerings\',' +
@@ -2411,11 +2414,15 @@ function _renderMatrixRow(providerId, entry, id, rowPos, rowCount, credentials, 
       '<span class="stg-mx-brand">' + brandSvg + '</span>' +
       '<span class="stg-mx-mid' + (entry.retired ? ' retired' : '') + '" title="' + escapeHtml(id || '') + '">' +
         escapeHtml(id || '(unnamed)') + '</span>' +
+      '</div>' +
+      '<div class="stg-mx-badges">' +
       _mxStateChips(entry) +
       presetBadge +
       countBadge +
-      rootActs +
+      '</div>' +
       _mxMetaHtml(entry) +
+      '</div>' +
+      rootActs +
     '</td>';
   }
 

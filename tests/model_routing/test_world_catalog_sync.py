@@ -154,9 +154,14 @@ def test_world_catalog_never_reinserts_an_incomplete_owner_draft():
     draft = repository.compare_and_swap(boundary, changed, expected_revision=current.revision)
     followup = sync_world_model_catalog(boundary=boundary, repository=repository)
     assert followup['added'] == 0
+    rows = repository.get(boundary).document['models']
     assert any(row['model_id'] == 'grok-4.20' and row['registration_state'] == 'pending_metadata'
-               for row in repository.get(boundary).document['models'])
-    assert repository.get(boundary).revision == draft.revision
+               for row in rows)
+    # The only write left for an existing draft is the display-name repair:
+    # its raw-id name carries no naming decision (docs/MODEL_REGISTRATION.md).
+    assert followup['display_names_filled'] >= 1
+    assert next(row['display_name'] for row in rows if row['model_id'] == 'grok-4.20') == 'Grok 4.20'
+    assert repository.get(boundary).revision == draft.revision + 1
 
 
 def test_id_echo_display_name_adopts_the_authored_template_name():
@@ -177,12 +182,14 @@ def test_id_echo_display_name_adopts_the_authored_template_name():
         edited, {'display_name': 'DeepSeek V4.1 Flash'}) is False
     assert edited['display_name'] == 'My DS'
 
-    # No authored name, or a name that is just the id again, changes nothing.
+    # Without an authored name the wire id is normalized mechanically: a raw
+    # id is never a published display name.
     untouched = {'model_id': 'x', 'display_name': 'x'}
-    assert _adopt_declared_name(untouched, {}) is False
-    assert _adopt_declared_name(
-        untouched, {'display_name': 'x'}) is False
-    assert untouched['display_name'] == 'x'
+    assert _adopt_declared_name(untouched, {}) is True
+    assert untouched['display_name'] == 'X'
+    untouched = {'model_id': 'x', 'display_name': 'x'}
+    assert _adopt_declared_name(untouched, {'display_name': 'x'}) is True
+    assert untouched['display_name'] == 'X'
 
     # The template name survives an end-to-end sync rather than being
     # overwritten by the registry row it was copied from.

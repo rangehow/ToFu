@@ -54,19 +54,21 @@
     "migration": {"$ref": "#/$defs/migrationMetadata"},
     "subscription_accounts": {
       "x-tofu-private": true,
-      "description": "Private OAuth lifecycle metadata, omitted from generic routing projections. The encrypted secret reference identifies one immutable authorization generation.",
+      "description": "Private subscription-account metadata, omitted from generic routing projections. An oauth row names one immutable encrypted token generation; an api_key row names the routing credential that owns the plan key.",
       "type": "array",
       "items": {
         "type": "object", "additionalProperties": false,
-        "required": ["provider", "account_id", "subject_fingerprint", "secret_reference", "alias", "is_default", "expires_at"],
+        "required": ["provider", "account_id", "subject_fingerprint", "secret_reference", "alias", "is_default", "expires_at", "method", "credential_id"],
         "properties": {
-          "provider": {"enum": ["codex", "claude", "kimi"]},
+          "provider": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"},
           "account_id": {"type": "string", "pattern": "^oa_[a-f0-9]{32}$"},
           "subject_fingerprint": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
-          "secret_reference": {"type": "string", "pattern": "^oauth_[a-f0-9]{32}$"},
+          "secret_reference": {"type": "string", "pattern": "^(oauth_[a-f0-9]{32})?$"},
           "alias": {"type": "string", "maxLength": 128},
           "is_default": {"type": "boolean"},
-          "expires_at": {"type": "number", "minimum": 0}
+          "expires_at": {"type": "number", "minimum": 0},
+          "method": {"enum": ["browser", "device", "api_key"]},
+          "credential_id": {"type": "string", "maxLength": 256}
         }
       }
     },

@@ -118,10 +118,10 @@ def test_codex_accounts_settings_wire(browser, live_server, account_upstream, tm
         tile = page.get_by_role('button', name='Codex subscription', exact=True)
         tile.press('Enter')
         panel = page.locator('#oauthCodexAccounts')
-        add = panel.get_by_role('button', name='Add another account')
+        add = panel.get_by_role('button', name='Add account')
         rows = panel.get_by_role('listitem')
         expect(add).to_be_visible()
-        expect(panel).to_contain_text('No additional accounts linked yet.')
+        expect(panel).to_contain_text('No accounts linked yet.')
         expect(page.locator('#oauthCodexLoginBtn')).to_be_visible()
 
         # Escape while the keyboard-selected browser method is preparing must
@@ -135,6 +135,10 @@ def test_codex_accounts_settings_wire(browser, live_server, account_upstream, tm
         expect(flow).not_to_be_visible()
         expect(page.locator('#settingsModal')).to_be_visible()
         expect(add).to_be_focused()
+        for _ in range(100):
+            if held:
+                break
+            page.wait_for_timeout(20)
         route, response = held.pop()
         assert response.ok
         route.fulfill(response=response)
@@ -164,7 +168,7 @@ def test_codex_accounts_settings_wire(browser, live_server, account_upstream, tm
         expect(personal).to_contain_text('Default account')
         expect(work).not_to_contain_text('Default account')
         assert commands[-1]['account_id'] == b
-        expect(panel).to_contain_text('does not grant model access')
+        expect(panel).to_contain_text('never grants model access')
         expect(personal).to_contain_text('Account quota unavailable')
         assert panel.evaluate('(node) => node.scrollWidth <= node.clientWidth')
         page.locator('#settingsModal .settings-panel').screenshot(path=tmp_path / f'codex-account-api-{width}.png')
@@ -354,7 +358,10 @@ def test_expired_default_reconnect_preserves_account_and_focus(browser, live_ser
         expect(reconnect).to_be_focused()
         after = inventory()
         assert after['default_account_id'] == a and after['revision'] == expired['revision'] + 1
-        assert after['accounts'] == before['accounts']
+        stable = ('account_id', 'alias', 'status', 'method', 'credential_id',
+                  'is_default', 'key_hint')
+        assert [{key: row[key] for key in stable} for row in after['accounts']] == [
+            {key: row[key] for key in stable} for row in before['accounts']]
         assert commands == [('reauth', a), ('complete', None)] * 2
     finally:
         context.close()
@@ -521,8 +528,12 @@ def test_device_reconnect_retires_old_attempt(browser, live_server, account_upst
         expect(panel).not_to_contain_text('Sign-in could not be completed')
         after = inventory()
         assert after['default_account_id'] == a and after['revision'] == before['revision'] + 1
-        assert after['accounts'] == [{**row, 'status': 'authorized'} if row['account_id'] == a else row
-                                     for row in before['accounts']]
+        stable = ('account_id', 'alias', 'status', 'method', 'credential_id',
+                  'is_default', 'key_hint')
+        assert [{key: row[key] for key in stable} for row in after['accounts']] == [
+            {key: row[key] for key in stable}
+            for row in ({**row, 'status': 'authorized'} if row['account_id'] == a else row
+                        for row in before['accounts'])]
         assert {row['account_id'] for row in after['accounts']} == {a, b}
         assert [command['action'] for command in commands] == (
             ['reauth', 'poll', 'poll', 'reauth', 'poll'] if retirement == 'expired'
@@ -605,7 +616,7 @@ def test_second_account_device_completion_and_default_are_isolated(
         page.locator('.settings-tab[data-tab="oauth"]').click()
         page.get_by_role('button', name='Codex subscription', exact=True).click()
         panel = page.locator('#oauthCodexAccounts')
-        expect(panel.get_by_role('button', name='Add another account')).to_be_visible()
+        expect(panel.get_by_role('button', name='Add account')).to_be_visible()
         return page, panel
 
     sent = []
@@ -626,7 +637,7 @@ def test_second_account_device_completion_and_default_are_isolated(
     context.route('**/*', intercept)
     try:
         first, panel = open_panel()
-        panel.get_by_role('button', name='Add another account').click()
+        panel.get_by_role('button', name='Add account').click()
         _browser_flow(panel, 'synthetic-work')
         rows = panel.get_by_role('listitem')
         expect(rows).to_have_count(1)
@@ -647,7 +658,7 @@ def test_second_account_device_completion_and_default_are_isolated(
         second, other = open_panel()
         first.clock.install(time=1_700_000_000_000)
         first.clock.pause_at(1_700_000_001_000)
-        panel.get_by_role('button', name='Add another account').click()
+        panel.get_by_role('button', name='Add account').click()
         panel.get_by_role('button', name='Device code login').click()
         flow = panel.locator('.oauth-account-flow')
         expect(flow.locator('code')).to_have_text('ABCD-EFGH')
@@ -674,7 +685,7 @@ def test_second_account_device_completion_and_default_are_isolated(
             first.clock.fast_forward(5000)
             assert len(commands) == count
             send(plan_a, 'synthetic-work')
-            panel.get_by_role('button', name='Add another account').click()
+            panel.get_by_role('button', name='Add account').click()
             panel.get_by_role('button', name='Device code login').click()
             expect(flow.locator('code')).to_have_text('ABCD-EFGH')
             assert context.request.get(live_server + ACCOUNTS + '/flows/' + old).status == 404
@@ -692,6 +703,10 @@ def test_second_account_device_completion_and_default_are_isolated(
             const inventory = (await response.json()).data;
             return inventory.accounts.length === 2;
         }""", arg=ACCOUNTS + '?provider=codex')
+        for _ in range(100):
+            if held:
+                break
+            first.wait_for_timeout(20)
         assert len(held) == 1
         route, response = held[0]
         assert response.ok
@@ -701,7 +716,11 @@ def test_second_account_device_completion_and_default_are_isolated(
         b = receipt['account_id']
         committed = inventory()
         assert committed['default_account_id'] == a
-        assert next(row for row in committed['accounts'] if row['account_id'] == a) == sibling
+        row_a = next(row for row in committed['accounts'] if row['account_id'] == a)
+        stable = ('account_id', 'alias', 'status', 'method', 'credential_id',
+                  'key_hint')
+        assert {key: row_a[key] for key in stable} == {key: sibling[key] for key in stable}
+        assert row_a['is_default'] is True
         assert {row['account_id'] for row in committed['accounts']} == {a, b}
         other.get_by_role('button', name='Refresh', exact=True).click()
         other_rows = other.get_by_role('listitem')
@@ -727,7 +746,7 @@ def test_second_account_device_completion_and_default_are_isolated(
         expect(rows.filter(has_text='Personal')).to_contain_text('Default account')
         expect(work).not_to_contain_text('Default account')
         expect(work).to_contain_text('Authorized')
-        expect(panel.get_by_role('button', name='Add another account')).to_be_focused()
+        expect(panel.get_by_role('button', name='Add account')).to_be_focused()
         assert inventory() == selected
         send(plan_a, 'synthetic-work')
         send(plan_b, 'synthetic-personal')

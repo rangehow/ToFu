@@ -1,12 +1,22 @@
-"""Internal owner-scoped subscription account lifecycle; no provider I/O."""
+"""Owner-scoped subscription account lifecycle; no provider I/O except key proof.
+
+Rows in ``subscription_accounts`` describe OAuth token generations and plan-key
+accounts. OAuth rows own their encrypted token; plan-key rows name the routing
+credential that carries the plan key, so both methods expose the same alias,
+default, status and removal semantics.
+"""
 from dataclasses import dataclass, field
+import copy
 import hashlib
 import json
 import secrets
 import time
 
 from lib.model_routing.domain import ModelRoutingError
-from lib.model_routing.subscription_accounts import ACCOUNT_FIELD, PROVIDERS, normalize_accounts
+from lib.model_routing.subscription_accounts import ACCOUNT_FIELD, normalize_accounts
+from lib.oauth.subscriptions import (
+    account_provider_for_subscription, oauth_subscription, plan_subscription,
+    subscription_specs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,6 +26,7 @@ class AccountIntent:
     account_id: str
     expected_revision: int
     reauth: bool
+    method: str = 'browser'
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,50 +41,164 @@ def _missing():
     return ModelRoutingError('Subscription account unavailable', kind='subscription_account_unavailable')
 
 
+def _key_rejected():
+    return ModelRoutingError('The subscription credential was rejected',
+                             kind='subscription_account_key_rejected')
+
+
 class SubscriptionAccounts:
     def __init__(self, repository):
         self.repository = repository
 
     def _read(self, boundary, provider, expected_revision=None):
-        if provider not in PROVIDERS:
+        namespace = account_provider_for_subscription(provider)
+        if not namespace:
             raise _missing()
         current = self.repository.get(boundary)
         if expected_revision is not None and (type(expected_revision) is not int or current.revision != expected_revision):
             raise ModelRoutingError('Subscription accounts changed', kind='model_routing_revision_conflict')
-        return current, [dict(row) for row in current.document.get(ACCOUNT_FIELD, ())]
+        return current, [dict(row) for row in current.document.get(ACCOUNT_FIELD, ())
+                         if row['provider'] == namespace]
 
     @staticmethod
     def _find(rows, provider, account_id):
-        row = next((row for row in rows if row['provider'] == provider and row['account_id'] == account_id), None)
+        namespace = account_provider_for_subscription(provider)
+        row = next((row for row in rows if row['provider'] == namespace and row['account_id'] == account_id), None)
         if row is None:
             raise _missing()
         return row
 
-    def _commit(self, current, rows):
-        return self.repository.compare_and_swap(
-            current.boundary, {**current.document, ACCOUNT_FIELD: normalize_accounts(rows)},
+    def _commit(self, current, rows, *, document=None, cleanup_references=(),
+                namespace=None):
+        existing = [dict(row) for row in current.document.get(ACCOUNT_FIELD, ())]
+        if namespace is None:
+            providers = {row['provider'] for row in rows}
+            namespace = next(iter(providers)) if len(providers) == 1 else None
+        if namespace is not None:
+            existing = [row for row in existing if row['provider'] != namespace]
+        candidate = {
+            **(document or current.document),
+            ACCOUNT_FIELD: normalize_accounts([*existing, *rows]),
+        }
+        committed = self.repository.compare_and_swap(
+            current.boundary, candidate,
             expected_revision=current.revision, account_mutation=True)
+        for reference in cleanup_references:
+            if not reference:
+                continue
+            try:
+                self.repository.delete_secret(current.boundary, reference)
+            except Exception:
+                # The repository's orphan collector owns deferred cleanup.
+                pass
+        return committed
+
+    # ── Inventory ──────────────────────────────────────────────────────
 
     def inventory(self, boundary, provider):
         current, rows = self._read(boundary, provider)
-        selected, summaries = None, []
+        if plan_subscription(provider) is not None:
+            from lib.oauth.plan_accounts import plan_account_rows
+
+            accounts = plan_account_rows(current.document, provider, rows)
+            return {
+                'provider': provider,
+                'revision': current.revision,
+                'default_account_id': next(
+                    (row['account_id'] for row in accounts if row['is_default']), None),
+                'accounts': accounts,
+            }
         now = time.time()
+        selected, summaries = None, []
         for row in rows:
-            if row['provider'] != provider:
+            if row.get('method') == 'api_key':
                 continue
             if row['is_default']:
                 selected = row['account_id']
-            summaries.append({'account_id': row['account_id'], 'alias': row['alias'],
-                              'status': 'authorized' if row['expires_at'] > now else 'needs_reauth'})
+            summaries.append({
+                'account_id': row['account_id'],
+                'alias': row['alias'],
+                'status': 'authorized' if row['expires_at'] > now else 'needs_reauth',
+                'method': 'oauth',
+                'credential_id': '',
+                'is_default': bool(row['is_default']),
+                'key_hint': '',
+                'expires_at': row['expires_at'],
+            })
+        summaries.sort(key=lambda row: (not row['is_default'], row['account_id']))
         return {'provider': provider, 'revision': current.revision,
                 'default_account_id': selected, 'accounts': summaries}
 
-    def begin(self, boundary, provider, expected_revision, *, account_id=None):
+    def directory(self, boundary):
+        """One read of every subscription's connection and account summary."""
+        current = self.repository.get(boundary)
+        accounts = current.document.get(ACCOUNT_FIELD, ())
+        subscriptions = []
+        for spec in subscription_specs():
+            namespace = account_provider_for_subscription(spec.provider_id)
+            provider_accounts = [
+                row for row in accounts if row.get('provider') == namespace]
+            if spec.is_plan_key:
+                from lib.oauth.plan_accounts import plan_account_rows, plan_credentials
+
+                credentials = plan_credentials(current.document, spec.provider_id)
+                projected = plan_account_rows(
+                    current.document, spec.provider_id, provider_accounts)
+                connected = bool(credentials)
+                ready = sum(1 for row in projected if row['status'] == 'authorized')
+                default = next(
+                    (row['account_id'] for row in projected if row['is_default']), None)
+                model_count = _confirmed_model_count(
+                    current.document, spec.provider_id)
+            else:
+                token = _oauth_token(spec.provider_id)
+                token_ready = bool(token) and (
+                    not token.get('expire')
+                    or float(token.get('expire') or 0) > time.time())
+                projected = []
+                connected = bool(token) or bool(provider_accounts)
+                ready = (sum(1 for row in provider_accounts
+                             if row['expires_at'] > time.time())
+                         if provider_accounts else (1 if token_ready else 0))
+                default = next(
+                    (row['account_id'] for row in provider_accounts
+                     if row['is_default']), None)
+                managed_id = _oauth_managed_provider(spec.provider_id)
+                model_count = _confirmed_model_count(
+                    current.document, managed_id) if managed_id else 0
+            subscriptions.append({
+                'provider': spec.provider_id,
+                'name': spec.name,
+                'brand': spec.brand,
+                'method': spec.method,
+                'multi_account': spec.multi_account,
+                'connected': connected,
+                'account_count': len(projected) if spec.is_plan_key else (
+                    len(provider_accounts) or (1 if connected else 0)),
+                'ready_account_count': ready,
+                'default_account_id': default,
+                'model_count': model_count,
+                'key_console_url': spec.key_console_url,
+                'terms_url': spec.terms_url,
+            })
+        return {'revision': current.revision, 'subscriptions': subscriptions}
+
+    # ── OAuth account flows ────────────────────────────────────────────
+
+    def begin(self, boundary, provider, expected_revision, *, account_id=None,
+              method='browser'):
+        spec = oauth_subscription(provider)
+        if spec is None or not spec.multi_account:
+            raise _missing()
         _, rows = self._read(boundary, provider, expected_revision)
         if account_id is not None:
-            self._find(rows, provider, account_id)
-        return AccountIntent(boundary, provider, account_id if account_id is not None else 'oa_' + secrets.token_hex(16),
-                             expected_revision, account_id is not None)
+            row = self._find(rows, provider, account_id)
+            if row.get('method') == 'api_key':
+                raise _missing()
+        return AccountIntent(
+            boundary, provider,
+            account_id if account_id is not None else 'oa_' + secrets.token_hex(16),
+            expected_revision, account_id is not None, method)
 
     def complete(self, intent, *, verified_subject, token, expires_at):
         """Only a provider-owned exchange may supply the verified subject and token."""
@@ -81,49 +206,236 @@ class SubscriptionAccounts:
             raise _missing()
         current, rows = self._read(intent.boundary, intent.provider, intent.expected_revision)
         subject = hashlib.sha256(verified_subject.encode()).hexdigest()
+        namespace = account_provider_for_subscription(intent.provider)
         if intent.reauth:
             row = self._find(rows, intent.provider, intent.account_id)
             if not secrets.compare_digest(row['subject_fingerprint'], subject):
                 raise _missing()
         else:
-            if any(row['provider'] == intent.provider and row['subject_fingerprint'] == subject for row in rows):
+            if any(row['provider'] == namespace and row['subject_fingerprint'] == subject for row in rows):
                 raise ModelRoutingError('Subscription account already linked', kind='subscription_account_exists')
-            row = {'provider': intent.provider, 'account_id': intent.account_id,
+            row = {'provider': namespace, 'account_id': intent.account_id,
                    'subject_fingerprint': subject, 'alias': '', 'is_default': False,
-                   'secret_reference': 'oauth_' + '0' * 32}
+                   'secret_reference': 'oauth_' + '0' * 32,
+                   'method': intent.method, 'credential_id': ''}
             rows.append(row)
         row['expires_at'] = expires_at
-        normalize_accounts(rows)
-        secret = self.repository.put_secret(intent.boundary, json.dumps(token, allow_nan=False), subscription_account=True)
+        secret = self.repository.put_secret(intent.boundary, json.dumps(token, allow_nan=False),
+                                            subscription_account=True)
         row['secret_reference'] = secret['secret_reference']
         # On ambiguous success the existing orphan collector, not a caller retry,
         # determines whether the freshly staged reference remains reachable.
-        self._commit(current, rows)
+        self._commit(current, rows,
+                     namespace=account_provider_for_subscription(intent.provider))
         return intent.account_id
 
-    def update(self, boundary, provider, account_id, expected_revision, *, action, alias=None):
+    # ── Plan-key accounts ──────────────────────────────────────────────
+
+    def add_plan(self, boundary, provider, expected_revision, *, api_key, alias=''):
+        from lib.oauth import plan_accounts
+
+        spec = plan_subscription(provider)
+        if spec is None:
+            raise _missing()
+        key = str(api_key or '').strip()
+        if not key or len(key) > 16_384:
+            raise _key_rejected()
         current, rows = self._read(boundary, provider, expected_revision)
+        subject = plan_accounts.subject_fingerprint(provider, key)
+        if any(row['subject_fingerprint'] == subject for row in rows):
+            raise ModelRoutingError('Subscription account already linked',
+                                    kind='subscription_account_exists')
+        known_credentials = {row['credential_id'] for row in rows}
+        for existing in plan_accounts.plan_credentials(current.document, provider):
+            if existing.get('credential_id') in known_credentials:
+                continue
+            if _legacy_plan_subject(
+                    self.repository, boundary, provider, existing) == subject:
+                raise ModelRoutingError('Subscription account already linked',
+                                        kind='subscription_account_exists')
+        plan_accounts.verify_plan_key(provider, key)
+        document = copy.deepcopy(current.document)
+        if plan_accounts.plan_access(document, provider) is None:
+            plan_accounts.merge_plan_provider(document, provider)
+        credential_id = plan_accounts.new_credential_id()
+        staged = self.repository.put_secret(boundary, plan_accounts.secret_payload(key))
+        try:
+            credential = plan_accounts.build_credential(
+                document, provider, credential_id,
+                secret_reference=staged['secret_reference'])
+            credential['key_hint'] = staged['key_hint']
+            document['credentials'].append(credential)
+            account_id = plan_accounts.account_id_for_credential(provider, credential_id)
+            rows.append({
+                'provider': account_provider_for_subscription(provider),
+                'account_id': account_id,
+                'subject_fingerprint': subject,
+                'secret_reference': '',
+                'alias': _alias(alias),
+                'is_default': not any(row['is_default'] for row in rows),
+                'expires_at': 0,
+                'method': 'api_key',
+                'credential_id': credential_id,
+            })
+            from lib.model_routing.registration import prepare_registration_document
+            document = prepare_registration_document(
+                document, previous=current.document)
+            committed = self._commit(
+                current, rows, document=document,
+                namespace=account_provider_for_subscription(provider))
+        except Exception:
+            try:
+                self.repository.delete_secret(boundary, staged['secret_reference'])
+            except Exception:
+                pass
+            raise
+        return {'account_id': account_id, 'revision': committed.revision}
+
+    def rekey_plan(self, boundary, provider, account_id, expected_revision, *, api_key,
+                   alias=None):
+        from lib.oauth import plan_accounts
+
+        spec = plan_subscription(provider)
+        if spec is None:
+            raise _missing()
+        key = str(api_key or '').strip()
+        if not key or len(key) > 16_384:
+            raise _key_rejected()
+        current, rows = self._read(boundary, provider, expected_revision)
+        credential = plan_accounts.credential_for_account(
+            current.document, provider, account_id)
+        if credential is None:
+            raise _missing()
+        subject = plan_accounts.subject_fingerprint(provider, key)
+        if any(row['subject_fingerprint'] == subject and row['account_id'] != account_id
+               for row in rows):
+            raise ModelRoutingError('Subscription account already linked',
+                                    kind='subscription_account_exists')
+        for existing in plan_accounts.plan_credentials(current.document, provider):
+            if existing['credential_id'] == credential['credential_id']:
+                continue
+            if _legacy_plan_subject(
+                    self.repository, boundary, provider, existing) == subject:
+                raise ModelRoutingError('Subscription account already linked',
+                                        kind='subscription_account_exists')
+        plan_accounts.verify_plan_key(provider, key)
+        row = next((item for item in rows if item['account_id'] == account_id), None)
+        if row is None:
+            row = {
+                'provider': account_provider_for_subscription(provider),
+                'account_id': account_id, 'subject_fingerprint': subject,
+                'secret_reference': '', 'alias': '', 'is_default': False,
+                'expires_at': 0, 'method': 'api_key',
+                'credential_id': credential['credential_id'],
+            }
+            rows.append(row)
+        if alias is not None:
+            row['alias'] = _alias(alias)
+        document = copy.deepcopy(current.document)
+        document_credential = next(
+            item for item in document['credentials']
+            if item['credential_id'] == credential['credential_id'])
+        old_reference = str(document_credential.get('secret_reference') or '')
+        staged = self.repository.put_secret(boundary, plan_accounts.secret_payload(key))
+        try:
+            document_credential['secret_reference'] = staged['secret_reference']
+            document_credential['key_hint'] = staged['key_hint']
+            row['subject_fingerprint'] = subject
+            committed = self._commit(
+                current, rows, document=document,
+                cleanup_references=(old_reference,),
+                namespace=account_provider_for_subscription(provider))
+        except Exception:
+            try:
+                self.repository.delete_secret(boundary, staged['secret_reference'])
+            except Exception:
+                pass
+            raise
+        return committed.revision
+
+    # ── Shared account commands ────────────────────────────────────────
+
+    def update(self, boundary, provider, account_id, expected_revision, *, action, alias=None):
+        from lib.oauth import plan_accounts
+
+        spec = plan_subscription(provider)
+        current, rows = self._read(boundary, provider, expected_revision)
+        namespace = account_provider_for_subscription(provider)
+        document = None
+        cleanup = ()
+        if spec is not None:
+            credential = plan_accounts.credential_for_account(
+                current.document, provider, account_id)
+            if credential is None:
+                raise _missing()
+            row = next((item for item in rows if item['account_id'] == account_id), None)
+            if action in {'rename', 'default'} and row is None:
+                row = {
+                    'provider': account_provider_for_subscription(provider),
+                    'account_id': account_id,
+                    'subject_fingerprint': _legacy_plan_subject(
+                        self.repository, boundary, provider, credential),
+                    'secret_reference': '', 'alias': '', 'is_default': False,
+                    'expires_at': 0, 'method': 'api_key',
+                    'credential_id': credential['credential_id'],
+                }
+                rows.append(row)
+            if action == 'rename':
+                row['alias'] = _alias(alias)
+            elif action == 'default':
+                for item in rows:
+                    if item['provider'] == row['provider']:
+                        item['is_default'] = item is row
+            elif action == 'remove':
+                document = copy.deepcopy(current.document)
+                document['credentials'] = [
+                    item for item in document['credentials']
+                    if item['credential_id'] != credential['credential_id']]
+                rows = [item for item in rows if item['account_id'] != account_id]
+                cleanup = tuple(
+                    ref for ref in (credential.get('secret_reference'),) if ref)
+                if not plan_accounts.plan_credentials(document, provider):
+                    from lib.model_routing.managed_provider import (
+                        remove_provider_resources_in_place)
+                    cleanup += tuple(remove_provider_resources_in_place(
+                        document, provider))
+                    rows = [item for item in rows if item['provider'] != namespace]
+            else:
+                raise ValueError('Unknown subscription account command')
+            committed = self._commit(
+                current, rows, document=document, cleanup_references=cleanup,
+                namespace=namespace)
+            return committed.revision
+
         row = self._find(rows, provider, account_id)
+        if row.get('method') == 'api_key':
+            raise _missing()
         if action == 'rename':
-            row['alias'] = alias
+            row['alias'] = _alias(alias)
         elif action == 'default':
             for item in rows:
-                if item['provider'] == provider:
+                if item['provider'] == row['provider']:
                     item['is_default'] = item is row
         elif action == 'remove':
             rows.remove(row)
         else:
             raise ValueError('Unknown subscription account command')
-        committed = self._commit(current, rows)
+        committed = self._commit(current, rows, namespace=namespace)
         return committed.revision
+
+    # ── Issued credential bindings ─────────────────────────────────────
 
     @staticmethod
     def issued_default(authority, provider):
         """Select once from the same snapshot as route admission."""
+        from lib.oauth.subscriptions import account_provider_for_subscription
+
+        namespace = account_provider_for_subscription(provider)
         if provider != 'codex' or ACCOUNT_FIELD not in authority.document:
             return None
         row = next((row for row in authority.document[ACCOUNT_FIELD]
-                    if row['provider'] == provider and row['is_default']), None)
+                    if row['provider'] == namespace and row['is_default']
+                    and row.get('method') != 'api_key'), None)
         if row is None:
             raise _missing()
         return AccountBinding(authority.boundary, provider, row['account_id'], row['secret_reference'])
@@ -135,10 +447,15 @@ class SubscriptionAccounts:
         The grant authorization was already proven against this snapshot's
         account fingerprints; outbound re-proves the bearer at send time.
         """
+        from lib.oauth.subscriptions import account_provider_for_subscription
+
+        namespace = account_provider_for_subscription(provider)
         if provider != 'codex' or ACCOUNT_FIELD not in authority.document:
             raise _missing()
         row = next((row for row in authority.document[ACCOUNT_FIELD]
-                    if row['provider'] == provider and row['account_id'] == account_id), None)
+                    if row['provider'] == namespace
+                    and row['account_id'] == account_id
+                    and row.get('method') != 'api_key'), None)
         if row is None:
             raise _missing()
         return AccountBinding(authority.boundary, provider, row['account_id'], row['secret_reference'])
@@ -147,8 +464,11 @@ class SubscriptionAccounts:
         _, rows = self._read(boundary, provider)
         if account_id is None:
             account_id = next((row['account_id'] for row in rows
-                               if row['provider'] == provider and row['is_default']), None)
+                               if row['provider'] == account_provider_for_subscription(provider)
+                               and row['is_default'] and row.get('method') != 'api_key'), None)
         row = self._find(rows, provider, account_id)
+        if row.get('method') == 'api_key':
+            raise _missing()
         return AccountBinding(boundary, provider, account_id, row['secret_reference'])
 
     def reject_generation(self, binding):
@@ -158,7 +478,8 @@ class SubscriptionAccounts:
         if row['secret_reference'] != binding.secret_reference or row['expires_at'] == 0:
             return
         row['expires_at'] = 0
-        self._commit(current, rows)
+        self._commit(current, rows,
+                     namespace=account_provider_for_subscription(binding.provider))
 
     def revalidate(self, binding):
         _, rows = self._read(binding.boundary, binding.provider)
@@ -173,3 +494,55 @@ class SubscriptionAccounts:
         stored = self.repository.resolve_secret(binding.boundary, binding.secret_reference, subscription_account=True)
         self.revalidate(binding)
         return json.loads(stored)
+
+
+def _alias(value) -> str:
+    text = '' if value is None else str(value).strip()
+    if len(text) > 128 or (text and not text.isprintable()):
+        raise ModelRoutingError('Invalid account alias', kind='subscription_account_alias_invalid')
+    return text
+
+
+def _legacy_plan_subject(repository, boundary, provider, credential) -> str:
+    """A stable metadata fingerprint for a credential created before accounts."""
+    try:
+        from lib.model_routing.dispatch_adapter import decode_credential_secret
+        api_key, _oauth, _headers = decode_credential_secret(
+            repository.resolve_secret(boundary, credential['secret_reference']),
+            kind='api_key')
+        if api_key:
+            from lib.oauth.plan_accounts import subject_fingerprint
+            return subject_fingerprint(provider, api_key)
+    except Exception:
+        pass
+    return hashlib.sha256(
+        f'{provider}\0{credential.get("credential_id", "")}'.encode()).hexdigest()
+
+
+def _oauth_token(provider: str):
+    try:
+        from lib.oauth.token_store import load_token
+        return load_token(provider) or {}
+    except Exception:
+        return {}
+
+
+def _oauth_managed_provider(provider: str) -> str:
+    from lib.oauth.outbound import _MANAGED_SPECS
+    return str((_MANAGED_SPECS.get(provider) or {}).get('id') or '')
+
+
+def _confirmed_model_count(document, provider_id: str) -> int:
+    if not provider_id:
+        return 0
+    access_ids = {
+        row['provider_access_id'] for row in document.get('provider_accesses', ())
+        if row.get('provider_id') == provider_id
+    }
+    return sum(
+        1 for row in document.get('offerings', ())
+        if row.get('provider_access_id') in access_ids
+        and row.get('identity_state') == 'confirmed' and row.get('model'))
+
+
+__all__ = ['AccountBinding', 'AccountIntent', 'SubscriptionAccounts']

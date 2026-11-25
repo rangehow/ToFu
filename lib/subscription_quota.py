@@ -304,6 +304,35 @@ def record_codex_quota(
     return target
 
 
+def account_quota_cache_key(provider: str, account_id: str) -> str:
+    """One owner/account quota identity shared by readers and routing.
+
+    Codex keeps its historical ``oauth_codex:<account>`` spelling; every other
+    subscription records under its provider id so one account's exhaustion
+    never masks a sibling plan key.
+    """
+    account = str(account_id or '').strip()
+    provider = str(provider or '').strip()
+    if not account or not provider:
+        return provider or 'subscription'
+    if provider == 'codex':
+        return f'oauth_codex:{account}'
+    return f'subscription:{provider}:{account}'
+
+
+def record_subscription_quota(snapshot: Mapping[str, Any], *, cache_key: str) -> dict | None:
+    """Publish one secret-free quota snapshot for routing and Settings."""
+    if not isinstance(snapshot, Mapping):
+        return None
+    row = copy.deepcopy(dict(snapshot))
+    key = _normalize_cache_key(cache_key)
+    with _quota_update_lock:
+        previous = _latest_snapshots.get(key)
+        _add_observed_deltas(row, previous)
+        _latest_snapshots.set(key, copy.deepcopy(row))
+    return row
+
+
 def scoped_quota_cache_key(base_scope: str, scoped_account: object) -> str:
     """Per-account quota identity when a bound account generation answered.
 
@@ -353,6 +382,8 @@ __all__ = [
     'parse_codex_usage_payload',
     'record_codex_quota',
     'record_codex_usage_snapshot',
+    'account_quota_cache_key',
+    'record_subscription_quota',
     'scoped_quota_cache_key',
     'latest_subscription_quota',
     'clear_subscription_quota',

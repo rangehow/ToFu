@@ -1,4 +1,4 @@
-/** Subscription account inventory presentation. Only the provider adapter knows wire fields. */
+/** Subscription account inventory presentation. Provider adapters own wire fields. */
 import {createButton, createField} from '../../ui';
 
 export interface AccountUsageBucket {
@@ -18,25 +18,51 @@ export interface AccountUsageSummary {
   window?: {fromMs: number; toMs: number} | null;
   truncated?: boolean;
 }
+export interface AccountQuotaWindow {
+  name: string;
+  used_percent: number;
+  remaining_percent: number;
+  resets_at?: number | null;
+  status?: string;
+}
+export interface AccountQuota {
+  source: 'provider_api';
+  status: 'ok' | 'unavailable';
+  reason?: string;
+  captured_at?: number;
+  windows?: AccountQuotaWindow[];
+}
 export interface SubscriptionAccount {
   id: string;
   alias: string;
-  status: 'ready' | 'expired' | 'pending' | 'error' | 'unknown';
+  status: 'ready' | 'expired' | 'disabled' | 'unknown';
+  method: 'oauth' | 'api_key';
+  credentialId: string;
+  isDefault: boolean;
+  keyHint: string;
+  expiresAt: number;
   usage?: AccountUsageBucket;
+  quota?: AccountQuota;
 }
 export interface SubscriptionAccounts {
+  provider: string;
   accounts: readonly SubscriptionAccount[];
   selectedId: string | null;
   usage?: AccountUsageSummary | null;
+  quotas?: Record<string, AccountQuota>;
 }
 export type AccountCopyKey =
   'cancel' | 'actionFailed' | 'add' | 'alias' | 'default'
-  | 'expired' | 'loadFailed' | 'loading' | 'makeDefault' | 'noneSelected'
+  | 'expired' | 'disabled' | 'loadFailed' | 'loading' | 'makeDefault' | 'noneSelected'
   | 'number' | 'quotaUnavailable' | 'ready' | 'refresh' | 'relogin'
   | 'remove' | 'rename' | 'unknown' | 'working' | 'heading'
   | 'error' | 'waitingAuth' | 'save' | 'empty'
   | 'usageNote' | 'usageWindow' | 'usageUnavailable' | 'usage'
-  | 'usageWithCost' | 'lastUsed' | 'unknownUsage';
+  | 'usageWithCost' | 'lastUsed' | 'unknownUsage'
+  | 'keyLabel' | 'keyHint' | 'keyPlaceholder' | 'aliasPlaceholder'
+  | 'connect' | 'replaceKey' | 'keyRejected' | 'methodOauth' | 'methodKey'
+  | 'expires' | 'resetsAt' | 'quotaHeading' | 'quotaRemaining' | 'keyShort'
+  | 'window5h' | 'window7d' | 'window30d';
 
 export interface AccountTextParams {
   n?: number;
@@ -47,14 +73,20 @@ export interface AccountTextParams {
   from?: string;
   to?: string;
   time?: string;
+  remaining?: number;
 }
 
 export interface SubscriptionAccountActions {
   text(key: AccountCopyKey, params?: AccountTextParams): string;
   isCurrent(): boolean;
   refresh(): void | Promise<void>;
-  add?(): Promise<void | false>;
+  multiAccount: boolean;
+  /** OAuth browser/device sign-in. */
+  addOauth?(): Promise<void | false>;
   relogin?(id: string, alias: string): Promise<void | false>;
+  /** Plan-key account creation; returns false when the key is rejected. */
+  addKey?(apiKey: string, alias: string): Promise<void | false>;
+  rekey?(id: string, apiKey: string): Promise<void | false>;
   rename?(id: string, alias: string): Promise<void | false>;
   remove?(id: string): Promise<void | false>;
   select?(id: string): Promise<void | false>;
@@ -69,11 +101,11 @@ function label(alias: string): string {
 }
 
 const statuses = {
-  ready: 'ready', expired: 'expired',
-  pending: 'waitingAuth', error: 'error',
+  ready: 'ready', expired: 'expired', disabled: 'disabled',
   unknown: 'unknown',
 } as const;
-const tones = {ready: 'authenticated', expired: 'error', pending: 'pending', error: 'error', unknown: ''};
+const tones = {ready: 'authenticated', expired: 'error', disabled: 'pending',
+  unknown: ''};
 
 function count(value: number): string {
   return new Intl.NumberFormat().format(Math.max(0, Math.trunc(value)));
@@ -85,6 +117,22 @@ function money(value: number): string {
 
 function moment(ms: number | null | undefined): string {
   return typeof ms === 'number' && Number.isFinite(ms) ? new Date(ms).toLocaleString() : '';
+}
+
+function resetLabel(seconds: number | null | undefined, textFor: SubscriptionAccountActions['text']): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '';
+  try {
+    return textFor('resetsAt', {time: new Date(seconds * 1000).toLocaleString(
+      document.documentElement.lang || undefined,
+      {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'})});
+  } catch { return ''; }
+}
+
+function windowLabel(name: string, textFor: SubscriptionAccountActions['text']): string {
+  if (name === 'rolling') return textFor('window5h');
+  if (name === 'weekly') return textFor('window7d');
+  if (name === 'monthly') return textFor('window30d');
+  return name;
 }
 
 export function createSubscriptionAccountView(root: HTMLElement, actions: SubscriptionAccountActions) {
@@ -121,6 +169,7 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
   let failure = false;
   let refreshFailed = false;
   let editing: string | null = null;
+  let keyForm: HTMLElement | null = null;
   let buttons = new Map<string, HTMLButtonElement>();
   const isCurrent = () => actions.isCurrent() && root.contains(title);
 
@@ -175,12 +224,18 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
     presentUsage(snapshotValue?.usage ?? null, error);
     if (!error) failure = false;
     editing = null;
+    keyForm = null;
     buttons = new Map();
     toolbar.replaceChildren();
     list.replaceChildren();
     if (error) toolbar.append(button('retry', textFor('refresh'), () => void run()));
     else if (snapshot) {
-      if (actions.add) toolbar.append(button('add', textFor('add'), () => void run(actions.add!)));
+      if (actions.multiAccount && (actions.addOauth || actions.addKey)) {
+        toolbar.append(button('add', textFor('add'), () => {
+          if (actions.addKey) openKeyForm(null);
+          else void run(actions.addOauth!);
+        }));
+      }
       toolbar.append(button('refresh', textFor('refresh'), () => void run()));
     }
     const aliases = snapshot?.accounts.map(account => label(account.alias)) ?? [];
@@ -231,10 +286,62 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
     return line;
   }
 
+  function quotaBlock(quota: AccountQuota | undefined, keyHint: string): HTMLElement {
+    const section = doc.createElement('section');
+    section.className = 'oauth-quota oauth-account-quota';
+    const heading = doc.createElement('div');
+    heading.className = 'oauth-quota-title';
+    heading.textContent = textFor('quotaHeading');
+    section.append(heading);
+    if (!quota || quota.status !== 'ok' || !quota.windows?.length) {
+      const unavailable = doc.createElement('div');
+      unavailable.className = 'oauth-quota-pending';
+      unavailable.textContent = textFor('quotaUnavailable');
+      section.append(unavailable);
+      return section;
+    }
+    for (const meter of quota.windows) {
+      const remaining = Math.max(0, Math.min(100, Number(meter.remaining_percent)));
+      const row = doc.createElement('div');
+      row.className = 'oauth-quota-row';
+      const head = doc.createElement('div');
+      head.className = 'oauth-quota-row-head';
+      const label = doc.createElement('span');
+      label.className = 'oauth-quota-window';
+      label.textContent = windowLabel(meter.name, textFor);
+      const reset = resetLabel(meter.resets_at, textFor);
+      if (reset) {
+        const span = doc.createElement('span');
+        span.className = 'oauth-quota-reset';
+        span.textContent = reset;
+        label.append(span);
+      }
+      const value = doc.createElement('span');
+      const percent = (Math.round(remaining * 10) / 10).toFixed(1).replace(/\.0$/, '');
+      value.textContent = textFor('quotaRemaining', {remaining: Number(percent)});
+      head.append(label, value);
+      const track = doc.createElement('div');
+      track.className = 'oauth-quota-track';
+      const fill = doc.createElement('span');
+      fill.style.width = `${remaining}%`;
+      track.append(fill);
+      row.append(head, track);
+      section.append(row);
+    }
+    if (keyHint) {
+      const hint = doc.createElement('div');
+      hint.className = 'oauth-quota-source';
+      hint.textContent = keyHint;
+      section.append(hint);
+    }
+    return section;
+  }
+
   function accountRow(account: SubscriptionAccount, name: string, aliasValue: string, selected: boolean) {
     const id = account.id;
     const row = doc.createElement('li');
     row.className = 'oauth-account-row';
+    row.dataset.accountId = id;
     const heading = doc.createElement('div');
     heading.className = 'oauth-account-heading';
     const alias = doc.createElement('bdi');
@@ -245,16 +352,31 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
     heading.append(alias, status);
     if (selected) {
       const badge = doc.createElement('span');
-      badge.className = 'oauth-status-badge';
+      badge.className = 'oauth-status-badge oauth-account-default';
       badge.textContent = textFor('default');
       heading.append(badge);
     }
-    const quota = doc.createElement('p');
-    quota.className = 'oauth-account-notice';
-    quota.textContent = textFor('quotaUnavailable');
+    const isKey = account.method === 'api_key';
+    const meta = doc.createElement('p');
+    meta.className = 'oauth-account-notice oauth-account-meta';
+    if (isKey) {
+      meta.textContent = account.keyHint
+        ? `${textFor('keyShort')} ${account.keyHint}` : '';
+    } else if (account.expiresAt > 0) {
+      meta.textContent = textFor('expires', {time: new Date(account.expiresAt * 1000).toLocaleString()});
+    }
     const commands = doc.createElement('div');
     commands.className = 'oauth-account-actions';
-    row.append(heading, quota);
+    row.append(heading);
+    if (meta.textContent) row.append(meta);
+    if (isKey) {
+      row.append(quotaBlock(account.quota, ''));
+    } else {
+      const quota = doc.createElement('p');
+      quota.className = 'oauth-account-notice';
+      quota.textContent = textFor('quotaUnavailable');
+      row.append(quota);
+    }
     if (account.usage) {
       row.append(usageLine(account.usage));
       const lastUsed = moment(account.usage.lastUsedAtMs);
@@ -266,19 +388,30 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
       }
     }
     row.append(commands);
-    if (!refreshFailed) appendActions(commands, {id, name, aliasValue, selected, row});
+    if (!refreshFailed) appendActions(commands, {id, name, aliasValue, selected, row, account});
     return row;
   }
 
-  interface Target {id: string; name: string; aliasValue: string; selected: boolean; row: HTMLElement}
+  interface Target {
+    id: string;
+    name: string;
+    aliasValue: string;
+    selected: boolean;
+    row: HTMLElement;
+    account: SubscriptionAccount;
+  }
   function appendActions(commands: HTMLElement, target: Target) {
-    const {id, name, selected} = target;
+    const {id, name, selected, account} = target;
     const rowAction = (kind: string, text: string, click: () => void, danger = false) => {
       const control = button(`${kind}:${id}`, text, click, `${text}: ${name}`, danger);
       commands.append(control);
       return control;
     };
-    if (actions.relogin) rowAction('relogin', textFor('relogin'), () => void run(() => actions.relogin!(id, name)));
+    if (account.method === 'api_key' && actions.rekey) {
+      rowAction('rekey', textFor('replaceKey'), () => openKeyForm(target));
+    } else if (account.method !== 'api_key' && actions.relogin) {
+      rowAction('relogin', textFor('relogin'), () => void run(() => actions.relogin!(id, name)));
+    }
     if (actions.rename) rowAction('rename', textFor('rename'), () => openRename(target));
     if (actions.select && !selected) rowAction('default', textFor('makeDefault'), () => void run(() => actions.select!(id)));
     if (actions.remove) rowAction('remove', textFor('remove'), () => void run(async () => {
@@ -316,6 +449,56 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
     row.append(form);
     input.focus();
     input.select();
+  }
+
+  function openKeyForm(target: Target | null) {
+    if (pending || keyForm || !actions.addKey) return;
+    const replacing = !!target;
+    const form = doc.createElement('form');
+    form.className = 'oauth-account-key-form';
+    const keyField = createField({label: textFor('keyLabel'), required: true}, doc);
+    const keyInput = keyField.control as HTMLInputElement;
+    keyInput.type = 'password';
+    keyInput.autocomplete = 'off';
+    keyInput.placeholder = textFor('keyPlaceholder');
+    const aliasField = createField({label: textFor('aliasPlaceholder'), value: target?.aliasValue ?? ''}, doc);
+    const aliasInput = aliasField.control as HTMLInputElement;
+    aliasInput.autocomplete = 'off';
+    aliasInput.maxLength = 128;
+    const hint = doc.createElement('p');
+    hint.className = 'oauth-account-help';
+    hint.textContent = textFor('keyHint');
+    const close = () => {
+      form.remove();
+      keyForm = null;
+      (target ? buttons.get(`rekey:${target.id}`) : buttons.get('add'))?.focus();
+    };
+    form.append(hint, keyField.el, aliasField.el);
+    if (replacing) {
+      aliasField.el.hidden = true;
+    }
+    form.append(createButton({label: textFor('connect'), type: 'submit', size: 'sm', variant: 'primary'}, doc),
+      createButton({label: textFor('cancel'), size: 'sm', onClick: close}, doc));
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const apiKey = keyInput.value.trim();
+      if (!apiKey || pending || keyForm !== form) return;
+      const alias = label(aliasInput.value);
+      close();
+      if (replacing) {
+        void run(() => actions.rekey!(target!.id, apiKey));
+      } else {
+        void run(() => actions.addKey!(apiKey, alias));
+      }
+    });
+    form.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { event.stopPropagation(); close(); }
+    });
+    keyForm = form;
+    const anchor = target?.row ?? header;
+    if (target) target.row.append(form);
+    else root.insertBefore(form, empty);
+    keyInput.focus();
   }
 
   updateBusy();

@@ -56,6 +56,11 @@ def _canonical_indexes(normalized: Mapping[str, Any]) -> dict[str, Any]:
         "offerings_by_model": offerings_by_model,
         "deployments_by_offering": deployments_by_offering,
         "credentials_by_access": credentials_by_access,
+        "accounts_by_credential": {
+            (row.get("provider"), row.get("credential_id")): row
+            for row in normalized.get("subscription_accounts", ())
+            if row.get("credential_id") and row.get("method") == "api_key"
+        },
         "revoked_grants": {
             (row["credential_id"], row["creator_id"], row["model_id"]): row
             for row in normalized.get("revocation_history", ())

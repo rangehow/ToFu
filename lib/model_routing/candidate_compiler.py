@@ -70,9 +70,12 @@ def _account_quota_rank(
     if not isinstance(snapshot, Mapping):
         return False, 0
     age = now - float(snapshot.get('captured_at') or 0)
+    windows = [snapshot.get(name) for name in ('primary', 'secondary')]
+    listed = snapshot.get('windows')
+    if isinstance(listed, (list, tuple)):
+        windows.extend(listed)
     worst = 0.0
-    for name in ('primary', 'secondary'):
-        window = snapshot.get(name)
+    for window in windows:
         if not isinstance(window, Mapping):
             continue
         resets_at = window.get('resets_at')
@@ -484,7 +487,17 @@ def _iter_candidates(
                 # A scoped grant names every account authorized for this wire;
                 # each eligible account becomes its own candidate so dispatch
                 # rotation reaches a sibling account, not the same bearer.
-                accounts = _eligible_accounts(idx, account_fingerprints)
+                # A plan-key credential is itself one account; its default
+                # selection and quota only change ranking, never candidate
+                # count or health scope.
+                plan_account = idx.get("accounts_by_credential", {}).get(
+                    (provider["provider_id"], credential["credential_id"]))
+                if account_fingerprints:
+                    accounts = _eligible_accounts(idx, account_fingerprints)
+                else:
+                    accounts = ([(plan_account["account_id"],
+                                  bool(plan_account.get("is_default")))]
+                                if plan_account else [("", False)])
                 if not accounts:
                     # No inventory row proves the grant: retain the legacy
                     # candidate so mint surfaces the typed account error.
@@ -502,8 +515,8 @@ def _iter_candidates(
                             credential=credential,
                             score=(),
                             codex_account_fingerprints=account_fingerprints,
-                            subscription_account_id=account_id,
-                        ) if account_id else partial
+                            subscription_account_id=account_id if account_fingerprints else "",
+                        ) if account_id and account_fingerprints else partial
                     )
                     unavailable, health_penalty, health_reasons = (
                         health.candidate_state(scoped) if health is not None
@@ -563,7 +576,7 @@ def _iter_candidates(
                         score=score,
                         selection_reasons=tuple(reasons),
                         codex_account_fingerprints=account_fingerprints,
-                        subscription_account_id=account_id,
+                        subscription_account_id=(account_id if account_fingerprints else ""),
                     )
                     if one_authorization_witness:
                         witness_yielded = True

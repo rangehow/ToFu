@@ -1,6 +1,6 @@
 """The served subscription directory reveals only the selected provider's detail."""
 from datetime import date
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -24,6 +24,20 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
         parsed = urlparse(route.request.url)
         if parsed.netloc != origin:
             return route.abort()
+        if parsed.path == '/api/v4/oauth/subscriptions':
+            return success(route, {'revision': 7, 'subscriptions': [
+                {'provider': 'bailian_coding_plan', 'name': 'Bailian Coding Plan',
+                 'brand': 'qwen', 'method': 'plan_key', 'multi_account': True,
+                 'connected': False, 'account_count': 0, 'ready_account_count': 0,
+                 'default_account_id': None, 'model_count': 0,
+                 'key_console_url': 'https://console.example.test/bailian',
+                 'terms_url': 'https://docs.example.test/bailian'},
+                {'provider': 'minimax_mplan', 'name': 'MiniMax Coding Plan',
+                 'brand': 'minimax', 'method': 'plan_key', 'multi_account': True,
+                 'connected': False, 'account_count': 0, 'ready_account_count': 0,
+                 'default_account_id': None, 'model_count': 0,
+                 'key_console_url': '', 'terms_url': ''},
+            ]})
         if parsed.path == '/api/v4/oauth/status':
             return success(route, {
                 'claude': {'status': 'not_started'},
@@ -34,9 +48,17 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
             })
         if parsed.path == '/api/v4/oauth/accounts':
             inventory_reads.append(route.request.method)
+            provider = parse_qs(parsed.query).get('provider', ['codex'])[0]
+            if provider != 'codex':
+                return success(route, {'provider': provider, 'revision': 3,
+                                       'default_account_id': None, 'accounts': []})
             return success(route, {'provider': 'codex', 'revision': 7, 'default_account_id': 'work', 'accounts': [
-                {'account_id': 'work', 'alias': 'Work', 'status': 'authorized'},
-                {'account_id': 'personal', 'alias': 'Personal', 'status': 'needs_reauth'},
+                {'account_id': 'work', 'alias': 'Work', 'status': 'authorized',
+                 'method': 'oauth', 'credential_id': '', 'is_default': True,
+                 'key_hint': '', 'expires_at': 1_900_000_000},
+                {'account_id': 'personal', 'alias': 'Personal', 'status': 'needs_reauth',
+                 'method': 'oauth', 'credential_id': '', 'is_default': False,
+                 'key_hint': '', 'expires_at': 0},
             ]})
         if parsed.path == '/api/v4/oauth/usage':
             day = {'requests': 3, 'tokens': 1_234_567, 'costUsd': 12.34}
@@ -76,8 +98,8 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
         overview = page.locator('#oauthSubscriptionOverview')
         detail = page.locator('#oauthSubscriptionDetail')
         back = page.locator('#oauthSubscriptionBack button')
-        chatgpt = overview.get_by_role('button', name='Codex subscription', exact=True)
-        plan = overview.get_by_role('button', name='Bailian Coding Plan', exact=True)
+        chatgpt = overview.locator('.oauth-subscription-tile[aria-controls="oauthDetailCodex"]')
+        plan = overview.locator('.oauth-subscription-tile[aria-controls="oauthPlanDetail-bailian_coding_plan"]')
         expect(chatgpt).to_contain_text('13')
         expect(overview.get_by_role('button', name='CatPaw (Credit Hub)')).to_contain_text('51')
         expect(overview.get_by_role('button', name='Antigravity')).to_contain_text('CLI not installed')
@@ -137,10 +159,13 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
 
         plan.click()
         expect(detail.get_by_role('heading', name='Bailian Coding Plan')).to_be_focused()
+        expect(detail.locator('input[type="password"]:visible')).to_have_count(0)
+        expect(detail.get_by_role('button', name='Add account')).to_be_visible()
+        detail.get_by_role('button', name='Add account').click()
         expect(detail.locator('input[type="password"]:visible')).to_have_count(1)
         expect(detail.get_by_role('heading', name='MiniMax Coding Plan')).to_have_count(0)
         expect(detail.get_by_text('Personal', exact=True)).to_have_count(0)
-        assert inventory_reads == ['GET']
+        assert inventory_reads == ['GET', 'GET']
         back.click()
         expect(plan).to_be_focused()
         plan.click()

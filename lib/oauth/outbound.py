@@ -1138,8 +1138,11 @@ def _upsert_oauth_provider(
             if current is None:
                 current = repo.get(boundary)
             if (scoped_fingerprint is None and entry.get('id') == 'oauth_codex'
-                    and 'subscription_accounts' in current.document):
+                    and any(row.get('provider') == 'codex' for row in
+                            current.document.get('subscription_accounts', ()))):
                 # Legacy catalog evidence cannot author scoped account grants.
+                # Plan-key account rows are a different subscription and do
+                # not make Codex supply scoped.
                 return False
             if (entry.get('id') == 'oauth_codex'
                     and entry.get('catalog_source') == 'static_fallback'
@@ -1523,7 +1526,9 @@ def deprovision_oauth_provider(
     repo = repository or ModelRoutingRepository()
     if current is None:
         current = repo.get(boundary)
-    if provider == 'codex' and 'subscription_accounts' in current.document:
+    if provider == 'codex' and any(
+            row.get('provider') == 'codex'
+            for row in current.document.get('subscription_accounts', ())):
         return False
     candidate = copy.deepcopy(current.document)
     secret_references = remove_provider_resources_in_place(candidate, spec['id'])

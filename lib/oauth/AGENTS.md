@@ -3,7 +3,10 @@
 ## Scope
 
 This package owns OAuth provider-specific exchange, refresh, status, logout, and
-safe upstream access. Read `docs/modules/auth_providers_billing.md` and
+safe upstream access. It also owns the shared subscription-account vocabulary:
+`subscriptions.py` names every subscription/method, `accounts.py` manages OAuth
+and plan-key account rows, and `plan_accounts.py` links a plan key to its routing
+credential. Read `docs/modules/auth_providers_billing.md` and
 `docs/IDENTITY.md`.
 
 Shared local/desktop Codex login is owned by `codex_shared_login.py` and the
@@ -35,7 +38,11 @@ stdlib-only `codex_local_login.py` / `codex_command_login.py`; source/refresh/op
 
 Run focused OAuth outbound, exchange error, refresh/logout, owner-isolation,
 redaction, and earned-reset tests. Add identity and provider-dispatch tests when
-the public account projection changes.
+the public account projection changes. Account lifecycle: run
+`tests/api/test_oauth_accounts_api.py`, `tests/oauth/test_oauth_account_boundary.py`,
+`tests/model_routing/test_subscription_account_rotation.py` and
+`tests/providers/test_opencode_go_usage.py`; regenerate the account client with
+`python3 scripts/gen_oauth_accounts.py --check`.
 
 native_credentials owns production native Codex grant/source checks around the
 existing outbound resolver. Verify native-credentials and outbound/refresh tests;

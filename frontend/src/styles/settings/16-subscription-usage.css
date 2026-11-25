@@ -1,6 +1,6 @@
 /* Local usage record on the subscription directory tiles and detail cards. */
-.oauth-subscription-grid > .oauth-subscription-tile:has(.oauth-subscription-usage) {
-  grid-template-areas: 'icon name arrow' 'icon status arrow' 'icon usage arrow';
+.oauth-subscription-grid .oauth-subscription-tile:has(.oauth-subscription-usage) {
+  grid-template-areas: 'icon name arrow' 'icon meta arrow' 'icon usage arrow';
 }
 .oauth-subscription-usage {
   grid-area: usage;

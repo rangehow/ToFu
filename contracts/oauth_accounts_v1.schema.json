@@ -1,17 +1,35 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Direct subscription accounts API",
+  "title": "Subscription accounts and directory API",
+  "description": "One vocabulary for every subscription login: OAuth account generations and plan-key accounts share inventory, aliasing, default selection and removal. Methods differ only in how an account is authorized.",
   "$defs": {
-    "provider": {"const": "codex"},
+    "provider": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"},
+    "method": {"enum": ["browser", "device", "api_key"]},
+    "accountMethod": {"enum": ["oauth", "api_key"]},
     "revision": {"type": "integer", "minimum": 0},
     "accountId": {"type": "string", "pattern": "^oa_[a-f0-9]{32}$"},
     "flowId": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
     "alias": {"type": "string", "maxLength": 128},
-    "method": {"enum": ["browser", "device"]},
-    "accountStatus": {"enum": ["authorized", "needs_reauth"]},
+    "apiKey": {"type": "string", "minLength": 1, "maxLength": 16384},
+    "accountStatus": {"enum": ["authorized", "needs_reauth", "disabled"]},
     "flowStatus": {"enum": ["pending", "exchanging", "authorized", "error"]},
     "code": {"type": "string", "minLength": 1, "maxLength": 16384},
     "state": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "account": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["account_id", "alias", "status", "method", "credential_id", "is_default", "key_hint", "expires_at"],
+      "properties": {
+        "account_id": {"$ref": "#/$defs/accountId"},
+        "alias": {"$ref": "#/$defs/alias"},
+        "status": {"$ref": "#/$defs/accountStatus"},
+        "method": {"$ref": "#/$defs/accountMethod"},
+        "credential_id": {"type": "string", "maxLength": 256},
+        "is_default": {"type": "boolean"},
+        "key_hint": {"type": "string", "maxLength": 64},
+        "expires_at": {"type": "number", "minimum": 0}
+      }
+    },
     "usageBucket": {
       "type": "object",
       "additionalProperties": false,
@@ -31,7 +49,7 @@
       "required": ["source", "provider"],
       "properties": {
         "source": {"const": "local_record"},
-        "provider": {"const": "codex"},
+        "provider": {"$ref": "#/$defs/provider"},
         "status": {"const": "unavailable"},
         "accounts": {"type": "object", "additionalProperties": {"$ref": "#/$defs/usageBucket"}},
         "unknown": {"$ref": "#/$defs/usageBucket"},
@@ -44,20 +62,161 @@
         "conversationsScanned": {"type": "integer", "minimum": 0},
         "truncated": {"type": "boolean"}
       }
+    },
+    "inventory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "revision", "default_account_id", "accounts"],
+      "properties": {
+        "provider": {"$ref": "#/$defs/provider"},
+        "revision": {"$ref": "#/$defs/revision"},
+        "default_account_id": {"type": ["string", "null"]},
+        "accounts": {"type": "array", "items": {"$ref": "#/$defs/account"}},
+        "usage": {"$ref": "#/$defs/usage"}
+      }
+    },
+    "subscription": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "name", "brand", "method", "multi_account", "connected", "account_count", "ready_account_count", "default_account_id", "model_count", "key_console_url", "terms_url"],
+      "properties": {
+        "provider": {"$ref": "#/$defs/provider"},
+        "name": {"type": "string"},
+        "brand": {"type": "string"},
+        "method": {"enum": ["oauth", "plan_key"]},
+        "multi_account": {"type": "boolean"},
+        "connected": {"type": "boolean"},
+        "account_count": {"type": "integer", "minimum": 0},
+        "ready_account_count": {"type": "integer", "minimum": 0},
+        "default_account_id": {"type": ["string", "null"]},
+        "model_count": {"type": "integer", "minimum": 0},
+        "key_console_url": {"type": "string"},
+        "terms_url": {"type": "string"}
+      }
+    },
+    "directory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["revision", "subscriptions"],
+      "properties": {
+        "revision": {"$ref": "#/$defs/revision"},
+        "subscriptions": {"type": "array", "items": {"$ref": "#/$defs/subscription"}}
+      }
+    },
+    "flow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "flow_id", "account_id", "status"],
+      "properties": {
+        "provider": {"$ref": "#/$defs/provider"},
+        "flow_id": {"$ref": "#/$defs/flowId"},
+        "account_id": {"$ref": "#/$defs/accountId"},
+        "status": {"$ref": "#/$defs/flowStatus"},
+        "auth_url": {"type": "string"},
+        "user_code": {"type": "string"},
+        "verification_url": {"type": "string"},
+        "interval": {"type": "number"}
+      }
+    },
+    "commandRequest": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["action", "provider", "method", "expected_revision"],
+          "properties": {
+            "action": {"const": "add"}, "provider": {"$ref": "#/$defs/provider"},
+            "method": {"enum": ["browser", "device"]},
+            "expected_revision": {"$ref": "#/$defs/revision"},
+            "alias": {"$ref": "#/$defs/alias"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["action", "provider", "method", "api_key", "expected_revision"],
+          "properties": {
+            "action": {"const": "add"}, "provider": {"$ref": "#/$defs/provider"},
+            "method": {"const": "api_key"}, "api_key": {"$ref": "#/$defs/apiKey"},
+            "expected_revision": {"$ref": "#/$defs/revision"},
+            "alias": {"$ref": "#/$defs/alias"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["action", "provider", "method", "account_id", "expected_revision"],
+          "properties": {
+            "action": {"const": "reauth"}, "provider": {"$ref": "#/$defs/provider"},
+            "method": {"enum": ["browser", "device"]},
+            "account_id": {"$ref": "#/$defs/accountId"},
+            "expected_revision": {"$ref": "#/$defs/revision"},
+            "alias": {"$ref": "#/$defs/alias"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["action", "provider", "method", "account_id", "api_key", "expected_revision"],
+          "properties": {
+            "action": {"const": "reauth"}, "provider": {"$ref": "#/$defs/provider"},
+            "method": {"const": "api_key"},
+            "account_id": {"$ref": "#/$defs/accountId"},
+            "api_key": {"$ref": "#/$defs/apiKey"},
+            "expected_revision": {"$ref": "#/$defs/revision"},
+            "alias": {"$ref": "#/$defs/alias"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["action", "provider", "account_id", "alias", "expected_revision"],
+          "properties": {
+            "action": {"const": "rename"}, "provider": {"$ref": "#/$defs/provider"},
+            "account_id": {"$ref": "#/$defs/accountId"},
+            "alias": {"$ref": "#/$defs/alias"},
+            "expected_revision": {"$ref": "#/$defs/revision"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["action", "provider", "account_id", "expected_revision"],
+          "properties": {
+            "action": {"enum": ["default", "remove", "admit_supply"]},
+            "provider": {"$ref": "#/$defs/provider"},
+            "account_id": {"$ref": "#/$defs/accountId"},
+            "expected_revision": {"$ref": "#/$defs/revision"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["action", "provider", "flow_id", "code", "state"],
+          "properties": {
+            "action": {"const": "complete"}, "provider": {"$ref": "#/$defs/provider"},
+            "flow_id": {"$ref": "#/$defs/flowId"},
+            "code": {"$ref": "#/$defs/code"},
+            "state": {"$ref": "#/$defs/state"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["action", "provider", "flow_id"],
+          "properties": {
+            "action": {"const": "poll"}, "provider": {"$ref": "#/$defs/provider"},
+            "flow_id": {"$ref": "#/$defs/flowId"}
+          }
+        }
+      ]
     }
   },
-  "x-commands": {
-    "add": {"method": "method", "expected_revision": "revision"},
-    "reauth": {"method": "method", "account_id": "accountId", "expected_revision": "revision"},
-    "rename": {"account_id": "accountId", "alias": "alias", "expected_revision": "revision"},
-    "default": {"account_id": "accountId", "expected_revision": "revision"},
-    "remove": {"account_id": "accountId", "expected_revision": "revision"},
-    "admit_supply": {"account_id": "accountId", "expected_revision": "revision"},
-    "complete": {"flow_id": "flowId", "code": "code", "state": "state"},
-    "poll": {"flow_id": "flowId"}
-  },
+  "x-commands": [
+    {"action": "add", "required": ["method", "expected_revision"], "optional": ["api_key", "alias"]},
+    {"action": "reauth", "required": ["method", "account_id", "expected_revision"], "optional": ["api_key", "alias"]},
+    {"action": "rename", "required": ["account_id", "alias", "expected_revision"], "optional": []},
+    {"action": "default", "required": ["account_id", "expected_revision"], "optional": []},
+    {"action": "remove", "required": ["account_id", "expected_revision"], "optional": []},
+    {"action": "admit_supply", "required": ["account_id", "expected_revision"], "optional": []},
+    {"action": "complete", "required": ["flow_id", "code", "state"], "optional": []},
+    {"action": "poll", "required": ["flow_id"], "optional": []}
+  ],
   "x-paths": {
-    "inventory": "/api/v4/oauth/accounts",
+    "inventory": "/api/v4/oauth/accounts?provider={provider}",
+    "directory": "/api/v4/oauth/subscriptions",
     "command": "/api/v4/oauth/accounts/commands",
     "flow": "/api/v4/oauth/accounts/flows/{flow_id}"
   }

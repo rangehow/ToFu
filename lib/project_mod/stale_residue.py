@@ -17,10 +17,10 @@ clock, a size, an age or a count, and nothing here is a switch. A path no proof
 disposes stays refused: without positive evidence the concurrent-work
 protection is unchanged, which is the property this module exists to keep.
 
-Entry points: ``prove`` (the adjudicator ``checkout_landing.plan`` accepts),
-``discard`` (the explicit, audited disposal of named paths) and ``restore``.
-Contract: docs/modules/project_integration.md, "Stale residue never blocks a
-landing".
+Entry points: ``prove`` (the adjudicator ``checkout_landing.plan`` accepts) and
+``discard`` (the explicit, audited disposal behind
+``scripts/drop_stale_residue.py``). Contract:
+docs/modules/project_integration.md, "Stale residue never blocks a landing".
 """
 from __future__ import annotations
 
@@ -42,9 +42,9 @@ def superseded(top: Path, head: str, path: str, oid: str) -> dict | None:
     """Proof the working bytes at PATH are already committed under HEAD.
 
     Every revision ``HEAD`` reaches that touched PATH is asked for its entry at
-exactly PATH, and only a ``blob`` entry with that exact object id proves it. A
-pathspec alone would not do: ``git log --find-object -- foo`` also matches
-``foo/bar``, which says nothing about the file ``foo``.
+    exactly PATH, and only a ``blob`` entry with that object id proves it. A
+    pathspec alone would not do: ``git log --find-object -- foo`` also matches
+    ``foo/bar``, which says nothing about the file ``foo``.
     """
     if not oid or not head:
         return None
@@ -130,11 +130,13 @@ def discard(top: Path, paths, *, discarded=()) -> list[dict]:
     The caller names paths explicitly; this never widens to a directory, a
     pattern or the checkout. Each path is one of:
 
-    ``clean`` the path holds no uncommitted change (nothing to do);
+    ``clean`` nothing is there and nothing is committed at the path;
     ``restored`` the working file was replaced by its committed content;
     ``removed`` an untracked file the discarded delivery recorded was deleted;
     ``refused`` a ``reason`` says why no proof applies, or why the bytes moved
-    while they were being proved (a concurrent writer moved it; it stays).
+    while they were being proved (a concurrent writer moved it; it stays). A
+    deletion at a committed path is refused too: restoring it is its owner's
+    decision, not residue disposal.
     """
     head = git(top, 'rev-parse', '--verify', 'HEAD', check=False).stdout.strip()
     if not head:
@@ -146,9 +148,14 @@ def discard(top: Path, paths, *, discarded=()) -> list[dict]:
 
 def _discard_one(top: Path, head: str, path: str, discarded) -> dict:
     target = top / path
+    entry = _head_entry(top, head, path)
     try:
         info = os.lstat(target)
     except (FileNotFoundError, NotADirectoryError):
+        if entry is not None:
+            return {'path': path, 'status': 'refused',
+                    'reason': 'the checkout deleted this path; restoring it is its owner\'s '
+                              'decision, not residue disposal'}
         return {'path': path, 'status': 'clean'}
     if not stat.S_ISREG(info.st_mode):
         return {'path': path, 'status': 'refused',
@@ -166,7 +173,6 @@ def _discard_one(top: Path, head: str, path: str, discarded) -> dict:
     if _oid(top, path) != oid or _stat_key(os.lstat(target)) != _stat_key(info):
         return {'path': path, 'status': 'refused',
                 'reason': 'the bytes changed while they were being proved; rerun'}
-    entry = _head_entry(top, head, path)
     result = {'path': path, 'status': 'restored' if entry else 'removed', 'proof': proof}
     if entry is None:
         os.unlink(target)
@@ -199,6 +205,7 @@ def _head_entry(top: Path, head: str, path: str) -> dict | None:
 
 def _staged(top: Path, head: str, path: str) -> bool:
     listed = git(top, 'ls-files', '-s', '-z', '--', path).stdout
+    entry = _head_entry(top, head, path)
     for record in listed.split('\0'):
         if '\t' not in record:
             continue
@@ -206,7 +213,6 @@ def _staged(top: Path, head: str, path: str) -> bool:
         if listed_path != path:
             continue
         mode, oid, stage = meta.split(' ')
-        entry = _head_entry(top, head, path)
         return stage != '0' or entry is None or (mode, oid) != (entry['mode'], entry['oid'])
     return False
 

@@ -134,6 +134,17 @@ def test_discard_refuses_a_live_edit_and_leaves_the_bytes(repo, audit):
     assert audit.entries == []
 
 
+def test_discard_refuses_a_deleted_path_even_when_its_bytes_are_superseded(repo, audit):
+    """A deletion is its owner's decision; disposal only replaces stale bytes."""
+    (repo / 'notes.txt').unlink()
+
+    result = stale_residue.discard(repo, ['notes.txt'])
+
+    assert result[0]['status'] == 'refused' and 'deleted this path' in result[0]['reason']
+    assert not (repo / 'notes.txt').exists()
+    assert audit.entries == []
+
+
 def test_discard_refuses_a_staged_path(repo, audit):
     """A staged change is its owner's deliberate intent; no proof covers it."""
     (repo / 'notes.txt').write_text('v1\n')

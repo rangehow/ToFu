@@ -431,11 +431,16 @@ class SubscriptionAccounts:
         from lib.oauth.subscriptions import account_provider_for_subscription
 
         namespace = account_provider_for_subscription(provider)
-        if provider != 'codex' or ACCOUNT_FIELD not in authority.document:
+        if provider != 'codex':
             return None
-        row = next((row for row in authority.document[ACCOUNT_FIELD]
-                    if row['provider'] == namespace and row['is_default']
-                    and row.get('method') != 'api_key'), None)
+        rows = [row for row in authority.document.get(ACCOUNT_FIELD, ())
+                if row['provider'] == namespace and row.get('method') != 'api_key']
+        # Plan-key account rows are a different subscription and do not make
+        # Codex supply scoped; without Codex OAuth rows the legacy token path
+        # still owns the binding.
+        if not rows:
+            return None
+        row = next((row for row in rows if row['is_default']), None)
         if row is None:
             raise _missing()
         return AccountBinding(authority.boundary, provider, row['account_id'], row['secret_reference'])

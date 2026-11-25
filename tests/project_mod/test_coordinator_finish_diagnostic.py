@@ -47,6 +47,49 @@ def failed_without_output(r, key='one'):
     return worker
 
 
+def rework(r, worker, note='Its result is superseded by the repair'):
+    receipt = r.call('review_project_work', assignment_id=worker['id'], result_revision=1,
+                     decision='rework', note=note)
+    assert receipt['decision'] == 'rework', receipt
+    return receipt
+
+
+def repair(r, worker, key='repair'):
+    """A new assignment linked to the reworked result by the structured ``reworkOf`` pin."""
+    row = r.c.repo.read(worker['id'])
+    result = r.call('delegate_project_work', **{
+        **r.args, 'idempotency_key': key,
+        'rework_of': {'assignmentId': worker['id'], 'grantRevision': row['grant']['revision'],
+                      'resultRevision': 1}})
+    assert result['dispatch'] == 'accepted', result
+    return result['assignment_id']
+
+
+def settle_request(r):
+    """Wake the Coordinator once the Workers settled and activate its continuation."""
+    assert r.wake() == []  # A live original human task owns follow-through.
+    r.attempts['coordinator-attempt']['status'] = 'completed'
+    assert r.wake() == ['accepted']
+    activate(r)
+
+
+def notice_turn(r):
+    """A Turn with no request account of its own, like the live project-message wake.
+
+    ``original_delegation`` then falls back to this Turn's own attempt, which no
+    assignment can carry: exactly the state in which the finish used to report a
+    missing delegated request after every assignment had been cancelled.
+    """
+    r.turns['notice-turn'] = {'conversationId': 'coordinator', 'turnId': 'notice-turn',
+                              'actor': 'assistant', 'parentTurnId': 'human-turn',
+                              'projectionRevision': 1, 'currentAttemptId': 'notice-attempt',
+                              'createdAt': 1_001_500}
+    r.attempts['notice-attempt'] = {'conversationId': 'coordinator', 'turnId': 'notice-turn',
+                                    'attemptId': 'notice-attempt', 'taskId': 'notice-task',
+                                    'status': 'running', 'createdAt': 1_001_500}
+    r.task.update(id='notice-task', _turnId='notice-turn', _attemptId='notice-attempt')
+
+
 def test_finish_ready_observation_is_read_only_repeatable_and_request_scoped(run, monkeypatch):
     r = run
     worker = ready(r)
@@ -120,7 +163,8 @@ def test_board_only_linkage_stays_unknown(run):
 
 
 @pytest.mark.parametrize('status,disposition', [('failed', 'failed_with_output'),
-                                                ('completed', 'completed_unreviewed')])
+                                                ('completed', 'completed_unreviewed'),
+                                                ('truncated', 'truncated_unreviewed')])
 def test_refusal_names_the_started_worker_the_readiness_buckets_cannot_show(run, status, disposition):
     """A started Worker is outside every readiness bucket, so name it explicitly.
 
@@ -129,7 +173,8 @@ def test_refusal_names_the_started_worker_the_readiness_buckets_cannot_show(run,
     ``blocked`` and ``unknown`` were all empty because the witness skips every
     row that has an execution; the refusal named no assignment at all. The row
     now also names its request and the readable disposition: this failed attempt
-    produced an answer, so its lead must review or cancel it.
+    produced an answer, so its lead must review or cancel it. A ``truncated``
+    attempt is terminal too, so it must not read as ``in_flight``.
     """
     r = run
     worker = ready(r, status)
@@ -159,6 +204,7 @@ def test_failed_attempt_without_output_settles_and_the_request_closes(run):
     activate(r)
     done = r.call('finish_project_request', **report(r))
     assert done['reason'] == 'complete', done
+    assert 'live_workers' not in done
     assert r.c.repo.read(worker['id'])['review'] is None, 'the rule must not invent an accept'
     assert [row['sourceAttemptId'] for row in r.c.repo._load()[0]['coordinatorSettlements']] == [
         'coordinator-attempt']
@@ -194,6 +240,128 @@ def test_completed_result_without_an_accept_keeps_blocking(run):
     r.call('review_project_work', assignment_id=worker['id'], result_revision=1,
            decision='accept', note='Verified')
     assert r.call('finish_project_request', **report(r))['reason'] == 'complete'
+
+
+def test_rework_superseded_by_an_accepted_successor_is_settled(run):
+    """A rework can never become an accept; its accepted successor is its outcome.
+
+    Live case: four completed assignments kept a ``rework`` review after their
+    repaired successors were accepted. The gate read the old row's own decision
+    forever, so the request could never close even though nothing was left to
+    review or deliver. The successor's accept now settles the reworked row; the
+    review itself is never rewritten and the successor still passes the exact
+    result and canonical-delivery checks.
+    """
+    r = run
+    worker = delegate(r)
+    end(r, worker)
+    rework(r, worker)
+    successor = repair(r, worker)
+    end(r, r.c.repo.read(successor), 'completed')
+    accepted = r.call('review_project_work', assignment_id=successor, result_revision=1,
+                      decision='accept', note='Verified')
+    assert accepted['decision'] == 'accept'
+    settle_request(r)
+    before = deepcopy(r.c.repo._load()[0])
+    done = r.call('finish_project_request', **report(r))
+    assert done['reason'] == 'complete', done
+    assert done['sourceAttemptId'] == 'coordinator-attempt'
+    assert 'live_workers' not in done
+    assert r.c.repo.read(worker['id'])['review']['decision'] == 'rework'
+    assert r.c.repo._load()[0]['coordinatorSettlements'][0]['reason'] == 'complete'
+    assert not before.get('coordinatorSettlements')
+
+
+@pytest.mark.parametrize('successor', ['none', 'unreviewed', 'reworked'])
+def test_rework_not_ended_in_an_accepted_result_keeps_blocking(run, successor):
+    """Only an accepted successor settles a rework; every other successor still blocks."""
+    r = run
+    worker = delegate(r)
+    end(r, worker)
+    rework(r, worker)
+    if successor != 'none':
+        repaired = repair(r, worker)
+        end(r, r.c.repo.read(repaired), 'completed')
+        if successor == 'reworked':
+            rework(r, r.c.repo.read(repaired), 'Superseded again')
+    settle_request(r)
+    before = deepcopy(r.c.repo._load()[0])
+    shown = diagnostic(r.call('finish_project_request', **report(r)))
+    assert shown['unfinished_workers'][0]['assignmentId'] == worker['id']
+    assert shown['unfinished_workers'][0]['disposition'] == 'review_not_accepted'
+    assert r.c.repo._load()[0] == before
+
+
+def test_finish_from_a_turn_without_its_own_request_closes_a_cancelled_request(run):
+    """Every assignment cancelled is zero live work, not a missing delegated request.
+
+    Live case: after the last superseded assignments were cancelled, the
+    Coordinator called finish from a project-message wake Turn. That Turn has no
+    request account, so the old fallback keyed the request on the wake's own
+    attempt, found no assignment and refused ``Finish requires an existing
+    delegated request`` forever. The finish now closes the conversation's most
+    recent delegated request and reports the zero live scope.
+    """
+    r = run
+    workers = [delegate(r), delegate(r, 'second')]
+    for row in workers:
+        end(r, row)
+        assert r.call('cancel_project_work', assignment_id=row['id'])['revoked'] is True
+    notice_turn(r)
+    done = r.call('finish_project_request', **report(r))
+    assert done['reason'] == 'complete', done
+    assert (done['live_workers'], done['cancelled_workers']) == (0, 2)
+    assert done['sourceAttemptId'] == 'coordinator-attempt'
+    assert done['attemptId'] == 'notice-attempt'
+    assert [row['sourceAttemptId'] for row in r.c.repo._load()[0]['coordinatorSettlements']] == [
+        'coordinator-attempt']
+
+
+def test_a_delivery_report_immediately_before_finish_satisfies_the_durable_report(run):
+    """A ``kind=delivery`` report published right before the call is the required report.
+
+    Live sequence: after a progress report was refused and a delivery report was
+    published with no intervening tool call, the very next finish moved past the
+    report check (and failed on the request binding instead). Pin that shape:
+    same Turn, one delivery report, then finish.
+    """
+    r = run
+    worker = delegate(r)
+    end(r, worker)
+    r.call('cancel_project_work', assignment_id=worker['id'])
+    notice_turn(r)
+    args = report(r)  # the only call between this Turn's start and the finish below
+    assert args == {'report_turn_id': 'human-report', 'outcome': 'complete'}
+    assert r.turns['human-report']['kind'] == 'coordinator_report.delivery'
+    done = r.call('finish_project_request', **args)
+    assert done['reason'] == 'complete', done
+    assert done['reportTurnId'] == 'human-report'
+
+
+def test_a_progress_report_does_not_satisfy_the_durable_report(run):
+    """A progress report is not the durable report a complete finish requires."""
+    r = run
+    worker = delegate(r)
+    end(r, worker)
+    r.call('cancel_project_work', assignment_id=worker['id'])
+    notice_turn(r)
+    args = report(r)
+    r.turns['human-report']['kind'] = 'coordinator_report.progress'
+    before = deepcopy(r.c.repo._load()[0])
+    out = r.call('finish_project_request', **args)
+    assert out['error'] == 'Finish requires a durable report for the human in this request'
+    assert out['execution_started'] is False
+    assert r.c.repo._load()[0] == before
+
+
+def test_finish_with_no_delegation_at_all_still_refuses(run):
+    """A conversation that never delegated has no request to close: the call is wrong."""
+    r = run
+    before = deepcopy(r.c.repo._load()[0])
+    result = r.call('finish_project_request', **report(r))
+    assert result['error'] == 'Finish requires an existing delegated request'
+    assert result['execution_started'] is False
+    assert r.c.repo._load()[0] == before
 
 
 def test_diagnostic_reads_settled_failure_and_blocking_worker_apart(run):

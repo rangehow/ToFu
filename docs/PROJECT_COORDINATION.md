@@ -911,6 +911,17 @@ attempt that produced no result — by the rule in [a terminally failed attempt
 with no result is settled](#a-terminally-failed-attempt-with-no-result-is-settled-not-a-finish-blocker).
 This adds no launch or completion authority and does not relax the gate.
 
+The four sentences of the refusal are one raise, not several gates: "Snapshot
+only…board-only linkage remains unknown" is the readiness diagnostic's own
+caveat, and `unfinished_workers` is the entry that names the blocker when the
+buckets are empty. Within that one gate the per-row checks run in assignment
+order — disposition, exact result pin, settled effects, canonical delivery —
+and the delivery refusal is reached only for a row whose review was accepted.
+So a later row's disposition refusal is masked by an earlier accepted-but-
+undelivered row, and the visible message changes only when the row or check that
+is really failing moves: it reports the first failing check of the first failing
+row, never every outstanding problem.
+
 **Decision:** no passive recommendation consumer is installed at continuation
 birth, ordinary wait or park. Qualify a canonical nonmutating dependency-read
 profile in its owner before using this witness for that purpose; do not add a
@@ -3061,8 +3072,11 @@ or original-continuation boundary above (an owner message in a continuation lift
 latter) and aborts the exact Worker attempt under the existing publication lock.
 `finish_project_request` requires a durable report Turn: `complete` requires all
 non-cancelled Workers' exact accepted results, settled effects and confirmed
-canonical delivery, plus the settled failed attempts below; `needs_user`
-requires a decision/blocked report. Its immutable
+canonical delivery, plus the settled failed attempts and accepted-successor
+reworks below; `needs_user` requires a decision/blocked report. A successful
+`complete` result reports the scope it closed: `live_workers` (non-cancelled
+Workers) and `cancelled_workers` when it closed with no live work; a normal
+completion returns its stored receipt unchanged. Its immutable
 receipt and new delegation serialize in the same CAS. The receipt stops automatic
 continuation; cancel unwanted active Workers explicitly before asking for input.
 
@@ -3111,8 +3125,10 @@ authority; it drops Coordinator wakes (the request itself) and withdrawn grants
 answer text and that has no publication (`failed_no_output`). Every other
 disposition blocks exactly as before: `completed_unreviewed` (an accept is
 required), `failed_with_output` (the Worker produced an answer or a publication,
-so its lead must review or cancel it), `review_not_accepted`, `interrupted`,
-`in_flight` and `not_started`. Completion still requires every remaining
+so its lead must review or cancel it), `review_not_accepted`,
+`truncated_unreviewed` (a terminal attempt that never completed; calling it
+`in_flight` would claim a liveness it does not have), `interrupted`,
+`in_flight` (a live `pending`/`running` attempt) and `not_started`. Completion still requires every remaining
 Worker's exact accepted result, settled effects and confirmed canonical
 delivery; human review, approval and publication semantics are unchanged, no
 threshold, switch or new automation is added, and the rule never writes a review
@@ -3135,6 +3151,48 @@ Specification: `tests/project_mod/test_coordinator_finish_diagnostic.py`
 `test_cancelled_worker_never_appears_in_the_refusal_of_its_own_request`). A failed
 Worker's checkout stays preserved evidence; the rule only decides that its
 attempt is not a reviewable result.
+
+**A rework replaced by an accepted successor is settled, not an unfinished
+Worker.** Problem: a review is immutable and a `rework` decision can never
+become an `accept`. When a lead reworks a result and then accepts the successor
+it delegated with `reworkOf`, the original row stays `completed` with
+`decision: rework`; the finish gate read that row's own decision and refused
+forever even though the request had no result left to review or deliver (live:
+four such rows held an already delivered request open). Decision:
+`continuation._worker_disposition` settles `reworked_into_accept` — a `rework`
+whose `reworkOf` successor chain reaches a row whose `review.decision` is
+`accept`. Only that structured link counts, and only inside the finishing
+request's snapshot; a rework with no successor, an unreviewed successor, or a
+successor that is itself only reworked still returns `review_not_accepted` and
+keeps blocking. The review is never rewritten, and the accepted successor still
+passes the exact-result and canonical-delivery checks. Alternatives rejected:
+accepting every rework (it would write off unrepaired work); treating a
+`rework` as terminal with no accepted successor; mutating review history.
+Specification: `tests/project_mod/test_coordinator_finish_diagnostic.py`
+(`test_rework_superseded_by_an_accepted_successor_is_settled`,
+`test_rework_not_ended_in_an_accepted_result_keeps_blocking`).
+
+**A finish from a Turn with no request of its own closes the conversation's
+last delegated request.** Problem: a project-message notice or relay Turn has
+no request account (`request_budget.bind_source_account` opens none for
+nonhuman input), so `continuation.original_delegation` fell back to that Turn's
+own attempt. No assignment can carry it, so after every assignment was
+cancelled the finish failed `Finish requires an existing delegated request`
+with nothing left to close. Decision: `continuation._closing_origin` resolves
+the request before the settlement CAS: when this Turn's own cohort is empty it
+selects the Coordinator conversation's most recent delegated request
+(`request.coordinatorId`), which `_settle`'s witnessed cohort snapshot and CAS
+then revalidate. When all its assignments were cancelled the request is zero
+live work: it closes with `reason: complete` and the result reports
+`live_workers: 0` plus the cancelled count. A conversation that never delegated
+keeps the refusal — the call has no request to close. The unfinished-Worker,
+exact-result and canonical-delivery gates are unchanged; an open Worker still
+refuses. Alternatives rejected: the project's latest request budget (another
+Coordinator's request can mask this conversation's); settling the fabricated
+per-Turn origin; leaving the request open forever. Specification:
+`tests/project_mod/test_coordinator_finish_diagnostic.py`
+(`test_finish_from_a_turn_without_its_own_request_closes_a_cancelled_request`,
+`test_finish_with_no_delegation_at_all_still_refuses`).
 
 **The Coordinator's model picker applies to automatic continuations.**
 Problem: a wake copied the original request's model even after the owner

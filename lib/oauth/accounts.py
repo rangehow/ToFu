@@ -253,10 +253,25 @@ class SubscriptionAccounts:
                     self.repository, boundary, provider, existing) == subject:
                 raise ModelRoutingError('Subscription account already linked',
                                         kind='subscription_account_exists')
-        plan_accounts.verify_plan_key(provider, key)
+        listing = plan_accounts.verify_plan_key(provider, key)
+        probed_models = [row for row in listing.get('models') or ()
+                         if isinstance(row, dict)]
+        if not probed_models:
+            raise _key_rejected()
+        plan_accounts.record_plan_catalog(
+            boundary, provider, probed_models, str(listing.get('url') or ''))
         document = copy.deepcopy(current.document)
         if plan_accounts.plan_access(document, provider) is None:
-            plan_accounts.merge_plan_provider(document, provider)
+            # The plan's own listing decides membership; the authored template
+            # only supplies capability facts for these wire ids.
+            plan_accounts.merge_plan_provider(
+                document, provider, probed_models=probed_models)
+        else:
+            # An access installed earlier (a cold-start template install, or
+            # another key) converges to this key's listing. Same membership
+            # rule, and owner supply is never touched.
+            plan_accounts.reconcile_plan_supply(
+                document, provider, probed_models)
         credential_id = plan_accounts.new_credential_id()
         staged = self.repository.put_secret(boundary, plan_accounts.secret_payload(key))
         try:
@@ -318,7 +333,13 @@ class SubscriptionAccounts:
                     self.repository, boundary, provider, existing) == subject:
                 raise ModelRoutingError('Subscription account already linked',
                                         kind='subscription_account_exists')
-        plan_accounts.verify_plan_key(provider, key)
+        listing = plan_accounts.verify_plan_key(provider, key)
+        probed_models = [row for row in listing.get('models') or ()
+                         if isinstance(row, dict)]
+        if not probed_models:
+            raise _key_rejected()
+        plan_accounts.record_plan_catalog(
+            boundary, provider, probed_models, str(listing.get('url') or ''))
         row = next((item for item in rows if item['account_id'] == account_id), None)
         if row is None:
             row = {
@@ -332,6 +353,7 @@ class SubscriptionAccounts:
         if alias is not None:
             row['alias'] = _alias(alias)
         document = copy.deepcopy(current.document)
+        plan_accounts.reconcile_plan_supply(document, provider, probed_models)
         document_credential = next(
             item for item in document['credentials']
             if item['credential_id'] == credential['credential_id'])

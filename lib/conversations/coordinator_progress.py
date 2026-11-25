@@ -215,7 +215,7 @@ def task_is_limit(task):
 def task_is_idle(task, running_assignment_ids=()):
     """Whether a pending row is parked: nothing acts on it and nothing concrete would start.
 
-    It names no running assignment, no dependency and no next action a Worker
+    It names no active dispatch, no dependency and no next action a Worker
     could start now (an absent or generic one). A typed external resource or
     owner question is a specific, checkable wait and is never idle; an
     unavailable resource is a terminal limit, also never idle. Only the

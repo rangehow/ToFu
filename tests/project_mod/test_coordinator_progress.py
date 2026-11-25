@@ -1173,6 +1173,21 @@ def test_the_read_projection_flags_parked_pending_rows(pending_board, monkeypatc
     assert progress.read(principal=principal)['idleTaskKeys'] == [state['taskKeys'][2]]
 
 
+def test_queued_worker_evidence_is_not_idle(pending_board, monkeypatch):
+    from lib.conversations import coordinator_work_evidence
+    from lib.identity import PrincipalContext
+    b = pending_board
+    monkeypatch.setattr(coordinator_work_evidence, 'read_evidence', lambda *args, **kwargs: {
+        'scope': 'latest_request', 'coverage': 'unknown', 'requestId': 'request-1',
+        'sourceTurnId': 'turn-1', 'rows': [
+            {'assignmentId': 'assignment-1', 'conversationId': 'worker-1', 'taskKeys': [], 'phase': 'queued'}]})
+    head = b.store.rows[b.store.head_key]['value']
+    head['board']['tasks'][2]['blocker'] = {'kind': 'active_dispatch', 'assignmentId': 'assignment-1'}
+    principal = PrincipalContext(kind='user', subject_id='7', owner_user_id=7, tenant_id=None,
+                                 scopes=frozenset({'chat'}))
+    assert b.factory().read(principal=principal)['idleTaskKeys'] == []
+
+
 def test_ordinary_in_progress_and_completed_updates_are_unchanged(board):
     progress = board.factory()
     published = progress.publish(board.scope, board.request)

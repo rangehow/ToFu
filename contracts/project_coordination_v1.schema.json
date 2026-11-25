@@ -866,7 +866,7 @@
         "conversationId": {"type": "string", "maxLength": 256},
         "bindingRevision": {"type": "integer", "minimum": 0},
         "board": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/progressBoard"}]},
-        "idleTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of pending rows nothing is doing: they name no running assignment, no dependency, and no concrete next action (a generic or absent one). Derived at read time from the board and the Worker phases of this request; omitted when that evidence could not be read. Continuation marks them idle; nothing is deleted or restatused for them."},
+        "idleTaskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "Task keys of pending rows nothing is doing: they name no active dispatch, no dependency, and no concrete next action (a generic or absent one). Derived at read time from the board and the Worker phases of this request; omitted when that evidence could not be read. Continuation marks them idle; nothing is deleted or restatused for them."},
         "translation": {"$ref": "#/$defs/progressTranslation"},
         "taskKeys": {"type": "array", "items": {"$ref": "#/$defs/progressHistoryKey"}, "description": "History identity of each board task, in board order (progressHead.taskKeys; for a head written before task history, each title's first identity). The browser matches a task's deliverables by it."}
       }

@@ -265,6 +265,7 @@ __pycache__/
 !/scripts/agent_loop_load_test.py
 !/scripts/restart_interruptions.py
 !/scripts/tofudb_prestop_check.py
+!/scripts/tofudb_settle_source.py
 !/scripts/tofudb_restore_selectors.py
 !/scripts/gen_packaged_search_runtime.py
 !/scripts/gen_packaged_local_models.py

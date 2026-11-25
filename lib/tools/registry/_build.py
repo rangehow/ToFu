@@ -531,19 +531,28 @@ def _coordinator_tool_spec() -> ToolSpec:
 
 
 def _build_device_wait(ctx: ToolContext) -> list[dict]:
-    """await_device where device tools are (desktop or a remote worktree) and for routers.
+    """await_device for a conversation with a device capability, and for routers.
 
     A wake continues this task's own conversation, so headless requests and
     child invocations get nothing. The coordinator family (base phase) has
     already resolved the router role for this assembly; its tools in the
     executable catalog are that verdict, so no second binding read is made.
+
+    The capability is the CONVERSATION's, not the Turn's: ``desktopEnabled``
+    is forced True for an owner's attended Turn and stays False on scheduled
+    and continuation turns, so gating here on it made the tool appear and
+    disappear as Turn types alternated, rebilling the cached tools prefix
+    (2026-11-24 11:59:37, conv mwu50fws9dwk2n: wire_tools 29→28→29, 127,497
+    uncached tokens). ``convDesktopEnabled`` is the conversation's persisted
+    device selection, so attended and continuation turns agree; a remote
+    worktree and the coordinator/router role are likewise stable bindings.
     """
     if (not ctx.durable_state_available or not ctx.delivers_deferred_completions
             or not ctx.owner_user_id or not ctx.conv_id):
         return []
     router = any((tool.get('function') or {}).get('name') == 'delegate_project_work'
                  for tool in ctx.executable_tool_catalog)
-    if not (ctx.desktop_enabled or ctx.project_remote or router):
+    if not (bool(ctx.cfg.get('convDesktopEnabled')) or ctx.project_remote or router):
         return []
     from lib.desktop.device_waits import AWAIT_DEVICE_TOOL
     return [AWAIT_DEVICE_TOOL]

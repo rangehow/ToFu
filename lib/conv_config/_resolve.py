@@ -198,6 +198,15 @@ def resolve_conv_config(
             _coerce_bool(conv.get('desktopEnabled')),
             is_active=is_active,
         ),
+        # The conversation's PERSISTED device capability, independent of the
+        # Turn type. ``desktopEnabled`` above is the per-Turn resolution (an
+        # owner's attended Turn is forced True while scheduled/continuation
+        # turns keep the stored value), so a tool gated on it appears and
+        # disappears when Turn types alternate and rebills the conversation's
+        # cached tools prefix. ``await_device`` is a conversation capability,
+        # not an attended-Turn power, so it follows this value instead
+        # (lib/tools/registry/_build.py::_build_device_wait).
+        'convDesktopEnabled': _coerce_bool(conv.get('desktopEnabled')),
         'imageGenEnabled': _pick(
             _coerce_bool(ov.get('imageGenEnabled')),
             _coerce_bool(conv.get('imageGenEnabled')),

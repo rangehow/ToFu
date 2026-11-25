@@ -1852,10 +1852,11 @@ provider-scoped wire bound to two Models; that is a registration/identity
 decision, never repaired by renaming. Specifications:
 `tests/model_routing/test_model_display_names.py`.
 
-`display_name` is the MODEL's name. Recipes may author it, and the sync adopts
-it for a row whose stored name merely echoes its `model_id` (that value is
-what migration wrote when nothing was declared); any other stored name is an
-owner edit and wins. It is deliberately separate from
+`display_name` is the MODEL's name. Recipes may author it; when none is
+authored, migration and the sync derive it mechanically (see "Model display
+names"). The sync replaces a catalog-derived stored name — the wire id, a
+respelling of it, or this wire's price-card name — and any other stored name is
+an owner edit and wins. It is deliberately separate from
 `MODEL_PRICING[wire_id].name`: a pricing row is keyed on the ids routed on the
 wire and exists so cost and display fall back sensibly, while a registry row
 names one Model. The two V4 Flash generations are the worked example —

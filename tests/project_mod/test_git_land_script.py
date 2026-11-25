@@ -438,8 +438,8 @@ def test_branch_moving_mid_landing_replans_onto_the_new_tip(shared, feature, mon
     original = land._plan
     moved = []
 
-    def plan_then_commit_elsewhere(*args):
-        steps = original(*args)
+    def plan_then_commit_elsewhere(*args, **kwargs):
+        steps = original(*args, **kwargs)
         if not moved:
             (shared / 'other.txt').write_text('committed meanwhile\n')
             git(shared, 'add', 'other.txt')
@@ -469,8 +469,8 @@ def test_source_advancing_during_landing_keeps_its_checkout(
     original = land._plan
     advanced = []
 
-    def plan_then_continue_source(*args):
-        steps = original(*args)
+    def plan_then_continue_source(*args, **kwargs):
+        steps = original(*args, **kwargs)
         if not advanced:
             (source / 'later.txt').write_text('source continued during verification\n')
             advanced.append(commit_all(source, 'later source commit'))
@@ -499,8 +499,8 @@ def test_edit_after_planning_is_replanned_not_overwritten(shared, feature, monke
     original = land._plan
     edited = []
 
-    def plan_then_edit(*args):
-        steps = original(*args)
+    def plan_then_edit(*args, **kwargs):
+        steps = original(*args, **kwargs)
         if not edited:
             replace_line(shared / 'notes.txt', 19, 'line 19 written after planning')
             edited.append(True)

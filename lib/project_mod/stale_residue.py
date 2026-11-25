@@ -41,18 +41,24 @@ _REGULAR_MODES = frozenset({'100644', '100755'})
 def superseded(top: Path, head: str, path: str, oid: str) -> dict | None:
     """Proof the working bytes at PATH are already committed under HEAD.
 
-    ``git log --find-object`` names a commit ``HEAD`` reaches whose diff at that
-    path adds or removes exactly that blob. The path restriction matters: the
-    same bytes only prove anything where history held them at this path.
+    Every revision ``HEAD`` reaches that touched PATH is asked for its entry at
+exactly PATH, and only a ``blob`` entry with that exact object id proves it. A
+pathspec alone would not do: ``git log --find-object -- foo`` also matches
+``foo/bar``, which says nothing about the file ``foo``.
     """
     if not oid or not head:
         return None
-    found = git(top, 'log', '-n', '1', '--format=%H', f'--find-object={oid}',
-                head, '--', path, check=False)
-    sha = found.stdout.strip()
-    if found.returncode or not sha:
+    revisions = git(top, 'rev-list', head, '--', path, check=False).stdout.split()
+    if not revisions:
         return None
-    return {'kind': SUPERSEDED, 'evidence': f'blob {oid[:12]} is committed at {sha[:12]}'}
+    answer = git(top, 'cat-file', '--batch-check', binary=True,
+                 stdin=''.join(f'{revision}:{path}\n' for revision in revisions).encode())
+    for revision, line in zip(revisions, answer.stdout.decode().splitlines()):
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] == 'blob' and fields[0] == oid:
+            return {'kind': SUPERSEDED,
+                    'evidence': f'blob {oid[:12]} is committed at {revision[:12]}'}
+    return None
 
 
 def prove(top: Path, head: str, candidates: dict[str, str], *,

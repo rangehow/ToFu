@@ -90,6 +90,20 @@ def test_content_git_already_holds_at_that_path_is_superseded(repo):
     assert 'is committed at' in proof['notes.txt']['evidence']
 
 
+def test_bytes_history_holds_only_under_a_child_path_are_not_proved(repo):
+    """A pathspec alone also matches ``notes.txt/x``; the entry must be at that path."""
+    git(repo, 'rm', '-q', 'notes.txt')
+    (repo / 'notes.txt').mkdir()
+    (repo / 'notes.txt' / 'inner.txt').write_text('shared bytes\n')
+    git(repo, 'add', 'notes.txt/inner.txt')
+    git(repo, 'commit', '-m', 'nested')
+    git(repo, 'rm', '-q', '-r', 'notes.txt')
+    git(repo, 'commit', '-m', 'unnest')
+    (repo / 'notes.txt').write_text('shared bytes\n')
+
+    assert stale_residue.prove(repo, head(repo), {'notes.txt': working_oid(repo)}) == {}
+
+
 def test_a_live_edit_is_never_proved(repo):
     (repo / 'notes.txt').write_text('live work nobody committed\n')
 

@@ -757,8 +757,9 @@ def _commit_reviewed_delta(row, root, baseline, checkpoint, changed, claims, adm
         except checkout_landing.Refused as refusal:
             held = [path for path in changed if any(
                 item == path or item.startswith(path + ': ') for item in refusal.paths)]
+            advice = f' | {refusal.advice}' if refusal.advice else ''
             return hold('task_delta_entangled: ' + refusal.reason + ''.join(
-                f'; {item}' for item in refusal.paths[:10]), held)
+                f'; {item}' for item in refusal.paths[:10]) + advice, held)
         except checkout_landing.IndexBusy:
             return save(state='blocked', phase='commit_adoption', reason='workspace_busy')
 

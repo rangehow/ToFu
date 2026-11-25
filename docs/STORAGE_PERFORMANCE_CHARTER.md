@@ -3314,3 +3314,88 @@ That also corrects slightly short small payloads in the storage harness's
 earlier runs.
 
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->
+
+## Interactive key paths, 2026-11-25 (baseline and one serialization decision)
+
+**Problem.** The gated comparison measures the whole catalog against SQLite, but
+it does not answer the everyday question "did this change move the paths a user
+touches?" in one reproducible command, and it said nothing about the swarm round
+or the owner-scoped work-record namespace working facts use. An audit of those
+paths also found one avoidable serialization: `turn.list` and `turn.list_delta`
+serialized every Turn twice — once into a throwaway buffer to measure the
+response against `MAX_TURN_RESPONSE_BYTES`, then again inside the response
+document.
+
+**Decision.** `benchmarks/tofudb_key_paths.py` (contract
+`tofudb-key-paths/v1`, verified by `tests/tofudb/test_tofudb_key_paths.py`)
+measures twelve cases over four key paths on one disposable authority: Turn
+write/point/list, conversation open/list/`turn.sync.snapshot`, one swarm round
+plus its roster page, and the facts namespace's put/get/list. It reports
+p50/p95/p99, ops/s, exact response bytes and the authority's on-disk bytes
+after the history seed and after the run; it is a reference measurement with no
+thresholds and no tuning knobs (`--scale small|medium` fixes the corpus).
+
+The Turn array is now assembled from one encoding per Turn
+(`turn.rs::visit_turns_until` → `encode_turn_item` → `assemble_turn_array`),
+and `turn.list_delta` writes the same envelope around those bytes in
+`serde_json`'s own key order. Output bytes are unchanged (see verification).
+
+**Measured (same host, disposable authorities, `--durability normal` to isolate
+CPU/transaction work from this volume's ~80 ms fdatasync).** Engine-side
+dispatch from the opt-in request profile (`TOFU_DB_REQUEST_PROFILE_EVERY=1`,
+nine `turn.list` calls over one 800-Turn conversation) — the stage split keeps
+the control visible:
+
+| stage | before | after | before | after |
+|---|---|---|---|---|
+| `turn.list` dispatch mean | 14.392 ms | 12.970 ms (−9.9 %) | 14.901 ms | 12.937 ms (−13.2 %) |
+| `ir_steps` (list's own code, incl. encoding) | 4.796 ms | 3.790 ms (−21 %) | 5.263 ms | 3.677 ms (−30 %) |
+| `document_materialize` (unchanged control) | 4.107 ms | 4.066 ms | 4.433 ms | 4.171 ms |
+| `semantic_response_validate` (unchanged control) | 1.687 ms | 1.663 ms | 1.736 ms | 1.857 ms |
+
+Two independent fresh-authority runs (the second on the final build, after
+restoring `list_values_until`'s own bound for its other readers) agree on the
+direction and the size of the win.
+
+Client-visible wall (`tofudb_key_paths.py --scale medium`, alternating rounds):
+`turn.list` p50 20.94→17.75 ms and 28.13→24.46 ms (−13…−15 %), while the
+untouched `turn.snapshot` control stayed 0.70→0.72 ms and 1.07→1.08 ms. Host
+load moved unrelated cases by ±3-17 % between rounds, so only the dispatch
+table is quoted as attribution.
+
+**Baseline the audit established (native, `--scale small`, 200 Turns,
+`--durability normal`).** `turn.write` p50 0.353 ms, `turn.point` 0.195 ms,
+`turn.list` 6.82 ms, `conversation.open` 9.36 ms, `conversation.list` 7.77 ms,
+`turn.snapshot` (window 64) 1.15 ms, one swarm round 1.48 ms (p99 28.2 ms on the
+first round), `swarm.agents.page` 0.212 ms, `facts.put` 0.274 ms, `facts.get`
+0.148 ms, `facts.list` 1.50 ms; authority 2.20 MB after 200 Turns, 2.51 MB
+after the whole run. Against the SQL sidecar on one corpus (strict, same host),
+native p50 was ahead on every read measured — `turn.list` 7.7/17.7 ms and
+`conversation.get` 8.2/10.9 ms at 200 Turns, `turn.get` 0.35/0.52 ms — while a
+single `record.put` commit measured 91.8 ms against 36.4 ms; on this host one
+fdatasync costs ~80 ms for both engines' commit shapes (probe: `record.put`
+81.3 ms, `turn.append_settled` 81.5 ms per commit), so strict write differences
+here are the volume, not the store. A bounded `turn.sync.snapshot` is flat in
+history (0.13-0.23 ms at `turn_limit=1`, 0.54-1.02 ms at 64, across 200/800/1600
+Turns); only `turn_limit=0` (no window) scales.
+
+**Alternatives rejected.** A caching layer for settled Turn projections would
+need a new retention bound and an invalidation owner; the residency owner
+(`turn/projection_residency.rs`) deliberately keeps only live heads, and
+terminal turns publish nothing. Skipping `semantic_response_validate` for these
+responses would require wiring a depth proof through the IR slot path; the
+measurement does not justify touching that boundary. Rewriting the transcript
+window (`conversation.get`/`conversation.list`) to pre-encoded messages would
+have to assemble the surrounding conversation document by hand, changing bytes
+the sync lineage digests; it stays on `Vec<Value>`.
+
+**Verification.** Two release builds of this checkout (before/after) replay one
+deterministic script: every `turn.list` response is byte-identical, and every
+`turn.list_delta` response is byte-identical apart from its own wall-clock
+`serverNowMs` value (including the tombstone-bearing response and the exact
+`deletedTurnIds`/`serverNowMs`/`turns` order). Five differential scripts
+(`conversation list filters and ordering`, `turn append get exists list
+revision round trip`, `turn branch create delete lifecycle`, `turn delete and
+delta tombstones`, `turn sync snapshot page and changes`) pass against the
+built engine. Rust unit tests were not run in this environment (no sanctioned
+cargo runner; see the report's unverified list).

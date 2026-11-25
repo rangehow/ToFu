@@ -10077,13 +10077,66 @@ pub(crate) fn list(
     lane_id: Option<&str>,
     deadline_elapsed: &mut dyn FnMut() -> bool,
 ) -> io::Result<Vec<u8>> {
-    encode_response(&Value::Array(list_values_until(
+    // Each Turn is encoded exactly once: the bytes that prove the response
+    // stays inside MAX_TURN_RESPONSE_BYTES are the bytes that ship. The
+    // previous shape serialized every Turn twice (once to measure it, then
+    // again inside the response array).
+    let mut response_bytes = 2_usize;
+    let mut items = 0_usize;
+    let encoded = visit_turns_until(
         database,
         transaction,
         conversation_id,
         lane_id,
         deadline_elapsed,
-    )?))
+        |turn| {
+            let (ordinal, bytes) = encode_turn_item(&turn)?;
+            response_bytes = response_bytes
+                .checked_add(bytes.len() + usize::from(items > 0))
+                .filter(|bytes| *bytes <= crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES)
+                .ok_or_else(|| {
+                    crate::resource_exhaustion::domain_bound(
+                        "turn list exceeds its bounded streamed payload",
+                    )
+                })?;
+            items += 1;
+            Ok((ordinal, bytes))
+        },
+    )?;
+    debug_assert_eq!(
+        encoded.iter().map(|(_, bytes)| bytes.len()).sum::<usize>()
+            + encoded.len().saturating_sub(1)
+            + 2,
+        response_bytes
+    );
+    Ok(assemble_turn_array(encoded))
+}
+
+/// One Turn's exact JSON encoding and the ordinal the response sorts by.
+fn encode_turn_item(turn: &Value) -> io::Result<(u64, Vec<u8>)> {
+    let ordinal = turn
+        .get("ordinal")
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::MAX);
+    let bytes =
+        serde_json::to_vec(turn).map_err(|_| invalid_data("turn response cannot be encoded"))?;
+    Ok((ordinal, bytes))
+}
+
+/// Join per-Turn encodings into one JSON array without re-encoding them.
+fn assemble_turn_array(mut items: Vec<(u64, Vec<u8>)>) -> Vec<u8> {
+    items.sort_by_key(|(ordinal, _)| *ordinal);
+    let payload_bytes = items.iter().map(|(_, bytes)| bytes.len()).sum::<usize>();
+    let mut response = Vec::with_capacity(payload_bytes + items.len().saturating_sub(1) + 2);
+    response.push(b'[');
+    for (index, (_, bytes)) in items.into_iter().enumerate() {
+        if index > 0 {
+            response.push(b',');
+        }
+        response.extend_from_slice(&bytes);
+    }
+    response.push(b']');
+    response
 }
 
 pub(crate) fn list_delta(
@@ -10132,7 +10185,7 @@ pub(crate) fn list_delta(
 
     let execution_epoch =
         crate::conversation_header::execution_epoch(database, transaction, conversation_id)?;
-    let mut turns = Vec::with_capacity(candidates.len());
+    let mut turns: Vec<(u64, Vec<u8>)> = Vec::with_capacity(candidates.len());
     let mut response_bytes = 128_usize;
     for (turn_id, projection_revision) in candidates {
         if known_revisions
@@ -10152,26 +10205,18 @@ pub(crate) fn list_delta(
         if turn.get("projectionRevision").and_then(Value::as_u64) != Some(projection_revision) {
             return Err(invalid_data("turn updated index revision differs"));
         }
+        let (ordinal, encoded) = encode_turn_item(&turn)?;
         response_bytes = response_bytes
-            .checked_add(
-                serde_json::to_vec(&turn)
-                    .map_err(|_| invalid_data("turn delta cannot be encoded"))?
-                    .len()
-                    + usize::from(!turns.is_empty()),
-            )
+            .checked_add(encoded.len() + usize::from(!turns.is_empty()))
             .filter(|bytes| *bytes <= crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES)
             .ok_or_else(|| {
                 crate::resource_exhaustion::domain_bound(
                     "turn delta exceeds its bounded streamed payload",
                 )
             })?;
-        turns.push(turn);
+        turns.push((ordinal, encoded));
     }
-    turns.sort_by_key(|turn| {
-        turn.get("ordinal")
-            .and_then(Value::as_u64)
-            .unwrap_or(u64::MAX)
-    });
+    turns.sort_by_key(|(ordinal, _)| *ordinal);
 
     let (_, tombstone_end) = EntityKey::prefix_range(
         transaction.tenant_id(),
@@ -10218,11 +10263,27 @@ pub(crate) fn list_delta(
         ));
     }
 
-    encode_response(&json!({
-        "turns": turns,
-        "deletedTurnIds": deleted_turn_ids,
-        "serverNowMs": server_now_ms
-    }))
+    // One encoding per Turn: the array is assembled from the bytes that were
+    // already counted against the bound, and the envelope is written around
+    // it in `serde_json`'s own key order (an object with these names
+    // serializes as deletedTurnIds, serverNowMs, turns).
+    let turn_array = assemble_turn_array(turns);
+    let deleted_turn_ids = serde_json::to_vec(&deleted_turn_ids)
+        .map_err(|_| invalid_data("turn delta cannot be encoded"))?;
+    let mut response = Vec::with_capacity(turn_array.len() + deleted_turn_ids.len() + 128);
+    response.extend_from_slice(b"{\"deletedTurnIds\":");
+    response.extend_from_slice(&deleted_turn_ids);
+    response.extend_from_slice(b",\"serverNowMs\":");
+    response.extend_from_slice(server_now_ms.to_string().as_bytes());
+    response.extend_from_slice(b",\"turns\":");
+    response.extend_from_slice(&turn_array);
+    response.push(b'}');
+    if response.len() > crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES {
+        return Err(crate::resource_exhaustion::domain_bound(
+            "turn response exceeds its bounded streamed payload",
+        ));
+    }
+    Ok(response)
 }
 
 pub(crate) fn list_values_until(
@@ -10232,6 +10293,55 @@ pub(crate) fn list_values_until(
     lane_id: Option<&str>,
     deadline_elapsed: &mut dyn FnMut() -> bool,
 ) -> io::Result<Vec<Value>> {
+    // The response bound this listing has always enforced stays with it: its
+    // other readers (windowed transcripts, an unwindowed sync snapshot) build
+    // a larger document around these values and rely on the refusal here.
+    let mut response_bytes = 2_usize;
+    let mut collected = 0_usize;
+    let mut turns = visit_turns_until(
+        database,
+        transaction,
+        conversation_id,
+        lane_id,
+        deadline_elapsed,
+        |turn| {
+            response_bytes = response_bytes
+                .checked_add(
+                    serde_json::to_vec(&turn)
+                        .map_err(|_| invalid_data("turn response cannot be encoded"))?
+                        .len()
+                        + usize::from(collected > 0),
+                )
+                .filter(|bytes| *bytes <= crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES)
+                .ok_or_else(|| {
+                    crate::resource_exhaustion::domain_bound(
+                        "turn list exceeds its bounded streamed payload",
+                    )
+                })?;
+            collected += 1;
+            Ok(turn)
+        },
+    )?;
+    turns.sort_by_key(|turn| {
+        turn.get("ordinal")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::MAX)
+    });
+    Ok(turns)
+}
+
+/// Walk one conversation's Turns in key order, handing each materialized Turn
+/// to `visit`. The single owner of the row cap and the per-row deadline check:
+/// a reader that needs the Turn value, its exact JSON encoding, or a legacy
+/// message walks the same path, so no reader serializes a Turn it then drops.
+fn visit_turns_until<T>(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    lane_id: Option<&str>,
+    deadline_elapsed: &mut dyn FnMut() -> bool,
+    mut visit: impl FnMut(Value) -> io::Result<T>,
+) -> io::Result<Vec<T>> {
     let (namespace, prefix) = if let Some(lane_id) = lane_id {
         (
             TURN_LANE_INDEX_NAMESPACE,
@@ -10251,8 +10361,7 @@ pub(crate) fn list_values_until(
     )?;
     let execution_epoch =
         crate::conversation_header::execution_epoch(database, transaction, conversation_id)?;
-    let mut turns = Vec::new();
-    let mut response_bytes = 2_usize;
+    let mut items = Vec::new();
     for page in 0..MAX_SCAN_PAGES {
         let rows = database.entity_scan(transaction, &start, &end, INDEX_PAGE_ROWS)?;
         if rows.is_empty() {
@@ -10261,7 +10370,7 @@ pub(crate) fn list_values_until(
         let row_count = rows.len();
         let continuation = after_key(&rows.last().unwrap().0, transaction, namespace)?;
         for (_, stored) in rows {
-            if turns.len() == MAX_LIST_ROWS {
+            if items.len() == MAX_LIST_ROWS {
                 return Err(crate::resource_exhaustion::domain_bound(
                     "turn list exceeds 10000 rows",
                 ));
@@ -10279,20 +10388,7 @@ pub(crate) fn list_values_until(
                 materialize_turn(database, transaction, &stored)?,
                 execution_epoch,
             )?;
-            response_bytes = response_bytes
-                .checked_add(
-                    serde_json::to_vec(&turn)
-                        .map_err(|_| invalid_data("turn response cannot be encoded"))?
-                        .len()
-                        + usize::from(!turns.is_empty()),
-                )
-                .filter(|bytes| *bytes <= crate::generated_tofudb_ir::MAX_TURN_RESPONSE_BYTES)
-                .ok_or_else(|| {
-                    crate::resource_exhaustion::domain_bound(
-                        "turn list exceeds its bounded streamed payload",
-                    )
-                })?;
-            turns.push(turn);
+            items.push(visit(turn)?);
         }
         if row_count < INDEX_PAGE_ROWS {
             break;
@@ -10304,12 +10400,7 @@ pub(crate) fn list_values_until(
         }
         start = continuation;
     }
-    turns.sort_by_key(|turn| {
-        turn.get("ordinal")
-            .and_then(Value::as_u64)
-            .unwrap_or(u64::MAX)
-    });
-    Ok(turns)
+    Ok(items)
 }
 
 fn legacy_role(actor: &str) -> &'static str {

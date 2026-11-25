@@ -13,6 +13,7 @@
 | Process-role ownership | `lib/process_roles.py` | `capabilities_for_role()` |
 | Native release ownership | `lib/tasks_pkg/native_host.py` | `register_native_host()`, `NativeHost.client()`; explicit image, lazy acquisition, joined shutdown before dependencies |
 | Event-loop services | `lib/serving_loop_lifecycle.py` | `register_serving_loop_lifecycle()` |
+| Loop-watchdog helpers (fault budget, stall decisions, listener probe, heartbeat) | `lib/server/server_loop_watchdog_hooks.py` | `resolve_loop_watchdog_hooks()`, injected by `register_serving_loop_lifecycle()`; never the entry module |
 | Server composition | `server.py` | `create_app()`, `create_production_app()`, `serve_until_shutdown()` |
 | Launcher-owned local kernel (Android) | `local_kernel.py` | `start()`, `stop()`, `python local_kernel.py`; contract in [`ANDROID_LOCAL_KERNEL.md`](../ANDROID_LOCAL_KERNEL.md) |
 | Storage-free developer composition | `tofu_agent/runtime.py` | `AgentRuntime`, `AgentExecution` |
@@ -418,6 +419,36 @@ through one Git host's REST API ties the check to that host. Verify
 `/api/health` additionally carries `bootProfile`: the previous boot's measured per-phase startup timings (`{phases: [{key,label,index,duration_s}], ...}`), persisted by `lib/boot_profile.py` at readiness and keyed by the same 9-phase ordinal/key catalog as `lib/startup_phases.py`. The in-app restart progress bar (`frontend/src/runtime/sections/update.js`) budgets progress from this host's own observed boot shape; the field is absent on a first-ever boot, where the client falls back to its built-in weight estimate. A boot never fails over this telemetry: persist/load are best-effort and schema-gated. The bar reports three truthful stages: request preparation, a bounded drain band labelled shutdown that eases while the old process still answers, then the measured boot timeline anchored at the first failed health probe (old process gone); the changed-bootId check makes early answers from the old process harmless.
 
 Successful high-frequency `/api/live` and `/api/ready` probes are filtered from the durable access log; repeated failures retain their first-two, power-of-two, and five-minute checkpoints while request metrics keep the exact count. Probe cadence and fault detection are unchanged.
+
+**Startup helpers are never looked up by module name (2026-11-26).** Problem:
+the Windows desktop build (0.19.3) started, then exited 1 with
+`AttributeError: module '__main__' has no attribute '_fault_dump_limits'`
+raised from `LoopWatchdog.start`, so Hypercorn aborted the lifespan and the
+node's local link stayed unreachable. `desktop/launcher.py` self-relaunches as
+`runpy.run_module('server', run_name='__main__')`, which executes `server.py` in
+a throwaway globals dict: `sys.modules['__main__']` stays bound to the launcher
+and no `sys.modules['server']` entry is created, so `hooks=sys.modules[__name__]`
+handed the watchdog the launcher object. Storage recovery failed the same way
+in the next phase (`_start_log_aggregate_runtime_after_recovery`, resolved
+through `sys.modules.get('server') or sys.modules.get('__main__')`).
+Decision: name-based module lookup is not an ownership boundary. The watchdog's
+helpers are owned by `lib/server/server_fault_watchdog.py` and
+`lib/server_boot/lock.py`, and `lib/server/server_loop_watchdog_hooks.py` is the
+one provider composed from them; `register_serving_loop_lifecycle()` resolves
+`None` hooks through it and rejects an incomplete provider with a `TypeError`
+that names every missing helper at the composition boundary. The boot handoff
+is late-bound through the executing module's own globals
+(`lambda: _start_log_aggregate_runtime_after_recovery()`), which keeps the
+re-exec freshness `test_restart_smoke` needs without any `sys.modules` name,
+and `server_assembly.inject_runtime` refuses a non-callable handoff.
+Alternatives rejected: catching `AttributeError` at either call site (leaves the
+launcher path quietly degraded and hides the next missing helper); specializing
+`runpy` with `alter_sys=True` (production keeps a launcher-owned `__main__`, and
+the frozen bundle must not depend on that flag); looking up `'server'` first
+(the name is absent under the launcher and ambiguous under a re-exec). Verify
+`tests/server/test_loop_watchdog_hooks_provider.py`; a real scratch server
+started through the launcher's `runpy.run_module` form reaches `ready` with
+`Loop-stall watchdog armed` in `logs/app.log` and no traceback.
 
 The lightweight sidecar owns a separate, deliberately smaller ASGI assembly: it
 imports `tofu_agent.runtime`, not `server.py`, and exposes only health,

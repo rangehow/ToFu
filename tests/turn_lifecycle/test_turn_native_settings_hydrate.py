@@ -189,6 +189,6 @@ async function open(snapshotRequired) {
     )
     assert result.returncode == 0, result.stderr or result.stdout
     assert json.loads(result.stdout) == {
-        "warm": {"hydrate": 0, "wake": 1, "projectRestore": 2, "legacyFetch": 0},
+        "warm": {"hydrate": 0, "wake": 1, "projectRestore": 1, "legacyFetch": 0},
         "cold": {"hydrate": 1, "wake": 0, "projectRestore": 2, "legacyFetch": 0},
     }

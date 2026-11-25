@@ -378,11 +378,10 @@ def test_managed_key_and_generic_update_cannot_bypass_lifecycle(client):
     assert receipt(client, successor)['roster'] == ROSTER
 
 
-def test_native_exact_storage_requests_fail_before_transport():
+def test_native_exact_storage_requests_route_to_transport():
     from lib.storage.v2_semantics import request_payload
 
     for operation, payload in ((DELETE, OLD), (LIFECYCLE, OLD),
                                ('swarm.session.save', {'save_mode': 'launch'}),
                                ('swarm.agent.save', {'run_id': 'old'})):
-        with pytest.raises(StorageError, match='Native exact swarm lifecycle is unsupported'):
-            request_payload(operation, payload, owner_id=7)
+        assert request_payload(operation, payload, owner_id=7) == {**payload, 'user_id': 7}

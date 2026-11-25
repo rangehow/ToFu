@@ -5600,6 +5600,95 @@ console.log(JSON.stringify({
     }
 
 
+def test_inline_editor_image_chip_opens_the_shared_preview(
+        conversation_bundle: Path):
+    """An image kept in the in-place editor's strip is a preview target.
+
+    Regression: the strip painted a bare <img> chip, so the surface's
+    delegated image-preview handler found no [data-preview-src] and a click
+    during an edit session did nothing — while the same image in the read-only
+    bubble opened the lightbox. The chip is now a native button carrying the
+    preview source (Enter/Space reach the same click path), and the remove
+    control stays an independent action that never opens the preview.
+    """
+    result = _run(conversation_bundle, r"""
+(async () => {
+const { JSDOM } = require('jsdom');
+const dom = new JSDOM('<main id="chat"></main>');
+global.Element = dom.window.Element;
+const document = dom.window.document;
+const previews = [];
+const surface = feature.createConversationSurface(document.getElementById('chat'), {
+  onPreviewImage: (source) => previews.push(source),
+});
+const article = document.createElement('article');
+article.dataset.turnId = 'turn-1';
+article.className = 'conversation-turn message user-msg';
+const content = document.createElement('div');
+content.dataset.conversationPart = 'turn-content';
+const blocks = document.createElement('div');
+blocks.dataset.conversationPart = 'turn-blocks';
+content.append(blocks);
+article.appendChild(content);
+surface.root.appendChild(article);
+const first = { mediaType: 'image/png', preview: '/api/images/first.png' };
+const second = { mediaType: 'image/png', preview: '/api/images/second.png' };
+const session = feature.openTurnInlineEditor({
+  conversationId:'conv-a', turnId:'turn-1', text:'look at this', allowEmpty:true,
+  existingImages:[{payload:first, preview:first.preview}, {payload:second, preview:second.preview}],
+  findTurnNode:(id) => surface.root.querySelector(`[data-turn-id="${id}"]`),
+  translate:(key) => key,
+  onSubmit:async () => true,
+});
+const opens = [...surface.root.querySelectorAll('.turn-inline-editor-chip-open')];
+const markup = opens.map(node => ({
+  tag: node.tagName, type: node.getAttribute('type'),
+  src: node.dataset.previewSrc, label: node.getAttribute('aria-label'),
+}));
+for (const node of opens) {
+  node.dispatchEvent(new dom.window.MouseEvent('click', {bubbles:true, cancelable:true}));
+}
+const afterOpen = previews.slice();
+const remove = surface.root.querySelector('.turn-inline-editor-chip-remove');
+remove.dispatchEvent(new dom.window.MouseEvent('click', {bubbles:true, cancelable:true}));
+const afterRemove = {
+  previews: previews.slice(),
+  chips: surface.root.querySelectorAll('.turn-inline-editor-chip').length,
+};
+const readOnly = document.createElement('div');
+readOnly.className = 'md-content';
+const markdownImage = document.createElement('img');
+markdownImage.className = 'md-image md-preview-image';
+markdownImage.setAttribute('src', '/api/images/read-only.png');
+readOnly.appendChild(markdownImage);
+surface.root.appendChild(readOnly);
+markdownImage.dispatchEvent(new dom.window.MouseEvent('click', {bubbles:true, cancelable:true}));
+const readOnlyPreview = previews.at(-1);
+session.close();
+surface.dispose();
+console.log(JSON.stringify({
+  opened: Boolean(session), markup, afterOpen, afterRemove, readOnlyPreview,
+}));
+})();
+""")
+
+    assert result == {
+        "opened": True,
+        "markup": [
+            {"tag": "BUTTON", "type": "button", "src": "/api/images/first.png",
+             "label": "Enlarge image"},
+            {"tag": "BUTTON", "type": "button", "src": "/api/images/second.png",
+             "label": "Enlarge image"},
+        ],
+        "afterOpen": ["/api/images/first.png", "/api/images/second.png"],
+        "afterRemove": {
+            "previews": ["/api/images/first.png", "/api/images/second.png"],
+            "chips": 1,
+        },
+        "readOnlyPreview": "/api/images/read-only.png",
+    }
+
+
 def test_inline_turn_editor_keeps_focus_and_caret_through_surface_commits(
         conversation_bundle: Path):
     """Regression for the mid-typing caret loss: an authoritative surface

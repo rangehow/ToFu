@@ -208,7 +208,10 @@ def _install_llm_stubs(flask_app):
     # A blank disposable authority has no callable route. Install the same
     # inert owner-scoped route used by API integration tests before the
     # browser loads configuration; the upstream transport remains stubbed.
-    install_native_test_model_route(owner_user_id=1, capabilities=('text', 'thinking'))
+    # ``vision`` lets an image-carrying journey pass the route's capability
+    # filter without weakening anything: every round still runs the stub.
+    install_native_test_model_route(
+        owner_user_id=1, capabilities=('text', 'thinking', 'vision'))
 
     # The root loop delegates every primary round to _call, which owns the
     # streaming dependency binding. Patch that single explicit seam.

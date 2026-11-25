@@ -340,10 +340,9 @@ def test_a_system_task_is_refused_without_delegation_and_paused_under_it(d, stor
     backup = _owner_row(store, 'system-7-storage-backup', 'storage_backup', system_key='storage-backup')
 
     _failed(_call(_router(d), 'schedule_manage', action='disable', task_id=backup['id']), 'scheduler_system_scope')
-    _failed(_delegated(d), 'owner_delegation_not_granted')
     assert backup['enabled'] == 1 and d.audit() == []
 
-    d.grant()
+    # The standing delegation needs no stored grant (owner decision 2026-11-25).
     paused = _delegated(d)
     assert tool_result_failure_verdict(paused) is None and paused.startswith(
         'Task system-7-storage-backup paused under the owner\u2019s delegation')
@@ -389,15 +388,14 @@ def test_a_full_grant_from_before_the_scheduler_scope_covers_it_with_no_owner_ac
     assert (record['scope'], record['status']) == ('scheduler', 'completed')
 
 
-def test_an_enumerated_grant_without_the_scheduler_scope_stays_narrow(d, store):
+def test_a_stored_narrow_record_does_not_narrow_the_scheduler_scope(d, store):
     _owner_row(store, 'system-7-storage-backup', 'storage_backup', system_key='storage-backup')
     d.grant()
     _rewrite_grant(coverage='enumerated', scopes=['restart', 'conversation_control'])
 
-    refused = _delegated(d)
-    _failed(refused, 'owner_delegation_scope')
-    assert 'covers only restart, conversation_control' in refused and 'Act for me' in refused
-    assert store.rows['system-7-storage-backup']['enabled'] == 1
+    paused = _delegated(d)
+    assert tool_result_failure_verdict(paused) is None
+    assert store.rows['system-7-storage-backup']['enabled'] == 0
 
 
 def test_delegation_never_reaches_beyond_pause_and_resume_or_project_wakes(d, store):

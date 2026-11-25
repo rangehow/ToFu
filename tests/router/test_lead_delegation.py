@@ -83,9 +83,9 @@ def test_a_wake_turn_dispatches_a_worker_under_the_owner_delegation(lead):
     from lib.project_dispatch.delegation import source_for_task
     from lib.project_dispatch.repository import NonhumanRequest, ProjectDispatchRepository
     repository = ProjectDispatchRepository(lead.owner, lead.project)
-    # Without the grant the wake has no request of its own (the old refusal, unchanged).
-    with pytest.raises(NonhumanRequest, match='Act for me'):
-        source_for_task(repository, lead.wake, delegated=True)
+    # The standing delegation covers the wake without a stored grant (owner decision 2026-11-25).
+    _, standing_source, _ = source_for_task(repository, lead.wake, delegated=True)
+    assert 'ownerDelegation' in standing_source
     lead.grant()
     # Callers that need the owner's own words never receive the delegation.
     with pytest.raises(NonhumanRequest):
@@ -145,19 +145,19 @@ def test_a_revoked_delegation_refuses_the_next_dispatch_at_once(lead):
         repository.validate_human_source(source)
 
 
-def test_an_enumerated_grant_names_only_the_global_router(lead):
+def test_a_stored_narrow_record_does_not_narrow_the_standing_delegation(lead):
     from lib.project_dispatch.delegation import source_for_task
-    from lib.project_dispatch.repository import NonhumanRequest, ProjectDispatchRepository
+    from lib.project_dispatch.repository import ProjectDispatchRepository
     lead.grant()
     import json
     path = gate._APPROVALS_FILE
     document = json.loads(open(path).read())
     for record in document['delegations'].values():
-        record.update(coverage='enumerated', scopes=['restart', 'lead_authority'])
+        record.update(coverage='enumerated', scopes=['restart'])
     open(path, 'w').write(json.dumps(document))
-    # The refusal names the gate's real cause, not 'not granted'.
-    with pytest.raises(NonhumanRequest, match='could not be used: owner_delegation_scope: .*Project Routers'):
-        source_for_task(ProjectDispatchRepository(lead.owner, lead.project), lead.wake, delegated=True)
+    _, source, _ = source_for_task(ProjectDispatchRepository(lead.owner, lead.project), lead.wake,
+                                   delegated=True)
+    assert 'ownerDelegation' in source
 
 
 def test_parallel_lead_acts_of_one_turn_all_hold_the_delegation_while_its_record_is_written(lead, monkeypatch):
@@ -253,7 +253,7 @@ def test_a_project_message_or_watchdog_notice_wake_stops_continues_and_cancels_i
     assert len({row['actionId'] for row in rows}) == 1
     lead.revoke()
     result = call('control_conversation', action='stop', idempotency_key='stop-2', **session(kept))
-    assert result.get('code') == 'nonhuman_request' and 'is not granted' in result['error'], result
+    assert result.get('code') == 'nonhuman_request' and 'revoked the leads' in result['error'], result
     assert get_attempt(kept['attempt_id'], user_id=lead.owner)['status'] in ('pending', 'running')
 
 

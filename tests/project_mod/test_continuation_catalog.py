@@ -187,7 +187,7 @@ def lifecycle(tmp_path, monkeypatch):
 def test_a_router_continuation_restarts_only_through_the_gate_with_the_owners_approval(
         run, lifecycle, monkeypatch):
     """restart_server is in the Router continuation's catalog; R9 decides at execution: the
-    owner's grant, then the owner's own approval (the message of the request it continues)."""
+    standing delegation, then the owner's own approval (the message of the request it continues)."""
     from lib.project_dispatch.scope import admit_tool
     r = continuation(run, monkeypatch, 'router')
     owner_words = r.turns['human-turn']['projection']['content']
@@ -197,9 +197,6 @@ def test_a_router_continuation_restarts_only_through_the_gate_with_the_owners_ap
         return r.call('restart_server', reason='The owner approved restarting into the R4 release',
                       idempotency_key='r4-release', **trigger)
 
-    refused = restart(source_turn_id='human-turn')
-    assert refused['code'] == 'owner_delegation_not_granted' and refused['execution_started'] is False
-    lifecycle.grant()
     assert restart()['code'] == 'owner_delegation_trigger_missing'
     assert restart(source_turn_id='coordinator-turn')['code'] == 'owner_delegation_trigger_invalid'
     assert lifecycle.detached == []
@@ -210,9 +207,9 @@ def test_a_router_continuation_restarts_only_through_the_gate_with_the_owners_ap
     assert action['requester']['turnId'] == r.task['_turnId'] and len(lifecycle.detached) == 1
 
 
-def test_a_project_coordinator_continuation_restarts_only_under_the_owner_grant(run, monkeypatch, tmp_path):
-    """Owner decision 2026-11-18 (docs/ROUTER.md R9): every lead holds restart_server; the
-    owner's grant decides at execution, so without it the call is a typed refusal."""
+def test_a_project_coordinator_continuation_restarts_only_under_the_standing_delegation(run, monkeypatch, tmp_path):
+    """Owner decisions 2026-11-18 and 2026-11-25 (docs/ROUTER.md R9): every lead holds
+    restart_server; the standing delegation admits it until an owner revocation refuses it."""
     from lib import lifecycle_approval as gate
     from lib.project_dispatch.repository import CONTRACT
     from lib.tasks_pkg.coordinator_policy import coordinator_call_rejection
@@ -222,6 +219,8 @@ def test_a_project_coordinator_continuation_restarts_only_under_the_owner_grant(
     assemble(r.task)
     assert 'restart_server' in names(r.task['_executable_tool_catalog'])
     assert coordinator_call_rejection(r.task, 'restart_server', {}) is None
+    gate.set_delegation(OWNER, False, grantee=None, provenance={
+        'kind': 'authenticated-request', 'ownerUserId': OWNER, 'credential': 'header'})
     refused = r.call('restart_server', reason='x', idempotency_key='k', under_delegation=True)
     assert refused['code'] == 'owner_delegation_not_granted' and refused['execution_started'] is False
     assert 'restart_server' in CONTRACT['workerDeniedTools']

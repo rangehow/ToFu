@@ -14,11 +14,10 @@
 .router-worker-model,.router-instructions,.router-watchdog,.router-owner-delegation{min-width:0;color:var(--text-secondary);font:var(--font-size-xs)/var(--leading-body) var(--font-ui)}
 .router-instructions>summary,.router-watchdog>summary,.router-owner-delegation>summary{cursor:pointer;color:var(--text-tertiary);overflow-wrap:anywhere}
 .router-instructions>summary:hover,.router-watchdog>summary:hover,.router-owner-delegation>summary:hover{color:var(--text-primary)}
-/* "Act for me" (docs/ROUTER.md R9): the grant switch, its state and the last audited use. */
+/* "Act for me" (docs/ROUTER.md R9): the standing delegation's scopes and last audited use. */
 .router-owner-delegation-body{display:flex;flex-direction:column;gap:var(--space-1);padding-top:var(--space-2)}
 .router-owner-delegation-body>p{margin:0;overflow-wrap:anywhere}
 .router-owner-delegation-body>[hidden]{display:none}
-.router-owner-delegation-advisory{color:var(--warning-text)}
 .router-owner-delegation-last{color:var(--text-tertiary)}
 .router-owner-delegation-error{color:var(--error-text)}
 /* The Worker model is one labelled select on a single row; a failed read is

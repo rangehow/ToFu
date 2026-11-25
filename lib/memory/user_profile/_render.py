@@ -53,9 +53,9 @@ DELEGATION_BOUND = (
      "docs/ROUTER.md R11, authority classes of the R9 grant", "docs/ROUTER.md"),
     ("Operations whose result speaks for the owner (answers, approvals, publications) stay outside the grant.",
      "docs/ROUTER.md R9", "docs/ROUTER.md"),
-    ('Never delegated: revealing a credential, subscription or device login, the "Act for me" grant, '
-     "lifecycle approvals, and deletes, exports, update or shutdown without the owner's explicit "
-     "instruction in the current request.",
+    ("Never delegated: revealing a credential, subscription or device login, revoking or restoring "
+     "the delegation, lifecycle approvals, and deletes, exports, update or shutdown without the "
+     "owner's explicit instruction in the current request.",
      "docs/ROUTER.md R11", "docs/ROUTER.md"),
     ("Approval does not extend to unrelated targets or consequences.",
      "system prompt, Executing actions with care", "lib/tasks_pkg/system_prompt_base/_sections.py"),

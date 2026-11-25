@@ -574,10 +574,10 @@ def _nonhuman_request(human, refusal, delegation_refusal=None):
             else 'not the owner\u2019s own message')
     code = getattr(delegation_refusal, 'code', None)
     if code is None or code == 'owner_delegation_not_granted':
-        delegation = 'the owner\u2019s delegation to every lead ("Act for me") is not granted'
+        delegation = 'the owner revoked the leads\u2019 standing delegation'
     else:
-        # The grant exists but could not be used now: name the gate's own cause.
-        delegation = (f'the owner\u2019s delegation to every lead ("Act for me") could not be used: '
+        # The delegation exists but could not be used now: name the gate's own cause.
+        delegation = (f'the owner\u2019s standing delegation to every lead could not be used: '
                       f'{code}: {delegation_refusal}')
     return NonhumanRequest(
         f'This turn has no request of its own: its input is {kind} ({refusal}), no owner message '

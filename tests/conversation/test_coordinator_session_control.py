@@ -185,11 +185,6 @@ def test_global_router_continues_and_stops_an_exact_attempt_in_another_project_a
             'owner_delegation': authority, **({'resume_anchor': option['anchor']} if 'anchor' in option else {})}
     without_authority = s.call('control_conversation', {k: v for k, v in args.items() if k != 'owner_delegation'})
     assert 'error' in without_authority and not s.started
-    refused = s.call('control_conversation', args)
-    assert refused['code'] == 'owner_delegation_not_granted' and refused['execution_started'] is False
-    assert not s.started and gate.delegated_actions(1) == []
-    gate.set_delegation(1, True, provenance=HUMAN_UI, grantee={
-        'kind': 'global_router', 'conversationId': 'coordinator', 'bindingRevision': 1, 'tenant': None})
     regenerate = s.call('control_conversation', {**{k: v for k, v in args.items() if k != 'resume_anchor'},
                                                  'action': 'regenerate', 'idempotency_key': 'regenerate'})
     assert 'error' in regenerate and not s.started
@@ -265,16 +260,8 @@ def test_a_project_lead_acts_on_another_projects_session_under_the_full_delegati
             'expected_revision': interrupted['projectionRevision'], 'idempotency_key': 'help',
             'owner_delegation': authority, **({'resume_anchor': option['anchor']} if 'anchor' in option else {})}
 
-    status = s.call('get_conversation_status', {'conversation_id': 'helped'})
-    assert status['code'] == 'owner_delegation_not_granted', status
     plain = s.call('control_conversation', {k: v for k, v in args.items() if k != 'owner_delegation'})
     assert 'another project' in plain['error'] and not s.started
-    refused = s.call('control_conversation', args)
-    assert refused['code'] == 'owner_delegation_not_granted' and refused['execution_started'] is False
-    assert not s.started and gate.delegated_action_history(1) == []
-
-    gate.set_delegation(1, True, provenance=HUMAN_UI, grantee={
-        'kind': 'global_router', 'conversationId': 'router', 'bindingRevision': 1, 'tenant': None})
     status = s.call('get_conversation_status', {'conversation_id': 'helped'})
     assert interrupted['turnId'] in {turn['turnId'] for turn in status['turns']}, status
     resumed = s.call('control_conversation', args)
@@ -295,17 +282,14 @@ def test_a_project_lead_acts_on_another_projects_session_under_the_full_delegati
     assert again['attempt']['attemptId'] == resumed['attempt']['attemptId'] and len(s.started) == 1
     assert len(ProjectMailbox(1, project, 'helped-lead').page('')['messages']) == 1
 
-    # An enumerated grant names only the Global Router: the Project Router is refused again.
-    import json as _json
-    document = _json.loads(open(gate._APPROVALS_FILE).read())
-    for record in document['delegations'].values():
-        record.update(coverage='enumerated', scopes=['conversation_control'])
-    open(gate._APPROVALS_FILE, 'w').write(_json.dumps(document))
+    # An owner revocation stops the Project Router's next act at once.
+    gate.set_delegation(1, False, grantee=None, provenance={
+        'kind': 'authenticated-request', 'ownerUserId': 1, 'credential': 'header'})
     stop = {'conversation_id': 'helped', 'turn_id': interrupted['turnId'],
             'attempt_id': resumed['attempt']['attemptId'], 'action': 'stop', 'idempotency_key': 'stop',
             'owner_delegation': authority}
-    narrowed = s.call('control_conversation', stop)
-    assert narrowed['code'] == 'owner_delegation_scope', narrowed
+    revoked = s.call('control_conversation', stop)
+    assert revoked['code'] == 'owner_delegation_not_granted', revoked
     assert s.turns.get_attempt(resumed['attempt']['attemptId'], user_id=1)['status'] in {'pending', 'running'}
 
 
@@ -355,8 +339,6 @@ def test_lead_sets_model_under_the_live_full_grant_without_a_marker(
     def call(**overrides):
         return s.call('control_conversation', {**args, **overrides})
 
-    assert call()['code'] == 'owner_delegation_not_granted'
-    assert not writes and not gate.delegated_actions(1)
     grant = gate.set_delegation(1, True, provenance=HUMAN_UI, grantee={
         'kind': 'global_router', 'conversationId': 'router', 'bindingRevision': 1, 'tenant': None})
     result = call()

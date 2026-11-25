@@ -127,7 +127,13 @@ def _api_payload(path: str) -> dict:
         # The runtime reads this boot-required surface while building the
         # router controls; an object without `actions` throws before app-ready.
         return {
-            'ok': True, 'active': False, 'grant': None,
+            'ok': True, 'active': True,
+            'grant': {'version': 1, 'owner': 1, 'state': 'granted', 'revision': 1,
+                      'coverage': 'full',
+                      'scopes': ['restart', 'conversation_control', 'owner_settings', 'project_lifecycle',
+                                 'project_repair', 'scheduler', 'lead_authority'],
+                      'grantee': None, 'grantedAt': None, 'grantedBy': None, 'assurance': None,
+                      'revokedAt': None, 'revokedBy': None, 'updatedAt': None},
             'router': {'conversationId': '', 'revision': 0,
                        'availability': 'unbound'},
             'actions': [],

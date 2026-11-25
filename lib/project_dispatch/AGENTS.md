@@ -141,8 +141,7 @@ adds no poller, count or interval. Each entry is one Watchdog fault episode, res
 Verify `test_coordinator_wake_durability.py` and the storage contention specs.
 
 `request_budget.py` registers the human source account once the accepted input is
-final (an attempt owing a deferred input translation binds at worker entry in
-`lib/tasks_pkg/input_translation.py`) and records occurrences into that same dispatch CAS for
+final (the command translates it before the Turn exists) and records occurrences into that same dispatch CAS for
 usage projection only; it never refuses work for spend. A model dispatch is
 validated live once before its intent is recorded; a tool reservation only
 advances the count, flushed off the tool path one flush at a time. Its authority refusal at

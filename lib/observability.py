@@ -65,7 +65,7 @@ _TASK_STARTUP_STAGES = frozenset({
     'preparation_account', 'preparation_abort_fence', 'preparation_native',
     'claim_wake', 'claim_horizon', 'claim_next', 'claim_proof', 'claim_accepted',
     'dispatch', 'dispatch_binding', 'dispatch_entry', 'request_policy',
-    'worker_entry', 'cleanup', 'workspace_binding', 'input_translation',
+    'worker_entry', 'cleanup', 'workspace_binding',
     'worker_entry_authority', 'worker_entry_start', 'worker_entry_running',
     'worker_entry_signal',
     'startup_config', 'startup_resume', 'startup_project', 'startup_tools',

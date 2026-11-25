@@ -253,13 +253,6 @@ def _owned_task_callable(
             return None
         native_invocation_owned = task.get('_nativePreparedInvocation') is not None
         try:
-            # After worker entry/workspace binding, before any runner reads
-            # the model view (root and Flow alike). It never waits: a
-            # translation still running reaches later model requests. An
-            # attempt owing one binds its request account here; every other
-            # request bound at registration.
-            from lib.tasks_pkg.input_translation import begin_input_translation
-            begin_input_translation(task)
             return run_task(task)
         except BaseException as error:
             committed_native_stop=(isinstance(error,asyncio.CancelledError)

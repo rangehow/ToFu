@@ -20,11 +20,11 @@ def _build_user_message(
 ) -> Any:
     from lib.chat.turn_builder import build_user_msg_from_payload
 
-    # The command persists authored text; the accepted attempt (or the
-    # running lane it is delivered into) owns any send translation.
+    # The command persists the finished input: an owed send translation runs
+    # here, before the Turn exists, so its content never changes afterwards.
     return build_user_msg_from_payload(
         dict(message), dict(config), conv_id=conversation_id, user_id=user_id,
-        translate_input=False,
+        translate_input=True,
     )
 
 

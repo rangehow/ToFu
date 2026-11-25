@@ -122,13 +122,13 @@ def test_changed_source_refuses_dispatch_as_authority_not_model_failure(runtime)
     assert not r.task.get('aborted')
 
 
-def test_deferred_translation_survives_restart_of_its_persisted_request(runtime):
+def test_translated_input_survives_restart_of_its_persisted_request(runtime):
     r = runtime
     translated = deepcopy(r.turns['human-turn'])
     translated['projectionRevision'] += 1
     translated['projection'].update(content='Translated request', originalContent='Original request')
     r.turns['human-turn'] = translated
-    account = bind(r, expected_input=('human-turn', translated['projectionRevision']))
+    account = bind(r)
 
     # Boot recovery settles the orphaned attempt. A resume is a new physical
     # task/attempt over the same accepted human source, not a nonce reset.
@@ -183,22 +183,6 @@ def test_stop_at_dispatch_stays_a_plain_abort(runtime):
     with pytest.raises(AbortedError) as stopped:
         _dispatch(r.task)
     assert not isinstance(stopped.value, AdmissionRefused)
-
-
-@pytest.mark.parametrize('settled, binds', [
-    (('human-turn', 3), True),   # the verdict's revision is still current
-    ((None, None), True),        # no verdict settled: the current source binds
-    (('human-turn', 2), False),  # the input changed after its verdict
-])
-def test_deferred_input_account_pins_the_revision_its_verdict_settled(runtime, settled, binds):
-    r = runtime
-    if binds:
-        assert bind(r, expected_input=settled)['authorizationSource']['projectionRevision'] == 3
-        return
-    with pytest.raises(PermissionError, match='changed before its account was bound'):
-        bind(r, expected_input=settled)
-    assert r.task.get('_coordinatorRequestBudget') is None
-    assert not r.c.repo._load()[0].get('requestBudgets')
 
 
 def test_stopped_request_opens_no_account(runtime):

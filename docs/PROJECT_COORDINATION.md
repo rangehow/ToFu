@@ -2590,9 +2590,12 @@ Decision: a pending row states its wait as one typed claim, `progressTask`
 `blocker` (`progressBlocker` in the coordination schema):
 
 - `active_dispatch` — `assignmentId` of a Worker this board's Coordinator
-  dispatched whose execution is running now. A missing assignment, another
-  Coordinator's/project's/binding revision's row, a revoked grant, or any other
-  status is refused, naming the assignment and why.
+  dispatched that owns the outcome now: a same-binding starting birth, or a
+  stored assignment whose live execution is queued/pending/running. The stored
+  `execution` association carries no status; the validator derives it through
+  the same Attempt/Turn owner Worker summaries use. A missing assignment,
+  another Coordinator's/project's/binding revision's row, a revoked grant, or a
+  settled/held status is refused, naming the assignment and why.
 - `blocked_by_dependency` — `assignmentId` and the `revision` that must settle.
 - `needs_external_resource` — the exact `resource` and the `check` that proves
   it is present, plus exactly one of: `ownerAction` (one concrete thing the

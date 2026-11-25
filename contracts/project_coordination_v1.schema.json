@@ -520,13 +520,13 @@
       "description": "Exact identifier a typed blocker points at: a dispatch assignment id or a question/guidance id."
     },
     "progressBlocker": {
-      "description": "Typed, falsifiable claim about why a pending task is not being worked now (or what an in-progress task waits on). Exactly one kind, each carrying the exact thing that ends the wait: a running assignment, a dependency pin, an external resource with its proving check and either the owner's action that obtains it or the limit when it cannot be obtained now, the owner's open decision plus its plain-language question, or a next action a Worker can start now. A free-text note (reason, progress) is supplemental prose and never satisfies this requirement.",
+      "description": "Typed, falsifiable claim about why a pending task is not being worked now (or what an in-progress task waits on). Exactly one kind, each carrying the exact thing that ends the wait: an active dispatch (starting/queued/running), a dependency pin, an external resource with its proving check and either the owner's action that obtains it or the limit when it cannot be obtained now, the owner's open decision plus its plain-language question, or a next action a Worker can start now. A free-text note (reason, progress) is supplemental prose and never satisfies this requirement.",
       "oneOf": [
         {
           "type": "object",
           "additionalProperties": false,
           "required": ["kind", "assignmentId"],
-          "description": "A Worker this board's Coordinator dispatched is running this task now.",
+          "description": "A Worker this board's Coordinator dispatched owns this task now: its birth is starting, or its execution is queued/pending/running.",
           "properties": {
             "kind": {"const": "active_dispatch"},
             "assignmentId": {"$ref": "#/$defs/progressBlockerRef"}

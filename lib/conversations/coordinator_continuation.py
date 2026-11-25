@@ -219,16 +219,16 @@ def _task_links(repository, rows):
     whatever its phase now is. ``active_ids`` and ``assignment_ids`` let the
     brief verify a typed ``active_dispatch`` without trusting the row's prose.
     """
-    from lib.project_dispatch.continuation import worker_phase, worker_summaries
+    from lib.project_dispatch.continuation import ACTIVE_ASSIGNMENT_STATUSES, worker_phase, worker_summaries
 
     active, dispatched, active_ids, assignment_ids = {}, {}, set(), set()
     for row, summary in zip(rows, worker_summaries(repository, rows)):
         assignment_ids.add(row['id'])
-        if summary['status'] in ('queued', 'pending', 'running'):
+        if summary['status'] in ACTIVE_ASSIGNMENT_STATUSES:
             active_ids.add(row['id'])
         for key in row['request'].get('boardTaskKeys') or ():
             dispatched.setdefault(key, []).append((row['id'], worker_phase(summary)))
-            if summary['status'] in ('queued', 'pending', 'running'):
+            if summary['status'] in ACTIVE_ASSIGNMENT_STATUSES:
                 active.setdefault(key, []).append(row['id'])
     return active, dispatched, active_ids, assignment_ids
 

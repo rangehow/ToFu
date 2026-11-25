@@ -87,8 +87,7 @@ def test_current_readiness_and_settlement_projection_discriminate_only_with_full
         bucket = 'blocked' if third_state == 'waiting_review' else 'unknown'
         assert shown[bucket] == [third['id']]
         assert shown['unknown' if bucket == 'blocked' else 'blocked'] == []
-        assert shown['request_disposition'] == 'open'
-        assert shown['unregistered_intentions'] == 'unknown'
+        assert set(shown) == {'ready', 'blocked', 'unknown'}
         assert continuation.pre_park_witness(r.c.repo, value, 'other-request')['ready'] == []
         assert projection() == waiting_view
     assert waiting_view['execution'] is None and 'dependencyStates' not in waiting_view
@@ -117,9 +116,10 @@ def test_full_request_disposition_overrides_ready_prerequisites(run, monkeypatch
     value, _ = r.c.repo._load(selected)
     before, calls = deepcopy(r.c.repo._load()[0]), list(r.calls)
     shown = continuation.pre_park_witness(r.c.repo, value, 'coordinator-attempt')
-    assert shown['request_disposition'] == disposition
+    # A settled request or a pending owner decision leaves the buckets empty even
+    # though the child prerequisite is ready. The display-only label that used to
+    # announce which of the two happened had no consumer and is no longer emitted.
     assert shown['ready'] == shown['blocked'] == shown['unknown'] == []
-    assert shown['unregistered_intentions'] == 'unknown'
     assert r.c.repo.read(child['id'])['execution'] is None
     assert r.c.repo._load()[0] == before and r.calls == calls
     assert not r.scheduled and not r.reports
@@ -206,7 +206,8 @@ def test_denied_finish_diagnostic_must_not_write_prerequisite_ledger(run, monkey
     monkeypatch.setattr(continuation, 'pre_park_witness', observe)
     result = r.call('finish_project_request', **args)
     assert result['execution_started'] is False and 'Unfinished/unreviewed' in result['error']
-    shown = json.loads(result['error'].split(' Registered work diagnostic: ')[1])
+    shown, _ = json.JSONDecoder().raw_decode(
+        result['error'].split(' Registered work diagnostic: ')[1])
     assert shown['ready'] == []
     assert child['id'] in shown['blocked'] + shown['unknown']
     assert len(observations) == 1

@@ -1,10 +1,12 @@
 """The owner's delegation to their Global Router: act as the owner, never speak as them (ROUTER.md R9).
 
-Owner decision 2026-11-06. The owner grants (only in the Tofu UI) or revokes
-one delegation that their current Global Router conversation holds. The
-grant, its audit records and the restart acceptance live in the lifecycle
-approval gate (``lib.lifecycle_approval``), the single decision point for
-live-server lifecycle actions; this module adds what only the router knows:
+Owner decision 2026-11-06; standing form owner decision 2026-11-25. The
+delegation is the owner's standing grant to every lead: there is no switch
+and no per-router grantee. The owner can still revoke or restore it through
+the gate's owner-only API. The delegation, its audit records and the restart
+acceptance live in the lifecycle approval gate (``lib.lifecycle_approval``),
+the single decision point for live-server lifecycle actions; this module adds
+what only the router knows:
 
 * the owner trigger of an action: the owner's own message of the current
   request, an owner message steered into the reply, or an active standing
@@ -18,11 +20,12 @@ live-server lifecycle actions; this module adds what only the router knows:
   own (standing instructions, nonhuman turns), limited to Continue, Stop and a
   session model change (``set_model``, docs/ROUTER.md R5).
 
-The grant never lets a lead answer for the owner, approve a prompt meant
+The delegation never lets a lead answer for the owner, approve a prompt meant
 for the owner or forward its own text as the owner's: those keep their
 human-only gates (``require_human_turn``, lifecycle approvals) and no model
-tool can write the grant. A full grant reaches every lead (owner decision
-2026-11-18): a Project Router acts as ``project_lead`` (``restart_server``,
+tool can revoke or restore the delegation. It reaches every lead (owner
+decisions 2026-11-18 and 2026-11-25): a Project Router acts as
+``project_lead`` (``restart_server``,
 and ``lead_authority`` for Workers in ``lib.project_dispatch.delegation``),
 and ``under_delegation`` is the trigger of an action a lead takes on its own
 judgment, recorded with its reason. The one
@@ -455,7 +458,7 @@ def _restart_next_step(status: str) -> str:
                 'restart-complete notice as a new turn, with the outcome, the old and new commit, the build '
                 'results and the resume result of each interrupted conversation; interrupted conversations '
                 'resume from their checkpoint by themselves. Report the outcome to the owner from that notice. '
-                'The owner sees every step in the main coordinator\u2019s "Act for me" log. Never call '
+                'The owner sees every step in the delegated-action log. Never call '
                 'restart_server again for the same request.')
     if status == 'refused':
         return ('This request was refused before anything ran: nothing restarted and no notice follows. Tell '
@@ -707,15 +710,12 @@ def delegated_action(task: dict, scope: dict, arguments: dict, *, scope_name: st
 
 
 def owner_delegation_state(owner: int) -> dict:
-    """The owner's grant, whether it covers the current Global Router, and its audit records."""
+    """The owner's standing delegation, whether it is active, and its audit records."""
     from lib import lifecycle_approval as gate
     from lib.router.binding import global_router
     grant = gate.delegation(owner)
     router = global_router(owner, create=False)
-    grantee = grant.get('grantee') or {}
-    active = (grant['state'] == 'granted' and router['availability'] == 'available'
-              and grantee.get('conversationId') == router['conversationId']
-              and grantee.get('bindingRevision') == router['revision'])
+    active = grant['state'] == 'granted'
     return validate({'grant': grant, 'active': active,
                      'router': {key: router[key] for key in ('conversationId', 'revision', 'availability')},
                      'actions': gate.delegated_actions(owner)}, 'ownerDelegationState')

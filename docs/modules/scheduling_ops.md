@@ -99,7 +99,7 @@ its own grant.
   `audit_log` (`scheduled_task_controlled` for creations and controls,
   `scheduled_task_refused`) with actor, row scope and grant; a delegated
   control also writes the gate's delegated-action record (the owner's
-  "Act for me" log) and its `owner_delegation_*` events.
+  delegated-action log, "Act for me") and its `owner_delegation_*` events.
 - *Tools.* The existing names, projected per role: `schedule_list`,
   `schedule_create`, `schedule_manage` (`disable` pauses, `enable` resumes,
   `delete` cancels, `run` fires now). A refusal or error is a failed call

@@ -375,7 +375,7 @@ def router_projects_read():
 
 @api_v1_router_bp.route('/api/v1/router/owner-delegation', methods=['GET'])
 @require_scope('conversations')
-@api_meta(summary="Read the owner's delegation to their main coordinator and its audit log",
+@api_meta(summary="Read the owner's standing delegation to their leads and its audit log",
           tags=['router'], scope='conversations')
 def router_owner_delegation_read():
     try:
@@ -414,14 +414,16 @@ def router_owner_delegation_history():
 
 @api_v1_router_bp.route('/api/v1/router/owner-delegation', methods=['POST'])
 @require_scope('admin')
-@api_meta(summary="Grant or revoke the main coordinator's delegation to act for the owner",
-          description=('Granting needs the owner acting in the Tofu UI (the UI session, or the loopback '
-                       'open-mode UI, with same-origin browser evidence); API keys, scripts and agents get '
-                       '403. The grant names the current main coordinator and is the full delegation: '
-                       'every scope it can cover (restarts, Continue/Stop of sessions, reversible settings '
-                       'and channel toggles, project setup and repair, pausing or resuming scheduled '
-                       'tasks), a scope added later included (docs/ROUTER.md R9). Any '
-                       'authenticated owner request revokes it at once.'),
+@api_meta(summary="Restore or revoke the owner's standing delegation to every lead",
+          description=('The delegation is standing (owner decision 2026-11-25, docs/ROUTER.md R9): '
+                       'it needs no grant and covers every lead and every scope it can cover '
+                       '(restarts, Continue/Stop of sessions, reversible settings and channel toggles, '
+                       'project setup and repair, pausing or resuming scheduled tasks), a scope added '
+                       'later included. This admin endpoint is the owner\'s emergency control: '
+                       'granted=true restores a delegation the owner revoked and needs the owner acting '
+                       'in the Tofu UI (the UI session, or the loopback open-mode UI, with same-origin '
+                       'browser evidence; API keys, scripts and agents get 403); granted=false revokes '
+                       'it at once for any authenticated owner request.'),
           tags=['router'], scope='admin', request_body=request_body('ownerDelegationRequest'))
 def router_owner_delegation():
     try:

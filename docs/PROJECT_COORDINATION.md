@@ -2092,7 +2092,7 @@ when it starts and when it ends), refused inside an owner-declared blackout
 window (`restart_blackout`; the owner declares windows through the Global
 Router's `owner_settings` with his own words), and one audit record per
 request, refusals included, in the delegation history and `logs/lead-audit/`.
-An enumerated grant does not reach Project Routers. Alternatives rejected: (b)
+The standing delegation reaches every Project Router. Alternatives rejected: (b)
 a `request_restart` tool asking the Global Router to restart (keeps the relay,
 a second path, and is not what the owner asked); a process-local lock (the
 execution host, its shards and the API host are separate processes). Full
@@ -4568,7 +4568,7 @@ from the existing owners. No new state or store is added:
   continuation context reminds the lead to resume or cancel it. The Worker's
   Turn chrome reads "Held", and the tool cards label status `held` and the
   `hold`/`resume` actions.
-- Under the owner's delegation (Act-for-me) `hold` and `resume` are admitted
+- Under the owner's standing delegation (R9) `hold` and `resume` are admitted
   beside `continue`, `checkpoint_resume`, `stop` and `set_model`, from any wake
   kind. The owner's own Stop, `stop`, and revocation keep withdrawing the grant
   unchanged. Project dispatch restart recovery resumes only `server_restart`
@@ -4587,7 +4587,7 @@ assignment identity the review pins. Specification:
 `tests/router/test_lead_delegation.py`
 (`test_a_wake_holds_its_worker_and_resumes_it_under_the_same_assignment_and_grant`,
 real sqlite and native authorities, commitment, project-message and Watchdog
-wakes under Act-for-me), `tests/project_mod/test_coordinator_session_control.py`
+wakes under the standing delegation), `tests/project_mod/test_coordinator_session_control.py`
 (hold/resume unit contract) and `tests/turn_lifecycle/test_lead_hold_settlement.py`.
 
 **Worker control is scoped by the Coordinator binding (owner follow-up

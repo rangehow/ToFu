@@ -5,24 +5,25 @@ import type { RouterOwnerDelegationState } from '../api/router.generated';
 import { delegationReceiptProjects } from './fixtures/owner-delegation-receipts';
 
 type Scope = RouterOwnerDelegationState['grant']['scopes'][number];
-const revokedGrant = {
-  version: 1 as const, owner: 1, state: 'revoked' as const, revision: 0,
-  coverage: 'full' as RouterOwnerDelegationState['grant']['coverage'],
-  scopes: ['restart', 'conversation_control', 'scheduler', 'lead_authority'] as Scope[],
-  grantee: null, grantedAt: null, grantedBy: null, assurance: null, revokedAt: null, revokedBy: null, updatedAt: null,
-};
 const router = { conversationId: 'coordinator-router', revision: 1, availability: 'available' as const };
-const off: RouterOwnerDelegationState = { grant: revokedGrant, active: false, router, actions: [] };
-const grantee = { kind: 'global_router' as const, conversationId: 'coordinator-router', bindingRevision: 1, tenant: null };
-const on: RouterOwnerDelegationState = {
-  grant: { ...revokedGrant, state: 'granted', revision: 1, grantee, grantedAt: 1, assurance: 'authenticated',
-    grantedBy: { kind: 'human-ui', credential: 'session' } },
+const delegatedScopes: Scope[] = ['restart', 'conversation_control', 'owner_settings', 'project_lifecycle',
+  'project_repair', 'scheduler', 'lead_authority'];
+const revoked: RouterOwnerDelegationState = {
+  grant: { version: 1, owner: 1, state: 'revoked', revision: 3, coverage: 'full', scopes: delegatedScopes,
+    grantee: null, grantedAt: null, grantedBy: null, assurance: null, revokedAt: 2, revokedBy: null, updatedAt: 2 },
+  active: false, router, actions: [],
+};
+const standing: RouterOwnerDelegationState = {
+  grant: { version: 1, owner: 1, state: 'granted', revision: 1, coverage: 'full', scopes: delegatedScopes,
+    grantee: null, grantedAt: null, grantedBy: null, assurance: null, revokedAt: null, revokedBy: null, updatedAt: null },
   active: true, router, actions: [],
 };
 const used: RouterOwnerDelegationState = {
-  ...on,
+  ...standing,
   actions: [{
-    id: 'od-1', owner: 1, scope: 'restart', requester: { ...grantee, turnId: 't', attemptId: 'a' },
+    id: 'od-1', owner: 1, scope: 'restart',
+    requester: { kind: 'global_router', conversationId: 'coordinator-router', bindingRevision: 1, tenant: null,
+      turnId: 't', attemptId: 'a' },
     reason: 'Load the new release', trigger: { kind: 'owner_message', turnId: 'o', text: '重启一下' },
     target: { kind: 'server' }, grantRevision: 1, grantedBy: null, requestedAt: 1_700_000_000,
     status: 'restarting', code: null, detail: null, updatedAt: 1_700_000_000,
@@ -31,15 +32,16 @@ const used: RouterOwnerDelegationState = {
 const catalog = {
   'common.loading': '加载中…', 'rich.unknown': '未确认', 'context.loadFailed': '加载失败',
   'routerDelegation.summaryOff': '代我操作：未开启', 'routerDelegation.summaryOn': '代我操作：已开启',
-  'routerDelegation.hint': '允许总负责人替你重启 Tofu', 'routerDelegation.switch': '代我操作',
-  'routerDelegation.advisory': '仅供参考', 'routerDelegation.noUse': '尚未使用。',
+  'routerDelegation.hint': '总负责人可以替你重启 Tofu', 'routerDelegation.switch': '代我操作',
+  'routerDelegation.noUse': '尚未使用。',
   'routerDelegation.lastUse': '最近一次：{operation}，{status}（{time}）— {reason}',
-  'routerDelegation.failed': '未更改：{error}', 'routerDelegation.op.restart': '重启',
+  'routerDelegation.op.restart': '重启',
   'routerDelegation.status.accepted': '已接受', 'routerDelegation.status.refused': '已拒绝',
   'routerDelegation.op.conversation_control': '会话控制', 'routerDelegation.status.restarting': '正在重启',
   'routerDelegation.op.scheduler': '定时任务', 'routerDelegation.op.lead_authority': '负责人调度 Worker',
+  'routerDelegation.op.owner_settings': '修改设置', 'routerDelegation.op.project_lifecycle': '项目创建与配置',
+  'routerDelegation.op.project_repair': '项目修复',
   'routerDelegation.coversFull': '涵盖全部：{scopes}。以后新增的也包含。',
-  'routerDelegation.coversOnly': '仅涵盖：{scopes}。',
 };
 
 beforeEach(() => {
@@ -53,34 +55,51 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function setup(read: RouterOwnerDelegationState | RouterOwnerDelegationPorts['read'], set: (granted: boolean) => Promise<RouterOwnerDelegationState>) {
+async function setup(read: RouterOwnerDelegationState | RouterOwnerDelegationPorts['read']) {
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   const i18n = await import('../i18n');
   await i18n.ready?.();
   const { createRouterOwnerDelegation } = await import('./router-owner-delegation');
   const ports: RouterOwnerDelegationPorts = {
-    read: vi.fn(typeof read === 'function' ? read : async () => read), set: vi.fn(set),
+    read: vi.fn(typeof read === 'function' ? read : async () => read),
   };
   const entry = createRouterOwnerDelegation(ports);
   document.body.replaceChildren(entry.settings);
   await vi.waitFor(() => expect(ports.read).toHaveBeenCalled());
   await Promise.resolve();
-  const input = entry.settings.querySelector('input') as HTMLInputElement;
-  const summary = entry.settings.querySelector('summary') as HTMLElement;
-  const lastUse = entry.settings.querySelector('.router-owner-delegation-last') as HTMLElement;
-  const error = entry.settings.querySelector('.router-owner-delegation-error') as HTMLElement;
-  return { entry, ports, input, summary, lastUse, error };
+  return {
+    entry,
+    ports,
+    summary: entry.settings.querySelector('summary') as HTMLElement,
+    scopes: entry.settings.querySelector('.router-owner-delegation-scopes') as HTMLElement,
+    lastUse: entry.settings.querySelector('.router-owner-delegation-last') as HTMLElement,
+    detail: entry.settings.querySelector('.router-owner-delegation-detail') as HTMLElement,
+    error: entry.settings.querySelector('.router-owner-delegation-error') as HTMLElement,
+  };
 }
 
-describe('Act for me (the owner delegation switch)', () => {
+describe('Act for me (the owner standing delegation)', () => {
+  it('shows the standing delegation, its full coverage and its audited use, with no switch', async () => {
+    const view = await setup(used);
+    await vi.waitFor(() => expect(view.summary.dataset.i18n).toBe('routerDelegation.summaryOn'));
+    expect(view.entry.settings.querySelector('input')).toBeNull();
+    expect(view.entry.settings.querySelector('button')).toBeNull();
+    expect(view.entry.settings.querySelector('.router-owner-delegation-switch')).toBeNull();
+    expect(view.scopes.hidden).toBe(false);
+    expect(view.scopes.textContent).toBe(
+      '涵盖全部：重启, 会话控制, 修改设置, 项目创建与配置, 项目修复, 定时任务, 负责人调度 Worker。以后新增的也包含。');
+    expect(view.lastUse.textContent).toContain('Load the new release');
+    expect(view.ports.read).toHaveBeenCalledTimes(1);
+    view.entry.destroy();
+  });
+
   it('never presents a pending or rejected initial read as confirmed off or empty history', async () => {
     let rejectRead!: (error: Error) => void;
-    const view = await setup(() => new Promise((_resolve, reject) => { rejectRead = reject; }), async () => on);
+    const view = await setup(() => new Promise((_resolve, reject) => { rejectRead = reject; }));
     expect(view.summary.textContent).toContain('加载中…');
     expect(view.summary.textContent).toContain('代我操作');
     expect(view.lastUse.hidden).toBe(true);
     expect(view.lastUse.textContent).toBe('');
-    expect(view.input.disabled).toBe(true);
     rejectRead(new Error('passive read unavailable'));
     await vi.waitFor(() => expect(view.error.hidden).toBe(false));
     expect(view.summary.textContent).toContain('未确认');
@@ -88,16 +107,13 @@ describe('Act for me (the owner delegation switch)', () => {
     expect(view.error.textContent).toContain('加载失败');
     expect(view.error.textContent).toContain('passive read unavailable');
     expect(view.lastUse.hidden).toBe(true);
-    view.input.checked = true;
-    view.input.dispatchEvent(new Event('change'));
-    expect(view.ports.set).not.toHaveBeenCalled();
     view.entry.destroy();
   });
 
-  it.each(delegationReceiptProjects)('withdraws stale $project evidence after a failed refresh and recovers with confirmed off/empty', async ({ standing }) => {
-    const view = await setup(standing, async () => on);
-    expect(view.input.checked).toBe(true);
-    expect(view.lastUse.textContent).toContain(standing.actions[0].reason);
+  it.each(delegationReceiptProjects)('withdraws stale $project evidence after a failed refresh and recovers with confirmed off/empty', async ({ standing: receipt, revoked: revokedReceipt }) => {
+    const view = await setup(receipt);
+    await vi.waitFor(() => expect(view.summary.dataset.i18n).toBe('routerDelegation.summaryOn'));
+    expect(view.lastUse.textContent).toContain(receipt.actions[0].reason);
     vi.mocked(view.ports.read).mockRejectedValue(new Error('refresh unavailable'));
     view.entry.settings.open = true;
     view.entry.settings.dispatchEvent(new Event('toggle'));
@@ -105,38 +121,31 @@ describe('Act for me (the owner delegation switch)', () => {
     expect(view.summary.textContent).toContain('未确认');
     expect(view.lastUse.hidden).toBe(true);
     expect(view.lastUse.textContent).toBe('');
-    expect(view.entry.settings.textContent).not.toContain(standing.actions[0].reason);
-    expect(view.entry.settings.querySelector<HTMLElement>('.router-owner-delegation-scopes')!.hidden).toBe(true);
-    expect(view.input.disabled).toBe(true);
+    expect(view.scopes.hidden).toBe(true);
+    expect(view.entry.settings.textContent).not.toContain(receipt.actions[0].reason);
     window.dispatchEvent(new Event('tofu:language-change'));
     expect(view.summary.textContent).toContain('未确认');
-    vi.mocked(view.ports.read).mockResolvedValue(off);
+    vi.mocked(view.ports.read).mockResolvedValue(revokedReceipt);
     view.entry.settings.dispatchEvent(new Event('toggle'));
     await vi.waitFor(() => expect(view.summary.dataset.i18n).toBe('routerDelegation.summaryOff'));
     expect(view.error.hidden).toBe(true);
-    expect(view.input.disabled).toBe(false);
     expect(view.lastUse.hidden).toBe(false);
-    expect(view.lastUse.dataset.i18n).toBe('routerDelegation.noUse');
-    expect(view.ports.set).not.toHaveBeenCalled();
+    expect(view.lastUse.textContent).toContain(revokedReceipt.actions[0].reason);
     view.entry.destroy();
   });
 
-  it.each(delegationReceiptProjects)('renders $project standing and revoked receipts without inferring pending approval', async ({ standing, revoked }) => {
-    const view = await setup(standing, async () => { throw new Error('No authority writes in this fixture'); });
-    const detail = view.entry.settings.querySelector('.router-owner-delegation-detail') as HTMLElement;
-    expect(view.input.checked).toBe(true);
-    expect(view.lastUse.textContent).toContain('已接受');
-    expect(detail.hidden).toBe(true);
-    vi.mocked(view.ports.read).mockResolvedValue(revoked);
+  it.each(delegationReceiptProjects)('renders $project standing and revoked receipts without inferring pending approval', async ({ standing: receipt, revoked: revokedReceipt }) => {
+    const view = await setup(receipt);
+    expect(view.summary.dataset.i18n).toBe('routerDelegation.summaryOn');
+    await vi.waitFor(() => expect(view.lastUse.textContent).toContain('已接受'));
+    expect(view.detail.hidden).toBe(true);
+    vi.mocked(view.ports.read).mockResolvedValue(revokedReceipt);
     view.entry.settings.open = true;
     view.entry.settings.dispatchEvent(new Event('toggle'));
-    await vi.waitFor(() => expect(view.input.checked).toBe(false));
-    expect(view.summary.dataset.i18n).toBe('routerDelegation.summaryOff');
+    await vi.waitFor(() => expect(view.summary.dataset.i18n).toBe('routerDelegation.summaryOff'));
     expect(view.lastUse.textContent).toContain('已拒绝');
-    expect(detail.hidden).toBe(false);
-    expect(detail.textContent).toBe(revoked.actions[0].detail);
-    expect(detail.textContent).toContain('No approval request was created.');
-    expect(view.ports.set).not.toHaveBeenCalled();
+    expect(view.detail.hidden).toBe(false);
+    expect(view.detail.textContent).toBe(revokedReceipt.actions[0].detail);
     view.entry.destroy();
   });
 
@@ -144,74 +153,20 @@ describe('Act for me (the owner delegation switch)', () => {
     const state = structuredClone(delegationReceiptProjects[0].revoked);
     state.actions[0].detail = null;
     state.actions[0].code = '<refused>';
-    const view = await setup(state, async () => off);
-    const detail = view.entry.settings.querySelector('.router-owner-delegation-detail') as HTMLElement;
-    expect(detail.textContent).toBe('<refused>');
-    expect(detail.children).toHaveLength(0);
-    vi.mocked(view.ports.read).mockResolvedValue(off);
+    const view = await setup(state);
+    expect(view.detail.textContent).toBe('<refused>');
+    expect(view.detail.children).toHaveLength(0);
+    vi.mocked(view.ports.read).mockResolvedValue({ ...revoked, actions: [] });
     view.entry.settings.open = true;
     view.entry.settings.dispatchEvent(new Event('toggle'));
-    await vi.waitFor(() => expect(detail.hidden).toBe(true));
-    expect(detail.textContent).toBe('');
-    expect(view.ports.set).not.toHaveBeenCalled();
-    view.entry.destroy();
-  });
-  it('shows the server state and grants only through the owner request', async () => {
-    const view = await setup(off, async () => on);
-    expect(view.input.checked).toBe(false);
-    expect(view.summary.dataset.i18n).toBe('routerDelegation.summaryOff');
-    expect(view.lastUse.dataset.i18n).toBe('routerDelegation.noUse');
-    view.input.checked = true;
-    view.input.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(view.summary.dataset.i18n).toBe('routerDelegation.summaryOn'));
-    expect(view.ports.set).toHaveBeenCalledWith(true);
-    expect(view.input.checked).toBe(true);
+    await vi.waitFor(() => expect(view.detail.hidden).toBe(true));
+    expect(view.detail.textContent).toBe('');
     view.entry.destroy();
   });
 
-  it('keeps the server state and says why when the server refuses', async () => {
-    const view = await setup(off, async () => { throw new Error('human_approval_required'); });
-    view.input.checked = true;
-    view.input.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(view.error.hidden).toBe(false));
-    expect(view.error.textContent).toContain('human_approval_required');
-    expect(view.input.checked).toBe(false);
-    expect(view.summary.dataset.i18n).toBe('routerDelegation.summaryOff');
-    view.entry.destroy();
-  });
-
-  it('revokes at once and shows the last audited use', async () => {
-    const view = await setup(used, async () => off);
-    await vi.waitFor(() => expect(view.input.checked).toBe(true));
-    expect(view.lastUse.dataset.i18n).toBeUndefined();
-    expect(view.lastUse.textContent).toContain('Load the new release');
-    view.input.checked = false;
-    view.input.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(view.input.checked).toBe(false));
-    expect(view.ports.set).toHaveBeenCalledWith(false);
-    expect(view.lastUse.dataset.i18n).toBe('routerDelegation.noUse');
-    view.entry.destroy();
-  });
-
-  it('shows which scopes the grant covers: every scope when full, only its own when enumerated', async () => {
-    const view = await setup(on, async () => off);
-    const scopes = view.entry.settings.querySelector('.router-owner-delegation-scopes') as HTMLElement;
-    await vi.waitFor(() => expect(scopes.textContent).toBe('涵盖全部：重启, 会话控制, 定时任务, 负责人调度 Worker。以后新增的也包含。'));
-    expect(scopes.hidden).toBe(false);
-    view.entry.destroy();
-
-    const narrow = { ...on, grant: { ...on.grant, coverage: 'enumerated' as const, scopes: ['restart'] as Scope[] } };
-    const narrowView = await setup(narrow, async () => off);
-    const narrowScopes = narrowView.entry.settings.querySelector('.router-owner-delegation-scopes') as HTMLElement;
-    await vi.waitFor(() => expect(narrowScopes.textContent).toBe('仅涵盖：重启。'));
-    narrowView.entry.destroy();
-  });
-
-  it('marks an open-mode grant as advisory and rereads only when opened', async () => {
-    const view = await setup({ ...on, grant: { ...on.grant, assurance: 'advisory' } }, async () => on);
-    const advisory = view.entry.settings.querySelector('.router-owner-delegation-advisory') as HTMLElement;
-    await vi.waitFor(() => expect(advisory.hidden).toBe(false));
-    expect(view.ports.read).toHaveBeenCalledTimes(1);
+  it('rereads only when opened, never on a timer', async () => {
+    const view = await setup(standing);
+    await vi.waitFor(() => expect(view.ports.read).toHaveBeenCalledTimes(1));
     view.entry.settings.open = true;
     view.entry.settings.dispatchEvent(new Event('toggle'));
     await vi.waitFor(() => expect(view.ports.read).toHaveBeenCalledTimes(2));

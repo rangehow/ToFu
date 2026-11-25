@@ -272,8 +272,9 @@ def test_an_idle_project_router_dispatches_from_the_same_request(routed):
     assert birth.failure is None and birth.result['dispatch'] == 'accepted', birth.failure or birth.result
 
 
-def test_scope_pause_cancel_and_unrelated_synthetic_input_stay_refused(routed):
-    """The authority model is unchanged: scope, revocation, synthetic inputs."""
+def test_scope_and_revocation_stay_enforced_while_the_lead_acts_on_its_own_judgment(routed):
+    """Scope and revocation are unchanged; the standing delegation (owner decision 2026-11-25)
+    lets a lead Turn without an owner message dispatch Workers on its own judgment."""
     from lib.project_dispatch.delegation import source_for_task
     from lib.project_dispatch.repository import ProjectDispatchRepository, SyntheticSource
     from lib.router.forwarding import route_to_project
@@ -315,14 +316,15 @@ def test_scope_pause_cancel_and_unrelated_synthetic_input_stay_refused(routed):
     page = get_workers(task, routed.coordinator_scope, {})
     assert page['scope'] == 'project' and page['source_attempt_id'] is None, page
     assert not any(item['current_request'] for item in page['workers']), page
-    # The source is a stored fact, so its birth refuses it before any effect.
+    # The birth is lead_authority: a lead's own judgment dispatches, never the peer's text as
+    # the owner's (owner decision 2026-11-18, covered by the standing delegation).
     created = []
     outcome = delegate(task, routed.coordinator_scope,
-                       {'title': 'Not authorized', 'brief': 'No owner authority', 'idempotency_key': 'no'},
+                       {'title': 'Lead judgment', 'brief': 'Act on the peer report', 'idempotency_key': 'no'},
                        create=_worker_factory(routed, created))
     birth = _birth(task, outcome)
-    assert birth.failure and 'Synthetic authorization origin denied' in birth.failure['error'], birth.failure
-    assert not created and outcome['assignment_id'] not in {row['id'] for row in repository.list()}
+    assert birth.failure is None and birth.result['dispatch'] == 'accepted', birth.failure or birth.result
+    assert created
 
 
 def test_request_budget_covers_the_forwarded_request(routed):

@@ -455,6 +455,6 @@ def test_bundle_canary_serves_the_boot_required_owner_delegation_state():
     from scripts.frontend_bundle_canary import _api_body
 
     state = _api_body('/api/v4/router/owner-delegation')['data']
-    assert state['active'] is False
-    assert state['grant'] is None
+    assert state['active'] is True
+    assert state['grant']['state'] == 'granted' and state['grant']['coverage'] == 'full'
     assert state['actions'] == []

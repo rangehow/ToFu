@@ -62063,7 +62063,7 @@ paths:
       operationId: api_v1_router_v4_router_owner_delegation_read_16_get
       tags:
       - router
-      summary: Read the owner's delegation to their main coordinator and its audit log
+      summary: Read the owner's standing delegation to their leads and its audit log
       description: ''
       parameters: []
       responses:
@@ -62141,7 +62141,7 @@ paths:
         rule: /api/v4/router/owner-delegation
         transport: http
         responseContract: tofu.api/v4
-        summary: Read the owner's delegation to their main coordinator and its audit log
+        summary: Read the owner's standing delegation to their leads and its audit log
         tags:
         - router
         scope: conversations
@@ -62155,13 +62155,14 @@ paths:
       operationId: api_v1_router_v4_router_owner_delegation_18_post
       tags:
       - router
-      summary: Grant or revoke the main coordinator's delegation to act for the owner
-      description: 'Granting needs the owner acting in the Tofu UI (the UI session, or the loopback open-mode
-        UI, with same-origin browser evidence); API keys, scripts and agents get 403. The grant names
-        the current main coordinator and is the full delegation: every scope it can cover (restarts, Continue/Stop
-        of sessions, reversible settings and channel toggles, project setup and repair, pausing or resuming
-        scheduled tasks), a scope added later included (docs/ROUTER.md R9). Any authenticated owner request
-        revokes it at once.'
+      summary: Restore or revoke the owner's standing delegation to every lead
+      description: 'The delegation is standing (owner decision 2026-11-25, docs/ROUTER.md R9): it needs no
+        grant and covers every lead and every scope it can cover (restarts, Continue/Stop of sessions,
+        reversible settings and channel toggles, project setup and repair, pausing or resuming scheduled
+        tasks), a scope added later included. This admin endpoint is the owner''s emergency control:
+        granted=true restores a delegation the owner revoked and needs the owner acting in the Tofu UI
+        (the UI session, or the loopback open-mode UI, with same-origin browser evidence; API keys,
+        scripts and agents get 403); granted=false revokes it at once for any authenticated owner request.'
       parameters: []
       responses:
         '200':

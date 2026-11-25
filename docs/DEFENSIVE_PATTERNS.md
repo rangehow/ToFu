@@ -123,7 +123,7 @@ under umask 022 is 0755). Spec: `tests/json_store/test_private_config_files.py`.
 Problem: on the data root's FUSE mount (DolphinFS), `open()` racing a
 writer's `os.replace` can fail with ENOENT although the store exists before
 and after (29 of 2000 opens measured). `read_json`/`read_text` turned that
-into `default`, so one read of an in-force Act-for-me grant, a restart
+into `default`, so one read of the in-force owner delegation, a restart
 cooldown stamp, an auth mode or an allowlist saw an empty store; readers that
 cache or write back the default made it last or persisted it.
 Decision: `lib/json_store.read_json` and `read_text` keep the lock-free read

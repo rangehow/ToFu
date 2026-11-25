@@ -1143,34 +1143,39 @@ point. Scope:
   `schedule_manage(action='disable'|'enable', owner_delegation=…, idempotency_key=…)`;
   the gate record's target is `{kind: 'scheduled_task', taskId, taskScope,
   action}`, [scheduling](modules/scheduling_ops.md#governed-scheduling-one-primitive-scoped-grants)).
-  The owner's switch grants the **full** delegation (`coverage: 'full'`):
-  every scope above and any scope added later, with no further action from
-  the owner. A grant written before `coverage` existed lists the switch's
-  scopes of its day and reads as full, so the owner's existing grant covers
-  every scope above as it stands. An **enumerated** grant covers exactly the
-  scopes it lists and stays that narrow (`owner_delegation_scope`); granting
-  from the switch again makes it full. `lifecycle_approval.covered_scopes`
-  decides, on read; nothing rewrites a stored grant. The "Act for me"
-  disclosure shows the coverage and the scopes it covers
+  The delegation is **standing** (`coverage: 'full'`): every scope above and
+  any scope added later, with no switch and no further action from the owner
+  (owner decision 2026-11-25, below). `lifecycle_approval.delegation` reports
+  the full standing view; a stored grant record is audit history, not the
+  authority, and a stored revocation is the only state that stops it. The
+  "Act for me" disclosure shows the coverage and the scopes it covers
   (`ownerDelegationGrant.coverage`, `scopes`), and every use, refusals
   included, is a delegated-action record in the owner's log there and
   `owner_delegation_*` lines in audit.log. `restart`'s
-  `accept_delegated_restart` re-check is unchanged. It is off until the owner
-  turns it on; it is an authorization setting, not a tuning knob.
-- **One switch, full by definition (owner decisions 2026-11-09 and
-  2026-11-10).** The owner asked 「…就反正人能干的事情，总负责人都要能干」 and, for
-  settings, "…if you need to adjust something in the settings, you can also
-  have that permission yourself." The 2026-11-06 grant was one switch, not
-  per-scope consent, so a record granted before a scope existed covers it too.
+  `accept_delegated_restart` re-check is unchanged. It is an authorization
+  setting, not a tuning knob.
+- **One delegation, full by definition; standing, not switched (owner
+  decisions 2026-11-09, 2026-11-10 and 2026-11-25).** The owner asked
+  「…就反正人能干的事情，总负责人都要能干」 and, for settings, "…if you need to
+  adjust something in the settings, you can also have that permission
+  yourself." The 2026-11-06 grant was one switch, not per-scope consent.
   Problem (2026-11-10): adding `scheduler` would have made the owner turn
   "Act for me" off and on, because a grant recorded the scopes it was given;
   the owner rejected that step (「以后不要搞代我操作了，直接给全权限」). Decision: the
-  explicit `full`/`enumerated` coverage above. Alternatives rejected:
-  refreshing every granted record to all scopes on read (the mechanism from
-  2026-11-09 until this coverage replaced it: every grant becomes full, so no
-  grant can stay narrow); a switch per scope (the owner asked for full
-  permission, not more switches); rewriting stored grants at boot (a write to
-  the approval store for a fact derivable on read).
+  explicit `full` coverage above. Problem (2026-11-25): the switch was still a
+  step, a replaced router lost its grant (`owner_delegation_router_changed`),
+  and a new install refused every lead until the owner clicked it. The owner:
+  「所有负责人的前端都不需要拥有这个开关，它就拥有我所有的权限。」 **Decision:** the
+  delegation is standing — every lead of the owner holds every scope, with no
+  switch and no per-router grantee; only a stored revocation stops it.
+  `POST /api/v4/router/owner-delegation` remains the owner's emergency
+  restore/revoke control (no frontend ships a switch). Alternatives rejected:
+  keeping a revocable switch (the owner rejected the step twice); a grant per
+  frontend (one owner, one authority; the frontend must not become the
+  authority store); rewriting a grant at boot (a write for a fact derivable on
+  read, and every record would still need a grantee); retaining enumerated
+  grants (a stored narrower grant no longer narrows the owner's standing
+  delegation).
 - **The delegation reaches every lead (owner decision 2026-11-18).** The owner:
   「多去分析一下各个负责人的轨迹，看看我们现在机制有没有什么不足之处，我的权限要全部下放给负责人们，也就是说，负责人的能力边界要尽可能扩展开。」
   **Problem.** The trajectory audit of 2026-11-18 (Global Router
@@ -1256,14 +1261,14 @@ point. Scope:
   effects; Stop remains the owner's explicit tool).
   Specifications: `tests/router/test_lead_delegation.py` (real storage, SQLite
   and native: a Project Router's commitment wake dispatches a Worker under the
-  grant, a revoked grant refuses the next dispatch and an earlier source's
-  birth, an enumerated grant does not reach Project Routers),
-  `tests/router/test_owner_delegation.py::test_a_project_lead_restarts_under_the_full_grant_on_its_own_judgment`
+  standing delegation, a revoked delegation refuses the next dispatch and an
+  earlier source's birth, a stored narrow grant does not narrow it),
+  `tests/router/test_owner_delegation.py::test_a_project_lead_restarts_under_the_standing_delegation_on_its_own_judgment`
   and, in separate OS processes (storage, execution and API hosts, the public
   v4 API and a scripted provider),
-  `tests/chaos/test_lead_delegation_processes.py`: the owner grants from the
-  browser, a Project Router's real commitment-due wake (a nonhuman Turn)
-  dispatches a Worker under the grant, that Worker calls `integration_submit`
+  `tests/chaos/test_lead_delegation_processes.py`: the standing delegation
+  needs no grant, a Project Router's real commitment-due wake (a nonhuman Turn)
+  dispatches a Worker under it, that Worker calls `integration_submit`
   from its isolated task workspace, and after the owner revokes mid-Turn the
   same Turn's next dispatch and its `restart_server` are refused while the
   server keeps serving.
@@ -1295,9 +1300,8 @@ point. Scope:
   belongs to the lead that holds its acceptance checks and request); widening
   Project Routers' reach without the grant (unaudited authority). Specification:
   `tests/conversation/test_coordinator_session_control.py::test_a_project_lead_acts_on_another_projects_session_under_the_full_delegation`
-  (refused without the grant and under an enumerated grant; under the full
-  grant it reads, continues, records `target.path` and notifies the target lead
-  once).
+  (admitted under the standing delegation; an owner revocation refuses it; it
+  reads, continues, records `target.path` and notifies the target lead once).
 - **Leads reach the owner directly (lead audit 2026-11-18, #5).** **Problem.**
   The audit of the four leads (A5, A6) found every owner round trip passing
   through the Global Router: a Project Router's question took a median 48.5 min
@@ -1450,10 +1454,10 @@ point. Scope:
   → the Supervisor's `application-restart`, whose manager restart runs the
   repair-capable frontend preflight and stops the old worker only if it
   succeeds. There is no token, environment variable or pending request on
-  this path, and no grant means a typed `owner_delegation_not_granted` refusal
-  with nothing pending (an agent-made request would be a prompt the owner
-  did not ask for, and its 600-second token does not fit an asynchronous
-  chat). Protection is the Settings signal, `list_running_tasks`, without the
+  this path, and a revoked delegation means a typed
+  `owner_delegation_not_granted` refusal with nothing pending (an agent-made
+  request would be a prompt the owner did not ask for, and its 600-second
+  token does not fit an asynchronous chat). Protection is the Settings signal, `list_running_tasks`, without the
   Router's own conversation: a protected step (`git_land`, `export`; below)
   is waited for under restart precedence instead of refusing (below), and
   refuses only when its marker remains after that wait; other running
@@ -1535,7 +1539,7 @@ point. Scope:
   Settings keys under `under_delegation`, so a lead could lift them).
   Specifications: `tests/router/test_owner_delegation.py` (single flight with
   the holder's identity and every lead told of start and outcome, lost holder,
-  no grant and enumerated grant, blackout at request and at acceptance, the
+  an owner revocation, blackout at request and at acceptance, the
   owner-only declaration, both pre-checks) and, in separate OS processes,
   `tests/chaos/test_lead_restart_processes.py`: a Project Router restarts an
   isolated instance through its own manager protocol, a second lead's
@@ -1742,10 +1746,9 @@ fact). Specifications: `tests/router/test_project_repair.py`.
 path can grant the delegation; only the HTTP grant above can. Agents run as
 the server's operating-system user, though, so the server cannot prove that a
 request came from the owner's hands. Open mode has no authentication: any
-local process can send a loopback request with browser Fetch Metadata, so a
-grant made there is recorded as `advisory` and the switch says so. Such a
+local process can send a loopback request with browser Fetch Metadata. Such a
 forgery is deliberate, not an accident of a chat instruction, and it stays
-visible in the grant record (user agent, peer, credential) and in `audit.log`:
+visible in the stored grant record (user agent, peer, credential) and in `audit.log`:
 the same limit as every human-only decision of this gate. An
 agent that drives the owner's real browser acts through the owner's session
 and cannot be told apart from the owner here; the existing browser controls
@@ -2341,7 +2344,7 @@ reversible.
 | Scheduler tasks, timers | `routes/api_v1/scheduler.py:144`, `:156`, `:180`, `:261`; delete `:168` | gap (plan 7) | 70 GET | (a); delete (b) |
 | Standing instructions | `routes/api_v1/router.py:132`–`:184` | `router_instruction_*`; pause/resume owner-only (R4) | — | (a) |
 | Worker model | `POST /api/v1/router/worker-model` (`router.py:113`) | gap (plan 4) | 16 GET | (e) |
-| "Act for me" grant | `POST /api/v4/router/owner-delegation` | never: the owner's UI only (R9) | 2 POST | (d) |
+| "Act for me" restore/revoke | `POST /api/v4/router/owner-delegation` | never automatic: the owner's own API control (R9) | 2 POST | (d) |
 | My Day goals; memory | `routes/api_v1/myday.py:81`–`:166`; `routes/api_v1/memory.py:120`, `:161`, `:230`; delete/clear `:180`, `:261` | gap (plan 9) | — | (a); delete/clear (b) |
 | Restart | `POST /api/v1/update/restart` (`routes/api_v1/update.py:420`) | `restart_server` (R9 `restart`) | — | (b), delegated |
 | Replace the running Project Lead’s own binding | Project workspace → Replace coordinator | `repair_project(action="replace_own_binding")` (R9 full grant only) | — | (a), delegated |
@@ -2384,8 +2387,8 @@ reversible.
 - **The R9 gate.** Writes go through `owner_delegation.delegated_action`
   (`lib/router/owner_delegation.py:371`), scope `owner_settings`
   (`lib/lifecycle_approval.py:163`): the grant, an owner trigger, one audit
-  record before the effect, settled with the outcome; reads need the grant but
-  no trigger. Revoking "Act for me" stops the next call.
+  record before the effect, settled with the outcome; reads need the standing
+  delegation but no trigger. An owner revocation stops the next call.
 - **Channels** (`channel_preconditions`, `:236`; `_channel`, `:264`). The
   preconditions are reported first: account state, running session, and the
   question the 大象 supervisor asks before every launch (`launcher_session` for
@@ -2445,9 +2448,10 @@ session but never requests an approval.
 8. MCP server and tool toggles, limited to a secret-free subset.
 9. My Day goals; memory add, edit and toggle (delete and clear stay (b)).
 
-Never delegated: revealing a credential, subscription or device login, the
-"Act for me" grant, lifecycle approvals, and deletes, exports, update or
-shutdown without the owner's explicit instruction in the current request.
+Never delegated: revealing a credential, subscription or device login,
+revoking or restoring the delegation, lifecycle approvals, and deletes,
+exports, update or shutdown without the owner's explicit instruction in the
+current request.
 
 **Specs:** `tests/router/test_owner_settings.py` (Save bodies, read-back,
 verbatim rejection, not-applied, shape refusals, secret-free reads, the grant,
@@ -2798,9 +2802,9 @@ Turn's catalog, wire and direct core. No owner setting narrows a role's catalog
 owner-only decision is refused at execution with a typed reason:
 
 - `restart_server` is every lead's (`COORDINATOR_TOOLS`; still in
-  `workerDeniedTools`) and runs only through R9: the owner's full grant
-  (`owner_delegation_not_granted`, `owner_delegation_scope` for an enumerated grant
-  reaching a Project Router), then its trigger: the owner's own message of the
+  `workerDeniedTools`) and runs only through R9: the owner's standing
+  delegation (`owner_delegation_not_granted` only after an owner revocation),
+  then its trigger: the owner's own message of the
   request the continuation continues, an owner message steered into it, an active
   standing instruction or `under_delegation` (the lead's own judgment, owner
   decision 2026-11-18) (`owner_delegation_trigger_missing`, `_malformed`,
@@ -2980,14 +2984,14 @@ target execution authority. See
   (`hosts.controls`). Project Routers show the same Worker model control in
   the task board's footer on their coordinator conversation surface
   (`project-coordination-surface.ts`). `router-owner-delegation.ts` contributes
-  "Act for me" (代我操作, R9) to that header: the grant switch, its state, an
-  advisory note for an open-mode grant and the last audited use (read when
-  created and when opened, no polling). The opened disclosure shows the last
+  "Act for me" (代我操作, R9) to that header: the standing delegation's
+  coverage and the last audited use (read when created and when opened, no
+  polling); there is no grant switch (owner decision 2026-11-25). The opened disclosure shows the last
   action's detail (or code when detail is absent) as selectable text, not only
   a hover title, so keyboard and touch readers can read the refusal reason.
   Pending reads show loading, not delegation-off or unused history. A failed
-  read shows unconfirmed state and the read error, withholding grant controls,
-  coverage and receipt evidence until a successful read; this also withdraws
+  read shows unconfirmed state and the read error, withholding coverage and
+  receipt evidence until a successful read; this also withdraws
   previously displayed information on refresh rather than presenting it as
   current. Reopening performs the same passive read, without automatic writes.
   This is receipt evidence, not an approval queue: a delegated refusal creates

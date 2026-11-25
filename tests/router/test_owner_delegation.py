@@ -123,20 +123,15 @@ def _approval_document(approvals):
     return json.loads((approvals / 'lifecycle_approvals.json').read_text())
 
 
-def test_without_the_grant_a_restart_is_a_typed_refusal_and_nothing_is_pending(d, approvals):
-    with pytest.raises(DelegationRefused) as refused:
-        d.restart()
-    assert refused.value.code == 'owner_delegation_not_granted'
-    assert refused.value.execution_started is False
-    assert 'Act for me' in str(refused.value) and 'No approval request was created' in str(refused.value)
-    assert d.events == [] and d.detached == []
-    # No pending approval for the owner to click (create_request would have failed
-    # the fixture), and without a grant there is no delegated action to show.
-    assert not (approvals / 'lifecycle_approvals.json').exists()
-    assert d.audit() == []
-    # A refusal never consumes the idempotency key: the same call works once granted.
-    d.grant()
-    assert d.restart()['status'] == 'accepted'
+def test_the_standing_delegation_admits_a_restart_without_any_grant(d, approvals):
+    # Owner decision 2026-11-25: the delegation is standing; no grant record and no
+    # switch is needed, and the gate still records the use.
+    result = d.restart()
+    assert result['status'] == 'accepted' and d.events == [('protect', 'router', None)]
+    [action] = d.audit()
+    assert action['status'] == 'accepted' and action['grantedBy'] is None
+    # The delegated-action record is the authorization; no pending approval exists.
+    assert _approval_document(approvals).get('records') in (None, [])
 
 
 def test_a_granted_restart_passes_the_gate_runs_the_sanctioned_path_detached_and_is_audited(d, approvals):
@@ -160,7 +155,7 @@ def test_a_granted_restart_passes_the_gate_runs_the_sanctioned_path_detached_and
     assert action['requester'] == {**ROUTER, 'turnId': 'router-turn', 'attemptId': 'router-attempt'}
     assert action['reason'] == 'The owner asked for a restart'
     assert action['trigger'] == {'kind': 'owner_message', 'turnId': 'owner-turn', 'text': OWNER_WORDS}
-    assert action['grantRevision'] == grant['revision'] and action['grantedBy'] == human()
+    assert action['grantRevision'] == grant['revision'] and action['grantedBy'] is None
     assert action['target'] == {'kind': 'server'} and action['interrupted'] == []
     # The gate stamped the restart in the same transaction (cooldown authority).
     assert isinstance(_approval_document(approvals)['last_restart_at'], float)
@@ -308,10 +303,6 @@ def test_delegated_session_control_is_recorded_and_acts_through_the_shared_comma
     args = {'conversation_id': 'elsewhere', 'turn_id': 'turn-1', 'attempt_id': 'attempt-1',
             'action': 'continue', 'expected_revision': 3, 'idempotency_key': 'after-restart',
             'owner_delegation': {'reason': 'The restart interrupted it', 'source_turn_id': 'event-turn'}}
-    with pytest.raises(DelegationRefused) as refused:
-        delegated_conversation_control(d.task, d.scope, args, control=control)
-    assert refused.value.code == 'owner_delegation_not_granted' and d.audit() == []
-    d.grant()
     with pytest.raises(ValueError):
         delegated_conversation_control(d.task, d.scope, {**args, 'action': 'regenerate'}, control=control)
     with pytest.raises(DelegationRefused) as refused:
@@ -385,15 +376,6 @@ def test_revocation_takes_effect_immediately_even_during_preparation(d):
     assert refused.value.code == 'owner_delegation_not_granted'
 
 
-@pytest.mark.parametrize('grantee', [{'conversationId': 'router-old'}, {'bindingRevision': 2}])
-def test_only_a_grant_to_the_current_router_binding_authorizes(d, grantee):
-    d.grant(**grantee)
-    with pytest.raises(DelegationRefused) as refused:
-        d.restart()
-    assert refused.value.code == 'owner_delegation_router_changed'
-    assert d.events == []
-
-
 @pytest.mark.parametrize('provenance', [
     {'kind': 'authenticated-request', 'ownerUserId': OWNER, 'credential': 'header'},
     {'kind': 'explicit-user-instruction-via-codex-chat'},
@@ -405,7 +387,9 @@ def test_only_a_grant_to_the_current_router_binding_authorizes(d, grantee):
 def test_a_grant_needs_the_owners_own_ui_provenance(approvals, provenance):
     with pytest.raises(PermissionError):
         gate.set_delegation(OWNER, True, grantee=ROUTER, provenance=provenance)
-    assert gate.delegation(OWNER)['state'] == 'revoked'
+    # A refused grant attempt changes nothing: the standing delegation still holds.
+    assert gate.delegation(OWNER)['state'] == 'granted'
+    assert gate.delegation(OWNER)['grantedBy'] is None
 
 
 def test_open_mode_grants_are_recorded_as_advisory_and_owner_scoped(approvals):
@@ -414,9 +398,6 @@ def test_open_mode_grants_are_recorded_as_advisory_and_owner_scoped(approvals):
     assert granted['assurance'] == 'advisory' and granted['grantedBy']['credential'] == 'open-mode'
     # Granting again is idempotent: the record and its provenance stay as first granted.
     assert gate.set_delegation(OWNER, True, grantee=ROUTER, provenance=human()) == granted
-    assert gate.delegation(OWNER + 1)['state'] == 'revoked'
-    with pytest.raises(DelegationRefused):
-        gate.check_delegation(OWNER + 1, {**ROUTER, 'turnId': None, 'attemptId': None}, 'restart')
 
 
 REQUESTER = {**ROUTER, 'turnId': None, 'attemptId': None}
@@ -434,7 +415,7 @@ def _store_grant(approvals, **fields):
     (approvals / 'lifecycle_approvals.json').write_text(json.dumps(document))
 
 
-def test_the_switch_grants_the_full_delegation_and_it_covers_every_scope(d):
+def test_the_standing_delegation_is_full_and_covers_every_scope(d):
     granted = d.grant()
     assert granted['coverage'] == 'full' and granted['scopes'] == list(gate.DELEGATION_SCOPES)
     assert 'scheduler' in gate.DELEGATION_SCOPES
@@ -443,7 +424,7 @@ def test_the_switch_grants_the_full_delegation_and_it_covers_every_scope(d):
 
 
 def test_a_full_grant_made_before_a_scope_existed_covers_it_without_the_owner_acting(d, approvals):
-    """The owner's production grant of 2026-11-06: the switch's whole list of its day, no coverage field."""
+    """A stored grant of the switch era (its whole list of the day, no coverage field)."""
     d.grant()
     _store_grant(approvals, coverage=None, scopes=['restart', 'conversation_control'])
 
@@ -456,48 +437,16 @@ def test_a_full_grant_made_before_a_scope_existed_covers_it_without_the_owner_ac
     assert 'coverage' not in _approval_document(approvals)['delegations'][str(OWNER)]
 
 
-@pytest.mark.parametrize('stored', [{'coverage': 'enumerated', 'scopes': ['restart']},
-                                    {'coverage': None, 'scopes': ['restart']},
-                                    {'coverage': 'unknown-future-value', 'scopes': ['restart']}])
-def test_an_enumerated_grant_stays_as_narrow_as_it_was_granted(d, approvals, stored):
-    d.grant()
-    _store_grant(approvals, **stored)
-
-    assert gate.check_delegation(OWNER, REQUESTER, 'restart')['scopes'] == ['restart']
-    for scope in ('conversation_control', 'scheduler'):
-        with pytest.raises(DelegationRefused) as refused:
-            gate.check_delegation(OWNER, REQUESTER, scope)
-        assert refused.value.code == 'owner_delegation_scope'
-        # The refusal names what the grant covers and the owner's remedy.
-        assert 'covers only restart' in str(refused.value) and 'Act for me' in str(refused.value)
-    grant = gate.delegation(OWNER)
-    assert (grant['coverage'], grant['scopes']) == ('enumerated', ['restart'])
-    # The owner's switch grants the full delegation over it; nothing else widens it.
-    widened = d.grant()
-    assert widened['coverage'] == 'full' and widened['revision'] == grant['revision'] + 1
-    assert gate.check_delegation(OWNER, REQUESTER, 'scheduler')['state'] == 'granted'
-
-
 def test_the_state_the_owner_reads_names_the_coverage_and_every_covered_scope(d, monkeypatch):
     from lib.router.owner_delegation import owner_delegation_state
     monkeypatch.setattr('lib.router.binding.global_router', lambda owner, create=False: {
         'conversationId': 'router', 'revision': 1, 'availability': 'available'})
-    assert owner_delegation_state(OWNER)['grant']['coverage'] == 'full'  # what the switch would grant
+    assert owner_delegation_state(OWNER)['grant']['coverage'] == 'full'  # the standing delegation
     d.grant()
     state = owner_delegation_state(OWNER)
     assert state['active'] and state['grant']['coverage'] == 'full'
     assert state['grant']['scopes'] == list(gate.DELEGATION_SCOPES)
     assert {'restart', 'conversation_control', 'scheduler'} <= set(state['grant']['scopes'])
-
-
-def test_a_tampered_grant_record_authorizes_nothing(d, approvals):
-    d.grant()
-    document = _approval_document(approvals)
-    document['delegations'][str(OWNER)]['grantedBy'] = {'kind': 'explicit-user-instruction-via-codex-chat'}
-    (approvals / 'lifecycle_approvals.json').write_text(json.dumps(document))
-    with pytest.raises(DelegationRefused) as refused:
-        d.restart()
-    assert refused.value.code == 'owner_delegation_not_granted'
 
 
 def test_an_owner_message_trigger_must_be_the_current_request(d):
@@ -778,18 +727,14 @@ def test_a_delegated_set_model_the_command_refuses_settles_failed_and_reads_fail
     validate(record, 'ownerDelegatedAction')
 
 
-def test_a_project_lead_restarts_under_the_full_grant_on_its_own_judgment(d):
-    """Owner decision 2026-11-18: the owner's full grant reaches every lead. A Project
-    Router restarts with under_delegation (no owner message asks); the record names it
-    as project_lead, and revocation refuses the next call at once."""
+def test_a_project_lead_restarts_under_the_standing_delegation_on_its_own_judgment(d):
+    """Owner decisions 2026-11-18 and 2026-11-25: the standing delegation reaches every
+    lead. A Project Router restarts with under_delegation (no owner message asks); the
+    record names it as project_lead, and revocation refuses the next call at once."""
     from lib.router.owner_delegation import LEAD_DELEGATION_WORDS, restart_server
     lead_scope = {**d.scope, 'project_path': d.project, 'conversation_id': 'coordinator-project'}
     call = {'reason': 'Merged fixes are live only after a restart', 'under_delegation': True,
             'idempotency_key': 'lead-restart-1'}
-    with pytest.raises(DelegationRefused) as refused:
-        restart_server(d.task, lead_scope, call)
-    assert refused.value.code == 'owner_delegation_not_granted'
-    d.grant()
     accepted = restart_server(d.task, lead_scope, call)
     assert accepted['status'] == 'accepted' and len(d.detached) == 1
     [record] = d.audit()
@@ -800,8 +745,11 @@ def test_a_project_lead_restarts_under_the_full_grant_on_its_own_judgment(d):
     from lib.router.contract import validate
     validate(record, 'ownerDelegatedAction')
     d.revoke()
+    # The first restart is still the one held single flight, so the gate itself is read.
     with pytest.raises(DelegationRefused) as refused:
-        restart_server(d.task, lead_scope, {**call, 'idempotency_key': 'lead-restart-2'})
+        gate.check_delegation(OWNER, {**ROUTER, 'kind': 'project_lead',
+                                      'conversationId': 'coordinator-project',
+                                      'turnId': None, 'attemptId': None}, 'restart')
     assert refused.value.code == 'owner_delegation_not_granted'
 
 
@@ -817,7 +765,7 @@ def test_every_lead_holds_restart_and_workers_never_do():
     from lib.router.policy import ROUTER_ONLY_TOOLS, ROUTER_TOOLS
     from lib.tasks_pkg.coordinator_policy import COORDINATOR_TOOLS
     # Owner decision 2026-11-18 (docs/ROUTER.md R9): restart moved from the Router-only
-    # ceiling to every lead's; the gate still refuses without the owner's grant.
+    # ceiling to every lead's; the standing delegation (2026-11-25) covers it.
     assert 'restart_server' in COORDINATOR_TOOLS and 'restart_server' not in ROUTER_ONLY_TOOLS
     assert 'restart_server' in CONTRACT['workerDeniedTools']
     assert not {name for name in ROUTER_TOOLS if 'grant' in name or 'delegation' in name}
@@ -977,16 +925,11 @@ def test_a_restart_whose_preparing_process_exited_no_longer_holds_the_single_fli
     assert (settled['status'], settled['code']) == ('failed', 'restart_holder_exited')
 
 
-def test_a_restart_is_refused_without_the_grant_or_under_a_narrower_grant(d, approvals):
-    with pytest.raises(DelegationRefused) as refused:
-        _lead_restart(d)
-    assert refused.value.code == 'owner_delegation_not_granted'
+def test_a_stored_narrow_record_no_longer_narrows_the_standing_delegation(d, approvals):
     d.grant()
     _store_grant(approvals, coverage='enumerated', scopes=['restart'])
-    with pytest.raises(DelegationRefused) as refused:
-        _lead_restart(d)
-    assert refused.value.code == 'owner_delegation_scope' and 'Project Routers' in str(refused.value)
-    assert d.detached == [] and d.reports == []
+    assert gate.check_delegation(OWNER, REQUESTER, 'scheduler')['state'] == 'granted'
+    assert _lead_restart(d)['status'] == 'accepted'
 
 
 def test_an_owner_blackout_window_refuses_every_leads_restart_until_it_ends(d):

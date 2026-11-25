@@ -710,7 +710,7 @@
       "additionalProperties": false,
       "required": ["kind", "conversationId", "bindingRevision", "tenant"],
       "properties": {
-        "kind": {"enum": ["global_router", "project_lead"], "description": "global_router: the grantee. project_lead: one of the owner's Project Routers, resolved from its current coordination binding; a full grant covers it (owner decision 2026-11-18, docs/ROUTER.md R9)."},
+        "kind": {"enum": ["global_router", "project_lead"], "description": "global_router: the acting lead when it is the owner's Global Router, or a grantee recorded before the standing delegation. project_lead: one of the owner's Project Routers, resolved from its current coordination binding. The standing delegation covers both (owner decisions 2026-11-18 and 2026-11-25, docs/ROUTER.md R9)."},
         "conversationId": {"$ref": "#/$defs/id"},
         "bindingRevision": {"type": "integer", "minimum": 1},
         "tenant": {"anyOf": [{"type": "string"}, {"type": "null"}]},
@@ -719,7 +719,7 @@
       }
     },
     "ownerDelegationGrant": {
-      "description": "The owner's delegation to their Global Router, held by the lifecycle approval gate. A grant names its grantee and never carries over to a replaced router. assurance is authenticated for a UI session and advisory in open mode, which has no authentication.",
+      "description": "The owner's standing delegation to every lead, held by the lifecycle approval gate. It is granted without a switch (owner decision 2026-11-25, docs/ROUTER.md R9); only an explicit owner revocation stops it. A stored grant's grantee is audit history, not a binding. assurance is authenticated for a UI restore and advisory in open mode, which has no authentication.",
       "type": "object",
       "additionalProperties": false,
       "required": ["version", "owner", "state", "revision", "coverage", "scopes", "grantee", "grantedAt",
@@ -730,7 +730,7 @@
         "state": {"enum": ["granted", "revoked"]},
         "revision": {"type": "integer", "minimum": 0},
         "coverage": {"enum": ["full", "enumerated"],
-                     "description": "full: every scope the delegation can cover, including one added later; the owner's switch grants it. enumerated: exactly the scopes listed when it was granted, never more."},
+                     "description": "full: every scope the delegation can cover, including one added later; the standing delegation is full. enumerated: a legacy stored grant that listed exactly those scopes; it no longer narrows the standing delegation."},
         "scopes": {"type": "array", "items": {"enum": ["restart", "conversation_control", "owner_settings", "project_lifecycle", "project_repair", "scheduler", "lead_authority"]},
                    "description": "The scopes this grant covers now (lib.lifecycle_approval.covered_scopes): restart, conversation_control (Continue, checkpoint resume and Stop of an exact Attempt), owner_settings (reversible owner settings, R11), project_lifecycle (creating and configuring projects, R12), project_repair (one repair conversation in a project whose Project Router cannot run), scheduler (pause or resume an owner, service or system scheduled task) and lead_authority (a lead's Turn without an owner message of its own dispatches and controls Workers, owner decision 2026-11-18)."},
         "grantee": {"anyOf": [{"$ref": "#/$defs/ownerDelegationRouter"}, {"type": "null"}]},
@@ -807,7 +807,7 @@
       "required": ["grant", "active", "router", "actions"],
       "properties": {
         "grant": {"$ref": "#/$defs/ownerDelegationGrant"},
-        "active": {"type": "boolean", "description": "Granted to the owner's current Global Router."},
+        "active": {"type": "boolean", "description": "The standing delegation is granted; false only after an explicit owner revocation."},
         "router": {
           "type": "object",
           "additionalProperties": false,
@@ -847,7 +847,7 @@
       "additionalProperties": false,
       "required": ["granted"],
       "properties": {
-        "granted": {"type": "boolean", "description": "true grants (only the owner acting in the Tofu UI); false revokes at once."}
+        "granted": {"type": "boolean", "description": "true restores the standing delegation the owner revoked (only the owner acting in the Tofu UI); false revokes it at once."}
       }
     },
     "portfolioValueUnit": {

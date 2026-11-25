@@ -36,6 +36,12 @@ function copy(key: AccountCopyKey, params?: AccountTextParams): string {
   if (key === 'methodKey') return t('settings.subscriptionAccountMethodKey');
   if (key === 'quotaHeading') return t('settings.subscriptionAccountQuota');
   if (key === 'quotaRemaining') return t('settings.oauthQuotaRemaining', {remaining: params?.remaining ?? 0});
+  if (key === 'quotaReasonNotConnected') return t('settings.oauthQuotaReasonNotConnected');
+  if (key === 'quotaReasonUnauthorized') return t('settings.oauthQuotaReasonUnauthorized');
+  if (key === 'quotaReasonAccountCredential') return t('settings.oauthQuotaReasonAccountCredential');
+  if (key === 'quotaReasonNetwork') return t('settings.oauthQuotaReasonNetwork');
+  if (key === 'quotaReasonNotIntegrated') return t('settings.oauthQuotaReasonNotIntegrated');
+  if (key === 'quotaReasonOther') return t('settings.oauthQuotaReasonOther', {reason: params?.reason ?? ''});
   if (key === 'keyShort') return t('settings.subscriptionAccountKeyShort');
   if (key === 'window5h') return t('quota.window5h');
   if (key === 'window7d') return t('quota.window7d');

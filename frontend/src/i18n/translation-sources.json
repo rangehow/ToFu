@@ -7037,6 +7037,12 @@
     "settings.subscriptionValueSelectionBasis": "8a56d052ded73d1b",
     "settings.subscriptionValueDetectionNote": "052e8359e759cff0",
     "settings.subscriptionValueMissingTierCleared": "f78a77be7276a514",
-    "settings.subscriptionValueMissingTierInvalid": "08e307ce30397a9a"
+    "settings.subscriptionValueMissingTierInvalid": "08e307ce30397a9a",
+    "settings.oauthQuotaReasonAccountCredential": "51d0a445911b4815",
+    "settings.oauthQuotaReasonNetwork": "bfd6cc51bc7c6461",
+    "settings.oauthQuotaReasonNotConnected": "f09f649a079599d5",
+    "settings.oauthQuotaReasonNotIntegrated": "f1f67589805809ab",
+    "settings.oauthQuotaReasonOther": "68923e299c31045a",
+    "settings.oauthQuotaReasonUnauthorized": "ccfd692ac67ec888"
   }
 }

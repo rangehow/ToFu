@@ -224,14 +224,3 @@ def test_each_plan_key_account_has_its_own_reading():
     assert cached['windows'][0]['used_percent'] == 90.0
 
 
-def test_only_plans_with_a_published_api_are_read():
-    repository = FakeRepository()
-    with mock.patch.object(usage, 'PLAN_READERS',
-                           {'opencode_go': mock.Mock(
-                               return_value={'status': 'unavailable',
-                                             'source': 'provider_api'})}) as readers:
-        quotas = usage.load_plan_quotas(
-            repository, 'owner', ['other_plan', 'opencode_go'])
-
-    assert set(quotas) == {'opencode_go'}
-    readers['opencode_go'].assert_called_once_with(repository, 'owner')

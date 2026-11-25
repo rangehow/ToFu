@@ -132,7 +132,7 @@ def register_accounts(blueprint):
         # any failure stays an explicit unavailable entry beside the local
         # record and never hides it.
         try:
-            from lib.provider.opencode_go_usage import load_plan_quotas
+            from lib.provider.plan_quota import load_plan_quotas
 
             usage['planQuotas'] = load_plan_quotas(
                 _service().repository, boundary, plan_ids)

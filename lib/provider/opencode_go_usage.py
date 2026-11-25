@@ -8,7 +8,9 @@ not a local estimate — a request without a covered key answers ``401``/``403``
 and is reported as unavailable rather than converted into a zero.
 
 The API key never leaves this module except as the upstream ``Authorization``
-header: callers receive meter values and a secret-free ``reason`` only.
+header: callers receive meter values and a secret-free ``reason`` only.  The
+plan-provider registry itself (which plans publish a usage API at all) is owned
+by ``lib.provider.plan_quota``.
 """
 
 from __future__ import annotations
@@ -206,28 +208,10 @@ def read_opencode_go_usage(repository, boundary) -> dict:
     return summary
 
 
-#: Plan key → provider-usage reader. A plan without an entry keeps its local
-#: record only; this is where a provider with a documented usage API joins.
-PLAN_READERS = {PLAN_KEY: read_opencode_go_usage}
-
-
-def load_plan_quotas(repository, boundary, plan_provider_ids) -> dict:
-    """Provider usage for each connected plan that publishes an API."""
-    quotas = {}
-    for provider_id in plan_provider_ids:
-        reader = PLAN_READERS.get(provider_id)
-        if reader is None:
-            continue
-        quotas[provider_id] = reader(repository, boundary)
-    return quotas
-
-
 __all__ = [
     'METER_ORDER',
     'PLAN_KEY',
-    'PLAN_READERS',
     'USAGE_URL',
-    'load_plan_quotas',
     'parse_opencode_go_usage',
     'read_opencode_go_usage',
 ]

@@ -4616,6 +4616,15 @@ def _verify_swarm_agent(
         raise MigrationImportError('swarm agent source and target differ')
 
 
+def _verify_swarm_lifecycle(
+    session: OfflineMigrationSession, document: dict[str, Any],
+) -> None:
+    run = document['receipt']['identity']['run_id']
+    observed = _query(session, 'migration.swarm.lifecycle.get', {'run_id': run})
+    if observed != document['receipt']:
+        raise MigrationImportError('swarm run lifecycle source and target differ')
+
+
 def _integration_workspace_document(
     row: dict[str, Any], meta: dict[str, Any] | None, owner: int,
 ) -> dict[str, Any]:
@@ -4761,6 +4770,18 @@ def _import_swarm(
         rows += 1
     if markers:
         raise MigrationImportError('swarm checkpoint marker has no agent checkpoint')
+    lifecycle_table = _plan_table('swarm', 'swarm_run_lifecycle')
+    if lifecycle_table['name'] in source.tables:
+        for row in _scan(source, lifecycle_table):
+            if _int(row['owner_id']) != owner:
+                continue
+            receipt = json.loads(_text(row['receipt_json']))
+            document = {'swarm_key': _text(row['swarm_key']),
+                        'owner_id': owner, 'receipt': receipt}
+            _command(session, 'migration.swarm.lifecycle.restore', document)
+            _verify_swarm_lifecycle(session, document)
+            digest = _record_chain(digest, document)
+            rows += 1
     progress = _resume_or_empty(checkpoint, 'swarm')
     if progress and (not progress['complete'] or progress['rows'] != rows
                      or progress['sha256'] != digest):

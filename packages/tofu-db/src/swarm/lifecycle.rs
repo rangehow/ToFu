@@ -1027,6 +1027,88 @@ pub(super) fn update_lifecycle(
     )
 }
 
+/// Migration insert-or-match restore of a durable run receipt. The run digest
+/// is recomputed from the receipt's own run id, so the source BLOB primary key
+/// need not cross the wire. A divergent occupant fails closed.
+pub(super) fn restore_receipt(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    swarm_key: &str,
+    owner: u64,
+    receipt: &Value,
+) -> io::Result<bool> {
+    let run = receipt["identity"]["run_id"]
+        .as_str()
+        .filter(|run| !run.is_empty())
+        .ok_or_else(|| invalid_data("swarm lifecycle receipt lacks run identity"))?;
+    if receipt["identity"]["swarm_key"].as_str() != Some(swarm_key)
+        || receipt["identity"]["owner_id"].as_u64() != Some(owner)
+    {
+        return Err(invalid_data("swarm lifecycle receipt identity mismatch"));
+    }
+    let key = lifecycle_receipt_key(tx, run)?;
+    if let Some(raw) = database.entity_get(tx, &key)? {
+        let row: LifecycleRow = decode(&raw, "swarm run lifecycle")?;
+        if row.swarm_key == swarm_key && row.owner_id == owner && row.receipt == *receipt {
+            return Ok(false);
+        }
+        return Err(conflict("swarm run lifecycle snapshot conflict"));
+    }
+    let row = LifecycleRow {
+        swarm_key: swarm_key.to_owned(),
+        owner_id: owner,
+        receipt: receipt.clone(),
+    };
+    database.entity_put(tx, key, encode(&row, "swarm run lifecycle")?)?;
+    database.entity_put(tx, lifecycle_index_key(tx, swarm_key)?, vec![1])?;
+    Ok(true)
+}
+
+/// Independent run catalog for the operator importer (tenant-global receipts).
+pub(super) fn scan_receipts(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    cursor: Option<&str>,
+) -> io::Result<Value> {
+    let suffix = match cursor {
+        None => Vec::new(),
+        Some(cursor) => {
+            let run = cursor
+                .strip_prefix("swarm_lifecycle:")
+                .ok_or_else(|| invalid_data("swarm lifecycle catalog cursor is malformed"))?;
+            let mut raw = run_digest(run).to_vec();
+            raw.push(0); // resume strictly after the cursor digest
+            raw
+        }
+    };
+    let start = global_key(tx, SWARM_RUN_LIFECYCLE_NAMESPACE, &suffix)?;
+    let (_, end) = EntityKey::prefix_range(
+        tx.tenant_id(),
+        crate::conversation_header::TENANT_GLOBAL_OWNER_ID,
+        SWARM_RUN_LIFECYCLE_NAMESPACE,
+        b"",
+    )?;
+    let page = database.entity_scan(tx, &start, &end, MAX_ENTITY_RANGE_ROWS)?;
+    let mut rows = Vec::with_capacity(page.len());
+    for (_, raw) in &page {
+        let row: LifecycleRow = decode(raw, "swarm run lifecycle")?;
+        let run = row.receipt["identity"]["run_id"]
+            .as_str()
+            .ok_or_else(|| invalid_data("swarm lifecycle catalog receipt is malformed"))?;
+        rows.push(json!({"run_id": run}));
+    }
+    let cursor = if page.len() == MAX_ENTITY_RANGE_ROWS {
+        let last = rows
+            .last()
+            .and_then(|row| row.get("run_id").and_then(Value::as_str))
+            .ok_or_else(|| invalid_data("swarm lifecycle catalog page is malformed"))?;
+        Some(format!("swarm_lifecycle:{last}"))
+    } else {
+        None
+    };
+    Ok(json!({"rows": rows, "cursor": cursor}))
+}
+
 /// The session header witness used by `_matches`: document plus compact state.
 pub(super) struct Header {
     pub document: SessionDocument,

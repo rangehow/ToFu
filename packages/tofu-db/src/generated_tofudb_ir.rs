@@ -1423,6 +1423,11 @@ pub const MIGRATION_SESSION_SWARM_AGENT_OPERATIONS: &[&str] = &[
     "migration.swarm.agent.get",
     "migration.swarm.agent.scan",
 ];
+pub const MIGRATION_SESSION_SWARM_RUN_LIFECYCLE_OPERATIONS: &[&str] = &[
+    "migration.swarm.lifecycle.restore",
+    "migration.swarm.lifecycle.get",
+    "migration.swarm.lifecycle.scan",
+];
 pub const MIGRATION_SESSION_INTEGRATION_WORKSPACE_OPERATIONS: &[&str] = &[
     "migration.integration.workspace.restore",
     "migration.integration.workspace.get",

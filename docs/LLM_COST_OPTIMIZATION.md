@@ -511,6 +511,40 @@ Specs: `tests/cache/test_cache_break_prefix_baseline.py`, `tests/tasks_pkg/test_
 - Seeding the cold `CacheState` from the baseline. Its `call_count` and absent message fingerprints would change which break predicates fire and silently re-bucket round 1.
 - A separate settings write or task-result metadata lookup. The first is another write per turn; the second needs a scan to find the predecessor task.
 
+### 12. Conversation-stable device-wait visibility (2026-11-25)
+
+**Problem:** `await_device` was gated on the Turn-resolved `desktopEnabled`. An
+owner's attended Turn resolves it True (`lib/conv_config/_resolve.py` forces it
+because the composer has no computer-control toggle) while scheduled and
+continuation turns keep the stored False, so the provider-visible tools array
+changed by one tool whenever Turn types alternated. On conv `mwu50fws9dwk2n` at
+2026-11-24 11:59:37 a swarm continuation followed an attended Turn:
+`wire_tools` 29→28, `culprits ["<hoisted>.tools", "<bytes>tools"]`,
+`cache_read=12,032 / provider_input_tokens=139,529` (8.6% hit) and **127,497
+uncached tokens** (`[CacheRoundRecord]`, bucket `turn_boundary_rebill`).
+
+**Decision:** the tool follows the CONVERSATION's persisted device capability
+(`convDesktopEnabled`, the stored `desktopEnabled`), a validated
+`project_remote` binding, or the Coordinator/Router role — never the Turn's
+resolved flag. `resolve_conv_config` adds the derived `convDesktopEnabled`,
+`build_task_config` carries it onto scheduled turns, and
+`_build_device_wait` reads it. Every Turn of one conversation therefore sends
+the same tools array, and only a conversation that persisted the capability can
+register a wait. The device wait stays available where a conversation has that
+capability (remote worktrees, Coordinators/Routers, and any stored selection);
+it is withheld for an ordinary attended Turn whose conversation never persisted
+one.
+
+**Alternatives rejected:** always offering the tool to every persistent
+conversation preserves attended availability but changes whether scheduled
+Turns see the device wait (a product-semantic change, so not implemented here),
+and a wait registered by such a turn would capture `desktopEnabled=false`, so
+its wake could not use the device. Reading the conversation row on every turn
+would add a storage read to the hot path where the resolved config already
+carries the value.
+
+Spec: `tests/desktop/test_device_waits.py::test_tools_sha_is_identical_across_attended_and_continuation_turns`.
+
 ## Claude effort and prompt cache
 
 Anthropic's [effort](https://platform.claude.com/docs/en/build-with-claude/effort) and [thinking/cache](https://platform.claude.com/docs/en/build-with-claude/thinking#thinking-and-prompt-caching) contracts render resolved effort/thinking configuration into the prompt: changing effort changes the prefix, not necessarily deleting an entry. Message breakpoints miss; tool/system breakpoints may also miss. Omitted versus explicit default high is not an effort change. Keep effort stable when cache reuse matters.

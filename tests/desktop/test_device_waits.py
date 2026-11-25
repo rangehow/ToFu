@@ -608,23 +608,108 @@ def _context(**overrides):
     return ToolContext(**fields)
 
 
-def test_tool_is_offered_where_device_tools_are_and_to_routers(monkeypatch):
+def test_tool_follows_the_conversations_persisted_device_capability(monkeypatch):
     from lib.tools.registry._build import _build_device_wait
     names = lambda ctx: [tool['function']['name'] for tool in _build_device_wait(ctx)]  # noqa: E731
-    assert names(_context(desktop_enabled=True)) == ['await_device']
-    assert names(_context()) == []
+    # The Turn-resolved desktopEnabled does NOT grant it: an attended Turn of a
+    # conversation that never persisted a device capability gets nothing, while
+    # both Turn types of a capable conversation agree (the wire cannot flip).
+    assert names(_context(desktop_enabled=True)) == []
+    assert names(_context(desktop_enabled=False)) == []
+    capable = {'convDesktopEnabled': True}
+    assert names(_context(cfg=capable, desktop_enabled=True)) == ['await_device']
+    assert names(_context(cfg=capable, desktop_enabled=False)) == ['await_device']
     router = _context()
     router.executable_tool_catalog.append({'type': 'function',
                                            'function': {'name': 'delegate_project_work'}})
     assert names(router) == ['await_device']
-    assert names(_context(desktop_enabled=True, no_saved_conversation=True)) == []
-    assert names(_context(desktop_enabled=True, completion_delivery=False)) == []
-    assert names(_context(desktop_enabled=True, owner_user_id=0)) == []
-    assert names(_context(desktop_enabled=True, cfg={'_storageFreeRuntime': True})) == []
+    assert names(_context(cfg=capable, no_saved_conversation=True)) == []
+    assert names(_context(cfg=capable, completion_delivery=False)) == []
+    assert names(_context(cfg=capable, owner_user_id=0)) == []
+    assert names(_context(cfg={**capable, '_storageFreeRuntime': True})) == []
     remote = {'project_remote': {'agent_id': 'laptop-1', 'root': 'src'}}
     assert names(_context(cfg=remote)) == []
     monkeypatch.setenv('TOFU_REMOTE_WORKTREE', '1')
     assert names(_context(cfg=remote)) == ['await_device']
+
+
+# The conversation's durable settings at the measured 2026-11-24 11:59:37
+# incident (conv mwu50fws9dwk2n, verbatim from the authority).
+INCIDENT_SETTINGS = {
+    'activeFlow': '', 'autoApply': True, 'autoTranslate': True,
+    'autopilotEnabled': False, 'browserEnabled': True, 'chatMode': 'chat',
+    'codeExecEnabled': True, 'delegateMode': False, 'desktopEnabled': False,
+    'fetchEnabled': True, 'humanGuidanceEnabled': False,
+    'imageGenEnabled': False, 'memoryEnabled': True, 'model': 'hy4',
+    'modelRef': {'creator_id': 'tencent', 'model_id': 'hy4'},
+    'planMode': False, 'preferredProviderId': '', 'preset': 'hy4',
+    'projectPath': '/mnt/proj', 'projectPaths': ['/mnt/proj'],
+    'readOnlyPaths': [], 'schedulerEnabled': False, 'searchMode': 'multi',
+    'thinkingDepth': 'high',
+}
+
+
+def _assembled_tools(config, *, desktop_enabled):
+    """The full provider tool list for one Turn config (hermetic capability set)."""
+    from lib.tools.environment_capabilities import EVERY_CAPABILITY_AVAILABLE
+    from lib.tools.registry import assemble_tool_list
+    from lib.tools.registry._spec import ToolContext
+    cfg = {**config, 'memoryEnabled': False, 'mcpEnabled': False,
+           'toolSpecDenylist': ['channels']}
+    ctx = ToolContext(
+        cfg=cfg, task_id='surface-stability', project_path='/mnt/proj',
+        project_enabled=False, search_mode='off', search_enabled=False,
+        fetch_enabled=False, code_exec_enabled=False, browser_enabled=False,
+        desktop_enabled=desktop_enabled,
+        owner_user_id=OWNER, conv_id='mwu50fws9dwk2n',
+        environment=EVERY_CAPABILITY_AVAILABLE)
+    tools, _ = assemble_tool_list(ctx)
+    return {tool['function']['name']: tool for tool in tools}
+
+
+def test_tools_sha_is_identical_across_attended_and_continuation_turns():
+    """The incident: one Turn type alternation rewrote the tools array.
+
+    Attended resolved desktopEnabled=True, the swarm continuation False, so
+    await_device vanished and the provider re-billed the whole prefix
+    (wire_tools 29→28→29, 127,497 uncached tokens). After the fix the surface
+    is identical and await_device is absent from both because this conversation
+    never persisted a device capability.
+    """
+    import hashlib
+    import json
+    from lib.conv_config import resolve_conv_config
+    from lib.scheduler.conversation_dispatch import _build_swarm_continuation_config
+
+    attended = resolve_conv_config(conv_settings=dict(INCIDENT_SETTINGS), is_active=True)
+    continuation = _build_swarm_continuation_config(
+        dict(INCIDENT_SETTINGS), {},
+        {'_swarmAutoContinue': True, 'schedulerEnabled': False})
+    assert continuation is not None
+    assert attended['desktopEnabled'] is True
+    assert continuation['desktopEnabled'] is False
+    assert attended['convDesktopEnabled'] is False
+    assert continuation['convDesktopEnabled'] is False
+
+    a = _assembled_tools(attended, desktop_enabled=attended['desktopEnabled'])
+    c = _assembled_tools(continuation, desktop_enabled=continuation['desktopEnabled'])
+    sha = lambda tools: hashlib.sha256(json.dumps(  # noqa: E731
+        tools, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    assert sha(a) == sha(c)
+    assert 'await_device' not in a
+
+
+def test_a_capable_conversation_can_still_register_a_wait(records, dispatch):
+    """Capability is real, not only a schema: the offered tool registers a wait."""
+    from lib.tools.registry._build import _build_device_wait
+    task = _task(config={'convDesktopEnabled': True, 'desktopEnabled': False})
+    [tool] = _build_device_wait(_context(cfg={'convDesktopEnabled': True},
+                                         desktop_enabled=False))
+    assert tool['function']['name'] == 'await_device'
+    _known_offline()
+    result = _await(records, dispatch, task=task)
+    assert 'Registered wait' in result
+    assert _only_wait(records)['state'] == 'pending'
 
 
 def test_spec_policy_ceilings_and_approval_metadata():

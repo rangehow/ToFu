@@ -76,6 +76,11 @@ def _build_swarm_continuation_config(
 
     # The old scheduler builder never inherited these attended capabilities or
     # selected a Flow. Canonical defaults must not silently grant them now.
+    # The conversation's PERSISTED device selection is read before the clamp:
+    # ``desktopEnabled`` below drives this continuation's desktop tools, but a
+    # conversation-capability tool such as ``await_device`` must see the same
+    # value its attended Turn saw (lib/tools/registry/_build.py).
+    conversation_desktop_enabled = bool(settings.get('desktopEnabled'))
     config = resolve_conv_config(conv_settings={
         **settings,
         'activeFlow': '',
@@ -91,6 +96,7 @@ def _build_swarm_continuation_config(
         return None
 
     _drop_expanding_chat_mode(config)
+    config['convDesktopEnabled'] = conversation_desktop_enabled
     config.update(controls)
     return config
 

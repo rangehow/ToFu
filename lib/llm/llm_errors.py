@@ -5,7 +5,7 @@ All names are re-exported from ``lib.llm`` for convenience.
 
 Public exceptions
 =================
-- :class:`RetryableAPIError` — HTTP 5xx that can be retried on the same key
+- :class:`RetryableAPIError` — transient provider failure retried on the same key
 - :class:`RateLimitError` — HTTP 429/402/5xx that should rotate to a different key
 - :class:`PermissionError_` — HTTP 401/403
 - :class:`ContentFilterError` — HTTP 450
@@ -43,7 +43,11 @@ logger = get_logger(__name__)
 # ══════════════════════════════════════════════════════════
 
 class RetryableAPIError(Exception):
-    """HTTP 5xx from the API gateway — worth retrying on the same key."""
+    """A transient provider failure that is worth retrying on the same key.
+
+    HTTP 5xx, or a 4xx whose body says the provider's own media fetch timed
+    out (the payload is valid; the provider could not read media it staged).
+    """
     def __init__(self, msg='', status_code=0):
         super().__init__(msg)
         self.status_code = status_code
@@ -769,6 +773,19 @@ _GATEWAY_INTERNAL_FAULT_PATTERNS = [
     'nested exception is java.lang.outofmemoryerror',
 ]
 
+# Phrases reporting that the provider failed to fetch the media of a request
+# that is otherwise well-formed. Alibaba Model Studio answers
+# ``[Temporary multimodal download failure: timeout]`` (wrapped as HTTP 400
+# invalid_parameter_error) when its own inspection pipeline cannot download
+# the media it staged: the request's images were inline base64, so no URL of
+# ours was involved. The vendor calls it temporary, and re-sending the same
+# body is the only repair — as a deterministic BadRequestError it killed a
+# 74-round Turn (2026-11-25 task 79ba205e, round 74).
+_MULTIMODAL_FETCH_TRANSIENT_PATTERNS = [
+    'temporary multimodal download failure',
+    'download the media resource timed out',
+]
+
 
 def _is_upstream_vendor_transient(err_msg: str) -> bool:
     """True if a 4xx error body is an upstream-vendor TRANSIENT failure.
@@ -835,6 +852,20 @@ def _is_upstream_vendor_transient(err_msg: str) -> bool:
     if '"type":"invalid_request_error"' in squashed:
         return False
     return True
+
+
+def _is_multimodal_fetch_transient(err_msg: str) -> bool:
+    """True if a 4xx body reports a temporary provider-side media fetch timeout.
+
+    The payload is not at fault: the provider's own media staging/inspection
+    download timed out, and its wording says the condition is temporary. That
+    is a same-request transport transient, not a deterministic rejection, so
+    callers raise ``RetryableAPIError`` instead of ``BadRequestError``.
+    """
+    if not err_msg:
+        return False
+    lower = err_msg.lower()
+    return any(p in lower for p in _MULTIMODAL_FETCH_TRANSIENT_PATTERNS)
 
 
 # ══════════════════════════════════════════════════════════
@@ -1814,6 +1845,15 @@ def _classify_http_error(status_code: int, err_msg: str, model: str,
             logger.warning('%s Model %s only supports stream mode — '
                            'non-streaming request rejected', log_prefix, model)
             raise StreamOnlyError(display_msg, model)
+        # The provider could not download media for THIS request and says the
+        # condition is temporary (Alibaba Model Studio's multimodal staging /
+        # data-inspection fetch). Same-request retry is the repair; treating it
+        # as a payload verdict abandoned a 74-round Turn on 2026-11-25.
+        if _is_multimodal_fetch_transient(err_msg):
+            logger.warning('%s Provider multimodal media fetch timed out '
+                           '(HTTP 400, temporary) — retrying the same request: '
+                           '%s', log_prefix, err_msg[:_ERR_BODY_LIMIT])
+            raise RetryableAPIError(display_msg, status_code=400)
         # Upstream-vendor transient wrapped as HTTP 400 (toio 2026-07-26:
         #   "请求失败,请稍后重试", ext.error.source=UPSTREAM_VENDOR). The
         #   specific matchers above (token limit / image / prompt / stream-

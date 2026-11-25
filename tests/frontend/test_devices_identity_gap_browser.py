@@ -164,9 +164,9 @@ async def _browser_journey(assets, sources, width):
                 assert await page.locator('.devices-row').count() == 3
                 assert await page.locator('.devices-home').count() == 1
                 assert await page.locator('#devices').evaluate('(element) => element.scrollWidth <= element.clientWidth')
-                await expect(page.locator('[data-device-key="node:packaged-node"] .devices-status__main')).to_have_text('online')
-                await expect(page.locator('[data-device-key="node:paired-node"] .devices-status__main')).to_have_text('offline')
-                await expect(page.locator('[data-device-key="browser:browser-service"] .devices-status__main')).to_have_text('online')
+                await expect(page.locator('[data-device-key="node:packaged-node"] .devices-status__main')).to_have_text('Connected')
+                await expect(page.locator('[data-device-key="node:paired-node"] .devices-status__main')).to_have_text('Offline')
+                await expect(page.locator('[data-device-key="browser:browser-service"] .devices-status__main')).to_have_text('Connected')
                 for key in keys:
                     button = page.locator('[data-device-key=' + json.dumps(key) + '] .devices-details-button')
                     await button.focus()
@@ -186,10 +186,10 @@ async def _browser_journey(assets, sources, width):
                 assert await page.evaluate('fixture.unchanged()')
                 await page.evaluate('fixture.dispose()')
                 for failed, survivors, notices in [
-                    (('home',), keys[1:], ['Home status']),
+                    (('home',), keys[1:], ['Tofu host status']),
                     (('nodes',), ['self', 'browser:browser-service'], ['devices']),
                     (('browsers',), keys[:-1], ['browsers']),
-                    (('home', 'browsers'), ['node:packaged-node', 'node:paired-node'], ['Home status', 'browsers']),
+                    (('home', 'browsers'), ['node:packaged-node', 'node:paired-node'], ['Tofu host status', 'browsers']),
                 ]:
                     mixed = {**sources, **{key: {'state': 'failed', 'message': 'synthetic unavailable'} for key in failed}}
                     await page.evaluate('async sources => { window.fixture = await DevicesGap.mount(sources); }', mixed)
@@ -205,8 +205,12 @@ async def _browser_journey(assets, sources, width):
                         await expect(page.locator('.devices-home__host')).to_have_text('tofu-settings.invalid')
                     if 'browsers' in failed:
                         assert await page.locator('#devicesGroup-browser').count() == 0
+                    state_labels = {'online': 'Connected', 'offline': 'Offline', 'never': 'Never connected',
+                                    'pending': 'Waiting for you to confirm',
+                                    'conflict': 'Two devices share one identity'}
                     for key in survivors:
-                        await expect(page.locator('[data-device-key=' + json.dumps(key) + '] .devices-status__main')).to_have_text(by_key[key]['state'])
+                        expected = 'Running' if key == 'self' else state_labels[by_key[key]['state']]
+                        await expect(page.locator('[data-device-key=' + json.dumps(key) + '] .devices-status__main')).to_have_text(expected)
                         button = page.locator('[data-device-key=' + json.dumps(key) + '] .devices-details-button')
                         await button.focus()
                         await button.press('Enter')
@@ -220,7 +224,7 @@ async def _browser_journey(assets, sources, width):
                 assert await page.evaluate('fixture.rows') == []
                 assert await page.locator('[data-device-key]').count() == 0
                 assert await page.locator('.devices-home .devices-status').count() == 0
-                await expect(page.locator('.ui-alert--error')).to_contain_text("Couldn't load Home status")
+                await expect(page.locator('.ui-alert--error')).to_contain_text("Couldn't load Tofu host status")
                 assert await page.evaluate('fixture.unchanged()')
                 await page.evaluate('fixture.dispose()')
                 assert await page.locator('.devices-page').count() == 0

@@ -908,8 +908,11 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   Problem: the removal above left pairing, fleet health and permissions with
   no home, and a Settings tab cannot show a fleet. Decision: a top-level
   workspace `#/devices` (`page-host.ts` workspace `devices`,
-  `features/devices.ts`, lazy chunk with `38-devices.css`) holds the Home
-  card, the fleet grouped by kind with live health, the add-device wizard
+  `features/devices.ts`, lazy chunk with `38-devices.css`) answers three
+  questions first — where this Tofu lives, which devices can be used now, and
+  what needs the owner's attention — then lists the fleet grouped by kind with
+  a plain-language capability sentence and the side that blocked each
+  unavailable capability, the add-device wizard
   (`#/devices/add[/<nodeId>]`: ONE one-shot pairing showing the link, the
   one-line headless command and the 6-digit code → confirm the pending node
   with its fingerprint → name, Home-ceiling preset, default), the device drawer
@@ -936,10 +939,11 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   current entry with the fleet instead of navigating away. Browser navigation
   tears down any open overlay (including removal confirmation) without writing
   another route, and the fleet restores focus by launcher identity across live
-  updates. The Home card lists this Home service once; it is not a physical
+  updates. The location summary lists this Tofu host once; it is not a physical
   device identity shared with node or browser rows. Grouped rows
-  reflow against the content width; the connection explainer is a collapsed
-  disclosure with a wrapping, readable layout rather than a wide SVG.
+  reflow against the content width; routing, dial mode, versions and the
+  capability intersection stay in Details, and the connection explainer is a
+  collapsed disclosure in plain language rather than a wide SVG.
   Alternatives rejected: Settings (no fleet overview), a sidebar fleet (grows
   with every device), and using unqualified Browser Back as the return action
   (a directly opened link may have no in-app predecessor). The Devices

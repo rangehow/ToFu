@@ -266,17 +266,16 @@ def test_pairing_a_headless_node_end_to_end(browser, live_server, shots):
     context, page, errors = _open(browser, live_server, home)
     try:
         pill = page.locator('#sidebarDevicesPill')
-        expect(pill).to_contain_text('2/2 online')  # the Mac and the connected browser extension
+        expect(pill).to_contain_text('2/2 ready')  # the Mac and the connected browser extension
         page.get_by_role('button', name='Add device').first.click()
         dialog = page.locator('dialog.devices-wizard-shell')
         expect(dialog).to_be_visible()
-        dialog.get_by_text('A server or container').click()
         settle(page)
         page.screenshot(path=shots('pairing-1-kind-en-light'))
         dialog.get_by_role('button', name='Next').click()
         expect(dialog.locator('.devices-wizard__command')).to_contain_text('python -m lib.desktop_agent --join')
         expect(dialog.locator('.devices-wizard__digits')).to_have_text('482 913')
-        assert home.writes[0][0] == 'pair-code' and home.writes[0][1] == {'kind': 'server'}
+        assert home.writes[0][0] == 'pair-code' and home.writes[0][1] == {}
         settle(page)
         page.screenshot(path=shots('pairing-2-command-en-light'))
 
@@ -300,17 +299,17 @@ def test_pairing_a_headless_node_end_to_end(browser, live_server, shots):
                                                      'codex_login': False}}) in home.writes
         assert ('defaults', {'server': 'gpu-a100-07'}) in home.writes
         row = _row(page, 'gpu-a100-07')
-        expect(row).to_contain_text('online')
+        expect(row).to_contain_text('Connected')
         # The rest of the mockup's scenario: an offline desktop with a waiting conversation and an update,
         # and a container whose node ID is presented by two hosts.
         home.node('office-win11', kind='computer', route='direct', online=False, last_seen=time.time() - 14 * 3600,
                   outdated=True, version='2026.11.02', system=WIN, tiers=_tiers('read', 'write', 'exec'))
         home.node('codelab-eval-2', state='conflict', route='direct', tiers=_tiers('read'))
         publish()
-        expect(_row(page, 'office-win11')).to_contain_text('conversations waiting: 1', timeout=10000)
-        expect(_row(page, 'codelab-eval-2')).to_contain_text('identity conflict')
-        expect(row.locator('.devices-chip.ui-badge--success')).to_have_count(3)
-        expect(pill).to_contain_text('3/5 online · 1 needs attention')
+        expect(_row(page, 'office-win11')).to_contain_text('Conversations waiting: 1', timeout=10000)
+        expect(_row(page, 'codelab-eval-2')).to_contain_text('Two devices share one identity')
+        expect(row.locator('.devices-abilities__on')).to_contain_text('run commands')
+        expect(pill).to_contain_text('3/5 ready · 1 to review')
         settle(page)
         page.screenshot(path=shots('pairing-5-listed-en-light'), full_page=True)
         topology = page.locator('.devices-topology')
@@ -320,7 +319,7 @@ def test_pairing_a_headless_node_end_to_end(browser, live_server, shots):
         topology.screenshot(path=shots('topology-en-light'))
         _row(page, 'ruan-macbook').get_by_role('button', name='Details for ruan-macbook').click()
         drawer = page.locator('dialog.devices-drawer-shell')
-        expect(drawer.get_by_role('switch', name='Run commands: allowed on this Home')).to_be_checked()
+        expect(drawer.get_by_role('switch', name='Run commands: allowed by this Tofu')).to_be_checked()
         expect(drawer.get_by_text('off (device)')).to_be_visible()
         settle(page)
         page.screenshot(path=shots('drawer-en-light'))
@@ -339,23 +338,23 @@ def test_permission_change_and_node_going_offline(browser, live_server, shots):
               outdated=True, version='2026.11.02', tiers=_tiers('read', 'write', 'exec'))
     context, page, errors = _open(browser, live_server, home, lang='zh', theme='dark')
     try:
-        expect(_row(page, 'office-win11')).to_contain_text('14 小时前在线')
+        expect(_row(page, 'office-win11')).to_contain_text('最后在线：14 小时前')
         expect(_row(page, 'office-win11')).to_contain_text('等待它的对话：1')
         # Default Home ceiling is read-only: the device's write/exec and the undeclared gui/egress are off here.
-        expect(_row(page, 'office-win11').locator('.devices-chip--off')).to_have_count(4)
-        expect(_row(page, 'ruan-macbook').locator('.devices-chip--off')).to_have_count(2)
+        expect(_row(page, 'office-win11').locator('.devices-abilities__note')).to_contain_text('离线')
+        expect(_row(page, 'ruan-macbook').locator('.devices-abilities__off')).to_contain_text('订阅')
         settle(page)
         page.screenshot(path=shots('fleet-zh-dark'), full_page=True)
         _row(page, 'ruan-macbook').get_by_role('button', name='ruan-macbook 的详情').click()
         drawer = page.locator('dialog.devices-drawer-shell')
         expect(drawer).to_be_visible()
-        egress = drawer.get_by_role('switch', name='订阅出网：这个家允许')
+        egress = drawer.get_by_role('switch', name='使用这台设备的订阅：这个 Tofu 允许')
         expect(egress).not_to_be_checked()
         egress.check()
-        expect(drawer.get_by_role('switch', name='订阅出网：这个家允许')).to_be_checked(timeout=10000)
+        expect(drawer.get_by_role('switch', name='使用这台设备的订阅：这个 Tofu 允许')).to_be_checked(timeout=10000)
         assert ('ceiling', 'ruan-macbook', {'expected_revision': 0, 'tiers': {'write': True, 'exec': True, 'gui': False, 'egress': True,
                                                       'codex_login': False}}) in home.writes
-        gui_device = drawer.get_by_label('屏幕、鼠标和剪贴板：设备允许（只能在设备上修改）')
+        gui_device = drawer.get_by_label('操作屏幕、鼠标和剪贴板：设备允许（只能在设备上修改）')
         expect(gui_device).to_have_text('关')
         expect(drawer.locator('tbody td:nth-child(3) input')).to_have_count(0)
         settle(page)
@@ -368,8 +367,8 @@ def test_permission_change_and_node_going_offline(browser, live_server, shots):
         home.nodes['ruan-macbook'].update(online=False, last_seen=time.time() - 20)
         publish()
         expect(_row(page, 'ruan-macbook')).to_contain_text('离线', timeout=10000)
-        expect(page.locator('#sidebarDevicesPill')).to_contain_text('1/3 在线')
-        expect(_row(page, 'ruan-macbook').get_by_role('button', name='通过本页中转')).to_be_visible()
+        expect(page.locator('#sidebarDevicesPill')).to_contain_text('1/3 台可用')
+        expect(_row(page, 'ruan-macbook').get_by_role('button', name='通过本页连接')).to_be_visible()
         settle(page)
         page.screenshot(path=shots('node-offline-zh-dark'), full_page=True)
         assert errors == []
@@ -382,22 +381,22 @@ def test_home_unreachable_then_restarted_is_shown_honestly(browser, live_server,
     home.node('gpu-a100-07', tiers=_tiers('read', 'write', 'exec'))
     context, page, errors = _open(browser, live_server, home, theme='tofu')
     try:
-        expect(_row(page, 'gpu-a100-07')).to_contain_text('online')
+        expect(_row(page, 'gpu-a100-07')).to_contain_text('Connected')
         # Idle-loaded chunks (the pill) must be in before the network drops.
-        expect(page.locator('#sidebarDevicesPill')).to_contain_text('online', timeout=15000)
+        expect(page.locator('#sidebarDevicesPill')).to_contain_text('ready', timeout=15000)
         context.set_offline(True)
         page.evaluate("() => window.dispatchEvent(new Event('offline'))")
-        banner = page.locator('.ui-alert--warning', has_text="This Home isn't reachable")
+        banner = page.locator('.ui-alert--warning', has_text="This Tofu host isn't reachable")
         expect(banner).to_be_visible(timeout=30000)
-        expect(page.locator('#sidebarDevicesPill')).to_contain_text('Home unreachable')
-        expect(_row(page, 'gpu-a100-07')).to_contain_text('last known: online')
+        expect(page.locator('#sidebarDevicesPill')).to_contain_text('Tofu host unreachable')
+        expect(_row(page, 'gpu-a100-07')).to_contain_text('last known: Connected')
         settle(page)
         page.screenshot(path=shots('home-unreachable-en-tofu'), full_page=True)
         home.boot_override = 'restarted-boot'
         context.set_offline(False)
         page.evaluate("() => window.dispatchEvent(new Event('online'))")
         expect(banner).to_be_hidden(timeout=60000)
-        expect(page.locator('.ui-alert--info', has_text='This Home restarted')).to_be_visible(timeout=15000)
+        expect(page.locator('.ui-alert--info', has_text='This Tofu host restarted')).to_be_visible(timeout=15000)
         settle(page)
         page.screenshot(path=shots('home-restarted-en-tofu'), full_page=True)
         assert errors == []
@@ -520,7 +519,7 @@ def test_real_home_routes_feed_the_page_without_a_failed_source(browser, live_se
         page.goto(f'{live_server}/#/devices', wait_until='domcontentloaded')
         expect(page.locator('[data-device-key="self"]')).to_be_visible(timeout=20000)
         expect(page.locator('.ui-alert--error')).to_have_count(0)
-        expect(page.get_by_text("This Home doesn't report its own limits yet")).to_have_count(0)
+        expect(page.get_by_text("This Tofu host doesn't report its own limits yet")).to_have_count(0)
         status = page.evaluate("""async () => {
           const r = await fetch('api/v4/devices/permissions', {credentials: 'include'});
           return [r.status, Object.keys((await r.json()).data || {}).sort()];
@@ -539,12 +538,12 @@ def test_ceiling_conflict_shows_failure_and_fresh_revocation(browser, live_serve
     try:
         _row(page, 'gpu').get_by_role('button', name='Details for gpu').click()
         drawer = page.locator('dialog.devices-drawer-shell')
-        exec_switch = drawer.get_by_role('switch', name='Run commands: allowed on this Home')
+        exec_switch = drawer.get_by_role('switch', name='Run commands: allowed by this Tofu')
         expect(exec_switch).to_be_checked()
         # Independent writer, with its push delayed until after the local PUT.
         home.ceilings['gpu'] = _tiers('read')
         home.rev += 1
-        drawer.get_by_role('switch', name=re.compile('Write.*allowed on this Home')).click()
+        drawer.get_by_role('switch', name=re.compile('Edit files.*allowed by this Tofu')).click()
         expect(drawer.get_by_text(re.compile('Device permissions changed')).first).to_be_visible()
         expect(exec_switch).not_to_be_checked()
         assert home.writes == []
@@ -597,7 +596,7 @@ def test_pairing_requires_a_current_permissions_row(browser, live_server, permis
             expect(page.locator('.ui-toast--success')).to_have_count(0)
             retry = dialog.get_by_role('button', name='Retry')
             if permissions_read == 'unsupported':
-                expect(dialog.get_by_role('status')).to_contain_text("doesn't report Home permissions")
+                expect(dialog.get_by_role('status')).to_contain_text("doesn't report its own limits")
                 expect(retry).to_have_count(0)
                 assert errors == []
                 return

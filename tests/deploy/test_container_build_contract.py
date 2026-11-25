@@ -66,6 +66,26 @@ def test_docker_dependency_stage_installs_the_toolchain_the_kernel_builds_with()
     assert deps.index('cargo') < deps.index('uv build --wheel --out-dir /native-wheelhouse')
 
 
+def test_docker_bundles_the_default_tofudb_engine():
+    """The native default must work in Compose without a host toolchain."""
+    dockerfile = _read('Dockerfile')
+    assert 'FROM python-dependencies AS engine-builder' in dockerfile
+    assert ('cargo build --release --locked --features embedded-mimalloc'
+            in dockerfile)
+    runtime = dockerfile.split('FROM ${PYTHON_IMAGE} AS runtime-base', 1)[1]
+    assert 'COPY --from=engine-builder' in runtime
+    assert '/target/release/tofu-db' in runtime
+    assert 'libtofu_db.so' in runtime
+
+
+def test_compose_does_not_restate_the_backend_default():
+    """Compose passes an operator override through and owns no default."""
+    compose = _read('docker-compose.yml')
+    assert ('TOFU_PERSONAL_STORAGE_BACKEND=${TOFU_PERSONAL_STORAGE_BACKEND:-}'
+            in compose)
+    assert 'TOFU_PERSONAL_STORAGE_BACKEND=tofudb' not in compose
+
+
 def test_docker_uv_pin_tracks_the_committed_lock():
     """A stale uv pin re-installs the release-gated version into the image."""
     import re

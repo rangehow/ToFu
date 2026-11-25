@@ -17,6 +17,7 @@ from typing import Any
 
 from lib.log import get_logger
 from lib.runtime.runtime_paths import data_root
+from runtime_guards import tofudb_authority_has_data as tofudb_authority_has_data
 
 from lib.storage_authority_sql.projection_paths import (
     MAX_DIRECTORY_LENGTH as MAX_DIRECTORY_LENGTH,
@@ -54,13 +55,24 @@ _discovery_lock = threading.Lock()
 
 def configured_backend() -> str:
     """Return the launch-selected backend ('sqlite' | 'tofudb' | 'unknown')."""
+    return configured_backend_selection()['backend']
+
+
+def configured_backend_selection() -> dict[str, Any]:
+    """Effective backend plus its selection reason and upgrade witness."""
     try:
         from runtime_guards import load_deployment_configuration
 
-        return load_deployment_configuration().storage_backend
+        config = load_deployment_configuration()
+        return {
+            'backend': config.storage_backend,
+            'source': config.storage_backend_source,
+            'migrationRequired': config.storage_migration_required,
+        }
     except Exception as _e:  # noqa: BLE001 - status must degrade, never 500
-        logger.debug('probe configured backend failed: %s', _e)
-        return 'unknown'
+        logger.debug('probe configured backend selection failed: %s', _e)
+        return {'backend': 'unknown', 'source': 'unknown',
+                'migrationRequired': False}
 
 
 def deployment_mode() -> str:
@@ -214,31 +226,6 @@ def _fs_report(path: Path) -> dict[str, Any]:
         _fs_report_lock.release()
 
 
-def tofudb_authority_has_data(path: Path) -> bool:
-    """True only when the authority holds user content.
-
-    ``tofu-db init`` creates LOCK/CONTROL, a zero-byte ``active.wal`` and
-    empty ``blocks/`` / ``payload-segments/`` directories.  Content lands in
-    the WAL first and is packed into blocks later, so the witnesses are: a
-    non-empty active.wal, or any file inside either content store.
-    """
-    try:
-        if not path.is_dir():
-            return False
-        wal = path / 'active.wal'
-        if wal.is_file() and wal.stat().st_size > 0:
-            return True
-        for store in ('blocks', 'payload-segments'):
-            store_dir = path / store
-            if store_dir.is_dir():
-                for _root, _dirs, files in os.walk(store_dir):
-                    if files:
-                        return True
-        return False
-    except OSError:
-        return True  # unreadable → treat as real data, never migrate over it
-
-
 def runtime_status() -> dict[str, Any]:
     """Read supervision once; failure is unknown, not proof of absence."""
     try:
@@ -271,6 +258,7 @@ def _status_has_data(path: Path) -> bool | None:
 def engine_status(runtime: dict[str, Any] | None = None) -> dict[str, Any]:
     """Light display snapshot; next-launch admission is deliberately unknown."""
     backend = configured_backend()
+    selection = configured_backend_selection()
     runtime = runtime_status() if runtime is None else runtime
     if runtime.get('ready') and runtime.get('backend') in ('sqlite', 'tofudb', 'postgres'):
         backend = str(runtime['backend'])
@@ -301,6 +289,8 @@ def engine_status(runtime: dict[str, Any] | None = None) -> dict[str, Any]:
     native_running = backend == 'tofudb' and bool(runtime.get('ready'))
     return {
         'backend': backend,
+        'backendSource': selection['source'],
+        'migrationRequired': selection['migrationRequired'],
         'deploymentMode': deployment_mode(),
         'ready': bool(runtime.get('ready')),
         'state': str(runtime.get('state') or 'unknown'),

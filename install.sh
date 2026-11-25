@@ -2934,11 +2934,12 @@ fi
 #       ``lib.storage.supervisor._resolve_tofudb_binary`` looks for a source
 #       checkout (after TOFUDB_BIN and any bundled binary).
 #
-#  This is an ACCELERANT, never a gate: tofu-db is not yet the default
-#  storage backend, so a host with no reachable prebuilt AND no cargo — or a
-#  failed build — leaves the install fully working on SQLite and is only
-#  warned about. Skip the whole step with --no-tofudb; skip only the
-#  download with TOFU_TOFUDB_NO_DOWNLOAD=1 (e.g. to force a local build).
+#  tofu-db is the default storage backend for every user. A fresh install
+#  therefore needs this engine; a host with no reachable prebuilt AND no
+#  cargo (or a failed build) leaves an existing SQLite installation readable
+#  but cannot satisfy a fresh native-default install. Select SQLite
+#  explicitly with --no-tofudb (persisted as a deliberate override); skip
+#  only the download with TOFU_TOFUDB_NO_DOWNLOAD=1 (e.g. to force a build).
 # ═══════════════════════════════════════════════════════════════
 if [[ "${NO_TOFUDB:-0}" == '1' || "${TOFU_NO_TOFUDB:-0}" == '1' ]]; then
     info "tofu-db engine install skipped (--no-tofudb / TOFU_NO_TOFUDB=1)"
@@ -2985,9 +2986,9 @@ else
             _CARGO="${HOME}/.cargo/bin/cargo"
         fi
         if [[ -z "$_CARGO" ]]; then
-            warn "No Rust toolchain (cargo) found — skipping the optional tofu-db engine build."
-            warn "  Install rustup (https://rustup.rs) and re-run ./install.sh to build it, or use a"
-            warn "  pre-built desktop package, which bundles tofu-db inside the installer."
+            warn "No Rust toolchain (cargo) found — the default tofu-db storage engine was not built."
+            warn "  Install rustup (https://rustup.rs) and re-run ./install.sh, use a pre-built desktop"
+            warn "  package (it bundles tofu-db), or select SQLite explicitly with --no-tofudb."
         else
             step "Building the tofu-db storage engine (cargo build --release)"
             # .cargo/config.toml may pin a newer C toolchain for old base images;
@@ -3000,8 +3001,9 @@ else
                     warn "tofu-db build reported success but no binary was produced — engine not installed"
                 fi
             else
-                warn "tofu-db engine build failed (see ${TOFU_INSTALL_LOG}) — continuing on SQLite."
-                warn "  This is optional until tofu-db becomes the default backend."
+                warn "tofu-db engine build failed (see ${TOFU_INSTALL_LOG}) — no native engine installed."
+                warn "  A fresh install cannot start on the default backend without it; select SQLite"
+                warn "  explicitly with --no-tofudb, or fix the build and re-run ./install.sh."
             fi
         fi
     fi
@@ -3010,16 +3012,32 @@ fi
 
 # ═══════════════════════════════════════════════════════════════
 #  Step 8.5: Select the standalone personal storage topology
+#
+#  One resolver owns the default (runtime_guards.load_deployment_configuration):
+#  a fresh installation selects tofudb, an existing SQLite authority keeps
+#  serving so its data stays readable until the certified import runs, and an
+#  explicit TOFU_PERSONAL_STORAGE_BACKEND always wins.
 # ═══════════════════════════════════════════════════════════════
-step "Preserving personal storage authority (SQLite for fresh installs)"
-DB_BACKEND_CHOICE="sqlite"
-_SELECTED_STORAGE="$("$ENV_PYTHON" - "$INSTALL_DIR/.env" <<'PYEOF'
+step "Selecting the personal storage authority"
+if [[ "${NO_TOFUDB:-0}" == '1' || "${TOFU_NO_TOFUDB:-0}" == '1' ]]; then
+    _SELECTED_STORAGE="sqlite"
+    _MIGRATION_REQUIRED=0
+else
+    _SELECTION="$("$ENV_PYTHON" - "$INSTALL_DIR/.env" <<'PYEOF'
 import os, sys
 from runtime_guards import load_deployment_configuration
 from tofu_dotenv import read_dotenv_values
-print(load_deployment_configuration({**read_dotenv_values(sys.argv[1]), **os.environ}).storage_backend)
+config = load_deployment_configuration({**read_dotenv_values(sys.argv[1]), **os.environ})
+print(config.storage_backend, 1 if config.storage_migration_required else 0)
 PYEOF
-)"
+    )"
+    read -r _SELECTED_STORAGE _MIGRATION_REQUIRED <<< "$_SELECTION"
+fi
+if [[ "$_SELECTED_STORAGE" == "sqlite" && "${_MIGRATION_REQUIRED:-0}" == '1' ]]; then
+    warn "Existing SQLite data detected. It stays readable on SQLite; the default is now tofu-db."
+    warn "  Migrate from Settings → Database (certified sqlite→tofudb import), then restart."
+    warn "  This installer never writes a native authority over the existing database."
+fi
 if [[ "$_SELECTED_STORAGE" == "tofudb" ]]; then
     # Restarts deploy only certified engines (docs/NATIVE_STORAGE_LIFECYCLE.md,
     # "Engine certification gate"). With no engine deployed yet, the operator
@@ -3157,6 +3175,12 @@ done < <(sed -nE \
     "$ENV_FILE")
 _set_env_var "TOFU_DEPLOYMENT_MODE" "personal" "$ENV_FILE"
 _set_env_var "TOFU_PROCESS_ROLE" "all" "$ENV_FILE"
+if [[ "${NO_TOFUDB:-0}" == '1' || "${TOFU_NO_TOFUDB:-0}" == '1' ]]; then
+    # A deliberate operator choice, persisted as an explicit override so the
+    # native default never replaces it on a later restart.
+    _set_env_var "TOFU_PERSONAL_STORAGE_BACKEND" "sqlite" "$ENV_FILE"
+    info "TOFU_PERSONAL_STORAGE_BACKEND=sqlite pinned in .env (--no-tofudb)"
+fi
 info "TOFU_DEPLOYMENT_MODE=personal and TOFU_PROCESS_ROLE=all pinned in .env"
 
 ok ".env ready (PORT=${PORT})"

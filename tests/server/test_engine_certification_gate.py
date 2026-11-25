@@ -179,6 +179,21 @@ def test_uncertified_head_is_refused_when_the_deployed_engine_cannot_serve_it(pr
             admit(project, dest, monkeypatch)
 
 
+def test_implicit_default_enters_the_gate_and_never_deploys_uncertified(
+        project, monkeypatch, tmp_path):
+    """No explicit backend selects native, and native enters this same gate."""
+    (project / '.env').write_text('')
+    monkeypatch.setenv('TOFU_DATA_DIR', str(tmp_path))
+    head = change_engine_source(project)
+
+    with pytest.raises(engines.UncertifiedEngineRefusedError) as refused:
+        engines.prepare(project, {})
+
+    assert f'engine at HEAD is uncertified: {head[:12]}' in str(refused.value)
+    assert refused.value.decision['decision'] == 'refused'
+    assert not (project / DEST).exists()
+
+
 def test_refusal_reaches_the_manager_as_a_typed_decision(project, monkeypatch):
     """The decision line survives the preflight child's failure report."""
     from serverctl_pkg import native_engine

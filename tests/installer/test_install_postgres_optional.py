@@ -69,7 +69,7 @@ def test_installer_rewrites_existing_env_to_the_new_personal_contract():
 
 def test_legacy_pgdata_is_only_detected_and_left_untouched():
     source = _source()
-    marker = 'step "Preserving personal storage authority (SQLite for fresh installs)"'
+    marker = 'step "Selecting the personal storage authority"'
     start = source.index(marker)
     end = source.index('#  Step 9: Configure .env', start)
     selection = source[start:end]

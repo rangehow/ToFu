@@ -39,6 +39,7 @@ swebench_*/
 *.tmp.*
 build/
 dist/
+**/target/
 
 # ── Documentation & meta ──
 CONTRIBUTING.md

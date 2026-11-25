@@ -34,10 +34,30 @@ route / application service / worker
      OR storage.v1 -> lib/storage_authority_sql/ -> SQLite / PostgreSQL  (SQL authority)
 ```
 
-`TOFU_PERSONAL_STORAGE_BACKEND=tofudb` selects the native authority. Preserve
-that selection and its existing data: a failure is repaired within the selected
-backend, never by silently opening an old SQLite file or creating another store.
-The native direction remains supported; SQL backends remain separate explicit deployment choices.
+**Default selection and upgrades.** `runtime_guards.load_deployment_configuration`
+is the only owner of the personal default and the effective selection (the
+installer, engine gate, storage supervisor, settings panel and CLI all call it):
+
+- `TOFU_PERSONAL_STORAGE_BACKEND=tofudb|sqlite` is an explicit owner override
+  and always wins.
+- With no override, an installation whose `data/tofudb-authority` already holds
+  content selects `tofudb`; an installation with no authority data (a fresh
+  install) also selects `tofudb`.
+- With no override and existing `data/tofu.db` content but no native content,
+  the effective backend is `sqlite` with `storage_migration_required`: the old
+  authority stays readable and writable, startup logs the migration remedy, and
+  Settings → Database starts the certified sqlite→tofudb import
+  (`lib/storage_authority_sql/migration/tofudb_migration_import.py`, including
+  the v29 plan). Startup never creates a native authority over that data and
+  never double-writes.
+- The default selection enters the same engine certification gate as an
+  explicit native selection (`NATIVE_STORAGE_LIFECYCLE.md`, "Engine
+  certification gate"): an uncertified engine is certified before start or
+  refused with an actionable message; it is never deployed by default.
+
+Preserve the selected authority and its existing data: a failure is repaired
+within the selected backend, never by silently opening an old SQLite file or
+creating another store. SQL backends remain supported as explicit choices.
 Drivers, physical paths, schema work and SQL stay inside the selected implementation; there is no in-process fallback or runtime store switching. A missing or unhealthy selected authority revokes readiness.
 Linux lifecycle-managed source deployments retain the selected SQL Sidecar in
 the same manager-owned resident host used for native daemons. API detach only
@@ -330,7 +350,11 @@ long authority/lock paths and read-only refresh preserving drafts/open folds.
   the certified offline import (`tofudb_migration_import`) against a
   verified online backup artifact; the import target is a fresh or
   checkpoint-bound authority, never one holding user content. Each backend
-  keeps its own data; a switch deletes nothing.
+  keeps its own data; a switch deletes nothing. Status reports `backendSource`
+  and `migrationRequired`; when the default resolver detects legacy SQLite data
+  (`legacy_sqlite`), the panel presents SQLite as the current authority and
+  this same switch starts the import, so the upgrade is explicit and the old
+  store stays readable throughout.
 - **Both engines have optional Fast Path, off by default.** SQLite uses capability-gated `TOFU_STORAGE_FASTPATH*`; native uses explicit `TOFU_DB_FASTPATH_DIR` ([native lifecycle](TOFUDB_FASTPATH.md)). The panel distinguishes saved next-launch configuration from actual activation and pending restart. Native local commits are Strict; remote shadow snapshots are asynchronous, so local-volume loss can lose the unreplicated tail. Native activation/fencing locks disable and relocation; exit requires offline verified export, not flipping a checkbox.
 - **TofuDB's reconstructible search projection is required and independent of Fast Path.** It has its own placement controls; changing the index never relocates the database authority. Active/pending/default paths and reset semantics follow [Database path settings](contracts/API_CONTRACT.md#database-path-settings). Before initial status resolves, the panel renders a stable loading structure with disabled actions, never a generic engine's fake state; refresh invalidates editable state and preserves only the loading structure, not stale running-state claims. Failed status disables mutations and offers retry. Normal entry performs no disk capability scan or engine artifact verification; runtime reads, placement discovery and mandatory launch admission are independent.
 - Daemon and embedded launchers share `lib/storage_authority_sql/projection_paths.py`. `TOFUDB_SEARCH_PROJECTION_DIR` overrides persisted `tofudb_search_projection_dir`; custom bases receive an authority-path namespace, preventing shared-disk collisions. No authority bytes are moved or deleted.

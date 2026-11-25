@@ -329,8 +329,11 @@ for safe reruns, secret-file input, mirrors, and machine-readable outcomes.
 
 Open <http://localhost:15000> and configure a provider under **Settings →
 Providers**, or use the existing `LLM_BASE_URL`, `LLM_API_KEYS`, and `LLM_MODEL`
-deployment variables. SQLite is the personal default; PostgreSQL is an explicit
-distributed alternative behind the same storage contract. After the first
+deployment variables. TofuDB is the personal default for new and existing
+installations; an existing SQLite authority keeps serving until the certified
+import moves it, `TOFU_PERSONAL_STORAGE_BACKEND=sqlite` remains an explicit
+override, and PostgreSQL is an explicit distributed alternative behind the same
+storage contract. After the first
 login, install the browser extension below — every browser-facing feature
 depends on it. The Kubernetes
 package remains a single-replica preview; its enforced activation and scaling

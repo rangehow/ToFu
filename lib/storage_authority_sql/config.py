@@ -117,8 +117,21 @@ class SidecarConfig:
     def from_environment(cls) -> 'SidecarConfig':
         allow_test_override = (
             os.environ.get('TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE') == '1')
+        override = os.environ.get('TOFU_STORAGE_PROJECT_ROOT', '').strip()
+        if override:
+            if os.environ.get('TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE') != '1':
+                raise RuntimeError('project-root override requires explicit test authority')
+            project_root = Path(override).resolve()
+            data_dir = (project_root / 'data').resolve()
+        else:
+            from lib.runtime.runtime_paths import data_root
+
+            data_dir = Path(data_root()).resolve()
+        # Backend selection inspects THIS authority root, not the process's
+        # ambient default, so a test/relocated root never adopts another
+        # installation's SQLite data.
         deployment = load_deployment_configuration(
-            allow_test_backend_override=allow_test_override)
+            allow_test_backend_override=allow_test_override, data_dir=data_dir)
         test_backend = os.environ.get('TOFU_STORAGE_TEST_BACKEND', '').strip().lower()
         if test_backend:
             if not allow_test_override:
@@ -164,17 +177,12 @@ class SidecarConfig:
         if len(token) < 32:
             raise RuntimeError('TOFU_STORAGE_TOKEN is missing or too short')
 
-        override = os.environ.get('TOFU_STORAGE_PROJECT_ROOT', '').strip()
         if override:
-            if os.environ.get('TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE') != '1':
-                raise RuntimeError('project-root override requires explicit test authority')
             project_root = Path(override).resolve()
-            data_dir = (project_root / 'data').resolve()
             logs_dir = (project_root / 'logs').resolve()
         else:
-            from lib.runtime.runtime_paths import data_root, logs_root
+            from lib.runtime.runtime_paths import logs_root
 
-            data_dir = Path(data_root()).resolve()
             logs_dir = Path(logs_root()).resolve()
             project_root = data_dir.parent
             if logs_dir.parent != project_root:

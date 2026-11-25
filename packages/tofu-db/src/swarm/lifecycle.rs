@@ -803,12 +803,13 @@ fn lifecycle_index_key(tx: &AuthorityTransaction, swarm_key: &str) -> io::Result
     global_key(tx, SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE, swarm_key.as_bytes())
 }
 
-/// Mirror `guard_legacy_delete`'s second clause: once any of the owner's run
-/// mailboxes carries a disposition, key-only legacy teardown is refused so it
-/// cannot bypass exact-run settlement.
+/// Mirror `guard_legacy_delete`'s second clause: a disposed run mailbox bound to
+/// this swarm key refuses key-only legacy teardown so it cannot bypass exact-run
+/// settlement.
 pub(super) fn has_disposed_mailbox(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
+    swarm_key: &str,
 ) -> io::Result<bool> {
     let prefix = crate::versioned_document::record_composite_key(MAILBOX_NAMESPACE, "")?;
     let (start, end) = EntityKey::prefix_range(
@@ -823,7 +824,13 @@ pub(super) fn has_disposed_mailbox(
         let logical = std::str::from_utf8(&composite[prefix.len()..])
             .map_err(|_| invalid_data("swarm mailbox catalog key is malformed"))?;
         if let Some((value, _)) = record_read(database, tx, MAILBOX_NAMESPACE, logical)? {
-            if value.get(MAILBOX_DISPOSITION_FIELD).is_some_and(|v| !v.is_null()) {
+            if value.get(MAILBOX_DISPOSITION_FIELD).is_some_and(|v| !v.is_null())
+                && value
+                    .get("binding")
+                    .and_then(|binding| binding.get("swarmKey"))
+                    .and_then(Value::as_str)
+                    == Some(swarm_key)
+            {
                 return Ok(true);
             }
         }

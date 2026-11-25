@@ -574,7 +574,14 @@ pub(crate) fn execute(
         "swarm.session.delete" => {
             let swarm_key = required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
             if lifecycle::key_has_lifecycle(database, tx, swarm_key)?
-                || lifecycle::has_disposed_mailbox(database, tx)?
+                || lifecycle::has_disposed_mailbox(database, tx, swarm_key)?
+            {
+                return Err(conflict("swarm key requires exact-run teardown"));
+            }
+            // A session that still names a run requires exact-run teardown; the
+            // legacy key-only delete may not reclaim it (SQL _swarm_session_delete).
+            if read_session_document(database, tx, swarm_key)?
+                .is_some_and(|document| !document.task_id.is_empty())
             {
                 return Err(conflict("swarm key requires exact-run teardown"));
             }

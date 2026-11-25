@@ -837,10 +837,119 @@ def test_status_reason_is_explicit_and_never_follows_a_status_change(board):
 
 def _assignment(assignment_id, *, status='running', revoked=False, coordinator='coordinator',
                 revision=1, project='/project', owner=7):
+    """An injected assignment view, not the immutable row a repository stores."""
     return {'id': assignment_id,
             'request': {'projectPath': project, 'coordinatorId': coordinator},
             'grant': {'owner': owner, 'bindingRevision': revision, 'revoked': revoked},
             'execution': {'status': status}}
+
+
+def _stored_worker_repository(status):
+    """A dispatch row as stored: execution is an association, never a status."""
+    association = None if status == 'queued' else {
+        'turnId': 'worker-turn', 'attemptId': 'worker-attempt', 'taskId': 'worker-task'}
+    stored = {'id': 'assignment-1',
+              'request': {'projectPath': '/project', 'coordinatorId': 'coordinator',
+                          'recipientId': 'worker', 'brief': 'Do the work',
+                          'profile': {'mode': 'project'}},
+              'grant': {'owner': 7, 'bindingRevision': 1, 'revoked': False},
+              'execution': association, 'review': None, 'modelAttempts': []}
+    if association is not None:
+        assert 'status' not in association
+        attempt = {'attemptId': association['attemptId'], 'turnId': association['turnId'],
+                   'conversationId': stored['request']['recipientId'], 'status': status,
+                   'taskId': association['taskId']}
+    else:
+        attempt = None
+
+    class Repository:
+        owner = 7
+
+        def read_point(self, assignment_id):
+            assert assignment_id == stored['id']
+            return deepcopy(stored)
+
+        def get_attempt(self, attempt_id):
+            assert attempt_id == association['attemptId']
+            return deepcopy(attempt)
+
+        def turn_get(self, conversation_id, turn_id, *, user_id=None, include_projection=False):
+            assert conversation_id == stored['request']['recipientId']
+            assert turn_id == association['turnId'] and user_id == self.owner
+            return {'turnId': turn_id, 'conversationId': conversation_id,
+                    'settlement': {'cause': 'other'}}
+
+    return Repository()
+
+
+@pytest.mark.parametrize('status, accepted', [
+    ('queued', True), ('pending', True), ('running', True),
+    ('completed', False), ('failed', False), ('interrupted', False),
+])
+def test_active_dispatch_uses_live_execution_status_from_the_stored_assignment(
+        board, monkeypatch, status, accepted):
+    repository = _stored_worker_repository(status)
+    monkeypatch.setattr('lib.project_dispatch.repository.ProjectDispatchRepository',
+                        lambda owner, project, **kwargs: repository)
+    progress = board.factory()
+    request = {'summary': 'One wait.', 'tasks': [
+        {'title': 'Ship the folder fix', 'status': 'pending',
+         'blocker': {'kind': 'active_dispatch', 'assignmentId': 'assignment-1'}}]}
+    if accepted:
+        published = progress.publish(board.scope, request)
+        assert published['board']['tasks'][0]['blocker']['assignmentId'] == 'assignment-1'
+    else:
+        with pytest.raises(ValueError, match='active_dispatch assignment .* is not running \\(status ' + status + '\\)'):
+            progress.publish(board.scope, request)
+        assert board.store.puts == 0
+
+
+def _missing_assignment(assignment_id):
+    from lib.project_dispatch.repository import ProjectDispatchError
+    raise ProjectDispatchError('Dispatch assignment not found in owned project')
+
+
+def test_a_starting_birth_of_the_same_binding_is_an_active_dispatch(board, monkeypatch):
+    from lib.conversations import coordinator_births, coordinator_progress
+    from lib.tasks_pkg import coordinator_policy
+    birth = coordinator_births.Birth(assignment_id='assignment-9', conversation_id='worker-9',
+                                     title='Ship the folder fix', digest='digest')
+    task = {'convId': 'coordinator', coordinator_births.BIRTHS_KEY: {'assignment-9': birth}}
+    monkeypatch.setattr(coordinator_policy, 'coordinator_scope',
+                        lambda task, project_path=None: dict(_COORDINATOR_SCOPE))
+    assert coordinator_progress._starting_assignment_ids(task, board.scope) == {'assignment-9'}
+    progress = board.factory(dispatch=_missing_assignment, starting_assignments={'assignment-9'})
+    published = progress.publish(board.scope, {'summary': 'One wait.', 'tasks': [
+        {'title': 'Ship the folder fix', 'status': 'pending',
+         'blocker': {'kind': 'active_dispatch', 'assignmentId': 'assignment-9'}}]})
+    assert published['board']['tasks'][0]['blocker']['assignmentId'] == 'assignment-9'
+
+
+@pytest.mark.parametrize('change', ['binding', 'refused', 'withdrawn'])
+def test_a_starting_birth_outside_the_exact_binding_or_still_starting_is_not_active(board, monkeypatch, change):
+    from lib.conversations import coordinator_births, coordinator_progress
+    from lib.tasks_pkg import coordinator_policy
+    birth = coordinator_births.Birth(assignment_id='assignment-9', conversation_id='worker-9',
+                                     title='Ship the folder fix', digest='digest')
+    scope = dict(_COORDINATOR_SCOPE)
+    if change == 'binding':
+        scope['binding_revision'] = 2
+    elif change == 'refused':
+        birth.failure = {'error': 'root unavailable'}
+        birth.done.set()
+    else:
+        birth.withdrawn = True
+    task = {'convId': 'coordinator', coordinator_births.BIRTHS_KEY: {'assignment-9': birth}}
+    monkeypatch.setattr(coordinator_policy, 'coordinator_scope',
+                        lambda task, project_path=None: scope)
+    assert coordinator_progress._starting_assignment_ids(task, board.scope) == frozenset()
+    progress = board.factory(dispatch=_missing_assignment,
+                             starting_assignments=coordinator_progress._starting_assignment_ids(task, board.scope))
+    with pytest.raises(ValueError, match="assignment 'assignment-9' does not exist"):
+        progress.publish(board.scope, {'summary': 'One wait.', 'tasks': [
+            {'title': 'Ship the folder fix', 'status': 'pending',
+             'blocker': {'kind': 'active_dispatch', 'assignmentId': 'assignment-9'}}]})
+    assert board.store.puts == 0
 
 
 @pytest.fixture
@@ -1062,6 +1171,21 @@ def test_the_read_projection_flags_parked_pending_rows(pending_board, monkeypatc
     assert progress.read(principal=principal)['idleTaskKeys'] == []
     head['board']['tasks'][2]['blocker'] = {'kind': 'active_dispatch', 'assignmentId': 'assignment-2'}
     assert progress.read(principal=principal)['idleTaskKeys'] == [state['taskKeys'][2]]
+
+
+def test_queued_worker_evidence_is_not_idle(pending_board, monkeypatch):
+    from lib.conversations import coordinator_work_evidence
+    from lib.identity import PrincipalContext
+    b = pending_board
+    monkeypatch.setattr(coordinator_work_evidence, 'read_evidence', lambda *args, **kwargs: {
+        'scope': 'latest_request', 'coverage': 'unknown', 'requestId': 'request-1',
+        'sourceTurnId': 'turn-1', 'rows': [
+            {'assignmentId': 'assignment-1', 'conversationId': 'worker-1', 'taskKeys': [], 'phase': 'queued'}]})
+    head = b.store.rows[b.store.head_key]['value']
+    head['board']['tasks'][2]['blocker'] = {'kind': 'active_dispatch', 'assignmentId': 'assignment-1'}
+    principal = PrincipalContext(kind='user', subject_id='7', owner_user_id=7, tenant_id=None,
+                                 scopes=frozenset({'chat'}))
+    assert b.factory().read(principal=principal)['idleTaskKeys'] == []
 
 
 def test_ordinary_in_progress_and_completed_updates_are_unchanged(board):

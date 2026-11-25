@@ -33,7 +33,7 @@ next board replacement, the previous committed delta must be indexed so its
 recovery copy is not lost.
 
 Typed blockers: a pending task states what it waits for as one typed
-``blocker`` (``progressBlocker``: a running assignment, a pinned dependency, an
+``blocker`` (``progressBlocker``: an active dispatch, a pinned dependency, an
 exact external resource with the check that proves it present, the owner's
 question, or a next action a Worker can start now). A free-text note never
 substitutes for it. A write may not introduce or change a pending row it cannot
@@ -93,7 +93,7 @@ BLOCKER_PAYLOADS = {
     for branch in CONTRACT['$defs']['progressBlocker']['oneOf']
 }
 _BLOCKER_PAYLOAD_HINTS = {
-    'active_dispatch': 'name the id of a Worker assignment this board\'s Coordinator dispatched and that is running now',
+    'active_dispatch': 'name the id of a Worker assignment this board\'s Coordinator dispatched and that is active now (starting, queued or running)',
     'blocked_by_dependency': 'name the assignment this task waits on and the revision that must settle',
     'needs_external_resource': ('name the exact external resource, the check that proves it is present, and '
                                 'either ownerAction (the one concrete thing the owner does elsewhere to obtain '
@@ -215,7 +215,7 @@ def task_is_limit(task):
 def task_is_idle(task, running_assignment_ids=()):
     """Whether a pending row is parked: nothing acts on it and nothing concrete would start.
 
-    It names no running assignment, no dependency and no next action a Worker
+    It names no active dispatch, no dependency and no next action a Worker
     could start now (an absent or generic one). A typed external resource or
     owner question is a specific, checkable wait and is never idle; an
     unavailable resource is a terminal limit, also never idle. Only the
@@ -392,7 +392,7 @@ class ProgressWriteUnconfirmed(StorageError):
 
 class CoordinatorTaskProgress:
     def __init__(self, owner, project, *, client=None, bindings=None, notify=None, clock=time.time,
-                 arm=None, dispatch=None):
+                 arm=None, dispatch=None, starting_assignments=frozenset()):
         self.owner = require_user_id(owner, context='Coordinator task board')
         if not isinstance(project, str) or not project.strip() or len(project) > 4096:
             raise ValueError('Project path is required')
@@ -404,6 +404,7 @@ class CoordinatorTaskProgress:
         self.client = client
         self.bindings = bindings if bindings is not None else ProjectCoordinationRepository(self.owner, client=client)
         self.dispatch = dispatch if dispatch is not None else self._read_assignment
+        self.starting_assignments = frozenset(starting_assignments)
         self.notify = notify if notify is not None else self._notify
         self.clock = clock
         self.arm = arm if arm is not None else self._arm
@@ -482,8 +483,17 @@ class CoordinatorTaskProgress:
         return board
 
     def _read_assignment(self, assignment_id):
-        from lib.project_dispatch.repository import ProjectDispatchRepository
-        return ProjectDispatchRepository(self.owner, self.project, client=self.client).read_point(assignment_id)
+        from lib.project_dispatch.continuation import assignment_execution_status
+        from lib.project_dispatch.repository import DispatchContention, ProjectDispatchError, ProjectDispatchRepository
+        repository = ProjectDispatchRepository(self.owner, self.project, client=self.client)
+        row = repository.read_point(assignment_id)
+        try:
+            status = assignment_execution_status(repository, row)
+        except DispatchContention:
+            raise
+        except ProjectDispatchError as error:
+            raise StorageError('database_integrity', str(error)) from error
+        return {**row, 'execution': {**(row.get('execution') or {}), 'status': status}}
 
     def _assignment_problem(self, scope, assignment_id):
         """Why ``assignment_id`` cannot be what this board waits on, or None when it is running.
@@ -491,7 +501,10 @@ class CoordinatorTaskProgress:
         Only this board's own Coordinator, project and binding revision count, so
         an id from another lead's work never reads as an active dispatch here.
         """
+        from lib.project_dispatch.continuation import ACTIVE_ASSIGNMENT_STATUSES
         from lib.project_dispatch.repository import DispatchContention, ProjectDispatchError
+        if assignment_id in self.starting_assignments:
+            return None
         try:
             assignment = self.dispatch(assignment_id)
         except DispatchContention as error:
@@ -510,7 +523,7 @@ class CoordinatorTaskProgress:
         if grant.get('revoked'):
             return 'is revoked'
         status = (assignment.get('execution') or {}).get('status')
-        if status != 'running':
+        if status not in ACTIVE_ASSIGNMENT_STATUSES:
             return 'is not running (status ' + str(status or 'not started') + ')'
         return None
 
@@ -778,7 +791,7 @@ class CoordinatorTaskProgress:
                     elif result['workEvidence']['requestId'] is not None:
                         # Unknown evidence never reads as "nothing runs": omit the flag instead.
                         running = {item['assignmentId'] for item in result['workEvidence']['rows']
-                                   if item['phase'] == 'active'}
+                                   if item['phase'] in ('active', 'queued')}
                         result['idleTaskKeys'] = idle_task_keys(row['value'], running)
         return validate_progress(result, 'progressState')
 
@@ -860,12 +873,31 @@ def _translate(task, scope, publish):
     return published
 
 
+def _starting_assignment_ids(task, scope):
+    """Process-local starting births of this exact Coordinator binding, never another task's."""
+    from lib.tasks_pkg.coordinator_policy import coordinator_scope
+    from . import coordinator_births
+    try:
+        live = coordinator_scope(task)
+    except Exception:
+        return frozenset()
+    if (not live or live['user_id'] != scope['owner']
+            or normalize_project_path(live['project_path']) != scope['projectPath']
+            or live['conversation_id'] != scope['coordinatorId']
+            or live['binding_revision'] != scope['bindingRevision']):
+        return frozenset()
+    return frozenset(row['assignment_id'] for row in coordinator_births.rows(task, exclude=())
+                     if row['status'] == 'starting')
+
+
 def publish_task_board(task, scope, request):
     """update_task_progress: publish the board, then hold its plan as the task's checklist."""
     from lib.tools.todo import adopt_todo_projection, todo_lock
+    starting = _starting_assignment_ids(task, scope)
     with todo_lock(task):
         published = _translate(task, scope, lambda target: CoordinatorTaskProgress(
-            scope['owner'], scope['projectPath']).publish(scope, request, translation_target=target))
+            scope['owner'], scope['projectPath'], starting_assignments=starting).publish(
+                scope, request, translation_target=target))
         plan = plan_from_board(published['board'])
         state = adopt_todo_projection(task, plan['todos'], plan['explanation'],
                                       binding_revision=scope['bindingRevision'],
@@ -885,9 +917,10 @@ def plan_publication(task):
 
     def publish(state):
         from lib.tools.todo import board_todo_state, todo_state_from_task
+        starting = _starting_assignment_ids(task, scope)
         try:
             published = _translate(task, scope, lambda target: CoordinatorTaskProgress(
-                scope['owner'], scope['projectPath']).publish_plan(
+                scope['owner'], scope['projectPath'], starting_assignments=starting).publish_plan(
                     scope, state['todos'], state['explanation'], translation_target=target))
         except PermissionError as error:
             raise ValueError(f'{error}; start a new authorized turn') from error

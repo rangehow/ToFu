@@ -449,6 +449,22 @@ def _summary_status(repository, row, attempt):
         row['request']['recipientId'], attempt['turnId'], user_id=repository.owner, include_projection=False))
 
 
+# An admitted dispatch owns its board outcome before its Attempt physically enters.
+ACTIVE_ASSIGNMENT_STATUSES = frozenset({'queued', 'pending', 'running'})
+
+
+def assignment_execution_status(repository, row):
+    """Live execution status of one stored assignment, from its bound Attempt/Turn.
+
+    A stored ``execution`` is only an immutable association; its status is derived
+    here, the same owner Worker summaries use. A Coordinator wake is not a Worker
+    and has no active-dispatch status.
+    """
+    if row['request'].get('profile', {}).get('mode') == 'coordinator':
+        return None
+    return _summary_status(repository, row, _attempt(repository, row))
+
+
 def worker_summaries(repository, rows):
     """Small execution/delivery facts; do not hydrate tool transcripts to wake."""
     from .publication import delivery_view

@@ -2608,9 +2608,12 @@ Decision: a pending row states its wait as one typed claim, `progressTask`
 `blocker` (`progressBlocker` in the coordination schema):
 
 - `active_dispatch` — `assignmentId` of a Worker this board's Coordinator
-  dispatched whose execution is running now. A missing assignment, another
-  Coordinator's/project's/binding revision's row, a revoked grant, or any other
-  status is refused, naming the assignment and why.
+  dispatched that owns the outcome now: a same-binding starting birth, or a
+  stored assignment whose live execution is queued/pending/running. The stored
+  `execution` association carries no status; the validator derives it through
+  the same Attempt/Turn owner Worker summaries use. A missing assignment,
+  another Coordinator's/project's/binding revision's row, a revoked grant, or a
+  settled/held status is refused, naming the assignment and why.
 - `blocked_by_dependency` — `assignmentId` and the `revision` that must settle.
 - `needs_external_resource` — the exact `resource` and the `check` that proves
   it is present, plus exactly one of: `ownerAction` (one concrete thing the
@@ -2631,9 +2634,18 @@ external resource with neither `ownerAction` nor `unavailable`, and
 row this write introduces or changes (`pending` needs a blocker; `in_progress`
 may carry one), so a status change clears the old wait like `reason`.
 
+Alternatives rejected: reading a status from the stored `execution` association
+(it stores only the Attempt/Turn identity, so a real Worker read as "not
+started" even while running); accepting only a durable assignment (a just-
+admitted same-binding birth already owns its outcome); accepting any assignment
+id (a refused birth, or one from another Coordinator/project/binding revision,
+must stay out). Verification:
+`tests/project_mod/test_coordinator_progress.py::test_active_dispatch_uses_live_execution_status_from_the_stored_assignment`
+and the scoped starting-birth cases in the same file.
+
 Legacy rows are never refused on read: a row carried through byte-identical is
 accepted as before, and the projection flags it instead. `task_is_idle` marks a
-pending row that names no running assignment, no dependency and no concrete
+pending row that names no active dispatch, no dependency and no concrete
 next action (absent, empty or generic); `progressState.idleTaskKeys` exposes it
 to the board, and the continuation brief marks the row `idle: dispatch or cancel`
 beside that row's dispatch facts ("Continuation context is anchored on the task

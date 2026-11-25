@@ -455,7 +455,11 @@ class FakeSession:
         return _Response({'inserted': inserted})
 
     def _sync_head_get(self, payload):
-        return _Response(self.sync_heads.get(payload['conversation_id']))
+        stored = self.sync_heads.get(payload['conversation_id'])
+        if stored is None:
+            return _Response(None)
+        return _Response({key: stored[key] for key in (
+            'tenant_id', 'owner_user_id', 'conversation_id', 'sync_sequence')})
 
     def _sync_head_scan(self, payload):
         prefix = 'sync-heads:'
@@ -6980,6 +6984,7 @@ def test_conversation_sync_state_imports_events_and_heads_with_owner_scoping(tmp
         'conv-sync': {
             'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
             'conversation_id': 'conv-sync', 'sync_sequence': 2,
+            'updated_at_ms': 1_700_000_000_002,
         },
     }
     assert binding.target_authority_uuid is not None

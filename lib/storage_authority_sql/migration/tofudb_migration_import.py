@@ -5953,7 +5953,19 @@ def _import_conversation_sync_heads(source, session, checkpoint, *, batch_rows, 
             'owner_user_id': session.owner_id,
             'conversation_id': _text(row['conversation_id']),
             'sync_sequence': _nonneg_int(row['sync_sequence']),
+            'updated_at_ms': _nonneg_int(row['updated_at']),
         }
+
+    def verify_head(document):
+        observed = _query(session, 'migration.conversation.sync.head.get', {
+            key: document[key]
+            for key in ('tenant_id', 'owner_user_id', 'conversation_id')})
+        expected = {key: document[key] for key in (
+            'tenant_id', 'owner_user_id', 'conversation_id', 'sync_sequence')}
+        if observed != expected:
+            raise MigrationImportError(
+                'conversation_sync_heads source and target snapshots differ')
+
     _import_document_domain(
         source, session, checkpoint, 'conversation_sync_heads', batch_rows=batch_rows,
         after_verified_prefix=after_verified_prefix,
@@ -5964,6 +5976,7 @@ def _import_conversation_sync_heads(source, session, checkpoint, *, batch_rows, 
         get_identity=lambda document: {key: document[key] for key in (
             'tenant_id', 'owner_user_id', 'conversation_id')},
         scan_operation='migration.conversation.sync.head.scan',
+        verify_document=verify_head,
         cursor_label='sync-heads:',
         identity_of_row=lambda row: row,
         point_key=lambda row: (_text(row['conversation_id']), _nonneg_int(row['owner_user_id'])),

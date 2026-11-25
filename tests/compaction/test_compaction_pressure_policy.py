@@ -76,7 +76,8 @@ def test_snapshot_only_reduction_preserves_the_cached_dialogue_prefix(harness):
     assert task['_lastPressureL1']['mode'] == 'snapshots'
     assert task['_lastPressureL1']['rewriteFromIndex'] == superseded_index
     assert notices[0]['intended_rewrite_index'] == superseded_index
-    # Every tool result is still the exact cached byte sequence.
+    # The human request and every tool result are still the exact cached bytes.
+    assert messages[1] == original[1]
     assert [m for m in messages if m.get('role') == 'tool'] == [
         m for m in original if m.get('role') == 'tool']
     assert 'OLD RULES' not in str(messages)

@@ -1,12 +1,12 @@
 """One bounded L1 candidate before L2, sharing its target and cache economics.
 
-Normal L1 never edits a warm prefix. Under pressure this owner evaluates the
-cheapest sufficient break first: retiring superseded managed snapshots is a
-late edit, so the dialogue prefix stays byte-identical; only if that cannot
-reach the target does it rewrite cold tool results (an early break). Adoption
-requires resolving the target and repaying the suffix the break invalidates,
-or safety requires the space. A rejected candidate changes no
-messages/events/cache state. No LLM, durable reads, or new cache.
+Normal L1 never edits a warm prefix. Under pressure this owner tries a
+non-tool reduction first: retiring superseded managed snapshots preserves
+every tool result and avoids rewriting cold execution evidence; only if that
+cannot reach the target does it rewrite cold tool results. Adoption requires
+resolving the target and repaying the suffix the break invalidates, or safety
+requires the space. A rejected candidate changes no messages/events/cache
+state. No LLM, durable reads, or new cache.
 """
 
 from copy import deepcopy
@@ -176,11 +176,14 @@ def try_pressure_l1(messages, task, *, target_tokens, total_tokens,
         if task is not None:
             task.pop('_autoCompactRetryAfterTokens', None)
             task.pop('_autoCompactRetryWitness', None)
+        stable_prefix = _estimate_total_tokens(messages[:first_change])
         evidence = dict(round=int(round_num or 0), mandatory=bool(mandatory),
                         beforeTokens=int(total_tokens),
                         candidateTokens=int(after),
                         targetTokens=int(target_tokens), accepted=True,
-                        mode=mode, rewriteFromIndex=int(first_change))
+                        mode=mode, rewriteFromIndex=int(first_change),
+                        stablePrefixTokens=int(stable_prefix),
+                        rewriteTokens=int(max(0, after - stable_prefix)))
         if payback is not None and payback != float('inf'):
             evidence['paybackRounds'] = payback
         if task is not None:
@@ -191,10 +194,11 @@ def try_pressure_l1(messages, task, *, target_tokens, total_tokens,
         except Exception as exc:
             logger.debug('[PressureL1] audit unavailable: %s', exc)
 
-    # Cheapest sufficient break first: retiring superseded managed snapshots
-    # is a late edit, so the cached dialogue prefix survives. Only when that
-    # cannot reach the target do we rewrite cold tool results (an early
-    # break). A rejected candidate leaves the live list untouched.
+    # Non-tool reduction first: retiring superseded managed snapshots keeps
+    # every tool result and can resolve pressure without rewriting cold
+    # execution evidence. Only when it alone cannot reach the target do we
+    # rewrite cold tool results. A rejected candidate leaves the live list
+    # untouched.
     snapshots = compact_context_snapshots(messages)
     snapshots_changed = snapshots != messages
     if snapshots_changed:

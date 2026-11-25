@@ -302,6 +302,12 @@ Success: exactly one line `TOFU_PERSONAL_STORAGE_BACKEND=tofudb`, and no
 set `TOFUDB_TRANSPORT=auto` (default); do not set it to `embedded` unless the
 authority volume is local.
 
+When the default-selection resolver (`docs/STORAGE.md`, "Default selection and
+upgrades") is present, an installation whose `data/tofudb-authority` holds
+content already selects `tofudb` without this line; the explicit line remains
+an owner override and makes the window unambiguous. Before that resolver
+lands, the line is mandatory.
+
 Failure: `cp -p "$BK/env.before" .env`, stay on SQLite.
 
 ---

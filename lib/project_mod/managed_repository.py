@@ -1276,42 +1276,54 @@ def unversioned_paths(checkout, git) -> tuple[str, ...]:
 
 
 @contextmanager
-def excludes_file(paths):
+def excludes_file(paths, patterns=()):
     """Yield a private ignore file holding PATHS as anchored rules, or '' when there are none.
 
     Given to one Git command as ``core.excludesFile``, it keeps Git from
     entering, reading or hashing those paths, as the managed section of
     ``.git/info/exclude`` does, without changing what other checkouts or later
-    commands see.
+    commands see. ``patterns`` are Git ignore rules appended after the anchored
+    paths; a later ``!`` negation therefore re-includes a name an earlier
+    pattern would hide.
     """
-    if not paths:
+    rules = [rule for rule in patterns if rule and '\n' not in rule and '\r' not in rule]
+    if not paths and not rules:
         yield ''
         return
     with tempfile.TemporaryDirectory(prefix='tofu-withheld-') as directory:
         path = os.path.join(directory, 'exclude')
         with open(path, 'wb') as stream:
             stream.write(b''.join(os.fsencode(_anchored_pattern(item)) + b'\n' for item in paths))
+            stream.write(b''.join(os.fsencode(rule) + b'\n' for rule in rules))
         yield path
 
 
-def checkpoint_credential_paths(checkout, git) -> tuple[str, ...]:
-    """Untracked credentials a task checkpoint must withhold before Git reads them.
+# Names ``project_dispatch.scope`` refuses at any depth for every grant; a
+# checkpoint that carried one could never publish.
+CHECKPOINT_CREDENTIAL_PATTERNS = ('.env', '.env.*')
+
+
+def checkpoint_credential_patterns(git) -> tuple[str, ...]:
+    """Ignore rules that keep untracked credentials out of a task staging.
 
     ``project_dispatch.scope`` refuses ``.env``/``.env.*`` for every grant, so a
     task checkpoint that recorded one could never publish. A credential the
-    Worker committed in its own HEAD is content: it stays in the checkpoint for
-    publication to refuse and report. Harness metadata is handled by
+    Worker committed in its own HEAD is content: an anchored ``!`` negation
+    after the name patterns keeps it staged for publication to refuse and
+    report. Committed names come from the HEAD tree, not the working tree, so
+    staging stays one ``add -A`` walk. Harness metadata is handled by
     ``unversioned_paths`` (root ``.tofu*``) and the checkpoint policy (any
-    depth). ``git(args)`` runs Git in CHECKOUT against the staging's own index,
-    like ``unversioned_paths``.
+    depth). ``git(args)`` runs Git against the staging's own index, like
+    ``unversioned_paths``.
     """
     def run(args) -> bytes:
         output = git(args)
         return output if isinstance(output, bytes) else os.fsencode(output)
 
-    untracked = [path for path in _paths(run(['ls-files', '--others', '--exclude-standard', '-z']))
-                 if checkpoint_metadata_path(path) and not checkpoint_harness_path(path)]
-    if not untracked:
-        return ()
-    committed = set(_paths(run(['ls-tree', '-r', '--name-only', '-z', 'HEAD'])))
-    return tuple(_outermost(path for path in untracked if path not in committed))
+    patterns = list(CHECKPOINT_CREDENTIAL_PATTERNS)
+    for path in _paths(run(['ls-tree', '-r', '--name-only', '-z', 'HEAD'])):
+        if checkpoint_metadata_path(path) and not checkpoint_harness_path(path):
+            anchored = _anchored_pattern(path)
+            if anchored:
+                patterns.append('!' + anchored)
+    return tuple(patterns)

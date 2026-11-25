@@ -1244,7 +1244,7 @@ def _alternate_index_tree(workspace: Path, parent: str, index_path: str, *,
     unread and appended to ``withheld``, because Git then holds no copy of them.
     """
     from lib.project_mod.managed_repository import (
-        checkpoint_credential_paths, excludes_file, unversioned_paths)
+        checkpoint_credential_patterns, excludes_file, unversioned_paths)
     env = {'GIT_INDEX_FILE': index_path}
 
     def git(args: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
@@ -1277,9 +1277,10 @@ def _alternate_index_tree(workspace: Path, parent: str, index_path: str, *,
     with measure_task_startup('workspace_index_add'):
         unversioned = unversioned_paths(
             workspace, lambda args: git(args, env=env, binary=True).stdout)
-        unversioned = [*unversioned, *checkpoint_credential_paths(
-            workspace, lambda args: git(args, env=env, binary=True).stdout)]
-        with excludes_file(unversioned) as excludes:
+        patterns = checkpoint_credential_patterns(
+            lambda args: _git(workspace, args, cancel=cancel,
+                              stall_seconds=GIT_STALL_SECONDS).stdout)
+        with excludes_file(unversioned, patterns) as excludes:
             git(['add', '-A', '--', '.'], env=env, excludes_file=excludes)
     if unversioned:
         logger.info('[Integration] staging %s withheld %d untracked path(s) its content '

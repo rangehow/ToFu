@@ -122,7 +122,7 @@
       }
     },
     "OAuthPlanQuota": {
-      "description": "A coding plan's own usage reading; unavailable is explicit and never replaced by an estimate. Per-account meters sit beside the provider summary.",
+      "description": "A coding plan's own usage reading; unavailable is explicit and never replaced by an estimate. Per-account meters sit beside the provider summary. `reason` names why a reading is missing: `not_connected` (no account), `unauthorized`/`entitlement` (the provider refused this key), `account_credential_required` (the vendor exposes quota only to an account-level credential such as an Aliyun AccessKey or the console session), `usage_not_integrated` (no reader for that vendor yet), `network_failed`, `credential_unavailable`, `shape_drift`, or `http_<status>`.",
       "type": "object",
       "additionalProperties": false,
       "required": ["source", "status"],

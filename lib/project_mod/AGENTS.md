@@ -339,15 +339,19 @@ Every staging of a managed repository (`integration_control._alternate_index_tre
 `lanes.capture_working_tree`, `linear_git_checkpoint`) withholds the untracked paths the
 recorded policy never versions (`unversioned_paths`, a private `core.excludesFile` from
 `excludes_file`), unread, and `checkout_reconstructible` keeps a checkout that holds them.
-Harness metadata is not that kind of work: a repository without a manifest withholds its
-root `.tofu*` trees, and `checkout_reconstructible` retires withheld `.tofu*` with the
-checkout (`checkpoint_harness_path`) because the FileHistory undo store is rebuildable
-local state, while any other withheld path (a credential, policy-skipped data) still keeps
-the checkout as its only copy. Staging withholds untracked `.env`/`.env.*` through the
-same private excludes file; a credential the Worker committed stays staged for the
-publication fence to refuse. Never add a size or count cutoff to staging or record those
-paths in the manifest. Decision
-"Staging withholds what the content policy never versions" in
+A repository without a manifest withholds its untracked `.tofu*` artifact trees, which the
+publication fence always refuses; a publication-bound task checkpoint also refuses
+`.env`/`.env.*`, while a local linear checkpoint leaves them to the semantic gate. Harness
+metadata is not that kind of work: `checkout_reconstructible` retires withheld `.tofu*`
+with the checkout because the FileHistory undo store is rebuildable local state, while any
+other withheld path (a credential, policy-skipped data) still keeps the checkout as its
+only copy. `checkpoint_harness_path` (`lib/git_checkpoint_policy.py`) is the one classifier
+for that distinction; the duplicate `managed_repository.is_artifact_path` was retired.
+Untracked `.env`/`.env.*` the credential rule excludes never enter `withheld`, so they are
+not preserved either: reclaiming the checkout deletes them, the safer default over leaving
+a credential on disk. A credential the Worker committed stays staged for the publication
+fence to refuse. Never add a size or count cutoff to staging or record those paths in the
+manifest. Decision "Staging withholds what the content policy never versions" in
 `docs/modules/project_integration.md`; verify `test_managed_repository_staging.py` and
 `test_workspace_completion.py`.
 

@@ -1094,10 +1094,12 @@ def checkout_reconstructible(root: Path, workspace: Path, captured: str) -> bool
     with tempfile.TemporaryDirectory(prefix='tofu-reclaim-index-') as directory:
         current = ic._alternate_index_tree(workspace, captured, str(Path(directory) / 'index'),
                                            withheld=withheld)
-    # Harness metadata (``.tofu*``) is Tofu's own rebuildable local state, not
-    # the Worker's uncaptured source: staging withholds it from every
-    # repository, and the owner decision retires it with the checkout. Any
-    # other withheld path is the only copy Git holds, so it keeps the checkout.
+    # Tofu's own artifact trees (``.tofu*``) are local undo state, not source:
+    # staging withholds them from every repository, and the owner decision
+    # retires them with the checkout even though staging no longer puts them in
+    # the checkpoint. Any other withheld path is the only copy Git holds, so it
+    # keeps the checkout. ``checkpoint_harness_path`` is the one policy
+    # classifier; the duplicate ``is_artifact_path`` is retired.
     from lib.git_checkpoint_policy import checkpoint_harness_path
     return (not [path for path in withheld if not checkpoint_harness_path(path)]
             and current == ic._rev(root, captured + '^{tree}'))

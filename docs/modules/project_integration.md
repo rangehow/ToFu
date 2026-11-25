@@ -302,7 +302,13 @@ keeps a checkout that holds it: retirement, recycling and the removal of
 discarded local checkouts never delete it, and a local checkout's withheld data
 is as durable as its volume. Data that must outlive a checkout belongs in a
 shared folder. The linear capture-consistency check ignores the same paths.
-Repositories without a Tofu manifest stage exactly as before. Alternatives
+A repository without a Tofu manifest has no recorded content policy, but its
+untracked `.tofu*` artifact trees are withheld too: the publication fence
+(`project_dispatch.scope`) refuses every `.tofu*` segment, so a checkpoint that
+captured one could never publish. A publication-bound task checkpoint (its
+workspace carries `_projectDispatchAdmission`) additionally refuses `.env` and
+`.env.*`, which that fence never publishes; a local linear checkpoint still
+leaves them to the semantic gate (`semantic_gate_paths`). Alternatives
 rejected: a size or file-count cutoff in staging is a new knob (AGENTS.md
 principle 5) and would disagree with the policy preparation applies; recording
 newly found paths in the manifest's shared set would make the canonical folder
@@ -311,6 +317,41 @@ delete them as ignored files, and would take repository admission inside
 captures that may already hold it; exclude pathspecs on the command line fail at
 the argument limit, and `--pathspec-from-file` or `GIT_CONFIG_COUNT` need Git
 2.25 or 2.31 while the system fallback can be 2.11. Specification:
+`tests/project_mod/test_managed_repository_staging.py`.
+
+**Checkpoint collection agrees with the publication fence (2026-11-25).**
+Problem: `unversioned_paths` answered `()` for a repository without
+`.git/tofu-managed.json`, so nothing was withheld. The harness still writes its
+own metadata into a Worker checkout (`.tofu/file-history/...` on the first file
+write), the checkpoint recorded it, and publication's write-scope fence refuses
+those names (`lib/project_dispatch/scope.py`). The first file-tool write made the
+checkpoint permanently unpublishable; already pinned checkpoints were stuck as
+accepted but unlandable.
+Decision: every task staging withholds the untracked names
+`git_checkpoint_policy.checkpoint_metadata_path` identifies before `add -A`.
+Staging already withholds a repository's root `.tofu*` trees
+(`unversioned_paths`); `managed_repository.checkpoint_credential_paths`
+additionally withholds untracked `.env` and `.env.*` at any depth, because the
+fence never publishes them. A credential the Worker committed in its own HEAD is
+content: it stays in the checkpoint and publication still refuses it at
+`project_publication_write_scope_exceeded`, so an explicit credential commit is
+reported to the Coordinator instead of silently disappearing. `.tofu*` is
+harness runtime metadata and is never content: `forbidden_checkpoint_paths`
+refuses it at any depth, and a local linear checkpoint keeps leaving `.env*` to
+`semantic_gate_paths`. The fence itself and `scope._METADATA_PREFIXES` are
+unchanged. Existing pinned checkpoints are immutable and already carry the
+metadata path, so they cannot be published directly, and an assignment's
+publication pin cannot move to a different commit. Recovery is a new assignment:
+the Coordinator records `decision=rework` on the undelivered accept (which stops
+the pin), continues the Worker with a follow-up or
+`delegate_project_work(rework_of=...)`, and the fresh checkout merges the held
+checkpoint; its new `integration_checkpoint` omits `.tofu*` even though that held
+checkpoint tracks it. The Coordinator then accepts and pins the new checkpoint.
+Alternatives rejected: admitting the metadata in publication (drops the fence's
+whole metadata class), withholding committed content too (turns an explicit
+credential write into a silent drop), and refusing the checkpoint at staging
+(wedges the task sooner without producing a publishable checkpoint).
+Specification: `tests/project_mod/test_project_publication.py` and
 `tests/project_mod/test_managed_repository_staging.py`.
 
 ## Task-owned canonical delivery

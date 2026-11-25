@@ -546,14 +546,17 @@ pub(crate) fn execute(
     request.validate()?;
     match request.operation.as_str() {
         "swarm.session.save" => {
-            if request.payload.contains_key("save_mode") {
-                lifecycle::session_save_exact(database, tx, request)
-            } else {
-                let swarm_key = required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
-                if lifecycle::key_has_lifecycle(database, tx, swarm_key)? {
-                    return Err(conflict("swarm key requires exact save mode"));
+            match request.payload.get("save_mode").and_then(Value::as_str) {
+                None => {
+                    let swarm_key = required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
+                    if lifecycle::key_has_lifecycle(database, tx, swarm_key)? {
+                        return Err(conflict("swarm key requires exact save mode"));
+                    }
+                    session_save(database, tx, request)
                 }
-                session_save(database, tx, request)
+                Some("admit") => lifecycle::admit(database, tx, request),
+                Some("continue_rebind") => lifecycle::rebind_continue(database, tx, request),
+                Some(_) => lifecycle::session_save_exact(database, tx, request),
             }
         }
         "swarm.session.terminate" => {

@@ -421,6 +421,343 @@ pub(super) fn delete_exact(
     bounded_response(&json!({"deleted":exact, "mailboxes_changed":mailboxes_changed}))
 }
 
+/// Restart causes that make an interrupted predecessor resumable
+/// (`lib/swarm/restart_recovery._RESTART_REASONS`).
+const RESTART_REASONS: &[&str] = &[
+    "server_restart", "server_shutdown", "process_restart", "process_killed",
+    "manual_restart", "boot_recovery",
+];
+
+fn caller_parent(payload: &Map<String, Value>) -> io::Result<Value> {
+    Ok(json!({
+        "turn_id": required_text(payload, "turn_id", 128)?,
+        "attempt_id": required_text(payload, "attempt_id", 128)?,
+        "task_id": required_text(payload, "caller_task_id", 4096)?,
+    }))
+}
+
+fn status_allowed(status: Option<&str>, allow_completed: bool) -> bool {
+    match status {
+        Some("pending") | Some("running") => true,
+        Some("completed") => allow_completed,
+        _ => false,
+    }
+}
+
+/// Mirror `_swarm_admission._continue_authority`: the caller must be the current
+/// accepted Continue/checkpoint_resume attempt on the main lane head, with a
+/// live, uncancelled worker job in the same scope. Returns `_resumeSource`.
+fn continue_authority(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    ident: &Value,
+    parent: &Value,
+    allow_completed: bool,
+) -> io::Result<Value> {
+    let owner = ident["owner_id"].as_u64().unwrap_or(0);
+    let conv = ident["conversation_id"].as_str().unwrap_or("");
+    let turn_id = parent["turn_id"].as_str().unwrap_or("");
+    let attempt_id = parent["attempt_id"].as_str().unwrap_or("");
+    let task_id = parent["task_id"].as_str().unwrap_or("");
+    let turn = crate::turn::swarm_read_turn_document(database, tx, conv, turn_id)?;
+    let attempt = crate::turn::swarm_read_attempt_document(database, tx, attempt_id)?;
+    let (Some(turn), Some(attempt)) = (turn, attempt) else {
+        return Err(conflict("swarm Continue is not the current accepted attempt"));
+    };
+    let not_current = || conflict("swarm Continue is not the current accepted attempt");
+    if turn.get("currentAttemptId").and_then(Value::as_str) != Some(attempt_id)
+        || turn.get("laneId").and_then(Value::as_str) != Some("main")
+        || attempt.get("turnId").and_then(Value::as_str) != Some(turn_id)
+        || attempt.get("conversationId").and_then(Value::as_str) != Some(conv)
+        || attempt.get("taskId").and_then(Value::as_str) != Some(task_id)
+        || !status_allowed(turn.get("status").and_then(Value::as_str), allow_completed)
+        || !status_allowed(attempt.get("status").and_then(Value::as_str), allow_completed)
+        || !matches!(attempt.get("operation").and_then(Value::as_str),
+                     Some("continue") | Some("checkpoint_resume"))
+    {
+        return Err(not_current());
+    }
+    let job = crate::worker_job::get(database, tx, task_id, owner)?
+        .map(|raw| serde_json::from_slice::<Value>(&raw))
+        .transpose()
+        .map_err(|_| invalid_data("swarm Continue worker job is malformed"))?;
+    if task_id.starts_with("conversation-attempt:") && job.is_none() {
+        return Err(conflict("swarm Continue worker job is cancelled or unavailable"));
+    }
+    if let Some(job) = &job {
+        let cancelled = job.get("cancelRequestedAtMs").and_then(Value::as_u64).unwrap_or(0) != 0;
+        let terminal = matches!(job.get("status").and_then(Value::as_str),
+                                Some("completed") | Some("failed") | Some("cancelled"));
+        if job.get("tenantId") != ident.get("tenant_id") || cancelled || terminal {
+            return Err(conflict("swarm Continue worker job is cancelled or unavailable"));
+        }
+    }
+    let config = attempt.get("config").and_then(Value::as_object)
+        .ok_or_else(|| not_current())?;
+    let project = config.get("canonicalProjectPath").and_then(Value::as_str)
+        .or_else(|| config.get("projectPath").and_then(Value::as_str))
+        .unwrap_or("");
+    if config.get("_turnPrincipalTenantId").and_then(Value::as_str).unwrap_or("")
+        != ident["tenant_id"].as_str().unwrap_or("")
+        || normalize_project_path(project) != ident["project_path"].as_str().unwrap_or("")
+    {
+        return Err(conflict("swarm Continue scope changed"));
+    }
+    if attempt.get("status").and_then(Value::as_str) != Some("completed") {
+        let head = crate::turn::read_lane_state(database, tx, conv, "main")?
+            .map(|lane| lane.head).unwrap_or(0);
+        if head > turn.get("ordinal").and_then(Value::as_u64).unwrap_or(0) {
+            return Err(conflict("swarm Continue Turn is not the current main head"));
+        }
+    }
+    Ok(config.get("_resumeSource").cloned().unwrap_or(Value::Null))
+}
+
+/// Exact `swarm.session.save` save_mode=admit. Mirrors `_swarm_admission.admit`.
+pub(super) fn admit(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    request: &Request,
+) -> io::Result<Option<Vec<u8>>> {
+    let p = &request.payload;
+    let ident = identity(p)?;
+    let caller = required_text(p, "caller_task_id", 4096)?;
+    let stage = p.get("stage").and_then(Value::as_str).unwrap_or("");
+    let continuing = p.get("continue_binding") == Some(&json!(true));
+    if !matches!(stage, "restore" | "enqueue" | "worker_start")
+        || (stage == "restore" && !continuing)
+    {
+        return Err(invalid_input("invalid Swarm admission stage"));
+    }
+    let turn_id = p.get("turn_id").and_then(Value::as_str);
+    let attempt_id = p.get("attempt_id").and_then(Value::as_str);
+    let owner = ident["owner_id"].as_u64().unwrap_or(0);
+    let conv = ident["conversation_id"].as_str().unwrap_or("");
+    let parent = if continuing { Some(caller_parent(p)?) } else { None };
+    if continuing {
+        continue_authority(database, tx, &ident, parent.as_ref().unwrap(), stage == "worker_start")?;
+    } else if turn_id.is_some() || attempt_id.is_some() || caller.starts_with("conversation-attempt:") {
+        let turn_id = required_text(p, "turn_id", 128)?;
+        let attempt_id = required_text(p, "attempt_id", 128)?;
+        let turn = crate::turn::swarm_read_turn_document(database, tx, conv, turn_id)?;
+        let attempt = crate::turn::swarm_read_attempt_document(database, tx, attempt_id)?;
+        let ok = match (turn, attempt) {
+            (Some(turn), Some(attempt)) => {
+                turn.get("currentAttemptId").and_then(Value::as_str) == Some(attempt_id)
+                    && attempt.get("turnId").and_then(Value::as_str) == Some(turn_id)
+                    && attempt.get("conversationId").and_then(Value::as_str) == Some(conv)
+                    && attempt.get("taskId").and_then(Value::as_str) == Some(caller)
+                    && status_allowed(turn.get("status").and_then(Value::as_str), stage == "worker_start")
+                    && status_allowed(attempt.get("status").and_then(Value::as_str), stage == "worker_start")
+            }
+            _ => false,
+        };
+        if !ok {
+            return Err(conflict("swarm caller is not the current accepted attempt"));
+        }
+    }
+    let swarm_key = ident["swarm_key"].as_str().unwrap_or("");
+    let run = ident["run_id"].as_str().unwrap_or("");
+    let header = session_header(database, tx, swarm_key)?;
+    let mut receipt = lifecycle_row(database, tx, run, Some(owner))?;
+    let runnable = header_matches(header.as_ref(), &ident)
+        && header.as_ref().is_some_and(|h| h.state.status == SESSION_RUNNING)
+        && receipt.as_ref().is_some_and(|r| receipt_current(r, &ident));
+    if !runnable {
+        return Err(conflict("swarm run is not current and runnable"));
+    }
+    let receipt = receipt.as_mut().unwrap();
+    let epoch = p.get("checkpoint_writer_epoch").and_then(Value::as_u64).unwrap_or(0);
+    if epoch != receipt.get("checkpoint_writer_epoch").and_then(Value::as_u64).unwrap_or(0) {
+        return Err(conflict("swarm handoff writer epoch changed"));
+    }
+    let has_continue_parent = receipt.get("continue_parent").is_some_and(|v| !v.is_null());
+    if has_continue_parent && (turn_id.is_none() || attempt_id.is_none()) {
+        return Err(conflict("rebound Swarm run requires a current accepted caller"));
+    }
+    if continuing {
+        let parent = parent.as_ref().unwrap();
+        let header_parent = parent_identity(&header.as_ref().unwrap().document.config)?;
+        if receipt.get("continue_parent") != Some(parent) || header_parent != *parent {
+            return Err(conflict("swarm Continue binding is no longer current"));
+        }
+    }
+    if receipt.get("activation_failed").is_some_and(|v| !v.is_null()) {
+        return Err(conflict("swarm Continue activation already failed"));
+    }
+    if continuing && stage == "restore" {
+        if receipt.get("restore_claimed") == Some(&json!(true)) {
+            return Err(conflict("swarm checkpoint restore was already admitted"));
+        }
+        *receipt = receipt_with(receipt, "restore_claimed", json!(true));
+        update_lifecycle(database, tx, receipt)?;
+    } else if continuing && receipt.get("restore_claimed") != Some(&json!(true)) {
+        return Err(conflict("swarm checkpoint restore has not been admitted"));
+    }
+    if has_continue_parent && stage == "worker_start"
+        && receipt.get("worker_admitted") != Some(&json!(true))
+    {
+        *receipt = receipt_with(receipt, "worker_admitted", json!(true));
+        update_lifecycle(database, tx, receipt)?;
+    }
+    bounded_response(&json!({"admitted":true}))
+}
+
+fn parent_binding_eq(a: Option<&Value>, b: &Value) -> bool {
+    a == Some(b)
+}
+
+/// Exact `swarm.session.save` save_mode=continue_rebind. Mirrors
+/// `_swarm_admission.rebind_continue`: bind a settled predecessor's frozen run
+/// without touching child evidence, bumping the writer epoch.
+pub(super) fn rebind_continue(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    request: &Request,
+) -> io::Result<Option<Vec<u8>>> {
+    let p = &request.payload;
+    let ident = identity(p)?;
+    let parent = caller_parent(p)?;
+    let source = continue_authority(database, tx, &ident, &parent, false)?;
+    let swarm_key = ident["swarm_key"].as_str().unwrap_or("");
+    let run = ident["run_id"].as_str().unwrap_or("");
+    let owner = ident["owner_id"].as_u64().unwrap_or(0);
+    let header = session_header(database, tx, swarm_key)?;
+    let receipt = lifecycle_row(database, tx, run, Some(owner))?;
+    let undisposed = header_matches(header.as_ref(), &ident)
+        && receipt.as_ref().is_some_and(|r| receipt_current(r, &ident))
+        && receipt.as_ref().zip(header.as_ref()).is_some_and(|(r, h)| {
+            canonical_bytes(&r["roster"]).ok() == canonical_bytes(&h.document.specs).ok()
+        });
+    if !undisposed {
+        return Err(conflict("swarm Continue requires an undisposed exact run"));
+    }
+    let receipt = receipt.unwrap();
+    let header = header.unwrap();
+    let config = header.document.config.clone();
+    if config.get("native_execution_required").is_some_and(|v| v != &json!(false)) {
+        return Err(conflict("native actor recovery is unsupported by SQL Swarm Continue"));
+    }
+    let bound = parent_identity(&config)?;
+    let replacement = p.get("config").cloned();
+    let expected_revision = p.get("expected_updated_at").and_then(Value::as_u64)
+        .ok_or_else(|| invalid_input("invalid swarm expected_updated_at"))?;
+    let failed = p.get("activation_failed") == Some(&json!(true));
+    let activation_failed = receipt.get("activation_failed").filter(|v| !v.is_null()).cloned();
+    if failed && parent_binding_eq(activation_failed.as_ref(), &parent) {
+        return bounded_response(&json!({"failed_activation_recorded":true}));
+    }
+    let continue_parent = receipt.get("continue_parent").filter(|v| !v.is_null()).cloned();
+    if parent_binding_eq(Some(&bound), &parent) && parent_binding_eq(continue_parent.as_ref(), &parent) {
+        if failed && p.get("unbound_only") != Some(&json!(true))
+            && receipt.get("worker_admitted") != Some(&json!(true))
+        {
+            update_lifecycle(database, tx, &receipt_with(&receipt, "activation_failed", parent.clone()))?;
+            return bounded_response(&json!({"failed_activation_recorded":true}));
+        }
+        let replacement_differs = replacement.as_ref().map(|r| canonical_bytes(r).ok())
+            != Some(canonical_bytes(&config).ok());
+        if failed || parent_binding_eq(activation_failed.as_ref(), &parent)
+            || receipt.get("worker_admitted") == Some(&json!(true))
+            || replacement_differs
+            || header.state.updated_at != expected_revision
+            || header.state.status != SESSION_RUNNING
+        {
+            return Err(conflict("swarm Continue binding is no longer runnable"));
+        }
+        let epoch = receipt.get("checkpoint_writer_epoch").and_then(Value::as_u64).unwrap_or(0);
+        return bounded_response(&json!({"rebound":true, "checkpoint_writer_epoch":epoch}));
+    }
+    let predecessor_binding = activation_failed.clone().unwrap_or_else(|| bound.clone());
+    let expected_continue_parent = continue_parent.clone()
+        .unwrap_or_else(|| receipt.get("parent").cloned().unwrap_or(Value::Null));
+    let source_obj = source.as_object();
+    let predecessor_ok = parent_binding_eq(Some(&bound), &expected_continue_parent)
+        && parent["turn_id"] == predecessor_binding["turn_id"]
+        && parent["attempt_id"] != predecessor_binding["attempt_id"]
+        && source_obj.is_some_and(|s| {
+            s.get("attemptId") == predecessor_binding.get("attempt_id")
+                && s.get("taskId") == predecessor_binding.get("task_id")
+        })
+        && (failed || header.state.updated_at == expected_revision);
+    if !predecessor_ok {
+        return Err(conflict("swarm Continue predecessor or frozen revision changed"));
+    }
+    let predecessor = crate::turn::swarm_read_attempt_document(
+        database, tx, predecessor_binding["attempt_id"].as_str().unwrap_or(""),
+    )?;
+    let status = source_obj.and_then(|s| s.get("status")).and_then(Value::as_str).unwrap_or("");
+    let cause = source_obj.and_then(|s| s.get("cause")).and_then(Value::as_str).unwrap_or("");
+    let unentered = parent_binding_eq(activation_failed.as_ref(), &predecessor_binding)
+        || (parent_binding_eq(continue_parent.as_ref(), &predecessor_binding)
+            && receipt.get("worker_admitted") == Some(&json!(false)));
+    let predecessor_status = predecessor.as_ref().and_then(|a| a.get("status")).and_then(Value::as_str);
+    let resumable = predecessor_status == Some(status)
+        && ((activation_failed.is_none() && status == "interrupted"
+             && RESTART_REASONS.contains(&cause) && header.state.status == SESSION_RUNNING)
+            || (matches!(status, "interrupted" | "cancelled") && cause == "user_abort")
+            || (status == "failed" && !cause.is_empty() && unentered));
+    if predecessor.is_none() || !resumable {
+        return Err(conflict("swarm Continue predecessor is not resumable"));
+    }
+    if failed {
+        update_lifecycle(database, tx, &receipt_with(&receipt, "activation_failed", parent.clone()))?;
+        return bounded_response(&json!({"failed_activation_recorded":true}));
+    }
+    let replacement = replacement.as_ref().and_then(Value::as_object)
+        .ok_or_else(|| conflict("swarm Continue replacement config changed scope"))?;
+    let replacement_value = Value::Object(replacement.clone());
+    let replacement_parent = parent_identity(&replacement_value)?;
+    let replacement_identity = session_identity(
+        swarm_key, run, ident["conversation_id"].as_str().unwrap_or(""), &replacement_value,
+    )?;
+    if replacement_parent != parent || replacement_identity != ident
+        || replacement.get("native_execution_required").is_some_and(|v| v != &json!(false))
+    {
+        return Err(conflict("swarm Continue replacement config changed scope"));
+    }
+    let epoch = receipt.get("checkpoint_writer_epoch").and_then(Value::as_u64).unwrap_or(0) + 1;
+    let mut updated = receipt.clone();
+    for (field, value) in [
+        ("continue_parent", parent.clone()),
+        ("checkpoint_writer_epoch", json!(epoch)),
+        ("continue_source", predecessor_binding.clone()),
+        ("continue_source_failed", json!(status == "failed")),
+        ("activation_failed", Value::Null),
+        ("restore_claimed", json!(false)),
+        ("worker_admitted", json!(false)),
+    ] {
+        updated = receipt_with(&updated, field, value);
+    }
+    update_lifecycle(database, tx, &updated)?;
+    let mut document = header.document.clone();
+    document.config = replacement_value;
+    put_document(
+        database,
+        tx,
+        PutRequest {
+            key: session_document_key(tx, swarm_key)?,
+            namespace: SESSION_LOGICAL_NAMESPACE.to_owned(),
+            logical_key: swarm_key.to_owned(),
+            value_json: Vec::new(),
+            expected_version: None,
+            updated_at_ms: request.now_ms.max(1),
+        },
+        &document,
+        MAX_SWARM_SESSION_DOCUMENT_BYTES,
+    )?;
+    let mut state = header.state.clone();
+    state.status = SESSION_RUNNING.to_owned();
+    state.updated_at = header.state.updated_at + 1;
+    replace_resumable_index(database, tx, swarm_key, Some(&header.state), Some(&state))?;
+    database.entity_put(
+        tx,
+        session_state_key(tx, swarm_key)?,
+        encode(&state, "swarm session state")?,
+    )?;
+    bounded_response(&json!({"rebound":true, "checkpoint_writer_epoch":epoch}))
+}
+
 /// Disposition upgrade priority, identical to SWARM_DISPOSITION_PRIORITY.
 fn disposition_priority(disposition: &str) -> Option<u64> {
     match disposition {

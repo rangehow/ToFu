@@ -361,6 +361,29 @@ def test_whole_project_refuses_root_runtime_trees_and_credentials(repo, authorit
     assert not (root / path).exists()
 
 
+@pytest.mark.parametrize('metadata', ['.tofu/file-history/snapshots.jsonl', '.env.local'])
+def test_harness_metadata_in_an_unmanaged_checkout_never_blocks_publication(repo, authority, metadata):
+    # A repository without tofu-managed.json has no recorded content policy. The
+    # harness still writes its own metadata (file history) and may copy a
+    # credential into the checkout; neither is task content, and publication
+    # refuses those names, so a checkpoint that records them can never land.
+    root, _, _ = repo
+    assert not (root / '.git' / 'tofu-managed.json').exists()
+    work = workspace(repo, authority)
+    (work / 'allowed').mkdir()
+    (work / 'allowed' / 'result.txt').write_text('reviewable result\n')
+    (work / metadata).parent.mkdir(parents=True, exist_ok=True)
+    (work / metadata).write_text('must not publish\n')
+    authority.publish()
+    result = automatic_settle(repo)
+    assert result['state'] == 'delivered', result.get('reason')
+    assert (root / 'allowed/result.txt').read_text() == 'reviewable result\n'
+    assert not (root / metadata).exists()
+    row = state.get_workspace(str(root), 'automatic', user_id=1)
+    recorded = set(git(root, 'ls-tree', '-r', '--name-only', row['checkpoint_sha']).split())
+    assert recorded == {'allowed/result.txt', 'base.txt'}
+
+
 @pytest.mark.parametrize('path', ['allowed/data/x.kt', 'allowed/build/x.page'])
 def test_file_grant_publication_still_refuses_nested_runtime_and_build_names(repo, authority, path):
     root, _, _ = repo

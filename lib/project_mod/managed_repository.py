@@ -80,7 +80,8 @@ import time
 
 from lib.agent_loop.agent_artifacts import ARTIFACT_PREFIX, GITIGNORE_PATTERN
 from lib.git_checkpoint_policy import (
-    FORBIDDEN_CHECKPOINT_PARTS, FORBIDDEN_CHECKPOINT_ROOTS, git_policy_environment,
+    FORBIDDEN_CHECKPOINT_PARTS, FORBIDDEN_CHECKPOINT_ROOTS, checkpoint_harness_path,
+    checkpoint_metadata_path, git_policy_environment,
 )
 from lib.git_runtime import GIT_STALL_SECONDS, git_executable
 from lib.json_store import JsonStoreReadError, locked_path, read_json
@@ -1224,17 +1225,22 @@ def link_shared_paths(canonical_root, workspace) -> list[str]:
 
 
 def unversioned_paths(checkout, git) -> tuple[str, ...]:
-    """Untracked paths in CHECKOUT that its repository's content policy never versions.
+    """Untracked paths in CHECKOUT that no checkpoint may record.
 
-    Preparation applies the policy to the folder at each delegation; data that
-    appears later, above all a worker's outputs in its own checkout, is first
-    seen by staging. Staging withholds these paths, classified exactly as
-    preparation would (``plan_content`` under the recorded policy), so it never
-    reads or hashes them. Nothing is recorded or linked, and the owner's
-    nested-project answer is not applied: a project a worker creates may be its
-    deliverable. ``git(args)`` runs Git in CHECKOUT against the staging's own
-    index and returns its standard output. A repository without a Tofu manifest
-    answers () after one ``rev-parse``.
+    Preparation applies a recorded content policy to the folder at each
+    delegation; data that appears later, above all a worker's outputs in its
+    own checkout, is first seen by staging. Staging withholds these paths,
+    classified exactly as preparation would (``plan_content`` under the policy),
+    so it never reads or hashes them. The harness's own metadata and
+    credentials (``checkpoint_metadata_path``) are withheld in every repository:
+    the publication fence refuses those names, so recording one would make the
+    checkpoint unpublishable, and a repository without ``tofu-managed.json``
+    has no policy that would exclude them. A credential the worker committed
+    itself is content and stays for publication to judge; harness metadata is
+    never content, even when an older checkpoint that tracked it was merged.
+    Nothing is recorded or linked, and the owner's nested-project answer is not
+    applied: a project a worker creates may be its deliverable. ``git(args)`` runs Git in
+    CHECKOUT against the staging's own index and returns its standard output.
     """
     checkout = Path(checkout)
 
@@ -1244,14 +1250,24 @@ def unversioned_paths(checkout, git) -> tuple[str, ...]:
 
     common = Path(os.fsdecode(run(['rev-parse', '--git-common-dir']).strip()))
     manifest = _read_manifest(common if common.is_absolute() else checkout / common)
+    untracked = _paths(run(['ls-files', '--others', '--exclude-standard', '-z']))
+    metadata = [path for path in untracked if checkpoint_metadata_path(path)]
+    harness = [path for path in metadata if checkpoint_harness_path(path)]
+    credentials = [path for path in metadata if not checkpoint_harness_path(path)]
+    if credentials:
+        # A credential the Worker committed is content and stays for publication
+        # to refuse; harness metadata is never content, even from an older
+        # checkpoint a successor merged, so it is dropped either way.
+        committed = set(_paths(run(['ls-tree', '-r', '--name-only', '-z', 'HEAD'])))
+        credentials = [path for path in credentials if path not in committed]
+    metadata = [*harness, *credentials]
     if manifest is None:
-        return ()
+        return tuple(_outermost(metadata))
     recorded = manifest.get('policy')
     policy = (ContentPolicy(recorded['largeFileBytes'], recorded['bulkDirectoryFiles'])
               if recorded else DEFAULT_CONTENT_POLICY)
-    plan = plan_content(checkout, _paths(run(['ls-files', '--others', '--exclude-standard', '-z'])),
-                        _paths(run(['ls-files', '-z'])), policy)
-    return tuple(_outermost([*plan.shared, *plan.skipped]))
+    plan = plan_content(checkout, untracked, _paths(run(['ls-files', '-z'])), policy)
+    return tuple(_outermost([*plan.shared, *plan.skipped, *metadata]))
 
 
 @contextmanager

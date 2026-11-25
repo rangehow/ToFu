@@ -150,3 +150,32 @@ def test_a_repository_tofu_did_not_prepare_keeps_its_own_staging(tmp_path):
                                     str(tmp_path / 'index'))
 
     assert 'asset.bin' in listed(root, tree) and stored(root, data)
+
+
+def test_unmanaged_repository_withholds_metadata_but_keeps_committed_credentials(tmp_path):
+    # Without tofu-managed.json there is no content policy, but harness metadata
+    # and untracked credentials still never enter a checkpoint: publication
+    # refuses those names, so recording them would wedge the checkpoint. Harness
+    # metadata stays out even when committed (an older checkpoint merged by a
+    # successor); a credential the worker committed itself is content and stays
+    # for publication to refuse.
+    root = tmp_path / 'project'
+    write(root / 'README.md', b'readme\n')
+    git(root, 'init', '-q')
+    git(root, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'add', '.')
+    git(root, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'base')
+    base = git(root, 'rev-parse', 'HEAD').strip()
+    write(root / '.tofu/file-history/snapshots.jsonl', b'{"id": "undo"}\n')
+    write(root / '.env.local', b'SECRET=1\n')
+    write(root / 'deploy/.env.example', b'TOKEN=\n')
+    write(root / 'deploy/.env.production', b'TOKEN=committed\n')
+    git(root, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'add', '-f',
+        '.tofu/file-history/snapshots.jsonl', 'deploy/.env.production')
+    git(root, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
+        'commit', '-qm', 'worker')
+
+    tree = ic._alternate_index_tree(root, base, str(tmp_path / 'index'))
+
+    assert listed(root, tree) == {'README.md', 'deploy/.env.production'}
+    assert not stored(root, b'SECRET=1\n')
+    assert not stored(root, b'TOKEN=\n')

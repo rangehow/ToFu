@@ -35,6 +35,18 @@ FORBIDDEN_CHECKPOINT_ROOTS = frozenset({
     'evaluation_results', 'logs', 'output', 'swebench_workdir', 'uploads',
 })
 
+# Repository metadata and credentials no checkpoint may carry. The publication
+# fence refuses these names at any depth (lib.project_dispatch.scope), so staging
+# withholds them before Git reads them in every repository, with or without a
+# recorded content policy. Kept beside the checkpoint contents, not the fence:
+# collection owns the withholding, the fence owns refusal of committed content.
+# ``.tofu*`` is the harness's own runtime metadata and is never content, even if
+# an older checkpoint committed it; ``.env``/``.env.*`` is content when the
+# Worker committed it itself, so publication can report that attempt.
+HARNESS_METADATA_PREFIXES = ('.tofu',)
+CHECKPOINT_METADATA_PARTS = frozenset({'.env'})
+CHECKPOINT_METADATA_PREFIXES = ('.env.',)
+
 PROJECT_GATE_REQUIRED_SUFFIXES = frozenset({
     '.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.rs', '.go',
     '.java', '.kt', '.swift', '.rb', '.php', '.ini', '.cfg', '.env',
@@ -49,6 +61,23 @@ def normalize_checkpoint_path(path: str) -> str:
     while normalized.startswith('./'):
         normalized = normalized[2:]
     return normalized
+
+
+def _named_path(path: str, parts: frozenset, prefixes: tuple[str, ...]) -> bool:
+    return any(name in parts or name.startswith(prefixes)
+               for name in (part.lower() for part in normalize_checkpoint_path(path).split('/')
+                            if part))
+
+
+def checkpoint_harness_path(path: str) -> bool:
+    """Whether PATH is the harness's own metadata, which is never checkpoint content."""
+    return _named_path(path, frozenset(), HARNESS_METADATA_PREFIXES)
+
+
+def checkpoint_metadata_path(path: str) -> bool:
+    """Whether PATH names harness metadata or a credential at any depth."""
+    return (checkpoint_harness_path(path)
+            or _named_path(path, CHECKPOINT_METADATA_PARTS, CHECKPOINT_METADATA_PREFIXES))
 
 
 def forbidden_checkpoint_paths(paths: list[str]) -> list[str]:
@@ -290,6 +319,9 @@ def retire_unrelated_publication_refs(git: GitRunner, head_sha: str) -> dict[str
 
 __all__ = [
     'FORBIDDEN_CHECKPOINT_PARTS', 'FORBIDDEN_CHECKPOINT_ROOTS',
+    'HARNESS_METADATA_PREFIXES',
+    'CHECKPOINT_METADATA_PARTS', 'CHECKPOINT_METADATA_PREFIXES',
+    'checkpoint_harness_path', 'checkpoint_metadata_path',
     'PROJECT_GATE_REQUIRED_SUFFIXES', 'forbidden_checkpoint_paths',
     'normalize_checkpoint_path', 'semantic_gate_paths', 'GatePolicyError',
     'GateCommands', 'git_policy_environment', 'select_gate_commands',

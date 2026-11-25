@@ -7326,6 +7326,10 @@ def _verify_redeem_catalog(
         raise MigrationImportError('billing redeem batch catalog differs')
 
 def _require_source_table_coverage(source: SQLiteMigrationSource) -> None:
+    # A populated live projection head is not an unknown table: report the
+    # precise settle instruction before the generic unmapped-table refusal.
+    from lib.storage_authority_sql.migration.tofudb_migration_projection import require_materialized_turns
+    require_materialized_turns(source)
     from lib.storage_authority_sql.migration.tofudb_migration_coverage import source_table_coverage
 
     coverage = source_table_coverage(source, PLAN)

@@ -23,6 +23,14 @@ def get_connected_clients(*, owner_user_id: str | None):
         'owner_user_id': None if owner_user_id is None else str(owner_user_id)})
 
 
+def has_retained_client(*, owner_user_id):
+    relay = _relay()
+    if relay is None:
+        return _registry.has_retained_client(owner_user_id=str(owner_user_id or ''))
+    return bool(relay.call('retained_client', {
+        'owner_user_id': str(owner_user_id or '')}))
+
+
 def is_extension_connected(client_id, *, owner_user_id):
     relay = _relay()
     if relay is None:

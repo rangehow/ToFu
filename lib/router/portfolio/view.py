@@ -163,7 +163,7 @@ def portfolio_digest(owner: int, *, client=None, since: str | None = None,
     lines = []
     awaiting = [row for row in view['open'] if 'owner_approval' in row['startBlockers']]
     if awaiting:
-        lines.append(f'**{len(awaiting)} opportunity(ies) waiting for your approval:**')
+        lines.append(f'{len(awaiting)} opportunity(ies) waiting for your approval:')
         for row in awaiting:
             opportunity = row['opportunity']
             value = opportunity['value']
@@ -178,7 +178,7 @@ def portfolio_digest(owner: int, *, client=None, since: str | None = None,
     negative = [value for value in closed if value['state'] == 'negative']
     started = [value for value in view['running'] if value['initiative']['startedAt'] >= cutoff]
     if started:
-        lines.append('**Initiatives started:**')
+        lines.append('Initiatives started:')
         for value in started:
             promise = value['initiative']['promise']
             lines.append(f'- {value["title"]} ({value["projectPath"]})')
@@ -187,7 +187,7 @@ def portfolio_digest(owner: int, *, client=None, since: str | None = None,
             lines.append(f'  Why: {_why(value)}')
             lines.append(f'  Cost so far: {_cost(usage(owner, value), value)}')
     if delivered or negative:
-        lines.append('**Value delivered:**')
+        lines.append('Value delivered:')
         for value in delivered:
             promise = value['initiative']['promise']
             lines.append(f'- {value["title"]}: measured {value["outcome"]["amount"]:g} {promise["unit"]} '
@@ -197,7 +197,7 @@ def portfolio_digest(owner: int, *, client=None, since: str | None = None,
     deferred = [row for row in view['open'] if row['deferral'] is not None
                 and row['deferral']['observedAt'] >= cutoff]
     if deferred:
-        lines.append('**Authorized but not started (measured):**')
+        lines.append('Authorized but not started (measured):')
         for row in deferred:
             deferral = row['deferral']
             retry = f'; the provider named {_at(deferral["retryAt"])}' if deferral['retryAt'] else ''

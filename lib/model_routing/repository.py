@@ -78,6 +78,7 @@ class RepositoryPort(Protocol):
         migration_receipt: Mapping[str, Any] | None = None,
         cancel_event=None,
         account_mutation=False,
+        tier_mutation=False,
     ) -> StoredAuthority: ...
 
     def put_secret(
@@ -201,6 +202,7 @@ class ModelRoutingRepository:
         migration_receipt: Mapping[str, Any] | None = None,
         cancel_event=None,
         account_mutation=False,
+        tier_mutation=False,
     ) -> StoredAuthority:
         if isinstance(expected_revision, bool) or expected_revision < 0:
             raise ModelRoutingError("expected_revision must be non-negative")
@@ -209,7 +211,9 @@ class ModelRoutingRepository:
             raise ModelRoutingError("model-routing aggregate changed concurrently", kind="model_routing_revision_conflict")
         from .registration import prepare_registration_document
         from .subscription_accounts import retain_private_accounts
+        from lib.oauth.subscription_tiers import retain_private_tiers
         document = retain_private_accounts(document, current.document, account_mutation=account_mutation)
+        document = retain_private_tiers(document, current.document, tier_mutation=tier_mutation)
         admitted = prepare_registration_document(document, previous=current.document)
         normalized = normalize_document(admitted, revision=expected_revision + 1)
         command_id = (
@@ -433,6 +437,7 @@ class InMemoryModelRoutingRepository:
         migration_receipt: Mapping[str, Any] | None = None,
         cancel_event=None,
         account_mutation=False,
+        tier_mutation=False,
     ) -> StoredAuthority:
         with self._lock:
             current = self._authorities.get(boundary)
@@ -444,8 +449,10 @@ class InMemoryModelRoutingRepository:
                 )
             from .registration import prepare_registration_document
             from .subscription_accounts import retain_private_accounts
+            from lib.oauth.subscription_tiers import retain_private_tiers
             previous = current.document if current else empty_document()
             document = retain_private_accounts(document, previous, account_mutation=account_mutation)
+            document = retain_private_tiers(document, previous, tier_mutation=tier_mutation)
             admitted = prepare_registration_document(document, previous=previous)
             normalized = normalize_document(admitted, revision=expected_revision + 1)
             row = StoredAuthority(

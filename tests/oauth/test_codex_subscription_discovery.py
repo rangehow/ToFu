@@ -293,6 +293,10 @@ def test_settings_status_refreshes_all_subscription_catalogs():
         events.append(('status',))
         return {'authenticated': True}
 
+    def refresh_plans(boundary):
+        events.append(('plan-supply', boundary.owner_user_id))
+        return {}
+
     app = Quart(__name__)
     app.register_blueprint(oauth_route.api_v1_oauth_bp)
 
@@ -305,6 +309,8 @@ def test_settings_status_refreshes_all_subscription_catalogs():
 
     with mock.patch('lib.provider.subscription_catalog.refresh_subscription_catalogs',
                     side_effect=refresh) as catalog_refresh, \
+         mock.patch('lib.oauth.plan_accounts.refresh_plan_supplies',
+                    side_effect=refresh_plans) as plan_supply, \
          mock.patch.object(oauth_route, '_reconcile_oauth_throttled', return_value=None), \
          mock.patch.object(oauth_route, '_with_egress_state', side_effect=lambda status, *_: status), \
          mock.patch.object(oauth_route, '_with_quota_state', side_effect=lambda status, *_: status), \
@@ -321,6 +327,7 @@ def test_settings_status_refreshes_all_subscription_catalogs():
 
         asyncio.run(go())
 
-    assert events[:2] == [('refresh', 1), ('status',)]
+    assert events[:3] == [('refresh', 1), ('plan-supply', 1), ('status',)]
     assert catalog_refresh.call_count == 1
+    assert plan_supply.call_count == 1
     assert events[-2:] == [('kimi-request',), ('status',)]

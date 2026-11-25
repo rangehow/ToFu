@@ -23,6 +23,8 @@ function copy(key: AccountCopyKey, params?: AccountTextParams): string {
   if (key === 'usageWindow') return t('settings.oauthAccountsUsageWindow', {from: params?.from ?? '', to: params?.to ?? ''});
   if (key === 'expires') return t('settings.subscriptionAccountExpires', {time: params?.time ?? ''});
   if (key === 'resetsAt') return t('settings.oauthQuotaResetsAt', {time: params?.time ?? ''});
+  if (key === 'accountDetails') return t('settings.subscriptionAccountDetails', {n: params?.n ?? 0, tokens: params?.tokenText ?? '0', used: params?.used ?? 0});
+  if (key === 'accountDetailsNoQuota') return t('settings.subscriptionAccountDetailsNoQuota', {n: params?.n ?? 0, tokens: params?.tokenText ?? '0'});
   if (key === 'keyLabel') return t('settings.subscriptionAccountKeyLabel');
   if (key === 'keyHint') return t('settings.subscriptionAccountKeyHint');
   if (key === 'keyPlaceholder') return t('settings.subscriptionAccountKeyPlaceholder');

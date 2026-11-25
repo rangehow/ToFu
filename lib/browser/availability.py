@@ -1,12 +1,42 @@
 """Owner-scoped browser capability evidence for registry, context and search.
 
-Entry points: browser_extension_availability and browser_search_availability.
-The live bridge client registry owns connection truth; these read-only
-projections grant no tool execution authority and retain no client identities.
+Entry points: browser_capability_available (tool visibility),
+browser_extension_availability (live route health) and
+browser_search_availability. The live bridge client registry owns connection
+truth; these read-only projections grant no tool execution authority and
+retain no client identities.
+
+Visibility and routing are deliberately separate. A tool family appears in the
+next Turn's surface while the registry still retains a device
+(``lib.browser.queue._registry.CLIENT_RETENTION_S``); whether a command can be
+placed right now is the registry's 15 s route window, read through
+``get_connected_clients``. Coupling visibility to the route window made one
+missed poll add/remove the whole family and re-billed the prompt prefix after
+the tools region (a cache miss with no capability change).
 """
 from __future__ import annotations
 
 from collections.abc import Iterable
+
+
+def browser_capability_available(owner_user_id: int) -> bool:
+    """Whether this owner's browser family belongs on a Turn's tool surface.
+
+    Uses the registry's retention boundary, never its route window: a device
+    that missed one poll keeps the family visible, and every call still
+    resolves a live route (failing with the existing typed error if none).
+    """
+    if owner_user_id <= 0:
+        return False
+    from lib.browser.queue import has_retained_client
+
+    try:
+        return bool(has_retained_client(owner_user_id=str(owner_user_id)))
+    except Exception as exc:
+        from lib.log import get_logger
+        get_logger(__name__).warning(
+            'Browser capability probe failed (%s)', type(exc).__name__)
+        return False
 
 
 def browser_extension_availability(owner_user_id: int) -> dict:

@@ -1,5 +1,6 @@
 """Public v4 subscription usage projection: local record, owner-scoped."""
 import asyncio
+import copy
 from types import SimpleNamespace
 
 import pytest
@@ -50,6 +51,12 @@ def test_usage_reports_unavailable_when_the_record_cannot_be_read(monkeypatch, f
     from lib.oauth import account_usage
 
     app, oauth_accounts = _app(monkeypatch)
+    monkeypatch.setattr('lib.pricing.get_pricing_data', lambda: {
+        'usdRates': {'CNY': 7.0}, 'exchangeRateSource': 'api',
+        'exchangeRateUpdated': 123})
+    monkeypatch.setattr(oauth_accounts, '_service', lambda: SimpleNamespace(
+        repository=SimpleNamespace(),
+        directory=lambda boundary: {'subscriptions': []}))
 
     def refuse(*args, **kwargs):
         raise (StorageError('database_unavailable', 'Storage sidecar is unavailable', True)
@@ -67,7 +74,11 @@ def test_usage_reports_unavailable_when_the_record_cannot_be_read(monkeypatch, f
         assert resp.status_code == 200
         assert (await resp.get_json())['data'] == {
             'source': 'local_record', 'status': 'unavailable',
-            'planQuotas': {}}
+            'planQuotas': {},
+            'subscriptionPricing': {
+                'exchangeRate': {'usdToCny': 7.0, 'source': 'api',
+                                 'updatedAt': 123},
+                'providers': {}, 'revision': 0}}
 
     asyncio.run(exercise())
 
@@ -77,6 +88,24 @@ def test_usage_projects_logins_and_configured_plans(monkeypatch):
     from lib.provider import provider_template_recipes
 
     app, oauth_accounts = _app(monkeypatch)
+    monkeypatch.setattr('lib.pricing.get_pricing_data', lambda: {
+        'usdRates': {'CNY': 7.0}, 'exchangeRateSource': 'api',
+        'exchangeRateUpdated': 123})
+    directory = {'subscriptions': [
+        {'provider': 'glm-coding-plan', 'name': 'GLM Coding Plan',
+         'brand': 'generic', 'method': 'plan_key', 'multi_account': True,
+         'connected': True, 'account_count': 2, 'ready_account_count': 2,
+         'default_account_id': None, 'model_count': 0,
+         'key_console_url': '', 'terms_url': ''},
+        {'provider': 'bailian_coding_plan', 'name': 'Bailian Coding Plan',
+         'brand': 'qwen', 'method': 'plan_key', 'multi_account': True,
+         'connected': True, 'account_count': 1, 'ready_account_count': 1,
+         'default_account_id': None, 'model_count': 0,
+         'key_console_url': '', 'terms_url': ''},
+    ]}
+    monkeypatch.setattr(oauth_accounts, '_service', lambda: SimpleNamespace(
+        repository=SimpleNamespace(),
+        directory=lambda boundary: directory))
     monkeypatch.setattr(oauth_accounts, 'ModelRoutingRepository', lambda: SimpleNamespace(
         get=lambda boundary: SimpleNamespace(document={'providers': [
             {'provider_id': 'glm-coding-plan'}, {'provider_id': 'ordinary-api-key'}]})))
@@ -93,12 +122,13 @@ def test_usage_projects_logins_and_configured_plans(monkeypatch):
                'plans': {'glm-coding-plan': {'requests': 1, 'tokens': 15, 'costUsd': 0.1,
                                              'pricedRequests': 1, 'firstUsedAtMs': 1, 'lastUsedAtMs': 1,
                                              'days': {}}},
-               'window': {'fromMs': 1, 'toMs': 2}, 'conversationsScanned': 1, 'truncated': False}
+               'window': {'fromMs': 1, 'toMs': 2}, 'conversationsScanned': 1,
+               'truncated': False, 'planQuotas': {}}
 
     def fake_load(owner_user_id, *, plan_provider_ids=(), **kwargs):
         captured['owner'] = owner_user_id
         captured['plans'] = list(plan_provider_ids)
-        return summary
+        return copy.deepcopy(summary)
 
     monkeypatch.setattr(account_usage, 'load_subscription_usage', fake_load)
 
@@ -106,10 +136,150 @@ def test_usage_projects_logins_and_configured_plans(monkeypatch):
         client = app.test_client()
         resp = await client.get('/api/v4/oauth/usage')
         assert resp.status_code == 200
-        assert (await resp.get_json())['data'] == summary
+        data = (await resp.get_json())['data']
+        pricing = data.pop('subscriptionPricing')
+        assert data == summary
+        assert pricing['exchangeRate'] == {
+            'usdToCny': 7.0, 'source': 'api', 'updatedAt': 123}
+        assert pricing['providers']['glm-coding-plan'] == {
+            'status': 'unknown', 'tiers': [],
+            'missing': 'not_published', 'accountCount': 2}
+        bailian = pricing['providers']['bailian_coding_plan']
+        assert bailian['status'] == 'known'
+        assert bailian['selectionSource'] == 'published'
+        assert bailian['selected']['name'] == 'Pro'
+        assert bailian['selected']['amount'] == 200.0
+        assert bailian['selected']['amountUsd'] == 28.571429
+        assert bailian['accountCount'] == 1
+        assert bailian['monthlyPriceUsd'] == 28.571429
 
     asyncio.run(exercise())
     assert captured == {'owner': 31, 'plans': ['glm-coding-plan']}
+
+
+def test_usage_ranks_an_owner_selected_tier_and_keeps_the_revision(monkeypatch):
+    from lib.oauth import account_usage
+
+    app, oauth_accounts = _app(monkeypatch)
+    monkeypatch.setattr('lib.pricing.get_pricing_data', lambda: {
+        'usdRates': {'CNY': 7.0}, 'exchangeRateSource': 'api',
+        'exchangeRateUpdated': 123})
+    directory = {'revision': 9, 'tierSelections': {'opencode_go': 'Go Plus'},
+                 'subscriptions': [
+                     {'provider': 'opencode_go', 'account_count': 2,
+                      'connected': True, 'selectedTier': 'Go Plus'}]}
+    monkeypatch.setattr(oauth_accounts, '_service', lambda: SimpleNamespace(
+        repository=SimpleNamespace(), directory=lambda boundary: directory))
+    monkeypatch.setattr(account_usage, 'load_subscription_usage',
+                        lambda *args, **kwargs: {'source': 'local_record'})
+    monkeypatch.setattr(oauth_accounts, '_plan_provider_ids', lambda boundary: [])
+
+    async def exercise():
+        client = app.test_client()
+        resp = await client.get('/api/v4/oauth/usage')
+        assert resp.status_code == 200
+        pricing = (await resp.get_json())['data']['subscriptionPricing']
+        assert pricing['revision'] == 9
+        row = pricing['providers']['opencode_go']
+        assert row['status'] == 'known'
+        assert row['selectionSource'] == 'owner'
+        assert row['selected']['name'] == 'Go Plus'
+        assert row['accountCount'] == 2
+        assert row['monthlyPriceUsd'] == 80.0
+
+    asyncio.run(exercise())
+
+
+def test_usage_keeps_an_explicitly_cleared_tier_unranked(monkeypatch):
+    from lib.oauth import account_usage
+
+    app, oauth_accounts = _app(monkeypatch)
+    monkeypatch.setattr('lib.pricing.get_pricing_data', lambda: {
+        'usdRates': {'CNY': 7.0}, 'exchangeRateSource': 'api',
+        'exchangeRateUpdated': 123})
+    directory = {'revision': 4, 'tierSelections': {'opencode_go': None},
+                 'subscriptions': [
+                     {'provider': 'opencode_go', 'account_count': 1,
+                      'connected': True, 'selectedTier': None}]}
+    monkeypatch.setattr(oauth_accounts, '_service', lambda: SimpleNamespace(
+        repository=SimpleNamespace(), directory=lambda boundary: directory))
+    monkeypatch.setattr(account_usage, 'load_subscription_usage',
+                        lambda *args, **kwargs: {'source': 'local_record'})
+    monkeypatch.setattr(oauth_accounts, '_plan_provider_ids', lambda boundary: [])
+
+    async def exercise():
+        client = app.test_client()
+        resp = await client.get('/api/v4/oauth/usage')
+        assert resp.status_code == 200
+        row = (await resp.get_json())['data']['subscriptionPricing']['providers']['opencode_go']
+        assert row['status'] == 'unknown'
+        assert row['missing'] == 'tier_cleared'
+        assert 'monthlyPriceUsd' not in row
+
+    asyncio.run(exercise())
+
+
+def test_tier_commands_record_the_owner_choice_and_its_clear(monkeypatch):
+    app, oauth_accounts = _app(monkeypatch)
+    calls = []
+
+    class Service:
+        repository = SimpleNamespace()
+
+        def select_tier(self, boundary, provider, tier, revision):
+            calls.append(('select', boundary.owner_user_id, provider, tier, revision))
+            return revision + 1
+
+        def clear_tier(self, boundary, provider, revision):
+            calls.append(('clear', boundary.owner_user_id, provider, revision))
+            return revision + 1
+
+        def directory(self, boundary):
+            return {'revision': 0, 'subscriptions': []}
+
+    monkeypatch.setattr(oauth_accounts, '_service', lambda: Service())
+
+    async def exercise():
+        client = app.test_client()
+        resp = await client.post('/api/v4/oauth/accounts/commands', json={
+            'action': 'select_tier', 'provider': 'codex', 'tier': 'Pro 200',
+            'expected_revision': 3})
+        assert resp.status_code == 200
+        assert (await resp.get_json())['data'] == {'revision': 4}
+        resp = await client.post('/api/v4/oauth/accounts/commands', json={
+            'action': 'clear_tier', 'provider': 'codex', 'expected_revision': 4})
+        assert resp.status_code == 200
+        assert (await resp.get_json())['data'] == {'revision': 5}
+
+    asyncio.run(exercise())
+    assert calls == [
+        ('select', 31, 'codex', 'Pro 200', 3),
+        ('clear', 31, 'codex', 4),
+    ]
+
+
+def test_an_unknown_tier_is_a_bad_request(monkeypatch):
+    from lib.model_routing.domain import ModelRoutingError
+
+    app, oauth_accounts = _app(monkeypatch)
+
+    class Service:
+        repository = SimpleNamespace()
+
+        def select_tier(self, boundary, provider, tier, revision):
+            raise ModelRoutingError('Unknown subscription tier',
+                                    kind='subscription_tier_invalid')
+
+    monkeypatch.setattr(oauth_accounts, '_service', lambda: Service())
+
+    async def exercise():
+        client = app.test_client()
+        resp = await client.post('/api/v4/oauth/accounts/commands', json={
+            'action': 'select_tier', 'provider': 'codex', 'tier': 'Nope',
+            'expected_revision': 3})
+        assert resp.status_code == 400
+
+    asyncio.run(exercise())
 
 
 def test_usage_includes_a_connected_plans_provider_meters(monkeypatch):
@@ -120,7 +290,9 @@ def test_usage_includes_a_connected_plans_provider_meters(monkeypatch):
     monkeypatch.setattr(oauth_accounts, '_plan_provider_ids',
                         lambda boundary: ['opencode_go'])
     monkeypatch.setattr(oauth_accounts, '_service',
-                        lambda: SimpleNamespace(repository='owner-repository'))
+                        lambda: SimpleNamespace(
+                            repository='owner-repository',
+                            directory=lambda boundary: {'subscriptions': []}))
     monkeypatch.setattr(
         account_usage, 'load_subscription_usage',
         lambda *args, **kwargs: {'source': 'local_record'})
@@ -151,7 +323,9 @@ def test_plan_provider_failure_never_hides_the_local_record(monkeypatch):
     monkeypatch.setattr(oauth_accounts, '_plan_provider_ids',
                         lambda boundary: ['opencode_go'])
     monkeypatch.setattr(oauth_accounts, '_service',
-                        lambda: SimpleNamespace(repository='owner-repository'))
+                        lambda: SimpleNamespace(
+                            repository='owner-repository',
+                            directory=lambda boundary: {'subscriptions': []}))
     local = {'source': 'local_record',
              'plans': {'opencode_go': {'requests': 3, 'tokens': 9,
                                        'costUsd': 0.2, 'pricedRequests': 3,

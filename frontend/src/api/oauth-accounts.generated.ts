@@ -15,6 +15,8 @@ export type alias = string;
 
 export type apiKey = string;
 
+export type tier = string;
+
 export type accountStatus = "authorized" | "needs_reauth" | "disabled";
 
 export type flowStatus = "pending" | "exchanging" | "authorized" | "error";
@@ -78,11 +80,13 @@ export type subscription = {
   model_count: number;
   key_console_url: string;
   terms_url: string;
+  selectedTier?: string | null;
 };
 
 export type directory = {
   revision: revision;
   subscriptions: Array<subscription>;
+  tierSelections?: Record<string, tier | null>;
 };
 
 export type flow = {
@@ -134,6 +138,15 @@ export type OAuthAccountCommand = {
   action: "default" | "remove" | "admit_supply";
   provider: provider;
   account_id: accountId;
+  expected_revision: revision;
+} | {
+  action: "select_tier";
+  provider: provider;
+  tier: tier;
+  expected_revision: revision;
+} | {
+  action: "clear_tier";
+  provider: provider;
   expected_revision: revision;
 } | {
   action: "complete";

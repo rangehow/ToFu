@@ -112,6 +112,17 @@ A plugin spec is still loaded once, process-global. What changes is **whether
    `assemble_tool_list` skips any `source='plugin'` spec whose `plugin_name`
    isn't allowed. Built-ins are **never** gated.
 
+**Cache-stable load order.** `importlib.metadata` entry-point enumeration
+follows installation/metadata order, which is not a contract and differs
+between hosts. Plugin specs append to the same ordered list the provider tool
+array is projected from (`lib/tools/registry/_spec.py`), so loading in that
+order would give identical conversation history a different cached prefix
+after a restart. `discover_plugin_specs` therefore orders entry points by
+`(name, value)` before loading; within one plugin, its own registration order
+is preserved. Never sort the final tool array to compensate: the built-in
+order is the A/B-validated canonical layout. Verify with
+`tests/tools/test_plugin_registration_order.py`.
+
 ```python
 def plugin_allowed(self, plugin_name: str) -> bool:
     if self.enabled_plugins is None:     # gate fully open (single-tenant)

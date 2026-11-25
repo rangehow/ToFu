@@ -131,8 +131,11 @@ class SubscriptionAccounts:
 
     def directory(self, boundary):
         """One read of every subscription's connection and account summary."""
+        from lib.oauth.subscription_tiers import tier_selections
+
         current = self.repository.get(boundary)
         accounts = current.document.get(ACCOUNT_FIELD, ())
+        selections = tier_selections(current.document)
         subscriptions = []
         for spec in subscription_specs():
             namespace = account_provider_for_subscription(spec.provider_id)
@@ -180,8 +183,10 @@ class SubscriptionAccounts:
                 'model_count': model_count,
                 'key_console_url': spec.key_console_url,
                 'terms_url': spec.terms_url,
+                'selectedTier': selections.get(spec.provider_id),
             })
-        return {'revision': current.revision, 'subscriptions': subscriptions}
+        return {'revision': current.revision, 'subscriptions': subscriptions,
+                'tierSelections': selections}
 
     # ── OAuth account flows ────────────────────────────────────────────
 
@@ -253,10 +258,25 @@ class SubscriptionAccounts:
                     self.repository, boundary, provider, existing) == subject:
                 raise ModelRoutingError('Subscription account already linked',
                                         kind='subscription_account_exists')
-        plan_accounts.verify_plan_key(provider, key)
+        listing = plan_accounts.verify_plan_key(provider, key)
+        probed_models = [row for row in listing.get('models') or ()
+                         if isinstance(row, dict)]
+        if not probed_models:
+            raise _key_rejected()
+        plan_accounts.record_plan_catalog(
+            boundary, provider, probed_models, str(listing.get('url') or ''))
         document = copy.deepcopy(current.document)
         if plan_accounts.plan_access(document, provider) is None:
-            plan_accounts.merge_plan_provider(document, provider)
+            # The plan's own listing decides membership; the authored template
+            # only supplies capability facts for these wire ids.
+            plan_accounts.merge_plan_provider(
+                document, provider, probed_models=probed_models)
+        else:
+            # An access installed earlier (a cold-start template install, or
+            # another key) converges to this key's listing. Same membership
+            # rule, and owner supply is never touched.
+            plan_accounts.reconcile_plan_supply(
+                document, provider, probed_models)
         credential_id = plan_accounts.new_credential_id()
         staged = self.repository.put_secret(boundary, plan_accounts.secret_payload(key))
         try:
@@ -318,7 +338,13 @@ class SubscriptionAccounts:
                     self.repository, boundary, provider, existing) == subject:
                 raise ModelRoutingError('Subscription account already linked',
                                         kind='subscription_account_exists')
-        plan_accounts.verify_plan_key(provider, key)
+        listing = plan_accounts.verify_plan_key(provider, key)
+        probed_models = [row for row in listing.get('models') or ()
+                         if isinstance(row, dict)]
+        if not probed_models:
+            raise _key_rejected()
+        plan_accounts.record_plan_catalog(
+            boundary, provider, probed_models, str(listing.get('url') or ''))
         row = next((item for item in rows if item['account_id'] == account_id), None)
         if row is None:
             row = {
@@ -332,6 +358,7 @@ class SubscriptionAccounts:
         if alias is not None:
             row['alias'] = _alias(alias)
         document = copy.deepcopy(current.document)
+        plan_accounts.reconcile_plan_supply(document, provider, probed_models)
         document_credential = next(
             item for item in document['credentials']
             if item['credential_id'] == credential['credential_id'])
@@ -351,6 +378,48 @@ class SubscriptionAccounts:
             except Exception:
                 pass
             raise
+        return committed.revision
+
+    # ── Subscription tier selection ────────────────────────────────────
+
+    def select_tier(self, boundary, provider, tier, expected_revision):
+        """Record the owner's purchased official tier for one subscription."""
+        from lib.oauth import subscription_tiers
+
+        subscription_tiers.validate_tier(provider, tier)
+        current = self.repository.get(boundary)
+        if current.revision != expected_revision:
+            raise ModelRoutingError(
+                'Subscription tier selections changed',
+                kind='model_routing_revision_conflict')
+        selections = subscription_tiers.tier_selections(current.document)
+        if selections.get(provider) == tier:
+            return current.revision
+        selections[provider] = tier
+        committed = self.repository.compare_and_swap(
+            boundary,
+            {**current.document, subscription_tiers.TIER_FIELD: selections},
+            expected_revision=expected_revision, tier_mutation=True)
+        return committed.revision
+
+    def clear_tier(self, boundary, provider, expected_revision):
+        """Forget the owner's tier; an explicit clear stays unranked."""
+        from lib.oauth import subscription_tiers
+
+        subscription_tiers.selectable_tiers(provider)
+        current = self.repository.get(boundary)
+        if current.revision != expected_revision:
+            raise ModelRoutingError(
+                'Subscription tier selections changed',
+                kind='model_routing_revision_conflict')
+        selections = subscription_tiers.tier_selections(current.document)
+        if selections.get(provider, 'absent') is None:
+            return current.revision
+        selections[provider] = None
+        committed = self.repository.compare_and_swap(
+            boundary,
+            {**current.document, subscription_tiers.TIER_FIELD: selections},
+            expected_revision=expected_revision, tier_mutation=True)
         return committed.revision
 
     # ── Shared account commands ────────────────────────────────────────
@@ -431,11 +500,16 @@ class SubscriptionAccounts:
         from lib.oauth.subscriptions import account_provider_for_subscription
 
         namespace = account_provider_for_subscription(provider)
-        if provider != 'codex' or ACCOUNT_FIELD not in authority.document:
+        if provider != 'codex':
             return None
-        row = next((row for row in authority.document[ACCOUNT_FIELD]
-                    if row['provider'] == namespace and row['is_default']
-                    and row.get('method') != 'api_key'), None)
+        rows = [row for row in authority.document.get(ACCOUNT_FIELD, ())
+                if row['provider'] == namespace and row.get('method') != 'api_key']
+        # Plan-key account rows are a different subscription and do not make
+        # Codex supply scoped; without Codex OAuth rows the legacy token path
+        # still owns the binding.
+        if not rows:
+            return None
+        row = next((row for row in rows if row['is_default']), None)
         if row is None:
             raise _missing()
         return AccountBinding(authority.boundary, provider, row['account_id'], row['secret_reference'])

@@ -80,7 +80,8 @@ import time
 
 from lib.agent_loop.agent_artifacts import ARTIFACT_PREFIX, GITIGNORE_PATTERN
 from lib.git_checkpoint_policy import (
-    FORBIDDEN_CHECKPOINT_PARTS, FORBIDDEN_CHECKPOINT_ROOTS, git_policy_environment,
+    FORBIDDEN_CHECKPOINT_PARTS, FORBIDDEN_CHECKPOINT_ROOTS, checkpoint_harness_path,
+    checkpoint_metadata_path, git_policy_environment,
 )
 from lib.git_runtime import GIT_STALL_SECONDS, git_executable
 from lib.json_store import JsonStoreReadError, locked_path, read_json
@@ -367,6 +368,11 @@ def _runtime_patterns() -> list[str]:
     patterns += ['*.pyc', '*.pyo', '/.venv']
     patterns += ['/' + name for name in sorted(FORBIDDEN_CHECKPOINT_ROOTS)]
     return patterns
+
+
+def is_artifact_path(path: str) -> bool:
+    """Whether any segment is Tofu's own artifact tree or a '.tofu*' sibling."""
+    return any(part.startswith(ARTIFACT_PREFIX) for part in str(path).split('/'))
 
 
 def _runtime_path(path: str) -> bool:
@@ -1234,7 +1240,9 @@ def unversioned_paths(checkout, git) -> tuple[str, ...]:
     nested-project answer is not applied: a project a worker creates may be its
     deliverable. ``git(args)`` runs Git in CHECKOUT against the staging's own
     index and returns its standard output. A repository without a Tofu manifest
-    answers () after one ``rev-parse``.
+    answers its root Tofu artifact paths (``.tofu*``), which publication would
+    refuse, from the directory listing after one ``rev-parse``; no second
+    working-tree walk is added.
     """
     checkout = Path(checkout)
 
@@ -1245,29 +1253,77 @@ def unversioned_paths(checkout, git) -> tuple[str, ...]:
     common = Path(os.fsdecode(run(['rev-parse', '--git-common-dir']).strip()))
     manifest = _read_manifest(common if common.is_absolute() else checkout / common)
     if manifest is None:
-        return ()
+        # A user repository records no content policy, but Tofu's own artifact
+        # trees are still never source: publication refuses every '.tofu*'
+        # segment, so staging one would make the checkpoint unpublishable. The
+        # directory root, not the file, is what staging must exclude: a private
+        # core.excludesFile is weaker than a nested .gitignore, and
+        # .tofu/file-history/.gitignore deliberately re-includes itself.
+        # Artifacts live at the checkout root (file_history's store is
+        # <root>/.tofu), so listing the root costs no working-tree walk; a
+        # nested '.tofu*' is still refused by the checkpoint policy.
+        try:
+            return tuple(sorted(name for name in os.listdir(checkout)
+                                if name.startswith(ARTIFACT_PREFIX)))
+        except OSError:
+            return ()
+    untracked = _paths(run(['ls-files', '--others', '--exclude-standard', '-z']))
     recorded = manifest.get('policy')
     policy = (ContentPolicy(recorded['largeFileBytes'], recorded['bulkDirectoryFiles'])
               if recorded else DEFAULT_CONTENT_POLICY)
-    plan = plan_content(checkout, _paths(run(['ls-files', '--others', '--exclude-standard', '-z'])),
-                        _paths(run(['ls-files', '-z'])), policy)
+    plan = plan_content(checkout, untracked, _paths(run(['ls-files', '-z'])), policy)
     return tuple(_outermost([*plan.shared, *plan.skipped]))
 
 
 @contextmanager
-def excludes_file(paths):
+def excludes_file(paths, patterns=()):
     """Yield a private ignore file holding PATHS as anchored rules, or '' when there are none.
 
     Given to one Git command as ``core.excludesFile``, it keeps Git from
     entering, reading or hashing those paths, as the managed section of
     ``.git/info/exclude`` does, without changing what other checkouts or later
-    commands see.
+    commands see. ``patterns`` are Git ignore rules appended after the anchored
+    paths; a later ``!`` negation therefore re-includes a name an earlier
+    pattern would hide.
     """
-    if not paths:
+    rules = [rule for rule in patterns if rule and '\n' not in rule and '\r' not in rule]
+    if not paths and not rules:
         yield ''
         return
     with tempfile.TemporaryDirectory(prefix='tofu-withheld-') as directory:
         path = os.path.join(directory, 'exclude')
         with open(path, 'wb') as stream:
             stream.write(b''.join(os.fsencode(_anchored_pattern(item)) + b'\n' for item in paths))
+            stream.write(b''.join(os.fsencode(rule) + b'\n' for rule in rules))
         yield path
+
+
+# Names ``project_dispatch.scope`` refuses at any depth for every grant; a
+# checkpoint that carried one could never publish.
+CHECKPOINT_CREDENTIAL_PATTERNS = ('.env', '.env.*')
+
+
+def checkpoint_credential_patterns(git) -> tuple[str, ...]:
+    """Ignore rules that keep untracked credentials out of a task staging.
+
+    ``project_dispatch.scope`` refuses ``.env``/``.env.*`` for every grant, so a
+    task checkpoint that recorded one could never publish. A credential the
+    Worker committed in its own HEAD is content: an anchored ``!`` negation
+    after the name patterns keeps it staged for publication to refuse and
+    report. Committed names come from the HEAD tree, not the working tree, so
+    staging stays one ``add -A`` walk. Harness metadata is handled by
+    ``unversioned_paths`` (root ``.tofu*``) and the checkpoint policy (any
+    depth). ``git(args)`` runs Git against the staging's own index, like
+    ``unversioned_paths``.
+    """
+    def run(args) -> bytes:
+        output = git(args)
+        return output if isinstance(output, bytes) else os.fsencode(output)
+
+    patterns = list(CHECKPOINT_CREDENTIAL_PATTERNS)
+    for path in _paths(run(['ls-tree', '-r', '--name-only', '-z', 'HEAD'])):
+        if checkpoint_metadata_path(path) and not checkpoint_harness_path(path):
+            anchored = _anchored_pattern(path)
+            if anchored:
+                patterns.append('!' + anchored)
+    return tuple(patterns)

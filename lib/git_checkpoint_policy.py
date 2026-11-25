@@ -29,6 +29,17 @@ FORBIDDEN_CHECKPOINT_PARTS = frozenset({
     'node_modules',
 })
 
+# Prefix forms of the same refusal. project_dispatch.scope fences every
+# '.tofu*' segment at any depth for every grant, so a checkpoint that admitted
+# one could never publish.
+FORBIDDEN_CHECKPOINT_PREFIXES = ('.tofu',)
+# Credential names project_dispatch.scope also refuses for every grant. A
+# publication-bound task checkpoint refuses them so it can never mint an
+# unpublishable tree; a local linear checkpoint leaves them to
+# semantic_gate_paths, which requires a project gate for any '.env*' change.
+PUBLICATION_CREDENTIAL_PARTS = frozenset({'.env'})
+PUBLICATION_CREDENTIAL_PREFIXES = ('.env.',)
+
 # Root-owned runtime/reconstructible trees. A nested source package stays legal.
 FORBIDDEN_CHECKPOINT_ROOTS = frozenset({
     '.eval-runs', 'abtest_workdir', 'data', 'eval-runs',
@@ -51,16 +62,29 @@ def normalize_checkpoint_path(path: str) -> str:
     return normalized
 
 
-def forbidden_checkpoint_paths(paths: list[str]) -> list[str]:
-    """Return generated, dependency, or runtime paths that may not land."""
+def forbidden_checkpoint_paths(paths: list[str], *,
+                               publication_bound: bool = False) -> list[str]:
+    """Return generated, dependency, runtime or credential paths that may not land.
+
+    ``publication_bound`` additionally refuses the credential names the
+    publication fence rejects for every grant, so a task checkpoint destined for
+    publication cannot carry a path that could never land.
+    """
     refused: list[str] = []
     for raw in paths:
         normalized = normalize_checkpoint_path(raw)
         parts = tuple(part for part in normalized.split('/') if part)
+        def metadata(part: str) -> bool:
+            name = part.lower()
+            return (name in FORBIDDEN_CHECKPOINT_PARTS
+                    or name.startswith(FORBIDDEN_CHECKPOINT_PREFIXES)
+                    or (publication_bound and (
+                        name in PUBLICATION_CREDENTIAL_PARTS
+                        or name.startswith(PUBLICATION_CREDENTIAL_PREFIXES))))
         if (
             not normalized
             or (parts and parts[0] in FORBIDDEN_CHECKPOINT_ROOTS)
-            or any(part in FORBIDDEN_CHECKPOINT_PARTS for part in parts)
+            or any(metadata(part) for part in parts)
             or normalized.endswith(('.pyc', '.pyo'))
             or normalized.startswith('data/integration/worktrees/')
         ):
@@ -76,6 +100,33 @@ def semantic_gate_paths(paths: list[str]) -> list[str]:
             or Path(normalize_checkpoint_path(path)).name.lower()
             in {'dockerfile', 'makefile', 'gnumakefile'}
             or Path(normalize_checkpoint_path(path)).name.lower().startswith('.env')]
+
+
+# Collection's names for the same refusal set. Staging withholds these names
+# before Git reads them (``managed_repository.checkpoint_credential_paths``);
+# the fence still owns refusal of anything already committed. Aliased, not
+# duplicated: collection and the fence must agree, or a checkpoint could mint a
+# tree that publication would never take.
+HARNESS_METADATA_PREFIXES = FORBIDDEN_CHECKPOINT_PREFIXES
+CHECKPOINT_METADATA_PARTS = PUBLICATION_CREDENTIAL_PARTS
+CHECKPOINT_METADATA_PREFIXES = PUBLICATION_CREDENTIAL_PREFIXES
+
+
+def _named_path(path: str, parts: frozenset, prefixes: tuple[str, ...]) -> bool:
+    return any(name in parts or name.startswith(prefixes)
+               for name in (part.lower() for part in normalize_checkpoint_path(path).split('/')
+                            if part))
+
+
+def checkpoint_harness_path(path: str) -> bool:
+    """Whether PATH is the harness's own metadata, which is never checkpoint content."""
+    return _named_path(path, frozenset(), HARNESS_METADATA_PREFIXES)
+
+
+def checkpoint_metadata_path(path: str) -> bool:
+    """Whether PATH names harness metadata or a credential at any depth."""
+    return (checkpoint_harness_path(path)
+            or _named_path(path, CHECKPOINT_METADATA_PARTS, CHECKPOINT_METADATA_PREFIXES))
 
 
 class GatePolicyError(RuntimeError):
@@ -289,7 +340,9 @@ def retire_unrelated_publication_refs(git: GitRunner, head_sha: str) -> dict[str
 
 
 __all__ = [
-    'FORBIDDEN_CHECKPOINT_PARTS', 'FORBIDDEN_CHECKPOINT_ROOTS',
+    'FORBIDDEN_CHECKPOINT_PARTS', 'FORBIDDEN_CHECKPOINT_PREFIXES',
+    'FORBIDDEN_CHECKPOINT_ROOTS', 'PUBLICATION_CREDENTIAL_PARTS',
+    'PUBLICATION_CREDENTIAL_PREFIXES',
     'PROJECT_GATE_REQUIRED_SUFFIXES', 'forbidden_checkpoint_paths',
     'normalize_checkpoint_path', 'semantic_gate_paths', 'GatePolicyError',
     'GateCommands', 'git_policy_environment', 'select_gate_commands',

@@ -145,7 +145,9 @@ def _provider_response_rows(provider: str, payload) -> list[dict]:
             row['capabilities'] = ['text'] + [
                 'vision' for modality in item['input_modalities'] if modality == 'image']
         row['model_id'] = model_id
-        row['display_name'] = str(item.get('display_name') or item.get('name') or model_id)
+        from lib.model_routing.display_names import resolve_display_name
+        row['display_name'] = resolve_display_name(
+            model_id, item.get('display_name') or item.get('name'))
         if isinstance(item.get('context_window'), int):
             row['context_window'] = item['context_window']
         rows.append(row)
@@ -242,10 +244,17 @@ def _authored_subscription_template(base_url: str) -> dict | None:
 def record_probe_catalog(boundary: OwnerBoundary, base_url: str, rows) -> dict:
     """Persist a probed coding-plan roster as the local cold-start template.
 
+    Only rows that *declare* chat supply are written: a plan listing that
+    stays silent about ``type``/``api``/plan usage leaves every row unknown,
+    and a template built from unknown rows would manufacture chat supply
+    (video, image, audio, decision, free-tier) for every later install. An
+    undeclared listing therefore leaves the authored template in place.
+
     The user-tier provider-template layer is global today. The stored boundary
     keeps the snapshot attributable until the picker grows an owner parameter.
     TODO(enterprise): scope this drop-in by owner when that seam exists.
     """
+    from lib.model_info.catalog_supply import declares_chat_supply
     from lib.provider.provider_template_recipes import (
         ProviderTemplateRecipeError,
         normalize_provider_template,
@@ -254,8 +263,14 @@ def record_probe_catalog(boundary: OwnerBoundary, base_url: str, rows) -> dict:
     authored = _authored_subscription_template(base_url)
     if authored is None:
         return {'ok': False, 'skipped': 'unknown_subscription_template'}
+    declared = [row for row in rows or ()
+                if isinstance(row, dict) and declares_chat_supply(row)]
+    if not declared:
+        logger.info('[SubscriptionCatalog] %s listing declares no chat supply',
+                    authored['key'])
+        return {'ok': False, 'skipped': 'undeclared_listing'}
     try:
-        recipes = _normalize_rows(rows)
+        recipes = _normalize_rows(declared)
         candidate = {
             'recipe_version': authored['recipe_version'],
             'key': authored['key'],

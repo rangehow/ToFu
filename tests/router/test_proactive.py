@@ -433,21 +433,30 @@ def test_digest_assembles_open_decisions_and_skips_when_empty(monkeypatch):
     assert 'blocking' in text.lower() or '⏸' in text
 
 
-def test_digest_faults_name_the_error_and_group_repeats():
+def test_digest_faults_name_kind_subjects_and_group_repeats():
     from lib.router.proactive.digest import _fault_section
+    from lib.router.proactive.digest_messages import error_titles, messages
     signals = [
         {'source': 'turn', 'subject': {'conversationId': 'c1', 'role': 'project_router'},
+         'createdAt': 1000,
          'error': {'kind': 'permission', 'detail': 'API HTTP 401: App ID disabled'}},
         {'source': 'turn', 'subject': {'conversationId': 'c2', 'role': 'worker'},
+         'createdAt': 2000,
          'error': {'kind': 'permission', 'detail': 'API HTTP 401: App ID disabled'}},
         {'source': 'turn', 'subject': {'conversationId': 'c1', 'role': 'project_router'},
+         'createdAt': 3000,
          'error': {'kind': 'internal', 'detail': 'compaction failed at 4.7M tokens'}},
     ]
-    text = _fault_section(signals)
-    assert '**3 open fault(s), 2 group(s):**' in text
-    assert '- turn ×2 (permission, 2 conversation(s)): API HTTP 401: App ID disabled' in text
-    assert '- turn ×1 (internal): compaction failed at 4.7M tokens' in text
-    assert not any(line.endswith('turn: ') for line in text.splitlines())
+    text = _fault_section(signals, messages('en'), error_titles('en'))
+    assert 'Open faults: 3' in text
+    assert 'Request rejected (HTTP 401/403: credential or model permission) · 2×' in text
+    assert 'c1 (Project lead) ×1' in text
+    assert 'c2 (Worker) ×1' in text
+    assert 'first seen' in text
+    # The producer key, kind enum and raw English detail never reach the owner.
+    assert 'turn ×' not in text
+    assert '(permission' not in text
+    assert 'API HTTP 401' not in text
 
 
 def test_fault_signals_iterate_every_open_page():
@@ -481,9 +490,10 @@ def test_digest_counts_every_open_fault_not_only_one_page(monkeypatch):
     monkeypatch.setattr('lib.router.proactive.questions.open_questions', lambda owner, **kw: [])
     monkeypatch.setattr('lib.router.projects.router_projects',
                         lambda owner, args, **kw: {'projects': []})
-    text, counts = assemble_digest(7, client=Store())
-    assert '**41 open fault(s), 1 group(s):**' in text
-    assert '- turn ×41 (permission, 41 conversation(s)): API HTTP 401' in text
+    text, counts = assemble_digest(7, client=Store(), language='en')
+    assert 'Open faults: 41' in text
+    assert '· 41×' in text
+    assert 'c40 (Worker) ×1' in text
     assert counts['faults'] == 41
 
 

@@ -12,6 +12,149 @@ The first-round snapshot contained 279 messages and 240 MCP schemas; schema JSON
 
 A 2026-09-01 trace demonstrated why total input/output alone cannot explain price: adjacent rounds processed 56,412/158 and 57,143/163 tokens, but cache reads were 10,752 (19%) versus 55,680 (97%), so displayed cost differed by 5.95× (¥1.7261 versus ¥0.2899) under the same unit prices. In that trace, 25 of 34 comparable working-set rewrites were followed by another rewrite before their projected task-age payback. Cost policy and UI must therefore retain the uncached/cache-read split and reason about prefix lifetime, not total tokens or total task age.
 
+## Measurement spine: before/after numbers
+
+An optimization is a claim until it has numbers. `scripts/cost_latency_spine.py`
+is the shared measurement for cost, latency and context work: it folds the
+metering Tofu already records into one per-request-category report over any
+local-time window, and compares two windows or two saved runs. It is read-only
+— the storage handle is opened `mode=ro`, log files are opened for reading,
+the only write is `--save` when asked — and it adds no setting, threshold or
+switch. Frozen evidence: [`docs/evidence/cost-latency-spine-20261125/`](evidence/cost-latency-spine-20261125/README.md).
+
+### Where the numbers come from
+
+| category | request = | source |
+|---|---|---|
+| `conversation.turn_initial` | first API round of an assistant Turn | Turn projection `apiRounds[0]` |
+| `agent.tool_round` | a round whose predecessor returned tool calls | same, caused-by-tool classification |
+| `agent.continuation_round` | a later round with no preceding tool call (resume/retry) | same |
+| `translation` | one translation dispatch | `[Translation:timing]` `dispatch_total` + `response_usage` |
+| `title_generation` | one title attempt | `[TitleGen]` line |
+| `compaction` | one summary/compaction model call | `[CompactUsage]`, `[ManualCompact]` |
+| `daily_report` | one daily-report LLM request | `[DailyReport] Calling LLM` |
+
+Turn fields: `prompt_tokens` (input), `cache_read_tokens` (cached),
+`completion_tokens` (output), `stream_elapsed_ms` (per-round latency, set in
+`lib/llm/stream_result.py:265`), and the product's own per-round price snapshot
+`cost.costUsd` (`lib/cost.py:864`, `lib/pricing` USD per 1M tokens). Rounds carry
+`requestTimestampMs`, so a round belongs to the window it was requested in, not
+to the Turn's creation time. The lane split (`chat` / `worker` / `coordinator`)
+comes from the conversation id prefix.
+
+Log fields: `[TitleGen]` (`lib/conversations/title_gen.py:429`) has
+prompt/completion tokens and elapsed; `[CompactUsage]`
+(`lib/tasks_pkg/compaction/_compaction_usage.py:113`) has prompt/completion;
+`[Translation:timing]` (`lib/llm/diagnostic_timing.py:26`) has `output_tokens`
+on `response_usage` and `duration_ms` on `dispatch_total`; the daily report
+(`lib/daily_report/conversations.py:486`) logs the request only.
+
+### Command
+
+```sh
+PYTHONPATH=$PWD .venv/bin/python3 scripts/cost_latency_spine.py \
+  --since '2026-11-24 12:00:00' --until '2026-11-25 22:00:00' \
+  --db data/tofu.db --logs
+```
+
+`--since/--until` are local log time (half-open). `--db` defaults to
+`data/tofu.db` of this checkout — pass the live authority path when running
+from a worktree. `--logs` adds the four non-Turn categories; without it only
+Turn rounds are read. `--json` prints the full document, `--save FILE` freezes
+it. Exit 0 prints the report (coverage gaps included), 2 is invalid usage or an
+unreadable source.
+
+### Baseline (2026-11-24 12:00:00 → 2026-11-25 22:00:00, frozen in `docs/evidence/`)
+
+The window starts at the first retained Turn-native projection
+(2026-11-24 11:27:28 in `storage_conversation_turns`); earlier history exists
+only in rotated logs and has no per-Turn metering. It holds 3,483 metered API
+rounds. Costs are the recorded per-round projection price (USD); latency is the
+round's `stream_elapsed_ms`.
+
+| category | n | input | cached | output | cost USD | p50 ms | p95 ms | cache hit |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `conversation.turn_initial` | 86 | 10,320,318 | 6,725,265 | 198,283 | 2.1997 | 13,848 | 143,422 | 65.2% |
+| `agent.tool_round` | 3,381 | 937,382,479 | 914,860,323 | 3,655,416 | 30.6618 | 12,557 | 56,748 | 97.6% |
+| `agent.continuation_round` | 16 | 4,329,659 | 3,719,552 | 207,658 | 1.0746 | 148,684 | 173,684 | 85.9% |
+| `translation` | 1,127 | unavailable | unavailable | 46,927 (62 rows) | unavailable | 1,720.5 | 19,945.1 | unavailable |
+| `title_generation` | 0 | — | — | — | — | — | — | — |
+| `compaction` | 0 | — | — | — | — | — | — | — |
+| `daily_report` | 5 | unavailable | unavailable | unavailable | unavailable | unavailable | unavailable | unavailable |
+
+Quality gate for the same window: `chat` 23/28 settled Turns completed (82.1%),
+`coordinator` 44/69 (63.8%), `worker` 14/15 (93.3%); provider retries 7/3,381
+tool rounds and 2/86 initial rounds; zero empty-output rounds.
+
+Scope cross-check: `■ DONE` task lines (`lib/tasks_pkg/orchestrator/_completion_observers.py:96`)
+sum to ¥450.950 over 111 priced tasks = $62.286 at the table rate
+`DEFAULT_USD_CNY_RATE` 7.24, while the Turn-projection total is $33.9361. The
+two answer different questions — task DONE lines include translation,
+compaction, title and daily-report dispatch that the per-Turn projection cannot
+attribute — and the report prints both rather than blending them.
+
+### Comparing two windows or two revisions
+
+Same run, two windows:
+
+```sh
+PYTHONPATH=$PWD .venv/bin/python3 scripts/cost_latency_spine.py \
+  --since '2026-11-25 00:00:00' --until '2026-11-25 22:00:00' \
+  --base-since '2026-11-24 12:00:00' --base-until '2026-11-24 23:59:59' \
+  --db data/tofu.db --logs
+```
+
+Across a committed change: save the baseline on the old revision, then compare
+the new run against it (works from any later checkout, no live baseline run):
+
+```sh
+# before the change
+... --save /tmp/spine-before.json
+# after the change
+... --compare-to /tmp/spine-before.json
+```
+
+Output is base → current, absolute delta and percent per metric, plus
+`unavailable` when either side has no evidence, plus the quality-gate block
+(Turn success rate by lane, retry and zero-output ratios by category).
+
+### Quality gate: proving task performance did not regress
+
+The spine reports only metrics that exist, so reuse is mechanical:
+
+1. Freeze a same-window baseline before the change (`--save`).
+2. After the change, `--compare-to` it over the same window and read the three
+   gates in order: **success rate** per lane must not drop, **retry ratio** and
+   **zero-output ratio** per category must not rise, and **output-token
+   p50/p95** must stay inside the category's normal band. A cost or latency
+   win that moves any of them the wrong way is not a win.
+3. Quote the comparison block, not a prose summary; the numbers and their
+   evidence counts are the artifact.
+
+### What is still missing, and what would meter it
+
+These are printed in every report; they are findings, not excuses.
+
+- **Compaction/summary** has no separable per-call usage. The baseline window
+  records 2 `[Compact] Force-compact TRIGGERED` events, so the model work
+  happened, but `[CompactUsage]` (`lib/tasks_pkg/compaction/_compaction_usage.py:113`)
+  emitted no row and `merge_compaction_usage_into_total` (`:119`) folds that
+  usage into the owning Turn total. Meter it by persisting the compaction
+  usage ledger on the Turn projection separately.
+- **Translation** logs `output_tokens` on some `response_usage` phases
+  (62/1,127 in the baseline) and `dispatch_total` latency, but no input tokens
+  and no price. Meter it by adding `prompt_tokens` to the `response_usage`
+  phase in `lib/llm/diagnostic_timing.py` (or recording a per-call price).
+- **Title generation** has prompt/completion tokens and elapsed but no cached
+  count, so its cost is labelled an upper bound (uncached rate). Meter it by
+  logging `usage["cache_read_tokens"]` in `lib/conversations/title_gen.py`.
+- **Daily report** logs the request, not its usage. Meter it in
+  `lib/daily_report/conversations.py`.
+
+A field with no evidence is never written as `0`: it is `null`, listed under
+`unavailable`, and excluded from the cache-hit ratio rather than counted as a
+miss.
+
 ## Policy
 
 ### 1. MCP schema exposure
@@ -179,6 +322,8 @@ Specs: `tests/tasks_pkg/test_coordinator_tool_name_budget.py` covers every Coord
 **Recorded schema tokens are the sent ones (2026-11-18).** **Problem:** prompt admission runs before a route is chosen, so it measures the whole candidate surface. The round record (`apiRounds[].promptAdmission`, the context snapshot) kept that count, so on this route it included the tools the budget hides. The stage-2 lead audit then read the Global Router's Claude schema as 43.0k → 48.1k serving tokens, when the wire carried about half of that. **Decision:** the request's `wire_projection` diagnostic (the final provider `tools`) restates the round record (`record_sent_tool_schema` in `lib/tasks_pkg/manager/_stream.py`, `bind_round_prompt_admission` in `_cache_round_accounting.py`). The schema share converts to serving units at the admission's own serving/local ratio, `totalTokens` stays messages plus schemas, and the pre-route measurement stays as `admittedToolSchemaTokens`/`admittedTotalTokens`. Admission itself remains the pre-route upper bound the ceiling is checked against. **Rejected:** admitting after wire projection (the route depends on admitted size), and a fixed ratio (it differs per model). Measured sent local schema tokens on this route, using the counter `toolSchemaTokens` uses: Global Router 10,388 of 21,783 counted, tofu lead 10,477 of 13,717, Watchdog 3,535 (sent whole). Spec: `tests/tasks_pkg/test_sent_tool_schema_telemetry.py`.
 
 **Shared lead schema text is defined once (2026-11-18).** Before this change, the attachments rules went on the wire three times (send_project_message's description and parameter, plus delegate_project_work and control_conversation, which copied `leadAttachmentReferences`). The owner-delegation trigger rules were restated in six descriptions, three of them stale (they omitted `under_delegation`). Now the full attachments text lives only in send_project_message's `attachments` parameter, and the other two point to it; send_project_message is in both cores and the continuation surface wherever they are. The trigger rules live in the `ownerDelegationAuthority` field docs (`contracts/router_v1.schema.json`). This saves 201 sent local tokens on the Global Router and 401 on a Project Router, with no tool or field removed. Spec: `tests/tasks_pkg/test_lead_schema_single_definitions.py`. The section's decision is unchanged: the direct core stays, and no core tool moves behind `search_tools`.
+
+**A role surface is fixed per conversation, not per Turn checkout (2026-11-25).** **Problem:** `coordinator_scope` derived the role from the Turn's paths (`config['canonicalProjectPath'] or project_path or config['projectPath']`) on every assembly. Workspace binding rewrites `projectPath` to an isolated checkout and adds `canonicalProjectPath`; a Turn config that names only the checkout (a resumed/continued config, or any direct `_assemble_tool_list` caller) looked the binding up at the checkout, missed it, and dropped the whole Coordinator/Router family — the same conversation, model and capabilities producing a different `tools` array and re-billing the prefix after it. **Decision:** resolve the role once at Turn entry from the conversation's own stored project identity (`conversation_project_path`, cached on the task) and pass that decision into the registry builder (`ToolContext.coordinator_scope`, `coordinator_scope_known`); the Turn paths remain only a fallback when the conversation names no project. Dispatch grants keep their existing storage-free validated scope. **Alternatives rejected:** pinning the scope in `cfg` (a replayed config would outlive a revoked binding; a restriction must still take effect next Turn), a reverse conversation→binding index (new storage for a value the conversation settings already own), re-deriving per assembly (the defect), dropping the Turn-path fallback (breaks conversations whose settings carry no project yet). Spec: `tests/router/test_coordinator_role_surface_stability.py` (canonical, checkout-only and checkout+canonical forms of one router conversation assemble one surface; the Turn-path formula loses `route_to_project`).
 
 ### 7. Cache affinity carriers
 
@@ -471,6 +616,46 @@ verify first send, tool delta, Continue and accepted compaction selection
 (`tests/cache/test_search_schema_prefix_golden.py`); they do not establish upstream
 cache reads or billed savings.
 
+## Preset prompt assembly and gateway content filter
+
+**Problem:** the built-in ("preset") static prompt is assembled on the Turn
+path, and the gateway blocked-term filter re-scanned every message's text on
+every request, including history that had not changed. The first request of a
+Turn is the category with the lowest measured cache hit (`turn_initial` 65.2%
+in the frozen 2026-11-24/25 baseline), so repeated local work there is worth
+removing even when it does not move provider tokens.
+
+**Decision:** `compose_context` assembles the static prompt once per Turn
+composition; per-round `append_context_blocks` refreshes add bounded tail
+blocks and never rebuild it
+(`tests/context/test_context_composer.py::test_static_prompt_is_assembled_once_and_not_on_round_append`).
+`build_static_blocks` now builds the merged function-result-clearing section
+once instead of constructing it twice. The gateway filter is a local,
+content-only transform (`lib/llm_sanitize/_gateway.py`), not a model dispatch,
+so it has no input/output token or price row; it is measured in-process.
+Unchanged text reuses the invocation's existing `TextMemo` (current + previous
+round, discarded at Turn exit); new or changed text is still scanned term by
+term, and a span-carrying message bypasses the memo and replays the replacement
+so lineage stays exact. The shipped blocked-term map and ZWSP replacement are
+unchanged.
+
+**Evidence:** `benchmarks/preset_prompt_moderation.py` (deterministic history,
+no storage/provider/model). On the same main revision, whole-history gateway
+filtering at 2.9 MiB fell from 1.925 ms p50 / 1.960 p95 to 0.388 / 0.403 ms,
+and a round appending one new message from 1.926 to 0.389 ms; at 866 KiB it
+fell from 0.575 / 0.578 to 0.090 / 0.098 ms. Static prompt bytes, SHA-256 and
+approximate tokens are identical before and after (2,553 / 4,056 / 573 / 1,829
+approx tokens by request class), and the sanitized bytes of a blocked sample
+hash identically. Because no prefix byte or token changes, this change does not
+alter the spine's `turn_initial` input/cached/hit%: the preset prompt is about
+2.1-3.4% of the 120K-token average initial request and is byte-stable, so the
+remaining first-turn miss must be sought in the variable prefix (project,
+tool surface or history), not in this assembly.
+
+**Specs:** `tests/llm_sanitize/test_gateway_sanitize.py` (round reuse, changed
+text, span replay, stable prompt bytes), `tests/context/test_context_lineage.py`
+(forced-gateway lineage), `tests/meta/test_preset_prompt_moderation_measure.py`.
+
 ## Cache diagnostic ownership
 
 For historical input-minus-cache-read attribution, `scripts/cache_usage_window.py`
@@ -635,6 +820,25 @@ a gateway routing boundary. Specs: `tests/tools/test_tool_registry.py`,
 `tests/context/test_full_prompt_integrity.py`,
 `tests/tasks_pkg/test_prompt_profile_adoption.py`, and the named-tool-choice
 contract in `tests/tasks_pkg/test_unified_tool_gateway.py`.
+
+**Tool-definition canonicalization and uniqueness (2026-11-25).** Problem: one
+tool's semantics could serialize from different producers with different dict
+key order, and a catalog could carry two entries for one provider name; either
+changes bytes inside the cached prompt prefix or pays for an unreachable
+duplicate. Decision and mechanics are owned by
+[tools_execution.md](modules/tools_execution.md) ("Canonical wire
+definitions"); no threshold, budget, setting or env var is added. On the
+375-round metered DeepSeek turn `mwvwdvscmmf8p1`, per-round
+`promptAdmission.toolSchemaTokens` was p50 12,414 against p50 454,005 total
+input (2.73%; p95 5.84%), while the 49-tool built-in catalog is 18,589 tokens
+and the Tool Search wire is 10,204 (47,559 bytes / 10,564 tokens after the
+decoded-result projection). Canonicalization therefore changes no token count;
+it protects the cached prefix and removes duplicate definitions (two copies of
+`spawn_agents`: 13,327 bytes / 2,782 tokens → 6,664 / 1,392). Production
+`CacheRoundRecord` traffic (4,207 rounds) had no duplicate names and 12 wire
+changes (0.29%), so deployed savings are not claimed. Tool results remain the
+volume owner and are re-sent as cached prefix; reducing their absolute tokens
+is a compaction decision (`CONTEXT_BUDGET_POLICY.md`), not a wire-format one.
 
 Request-local switches support single-factor ablation without process-global
 state. Every tool-capable request defers the declared-searchable residual

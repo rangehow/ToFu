@@ -110,8 +110,217 @@
   color: var(--s-ink);
   font-weight: var(--weight-medium);
 }
+/* Subscription-level value comparison above the directory tiles. */
+.oauth-value {
+  margin-block-end: var(--space-4);
+  border: var(--s-border);
+  border-radius: var(--s-radius-lg);
+  background: color-mix(in srgb, var(--s-cream) 26%, var(--s-white));
+  overflow: hidden;
+}
+.oauth-value-head {
+  padding: var(--space-3) var(--space-4);
+  border-block-end: var(--s-border-sm);
+}
+.oauth-value-title {
+  margin: 0;
+  color: var(--s-ink);
+  font-size: var(--font-size-lg);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-title);
+}
+.oauth-value-definition {
+  margin: var(--space-1) 0 0;
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  line-height: var(--leading-title);
+  overflow-wrap: anywhere;
+}
+.oauth-value-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.oauth-value-row {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-block-start: var(--s-border-sm);
+  min-width: 0;
+}
+.oauth-value-row:first-child { border-block-start: 0; }
+.oauth-value-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.oauth-value-rank,
+.oauth-value-unknown,
+.oauth-value-accounts {
+  display: inline-flex;
+  align-items: center;
+  border: var(--s-border-sm);
+  border-radius: var(--s-radius-lg);
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+  white-space: nowrap;
+}
+.oauth-value-rank {
+  background: var(--s-gold);
+  color: var(--s-white);
+  border-color: transparent;
+  font-variant-numeric: tabular-nums;
+}
+.oauth-value-unknown {
+  color: var(--s-muted);
+}
+.oauth-value-accounts {
+  color: var(--s-ink-soft);
+  background: color-mix(in srgb, var(--s-cream) 60%, var(--s-white));
+}
+.oauth-value-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--space-6);
+  height: var(--space-6);
+  border-radius: var(--s-radius);
+  background: color-mix(in srgb, var(--s-cream) 70%, var(--s-white));
+  border: var(--s-border-sm);
+  flex: 0 0 auto;
+}
+.oauth-value-name {
+  min-width: 0;
+  color: var(--s-ink);
+  font-size: var(--font-size-md);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-title);
+  overflow-wrap: anywhere;
+}
+.oauth-value-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+.oauth-value-metric {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.oauth-value-number {
+  color: var(--s-ink);
+  font-size: var(--font-size-xl);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--leading-tight);
+  overflow-wrap: anywhere;
+}
+.oauth-value-label,
+.oauth-value-billing,
+.oauth-value-why,
+.oauth-value-formula,
+.oauth-value-basis,
+.oauth-value-detection,
+.oauth-value-source {
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  line-height: var(--leading-title);
+  overflow-wrap: anywhere;
+}
+.oauth-value-label { color: var(--s-ink-soft); }
+.oauth-value-billing,
+.oauth-value-why,
+.oauth-value-formula,
+.oauth-value-basis,
+.oauth-value-detection,
+.oauth-value-source { margin: 0; }
+.oauth-value-why { color: var(--s-ink); font-weight: var(--weight-medium); }
+.oauth-value-basis,
+.oauth-value-detection { color: var(--s-muted); }
+.oauth-value-source { color: var(--s-muted); font-variant-numeric: tabular-nums; }
+.oauth-value-tier {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.oauth-value-tier-label {
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+}
+.oauth-value-tier-select {
+  min-width: 0;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-2);
+  border: var(--s-border-sm);
+  border-radius: var(--s-radius);
+  background: var(--s-white);
+  color: var(--s-ink);
+  font-size: var(--font-size-sm);
+}
+.oauth-value-tier-select:focus-visible {
+  outline: 2px solid var(--s-gold);
+  outline-offset: var(--space-1);
+}
+.oauth-value-tier-select:disabled { color: var(--s-muted); }
+.oauth-value-tier-clear { flex: 0 0 auto; }
+.oauth-value-group { border-block-start: var(--s-border-sm); }
+.oauth-value-group-title {
+  margin: 0;
+  padding: var(--space-2) var(--space-4) 0;
+  color: var(--s-ink-soft);
+  font-size: var(--font-size-xs);
+  font-weight: var(--weight-semibold);
+  letter-spacing: 0.04em;
+  line-height: var(--leading-title);
+}
+.oauth-value-rate {
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  border-block-start: var(--s-border-sm);
+  color: var(--s-muted);
+  font-size: var(--font-size-xs);
+  line-height: var(--leading-title);
+}
+.oauth-value-rate:empty { display: none; }
+
+/* Account rows stay available as a disclosure under the subscription summary. */
+.oauth-account-details {
+  border: var(--s-border-sm);
+  border-radius: var(--s-radius);
+  background: color-mix(in srgb, var(--s-cream) 20%, var(--s-white));
+}
+.oauth-account-details > summary {
+  cursor: pointer;
+  padding: var(--space-2) var(--space-3);
+  color: var(--s-ink);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-title);
+  overflow-wrap: anywhere;
+}
+.oauth-account-details > summary:focus-visible {
+  outline: 2px solid var(--s-gold);
+  outline-offset: var(--space-1);
+}
+.oauth-account-details .oauth-account-list {
+  margin: 0;
+  border-block-start: var(--s-border-sm);
+}
+
 @media (max-width: 480px) {
   .oauth-usage-stats { gap: var(--space-2); padding: var(--space-2) var(--space-3); }
   .oauth-usage-stat + .oauth-usage-stat { padding-inline-start: var(--space-2); }
   .oauth-usage-value { font-size: var(--font-size-2xl); }
+  .oauth-value-head,
+  .oauth-value-row,
+  .oauth-value-group-title,
+  .oauth-value-rate { padding-inline: var(--space-3); }
+  .oauth-value-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .oauth-value-number { font-size: var(--font-size-lg); }
 }

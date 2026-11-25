@@ -120,7 +120,10 @@ def test_registered_catalog_reaches_wire_with_object_roots(
 
     catalog = list(registered_tools.values())
     wire = sanitize_wire_tools(catalog, model=model)
-    assert len(wire) == len(catalog)
+    # The scoped dispatch copy shares its provider name with the canonical
+    # file tool; one provider name reaches the wire once (first definition).
+    unique_names = {tool['function']['name'] for tool in catalog}
+    assert len(wire) == len(unique_names)
     for tool in wire:
         parameters = tool['function'].get('parameters') or {'type': 'object'}
         name = tool['function']['name']

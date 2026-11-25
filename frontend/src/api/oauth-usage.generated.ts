@@ -40,6 +40,41 @@ export type OAuthPlanAccountQuota = {
   windows?: Array<OAuthPlanQuotaWindow>;
 };
 
+export type OAuthSubscriptionPriceTier = {
+  name: string;
+  amount: number;
+  currency: "USD" | "CNY";
+  period: "month";
+  unit: "plan" | "member";
+  amountUsd?: number;
+  sourceUrl: string;
+  checkedAt: string;
+  note?: string;
+};
+
+export type OAuthSubscriptionPricing = {
+  status: "known" | "ambiguous" | "unknown";
+  tiers: Array<OAuthSubscriptionPriceTier>;
+  selected?: OAuthSubscriptionPriceTier;
+  selectedTier?: string;
+  selectionSource?: "owner" | "provider" | "published";
+  selectionBasis?: string;
+  detectionNote?: string;
+  missing?: "not_published" | "tier_unknown" | "tier_cleared" | "tier_selection_invalid" | "exchange_rate_unavailable" | "account_not_connected";
+  accountCount: number;
+  monthlyPriceUsd?: number;
+};
+
+export type OAuthSubscriptionPricingProjection = {
+  exchangeRate: {
+  usdToCny: number | null;
+  source: string;
+  updatedAt: number;
+};
+  providers: Record<string, OAuthSubscriptionPricing>;
+  revision: number;
+};
+
 export type OAuthPlanQuota = {
   source: "provider_api";
   status: "ok" | "unavailable";
@@ -60,6 +95,7 @@ export type OAuthUsageSummary = {
   toMs: number;
 } | null;
   planQuotas?: Record<string, OAuthPlanQuota>;
+  subscriptionPricing?: OAuthSubscriptionPricingProjection;
   conversationsScanned?: number;
   truncated?: boolean;
 };

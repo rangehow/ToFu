@@ -385,7 +385,8 @@ def test_the_digest_lists_each_start_with_its_reason_cost_and_expected_outcome(w
     assert 'estimated ¥10 model, 0 GPU h, 1 h' in text
     assert seen == [{'conversationId': 'coordinator:' + str(world.tmp / 'alpha'), 'bindingRevision': 1,
                      'inputTurnId': 'input-1'}]
-    assert '**Authorized but not started (measured):**' in text
+    assert 'Authorized but not started (measured):' in text
+    assert '**' not in text
     assert deferred['title'] + ': gpu_queue_full' in text
     # Reported once: a later digest (since this one) repeats neither.
     later = (MORNING + timedelta(hours=1)).isoformat()

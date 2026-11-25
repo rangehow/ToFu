@@ -785,6 +785,16 @@ credential.
 | MiniMax M Plan | `minimax_mplan` | any OpenAI- or Anthropic-compatible tool; interactive personal use |
 | OpenCode Go | `opencode_go` | coding-agent traffic; identify the client and send a stable `x-opencode-session`; traffic is monitored for abuse that degrades other users |
 
+**Provider identity.** Managed OAuth and known plan hosts publish one canonical
+identity through `frontend/src/core/provider-identity.ts`: the Codex OAuth row
+is `Codex subscription` (中文 `Codex 订阅`) even when an older authority row
+still stores the previous `ChatGPT (Codex subscription)` name, and the Alibaba
+Bailian Token Plan family (`token-plan-*.maas.aliyuncs.com`) renders the Bailian
+glyph and localized name instead of the generic fallback. The discovery map in
+`lib/llm_dispatch/discovery/_brand.py` persists the same brand/name on a newly
+probed Provider row; `dashscope.aliyuncs.com` and every other host keep their
+existing detection.
+
 Never make Bailian, Tencent or Ark models the default for background jobs such
 as titles, translation or evaluations. Plan Offerings carry no price tier, so
 the `cheap` pools that auto titles and language correction request skip them.

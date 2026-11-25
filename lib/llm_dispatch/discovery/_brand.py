@@ -19,6 +19,7 @@ logger = get_logger(__name__)
 _DOMAIN_BRAND_MAP = [
     ('api.deepseek.com',            'deepseek',    'DeepSeek'),
     ('dashscope.aliyuncs.com',      'qwen',        'Qwen (DashScope)'),
+    ('maas.aliyuncs.com',           'bailian',     'Alibaba Bailian Token Plan'),
     ('ark.cn-beijing.volces.com',   'doubao',      'Doubao (Volcengine)'),
     ('api.minimax.io',              'minimax',      'MiniMax'),
     ('api.minimaxi.com',            'minimax',      'MiniMax'),

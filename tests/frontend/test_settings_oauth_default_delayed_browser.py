@@ -75,7 +75,7 @@ def test_default_switch_ignores_retired_roster(browser, live_server, monkeypatch
         page.wait_for_function('window.TofuModules && window.TofuModules.version === 3')
         page.locator('[data-tofu-action="openSettings()"]').first.click()
         page.locator('.settings-tab[data-tab="oauth"]').click()
-        tile = page.get_by_role('button', name='ChatGPT', exact=True)
+        tile = page.get_by_role('button', name='Codex subscription', exact=True)
         tile.press('Enter')
         panel = page.locator('#oauthCodexAccounts')
         rows = panel.get_by_role('listitem')

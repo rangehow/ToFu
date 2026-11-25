@@ -76,7 +76,7 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
         overview = page.locator('#oauthSubscriptionOverview')
         detail = page.locator('#oauthSubscriptionDetail')
         back = page.locator('#oauthSubscriptionBack button')
-        chatgpt = overview.get_by_role('button', name='ChatGPT', exact=True)
+        chatgpt = overview.get_by_role('button', name='Codex subscription', exact=True)
         plan = overview.get_by_role('button', name='Bailian Coding Plan', exact=True)
         expect(chatgpt).to_contain_text('13')
         expect(overview.get_by_role('button', name='CatPaw (Credit Hub)')).to_contain_text('51')
@@ -94,7 +94,7 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
         modal.screenshot(path=tmp_path / f'subscriptions-overview-{width}.png')
 
         chatgpt.press('Enter')
-        heading = detail.get_by_role('heading', name='ChatGPT', exact=True)
+        heading = detail.get_by_role('heading', name='Codex subscription', exact=True)
         expect(heading).to_be_focused()
         assert heading.evaluate("node => node.clientHeight <= Math.ceil(parseFloat(getComputedStyle(node).lineHeight))")
         expect(detail.get_by_text('work@example.test')).to_be_visible()

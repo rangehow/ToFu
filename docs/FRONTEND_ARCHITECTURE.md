@@ -1392,6 +1392,14 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   `frontend/src/core/model-brand-detection.ts` and
   `frontend/src/core/model-brand-icons.ts`; model/provider text and natural,
   numeric-aware ordering live in `frontend/src/core/model-display-names.ts`.
+  Provider display identity has one shared resolver,
+  `frontend/src/core/provider-identity.ts`: a managed OAuth kind or a known
+  endpoint host (Codex subscription, Alibaba Bailian Token Plan) publishes the
+  canonical localized label and glyph, so the 服务商 list, chat model picker and
+  subscription sign-in cannot drift per surface; an unrecognized provider keeps
+  its owner-authored name and stored brand. The backend's discovery map,
+  `lib/llm_dispatch/discovery/_brand.py`, remains the creation-time authority
+  for the canonical brand/name persisted on a new Provider row.
   Catalog lookups are injected and remain live, while retained `_detectBrand`,
   `_brandSvg`, and model-sort names are module-private prelude aliases only.
   The finish badge resolves the route snapshot's `actual_model` Creator and
@@ -1542,6 +1550,7 @@ sufficient.
 | Model vendor grouping and group labels | `frontend/src/core/model-group.ts` |
 | Model brand detection | `frontend/src/core/model-brand-detection.ts` |
 | Model brand SVG/color presentation (mono currentColor only — no url(#…) paint-server refs; every template/vendor key must resolve, enforced by `tests/providers/test_provider_template_brand_icons.py`) | `frontend/src/core/model-brand-icons.ts` |
+| Provider display identity (managed OAuth kind/host → canonical i18n label + brand glyph, shared by 服务商, model picker and subscription sign-in) | `frontend/src/core/provider-identity.ts` |
 | Model/provider display names and natural ordering | `frontend/src/core/model-display-names.ts` |
 | Conversation role-avatar snippets | `frontend/src/core/role-avatar-icons.ts` |
 | Alias/family model display projection | `frontend/src/core/model-display-fold.ts` |

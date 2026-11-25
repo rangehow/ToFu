@@ -10,6 +10,80 @@ from tests.visual.test_visual_surfaces import _invoke_action, _wait_ready
 pytestmark = [pytest.mark.visual, pytest.mark.slow]
 
 
+@pytest.mark.parametrize('language,codex_label,bailian_label', [
+    ('en', 'Codex subscription', 'Alibaba Bailian Token Plan'),
+    ('zh', 'Codex 订阅', '阿里百炼 Token Plan'),
+])
+def test_provider_identity_names_and_brands(page, screenshot_dir, language,
+                                            codex_label, bailian_label):
+    """The shared provider identity layer owns the card name and glyph."""
+    from lib.model_routing import normalize_document
+    from tests.model_routing.test_model_routing_contract import _full_document
+    from playwright.sync_api import expect
+
+    page.set_viewport_size({'width': 1280, 'height': 900})
+    # Browser-local preference only; never save shared user configuration.
+    page.evaluate("language => localStorage.setItem('tofu_ui_lang', language)", language)
+    page.reload(wait_until='domcontentloaded')
+    document = _full_document()
+    # oauth_codex keeps the pre-rename stored name: the identity layer, not
+    # the persisted label, must publish the current name.
+    document['providers'] = [
+        {'provider_id': 'oauth_codex', 'name': 'ChatGPT (Codex subscription)',
+         'brand': 'oauth', 'scope': 'public'},
+        {'provider_id': 'bailian_token_plan', 'name': 'Token Plan',
+         'brand': 'generic', 'scope': 'owner'},
+        {'provider_id': 'provider-b', 'name': 'Provider B',
+         'brand': 'opencode', 'scope': 'owner'},
+    ]
+    document['provider_accesses'] = [
+        dict(document['provider_accesses'][0], provider_access_id='access-a',
+             provider_id='oauth_codex', display_name='ChatGPT (Codex subscription)'),
+        dict(document['provider_accesses'][1], provider_access_id='access-b',
+             provider_id='bailian_token_plan'),
+        {'provider_access_id': 'access-c', 'provider_id': 'provider-b',
+         'enabled': True, 'quota_policy': {}},
+    ]
+    document['connections'] = [
+        dict(document['connections'][0], connection_id='connection-a',
+             provider_access_id='access-a', base_url='https://chatgpt.com/backend-api/codex',
+             protocol='openai_responses'),
+        dict(document['connections'][1], connection_id='connection-b',
+             provider_access_id='access-b',
+             base_url='https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+             protocol='openai'),
+        dict(document['connections'][1], connection_id='connection-c',
+             provider_access_id='access-c', base_url='https://c.example/v1',
+             protocol='openai'),
+    ]
+    document = normalize_document(document)
+    page.route('**/api/v4/model-routing', lambda route: route.fulfill(json={
+        'ok': True, 'revision': document['revision'], 'model_routing': document}))
+    page.route('**/probe-cells/status',
+               lambda route: route.fulfill(json={'ok': True, 'status': 'none'}))
+    _wait_ready(page)
+    page.wait_for_function('language => document.documentElement.lang.startsWith(language)',
+                           arg=language)
+    page.add_locator_handler(page.locator('#obCloseX'), lambda locator: locator.click())
+    _invoke_action(page, 'openSettings')
+    _invoke_action(page, 'switchSettingsTab', 'api')
+
+    codex = page.locator('.stg-provider-card-v2[data-provider-id="oauth_codex"]')
+    bailian = page.locator('.stg-provider-card-v2[data-provider-id="bailian_token_plan"]')
+    other = page.locator('.stg-provider-card-v2[data-provider-id="provider-b"]')
+    codex.wait_for(state='visible')
+    expect(codex.locator('.stg-provider-name')).to_have_text(codex_label)
+    expect(bailian.locator('.stg-provider-name')).to_have_text(bailian_label)
+    expect(other.locator('.stg-provider-name')).to_have_text('Provider B')
+    # Distinct registered glyphs: OpenAI, Bailian and the untouched OpenCode
+    # mark; the generic smiley would carry none of these paths.
+    assert 'M9.205 8.658' in codex.locator('.stg-provider-icon').inner_html()
+    assert 'M6.336 8.919' in bailian.locator('.stg-provider-icon').inner_html()
+    assert 'color:#615ced' in bailian.locator('.stg-provider-icon .stg-brand-icon').get_attribute('style')
+    assert 'M18 4.5H6v15h12v-15Z' in other.locator('.stg-provider-icon').inner_html()
+    page.screenshot(path=str(Path(screenshot_dir) / f'provider-identity-{language}.png'))
+
+
 def test_provider_metadata_inherits_context_and_labels_reference_price(page, screenshot_dir):
     from lib.model_routing import normalize_document
     from tests.model_routing.test_model_routing_contract import _full_document

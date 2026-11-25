@@ -910,6 +910,13 @@
      ]
     },
     {
+     "source": "frontend/src/core/provider-identity.ts",
+     "bindings": [
+      "providerIdentityLabel",
+      "resolveProviderIdentity"
+     ]
+    },
+    {
      "source": "frontend/src/features/settings/mcp-commands.ts",
      "bindings": [
       "createMcpCommands"

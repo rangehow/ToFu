@@ -718,7 +718,7 @@ def _codex_tier_models(plan_type: str) -> list:
 _MANAGED_SPECS = {
     'codex': {
         'id': 'oauth_codex',
-        'name': 'ChatGPT (Codex subscription)',
+        'name': 'Codex subscription',
         'base_url': 'https://chatgpt.com/backend-api/codex',
         # The Codex backend speaks ONLY the Responses API — a fact of the
         # backend, not a user setting (: the wire gate in

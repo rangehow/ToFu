@@ -10,6 +10,7 @@ from typing import Optional
 
 from lib.log import get_logger
 from lib.storage import StorageError, get_storage_client
+from lib.storage.deadline_policy import storage_write_deadline
 from lib.storage.retry import decline_storage_wait, storage_wait_owner
 
 from ._context import AuthContext
@@ -31,7 +32,6 @@ def _touch_interval_seconds() -> float:
 
 _TOUCH_INTERVAL_S = _touch_interval_seconds()
 _TOUCH_RETRY_S = min(10.0, _TOUCH_INTERVAL_S)
-_TOUCH_DEADLINE_S = 0.25
 _TOUCH_CACHE_MAX = 2048
 _touch_lock = threading.Lock()
 _touch_due: OrderedDict[str, float] = OrderedDict()
@@ -90,7 +90,12 @@ def _touch_audit_metadata(row: dict, now: float, monotonic_now: float) -> None:
                 },
                 None,
                 priority='maintenance',
-                deadline=_TOUCH_DEADLINE_S,
+                # The audit touch used a private 250 ms constant, so it was
+                # refused whenever one heartbeat COMMIT outlasted it and the
+                # last-used timestamp stopped advancing (2026-11-26). The
+                # shared policy owns this budget: it is the authority's own
+                # observed service time for this operation, not a constant.
+                deadline=storage_write_deadline('credential.touch'),
             )
     except (StorageError, RuntimeError):
         # ``last_used_at`` is audit metadata, never an authority grant.  A

@@ -16,7 +16,7 @@ from typing import Any
 from datetime import datetime, timezone
 import uuid
 
-from lib.storage.errors import StorageError
+from lib.storage.errors import StorageError, http_status_for_storage_error
 from lib.storage.generated_worker_job_contract import WorkerLeaseAuthoritySnapshot
 from lib.storage.startup_control import StartupProgressCallback
 from lib.storage.storage_metric_policy import bounded_storage_metric_sample_capacity
@@ -665,10 +665,24 @@ class _FairWriter:
             self.metrics['completed'] += 1
         else:
             self.metrics['failed'] += 1
-            logger.warning(
-                'SQLite writer job failed (op=%s priority=%s): %s: %.200s',
-                job.operation_name or 'unknown', job.priority,
-                type(error).__name__, error)
+            # A domain verdict — a CAS conflict, a lane fence, a typed protocol
+            # refusal — is the operation doing its job under concurrency; it is
+            # not a writer fault. Reporting it in the WARNING stream beside real
+            # storage faults is what made the 2026-11-26 incident unreadable:
+            # ``record.put`` conflicts and lane fences drowned the acquisition
+            # timeouts. Classify by the shared taxonomy, never by message text.
+            if (isinstance(error, StorageError)
+                    and http_status_for_storage_error(error) < 500):
+                logger.info(
+                    'SQLite writer refused a domain verdict '
+                    '(op=%s priority=%s): %s: %.200s',
+                    job.operation_name or 'unknown', job.priority,
+                    type(error).__name__, error)
+            else:
+                logger.warning(
+                    'SQLite writer job failed (op=%s priority=%s): %s: %.200s',
+                    job.operation_name or 'unknown', job.priority,
+                    type(error).__name__, error)
         job.done.set()
 
     def _resolve_acquisition_timeout(self, job: _WriteJob) -> None:

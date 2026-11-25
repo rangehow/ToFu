@@ -247,16 +247,20 @@ def test_uv_marker_has_backend_field():
 
 
 def test_uv_ripgrep_no_source_build():
-    """The uv path must NOT pip-install ripgrep (needs cargo); it detects the
-    system binary and degrades to the Python fallback otherwise."""
+    """The uv path must NOT pip-install or compile ripgrep (zero-compile);
+    rg/fd come from the pinned release installers in the shared tool step."""
     text = _install_sh()
     fn = text[text.index('_try_uv_install() {'):text.index('\nif [[ "$USE_CONDA" -eq 1 ]]; then')]
     assert 'pip install ripgrep' not in fn and 'cargo' not in fn, \
         'uv path must not build ripgrep from source (cargo) — zero-compile goal'
-    assert 'command -v rg' in fn, 'uv path does not detect a system rg'
-    assert 'command -v fd' in fn or 'command -v fdfind' in fn, \
-        'uv path does not detect a system fd/fdfind'
-    _ok('uv path detects system rg/fd, never builds ripgrep from source')
+    step = text[text.index('Step 8.45: Search + text CLI set'):text.index('Step 8.47')]
+    assert 'BurntSushi/ripgrep/releases/download' in step, \
+        'the shared step does not install ripgrep on the uv path'
+    assert 'sharkdp/fd/releases/download' in step, \
+        'the shared step does not install fd on the uv path'
+    assert 'Required search tool(s) missing' in step, \
+        'missing rg/fd must fail the install, not degrade silently'
+    _ok('uv path provisions rg/fd from pinned releases, never builds from source')
 
 
 def test_server_reexec_respects_uv_backend(tmp_path, monkeypatch):

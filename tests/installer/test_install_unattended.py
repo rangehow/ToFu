@@ -177,9 +177,13 @@ class StorageSupervisor:
         self.record = {'value': True} if op == 'record.put' else None
     def query(self, op, value): return self.record
 ''')
+    # Step 8.45 provisions rg/fd/sd/goawk/mlr into the env's bin. Pre-place the
+    # fixture copies there (like the frontend/engine fixtures above) so the
+    # required-tool gate resolves locally and never reaches the network stubs.
     _executable(fake_bin / 'uv',
         'printf "uv:%s\\n" "$*" >> "$CALLS_FILE"\n'
-        'if [[ "${1:-}" == venv ]]; then mkdir -p "$2/bin"; cp "$FIXTURE_PYTHON" "$2/bin/python"; fi\n')
+        'if [[ "${1:-}" == venv ]]; then mkdir -p "$2/bin"; cp "$FIXTURE_PYTHON" "$2/bin/python"; '
+        'for t in rg fd sd goawk mlr; do cp "$(command -v "$t")" "$2/bin/$t"; done; fi\n')
     _executable(fake_bin / 'git',
         'printf "git:%s\\n" "$*" >> "$CALLS_FILE"\n'
         'if [[ "$*" == *status* && "${FAKE_DIRTY:-0}" == 1 ]]; then echo " M user.txt"; fi\n'

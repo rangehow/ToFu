@@ -1230,7 +1230,8 @@ def _borrow_index_stat_cache(workspace: Path, index_path: str, *, cancel=None,
 
 def _alternate_index_tree(workspace: Path, parent: str, index_path: str, *,
                           cancel=None, progress=None,
-                          withheld: list[str] | None = None) -> str:
+                          withheld: list[str] | None = None,
+                          publication_bound: bool = False) -> str:
     """Stage working bytes into a private index; never write the writer's index.
 
     Every command scales with the tree and the volume, so each runs under the
@@ -1242,7 +1243,8 @@ def _alternate_index_tree(workspace: Path, parent: str, index_path: str, *,
     content policy decides first: untracked paths it never versions are left
     unread and appended to ``withheld``, because Git then holds no copy of them.
     """
-    from lib.project_mod.managed_repository import excludes_file, unversioned_paths
+    from lib.project_mod.managed_repository import (
+        checkpoint_credential_patterns, excludes_file, unversioned_paths)
     env = {'GIT_INDEX_FILE': index_path}
 
     def git(args: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
@@ -1275,7 +1277,10 @@ def _alternate_index_tree(workspace: Path, parent: str, index_path: str, *,
     with measure_task_startup('workspace_index_add'):
         unversioned = unversioned_paths(
             workspace, lambda args: git(args, env=env, binary=True).stdout)
-        with excludes_file(unversioned) as excludes:
+        patterns = checkpoint_credential_patterns(
+            lambda args: _git(workspace, args, cancel=cancel,
+                              stall_seconds=GIT_STALL_SECONDS).stdout)
+        with excludes_file(unversioned, patterns) as excludes:
             git(['add', '-A', '--', '.'], env=env, excludes_file=excludes)
     if unversioned:
         logger.info('[Integration] staging %s withheld %d untracked path(s) its content '
@@ -1287,7 +1292,8 @@ def _alternate_index_tree(workspace: Path, parent: str, index_path: str, *,
         staged = (git(['diff', '--cached', '--name-only', '--diff-filter=ACMRT', '-z', parent],
                       env=env).stdout
                   if parent else git(['ls-files', '-z'], env=env).stdout)
-        forbidden = _forbidden_checkpoint_paths([p for p in staged.split('\0') if p])
+        forbidden = _forbidden_checkpoint_paths(
+            [p for p in staged.split('\0') if p], publication_bound=publication_bound)
         if forbidden:
             raise IntegrationError('Checkpoint contains forbidden dependency/generated/runtime paths: ' + ', '.join(forbidden))
     with measure_task_startup('workspace_index_tree'):
@@ -1312,11 +1318,12 @@ def _checkpoint_tree(workspace: Path, parent: str, tree: str, task_id: str, *,
         stall_seconds=GIT_STALL_SECONDS).stdout.strip()
 
 
-def _alternate_index_checkpoint(workspace: Path, parent: str,
-                                task_id: str, *, reuse_commit: str = '', cancel=None) -> str:
+def _alternate_index_checkpoint(workspace: Path, parent: str, task_id: str, *,
+                                reuse_commit: str = '', cancel=None,
+                                publication_bound: bool = False) -> str:
     with tempfile.TemporaryDirectory(prefix='tofu-index-') as directory:
         tree = _alternate_index_tree(workspace, parent, str(Path(directory) / 'index'),
-                                     cancel=cancel)
+                                     cancel=cancel, publication_bound=publication_bound)
         return _checkpoint_tree(workspace, parent, tree, task_id, reuse_commit=reuse_commit)
 
 
@@ -1462,7 +1469,14 @@ def checkpoint_workspace(
         parent = (
             workspace_head if reanchored
             else recorded_checkpoint or recorded_base or workspace_head)
-        checkpoint = _alternate_index_checkpoint(workspace, parent, task_id, cancel=cancel)
+        # A project-dispatch workspace is a publication candidate: refuse the
+        # credential names the publication fence rejects, so capture cannot mint
+        # a checkpoint that would be held forever. An ordinary task capture keeps
+        # them available to semantic_gate_paths.
+        from lib.project_dispatch.admission import KEY as dispatch_admission
+        publication_bound = dispatch_admission in (row.get('origin') or {})
+        checkpoint = _alternate_index_checkpoint(
+            workspace, parent, task_id, cancel=cancel, publication_bound=publication_bound)
         with _repo_lock(root_s, cancel=cancel):
             latest = _state.get_workspace(root_s, task_id, user_id=owner_user_id)
             # The terminal delivery intent lives in origin, not base/checkpoint

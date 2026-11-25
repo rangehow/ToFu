@@ -56,7 +56,11 @@ export type OAuthSubscriptionPricing = {
   status: "known" | "ambiguous" | "unknown";
   tiers: Array<OAuthSubscriptionPriceTier>;
   selected?: OAuthSubscriptionPriceTier;
-  missing?: "not_published" | "tier_unknown" | "exchange_rate_unavailable" | "account_not_connected";
+  selectedTier?: string;
+  selectionSource?: "owner" | "provider" | "published";
+  selectionBasis?: string;
+  detectionNote?: string;
+  missing?: "not_published" | "tier_unknown" | "tier_cleared" | "tier_selection_invalid" | "exchange_rate_unavailable" | "account_not_connected";
   accountCount: number;
   monthlyPriceUsd?: number;
 };
@@ -68,6 +72,7 @@ export type OAuthSubscriptionPricingProjection = {
   updatedAt: number;
 };
   providers: Record<string, OAuthSubscriptionPricing>;
+  revision: number;
 };
 
 export type OAuthPlanQuota = {

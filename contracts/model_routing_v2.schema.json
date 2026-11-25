@@ -72,6 +72,18 @@
         }
       }
     },
+    "subscription_tiers": {
+      "x-tofu-private": true,
+      "description": "Owner-selected official plan tier per subscription, omitted from generic routing projections. A null value records an explicit clear.",
+      "type": "object",
+      "propertyNames": {"pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"},
+      "additionalProperties": {
+        "oneOf": [
+          {"type": "string", "minLength": 1, "maxLength": 128},
+          {"type": "null"}
+        ]
+      }
+    },
     "codex_seen_history": {
       "type": "array",
       "description": "Retained owner-scoped Codex observations; absent history is not proof of freshness.",

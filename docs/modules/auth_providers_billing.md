@@ -748,7 +748,7 @@ The existing bounded catalog worker doubles stable-poll intervals up to one hour
 
 Settings → 订阅登录 also connects coding plans. Mechanisms and terms were
 checked against each vendor's official documentation on 2026-11-06; the
-OpenCode Go and Bailian Token Plan facts were checked on 2026-11-24.
+OpenCode Go facts were checked on 2026-11-24.
 
 **Kimi Code membership sign-in.** `lib/oauth/kimi.py` runs the RFC 8628 device
 grant of the open-source Kimi Code CLI (MIT, design note KLIP-14) against
@@ -780,30 +780,10 @@ credential.
 |---|---|---|
 | Kimi Code (console key) | `kimi_code` | third-party tools allowed; the client identity must stay honest |
 | Alibaba Bailian Coding Plan | `bailian_coding_plan` | interactive use inside coding tools only: no automation scripts, application backends or non-interactive batches; inputs and outputs may be used to improve models |
-| Alibaba Bailian Token Plan | `bailian_token_plan` | AI coding tools and OpenClaw-type agents only: no workflow/automation platforms, API test tools or custom application backends; out-of-scope use may suspend the subscription or ban the key |
 | Tencent Cloud Coding Plan | `tencent_coding_plan` | interactive use inside coding tools only, same exclusions |
 | Volcengine Ark Coding Plan | `ark_coding_plan` | personal development; plan quota applies only inside AI coding tools, not to API calls |
 | MiniMax M Plan | `minimax_mplan` | any OpenAI- or Anthropic-compatible tool; interactive personal use |
 | OpenCode Go | `opencode_go` | coding-agent traffic; identify the client and send a stable `x-opencode-session`; traffic is monitored for abuse that degrades other users |
-
-**Provider identity.** Managed OAuth and known plan hosts publish one canonical
-identity through `frontend/src/core/provider-identity.ts`: the Codex OAuth row
-is `Codex subscription` (中文 `Codex 订阅`) even when an older authority row
-still stores the previous `ChatGPT (Codex subscription)` name, and the Alibaba
-Bailian Token Plan family (`token-plan-*.maas.aliyuncs.com`) renders the Bailian
-glyph and localized name instead of the generic fallback. The discovery map in
-`lib/llm_dispatch/discovery/_brand.py` persists the same brand/name on a newly
-probed Provider row; `dashscope.aliyuncs.com` and every other host keep their
-existing detection.
-
-Token Plan is a separate product from Coding Plan and pay-as-you-go Qwen, with
-its own `token-plan.cn-beijing.maas.aliyuncs.com` endpoint, plan key and
-Credit-based monthly quota (personal Lite/Essential/Standard/Pro and team
-seats). Its roster seeds the text/vision models both tiers document; the
-Connect-time authenticated `/models` probe narrows that seed to the account and
-adds tier-specific models (`qwen4-max-preview` on personal, `qwen3.6-plus` on
-team). The `auto` router, image, speech and realtime models are not chat
-offerings.
 
 Never make Bailian, Tencent or Ark models the default for background jobs such
 as titles, translation or evaluations. Plan Offerings carry no price tier, so
@@ -850,8 +830,7 @@ Owner steps:
 - Kimi Code (membership Plus or above): Settings → 订阅登录 → Kimi Code →
   设备码登录; open the page shown on any device, sign in and confirm the code;
   the card then shows the connected model count.
-- Bailian Token Plan or Coding Plan, Tencent, Ark, MiniMax, OpenCode Go, or a
-  Kimi Code console key:
+- Bailian, Tencent, Ark, MiniMax, OpenCode Go, or a Kimi Code console key:
   open the card's 获取 Key link and create the plan key; paste it into the card
   and press 连接; pick a plan model in the composer for interactive work.
 

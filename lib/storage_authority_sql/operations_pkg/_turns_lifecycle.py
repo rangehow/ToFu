@@ -33,7 +33,7 @@ from lib.turn_projection_patch import (
     normalize_projection_document,
 )
 import time
-from lib.storage_authority_sql.operations_pkg._turns_core import _delete_turn_search_rows, _turn_identity, _turn_public, _upsert_turn_search_row
+from lib.storage_authority_sql.operations_pkg._turns_core import _delete_turn_search_rows, _finished_attempt_sql, _turn_identity, _turn_public, _upsert_turn_search_row
 from lib.storage_authority_sql.operations_pkg._turns_events import _insert_attempt_event
 from lib.storage_authority_sql.operations_pkg._turns_read import _prune_turn_tombstones
 
@@ -510,10 +510,21 @@ def _turn_recover(session: Session, payload: Mapping[str, Any]) -> Any:
     # Boot recovery leaves a live conversation-executor attempt to its own
     # resume owner. An operator settling a stopped source for offline import
     # passes the flag, because nothing can resume those attempts any more.
+    # A conversation attempt whose bound Worker job already ended is not live:
+    # its settlement was lost, and excluding it here — as this filter did —
+    # left the row ``running`` forever, so the lane refused every later Turn
+    # (2026-11-26). The witness only widens WHICH attempts the sweep may see;
+    # ``created_before_ms`` still bounds the restart scope.
     include_conversation_attempts = payload.get("include_conversation_attempts") is True
+    finished_sql, finished_states = _finished_attempt_sql('a')
     attempt_scope_filter = (
         "" if include_conversation_attempts
-        else " AND COALESCE(a.task_id,'') NOT LIKE 'conversation-attempt:%'")
+        else " AND (COALESCE(a.task_id,'') NOT LIKE 'conversation-attempt:%'"
+             f" OR {finished_sql})")
+    scope_params: list[Any] = (
+        [] if include_conversation_attempts else list(finished_states))
+    if created_before_ms is not None:
+        scope_params.append(created_before_ms)
     rows = session.fetch_all(
         "SELECT a.*,t.user_id,t.current_attempt_id,t.projection_json,"
         "t.projection_revision,t.projection_checkpoint_revision,"
@@ -529,7 +540,7 @@ def _turn_recover(session: Session, payload: Mapping[str, Any]) -> Any:
         "WHERE a.status IN ('pending','running')"
         + attempt_scope_filter
         + (" AND a.created_at < ?" if created_before_ms is not None else ""),
-        ((created_before_ms,) if created_before_ms is not None else ()),
+        tuple(scope_params),
     )
     recovered = 0
     remaining = 0

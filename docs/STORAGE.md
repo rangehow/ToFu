@@ -1111,7 +1111,13 @@ reimplement the fence, restart and validation rules.
 ### SQLite
 
 - One physical read-write connection serializes all writes; read-only pooled
-  connections cannot upgrade to writers.
+  connections cannot upgrade to writers. A caller's deadline therefore has to
+  cover the authority's own observed service time (queue wait and the
+  in-flight COMMIT included): `lib/storage/deadline_policy` owns that budget,
+  and no writer may substitute a constant for it (2026-10-14
+  `credential.touch`, 2026-11-26 one heartbeat COMMIT outlasting a private
+  250 ms budget). A maintenance write cannot preempt a COMMIT already in
+  flight — one physical writer means one commit boundary.
 - Validated RPC handlers start on demand; no local handler-count permit
   refuses an independent request. Framing/authentication and real worker-start
   failures keep their authority.
@@ -2521,6 +2527,41 @@ that did not happen. Verify
 `semantic_executor::tests::an_unclassified_engine_error_is_a_non_retryable_internal_error_naming_its_cause`,
 `failures_a_retry_can_outlive_stay_retryable_database_unavailable` and
 `server::tests::an_unclassified_engine_error_answers_a_non_retryable_internal_error_naming_its_cause`.
+
+**A CAS verdict is not a writer fault (decision 2026-11-26).** Problem: the
+SQLite writer logged every failed job at WARNING as `SQLite writer job
+failed`, so a correctly refused `record.put` version CAS, a lane fence, or a
+typed protocol refusal sat in the same stream as genuine acquisition
+timeouts and a wedged lane; the 2026-11-26 incident was unreadable for that
+reason. Decision: the writer classifies by the shared taxonomy
+(`http_status_for_storage_error`) — a StorageError answered below 500 is
+logged at INFO as a refused domain verdict, everything else stays WARNING.
+Classification is never derived from message text, and no code is silenced.
+Alternatives rejected: message matching (fragile), logging every refusal at
+WARNING (the defect), or suppressing conflicts (they are the caller's CAS
+retry signal). Verify
+`tests/storage_authority_sql/test_turn_lane_witness.py::test_writer_classifies_domain_verdicts_out_of_the_failure_stream`.
+
+**Lane liveness is proved by the Attempt's own work (decision 2026-11-26).**
+Problem: `turn.create_pair` and `turn.queue.activate` called an Attempt live
+from `storage_generation_attempts.status IN ('pending','running')` alone,
+while `turn.recover` excluded `conversation-attempt:%` rows outright. A
+settlement that was refused or rolled back therefore left a `running` row
+whose bound Worker job had already reached a terminal state: no claim could
+resume it, every later Turn of the lane (a Coordinator wake included) was
+refused `turn_in_progress`, and nothing could ever settle it. Decision: one
+witness — the Attempt's `storage_worker_jobs` row is not in
+`WORKER_TERMINAL_STATES` (`_turns_core._finished_attempt_sql`) — is the
+single liveness input of both the fence and the sweep. An Attempt with an
+empty `task_id` stays live because it awaits dispatch, a claimed job stays
+live whatever its lease says, and `created_before_ms` still bounds the
+restart sweep's scope, so a sweep never settles work another process may
+still be executing. Alternatives rejected: an Attempt lease column (a second
+liveness authority beside the job's), settling dead rows inside the turn
+fence (settlement is not admission), and shortening the fence to status only
+with a retry (the wedge itself). Verify
+`tests/storage_authority_sql/test_turn_lane_witness.py` and
+`tests/storage/test_storage_authority_sql_contract.py::test_sidecar_turn_pair_enforces_lane_serialization`.
 
 **An engine code the taxonomy folds stays countable (2026-11-18).** Problem:
 the native engine's `invalid_request` (a request it refuses to admit, e.g. a

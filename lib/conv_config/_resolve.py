@@ -30,7 +30,10 @@ def resolve_conv_config(
 ) -> dict:
     """Resolve the runtime config dict that goes to chat task endpoints.
 
-    Mirrors the JS ``_buildConvConfig`` field-by-field.
+    Mirrors the JS ``_buildConvConfig`` field-by-field, plus the derived
+    ``convDesktopEnabled`` (the conversation's persisted device selection, not
+    the Turn-resolved ``desktopEnabled``) so conversation-capability tools do
+    not flip with the Turn type.
 
     Returns a fresh dict (caller may mutate freely).
     """

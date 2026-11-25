@@ -445,7 +445,6 @@ def restore_prefix(rows, config, *, conversation_id, user_id, validated_context=
     config.pop('_goalWorkerState', None)
     config.pop('_modelReplayBase', None)
     config.pop('_modelReplayHistoryProof', None)
-    config.pop('_modelReplayProofPin', None)
     config.pop('_modelReplayProofEligible', None)
     config.pop('_modelReplayToolLatch', None)
     config.pop('_modelReplayProtectedCount', None)
@@ -468,9 +467,6 @@ def restore_prefix(rows, config, *, conversation_id, user_id, validated_context=
     if validated_context is not None:
         config['_modelReplayHistoryProof'] = validated_context['historyProof']
         config['_modelReplayProofEligible'] = bool(validated_context.get('proofEligible'))
-        pin = _proof_pin(validated_context)
-        if pin is not None:
-            config['_modelReplayProofPin'] = pin
     # Pin ingress policy even when this target cannot replay a completed prefix.
     # A successful resumed turn can publish a continuation after runtime defaults
     # or task-workspace rebinding have mutated its configuration.
@@ -684,71 +680,6 @@ def _history_fingerprint(context, input_turn_id):
                    None if row.get('turnId') == input_turn_id else model_context_revision(row)]
                   for row in (context.get('turns') or [])[:-1]],
     })
-
-
-def _proof_pin(context):
-    rows = context.get('turns') or []
-    if len(rows) < 2:
-        return None
-    target = rows[-1]
-    input_row = next((row for row in rows[:-1]
-                      if row.get('turnId') == target.get('parentTurnId')), None)
-    if input_row is None:
-        return None
-    return {'targetTurnId': target.get('turnId'), 'inputTurnId': input_row['turnId'],
-            'inputRevision': input_row.get('projectionRevision'),
-            'history': _history_fingerprint(context, input_row['turnId'])}
-
-
-def rebind_history_proof(task, settled_input):
-    """Re-pin the replay proof to the input revision this attempt's verdict settled.
-
-    The command pins the proof before the worker records the deferred input
-    translation that its model view then carries, so once the verdict lands
-    that proof names a history that never existed: publication refuses
-    (``authority_changed``) or stores a checkpoint the next restore rejects
-    (``history_changed``). A fresh proof is adopted only when the re-read
-    history equals the pinned one except for that input, which must hold the
-    settled revision and the text the model view carries. Never raises.
-    """
-    config = task.get('config')
-    pin = config.pop('_modelReplayProofPin', None) if isinstance(config, dict) else None
-    if not isinstance(pin, dict) or not config.get('_modelReplayHistoryProof'):
-        return
-    input_turn_id, revision = settled_input
-    try:
-        status = _rebind_proof(task, config, pin, input_turn_id, revision)
-    except Exception as exc:
-        status = 'unavailable'
-        logger.warning('[ModelReplay] proof rebind unavailable: %s', type(exc).__name__)
-    logger.info('[ModelReplay] conv=%s proof=%s input=%s',
-                str(task.get('convId') or ''), status, str(input_turn_id or '')[:8])
-
-
-def _rebind_proof(task, config, pin, input_turn_id, revision):
-    if input_turn_id is None or revision is None:
-        return 'input_unsettled'
-    if input_turn_id != pin['inputTurnId']:
-        return 'input_not_pinned'
-    if revision == pin['inputRevision']:
-        return 'unchanged'
-    context = ModelContinuationStore().read_context(
-        user_id=task.get('_userId'), conversation_id=task.get('convId'),
-        turn_id=pin['targetTurnId'])
-    if not isinstance(context, dict) or not context.get('supported'):
-        return 'unavailable'
-    rows = context.get('turns') or []
-    input_row = next((row for row in rows[:-1] if row.get('turnId') == input_turn_id), None)
-    if (not rows or rows[-1].get('turnId') != pin['targetTurnId'] or input_row is None
-            or _history_fingerprint(context, input_turn_id) != pin['history']):
-        return 'history_changed'
-    if input_row.get('projectionRevision') != revision:
-        return 'input_changed'
-    from lib.tasks_pkg.input_translation import model_view_carries
-    if not model_view_carries(task, (input_row.get('projection') or {}).get('content')):
-        return 'view_mismatch'
-    config['_modelReplayHistoryProof'] = context['historyProof']
-    return 'rebound'
 
 
 def _clean_finish_closing_message(task, messages):

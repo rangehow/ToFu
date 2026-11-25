@@ -340,9 +340,7 @@ claim's measured intervals. **Alternatives rejected:** anchoring in the generic
 runner from the claim payload (it would learn a domain payload shape and
 publish recovery claims as startup) and start records without identity
 (unjoinable). The physical
-worker records worker entry, its nested workspace binding and `input_translation`
-(settling a deferred send translation that already finished; a running one is
-never awaited, so the stage then spans only that check). Inside `worker_entry`,
+worker records worker entry and its nested workspace binding. Inside `worker_entry`,
 `worker_entry_authority` is the cancellation and project-dispatch authority
 check, `worker_entry_start` the `turn.attempt.start` of an Attempt nothing
 entered yet (a claimed attempt reuses its handler's entry, so it has none),
@@ -457,9 +455,8 @@ Decision: extend this one family to both windows instead of adding a second
 startup log. The Turn Trace names the same windows from the startup prompts as
 `startup` stage spans (`docs/contracts/TURN_TRACE_CONTRACT.md`, 编排窗口与锚点身份),
 so a settled task explains them without these log lines. Specs:
-`tests/tasks_pkg/test_startup_timing_anchors.py`,
-`test_spawn_serving_loop.py` and
-`tests/conversation/test_deferred_input_translation.py`.
+`tests/tasks_pkg/test_startup_timing_anchors.py` and
+`test_spawn_serving_loop.py`.
 
 ## Per-task Turn timing summary
 
@@ -1882,8 +1879,8 @@ introduced. These are diagnostic facts, never task/Turn settlement authority.
 
 | Phase / field | Actual observation |
 |---|---|
-| `turn_command_total` | command application; an accepted turn's input translation is not part of it |
-| `input_translation`, `language_detection` | send translation gate/work: the attempt-start job of an accepted turn (`send` operation; no request waits for it, and the worker logs `[Task …] input translation still running at worker entry` and `[Task …] model requests from round N on carry the translated input`) or a synchronous steer |
+| `turn_command_total` | command application, including the synchronous send translation of a new input |
+| `input_translation`, `language_detection` | send translation gate/work inside the command (`send` operation), or a synchronous steer |
 | `lane_queue`, `lane_worker` | submission → worker entry, and worker entry → return |
 | `route_resolution`, `route_selection`, `dispatcher_wait` | dispatcher preparation, slot selection, and actual backpressure sleep; every pick on any thread (agent rounds included) also records `tofu_llm_route_selection_seconds{scope=pinned\|shared,outcome=selected\|none}`, dispatcher-lock wait included; chat dispatch reports its summed pick time as described below |
 | `cache_lookup`, `identity_check`, `machine_translation`, `cache_store` | explicit fast paths and cache writes |

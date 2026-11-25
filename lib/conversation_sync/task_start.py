@@ -21,7 +21,6 @@ from lib.tasks_pkg.manager import (
 )
 from lib.conversation_sync.dispatch_contract import (
     AttemptDispatchCancelled,
-    DEFERRED_INPUT_TRANSLATION_CONFIG_KEY,
     RESUME_MODEL_SWITCH_FROM_CONFIG_KEY,
 )
 
@@ -229,14 +228,6 @@ def start_conversation_attempt_executor(
     from lib.tasks_pkg.coordinator_policy import pin_coordinator_request_policy
     with measure_task_startup('request_policy', identity=timing_identity):
         config = pin_coordinator_request_policy(conv_id, config, owner_user_id)
-    input_translation = None
-    if config.get(DEFERRED_INPUT_TRANSLATION_CONFIG_KEY):
-        # Starts before model-context assembly so it overlaps the rest of the
-        # executor start, worker entry and workspace binding.
-        from lib.chat.turn_builder import start_deferred_input_translation
-        input_translation = start_deferred_input_translation(
-            conv_id, config.get('_turnId') or '', dict(config),
-            user_id=owner_user_id)
     # The memory-prefetch corpus needs only the attempt's roots, so loading
     # its resident listing overlaps the same stretch.
     from lib.tasks_pkg.memory_listing import prepare_memory_listing
@@ -271,8 +262,6 @@ def start_conversation_attempt_executor(
             # Host stop begins before the service joins its workers. Borrow
             # that earlier signal only for this relay's publication lifetime.
             task['_manualDetectHostShutdown'] = application.extensions.get('tofu_shutdown_requested')
-    if input_translation is not None:
-        task['_deferredInputTranslation'] = input_translation
     task_id = task['id']
     _cfg_model = config.get('model', '?')
 
@@ -305,13 +294,8 @@ def start_conversation_attempt_executor(
         if on_task_registered is not None:
             with measure_task_startup('binding', identity=timing_identity):
                 on_task_registered(task_id)
-        if input_translation is None:
-            # An attempt that owes a deferred translation binds at worker
-            # entry instead (lib.tasks_pkg.input_translation): a verdict
-            # recorded by then rewrites the input Turn, superseding any
-            # revision pinned here.
-            from lib.project_dispatch.request_budget import bind_source_account
-            bind_source_account(task)
+        from lib.project_dispatch.request_budget import bind_source_account
+        bind_source_account(task)
     except AttemptDispatchCancelled:
         _discard_unstarted_task(task, conv_id)
         raise

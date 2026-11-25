@@ -159,15 +159,18 @@ def _build_project_or_code_exec(ctx: ToolContext) -> list[dict]:
 
 
 def _build_browser(ctx: ToolContext) -> list[dict]:
-    from lib.browser.availability import browser_extension_availability
-    if browser_extension_availability(ctx.owner_user_id)['available']:
+    # Visibility follows the registry's retention boundary, not the 15 s route
+    # window: a missed poll must not add/remove this family and re-bill the
+    # prompt prefix. Every call still requires a live route at execution.
+    from lib.browser.availability import browser_capability_available
+    if browser_capability_available(ctx.owner_user_id):
         from lib.browser.advanced import ADVANCED_BROWSER_TOOLS
         from lib.tools.browser import browser_tools
         tools = browser_tools() + list(ADVANCED_BROWSER_TOOLS)
-        logger.debug('[Task %s] Browser extension connected — browser tools '
+        logger.debug('[Task %s] Browser extension retained — browser tools '
                      'enabled (%d tools)', ctx.tid, len(tools))
         return tools
-    logger.debug('[Task %s] Browser tools unavailable: extension not connected',
+    logger.debug('[Task %s] Browser tools unavailable: no registered extension',
                  ctx.tid)
     return []
 
@@ -442,6 +445,13 @@ def _build_coordinator(ctx: ToolContext) -> list[dict]:
         # Router's continuation assembles the Router's tools (docs/ROUTER.md R15).
         from lib.project_dispatch.scope import coordinator_grant_scope
         scope = coordinator_grant_scope(row)
+    elif getattr(ctx, 'coordinator_scope_known', False):
+        # The Turn's role was resolved once at entry from the conversation's
+        # binding; re-deriving it from this Turn's project path could select a
+        # different family mid-turn (a workspace checkout is not the project).
+        scope = getattr(ctx, 'coordinator_scope', None)
+        if not scope:
+            return []
     else:
         scope = coordinator_scope({'_userId': ctx.owner_user_id, 'convId': ctx.conv_id,
                                    'config': ctx.cfg}, ctx.project_path) if ctx.owner_user_id else None

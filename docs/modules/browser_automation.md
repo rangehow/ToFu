@@ -839,7 +839,26 @@ Alternatives rejected: forcing the flag on but keeping the pin adds the eager
 schemas to every native Tool Search request; deleting the flag would also
 expose the browser to runs that explicitly opt out and break the headless
 `browser` option.
-Verify `tests/tools/test_browser_capability_discovery.py`,
+Visibility and routing are separate. The family is offered while the client
+registry still retains one of the owner's devices
+(`lib.browser.queue._registry.CLIENT_RETENTION_S`, the same boundary
+`_cleanup_stale` reclaims at, 5 minutes); whether a command can be placed
+right now stays the registry's 15-second route window
+(`get_connected_clients` / `is_extension_connected`). **Problem:**
+`_build_browser` read the route window, so one missed poll added or removed the
+whole family (about 3.7k schema tokens) and every eager surface re-billed the
+prompt prefix after the tools region with no capability change. **Decision:**
+visibility reads `browser_capability_available` (retention); route health keeps
+its own semantics, and a retained-but-not-live device fails a call with the
+existing typed blocker. The trade-off is deliberate: a real disconnect leaves
+the family on the next Turn's surface for up to the registry's reclamation
+boundary, which affects only newly assembled Turns — never a route or an
+already-issued command. **Alternatives rejected:** a per-assessment kill switch
+(a tuned knob, principle 5); keeping visibility on the route window (the
+churn); dropping the family on the first missed poll (loses the capability on
+reconnect-only jitter). Verify
+`tests/tools/test_browser_capability_visibility.py`,
+`tests/tools/test_browser_capability_discovery.py`,
 `tests/conversation/test_conv_config.py` and
 `tests/frontend/test_frontend_browser_extension_dialog.py`.
 ## Failure semantics

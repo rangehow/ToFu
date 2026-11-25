@@ -206,3 +206,68 @@ def test_native_route_checks_exact_callback_headers_before_returning(scoped_rout
         prepare_template=lambda route: {'model': route['wire_model'], 'max_tokens': 128},
         callbacks={}, working_directory=tmp_path, model_policy=policy))
     assert [row['Authorization'] for row in sent] == ['Bearer ' + bearer('account-a')]
+
+
+def test_plan_key_inventory_keeps_legacy_codex_fallback_mintable(monkeypatch):
+    """A plan-key account row must not refuse a legacy Codex fallback slot.
+
+    The route group of a plan-key model also carries legacy Codex OAuth
+    fallback candidates. Their binding stays on the legacy token path while
+    no Codex account row exists, even though the unified inventory is
+    non-empty because of an unrelated plan-key subscription.
+    """
+    from lib.model_routing.domain import ModelRef
+    from lib.llm_dispatch import ephemeral
+
+    repo = Repository()
+    doc = repo.document
+    doc['creators'][0]['creator_id'] = 'openai'
+    for ref in doc['models'] + [row['model'] for row in doc['offerings']]:
+        ref['creator_id'] = 'openai'
+    for cred in doc['credentials']:
+        for ref in cred['authorization'].get('models', []):
+            ref['creator_id'] = 'openai'
+    doc['providers'][0]['provider_id'] = 'opencode_go'
+    doc['provider_accesses'][0]['provider_id'] = 'opencode_go'
+    doc['providers'][1]['provider_id'] = 'oauth_codex'
+    doc['provider_accesses'][1]['provider_id'] = 'oauth_codex'
+    doc['connections'][1].update(
+        protocol='openai_responses', responses_profile='codex',
+        base_url='https://chatgpt.com/backend-api/codex')
+    codex_credential = doc['credentials'][1]
+    codex_credential.update(kind='oauth', secret_reference='secret-b')
+    codex_credential['authorization'].update(models=[], codex_account_grants={
+        account_fingerprint('account-a'): [dict(
+            creator_id='openai', model_id='beta', wire_model_id='beta-wire-b')],
+    })
+    doc['offerings'][1].update(
+        offering_id='beta-b', model={'creator_id': 'openai', 'model_id': 'beta'},
+        capabilities=['text'], context_window=150_000)
+    doc['deployments'][1].update(
+        deployment_id='beta-b-deployment', offering_id='beta-b',
+        wire_model_id='beta-wire-b')
+    doc['subscription_accounts'] = [{
+        'provider': 'opencode_go', 'account_id': 'oa_' + 'ab' * 16,
+        'subject_fingerprint': 'cd' * 32, 'secret_reference': '',
+        'alias': '', 'is_default': True, 'expires_at': 0,
+        'method': 'api_key', 'credential_id': 'credential-a',
+    }]
+
+    def resolve(boundary, reference, **kwargs):
+        return 'oauth:codex' if reference == 'secret-b' else 'private-fixture-token'
+
+    repo.resolve_secret = resolve
+    monkeypatch.setenv('TOFU_DISABLE_CONFIGURED_SLOTS', '1')
+    monkeypatch.setattr(ephemeral, '_check_endpoint',
+                        lambda base_url: ephemeral._EndpointVerdict(base_url, False))
+    selection = NativeModelSelection(
+        ModelRef('openai', 'alpha'), None, preferred_provider_id='opencode_go')
+    group = mint_routed_slot_group(repo, repo.boundary, selection)
+    try:
+        assert group.candidates[0].provider_id == 'opencode_go'
+        codex_handles = [handle for handle, candidate in zip(group.handles, group.candidates)
+                         if candidate.provider_id == 'oauth_codex']
+        assert codex_handles, 'legacy Codex fallback must remain in the group'
+        assert all(handle.slot.subscription_account is None for handle in codex_handles)
+    finally:
+        dispose_routed_slot_group(group)

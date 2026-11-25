@@ -138,6 +138,7 @@ __pycache__/
 !/benchmarks/mcp_live_schema_projection.py
 !/benchmarks/verification_bundle_reuse.py
 !/benchmarks/sse_text_accumulation.py
+!/benchmarks/preset_prompt_moderation.py
 !/benchmarks/project_assignment_page_reads.py
 !/benchmarks/catalog_origin_reads.py
 !/benchmarks/wake_drain_contention.py
@@ -259,6 +260,7 @@ __pycache__/
 !/scripts/verify.py
 !/scripts/analyze_agent_load.py
 !/scripts/harness_metrics.py
+!/scripts/cost_latency_spine.py
 !/scripts/tofudb_load_test.py
 !/scripts/agent_loop_load_test.py
 !/scripts/restart_interruptions.py

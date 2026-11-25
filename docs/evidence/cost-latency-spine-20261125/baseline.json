@@ -1,0 +1,403 @@
+{
+  "window": {
+    "since": "2026-11-24 12:00:00",
+    "until": "2026-11-25 22:00:00"
+  },
+  "sources": {
+    "turns": {
+      "db": "/mnt/rangehow/github-recovery-2026-11/ToFu/data/tofu.db",
+      "rows_scanned": 397,
+      "metered_turns": 88
+    },
+    "logs": {
+      "directory": "/mnt/rangehow/github-recovery-2026-11/ToFu/logs",
+      "enabled": true
+    }
+  },
+  "categories": {
+    "conversation.turn_initial": {
+      "samples": 86,
+      "input_tokens": 10320318,
+      "cached_tokens": 6725265,
+      "output_tokens": 198283,
+      "cost_usd": 2.1997,
+      "latency_ms": {
+        "p50": 13848,
+        "p95": 143422
+      },
+      "cache_hit_ratio": 0.6517,
+      "evidence": {
+        "input_tokens": "86/86",
+        "cached_tokens": "86/86",
+        "output_tokens": "86/86",
+        "cost_usd": "86/86",
+        "latency_ms": "86/86"
+      },
+      "cost_basis": "recorded per-round projection cost (lib/pricing via lib/billing, USD)",
+      "unavailable": []
+    },
+    "agent.tool_round": {
+      "samples": 3381,
+      "input_tokens": 937382479,
+      "cached_tokens": 914860323,
+      "output_tokens": 3655416,
+      "cost_usd": 30.6618,
+      "latency_ms": {
+        "p50": 12557,
+        "p95": 56748
+      },
+      "cache_hit_ratio": 0.976,
+      "evidence": {
+        "input_tokens": "3380/3381",
+        "cached_tokens": "3380/3381",
+        "output_tokens": "3380/3381",
+        "cost_usd": "3380/3381",
+        "latency_ms": "3381/3381"
+      },
+      "cost_basis": "recorded per-round projection cost (lib/pricing via lib/billing, USD)",
+      "unavailable": []
+    },
+    "agent.continuation_round": {
+      "samples": 16,
+      "input_tokens": 4329659,
+      "cached_tokens": 3719552,
+      "output_tokens": 207658,
+      "cost_usd": 1.0746,
+      "latency_ms": {
+        "p50": 148684,
+        "p95": 173684
+      },
+      "cache_hit_ratio": 0.8591,
+      "evidence": {
+        "input_tokens": "16/16",
+        "cached_tokens": "16/16",
+        "output_tokens": "16/16",
+        "cost_usd": "16/16",
+        "latency_ms": "16/16"
+      },
+      "cost_basis": "recorded per-round projection cost (lib/pricing via lib/billing, USD)",
+      "unavailable": []
+    },
+    "translation": {
+      "samples": 1127,
+      "input_tokens": null,
+      "cached_tokens": null,
+      "output_tokens": 46927,
+      "cost_usd": null,
+      "latency_ms": {
+        "p50": 1720.5,
+        "p95": 19945.1
+      },
+      "cache_hit_ratio": null,
+      "evidence": {
+        "input_tokens": "0/1127",
+        "cached_tokens": "0/1127",
+        "output_tokens": "62/1127",
+        "cost_usd": "0/1127",
+        "latency_ms": "1127/1127"
+      },
+      "cost_basis": "none: translation logs carry no input tokens or price",
+      "unavailable": [
+        "input_tokens",
+        "cached_tokens",
+        "cost_usd"
+      ]
+    },
+    "title_generation": {
+      "samples": 0,
+      "input_tokens": null,
+      "cached_tokens": null,
+      "output_tokens": null,
+      "cost_usd": null,
+      "latency_ms": null,
+      "cache_hit_ratio": null,
+      "evidence": {
+        "input_tokens": "0/0",
+        "cached_tokens": "0/0",
+        "output_tokens": "0/0",
+        "cost_usd": "0/0",
+        "latency_ms": "0/0"
+      },
+      "cost_basis": null,
+      "unavailable": [
+        "all fields: no samples in this window"
+      ]
+    },
+    "compaction": {
+      "samples": 0,
+      "input_tokens": null,
+      "cached_tokens": null,
+      "output_tokens": null,
+      "cost_usd": null,
+      "latency_ms": null,
+      "cache_hit_ratio": null,
+      "evidence": {
+        "input_tokens": "0/0",
+        "cached_tokens": "0/0",
+        "output_tokens": "0/0",
+        "cost_usd": "0/0",
+        "latency_ms": "0/0"
+      },
+      "cost_basis": null,
+      "unavailable": [
+        "all fields: no samples in this window"
+      ]
+    },
+    "daily_report": {
+      "samples": 5,
+      "input_tokens": null,
+      "cached_tokens": null,
+      "output_tokens": null,
+      "cost_usd": null,
+      "latency_ms": null,
+      "cache_hit_ratio": null,
+      "evidence": {
+        "input_tokens": "0/5",
+        "cached_tokens": "0/5",
+        "output_tokens": "0/5",
+        "cost_usd": "0/5",
+        "latency_ms": "0/5"
+      },
+      "cost_basis": null,
+      "unavailable": [
+        "input_tokens",
+        "cached_tokens",
+        "output_tokens",
+        "cost_usd",
+        "latency_ms"
+      ]
+    }
+  },
+  "lanes": {
+    "chat": {
+      "samples": 1967,
+      "input_tokens": 626509504,
+      "cached_tokens": 606943023,
+      "output_tokens": 2608450,
+      "cost_usd": 22.3927,
+      "latency_ms": {
+        "p50": 13399,
+        "p95": 77377
+      },
+      "cache_hit_ratio": 0.9688,
+      "evidence": {
+        "input_tokens": "1966/1967",
+        "cached_tokens": "1966/1967",
+        "output_tokens": "1966/1967",
+        "cost_usd": "1966/1967",
+        "latency_ms": "1967/1967"
+      },
+      "cost_basis": "recorded per-round projection cost (lib/pricing via lib/billing, USD)",
+      "unavailable": []
+    },
+    "coordinator": {
+      "samples": 186,
+      "input_tokens": 27917118,
+      "cached_tokens": 25261001,
+      "output_tokens": 548033,
+      "cost_usd": 3.0889,
+      "latency_ms": {
+        "p50": 18383,
+        "p95": 148984
+      },
+      "cache_hit_ratio": 0.9049,
+      "evidence": {
+        "input_tokens": "186/186",
+        "cached_tokens": "186/186",
+        "output_tokens": "186/186",
+        "cost_usd": "186/186",
+        "latency_ms": "186/186"
+      },
+      "cost_basis": "recorded per-round projection cost (lib/pricing via lib/billing, USD)",
+      "unavailable": []
+    },
+    "worker": {
+      "samples": 1330,
+      "input_tokens": 297605834,
+      "cached_tokens": 293101116,
+      "output_tokens": 904874,
+      "cost_usd": 8.4545,
+      "latency_ms": {
+        "p50": 11095,
+        "p95": 33279
+      },
+      "cache_hit_ratio": 0.9849,
+      "evidence": {
+        "input_tokens": "1330/1330",
+        "cached_tokens": "1330/1330",
+        "output_tokens": "1330/1330",
+        "cost_usd": "1330/1330",
+        "latency_ms": "1330/1330"
+      },
+      "cost_basis": "recorded per-round projection cost (lib/pricing via lib/billing, USD)",
+      "unavailable": []
+    }
+  },
+  "models": {
+    "deepseek-v4.1-flash": {
+      "samples": 732,
+      "input_tokens": 215140502,
+      "cached_tokens": 207329024,
+      "output_tokens": 544471,
+      "cost_usd": 2.1204,
+      "latency_ms": {
+        "p50": 10016,
+        "p95": 63227
+      },
+      "cache_hit_ratio": 0.9637,
+      "evidence": {
+        "input_tokens": "732/732",
+        "cached_tokens": "732/732",
+        "output_tokens": "732/732",
+        "cost_usd": "732/732",
+        "latency_ms": "732/732"
+      },
+      "cost_basis": "recorded per-round projection cost (lib/pricing via lib/billing, USD)",
+      "unavailable": []
+    },
+    "deepseek-v4.1-flash-1017": {
+      "samples": 1602,
+      "input_tokens": 379858728,
+      "cached_tokens": 376075008,
+      "output_tokens": 948309,
+      "cost_usd": 2.262,
+      "latency_ms": {
+        "p50": 11319,
+        "p95": 25927
+      },
+      "cache_hit_ratio": 0.99,
+      "evidence": {
+        "input_tokens": "1602/1602",
+        "cached_tokens": "1602/1602",
+        "output_tokens": "1602/1602",
+        "cost_usd": "1602/1602",
+        "latency_ms": "1602/1602"
+      },
+      "cost_basis": "recorded per-round projection cost (lib/pricing via lib/billing, USD)",
+      "unavailable": []
+    },
+    "hy4": {
+      "samples": 938,
+      "input_tokens": 302760199,
+      "cached_tokens": 294034048,
+      "output_tokens": 2261006,
+      "cost_usd": 25.0432,
+      "latency_ms": {
+        "p50": 19215,
+        "p95": 113620
+      },
+      "cache_hit_ratio": 0.9712,
+      "evidence": {
+        "input_tokens": "937/938",
+        "cached_tokens": "937/938",
+        "output_tokens": "937/938",
+        "cost_usd": "937/938",
+        "latency_ms": "938/938"
+      },
+      "cost_basis": "recorded per-round projection cost (lib/pricing via lib/billing, USD)",
+      "unavailable": []
+    },
+    "qwen4-max": {
+      "samples": 211,
+      "input_tokens": 54273027,
+      "cached_tokens": 47867060,
+      "output_tokens": 307571,
+      "cost_usd": 4.5105,
+      "latency_ms": {
+        "p50": 14545,
+        "p95": 63745
+      },
+      "cache_hit_ratio": 0.882,
+      "evidence": {
+        "input_tokens": "211/211",
+        "cached_tokens": "211/211",
+        "output_tokens": "211/211",
+        "cost_usd": "211/211",
+        "latency_ms": "211/211"
+      },
+      "cost_basis": "recorded per-round projection cost (lib/pricing via lib/billing, USD)",
+      "unavailable": []
+    }
+  },
+  "quality": {
+    "by_lane": {
+      "chat": {
+        "turns": 28,
+        "completed": 23,
+        "failed": 5,
+        "interrupted": 0,
+        "running": 0,
+        "metered_turns": 25
+      },
+      "coordinator": {
+        "turns": 69,
+        "completed": 44,
+        "failed": 24,
+        "interrupted": 1,
+        "running": 0,
+        "metered_turns": 48
+      },
+      "worker": {
+        "turns": 15,
+        "completed": 14,
+        "failed": 1,
+        "interrupted": 0,
+        "running": 0,
+        "metered_turns": 15
+      }
+    },
+    "by_category": {
+      "agent.tool_round": {
+        "rounds": 3381,
+        "retried_rounds": 7,
+        "zero_output_rounds": 0
+      },
+      "agent.continuation_round": {
+        "rounds": 16,
+        "retried_rounds": 1,
+        "zero_output_rounds": 0
+      },
+      "conversation.turn_initial": {
+        "rounds": 86,
+        "retried_rounds": 2,
+        "zero_output_rounds": 0
+      }
+    },
+    "notes": [
+      "143 Turn(s) in the database carry per-round metering; Turns created or settled outside the window are excluded by round timestamp.",
+      "[Compact] Force-compact TRIGGERED fired 2 time(s); the trigger line carries no token counts."
+    ]
+  },
+  "reconciliation": {
+    "task_done_lines": 146,
+    "tasks_with_recorded_cost": 111,
+    "tasks_aborted": 19,
+    "task_cost_cny": 450.95,
+    "task_cost_usd_at_table_rate": 62.286,
+    "usd_cny_rate": 7.24,
+    "rate_source": "lib/pricing DEFAULT_USD_CNY_RATE",
+    "turn_projection_cost_usd": 33.9361,
+    "note": "Task DONE lines are task-scoped and include translation, compaction, title and daily-report dispatch; the Turn projection covers settled assistant Turns only. The two totals answer different questions and are not expected to match."
+  },
+  "gaps": [
+    "compaction: 2 [Compact] Force-compact TRIGGERED event(s) in the window prove compaction model work happened, but no [CompactUsage] row was emitted and the usage is merged into the owning Turn \u2014 its token cost cannot be separated. This is a metering gap, not zero compaction cost.",
+    "agent.tool_round: output_tokens present on 3380/3381 requests.",
+    "agent.tool_round: cached_tokens present on 3380/3381 requests; the rest are excluded from the cache-hit ratio, not counted as misses.",
+    "agent.tool_round: price recorded on 3380/3381 requests; the total is recorded-price-only, never estimated.",
+    "translation: output_tokens present on 62/1127 requests.",
+    "translation: cached_tokens present on 0/1127 requests; the rest are excluded from the cache-hit ratio, not counted as misses.",
+    "translation: price recorded on 0/1127 requests; the total is recorded-price-only, never estimated.",
+    "title_generation: 0 metered requests in window (no log marker and no Turn round); nothing is inferred.",
+    "compaction: 0 metered requests in window (no log marker and no Turn round); nothing is inferred.",
+    "daily_report: output_tokens present on 0/5 requests.",
+    "daily_report: cached_tokens present on 0/5 requests; the rest are excluded from the cache-hit ratio, not counted as misses.",
+    "daily_report: price recorded on 0/5 requests; the total is recorded-price-only, never estimated.",
+    "compaction/summary: per-call usage is not separable today \u2014 lib/tasks_pkg/compaction/_compaction_usage.py:113 emits [CompactUsage] but the retained logs hold no rows, and merge_compaction_usage_into_total folds compaction usage into the owning Turn total. To meter it: persist the compaction usage ledger on the Turn projection instead of merging only.",
+    "translation: input tokens and price are not logged \u2014 lib/llm/diagnostic_timing.py keeps output_tokens but no prompt-token field, and dispatch_total records latency only. To meter it: add prompt_tokens to the response_usage phase (or a per-call price) at the translation dispatch.",
+    "title_generation: the [TitleGen] line has prompt/completion tokens and elapsed but no cached_tokens; cost is a labeled upper bound. To meter it: log usage[\"cache_read_tokens\"] beside the existing token fields in lib/conversations/title_gen.py.",
+    "daily_report: [DailyReport] logs the request, not its usage. To meter it: log the completion usage in lib/daily_report/conversations.py.",
+    "agent.continuation_round: 1/16 rounds needed a provider retry (429 or attempt>1) \u2014 part of the quality gate.",
+    "agent.tool_round: 7/3381 rounds needed a provider retry (429 or attempt>1) \u2014 part of the quality gate.",
+    "conversation.turn_initial: 2/86 rounds needed a provider retry (429 or attempt>1) \u2014 part of the quality gate."
+  ]
+}

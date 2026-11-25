@@ -6,6 +6,7 @@ meaning-identical to the LLM, and applies that replacement across a
 whole message list.
 """
 
+from lib.llm_sanitize.context_sections import memoized_text
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -93,11 +94,24 @@ def _sanitize_gateway_content(text: str, *, spans=(), part=0) -> str:
     HTTP 450 content filter blocks on the corporate gateway.
     Only replaces exact substring matches — no regex, no false positives.
 
+    A message whose text is unchanged since the current or previous round of
+    this Turn reuses the exact result through the invocation's existing
+    ``TextMemo`` (``lib/llm_sanitize/context_sections.py``); new or changed
+    text is still scanned term by term. Lineage spans must be replayed on
+    every request, so a span-carrying message always runs the replacement.
+
     Returns:
         Sanitized text. If no replacements were made, returns original string.
     """
     if not text:
         return text
+    if spans:
+        return _replace_gateway_terms(text, spans=spans, part=part)
+    return memoized_text(('gateway_sanitize', text),
+                         lambda: _replace_gateway_terms(text))
+
+
+def _replace_gateway_terms(text: str, *, spans=(), part=0) -> str:
     replaced = []
     for blocked, safe in _GATEWAY_BLOCKED_TERMS.items():
         if blocked == safe:

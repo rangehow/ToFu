@@ -14,7 +14,10 @@ import hashlib
 import json
 import secrets
 
+from lib.log import get_logger
 from lib.model_routing.domain import ModelRoutingError
+
+logger = get_logger(__name__)
 
 ACCOUNT_METHOD = 'api_key'
 
@@ -93,11 +96,14 @@ def build_credential(document, provider: str, credential_id: str, *,
     }
 
 
-def merge_plan_provider(document: dict, provider: str) -> str:
-    """Add one authored plan template to a caller-owned aggregate candidate.
+def merge_plan_provider(document: dict, provider: str, *, probed_models=None) -> str:
+    """Add one plan subscription to a caller-owned aggregate candidate.
 
-    Returns the created ProviderAccess id. Every other collection is appended
-    from the compiled template; catalog identities are merged insert-only.
+    Returns the created ProviderAccess id. ``probed_models`` is the plan's own
+    authenticated listing: it decides membership, so the authored template
+    contributes capability facts only for the wire ids that listing reported
+    and never adds a model on its own. Omitting it (offline tooling) compiles
+    the authored full roster, which is the cold-start fallback.
     """
     from lib.model_routing.catalog_merge import merge_missing_catalog_entities
     from lib.provider.provider_template_recipes import (
@@ -108,7 +114,8 @@ def merge_plan_provider(document: dict, provider: str) -> str:
                                 kind='subscription_account_exists')
     try:
         bundle = compile_provider_template_bundle(
-            provider, official_directory=document.get('models') or [])
+            provider, official_directory=document.get('models') or [],
+            probed_models=probed_models)
     except ProviderTemplateRecipeError as error:
         raise ModelRoutingError(str(error), kind='subscription_account_unavailable') from error
     provider_row = dict(bundle['provider'])
@@ -123,24 +130,274 @@ def merge_plan_provider(document: dict, provider: str) -> str:
     return access_row['provider_access_id']
 
 
-def verify_plan_key(provider: str, api_key: str) -> dict:
-    """Prove the plan key reaches the subscription endpoint's model listing.
+def probe_plan_catalog(provider: str, api_key: str) -> dict:
+    """One authenticated plan listing, reduced to chat supply.
 
     Uses the shared discovery tranche (which applies the use-time egress
-    guard). An empty listing is a rejection: a plan key that cannot name its
-    own supply must not acquire routing credentials.
+    guard) and the common ``catalog_supply`` admission, so embedding, decision
+    and out-of-plan rows never claim a chat member. An unusable listing raises
+    the existing typed rejection.
     """
     from lib.llm_dispatch.discovery import discover_models
+    from lib.model_info.catalog_supply import eligible_catalog_rows
     from lib.oauth.subscriptions import plan_subscription
 
     spec = plan_subscription(provider)
     if spec is None:
         raise ModelRoutingError('Unknown subscription', kind='subscription_account_unavailable')
-    models = discover_models(_base_url(provider), api_key, quiet_not_found=True)
-    if not models:
+    models, effective = discover_models(
+        _base_url(provider), api_key, quiet_not_found=True, return_effective=True)
+    rows = eligible_catalog_rows(
+        [row for row in models or [] if isinstance(row, dict)])
+    if not rows:
         raise ModelRoutingError('The plan key did not expose a model listing',
                                 kind='subscription_account_key_rejected')
-    return {'ok': True, 'model_count': len(models)}
+    return {'ok': True, 'models': rows, 'source': 'probe',
+            'url': effective.rstrip('/') + '/models'}
+
+
+def verify_plan_key(provider: str, api_key: str) -> dict:
+    """Prove the plan key reaches the endpoint's listing and return that listing.
+
+    The listing is the membership evidence this connect carries; an empty one
+    stays a rejection, because a plan key that cannot name its own supply must
+    not acquire routing credentials.
+    """
+    listing = probe_plan_catalog(provider, api_key)
+    return {'ok': True, 'model_count': len(listing['models']),
+            'models': listing['models'], 'source': 'probe', 'url': listing['url']}
+
+
+def record_plan_catalog(boundary, provider: str, rows, source: str) -> bool:
+    """Persist one successful plan listing as this subscription's baseline.
+
+    Reuses the subscription catalog's cold-start snapshot: its ``source`` and
+    ``fetched_at`` are what make the probe (versus the authored template)
+    observable later.
+    """
+    from lib.provider.subscription_catalog import save_last_good
+
+    return save_last_good(boundary, provider, rows, source=source)
+
+
+def _probed_wire_ids(probed_models) -> set[str]:
+    return {str(row.get('model_id') or '').strip() for row in probed_models or ()
+            if isinstance(row, dict)} - {''}
+
+
+def authored_plan_wires(provider: str) -> set[str]:
+    """Every identity one plan template authors (logical ids and wire ids)."""
+    from lib.provider.provider_template_recipes import load_provider_templates
+
+    template = next((row for row in load_provider_templates()
+                     if row.get('key') == provider), None)
+    if template is None:
+        return set()
+    authored: set[str] = set()
+    for recipe in template.get('offering_recipes') or ():
+        model_id = str(recipe.get('model_id') or '').strip()
+        if model_id:
+            authored.add(model_id)
+        authored.update(str(wire).strip()
+                        for wire in recipe.get('request_ids') or ()
+                        if str(wire).strip())
+    return authored
+
+
+def reconcile_plan_supply(document: dict, provider: str, probed_models) -> list[str]:
+    """Withdraw plan supply the plan's own listing no longer serves.
+
+    A plan template is a cold-start baseline, so a listed roster is the only
+    evidence that makes its offline rows unavailable. Withdrawal is the same
+    structural rule the catalog sync applies to its own ``csync-offering-``
+    rows: only rows this template authored are candidates (its logical ids,
+    its wire ids, and their Deployments), a ``csync-`` row keeps its own
+    withdrawal rule, and an Offering no recipe authors is owner supply and is
+    never touched. Withdrawn identities keep their ``revocation_history``.
+    """
+    access = plan_access(document, provider)
+    if access is None:
+        return []
+    authored = authored_plan_wires(provider)
+    probed = _probed_wire_ids(probed_models)
+    if not authored or not probed:
+        return []
+    access_id = access['provider_access_id']
+    offerings = {row.get('offering_id'): row for row in document.get('offerings') or ()
+                 if isinstance(row, dict) and row.get('provider_access_id') == access_id}
+    deployments: dict[str, list[dict]] = {}
+    for row in document.get('deployments') or ():
+        if isinstance(row, dict):
+            deployments.setdefault(row.get('offering_id'), []).append(row)
+
+    withdrawn: list[str] = []
+    doomed_offerings: set[str] = set()
+    doomed_deployments: set[str] = set()
+    withdrawn_models: set[tuple[str, str]] = set()
+    for offering_id, offering in offerings.items():
+        if str(offering_id).startswith('csync-offering-'):
+            continue
+        model = offering.get('model') or {}
+        wires = [str(row.get('wire_model_id') or '').strip()
+                 for row in deployments.get(offering_id) or ()]
+        if not ((model.get('model_id') in authored)
+                or (str(offering.get('pending_model_id') or '') in authored)
+                or any(wire in authored for wire in wires)):
+            continue
+        if not any(wire in probed for wire in wires):
+            doomed_offerings.add(offering_id)
+            withdrawn.append(str(model.get('model_id')
+                                  or offering.get('pending_model_id') or offering_id))
+            if model.get('creator_id') and model.get('model_id'):
+                withdrawn_models.add((model['creator_id'], model['model_id']))
+            continue
+        for row in deployments.get(offering_id) or ():
+            wire = str(row.get('wire_model_id') or '').strip()
+            if wire in authored and wire not in probed:
+                doomed_deployments.add(str(row.get('deployment_id') or ''))
+    if not doomed_offerings and not doomed_deployments:
+        return []
+
+    document['offerings'] = [
+        row for row in document.get('offerings') or ()
+        if str(row.get('offering_id') or '') not in doomed_offerings]
+    document['deployments'] = [
+        row for row in document.get('deployments') or ()
+        if str(row.get('offering_id') or '') not in doomed_offerings
+        and str(row.get('deployment_id') or '') not in doomed_deployments]
+    if withdrawn_models:
+        for credential in document.get('credentials') or ():
+            if credential.get('provider_access_id') != access_id:
+                continue
+            authorization = credential.get('authorization') or {}
+            authorization['models'] = [
+                grant for grant in authorization.get('models') or ()
+                if (grant.get('creator_id'), grant.get('model_id')) not in withdrawn_models]
+    return sorted(withdrawn)
+
+
+def _plan_api_key(document: dict, provider: str, repository, boundary) -> str:
+    """First enabled plan credential's plaintext, or '' when unresolvable."""
+    from lib.model_routing.dispatch_adapter import decode_credential_secret
+
+    for credential in plan_credentials(document, provider):
+        if not credential.get('enabled', True):
+            continue
+        reference = str(credential.get('secret_reference') or '').strip()
+        if not reference:
+            continue
+        try:
+            plaintext = repository.resolve_secret(boundary, reference)
+            api_key, _oauth, _headers = decode_credential_secret(
+                plaintext, kind=str(credential.get('kind') or 'api_key'))
+        except Exception as exc:
+            logger.debug('[PlanSupply] secret resolve failed for %s: %s',
+                         provider, type(exc).__name__)
+            continue
+        if api_key:
+            return api_key
+    return ''
+
+
+def refresh_plan_supply(boundary, provider: str, *, repository=None,
+                        probe=None) -> dict:
+    """Re-settle one connected plan's members from its own listing.
+
+    Probe first: a successful listing is the member set and the durable
+    baseline. Only when the endpoint is unusable do the last successful
+    listing and then the authored template describe supply, which
+    ``catalog_source`` reports. A plan with neither keeps its installed
+    roster untouched — the authored fallback — so an outage never withdraws
+    supply.
+    """
+    from lib.log import audit_log
+    from lib.model_routing import ModelRoutingRepository
+    from lib.model_routing.registration import prepare_registration_document
+
+    repo = repository or ModelRoutingRepository()
+    current = repo.get(boundary)
+    if plan_access(current.document, provider) is None:
+        return {'ok': False, 'skipped': 'not_connected', 'catalog_source': 'template'}
+    source = 'template'
+    rows: list = []
+    api_key = _plan_api_key(current.document, provider, repo, boundary)
+    if api_key:
+        try:
+            listing = (probe(provider, api_key) if probe
+                       else probe_plan_catalog(provider, api_key))
+            rows = list(listing.get('models') or ())
+            if rows:
+                source = 'probe'
+                record_plan_catalog(boundary, provider, rows,
+                                    str(listing.get('url') or ''))
+        except ModelRoutingError as exc:
+            logger.warning('[PlanSupply] %s listing unavailable (%s); '
+                           'keeping last good supply', provider, exc.kind)
+    if not rows:
+        from lib.provider.subscription_catalog import load_last_good
+
+        rows = load_last_good(boundary, provider)
+        if rows:
+            source = 'last_good'
+    if not rows:
+        return {'ok': True, 'catalog_source': 'template', 'withdrawn': []}
+    document = copy.deepcopy(current.document)
+    withdrawn = reconcile_plan_supply(document, provider, rows)
+    if not withdrawn:
+        return {'ok': True, 'catalog_source': source, 'withdrawn': []}
+    try:
+        candidate = prepare_registration_document(
+            document, previous=current.document)
+        committed = repo.compare_and_swap(
+            boundary, candidate, expected_revision=current.revision)
+    except ModelRoutingError as exc:
+        # A concurrent writer owns this revision; the next pass re-reads.
+        logger.info('[PlanSupply] %s reconcile skipped (%s)', provider, exc.kind)
+        return {'ok': False, 'catalog_source': source,
+                'withdrawn': withdrawn, 'error': exc.kind}
+    audit_log('subscription_plan_supply_synced', provider=provider,
+              catalog_source=source, withdrawn=withdrawn,
+              model_routing_revision=committed.revision)
+    logger.info('[PlanSupply] %s withdrew %d unlisted model(s) from a %s '
+                'listing: %s', provider, len(withdrawn), source, withdrawn)
+    return {'ok': True, 'catalog_source': source, 'withdrawn': withdrawn,
+            'revision': committed.revision}
+
+
+def refresh_plan_supplies(boundary, *, repository=None, probe=None) -> dict:
+    """Re-settle every connected plan-key subscription from its own listing.
+
+    Best effort by contract: this rides a status read, so an unreadable
+    authority or one unreachable endpoint never fails the caller. Each
+    provider settles independently; a failure keeps its installed roster.
+    """
+    from lib.model_routing import ModelRoutingRepository
+    from lib.oauth.subscriptions import subscription_specs
+
+    repo = repository or ModelRoutingRepository()
+    try:
+        document = repo.get(boundary).document
+    except Exception as exc:
+        logger.warning('[PlanSupply] authority unavailable (%s); supply left '
+                       'as installed', type(exc).__name__)
+        return {}
+    connected = {row.get('provider_id')
+                 for row in document.get('provider_accesses') or ()
+                 if isinstance(row, dict)}
+    results = {}
+    for spec in subscription_specs():
+        if not spec.is_plan_key or spec.provider_id not in connected:
+            continue
+        try:
+            results[spec.provider_id] = refresh_plan_supply(
+                boundary, spec.provider_id, repository=repo, probe=probe)
+        except Exception as exc:
+            logger.warning('[PlanSupply] %s settle failed (%s); keeping '
+                           'installed supply', spec.provider_id,
+                           type(exc).__name__)
+            results[spec.provider_id] = {'ok': False,
+                                         'error': type(exc).__name__}
+    return results
 
 
 def _base_url(provider: str) -> str:
@@ -199,6 +456,7 @@ def credential_for_account(document, provider: str, account_id: str):
 __all__ = [
     'ACCOUNT_METHOD',
     'account_id_for_credential',
+    'authored_plan_wires',
     'build_credential',
     'credential_for_account',
     'merge_plan_provider',
@@ -206,6 +464,11 @@ __all__ = [
     'plan_access',
     'plan_account_rows',
     'plan_credentials',
+    'probe_plan_catalog',
+    'reconcile_plan_supply',
+    'record_plan_catalog',
+    'refresh_plan_supplies',
+    'refresh_plan_supply',
     'secret_payload',
     'subject_fingerprint',
     'verify_plan_key',

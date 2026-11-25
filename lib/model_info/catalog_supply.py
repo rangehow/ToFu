@@ -19,7 +19,11 @@ missing fact:
   subscription templates document as unavailable to external harnesses.
 
 Rows without these declarations stay eligible, so ordinary relays and local
-engines are unaffected.
+engines are unaffected. That fail-open is wrong when a *subscription plan's*
+listing would create supply on its own: there an undeclared row is unknown,
+not chat. :func:`declares_chat_supply` is the positive-evidence verdict used
+for that decision, so a plan listing can never promote a video, image, audio,
+decision or free-tier row into chat supply by staying silent.
 """
 
 from __future__ import annotations
@@ -78,5 +82,27 @@ def eligible_catalog_rows(rows: Iterable[Any]) -> list[dict]:
     return [row for row in rows if row_is_chat_supply(row)]
 
 
+def declares_chat_supply(row: Any) -> bool:
+    """True when one catalog row POSITIVELY declares itself as chat supply.
+
+    Positive evidence is a non-chat-excluded declared ``type``, a declared
+    chat ``api`` face, or a non-empty paid-plan allowance. Capabilities that
+    discovery inferred from the id are not a declaration: a plan listing that
+    describes nothing (2026-11-25 audit: bailian's rows carry no ``type``,
+    ``api`` or plan usage at all) leaves every row unknown, and unknown is not
+    a reason to manufacture chat supply. Membership an authored plan template
+    already documents does not need this verdict; only a row the listing
+    alone would introduce does.
+    """
+    if not row_is_chat_supply(row):
+        return False
+    if _declared_type(row):
+        return True
+    if set(_faces(row)) & CHAT_FACES:
+        return True
+    plans = row.get('included_in_plans')
+    return isinstance(plans, list) and bool(plans)
+
+
 __all__ = ['CHAT_FACES', 'NON_CHAT_FACES', 'NON_CHAT_TYPES',
-           'eligible_catalog_rows', 'row_is_chat_supply']
+           'declares_chat_supply', 'eligible_catalog_rows', 'row_is_chat_supply']

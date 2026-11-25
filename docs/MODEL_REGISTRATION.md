@@ -2201,6 +2201,51 @@ owner rows to force agreement. Specifications:
 `tests/providers/test_provider_catalog_sync.py` and
 `tests/model_routing/test_model_routing_discovered_provider.py`.
 
+### Subscription plans take members from their own listing
+
+Owner decision 2026-11-25. Problem: subscription logins published their
+members from a static roster. Codex and the OAuth logins already prefer a
+probe (remote catalogue, then last good, then a static table), but a plan-key
+subscription compiled its authored template at connect time
+(`lib/oauth/plan_accounts.py`), so a plan that shipped a model showed it late
+or never, and a plan that retired one kept routing an id no listing served.
+Decision: a plan-key subscription's members are the authored recipes the
+plan's own `GET /models` listing reports, and nothing else. The template still
+owns the capability facts (wire ids, context window, reasoning profile) for
+those ids; it never adds a member. A listed row no recipe authors joins only
+when that row *declares* chat supply — a non-chat-excluded `type`, a declared
+chat `api` face, or a non-empty paid-plan allowance
+(`lib/model_info/catalog_supply.declares_chat_supply`). An undeclared row, an
+embedding, decision, media or free-tier row is not chat supply, so a silent
+listing can never manufacture routable models. Candidates still pass the
+shared admission boundary: an unregistered identity stays provider-scoped
+(`pending_identity`) and a known identity without maintained facts is a
+non-callable draft. Probe availability, never a heuristic, picks the source:
+a successful listing is the member set and is recorded as that subscription's
+cold-start baseline; an unreachable endpoint falls back to that recorded
+listing, then to the authored roster, reported as `catalog_source`
+`probe` | `last_good` | `template`. Authored rows the listing no longer
+reports are withdrawn structurally, the same shape as the catalogue sync's
+own `csync-offering-` withdrawal: only rows the template authored are
+candidates, sync-owned pending rows keep their own withdrawal rule, and an
+Offering no recipe authors is owner supply. Reconciliation runs when a plan
+key is added (a fresh connect, or a key added to a cold-start template
+install) or replaced, on the Settings status read and on the existing
+catalogue-sync sweep; that sweep also refuses to add an undeclared plan row,
+and the user-tier template `record_probe_catalog` writes stores only declared
+chat rows, so a plan that declares nothing keeps its authored roster.
+Alternatives rejected: letting the listing add every eligible row (OpenCode
+Go lists 37 rows, 10 of them free-tier, decision, embedding or otherwise
+deliberately excluded), treating inferred capabilities as a declaration
+(`wan3.0-video` arrives as `text`), and replacing the whole access to drop
+the extras (that discards owner disables and grants for the models the plan
+still serves). A listing is member evidence, not key proof: some plan
+endpoints answer `/models` without authenticating, so key validity keeps its
+own existing check. Specifications: `tests/providers/test_plan_probe_supply.py`,
+`tests/model_routing/test_catalog_supply.py`,
+`tests/providers/test_subscription_catalog_baseline.py` and
+`tests/providers/test_provider_catalog_sync.py`.
+
 ### Oversized listings
 
 Owner decision 2026-10-31. Problem: creating a provider from an authenticated

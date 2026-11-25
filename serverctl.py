@@ -1448,6 +1448,67 @@ def _wait_ready(timeout: float, *, progress: _StartupProgress | None = None) -> 
         time.sleep(min(0.5, remaining))
 
 
+_ACCESS_LOG_UI_REQUEST = re.compile(
+    r'\[(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4})\].*?'
+    r'"GET /(?:\?[^"]*)? (?:HTTP/)?[0-9.]+" \d{3} \S+ "[^"]*" "([^"]*)"\s*$')
+
+
+def _last_browser_ui_request(access_log: Path) -> float | None:
+    """Epoch of the last browser load of the HTML shell, or None.
+
+    Reads the access log instead of adding a request counter: the manager
+    already owns this file, and the question is historical ("did any browser
+    load this worker?"), not live traffic. Probes, curl and headless test
+    clients do not prove a human-facing client is reachable.
+    """
+    try:
+        with open(access_log, 'rb') as handle:
+            handle.seek(0, os.SEEK_END)
+            end = handle.tell()
+            start = max(0, end - 2 * 1024 * 1024)
+            handle.seek(start)
+            data = handle.read()
+    except OSError:
+        return None
+    text = data.decode('utf-8', 'replace')
+    if start:
+        text = text.split('\n', 1)[-1]
+    for line in reversed(text.splitlines()):
+        match = _ACCESS_LOG_UI_REQUEST.search(line)
+        if not match:
+            continue
+        user_agent = match.group(2)
+        if 'Mozilla/' not in user_agent or 'HeadlessChrome' in user_agent:
+            continue
+        try:
+            return datetime.strptime(
+                match.group(1), '%d/%b/%Y:%H:%M:%S %z').timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def _client_ui_load_state(status: dict | None, *, access_log: Path | None = None) -> dict:
+    """Flag a worker no browser has loaded since it started.
+
+    A client-side forward can accept TCP and never forward a byte (VS Code
+    Remote-SSH after a VPN reconnect is the observed case). The server sees no
+    request at all, so health stays green while the user's page hangs. A
+    browser load older than this worker's start is the server-visible
+    signature; the port is local to the client and cannot be repaired here.
+    """
+    try:
+        started = float((status or {}).get('processStartedAt') or 0)
+    except (TypeError, ValueError):
+        started = 0.0
+    last = _last_browser_ui_request(
+        access_log or (Path(PROJECT) / 'logs' / 'access.log'))
+    return {
+        'clientUiLastRequestAt': last,
+        'clientUiLoadStale': bool(started and last is not None and last < started),
+    }
+
+
 def _print_status(status: dict, *, manager_online: bool = True) -> None:
     print(f"Manager : {'running' if manager_online else 'not running'}"
           + (f" (PID {status.get('managerPid')})" if status.get('managerPid') else ''))
@@ -1468,6 +1529,15 @@ def _print_status(status: dict, *, manager_online: bool = True) -> None:
     print(f"Port    : {status.get('port', os.environ.get('PORT', '15000'))}")
     if status.get('launchSource'):
         print(f"Source  : {status['launchSource']}")
+    if status.get('clientUiLoadStale'):
+        last = status.get('clientUiLastRequestAt')
+        when = (time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(last)))
+                if last else 'never')
+        print(f'Clients : no browser UI load since this worker started (last {when})')
+        print('          If localhost times out on the client while this host answers '
+              '/api/health,')
+        print('          the client-side port forward is stale: reload/reconnect the editor '
+              'window or re-add the port.')
     if status.get('workerFailureCount') is not None:
         recent = status.get('recentFailureCount')
         window = status.get('failureWindowSeconds')
@@ -1935,6 +2005,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         _service_url(status) if ready else
         ((port_drift or {}).get('url')
          if (port_drift or {}).get('ready') else None))
+    status = {**status, **_client_ui_load_state(status)}
     if args.json:
         print(json.dumps({**status, 'commandOk': True, 'managerOnline': online,
                           'ready': ready, 'startupStuck': startup_stuck,

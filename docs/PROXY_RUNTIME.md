@@ -359,6 +359,21 @@ the forwarding service under explicit operator authorization, preserving the
 live application and in-flight tasks; repeatedly restarting Tofu does not release
 proxy-owned sockets. Verify the actual forwarded route again after recovery.
 
+A dead client-side listener is a distinct failure with the same "page hangs"
+symptom. After a VPN drop or sleep, the IDE can keep an existing forwarded port
+accepting local TCP while its tunnel carries no bytes; the browser stays on a
+spinner and `logs/access.log` receives no request at all. The server cannot see
+that listener, so restarting the worker does not rebuild it and health stays
+green. `serverctl status` therefore reads the last real browser load of the
+HTML shell (probes, `curl`, and headless clients excluded) and prints a
+`Clients:` warning when it predates the running worker; the warning names the
+stale client-side forward and the recovery. First try `Developer: Reload
+Window` or `Remote-SSH: Reconnect to Host`, then re-add the forwarded port.
+Sockets retained by the forwarding process are released only by restarting that
+process (a full editor quit), which is the operator's explicit choice. An
+independent `ssh -N -L <spare-port>:127.0.0.1:<tofu-port> <user>@<host>` tunnel
+remains the fallback that does not depend on the editor's forwarder.
+
 ### Operator-installed response cancellation adapter
 
 Problem: older code-server/http-proxy installations listen for an aborted incoming

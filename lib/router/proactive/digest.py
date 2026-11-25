@@ -7,46 +7,92 @@ digest, projects active but silent, and daily figures. Skipped when empty.
 Delivered through the outbox to every enabled command chat (大象, 微信, …), or
 as an in-app report Turn in the Global Router conversation.
 
+Every section names concrete subjects (count, project, conversation, first-seen
+or due time) and uses the owner's UI language for its own copy; the internal
+producer key and error-kind enum never reach the owner.
+
 Entry points: assemble_digest, run_digest.
 Dependencies: router.proactive.questions, conversations.coordinator_progress,
 router.watchdog.signals, channels.store, channels.outbox,
-conversations.coordinator_reports.
+conversations.coordinator_reports, router.proactive.digest_messages.
 """
 from __future__ import annotations
 
 from datetime import datetime
-import time
 
 from lib.identity import require_user_id
 from lib.log import get_logger
 
+from .digest_messages import error_titles, messages, resolve_ui_language
+
 logger = get_logger(__name__)
 
 
-def _fault_section(signals):
-    """Open faults grouped by producer and error kind, so repeats do not flood the digest."""
+def _project_name(path) -> str:
+    return str(path or '').rstrip('/').rsplit('/', 1)[-1]
+
+
+def _stamp(milliseconds) -> str:
+    if not milliseconds:
+        return '—'
+    try:
+        return datetime.fromtimestamp(int(milliseconds) / 1000).strftime('%m-%d %H:%M')
+    except (TypeError, ValueError, OSError):
+        return '—'
+
+
+def _window_since(value) -> str:
+    try:
+        return datetime.fromisoformat(str(value)).strftime('%Y-%m-%d %H:%M')
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _fault_section(signals, copy, titles):
+    """Open faults grouped by error kind, naming every affected role and conversation."""
     groups = {}
     for signal in signals:
         error = signal.get('error') or {}
-        key = (str(signal.get('source') or '?'), str(error.get('kind') or '?'))
-        group = groups.setdefault(key, {'count': 0, 'detail': '', 'conversations': set()})
-        group['count'] += 1
-        if not group['detail']:
-            group['detail'] = str(error.get('detail') or '')
+        kind = str(error.get('kind') or '')
         subject = signal.get('subject') or {}
-        if subject.get('conversationId'):
-            group['conversations'].add(str(subject['conversationId']))
+        conversation = str(subject.get('conversationId') or '')
+        role = str(subject.get('role') or '')
+        project = str(subject.get('projectPath') or '')
+        created = int(signal.get('createdAt') or 0)
+        group = groups.setdefault(
+            kind, {'count': 0, 'subjects': {}, 'first': created, 'projects': set()})
+        group['count'] += 1
+        identity = (conversation, role)
+        group['subjects'][identity] = group['subjects'].get(identity, 0) + 1
+        if created and (not group['first'] or created < group['first']):
+            group['first'] = created
+        # The Router's and Watchdog's own homes are not projects.
+        if project and role not in ('global_router', 'watchdog'):
+            group['projects'].add(_project_name(project))
     if not groups:
         return None
-    lines = [f'**{len(signals)} open fault(s), {len(groups)} group(s):**']
-    for (source, kind), group in sorted(groups.items(), key=lambda item: (-item[1]['count'], item[0])):
-        scope = f', {len(group["conversations"])} conversation(s)' if len(group['conversations']) > 1 else ''
-        detail = group['detail'][:120]
-        lines.append(f'- {source} ×{group["count"]} ({kind}{scope})' + (f': {detail}' if detail else ''))
+    lines = [copy['faults_title'].format(count=len(signals))]
+    for kind, group in sorted(groups.items(),
+                              key=lambda item: (-item[1]['count'], item[0])):
+        title = titles.get(f'err.k.{kind}.title') or copy['unknown_fault'].format(kind=kind)
+        lines.append(copy['fault_group'].format(title=title, count=group['count']))
+        subjects = []
+        for (conversation, role), count in sorted(
+                group['subjects'].items(), key=lambda item: (-item[1], item[0])):
+            label = copy.get('role_' + role, copy['role_task']) if role else copy['role_task']
+            subjects.append(copy['fault_conversation'].format(
+                conversation=conversation or copy['unknown_subject'],
+                role=label, count=count))
+        lines.append(copy['fault_subjects'].format(
+            subjects=copy['list_separator'].join(subjects),
+            first=_stamp(group['first'])))
+        if group['projects']:
+            lines.append(copy['fault_projects'].format(
+                projects=copy['list_separator'].join(sorted(group['projects']))))
     return '\n'.join(lines)
 
 
-def assemble_digest(owner, *, client=None, now=None, task=None):
+def assemble_digest(owner, *, client=None, now=None, task=None, language=None):
     """Build the digest text from durable records. Returns (text, counts) or (None, {})."""
     owner = require_user_id(owner, context='digest')
     from lib.router.proactive.questions import open_questions
@@ -54,7 +100,11 @@ def assemble_digest(owner, *, client=None, now=None, task=None):
     from lib.router.projects import router_projects
 
     now = now or datetime.now()
+    now_ms = int(now.timestamp() * 1000)
+    language = language or resolve_ui_language(owner, client=client)
+    copy = messages(language)
     sections = []
+    projects = {'projects': []}
 
     # 1. Open decisions (blocking first, then oldest).
     questions = open_questions(owner, client=client)
@@ -62,14 +112,19 @@ def assemble_digest(owner, *, client=None, now=None, task=None):
         blocking = [q for q in questions if q.get('blocking')]
         nonblocking = [q for q in questions if not q.get('blocking')]
         ordered = blocking + nonblocking
-        lines = [f'**{len(questions)} decision(s) waiting for you:**']
+        lines = [copy['questions_title'].format(count=len(questions))]
         for q in ordered:
-            age_h = int((time.time() * 1000 - q.get('createdAt', 0)) / 3_600_000)
-            age = f'{age_h}h' if age_h < 48 else f'{age_h // 24}d'
-            prefix = '⏸ ' if q.get('blocking') else '  '
-            lines.append(f'{prefix}{q["question"]} ({age})')
+            age_h = int((now_ms - int(q.get('createdAt') or 0)) / 3_600_000)
+            age = (copy['age_hours'].format(count=max(age_h, 0)) if age_h < 48
+                   else copy['age_days'].format(count=age_h // 24))
+            marker = '⏸ ' if q.get('blocking') else ''
+            lines.append(copy['question_line'].format(
+                marker=marker, question=q.get('question') or '', age=age))
+            if q.get('coordinatorId'):
+                lines.append(copy['question_source'].format(
+                    conversation=q['coordinatorId']))
             if q.get('default'):
-                lines.append(f'   Default: {q["default"]}')
+                lines.append(copy['question_default'].format(default=q['default']))
         sections.append('\n'.join(lines))
 
     # 2. Overdue commitments.
@@ -87,17 +142,21 @@ def assemble_digest(owner, *, client=None, now=None, task=None):
             for receipt in head.get('commitments', []):
                 if receipt['state'] != 'open':
                     continue
-                if receipt['dueAt'] < time.time() * 1000 and 'wake' in receipt:
+                if receipt['dueAt'] < now_ms and 'wake' in receipt:
                     overdue.append({'title': receipt['title'], 'project': entry['project_path'],
                                     'dueAt': receipt['dueAt'], 'slips': receipt.get('slips', 0)})
     except Exception:
         logger.warning('[Digest] commitment scan failed', exc_info=True)
     if overdue:
-        lines = [f'**{len(overdue)} overdue promise(s):**']
+        lines = [copy['overdue_title'].format(count=len(overdue))]
         for item in overdue:
-            from lib.conversations.coordinator_commitments import iso_ms
-            lines.append(f'- "{item["title"]}" — was due {iso_ms(item["dueAt"])}'
-                         + (f' (moved {item["slips"]}x)' if item['slips'] else ''))
+            project = (copy['project_suffix'].format(project=_project_name(item['project']))
+                       if item['project'] else '')
+            slips = (copy['commitment_slips'].format(count=item['slips'])
+                     if item['slips'] else '')
+            lines.append(copy['commitment_line'].format(
+                title=item['title'], project=project,
+                due=_stamp(item['dueAt']), slips=slips))
         sections.append('\n'.join(lines))
 
     # 3. Open faults (Watchdog signals), across every open-signal page.
@@ -108,9 +167,9 @@ def assemble_digest(owner, *, client=None, now=None, task=None):
         watchdog = router_watchdog(owner, create=False, client=client)
         if watchdog['availability'] == 'available':
             faults = list(FaultSignals(owner, client=client).iter_open())
-            section = _fault_section(faults)
-            if section:
-                sections.append(section)
+            if faults:
+                sections.append(_fault_section(
+                    faults, copy, error_titles(language)))
     except Exception:
         logger.debug('[Digest] fault scan unavailable', exc_info=True)
 
@@ -124,9 +183,11 @@ def assemble_digest(owner, *, client=None, now=None, task=None):
     except Exception as error:
         logger.debug('[Digest] verified-delivery scan unavailable: %s', error)
     if deliveries:
-        lines = [f'**{len(deliveries)} verified delivery(ies):**']
+        lines = [copy['deliveries_title'].format(count=len(deliveries))]
         for item in deliveries:
-            lines.append(f'- {item["title"]}')
+            project = (copy['project_suffix'].format(project=_project_name(item['project']))
+                       if item['project'] else '')
+            lines.append(copy['delivery_line'].format(title=item['title'], project=project))
         sections.append('\n'.join(lines))
 
     # 5. Projects active but silent (no report in the last 24h).
@@ -134,11 +195,12 @@ def assemble_digest(owner, *, client=None, now=None, task=None):
     try:
         for entry in projects.get('projects', []):
             if entry.get('active_workers', 0) > 0 and not entry.get('last_report'):
-                silent.append(entry['project_path'].rsplit('/', 1)[-1])
+                silent.append(_project_name(entry['project_path']))
     except Exception as error:
         logger.debug('[Digest] active-but-silent scan unavailable: %s', error)
     if silent:
-        sections.append(f'**Active but silent:** {", ".join(silent)}')
+        sections.append(copy['silent_title'].format(
+            projects=copy['list_separator'].join(silent)))
 
     # 6. Portfolio value: approvals only the owner can give, starts with their
     # promised outcomes, and measured (or negative) results since the last digest.
@@ -154,9 +216,14 @@ def assemble_digest(owner, *, client=None, now=None, task=None):
 
     if not sections:
         return None, {}
-    text = f'📋 Daily digest — {now.strftime("%Y-%m-%d %H:%M")}\n\n' + '\n\n'.join(sections)
+    stamp = now.strftime('%Y-%m-%d %H:%M')
+    previous = (task or {}).get('last_run')
+    window = (copy['window_since'].format(since=_window_since(previous), now=stamp)
+              if previous else copy['window_day'].format(date=now.strftime('%Y-%m-%d')))
+    text = f'📋 {copy["title"]} — {stamp}\n{window}\n\n' + '\n\n'.join(sections)
     counts = {'questions': len(questions), 'overdue': len(overdue), 'faults': len(faults),
               'deliveries': len(deliveries), 'silent_projects': len(silent),
+              'language': language,
               **{f'portfolio_{key}': value for key, value in portfolio_counts.items()}}
     return text, counts
 
@@ -213,7 +280,8 @@ def run_digest(task, *, client=None, now=None):
     reports = CoordinatorReports(owner, home, client=client)
     scope = {'owner': owner, 'projectPath': home,
              'coordinatorId': router['conversationId'], 'bindingRevision': router['revision']}
-    reports.publish(scope, {'kind': 'progress', 'title': f'Daily digest {day}',
+    reports.publish(scope, {'kind': 'progress',
+                            'title': f'{messages(counts.get("language"))["title"]} {day}',
                             'message': text, 'idempotency_key': f'digest:{owner}:{day}'})
     result = f'Digest published in-app: {counts}'
     if failed:

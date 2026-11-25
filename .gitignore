@@ -259,6 +259,7 @@ __pycache__/
 !/scripts/verify.py
 !/scripts/analyze_agent_load.py
 !/scripts/harness_metrics.py
+!/scripts/cost_latency_spine.py
 !/scripts/tofudb_load_test.py
 !/scripts/agent_loop_load_test.py
 !/scripts/restart_interruptions.py

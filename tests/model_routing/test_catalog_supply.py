@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from lib.model_info.catalog_supply import eligible_catalog_rows, row_is_chat_supply
+from lib.model_info.catalog_supply import (
+    declares_chat_supply, eligible_catalog_rows, row_is_chat_supply)
 
 pytestmark = pytest.mark.unit
 
@@ -56,6 +57,23 @@ def test_rows_without_provider_declarations_stay_eligible():
     assert row_is_chat_supply({'model_id': 'plain-relay-model'})
     assert not row_is_chat_supply({'model_id': ''})
     assert not row_is_chat_supply(None)
+
+
+def test_only_a_declaration_makes_a_listing_row_chat_supply():
+    # Membership a subscription plan would create from its listing alone needs
+    # positive evidence; inferred capabilities are not a declaration.
+    assert declares_chat_supply({
+        'model_id': 'declared-chat', 'api_faces': ['chat.completions']})
+    assert declares_chat_supply({
+        'model_id': 'declared-plan', 'included_in_plans': ['go']})
+    assert declares_chat_supply({
+        'model_id': 'declared-type', 'declared_type': 'chat'})
+    assert not declares_chat_supply({
+        'model_id': 'wan3.0-video', 'capabilities': ['text']})
+    assert not declares_chat_supply({
+        'model_id': 'beam-free', 'included_in_plans': []})
+    assert not declares_chat_supply({
+        'model_id': 'gemini-embedding-2', 'declared_type': 'embedding'})
 
 
 def test_partial_listing_yields_exactly_its_usable_rows_in_order():

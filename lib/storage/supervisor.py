@@ -57,6 +57,10 @@ TOFUDB_PIN_SIDECAR_SUFFIX = '.sha256'
 MAX_TOFUDB_PIN_SIDECAR_BYTES = 4096
 MAX_TOFUDB_PROVENANCE_BYTES = 64 * 1024
 
+# One upgrade notice per authority directory per process; selection is fixed
+# for the process lifetime (docs/STORAGE.md, no runtime store switching).
+_storage_upgrade_notices: set[str] = set()
+
 _DEFAULT_RPC_DEADLINE_S = 5.0
 _MAX_RPC_DEADLINE_S = 120.0
 
@@ -1619,6 +1623,7 @@ class StorageSupervisor:
                     env,
                     allow_test_backend_override=(
                         env.get('TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE') == '1'),
+                    data_dir=self._native_data_directory(),
                 ).storage_backend
             if ready['backend'] != expected_backend:
                 raise RuntimeError('storage sidecar started an unexpected backend')
@@ -1823,15 +1828,31 @@ class StorageSupervisor:
                     continue
             return message
 
+    def _deployment_selection(self):
+        """The one backend selection for this process, with its upgrade state."""
+        from runtime_guards import load_deployment_configuration
+
+        data_dir = self._native_data_directory()
+        selection = load_deployment_configuration(
+            allow_test_backend_override=(
+                os.environ.get('TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE') == '1'),
+            data_dir=data_dir,
+        )
+        if selection.storage_migration_required and str(data_dir) not in _storage_upgrade_notices:
+            _storage_upgrade_notices.add(str(data_dir))
+            logger.warning(
+                'Storage upgrade required: an existing SQLite authority in %s is '
+                'served read/write so its data stays available; the default is '
+                'now TofuDB. Start the certified sqlite→tofudb import (Settings → '
+                'Database, or the database panel switch with migrate=true), then '
+                'restart. Startup never writes a native authority over it.',
+                data_dir)
+        return selection
+
     def _configured_backend(self) -> str:
         if self._backend is not None:
             return self._backend
-        from runtime_guards import load_deployment_configuration
-
-        return load_deployment_configuration(
-            allow_test_backend_override=(
-                os.environ.get('TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE') == '1')
-        ).storage_backend
+        return self._deployment_selection().storage_backend
 
     def _configured_transport(self) -> str:
         """Auto, daemon or embedded transport for the native authority.

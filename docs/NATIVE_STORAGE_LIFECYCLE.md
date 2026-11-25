@@ -126,7 +126,7 @@ spawns the Web worker right after the storage host, and `server.py` takes
 `data/.server.lock` before application assembly, so the SQL Sidecar refused its
 first start ("A Web process still owns project storage") and every crash or
 successor relaunch under the live worker: a fresh managed Linux install on the
-default SQLite backend never became ready. Unmanaged workers
+then-default SQLite backend never became ready. Unmanaged workers
 (`TOFU_RUN_SERVER=1`) own their Sidecar child and were unaffected. Decision: the
 SQL Sidecar entry point applies the same `serves_web_owner` verification when a
 resident host launched it (`TOFU_STORAGE_SERVICE_ID`/`_STATE` plus its parent
@@ -853,6 +853,11 @@ rollback drill) had certified other sources; its `build.json` even carried an
 earlier deployment's evidence.
 
 Decision: restarts deploy only certified engines.
+
+The personal default (docs/STORAGE.md, "Default selection and upgrades") enters
+this same gate: a fresh or existing native installation either certifies HEAD's
+engine before start or is refused with the same actionable message. An
+uncertified engine is never deployed merely because it is the default selection.
 
 The gate resolves Cargo and Rustup roots through the shared native-engine
 resolver against the invoking checkout's `.env` before spawning any check.

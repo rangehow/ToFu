@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Guard tests: install.sh's post-install DB smoke test.
 
-Background — the "SQLite is our default but is it actually usable on THIS
-box?" concern (2026-07):
-  After the SQLite-default + uv-fast-path optimization, the installer picks a
+Background — the "the selected authority must be usable on THIS box" concern
+(2026-07):
+  After the personal-default + uv-fast-path optimization, the installer picks a
   DB backend but never PROVED the chosen backend could actually open, create a
   table, and read/write. The smoke test closes that gap: it runs an
   authenticated Sidecar write → read → delete round-trip through the same
   storage boundary and resolved DB target the server will use, and ABORTS the
-  install (fail) if it can't — giving the default SQLite user PG-grade
-  confidence without paying conda's cost.
+  install (fail) if it can't — for the native default, an explicit SQLite
+  override, or an existing SQLite authority kept readable pending migration.
 
   These tests pin the contract by static analysis (no network, no DB, no
   server): the step exists in the shared tail (covers both uv + conda),
@@ -120,7 +120,18 @@ def test_smoke_failure_aborts_install():
     _ok('a failed smoke test aborts the install via fail (not warn)')
 
 
-def test_smoke_is_fixed_to_the_personal_sqlite_contract():
+def test_fresh_install_selects_the_native_default_and_respects_explicit_sqlite():
+    """One resolver owns the default; --no-tofudb persists an explicit override."""
+    text = _install_sh()
+    block = text[text.index('Step 8.5:'):text.index('if [[ "$_SELECTED_STORAGE" == "tofudb" ]]')]
+    assert 'SQLite for fresh installs' not in text
+    assert 'load_deployment_configuration({**read_dotenv_values' in block
+    assert 'TOFU_PERSONAL_STORAGE_BACKEND=tofudb' not in block  # no second default
+    assert '_set_env_var "TOFU_PERSONAL_STORAGE_BACKEND" "sqlite" "$ENV_FILE"' in text
+    _ok('fresh installs take the single native default; --no-tofudb persists SQLite')
+
+
+def test_smoke_is_fixed_to_the_personal_contract():
     """Standalone verification cannot select or fall back to another backend."""
     block = _smoke_block(_install_sh())
     assert 'load_deployment_configuration(read_dotenv_values' in block

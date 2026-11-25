@@ -70,12 +70,15 @@ def _distributed_environment(tmp_path: Path) -> dict[str, str]:
     }
 
 
-def test_personal_is_the_low_cost_sqlite_default():
-    config = load_deployment_configuration({})
+def test_fresh_personal_install_defaults_to_native_storage(tmp_path):
+    config = load_deployment_configuration({}, data_dir=tmp_path / 'data')
 
     assert config.mode == 'personal'
     assert config.process_role == 'all'
-    assert config.storage_backend == 'sqlite'
+    assert config.storage_backend == 'tofudb'
+    assert config.personal_storage_backend == 'tofudb'
+    assert config.storage_backend_source == 'default'
+    assert config.storage_migration_required is False
     assert config.tofudb_transport == 'auto'
     assert config.distributed_preview_read_only is False
     assert config.postgres_dsn == ''
@@ -101,11 +104,22 @@ def test_tofudb_transport_embedded_selects_the_in_process_native_authority():
     assert config.tofudb_transport == 'embedded'
 
 
-def test_tofudb_transport_embedded_requires_the_native_backend():
+def test_tofudb_transport_embedded_is_valid_on_the_default_backend(tmp_path):
+    config = load_deployment_configuration(
+        {'TOFUDB_TRANSPORT': 'embedded'}, data_dir=tmp_path / 'data')
+
+    assert config.storage_backend == 'tofudb'
+    assert config.tofudb_transport == 'embedded'
+
+
+def test_tofudb_transport_embedded_requires_the_native_backend(tmp_path):
     with pytest.raises(
             RuntimeError,
             match='TOFUDB_TRANSPORT=embedded requires'):
-        load_deployment_configuration({'TOFUDB_TRANSPORT': 'embedded'})
+        load_deployment_configuration(
+            {'TOFU_PERSONAL_STORAGE_BACKEND': 'sqlite',
+             'TOFUDB_TRANSPORT': 'embedded'},
+            data_dir=tmp_path / 'data')
 
 
 def test_tofudb_transport_rejects_unknown_values():

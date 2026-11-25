@@ -117,6 +117,7 @@ def installer(tmp_path):
     shutil.copy(ROOT / 'bootstrap_pkg/process_roles.py', project / 'bootstrap_pkg/process_roles.py')
     shutil.copy(ROOT / 'bootstrap_pkg/install_transaction.py', project / 'bootstrap_pkg/install_transaction.py')
     shutil.copy(ROOT / 'runtime_guards.py', project / 'runtime_guards.py')
+    shutil.copy(ROOT / 'runtime_path_policy.py', project / 'runtime_path_policy.py')
     shutil.copytree(ROOT / 'tofu_workers', project / 'tofu_workers',
                     ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     shutil.copy(ROOT / 'bootstrap_pkg/resource_policy_generated.py', project / 'bootstrap_pkg/resource_policy_generated.py')
@@ -150,6 +151,15 @@ def installer(tmp_path):
     engine = project / 'packages/tofu-db/target/release/tofu-db'
     engine.parent.mkdir(parents=True)
     _executable(engine, 'echo "fixture tofu-db"\n')
+    # Step 8.5 resolves the engine destination and runs one preparation door.
+    # The fixture pre-places the engine, so a stub satisfies that door without
+    # the full serverctl package in this disposable checkout.
+    (project / 'serverctl_pkg').mkdir()
+    (project / 'serverctl_pkg/__init__.py').write_text('')
+    (project / 'serverctl_pkg/native_engine.py').write_text(
+        'from pathlib import Path\n'
+        'def managed_engine_destination(root, environment):\n'
+        "    return Path(environment.get('TOFUDB_BIN') or Path(root) / 'packages/tofu-db/target/release/tofu-db')\n")
     (project / 'server.py').write_text(
         'import os; from pathlib import Path\n'
         'Path(os.environ["CALLS_FILE"]).open("a").write("launch:"+os.environ["PORT"]+"\\n")\n'
@@ -199,19 +209,18 @@ class StorageSupervisor:
     env = dict(os.environ, HOME=str(home), PATH=str(fake_bin) + os.pathsep + os.environ['PATH'],
                REAL_PYTHON=sys.executable, FIXTURE_PYTHON=str(python_dir / "python"), CALLS_FILE=str(tmp_path / 'calls'),
                PYTHONPATH='', PORT='18676')
-    # A fresh install selects SQLite unless .env says otherwise; a running
-    # server's own deployment selection is not an input of this disposable copy.
+    # A fresh install starts from the shipped defaults; a running server's own
+    # deployment selection and data root are not inputs of this disposable copy.
     for name in ('CONDA_PREFIX', 'CONDA_BASE', 'TOFU_PYPI_INDEX', 'TOFU_UV_LOCAL',
                  'BASH_ENV', 'ENV', 'TOFU_DEPLOYMENT_MODE', 'TOFU_PROCESS_ROLE',
                  'TOFU_PERSONAL_STORAGE_BACKEND', 'TOFUDB_TRANSPORT'):
         env.pop(name, None)
-    # A fresh install starts from the shipped deployment defaults. A pytest
-    # launched from a terminal of a running native-storage server inherits its
-    # storage selection, which would make the installer prepare a native engine
-    # this disposable checkout does not contain.
+    # A pytest launched from a terminal inherits that server's storage
+    # selection and data root, which would make this checkout resolve another
+    # installation's authority. Start from the shipped defaults instead.
     for name in [name for name in env if name.startswith('TOFUDB_')] + [
             'TOFU_PERSONAL_STORAGE_BACKEND', 'TOFU_DEPLOYMENT_MODE', 'TOFU_PROCESS_ROLE',
-            'TOFU_DISTRIBUTED_PREVIEW_MODE']:
+            'TOFU_DISTRIBUTED_PREVIEW_MODE', 'TOFU_DATA_DIR', 'TOFU_DATA_LAYOUT']:
         env.pop(name, None)
     return project, env
 
@@ -560,6 +569,11 @@ def test_default_install_defers_chromium_and_uses_candidate_python(installer):
     binding = json.loads((project / '.tofu_env.json').read_text())
     assert binding['backend'] == 'uv'
     assert '.tofu-envs' in binding['python']
+    # A fresh checkout with no explicit override installs on the native default.
+    log = Path(binding['log']).read_text() if binding.get('log') else result.stdout
+    assert 'Storage Sidecar verified (tofudb)' in (result.stdout + log)
+    env_text = (project / '.env').read_text()
+    assert 'TOFU_PERSONAL_STORAGE_BACKEND' not in env_text
 
 
 # docs/AGENT_INSTALL.md is what a coding agent runs after a user pastes the

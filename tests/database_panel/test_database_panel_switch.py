@@ -172,5 +172,48 @@ class CheckpointUuidTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 'resume_unsupported')
 
 
+def test_legacy_sqlite_authority_is_reported_and_migratable(tmp_path, monkeypatch):
+    """The implicit default keeps old SQLite readable and names the migration."""
+    import runtime_guards as guards
+
+    monkeypatch.setenv('TOFU_DATA_DIR', str(tmp_path))
+    monkeypatch.delenv('TOFU_PERSONAL_STORAGE_BACKEND', raising=False)
+    guards._native_authority_data_cache.clear()
+    (tmp_path / 'data').mkdir()
+    (tmp_path / 'data' / 'tofu.db').write_bytes(b'SQLite format 3\x00' + b'x' * 32)
+
+    assert probe.configured_backend_selection() == {
+        'backend': 'sqlite',
+        'source': 'legacy_sqlite',
+        'migrationRequired': True,
+    }
+    status = probe.engine_status(
+        runtime={'ready': False, 'state': 'stopped'})
+    assert status['backend'] == 'sqlite'
+    assert status['backendSource'] == 'legacy_sqlite'
+    assert status['migrationRequired'] is True
+    # The existing switch sees SQLite as current, so migrate=True starts the
+    # certified import instead of answering ``already_active``.
+    started = threading.Event()
+
+    def fake_run(job, binary):
+        started.set()
+
+    with patch('lib.database_panel.probe.resolve_tofudb_binary',
+               return_value='/usr/bin/tofu-db'), \
+            patch.object(switch, '_write_backend_env'), \
+            patch.object(switch, 'describe', return_value={
+                'current': 'sqlite',
+                'sqlite': {'available': True, 'hasData': True, 'dataBytes': 64},
+                'tofudb': {'available': True, 'hasData': False,
+                           'authorityPath': str(tmp_path / 'data' / 'tofudb-authority')},
+            }), \
+            patch.object(switch, '_run_migration', side_effect=fake_run):
+        result = switch.request_switch('tofudb', migrate=True)
+    assert result['migration'] == 'running'
+    assert result['migrationId']
+    assert started.wait(5)
+
+
 if __name__ == '__main__':
     unittest.main()

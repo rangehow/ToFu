@@ -3023,9 +3023,9 @@
       "status": "documented"
     },
     "TOFU_PERSONAL_STORAGE_BACKEND": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
+      "description": "Explicit personal storage authority override (sqlite or tofudb). Omitted, runtime_guards.load_deployment_configuration selects tofudb for fresh and existing native installations, keeps an existing SQLite authority readable with storage_migration_required until the certified import runs, and applies the engine certification gate before the native default is deployed.",
+      "owner": "runtime_guards.py",
+      "status": "documented"
     },
     "TOFU_PLAYWRIGHT_INSTALL": {
       "description": "",
@@ -4568,7 +4568,7 @@
       "description": "External tooling location, not a tuning knob: the eval-matrix tools directory (watch_relay_auth.py, adopt_relay_auth.py) the relay-auth adoption spec exercises; it defaults to the lane's tools directory, and pointing it at another copy (e.g. the pre-fix tools) replays the spec against them. Test-only; the server never reads it."
     }
   },
-  "legacy_count": 580,
+  "legacy_count": 579,
   "taskConfig": {
     "compaction.summaryBudgetSeconds": {
       "description": "Legacy values are ignored, including zero and positive values. Summary completion has no wall-clock deadline; cancellation and provider transport failures still apply. Elapsed duration is telemetry, never permission to adopt incomplete output or discard its source.",

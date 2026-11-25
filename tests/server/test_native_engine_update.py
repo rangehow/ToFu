@@ -252,10 +252,33 @@ def test_sql_backend_never_downloads_or_builds_native_engine(project, monkeypatc
     assert not engines.prepare(project, {'TOFU_PERSONAL_STORAGE_BACKEND': 'sqlite'}, uncertified_override=OVERRIDE)
 
 
-def test_unconfigured_personal_backend_keeps_canonical_sqlite_default(project, monkeypatch):
+def test_unconfigured_personal_backend_defaults_to_native_and_refuses_uncertified(
+        project, monkeypatch, tmp_path):
     (project / '.env').write_text('')
-    monkeypatch.setattr(engines, '_prebuilt', lambda *_: pytest.fail('default SQLite must not prepare an engine'))
-    assert not engines.prepare(project, {}, uncertified_override=OVERRIDE)
+    monkeypatch.setenv('TOFU_DATA_DIR', str(tmp_path))
+    monkeypatch.setattr(
+        engines, '_prebuilt',
+        lambda *_: pytest.fail('the default must not download an uncertified engine'))
+    monkeypatch.setattr(
+        engines, '_build',
+        lambda *a, **k: pytest.fail('the default must not compile an uncertified engine'))
+    with pytest.raises(engines.UncertifiedEngineRefusedError):
+        engines.prepare(project, {})
+
+
+def test_unconfigured_personal_backend_keeps_existing_sqlite_authority(
+        project, monkeypatch, tmp_path):
+    (project / '.env').write_text('')
+    monkeypatch.setenv('TOFU_DATA_DIR', str(tmp_path))
+    (tmp_path / 'data').mkdir()
+    (tmp_path / 'data' / 'tofu.db').write_bytes(b'SQLite format 3\x00')
+    monkeypatch.setattr(
+        engines, '_prebuilt',
+        lambda *_: pytest.fail('an existing SQLite authority must not prepare an engine'))
+    monkeypatch.setattr(
+        engines, '_build',
+        lambda *a, **k: pytest.fail('an existing SQLite authority must not build an engine'))
+    assert not engines.prepare(project, {})
 
 
 def test_cli_uses_canonical_native_selection(project, monkeypatch):
@@ -411,8 +434,12 @@ def test_nonexecutable_cargo_is_not_selected(project, tmp_path):
     (cargo_home / 'bin').mkdir(parents=True)
     (cargo_home / 'bin/cargo').write_text('not executable')
     with pytest.raises(engines.EnginePreparationError, match='Cargo was not found'):
+        # An omitted HOME would fall back to the host user's ~/.cargo, whose
+        # executable cargo this case must not search.
         engines._build(project, tmp_path,
-                       {'CARGO_HOME': str(cargo_home), 'PATH': str(tmp_path / 'empty-path')})
+                       {'HOME': str(tmp_path / 'home'),
+                        'CARGO_HOME': str(cargo_home),
+                        'PATH': str(tmp_path / 'empty-path')})
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX executable permission')

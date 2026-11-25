@@ -1,0 +1,1033 @@
+//! Exact-run Swarm lifecycle: durable run receipts, writer-epoch fences and
+//! exact teardown, mirroring the SQL authority (`_runs.py`,
+//! `_swarm_admission.py`, `_swarm_teardown.py`) so both backends settle
+//! identically. A run receipt is tenant-global keyed by the SHA-256 of its run
+//! id (the SQL `swarm_run_lifecycle.run_identity` BLOB primary key); reads stay
+//! owner fenced. A per-swarm-key index supports the legacy "key requires exact
+//! teardown" guard without scanning every receipt.
+
+use super::*;
+use crate::generated_tofudb_ir::{
+    RECORD_DOCUMENT_NAMESPACE, SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE,
+    SWARM_RUN_LIFECYCLE_NAMESPACE,
+};
+
+/// Application record namespaces shared verbatim with the SQL authority
+/// (`lib/swarm/message_contract.NAMESPACE`, `persistence_contract`).
+const MAILBOX_NAMESPACE: &str = "swarm.run_messages.v1";
+const RUN_RESULT_NAMESPACE: &str = "swarm.run_results.v1";
+const RUN_RESULT_FORMAT: &str = "tofu.swarm-run-result/v1";
+const MAILBOX_DISPOSITION_FIELD: &str = "runDisposition";
+const RUN_RESULT_FIELDS: &[&str] = &[
+    "status", "final_answer", "error_message", "contract_error", "recovery_reason",
+    "elapsed_seconds", "rounds_used", "tool_calls_made", "prompt_tokens",
+    "completion_tokens", "total_tokens", "cost_usd",
+];
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(bytes);
+    hex(&hash.finalize())
+}
+
+/// `swarm_mailbox_key`: sha256 of the compact JSON identity array.
+fn mailbox_key(owner: u64, tenant: &str, conversation: &str, run: &str, agent: &str) -> String {
+    let array = json!([owner, tenant, conversation, run, agent]);
+    let raw = serde_json::to_vec(&array).unwrap_or_default();
+    sha256_hex(&raw)
+}
+
+/// `swarm_run_result_key`: `owner:sha256(run):sha256(agent)`.
+fn run_result_key(owner: u64, run: &str, agent: &str) -> String {
+    format!("{owner}:{}:{}", sha256_hex(run.as_bytes()), sha256_hex(agent.as_bytes()))
+}
+
+/// `swarm_archive_result`: project the durable outcome fields.
+fn archive_result(result: &Value, rounds_used: u64) -> Value {
+    let mut value = Map::new();
+    if let Some(obj) = result.as_object() {
+        for field in RUN_RESULT_FIELDS {
+            if let Some(entry) = obj.get(*field) {
+                value.insert((*field).to_owned(), entry.clone());
+            }
+        }
+    }
+    if rounds_used != 0 || value.contains_key("rounds_used") {
+        value.insert("rounds_used".to_owned(), json!(rounds_used));
+    }
+    Value::Object(value)
+}
+
+fn record_read(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    namespace: &str,
+    logical_key: &str,
+) -> io::Result<Option<(Value, u64)>> {
+    let key = crate::versioned_document::record_key(
+        tx.tenant_id(), tx.owner_user_id(), namespace, logical_key,
+    )?;
+    versioned_document::get_value_with_version(database, tx, &key, namespace, logical_key)?
+        .map(|(raw, version)| {
+            let value: Value = serde_json::from_slice(&raw)
+                .map_err(|_| invalid_data("swarm record value is malformed"))?;
+            Ok((value, version))
+        })
+        .transpose()
+}
+
+fn record_put(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    namespace: &str,
+    logical_key: &str,
+    value: &Value,
+    expected_version: u64,
+    now_ms: u64,
+) -> io::Result<()> {
+    let key = crate::versioned_document::record_key(
+        tx.tenant_id(), tx.owner_user_id(), namespace, logical_key,
+    )?;
+    versioned_document::put_with_blob_owner_bounded(
+        database,
+        tx,
+        PutRequest {
+            key,
+            namespace: namespace.to_owned(),
+            logical_key: logical_key.to_owned(),
+            value_json: encode(value, "swarm record")?,
+            expected_version: Some(expected_version),
+            updated_at_ms: now_ms.max(1),
+        },
+        tx.owner_user_id(),
+        MAX_SWARM_AGENT_CORE_BYTES,
+    )?;
+    Ok(())
+}
+
+/// Mirror `_runs._guard_swarm_checkpoint_run`: the writer-epoch fence shared by
+/// agent save/append/checkpoint.mark. Legacy writers without a managed run pass
+/// through unchanged.
+pub(super) fn guard_checkpoint_run(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    payload: &Map<String, Value>,
+    swarm_key: &str,
+) -> io::Result<()> {
+    if !payload.contains_key("run_id") && !key_has_lifecycle(database, tx, swarm_key)? {
+        return Ok(());
+    }
+    let run = required_text(payload, "run_id", 4096)?;
+    let Some(header) = session_header(database, tx, swarm_key)? else {
+        return Err(conflict("checkpoint requires its exact current swarm run"));
+    };
+    if header.document.task_id != run || !writable_status(&header.state.status) {
+        return Err(conflict("checkpoint requires its exact current swarm run"));
+    }
+    let receipt = lifecycle_row(database, tx, run, None)?;
+    let epoch = payload.get("checkpoint_writer_epoch").and_then(Value::as_u64).unwrap_or(0);
+    let current = receipt.as_ref().and_then(|r| r.get("checkpoint_writer_epoch")).and_then(Value::as_u64).unwrap_or(0);
+    if epoch != current {
+        return Err(conflict("checkpoint requires its exact current swarm writer"));
+    }
+    Ok(())
+}
+
+/// Mirror `_runs._advance_swarm_checkpoint_revision`: a managed run's session
+/// revision advances on every checkpoint write so a backdated wall-clock cannot
+/// evade the rebind CAS.
+pub(super) fn advance_checkpoint_revision(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    swarm_key: &str,
+) -> io::Result<()> {
+    if !key_has_lifecycle(database, tx, swarm_key)? {
+        return Ok(());
+    }
+    let Some(header) = session_header(database, tx, swarm_key)? else {
+        return Ok(());
+    };
+    let mut state = header.state.clone();
+    state.updated_at += 1;
+    replace_resumable_index(database, tx, swarm_key, Some(&header.state), Some(&state))?;
+    database.entity_put(
+        tx,
+        session_state_key(tx, swarm_key)?,
+        encode(&state, "swarm session state")?,
+    )
+}
+
+/// Exact `swarm.agents.mark_delivered` (task_id fenced). Unlike legacy
+/// acknowledge_results the writer epoch must equal the receipt's, not zero.
+pub(super) fn mark_delivered_exact(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    request: &Request,
+) -> io::Result<Option<Vec<u8>>> {
+    let p = &request.payload;
+    let swarm_key = required_text(p, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
+    let task_id = required_text(p, "task_id", 4096)?;
+    let Some(header) = session_header(database, tx, swarm_key)? else {
+        return bounded_response(&json!({"changed":0}));
+    };
+    if header.document.task_id != task_id {
+        return bounded_response(&json!({"changed":0}));
+    }
+    let receipt = lifecycle_row(database, tx, &task_id, None)?;
+    let epoch = p.get("checkpoint_writer_epoch").and_then(Value::as_u64).unwrap_or(0);
+    let current = receipt.as_ref().and_then(|r| r.get("checkpoint_writer_epoch")).and_then(Value::as_u64).unwrap_or(0);
+    if epoch != current {
+        return bounded_response(&json!({"changed":0}));
+    }
+    let ids = p.get("agent_ids").and_then(Value::as_array)
+        .ok_or_else(|| invalid_input("invalid swarm agent_ids"))?;
+    if ids.len() > MAX_SWARM_AGENT_IDS_PER_DELIVERY {
+        return Err(invalid_input("invalid swarm agent_ids"));
+    }
+    let mut unique = BTreeSet::new();
+    for value in ids {
+        let id = value.as_str()
+            .filter(|id| !id.is_empty() && id.chars().count() <= MAX_SWARM_AGENT_ID_CHARACTERS)
+            .ok_or_else(|| invalid_input("invalid swarm agent_ids"))?;
+        unique.insert(id.to_owned());
+    }
+    let mut changed = 0_u64;
+    let mut resumable_delta = 0_u64;
+    for agent_id in unique {
+        let Some(mut state) = read_agent_state(database, tx, swarm_key, &agent_id)? else {
+            continue;
+        };
+        changed += 1;
+        if state.status == "completed" && !state.delivered {
+            resumable_delta += 1;
+        }
+        state.delivered = true;
+        database.entity_put(
+            tx,
+            agent_key(tx, SWARM_AGENT_STATE_NAMESPACE, swarm_key, &agent_id)?,
+            encode(&state, "swarm agent state")?,
+        )?;
+    }
+    if resumable_delta > 0 {
+        update_session_state(database, tx, swarm_key, |session| {
+            session.resumable_agents = session.resumable_agents
+                .checked_sub(resumable_delta)
+                .ok_or_else(|| invalid_data("swarm resumable count underflow"))?;
+            Ok(())
+        })?;
+    }
+    bounded_response(&json!({"changed":changed}))
+}
+
+/// Agent writes always pass the writer-epoch fence (legacy keys without a
+/// managed run pass through unchanged) and advance a managed run's revision.
+pub(super) fn agent_save_fenced(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    request: &Request,
+) -> io::Result<Option<Vec<u8>>> {
+    let swarm_key = required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
+    guard_checkpoint_run(database, tx, &request.payload, swarm_key)?;
+    let result = super::agent_save(database, tx, request)?;
+    advance_checkpoint_revision(database, tx, swarm_key)?;
+    Ok(result)
+}
+
+pub(super) fn agent_append_fenced(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    request: &Request,
+) -> io::Result<Option<Vec<u8>>> {
+    let swarm_key = required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
+    guard_checkpoint_run(database, tx, &request.payload, swarm_key)?;
+    let result = super::agent_append(database, tx, request)?;
+    advance_checkpoint_revision(database, tx, swarm_key)?;
+    Ok(result)
+}
+
+pub(super) fn agent_checkpoint_mark_fenced(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    request: &Request,
+) -> io::Result<Option<Vec<u8>>> {
+    let swarm_key = required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
+    guard_checkpoint_run(database, tx, &request.payload, swarm_key)?;
+    let result = super::agent_checkpoint_mark(database, tx, request)?;
+    advance_checkpoint_revision(database, tx, swarm_key)?;
+    Ok(result)
+}
+
+fn binding_matches(binding: &Value, ident: &Value) -> bool {
+    let Some(binding) = binding.as_object() else {
+        return false;
+    };
+    for (key, field) in [
+        ("swarm_key", "swarmKey"), ("run_id", "swarmRunId"), ("owner_id", "owner"),
+        ("tenant_id", "tenant"), ("conversation_id", "conversationId"),
+        ("project_path", "projectPath"),
+    ] {
+        if binding.get(field) != ident.get(key) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Mirror `_swarm_teardown._verify_archives`: every roster agent must already
+/// have a matching durable run-result archive; seal any unsealed one.
+fn verify_archives(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    ident: &Value,
+    swarm_key: &str,
+    now_ms: u64,
+) -> io::Result<()> {
+    let owner = ident["owner_id"].as_u64().unwrap_or(0);
+    let run = ident["run_id"].as_str().unwrap_or("");
+    for agent in load_agents(database, tx, swarm_key)? {
+        let agent_id = agent["agent_id"].as_str().unwrap_or("");
+        let rounds = agent["rounds_used"].as_u64().unwrap_or(0);
+        let key = run_result_key(owner, run, agent_id);
+        let Some((mut value, version)) = record_read(database, tx, RUN_RESULT_NAMESPACE, &key)? else {
+            return Err(conflict("exact swarm agent archive is missing or stale"));
+        };
+        let expected_result = archive_result(&agent["result"], rounds);
+        let result_matches = value.get("result").map(|r| canonical_bytes(r).ok())
+            == Some(canonical_bytes(&expected_result).ok());
+        if value.get("format") != Some(&json!(RUN_RESULT_FORMAT))
+            || value.get("agentId") != Some(&json!(agent_id))
+            || value.get("ownerId") != Some(&json!(owner))
+            || value.get("swarmRunId") != Some(&json!(run))
+            || value.get("swarmKey") != ident.get("swarm_key")
+            || value.get("conversationId") != ident.get("conversation_id")
+            || value.get("role") != Some(&agent["role"])
+            || value.get("objective") != Some(&agent["objective"])
+            || value.get("status") != Some(&agent["status"])
+            || !result_matches
+        {
+            return Err(conflict("exact swarm agent archive is missing or stale"));
+        }
+        if value.get("sealedByTeardown") != Some(&json!(true)) {
+            value["sealedByTeardown"] = json!(true);
+            record_put(database, tx, RUN_RESULT_NAMESPACE, &key, &value, version, now_ms)?;
+        }
+    }
+    Ok(())
+}
+
+/// Exact `swarm.session.delete_exact`: disposition upgrade, mailbox disposal,
+/// archive sealing and (for the current session) row deletion. Mirrors
+/// `_swarm_teardown.delete_exact`.
+pub(super) fn delete_exact(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    request: &Request,
+) -> io::Result<Option<Vec<u8>>> {
+    let p = &request.payload;
+    let ident = identity(p)?;
+    let disposition = p.get("disposition").and_then(Value::as_str)
+        .filter(|d| disposition_priority(d).is_some())
+        .ok_or_else(|| invalid_input("invalid trusted swarm disposition"))?;
+    let swarm_key = ident["swarm_key"].as_str().unwrap_or("");
+    let run = ident["run_id"].as_str().unwrap_or("");
+    let owner = ident["owner_id"].as_u64().unwrap_or(0);
+    let header = session_header(database, tx, swarm_key)?;
+    let mut receipt = lifecycle_row(database, tx, run, None)?;
+    let exact = header_matches(header.as_ref(), &ident);
+    let unchanged = json!({"deleted":false, "mailboxes_changed":0});
+    if let Some(receipt) = &receipt {
+        if receipt.get("identity") != Some(&ident) {
+            return bounded_response(&unchanged);
+        }
+    }
+    if disposition != "stop" {
+        let epoch = p.get("checkpoint_writer_epoch").and_then(Value::as_u64).unwrap_or(0);
+        let current = receipt.as_ref().and_then(|r| r.get("checkpoint_writer_epoch")).and_then(Value::as_u64).unwrap_or(0);
+        if epoch != current {
+            return Err(conflict("swarm retirement requires its exact current swarm writer"));
+        }
+    }
+    if exact {
+        let header = header.as_ref().unwrap();
+        if read_lifecycle_row(database, tx, run)?.is_none() {
+            receipt = Some(reserve_lifecycle(database, tx, &ident, &header.document.config, &header.document.specs)?);
+        }
+        let receipt = receipt.as_ref().unwrap();
+        if !receipt["disposition"].is_null() {
+            return Err(invalid_data("disposed swarm run still has a live session"));
+        }
+        verify_archives(database, tx, &ident, swarm_key, request.now_ms)?;
+    } else {
+        let dispose_ready = receipt.as_ref().is_some_and(|r| !r["disposition"].is_null());
+        let header_is_run = header.as_ref().is_some_and(|h| h.document.task_id == run);
+        if !dispose_ready || header_is_run {
+            return bounded_response(&unchanged);
+        }
+    }
+    let receipt = receipt.as_ref().unwrap();
+    let previous = receipt["disposition"].as_str();
+    if let Some(previous) = previous {
+        if disposition_priority(previous) >= disposition_priority(disposition) {
+            return bounded_response(&unchanged);
+        }
+    }
+    update_lifecycle(database, tx, &receipt_with(receipt, "disposition", json!(disposition)))?;
+
+    // Dispose the run's mailboxes. Keys are derived from the accepted roster so
+    // no full mailbox scan is needed; each binding is re-verified before write.
+    let mut mailboxes_changed = 0_u64;
+    let tenant = ident["tenant_id"].as_str().unwrap_or("");
+    let conversation = ident["conversation_id"].as_str().unwrap_or("");
+    let roster = receipt["roster"].as_array().cloned().unwrap_or_default();
+    for spec in roster {
+        let Some(agent_id) = spec.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let key = mailbox_key(owner, tenant, conversation, run, agent_id);
+        let Some((mut value, version)) = record_read(database, tx, MAILBOX_NAMESPACE, &key)? else {
+            continue;
+        };
+        let Some(binding) = value.get("binding").cloned() else {
+            continue;
+        };
+        if !binding_matches(&binding, &ident) {
+            continue;
+        }
+        if value.get("agentId").and_then(Value::as_str) != Some(agent_id) {
+            continue;
+        }
+        let previous = value.get(MAILBOX_DISPOSITION_FIELD).and_then(Value::as_str);
+        if let Some(previous) = previous {
+            if disposition_priority(previous).is_none() {
+                return Err(invalid_data("invalid stored swarm disposition"));
+            }
+            if disposition_priority(previous) >= disposition_priority(disposition) {
+                continue;
+            }
+        } else if !exact {
+            continue;
+        }
+        value[MAILBOX_DISPOSITION_FIELD] = json!(disposition);
+        record_put(database, tx, MAILBOX_NAMESPACE, &key, &value, version, request.now_ms)?;
+        mailboxes_changed += 1;
+    }
+    if exact {
+        super::session_delete(database, tx, request)?;
+    }
+    bounded_response(&json!({"deleted":exact, "mailboxes_changed":mailboxes_changed}))
+}
+
+/// Disposition upgrade priority, identical to SWARM_DISPOSITION_PRIORITY.
+fn disposition_priority(disposition: &str) -> Option<u64> {
+    match disposition {
+        "ordinary_retirement" => Some(0),
+        "stop" | "replacement" => Some(1),
+        _ => None,
+    }
+}
+
+/// Canonical sorted-key JSON bytes, matching the SQL authority's
+/// `orjson.OPT_SORT_KEYS` comparison of accepted config/specs/roster.
+fn canonical_bytes(value: &Value) -> io::Result<Vec<u8>> {
+    let raw = serde_json::to_vec(value).map_err(|_| invalid_data("swarm canonical json"))?;
+    crate::canonical_json_bytes::canonicalize_with_depth(&raw)
+        .map(|body| body.bytes().to_vec())
+        .map_err(|_| invalid_data("swarm canonical json"))
+}
+
+/// Clone a receipt object and replace one field (the SQL `{**receipt, ...}`).
+fn receipt_with(receipt: &Value, field: &str, value: Value) -> Value {
+    let mut obj = receipt.as_object().cloned().unwrap_or_default();
+    obj.insert(field.to_owned(), value);
+    Value::Object(obj)
+}
+
+fn run_digest(run: &str) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(run.as_bytes());
+    hash.finalize().into()
+}
+
+fn normalize_project_path(path: &str) -> String {
+    path.trim_end_matches(['/', '\\']).to_owned()
+}
+
+fn lifecycle_receipt_key(tx: &AuthorityTransaction, run: &str) -> io::Result<EntityKey> {
+    global_key(tx, SWARM_RUN_LIFECYCLE_NAMESPACE, &run_digest(run))
+}
+
+fn lifecycle_index_prefix(swarm_key: &str) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(swarm_key.len() + 2);
+    push_text(&mut raw, swarm_key)?;
+    Ok(raw)
+}
+
+fn lifecycle_index_key(
+    tx: &AuthorityTransaction,
+    swarm_key: &str,
+    run: &str,
+) -> io::Result<EntityKey> {
+    let mut raw = lifecycle_index_prefix(swarm_key)?;
+    raw.extend_from_slice(&run_digest(run));
+    global_key(tx, SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE, &raw)
+}
+
+/// The stored row mirrors the SQL columns: swarm_key, owner_id, receipt_json.
+#[derive(Serialize, Deserialize)]
+struct LifecycleRow {
+    swarm_key: String,
+    owner_id: u64,
+    receipt: Value,
+}
+
+fn read_lifecycle_row(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    run: &str,
+) -> io::Result<Option<LifecycleRow>> {
+    database
+        .entity_get(tx, &lifecycle_receipt_key(tx, run)?)?
+        .map(|raw| decode(&raw, "swarm run lifecycle"))
+        .transpose()
+}
+
+/// Owner-fenced receipt read, mirroring `_swarm_teardown.lifecycle_row`.
+pub(super) fn lifecycle_row(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    run: &str,
+    owner: Option<u64>,
+) -> io::Result<Option<Value>> {
+    let Some(row) = read_lifecycle_row(database, tx, run)? else {
+        return Ok(None);
+    };
+    if let Some(owner) = owner {
+        if row.owner_id != owner {
+            return Ok(None);
+        }
+    }
+    Ok(Some(row.receipt))
+}
+
+pub(super) fn key_has_lifecycle(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    swarm_key: &str,
+) -> io::Result<bool> {
+    let prefix = lifecycle_index_prefix(swarm_key)?;
+    let start = global_key(tx, SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE, &prefix)?;
+    let mut end_raw = prefix.clone();
+    end_raw.push(0xff);
+    let end = global_key(tx, SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE, &end_raw)?;
+    let rows = scan_paged(database, tx, start, &end, 1)?;
+    Ok(!rows.is_empty())
+}
+
+fn required_identity_text(
+    payload: &Map<String, Value>,
+    field: &str,
+    maximum: usize,
+) -> io::Result<String> {
+    let value = payload
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_input("invalid swarm identity field"))?;
+    if value.len() > maximum || value.contains('\0') {
+        return Err(invalid_input("invalid swarm identity field"));
+    }
+    Ok(value.to_owned())
+}
+
+/// Mirror `_swarm_teardown._identity`: owner, run, key and the canonical
+/// tenant/conversation/project scope fields.
+pub(super) fn identity(payload: &Map<String, Value>) -> io::Result<Value> {
+    let owner = payload
+        .get("owner_id")
+        .and_then(Value::as_u64)
+        .filter(|owner| *owner > 0 && *owner <= i64::MAX as u64)
+        .ok_or_else(|| invalid_input("invalid swarm owner"))?;
+    let run = required_identity_text(payload, "run_id", 4096)?;
+    if run.is_empty() {
+        return Err(invalid_input("invalid swarm run"));
+    }
+    let swarm_key = required_identity_text(payload, "swarm_key", 512)?;
+    if swarm_key.is_empty() {
+        return Err(invalid_input("invalid swarm key or run"));
+    }
+    let tenant_id = required_identity_text(payload, "tenant_id", 256)?;
+    let conversation_id = required_identity_text(payload, "conversation_id", 4096)?;
+    let project_path = required_identity_text(payload, "project_path", 4096)?;
+    if project_path != normalize_project_path(&project_path) {
+        return Err(invalid_input("expected canonical swarm project path"));
+    }
+    Ok(json!({
+        "swarm_key": swarm_key, "run_id": run, "owner_id": owner,
+        "tenant_id": tenant_id, "conversation_id": conversation_id,
+        "project_path": project_path,
+    }))
+}
+
+fn parent_identity(config: &Value) -> io::Result<Value> {
+    let parent = config
+        .get("parent_cfg")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid_data("invalid swarm parent config"))?;
+    let mut fields = Map::new();
+    for (name, key) in [
+        ("turn_id", "_swarmParentTurnId"),
+        ("task_id", "_swarmParentTaskId"),
+        ("attempt_id", "_swarmParentAttemptId"),
+    ] {
+        let value = parent.get(key).and_then(Value::as_str).unwrap_or("");
+        if value.len() > 4096 || value.contains('\0') {
+            return Err(invalid_input("invalid swarm parent identity"));
+        }
+        fields.insert(name.to_owned(), json!(value));
+    }
+    Ok(Value::Object(fields))
+}
+
+/// Mirror `_swarm_teardown.session_identity`: derive the run identity from the
+/// session header's config rather than caller-supplied scope fields.
+pub(super) fn session_identity(
+    swarm_key: &str,
+    run: &str,
+    conversation: &str,
+    config: &Value,
+) -> io::Result<Value> {
+    let config = config
+        .as_object()
+        .ok_or_else(|| invalid_data("invalid swarm session config"))?;
+    let parent = config
+        .get("parent_cfg")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid_data("invalid swarm parent config"))?;
+    let owner = config
+        .get("user_id")
+        .and_then(Value::as_u64)
+        .filter(|owner| *owner > 0)
+        .ok_or_else(|| invalid_input("invalid swarm session owner"))?;
+    let project = parent
+        .get("canonicalProjectPath")
+        .or_else(|| parent.get("projectPath"))
+        .and_then(Value::as_str)
+        .or_else(|| config.get("project_path").and_then(Value::as_str))
+        .unwrap_or("");
+    let tenant = parent
+        .get("_tenant_id")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    identity(&Map::from_iter([
+        ("swarm_key".to_owned(), json!(swarm_key)),
+        ("run_id".to_owned(), json!(run)),
+        ("conversation_id".to_owned(), json!(conversation)),
+        ("owner_id".to_owned(), json!(owner)),
+        ("tenant_id".to_owned(), json!(tenant)),
+        ("project_path".to_owned(), json!(normalize_project_path(project))),
+    ]))
+}
+
+fn validate_roster(roster: &Value) -> io::Result<Map<String, Value>> {
+    let roster = roster
+        .as_array()
+        .ok_or_else(|| invalid_input("invalid swarm roster"))?;
+    let mut by_id = Map::new();
+    for spec in roster {
+        let agent = spec
+            .as_object()
+            .and_then(|spec| spec.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && !id.contains('\0') && id.chars().count() <= 512)
+            .ok_or_else(|| invalid_input("invalid swarm roster agent"))?;
+        if by_id.contains_key(agent) {
+            return Err(invalid_input("invalid swarm roster agent"));
+        }
+        by_id.insert(agent.to_owned(), spec.clone());
+    }
+    Ok(by_id)
+}
+
+/// Mirror `reserve_lifecycle`: insert-or-conflict on the global run identity.
+pub(super) fn reserve_lifecycle(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    identity: &Value,
+    config: &Value,
+    roster: &Value,
+) -> io::Result<Value> {
+    validate_roster(roster)?;
+    let receipt = json!({
+        "identity": identity, "parent": parent_identity(config)?,
+        "roster": roster, "disposition": Value::Null,
+    });
+    let run = identity["run_id"].as_str().unwrap_or("");
+    let swarm_key = identity["swarm_key"].as_str().unwrap_or("");
+    let owner = identity["owner_id"].as_u64().unwrap_or(0);
+    let key = lifecycle_receipt_key(tx, run)?;
+    if database.entity_get(tx, &key)?.is_some() {
+        return Err(conflict("swarm launch identity already consumed"));
+    }
+    let row = LifecycleRow {
+        swarm_key: swarm_key.to_owned(),
+        owner_id: owner,
+        receipt: receipt.clone(),
+    };
+    database.entity_put(tx, key, encode(&row, "swarm run lifecycle")?)?;
+    database.entity_put(
+        tx,
+        lifecycle_index_key(tx, swarm_key, run)?,
+        run_digest(run).to_vec(),
+    )?;
+    Ok(receipt)
+}
+
+pub(super) fn update_lifecycle(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    receipt: &Value,
+) -> io::Result<()> {
+    let run = receipt["identity"]["run_id"].as_str().unwrap_or("");
+    let Some(mut row) = read_lifecycle_row(database, tx, run)? else {
+        return Err(invalid_data("swarm run lifecycle is missing"));
+    };
+    row.receipt = receipt.clone();
+    database.entity_put(
+        tx,
+        lifecycle_receipt_key(tx, run)?,
+        encode(&row, "swarm run lifecycle")?,
+    )
+}
+
+/// The session header witness used by `_matches`: document plus compact state.
+pub(super) struct Header {
+    pub document: SessionDocument,
+    pub state: SessionState,
+}
+
+pub(super) fn session_header(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    swarm_key: &str,
+) -> io::Result<Option<Header>> {
+    let document = read_session_document(database, tx, swarm_key)?;
+    let state = read_session_state(database, tx, swarm_key)?;
+    match (document, state) {
+        (Some(document), Some(state)) => Ok(Some(Header { document, state })),
+        (None, None) => Ok(None),
+        _ => Err(invalid_data("swarm session document/state split")),
+    }
+}
+
+fn writable_status(status: &str) -> bool {
+    matches!(status, SESSION_RUNNING | SESSION_TERMINATED)
+}
+
+/// Mirror `_swarm_teardown._matches`.
+pub(super) fn header_matches(header: Option<&Header>, identity: &Value) -> bool {
+    let Some(header) = header else {
+        return false;
+    };
+    let run = identity["run_id"].as_str().unwrap_or("");
+    let conversation = identity["conversation_id"].as_str().unwrap_or("");
+    if header.document.task_id != run
+        || header.document.conv_id != conversation
+        || !writable_status(&header.state.status)
+    {
+        return false;
+    }
+    match session_identity(
+        identity["swarm_key"].as_str().unwrap_or(""),
+        &header.document.task_id,
+        &header.document.conv_id,
+        &header.document.config,
+    ) {
+        Ok(derived) => derived == *identity,
+        Err(_) => false,
+    }
+}
+
+fn receipt_current(receipt: &Value, identity: &Value) -> bool {
+    receipt.get("identity") == Some(identity) && receipt["disposition"].is_null()
+}
+
+/// `swarm.session.lifecycle.get`: owner Stop retries see only the committed
+/// stop outcome; a full identity read returns the matching receipt.
+pub(super) fn lifecycle_get(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    request: &Request,
+) -> io::Result<Option<Vec<u8>>> {
+    let p = &request.payload;
+    let only_owner_run = p.len() == 2 && p.contains_key("owner_id") && p.contains_key("run_id");
+    if only_owner_run {
+        let owner = p
+            .get("owner_id")
+            .and_then(Value::as_u64)
+            .filter(|owner| *owner > 0 && *owner <= i64::MAX as u64)
+            .ok_or_else(|| invalid_input("invalid swarm owner"))?;
+        let run = required_identity_text(p, "run_id", 4096)?;
+        if run.is_empty() {
+            return Err(invalid_input("invalid swarm run"));
+        }
+        if let Some(receipt) = lifecycle_row(database, tx, &run, Some(owner))? {
+            if receipt["disposition"] == json!("stop")
+                && receipt["identity"]["owner_id"] == json!(owner)
+                && receipt["identity"]["run_id"] == json!(run)
+            {
+                return bounded_response(&json!({"disposition":"stop"}));
+            }
+        }
+        return bounded_response(&Value::Null);
+    }
+    let ident = identity(p)?;
+    let run = ident["run_id"].as_str().unwrap_or("");
+    let owner = ident["owner_id"].as_u64().unwrap_or(0);
+    let receipt = lifecycle_row(database, tx, run, Some(owner))?;
+    match receipt {
+        Some(receipt) if receipt.get("identity") == Some(&ident) => {
+            bounded_response(&receipt)
+        }
+        _ => bounded_response(&Value::Null),
+    }
+}
+
+/// Exact `swarm.session.save` modes launch/update/roster (admit and continue
+/// rebind are handled by `admission`). Mirrors `_runs._swarm_session_save`.
+pub(super) fn session_save_exact(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    request: &Request,
+) -> io::Result<Option<Vec<u8>>> {
+    let p = &request.payload;
+    let mode = p
+        .get("save_mode")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_input("invalid swarm save mode"))?;
+    if !matches!(mode, "launch" | "update" | "roster") {
+        return Err(invalid_input("unsupported swarm session save mode"));
+    }
+    let swarm_key = required_text(p, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
+    let run = required_text(p, "task_id", 4096)?;
+    let specs = p
+        .get("specs")
+        .filter(|value| value.is_array())
+        .cloned()
+        .ok_or_else(|| invalid_input("invalid swarm specs"))?;
+    let config = p
+        .get("config")
+        .filter(|value| value.is_object())
+        .cloned()
+        .ok_or_else(|| invalid_input("invalid swarm config"))?;
+    let now = required_u64(p, "now_ms")?;
+    let status = optional_text(p, "status", SESSION_RUNNING, 64)?;
+    if !writable_status(&status) {
+        return Err(invalid_input("invalid swarm session status"));
+    }
+    let conv_id = optional_text(p, "conv_id", "", 4096)?;
+    let ident = session_identity(swarm_key, run, &conv_id, &config)?;
+    let header = session_header(database, tx, swarm_key)?;
+
+    if mode == "launch" {
+        if header.is_some() {
+            return Err(conflict("existing swarm session requires exact update or teardown"));
+        }
+        if !load_agent_state_rows(database, tx, swarm_key)?.is_empty() {
+            return Err(conflict("unreclaimed swarm agents prevent launch"));
+        }
+        if read_lifecycle_row(database, tx, run)?.is_some() {
+            return Err(conflict("swarm launch identity already consumed"));
+        }
+        ensure_claim(database, tx, swarm_key)?;
+        reserve_lifecycle(database, tx, &ident, &config, &specs)?;
+        let count_key = session_count_key(tx)?;
+        let count = read_count(database, tx, &count_key)?;
+        if count >= MAX_SWARM_SESSIONS_PER_OWNER as u64 {
+            return Err(crate::resource_exhaustion::capacity_quota(
+                "swarm session capacity reached",
+            ));
+        }
+        write_count(database, tx, count_key, count + 1)?;
+        let state = SessionState {
+            status: status.clone(),
+            created_at: now,
+            updated_at: now,
+            resumable_agents: 0,
+        };
+        let document = SessionDocument {
+            swarm_key: swarm_key.to_owned(),
+            conv_id,
+            task_id: run.to_owned(),
+            specs,
+            config,
+        };
+        put_document(
+            database,
+            tx,
+            PutRequest {
+                key: session_document_key(tx, swarm_key)?,
+                namespace: SESSION_LOGICAL_NAMESPACE.to_owned(),
+                logical_key: swarm_key.to_owned(),
+                value_json: Vec::new(),
+                expected_version: None,
+                updated_at_ms: request.now_ms.max(1),
+            },
+            &document,
+            MAX_SWARM_SESSION_DOCUMENT_BYTES,
+        )?;
+        replace_resumable_index(database, tx, swarm_key, None, Some(&state))?;
+        database.entity_put(
+            tx,
+            session_state_key(tx, swarm_key)?,
+            encode(&state, "swarm session state")?,
+        )?;
+        return bounded_response(&json!({"saved":true}));
+    }
+
+    // update / roster
+    let mut receipt = lifecycle_row(database, tx, run, None)?;
+    if mode == "roster" && receipt.is_none() {
+        if let Some(header) = header.as_ref() {
+            if header_matches(Some(header), &ident)
+                && header.state.status == SESSION_RUNNING
+                && canonical_bytes(&config)? == canonical_bytes(&header.document.config)?
+            {
+                receipt = Some(reserve_lifecycle(
+                    database,
+                    tx,
+                    &ident,
+                    &config,
+                    &header.document.specs,
+                )?);
+            }
+        }
+    }
+    let Some(receipt) = receipt else {
+        return Err(conflict("swarm update requires its exact current session"));
+    };
+    if !header_matches(header.as_ref(), &ident) || !receipt_current(&receipt, &ident) {
+        return Err(conflict("swarm update requires its exact current session"));
+    }
+    let epoch = p
+        .get("checkpoint_writer_epoch")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if epoch != receipt.get("checkpoint_writer_epoch").and_then(Value::as_u64).unwrap_or(0) {
+        return Err(conflict("swarm update requires its exact current swarm writer"));
+    }
+    let header = header.as_ref().unwrap();
+    if canonical_bytes(&config)? != canonical_bytes(&header.document.config)? {
+        return Err(conflict("swarm update cannot replace accepted parent config"));
+    }
+    let revision = now.max(header.state.updated_at + 1);
+    if mode == "roster" {
+        if header.state.status != SESSION_RUNNING
+            || receipt.get("activation_failed").is_some_and(|value| !value.is_null())
+        {
+            return Err(conflict("swarm roster requires a running session"));
+        }
+        let mut roster = validate_roster(&receipt["roster"])?;
+        let additions = p.get("roster_additions").unwrap_or(&specs);
+        for (agent_id, spec) in validate_roster(additions)? {
+            if let Some(existing) = roster.get(&agent_id) {
+                if canonical_bytes(existing)? != canonical_bytes(&spec)? {
+                    return Err(conflict("swarm roster agent ID already exists"));
+                }
+            } else {
+                roster.insert(agent_id, spec);
+            }
+        }
+        let accepted: Vec<Value> = roster.into_values().collect();
+        update_lifecycle(database, tx, &receipt_with(&receipt, "roster", json!(accepted)))?;
+        let mut document = header.document.clone();
+        document.specs = Value::Array(accepted);
+        put_document(
+            database,
+            tx,
+            PutRequest {
+                key: session_document_key(tx, swarm_key)?,
+                namespace: SESSION_LOGICAL_NAMESPACE.to_owned(),
+                logical_key: swarm_key.to_owned(),
+                value_json: Vec::new(),
+                expected_version: None,
+                updated_at_ms: request.now_ms.max(1),
+            },
+            &document,
+            MAX_SWARM_SESSION_DOCUMENT_BYTES,
+        )?;
+        let mut state = header.state.clone();
+        state.updated_at = revision;
+        replace_resumable_index(database, tx, swarm_key, Some(&header.state), Some(&state))?;
+        database.entity_put(
+            tx,
+            session_state_key(tx, swarm_key)?,
+            encode(&state, "swarm session state")?,
+        )?;
+    } else {
+        let expected = p
+            .get("expected_updated_at")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid_input("invalid swarm expected_updated_at"))?;
+        if expected != header.state.updated_at {
+            return Err(conflict("swarm session revision changed"));
+        }
+        if canonical_bytes(&specs)? != canonical_bytes(&receipt["roster"])? {
+            return Err(conflict("swarm update cannot replace accepted roster"));
+        }
+        let mut state = header.state.clone();
+        if state.status != SESSION_TERMINATED {
+            state.status = status.clone();
+        }
+        state.updated_at = revision;
+        replace_resumable_index(database, tx, swarm_key, Some(&header.state), Some(&state))?;
+        database.entity_put(
+            tx,
+            session_state_key(tx, swarm_key)?,
+            encode(&state, "swarm session state")?,
+        )?;
+    }
+    bounded_response(&json!({"saved":true, "updated_at":revision}))
+}
+
+/// Exact `swarm.session.terminate` (run_id fenced). Mirrors the SQL exact path.
+pub(super) fn session_terminate_exact(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    request: &Request,
+) -> io::Result<Option<Vec<u8>>> {
+    let p = &request.payload;
+    let swarm_key = required_text(p, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
+    let run = required_text(p, "run_id", 4096)?;
+    let now = required_u64(p, "now_ms")?;
+    let Some(header) = session_header(database, tx, swarm_key)? else {
+        return bounded_response(&json!({"changed":false}));
+    };
+    if header.document.task_id != run {
+        return bounded_response(&json!({"changed":false}));
+    }
+    let receipt = lifecycle_row(database, tx, run, None)?;
+    let epoch = p
+        .get("checkpoint_writer_epoch")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if epoch != receipt.as_ref().and_then(|r| r.get("checkpoint_writer_epoch")).and_then(Value::as_u64).unwrap_or(0) {
+        return bounded_response(&json!({"changed":false}));
+    }
+    let mut changed = false;
+    if header.state.status == SESSION_RUNNING {
+        let mut state = header.state.clone();
+        state.status = SESSION_TERMINATED.to_owned();
+        state.updated_at = now.max(header.state.updated_at + 1);
+        replace_resumable_index(database, tx, swarm_key, Some(&header.state), Some(&state))?;
+        database.entity_put(
+            tx,
+            session_state_key(tx, swarm_key)?,
+            encode(&state, "swarm session state")?,
+        )?;
+        changed = true;
+    }
+    bounded_response(&json!({"changed":changed}))
+}

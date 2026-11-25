@@ -6,6 +6,7 @@
 //! swarm-key claim prevents cross-owner aliasing; every data read is owner local.
 
 pub(crate) mod migration;
+mod lifecycle;
 
 use std::collections::BTreeSet;
 use std::io;
@@ -269,6 +270,7 @@ impl Request {
         !matches!(
             self.operation.as_str(),
             "swarm.session.get"
+                | "swarm.session.lifecycle.get"
                 | "swarm.agents.page"
                 | "swarm.agent.state.get"
                 | "swarm.resumable.list"
@@ -543,14 +545,48 @@ pub(crate) fn execute(
 ) -> io::Result<Option<Vec<u8>>> {
     request.validate()?;
     match request.operation.as_str() {
-        "swarm.session.save" => session_save(database, tx, request),
-        "swarm.session.terminate" => session_terminate(database, tx, request),
+        "swarm.session.save" => {
+            if request.payload.contains_key("save_mode") {
+                lifecycle::session_save_exact(database, tx, request)
+            } else {
+                let swarm_key = required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
+                if lifecycle::key_has_lifecycle(database, tx, swarm_key)? {
+                    return Err(conflict("swarm key requires exact save mode"));
+                }
+                session_save(database, tx, request)
+            }
+        }
+        "swarm.session.terminate" => {
+            if request.payload.contains_key("run_id") {
+                lifecycle::session_terminate_exact(database, tx, request)
+            } else {
+                let swarm_key = required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
+                if lifecycle::key_has_lifecycle(database, tx, swarm_key)? {
+                    return Err(conflict("swarm termination requires its exact current run"));
+                }
+                session_terminate(database, tx, request)
+            }
+        }
         "swarm.session.quarantine_ownerless" => session_quarantine(database, tx, request),
-        "swarm.session.delete" => session_delete(database, tx, request),
-        "swarm.agent.save" => agent_save(database, tx, request),
-        "swarm.agent.append" => agent_append(database, tx, request),
-        "swarm.agent.checkpoint.mark" => agent_checkpoint_mark(database, tx, request),
-        "swarm.agents.mark_delivered" => mark_delivered(database, tx, request, false),
+        "swarm.session.delete" => {
+            let swarm_key = required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
+            if lifecycle::key_has_lifecycle(database, tx, swarm_key)? {
+                return Err(conflict("swarm key requires exact-run teardown"));
+            }
+            session_delete(database, tx, request)
+        }
+        "swarm.session.delete_exact" => lifecycle::delete_exact(database, tx, request),
+        "swarm.session.lifecycle.get" => lifecycle::lifecycle_get(database, tx, request),
+        "swarm.agent.save" => lifecycle::agent_save_fenced(database, tx, request),
+        "swarm.agent.append" => lifecycle::agent_append_fenced(database, tx, request),
+        "swarm.agent.checkpoint.mark" => lifecycle::agent_checkpoint_mark_fenced(database, tx, request),
+        "swarm.agents.mark_delivered" => {
+            if request.payload.contains_key("task_id") {
+                lifecycle::mark_delivered_exact(database, tx, request)
+            } else {
+                mark_delivered(database, tx, request, false)
+            }
+        }
         "swarm.agents.acknowledge_results" => mark_delivered(database, tx, request, true),
         "swarm.session.get" => session_get(database, tx, request),
         "swarm.agents.page" => agents_page(database, tx, request),

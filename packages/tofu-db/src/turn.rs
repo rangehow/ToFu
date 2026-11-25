@@ -908,6 +908,30 @@ fn turn_key(
     entity_key(transaction, TURN_DOCUMENT_NAMESPACE, &encoded)
 }
 
+/// Cross-authority reads for the exact Swarm lifecycle admission/continue
+/// fences (`swarm/lifecycle.rs`). They expose committed Turn/attempt documents
+/// for witness checks only and grant no mutation authority.
+pub(crate) fn swarm_read_turn_document(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    turn_id: &str,
+) -> io::Result<Option<Map<String, Value>>> {
+    let key = turn_key(transaction, conversation_id, turn_id)?;
+    let Some(stored) = database.entity_get(transaction, &key)? else {
+        return Ok(None);
+    };
+    Ok(Some(materialize_turn(database, transaction, &stored)?))
+}
+
+pub(crate) fn swarm_read_attempt_document(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    attempt_id: &str,
+) -> io::Result<Option<Map<String, Value>>> {
+    read_attempt_document(database, transaction, attempt_id)
+}
+
 fn global_identity_claim_key(
     transaction: &AuthorityTransaction,
     namespace: &str,

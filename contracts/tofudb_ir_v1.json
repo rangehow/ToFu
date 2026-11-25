@@ -11,7 +11,7 @@
     "slotAdmission": "sparse-usize-identifiers-without-slot-count-quota",
     "literalAdmission": "checked-size-without-aggregate-byte-quota",
     "maximumLegacyDocumentBytes": 8388608,
-    "maximumExecutableOperations": 389
+    "maximumExecutableOperations": 391
   },
   "physicalBounds": {
     "maximumEntityKeyBytes": 3072,
@@ -1569,6 +1569,8 @@
       "agentCoreNamespace": "swarm_agent_cores",
       "agentStateNamespace": "swarm_agent_states",
       "agentCountNamespace": "swarm_agent_counts",
+      "runLifecycleNamespace": "swarm_run_lifecycle_receipts",
+      "runLifecycleKeyIndexNamespace": "swarm_run_lifecycle_by_swarm_key",
       "maximumSessionsPerOwner": 512,
       "maximumAgentsPerSession": 1000,
       "maximumSessionDocumentBytes": 8388608,
@@ -5519,7 +5521,19 @@
       "receiptRequired": true
     },
     {
+      "name": "swarm.session.delete_exact",
+      "kind": "command",
+      "table": "swarm_sessions",
+      "receiptRequired": true
+    },
+    {
       "name": "swarm.session.get",
+      "kind": "query",
+      "table": "swarm_sessions",
+      "receiptRequired": false
+    },
+    {
+      "name": "swarm.session.lifecycle.get",
       "kind": "query",
       "table": "swarm_sessions",
       "receiptRequired": false

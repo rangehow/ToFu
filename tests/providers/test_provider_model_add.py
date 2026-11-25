@@ -143,6 +143,9 @@ global._stgModelRouting = global.freshRouting();
 global._stgRoutingPersistChain = Promise.resolve();
 global._persistModelRoutingNow = () => Promise.resolve(null);
 eval(fs.readFileSync(process.argv[5], 'utf8'));
+// Display identity is a typed owner imported by the composed runtime; the
+// retained sections under test call it as a shared lexical binding.
+eval(fs.readFileSync(process.argv[6], 'utf8'));
 global.getManualMatrixProbe = () => global.manualMatrixProbe;
 // provider_render and access_matrix share a lexical scope in the shipped
 // bundle; eval them CONCATENATED so cross-file function/const bindings
@@ -170,7 +173,9 @@ def _run_harness(tmp_path, scenario: str) -> dict:
     result = subprocess.run(
         [NODE, str(harness), str(provider), str(matrix), str(ZH_LOCALE),
          native_module_path('.native/manual-matrix-probe.js',
-                            ROOT / 'frontend/src/features/settings/manual-matrix-probe.ts')],
+                            ROOT / 'frontend/src/features/settings/manual-matrix-probe.ts'),
+         native_module_path('.native/provider-identity.js',
+                            ROOT / 'frontend/src/core/provider-identity.ts')],
         capture_output=True,
         text=True,
         timeout=30,

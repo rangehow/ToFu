@@ -30,6 +30,7 @@ from .domain import (
     normalize_document,
 )
 from .repository import OwnerBoundary, RepositoryPort, StoredAuthority
+from .display_names import resolve_display_name
 from .inference import profile_from_metadata, resolve_inference_profile
 from .model_defaults import OFFICIAL_MODEL_FACTS, index_spelling_identities, unique_spelling_row
 
@@ -321,7 +322,8 @@ def _official_rows(
         row = {
             "creator_id": creator_id,
             "model_id": model_id,
-            "display_name": str(source.get("display_name") or source.get("name") or model_id),
+            "display_name": resolve_display_name(
+                model_id, source.get("display_name") or source.get("name")),
             "capabilities": _clean_strings(source.get("capabilities")) or ["text"],
             "context_window": _context_window(source),
             "quality_rank": _quality_rank(source),
@@ -384,7 +386,7 @@ def _identity_match(
         row = {
             "creator_id": family,
             "model_id": official_id,
-            "display_name": str(seed.get("display_name") or official_id),
+            "display_name": resolve_display_name(official_id, seed.get("display_name")),
             "capabilities": capabilities,
             "context_window": _context_window(seed),
             "quality_rank": _quality_rank(seed),

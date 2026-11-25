@@ -33,6 +33,8 @@ from __future__ import annotations
 
 from lib.log import get_logger
 
+from .display_names import is_derived_display_name, resolve_display_name
+
 logger = get_logger(__name__)
 
 
@@ -134,23 +136,24 @@ def _official_directory(templates: list[dict]) -> list[dict]:
 
 
 def _adopt_declared_name(model: dict, template_row: dict | None) -> bool:
-    """Give an id-echoing registry row the Model's authored display name.
+    """Replace a catalog-derived display name with the policy's name.
 
-    A row whose ``display_name`` merely repeats its ``model_id`` carries no
-    naming decision — it is what migration wrote when the template declared
-    none. Adopting the template's name is therefore not an overwrite of an
-    owner edit (unlike ``apply_model_defaults``, any other value wins), and it
-    is what lets a gateway spelling such as ``deepseek-v4.1-flash`` stop
-    surfacing as a raw id.
+    A row whose ``display_name`` repeats its ``model_id``, respells it, or
+    equals this wire's maintained price-card name carries no naming decision —
+    it is what migration or an older catalog wrote. Adopting the resolved name
+    is therefore not an overwrite of an owner edit (unlike
+    ``apply_model_defaults``, any other value wins), and it is what lets a raw
+    id such as ``deepseek-v4.1-flash`` stop surfacing beside ``DeepSeek V4.1
+    Flash 1017``.
     """
+    model_id = str(model.get('model_id') or '')
     declared = (template_row or {}).get('display_name')
-    if not isinstance(declared, str) or not declared.strip():
+    if not is_derived_display_name(model.get('display_name'), model_id):
         return False
-    if declared == model.get('model_id'):
+    resolved = resolve_display_name(model_id, declared)
+    if resolved == model.get('display_name'):
         return False
-    if model.get('display_name') not in (None, '', model.get('model_id')):
-        return False
-    model['display_name'] = declared
+    model['display_name'] = resolved
     return True
 
 

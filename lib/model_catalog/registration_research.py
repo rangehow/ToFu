@@ -15,6 +15,7 @@ import time
 from urllib.parse import urlsplit
 
 from lib.model_routing import ModelRoutingError
+from lib.model_routing.display_names import resolve_display_name
 from lib.model_routing.domain import public_projection
 from lib.model_routing.registration import prepare_registration_document, registration_missing_fields
 
@@ -62,7 +63,7 @@ def _pending_supply_models(document, *, provider_id=None):
         key = (creator, model_id)
         if key not in known:
             candidates[key] = {'creator_id': creator, 'model_id': model_id,
-                'display_name': model_id, 'capabilities': [],
+                'display_name': resolve_display_name(model_id), 'capabilities': [],
                 'context_window': None, 'quality_rank': 0}
     return list(candidates.values())
 

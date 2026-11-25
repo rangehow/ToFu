@@ -902,11 +902,14 @@ The readiness buckets cover only registered, unlaunched assignments: the
 witness skips every row that has an execution, which is exactly the class the
 finish gate refuses on when a Worker's attempt did not complete or its result
 was not accepted. The refusal therefore also names the row it refused on as
-`unfinished_workers` (`assignmentId`, attempt `status`, `review` decision). When
-`ready`, `blocked` and `unknown` are empty that entry is the whole explanation;
-the request closes only after the Worker reaches a completed attempt with an
-accepted review, or its grant is withdrawn (`cancel_project_work`). This adds
-no launch or completion authority and does not relax the gate.
+`unfinished_workers` (`assignmentId`, `requestAttemptId`, attempt `status`,
+`review` decision, readable `disposition`). When `ready`, `blocked` and
+`unknown` are empty that entry is the whole explanation; the request closes
+only after the Worker reaches a completed attempt with an accepted review, its
+grant is withdrawn (`cancel_project_work`), or — for a terminally failed
+attempt that produced no result — by the rule in [a terminally failed attempt
+with no result is settled](#a-terminally-failed-attempt-with-no-result-is-settled-not-a-finish-blocker).
+This adds no launch or completion authority and does not relax the gate.
 
 **Decision:** no passive recommendation consumer is installed at continuation
 birth, ordinary wait or park. Qualify a canonical nonmutating dependency-read
@@ -3058,7 +3061,8 @@ or original-continuation boundary above (an owner message in a continuation lift
 latter) and aborts the exact Worker attempt under the existing publication lock.
 `finish_project_request` requires a durable report Turn: `complete` requires all
 non-cancelled Workers' exact accepted results, settled effects and confirmed
-canonical delivery; `needs_user` requires a decision/blocked report. Its immutable
+canonical delivery, plus the settled failed attempts below; `needs_user`
+requires a decision/blocked report. Its immutable
 receipt and new delegation serialize in the same CAS. The receipt stops automatic
 continuation; cancel unwanted active Workers explicitly before asking for input.
 
@@ -3090,6 +3094,47 @@ profile requires separate owning work. `needs_user`, successful completion,
 earlier exact-result/delivery refusals and independent result wakes retain their
 existing paths. Other finish observations are specified in
 `tests/project_mod/test_coordinator_finish_diagnostic.py`.
+
+**A terminally failed attempt with no result is settled, not a finish blocker.**
+Problem: the gate blocks on any started Worker whose attempt is not a completed,
+accepted result. An attempt can end `failed` before its Turn produced any answer
+and with no publication, and no review can ever be recorded for a failed attempt
+(a review pins a *completed* result revision). Such a row blocked its request
+forever: only its owning lead can withdraw it (`cancel_project_work`), while any
+other lead's cancel refuses it as another project's assignment and every finish
+retry refuses again, so the request never closes.
+Decision: `continuation._finish_scope` is the finish gate's only collection
+authority; it drops Coordinator wakes (the request itself) and withdrawn grants
+(permanent cancellation), so a cancelled row appears in neither
+`unfinished_workers` nor `settled_failures`.
+`_worker_disposition` then settles a `failed` attempt whose Turn carries no
+answer text and that has no publication (`failed_no_output`). Every other
+disposition blocks exactly as before: `completed_unreviewed` (an accept is
+required), `failed_with_output` (the Worker produced an answer or a publication,
+so its lead must review or cancel it), `review_not_accepted`, `interrupted`,
+`in_flight` and `not_started`. Completion still requires every remaining
+Worker's exact accepted result, settled effects and confirmed canonical
+delivery; human review, approval and publication semantics are unchanged, no
+threshold, switch or new automation is added, and the rule never writes a review
+nor drops a result. The refusal names each row's owning `requestAttemptId`,
+attempt `status`, `review` decision and readable `disposition`, and lists
+already-settled failed rows under `settled_failures`, so the coordinator routes
+the remaining action to the right lead.
+Alternatives rejected: (1) an attempt-level accept/dismiss operation for a
+terminal failure. 新增 attempt 级取消只对拥有者有意义，而这次死胡同恰恰发生在非拥有者身上，故新增操作会增加一层跨项目授权面却不能修复真正的失败. It would also add a second way to
+settle a Worker next to the review and cancel owners. (2) Treating every
+`failed` attempt as settled: that would silently write off a partial answer or a
+publication no one reviewed. (3) Requiring the owning lead to cancel: that lead
+may be gone, and it is exactly the path a non-owning coordinator cannot take.
+Specification: `tests/project_mod/test_coordinator_finish_diagnostic.py`
+(`test_failed_attempt_without_output_settles_and_the_request_closes`,
+`test_failed_attempt_with_partial_output_keeps_blocking`,
+`test_completed_result_without_an_accept_keeps_blocking`,
+`test_diagnostic_reads_settled_failure_and_blocking_worker_apart`,
+`test_another_requests_failure_never_blocks_this_requests_finish`,
+`test_cancelled_worker_never_appears_in_the_refusal_of_its_own_request`). A failed
+Worker's checkout stays preserved evidence; the rule only decides that its
+attempt is not a reviewable result.
 
 **The Coordinator's model picker applies to automatic continuations.**
 Problem: a wake copied the original request's model even after the owner

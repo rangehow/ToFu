@@ -898,6 +898,16 @@ incomplete/unreviewed completion. That refusal creates no completion receipt,
 but its diagnostic can still perform this prerequisite ledger write; it is not
 a nonmutating consumer. No new consumer is introduced here.
 
+The readiness buckets cover only registered, unlaunched assignments: the
+witness skips every row that has an execution, which is exactly the class the
+finish gate refuses on when a Worker's attempt did not complete or its result
+was not accepted. The refusal therefore also names the row it refused on as
+`unfinished_workers` (`assignmentId`, attempt `status`, `review` decision). When
+`ready`, `blocked` and `unknown` are empty that entry is the whole explanation;
+the request closes only after the Worker reaches a completed attempt with an
+accepted review, or its grant is withdrawn (`cancel_project_work`). This adds
+no launch or completion authority and does not relax the gate.
+
 **Decision:** no passive recommendation consumer is installed at continuation
 birth, ordinary wait or park. Qualify a canonical nonmutating dependency-read
 profile in its owner before using this witness for that purpose; do not add a

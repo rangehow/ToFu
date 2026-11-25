@@ -581,7 +581,12 @@ class DispatchFailurePolicy:
         return self._unexpected(error, slot, tag)
 
     def _transport(self, error, slot, tag):
-        """Only response-read failure is pair evidence; upload/ambiguous delivery surfaces."""
+        """Only response-read failure is pair evidence.
+
+        Upload stalls are retried by the transport while the request is still
+        pre-delivery; arriving here means that bounded budget is exhausted, so
+        the unchanged body surfaces instead of re-uploading it across slots.
+        """
         if error.failure_stage != 'read':
             slot.release()
             logger.warning(

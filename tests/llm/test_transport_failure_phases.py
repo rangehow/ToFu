@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import importlib
+import json
 import logging
 import ssl
 from unittest.mock import Mock
@@ -139,6 +140,8 @@ def test_upload_failure_is_typed_and_discards_connection():
         connection.request('POST', '/v1/messages', body=b'hello')
     assert caught.value.request_bytes == 5
     assert caught.value.timeout_seconds == 60
+    from lib.llm.llm_errors import RetryableAPIError
+    assert isinstance(caught.value, RetryableAPIError)
     assert connection.timeout == 10
     connection.close()
     adapter.close()
@@ -173,11 +176,70 @@ def test_socks_proxy_retains_its_handshake_and_dns_transport():
     adapter.close()
 
 
-def test_sync_stream_reports_upload_failure_without_transport_retry(monkeypatch):
-    import lib.llm.stream as stream
+def _ok_sse_response():
+    class Response:
+        status_code = 200
+        headers = {}
+        encoding = 'utf-8'
+
+        def __init__(self):
+            self.closed = False
+
+        def iter_content(self, chunk_size):
+            yield b'data: ' + json.dumps({'choices': [{
+                'delta': {'content': 'ok'},
+                'finish_reason': 'stop',
+            }]}).encode() + b'\n\n'
+            yield b'data: [DONE]\n\n'
+
+        def close(self):
+            self.closed = True
+
+    return Response()
+
+
+def _patch_direct_route(monkeypatch, module):
+    import lib.proxy as proxy
     from lib.desktop import egress
 
     monkeypatch.setattr(egress, 'route_request', lambda *a, **k: 'direct')
+    monkeypatch.setattr(proxy, 'subscription_route_candidates', lambda *args: [])
+    monkeypatch.setattr(module, '_proxy_report_outcome', lambda *a, **k: None)
+
+
+def test_sync_stream_resends_upload_timeout_on_a_fresh_connection(monkeypatch):
+    """A stalled body write is pre-delivery: the unchanged request is resent."""
+    import lib.llm.stream as stream
+
+    _patch_direct_route(monkeypatch, stream)
+    posted = []
+
+    class Session:
+        def post(self, *args, **kwargs):
+            posted.append(kwargs)
+            if len(posted) == 1:
+                raise wrapped_write_timeout()
+            return _ok_sse_response()
+
+    monkeypatch.setattr(stream, 'get_sync_session', lambda: Session())
+    monkeypatch.setattr(stream, 'abortable_sleep', lambda *args: None)
+
+    result = stream.stream_chat(
+        BODY, base_url='https://model.example/v1', api_key='test-key')
+
+    def _sent_payload(kwargs):
+        return kwargs['data'] if 'data' in kwargs else kwargs['json']
+
+    assert result.message['content'] == 'ok'
+    assert len(posted) == 2
+    assert _sent_payload(posted[0]) == _sent_payload(posted[1])
+
+
+def test_sync_stream_bounds_upload_timeout_resends(monkeypatch):
+    import lib.llm.stream as stream
+    from lib.llm._transport import MAX_STREAM_RETRIES
+
+    _patch_direct_route(monkeypatch, stream)
     calls = []
 
     def post(*args, **kwargs):
@@ -185,17 +247,20 @@ def test_sync_stream_reports_upload_failure_without_transport_retry(monkeypatch)
         raise wrapped_write_timeout()
 
     monkeypatch.setattr(stream, 'get_sync_session', lambda: Mock(post=post))
+    monkeypatch.setattr(stream, 'abortable_sleep', lambda *args: None)
+
     with pytest.raises(RequestUploadTimeoutError) as caught:
-        stream.stream_chat(BODY, base_url='https://model.example/v1', api_key='test-key')
+        stream.stream_chat(BODY, base_url='https://model.example/v1',
+                           api_key='test-key')
     assert caught.value.failure_stage == 'upload'
-    assert calls == [1]
+    assert len(calls) == 1 + MAX_STREAM_RETRIES
 
 
-def test_async_stream_reports_upload_failure_without_transport_retry(monkeypatch):
+def test_async_stream_bounds_upload_timeout_resends(monkeypatch):
     import lib.llm.astream as stream
-    from lib.desktop import egress
+    from lib.llm._transport import MAX_STREAM_RETRIES
 
-    monkeypatch.setattr(egress, 'route_request', lambda *a, **k: 'direct')
+    _patch_direct_route(monkeypatch, stream)
     calls = []
 
     @contextlib.asynccontextmanager
@@ -204,11 +269,17 @@ def test_async_stream_reports_upload_failure_without_transport_retry(monkeypatch
         raise httpx.WriteTimeout('upload stalled', request=httpx.Request('POST', URL, content=b'abc'))
         yield  # context-manager protocol, unreachable
 
+    async def no_sleep(*args, **kwargs):
+        return None
+
     monkeypatch.setattr(stream, 'get_async_client', lambda *a, **k: Mock(stream=open_stream))
+    monkeypatch.setattr(stream, 'async_abortable_sleep', no_sleep)
+
     with pytest.raises(RequestUploadTimeoutError) as caught:
-        asyncio.run(stream.async_stream_chat(BODY, base_url='https://model.example/v1', api_key='test-key'))
+        asyncio.run(stream.async_stream_chat(
+            BODY, base_url='https://model.example/v1', api_key='test-key'))
     assert caught.value.failure_stage == 'upload'
-    assert calls == [1]
+    assert len(calls) == 1 + MAX_STREAM_RETRIES
 
 
 def _nonstream_exhaustion_records(caplog):

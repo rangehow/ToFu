@@ -189,9 +189,13 @@ def from_exception(exc: BaseException, *, model: str = '',
             extensions['timeoutSeconds'] = exc.timeout_seconds
         if exc.failure_stage == 'upload':
             message = '⚠️ 请求正文上传超时\nRequest upload timed out'
-            hint = ('检查到模型网关的上传链路；可缩减图片或上下文后重试。\n'
-                    'Check upload connectivity to the model gateway; '
-                    'reduce images or context before retrying.')
+            hint = ('请求正文没有完整送达模型网关，上传途中的连接停滞了；'
+                    '同一请求已在新建连接上重试。可直接重新发送；只有同一请求'
+                    '反复停滞时才需要缩减上下文或图片。\n'
+                    'The request body did not finish uploading — the connection '
+                    'stalled mid-transfer. The unchanged request was already '
+                    'resent on a fresh connection; retrying is safe. Reduce '
+                    'context or images only if the same request keeps stalling.')
     if (isinstance(status_code, int) and not isinstance(status_code, bool)
             and 100 <= status_code <= 599):
         extensions = {'statusCode': status_code}

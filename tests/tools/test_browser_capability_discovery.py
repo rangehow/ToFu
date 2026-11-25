@@ -181,8 +181,9 @@ def test_enabled_browser_family_stays_deferred_instead_of_pinned(monkeypatch):
     import lib.browser.availability as availability
     from lib.tools.registry import ToolContext, all_specs, assemble_tool_list
 
-    monkeypatch.setattr(availability, 'browser_extension_availability',
-                        lambda owner, **kw: {'available': True})
+    # Visibility is the registry's retention signal; route health stays separate.
+    monkeypatch.setattr(availability, 'browser_capability_available',
+                        lambda owner: True)
     ctx = ToolContext(
         cfg={'memoryEnabled': True, 'mcpEnabled': False},
         enabled_plugins=frozenset(), task_id='browser-default',

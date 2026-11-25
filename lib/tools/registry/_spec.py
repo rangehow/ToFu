@@ -149,6 +149,13 @@ class ToolContext:
     # Inventory and offline schema inspection do not read optional runtime
     # capability metadata. Actual executable catalogs always use live schemas.
     schema_preview: bool = False
+    # The role decision made once at Turn entry (assemble_round_tools). When
+    # ``coordinator_scope_known`` is true the coordinator builder uses exactly
+    # this scope (``None`` = not this role) instead of re-deriving the role
+    # from the Turn's project path, so one Turn cannot assemble two role
+    # surfaces. Dispatch grants keep their own validation path.
+    coordinator_scope: dict[str, Any] | None = None
+    coordinator_scope_known: bool = False
 
     # ── Mutated by the assembler between phases ──
     current_count: int = 0

@@ -18,6 +18,14 @@ from ._state import (
 
 logger = get_logger(__name__)
 
+# How long a registered device survives without a poll. _cleanup_stale drops an
+# entry past it, and capability visibility (lib.browser.availability) uses the
+# same boundary so a tool family is offered exactly while the registry still
+# remembers a device. Route health is separate and stays the 15 s window in
+# get_connected_clients/is_extension_connected: a device may be retained but
+# unable to accept a command right now.
+CLIENT_RETENTION_S = 300
+
 # Locked-out entry freshness window (seconds). Read at CALL time on purpose
 # (never as a default arg — the monkeypatch-default-binding trap). The
 # parked 5-minute probe of a stranded extension keeps its entry fresh; once
@@ -358,6 +366,26 @@ def get_credit_hub_quota(*, owner_user_id):
     return best
 
 
+def has_retained_client(*, owner_user_id: str) -> bool:
+    """Whether this owner still has a registered device (within retention).
+
+    This is capability *visibility*, not route health: it keeps a tool family
+    on the next Turn's surface while the registry retains the device, and falls
+    exactly when _cleanup_stale would reclaim it. Callers that place a command
+    use get_connected_clients (the 15 s route window) instead.
+    """
+    owner_user_id = str(owner_user_id or '').strip()
+    if not owner_user_id.isdigit() or int(owner_user_id) < 1:
+        return False
+    now = time.time()
+    with _clients_lock:
+        return any(
+            (info.get('owner_user_id') or '') == owner_user_id
+            and now - info.get('last_poll', 0) <= CLIENT_RETENTION_S
+            for info in _clients.values()
+        )
+
+
 def is_extension_connected(client_id, *, owner_user_id):
     """Whether this exact owner/device pair has polled recently."""
     client_id = str(client_id or '')
@@ -384,10 +412,10 @@ def _cleanup_stale():
             if cmd and cmd.get('event') and not cmd['event'].is_set():
                 cmd['error'] = 'Command expired (stale cleanup)'
                 cmd['event'].set()
-    # Also clean up clients that haven't polled in > 5 minutes
+    # Also clean up clients that haven't polled within the retention boundary.
     with _clients_lock:
         stale_clients = [cid for cid, info in _clients.items()
-                         if now - info['last_poll'] > 300]
+                         if now - info['last_poll'] > CLIENT_RETENTION_S]
         for cid in stale_clients:
             info = _clients.pop(cid, {})
             logger.info('[Browser] Cleaned up stale client %s (polls=%d, last_poll=%.0fs ago)',

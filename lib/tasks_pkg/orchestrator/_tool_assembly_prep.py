@@ -295,6 +295,10 @@ def _assemble_round_tools(cfg, task, mcfg):
                      else task.get('convId', '')),
             no_saved_conversation=has_no_saved_conversation(task),
             completion_delivery=conversation_delivery_available(task),
+            # One role decision per Turn, from the conversation's binding.
+            # Dispatch grants keep their own storage-free validation branch.
+            coordinator_scope=coordinator,
+            coordinator_scope_known=not is_dispatch_task(task),
         )
         if coordinator:
             from lib.project_dispatch.delegation import capture_worker_policy

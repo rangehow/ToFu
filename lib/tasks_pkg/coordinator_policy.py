@@ -72,6 +72,42 @@ COORDINATOR_DIRECT_TOOLS = frozenset({
 })
 
 
+def conversation_project_path(task: dict, owner: int) -> str | None:
+    """The project identity this conversation itself is bound to, or None.
+
+    A coordination binding's target conversation must name the same project, so
+    the conversation's stored project identity is the role's stable key across
+    Turns. A Turn's execution checkout is not: workspace binding rewrites
+    ``projectPath`` to an isolated worktree and adds ``canonicalProjectPath``,
+    and a config that carries only the checkout would resolve a different role
+    and a different tool family. Cached on the task (including a negative), so
+    one Turn reads once; a failed read falls back to the Turn's own paths
+    (never to a broader role) rather than denying an ordinary conversation all
+    tools.
+    """
+    if '_coordinatorConversationPath' in task:
+        return task['_coordinatorConversationPath'] or None
+    conv_id = task.get('convId')
+    path = ''
+    if conv_id:
+        from lib.conversations.project_identity import normalize_project_path
+        from lib.conversations.repository import ConversationRepository
+        try:
+            snapshot = ConversationRepository().get(
+                conv_id, user_id=owner, include_messages=False)
+            settings = ((snapshot.metadata.get('settings') if snapshot is not None
+                         else None) or {})
+            if isinstance(settings, dict):
+                path = normalize_project_path(
+                    settings.get('canonicalProjectPath')
+                    or settings.get('projectPath') or '')
+        except Exception:
+            logger.warning('[Coordinator] conversation project lookup failed; '
+                           'using the Turn project path', exc_info=True)
+    task['_coordinatorConversationPath'] = path
+    return path or None
+
+
 def coordinator_scope(task: dict, project_path: str | None = None) -> dict | None:
     """Resolve the authoritative binding, pinning restrictions for this turn.
 
@@ -109,13 +145,20 @@ def coordinator_scope(task: dict, project_path: str | None = None) -> dict | Non
     if pinned:
         return dict(pinned)
     config = task.get('config') or {}
-    path = config.get('canonicalProjectPath') or project_path or config.get('projectPath')
-    if not path or not task.get('convId'):
+    if not task.get('convId'):
         return None
     from lib.conversations.project_coordination import ProjectCoordinationRepository
     from lib.conversations.project_identity import normalize_project_path
     from lib.tasks_pkg.manager import task_user_id
     owner = task_user_id(task)
+    # The conversation's own binding is the role identity; the Turn's paths are
+    # only a fallback when it names no project (a role never follows a
+    # checkout, and one Turn never assembles two role surfaces).
+    path = (conversation_project_path(task, owner)
+            or config.get('canonicalProjectPath') or project_path
+            or config.get('projectPath'))
+    if not path:
+        return None
     path = normalize_project_path(path)
     # The role is fixed for a Turn in both directions: a positive answer is
     # pinned above, and a negative one is remembered for the exact (owner,

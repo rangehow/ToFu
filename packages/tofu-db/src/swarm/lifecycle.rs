@@ -8,8 +8,7 @@
 
 use super::*;
 use crate::generated_tofudb_ir::{
-    RECORD_DOCUMENT_NAMESPACE, SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE,
-    SWARM_RUN_LIFECYCLE_NAMESPACE,
+    SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE, SWARM_RUN_LIFECYCLE_NAMESPACE,
 };
 
 /// Application record namespaces shared verbatim with the SQL authority
@@ -797,20 +796,10 @@ fn lifecycle_receipt_key(tx: &AuthorityTransaction, run: &str) -> io::Result<Ent
     global_key(tx, SWARM_RUN_LIFECYCLE_NAMESPACE, &run_digest(run))
 }
 
-fn lifecycle_index_prefix(swarm_key: &str) -> io::Result<Vec<u8>> {
-    let mut raw = Vec::with_capacity(swarm_key.len() + 2);
-    push_text(&mut raw, swarm_key)?;
-    Ok(raw)
-}
-
-fn lifecycle_index_key(
-    tx: &AuthorityTransaction,
-    swarm_key: &str,
-    run: &str,
-) -> io::Result<EntityKey> {
-    let mut raw = lifecycle_index_prefix(swarm_key)?;
-    raw.extend_from_slice(&run_digest(run));
-    global_key(tx, SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE, &raw)
+/// A per-swarm-key presence marker (point read, like the session key claim):
+/// owner transactions may point-read tenant-global claims but not scan them.
+fn lifecycle_index_key(tx: &AuthorityTransaction, swarm_key: &str) -> io::Result<EntityKey> {
+    global_key(tx, SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE, swarm_key.as_bytes())
 }
 
 /// The stored row mirrors the SQL columns: swarm_key, owner_id, receipt_json.
@@ -855,13 +844,9 @@ pub(super) fn key_has_lifecycle(
     tx: &mut AuthorityTransaction,
     swarm_key: &str,
 ) -> io::Result<bool> {
-    let prefix = lifecycle_index_prefix(swarm_key)?;
-    let start = global_key(tx, SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE, &prefix)?;
-    let mut end_raw = prefix.clone();
-    end_raw.push(0xff);
-    let end = global_key(tx, SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE, &end_raw)?;
-    let rows = scan_paged(database, tx, start, &end, 1)?;
-    Ok(!rows.is_empty())
+    Ok(database
+        .entity_get(tx, &lifecycle_index_key(tx, swarm_key)?)?
+        .is_some())
 }
 
 fn required_identity_text(
@@ -908,11 +893,21 @@ pub(super) fn identity(payload: &Map<String, Value>) -> io::Result<Value> {
     }))
 }
 
+/// SQL `config.get('parent_cfg') or {}`: a missing/null parent defaults to an
+/// empty object; a present non-object is an integrity error.
+fn parent_cfg_map(config: &Map<String, Value>) -> io::Result<Map<String, Value>> {
+    match config.get("parent_cfg") {
+        None | Some(Value::Null) => Ok(Map::new()),
+        Some(Value::Object(parent)) => Ok(parent.clone()),
+        _ => Err(invalid_data("invalid swarm parent config")),
+    }
+}
+
 fn parent_identity(config: &Value) -> io::Result<Value> {
-    let parent = config
-        .get("parent_cfg")
-        .and_then(Value::as_object)
+    let config = config
+        .as_object()
         .ok_or_else(|| invalid_data("invalid swarm parent config"))?;
+    let parent = parent_cfg_map(config)?;
     let mut fields = Map::new();
     for (name, key) in [
         ("turn_id", "_swarmParentTurnId"),
@@ -939,10 +934,7 @@ pub(super) fn session_identity(
     let config = config
         .as_object()
         .ok_or_else(|| invalid_data("invalid swarm session config"))?;
-    let parent = config
-        .get("parent_cfg")
-        .and_then(Value::as_object)
-        .ok_or_else(|| invalid_data("invalid swarm parent config"))?;
+    let parent = parent_cfg_map(config)?;
     let owner = config
         .get("user_id")
         .and_then(Value::as_u64)
@@ -1014,11 +1006,7 @@ pub(super) fn reserve_lifecycle(
         receipt: receipt.clone(),
     };
     database.entity_put(tx, key, encode(&row, "swarm run lifecycle")?)?;
-    database.entity_put(
-        tx,
-        lifecycle_index_key(tx, swarm_key, run)?,
-        run_digest(run).to_vec(),
-    )?;
+    database.entity_put(tx, lifecycle_index_key(tx, swarm_key)?, vec![1])?;
     Ok(receipt)
 }
 

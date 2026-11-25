@@ -565,13 +565,17 @@ def _assert_swarm_cut_refusals(driver, key, selectors, continuation):
 
 def _assert_native_exact_swarm_mutations_unchanged(driver, session, checkpoint):
     key = {'swarm_key': session['swarm_key']}
-    for operation, payload in (
-        ('swarm.session.save', {**session, 'save_mode': 'launch'}),
-        ('swarm.session.terminate', {**key, 'run_id': 'cut-run', 'now_ms': 101}),
-        ('swarm.agent.save', {**checkpoint, 'run_id': 'cut-run', 'result': {'changed': True}}),
-        ('swarm.agents.mark_delivered', {**key, 'task_id': 'cut-run', 'agent_ids': ['a']}),
-    ):
-        _swarm_oracle_refusal(driver, operation, payload, 'database_protocol_error', command=True)
+    # Exact lifecycle is executable natively; selectors naming a stale run are
+    # fenced exactly as in SQL and leave the legacy session unchanged.
+    _swarm_oracle_refusal(driver, 'swarm.session.save', {**session, 'save_mode': 'launch'},
+                          'database_conflict', command=True)
+    assert _swarm_oracle_value(driver, 'swarm.session.terminate',
+                               {**key, 'run_id': 'stale', 'now_ms': 101}, command=True) == {'changed': False}
+    _swarm_oracle_refusal(driver, 'swarm.agent.save',
+                          {**checkpoint, 'run_id': 'stale', 'result': {'changed': True}},
+                          'database_conflict', command=True)
+    assert _swarm_oracle_value(driver, 'swarm.agents.mark_delivered',
+                               {**key, 'task_id': 'stale', 'agent_ids': ['a']}, command=True) == {'changed': 0}
 
 
 def _assert_swarm_cut_append(driver, selectors, current, checkpoint):
@@ -596,30 +600,26 @@ def _assert_swarm_cut_append(driver, selectors, current, checkpoint):
 
 
 def _assert_swarm_cut_removal(backend, driver, key, selectors, page):
-    if backend == 'native':
-        # Native still admits only the legacy deletion command.
-        assert _swarm_oracle_value(driver, 'swarm.session.delete', key, command=True) == {'deleted': True}
-    else:
-        from lib.swarm.persistence_contract import (
-            SWARM_RUN_RESULT_FORMAT, SWARM_RUN_RESULT_NAMESPACE, swarm_archive_result, swarm_run_result_key,
-        )
+    from lib.swarm.persistence_contract import (
+        SWARM_RUN_RESULT_FORMAT, SWARM_RUN_RESULT_NAMESPACE, swarm_archive_result, swarm_run_result_key,
+    )
 
-        for agent in page['agents']:
-            agent_id = agent['agent_id']
-            _swarm_oracle_value(driver, 'record.put', {
-                'namespace': SWARM_RUN_RESULT_NAMESPACE,
-                'key': swarm_run_result_key(_OWNER_ID, 'cut-run', agent_id),
-                'value': {'format': SWARM_RUN_RESULT_FORMAT, 'ownerId': _OWNER_ID,
-                          'tenantId': '', 'conversationId': 'cut-conv', 'swarmKey': key['swarm_key'],
-                          'swarmRunId': 'cut-run', 'agentId': agent_id,
-                          'role': agent['role'], 'objective': agent['objective'], 'status': agent['status'],
-                          'result': swarm_archive_result(agent['result'], rounds_used=agent['rounds_used'])},
-            }, command=True)
-        result = _swarm_oracle_value(driver, 'swarm.session.delete_exact', {
-            **key, 'run_id': 'cut-run', 'owner_id': _OWNER_ID, 'tenant_id': '',
-            'conversation_id': 'cut-conv', 'project_path': '', 'disposition': 'stop',
+    for agent in page['agents']:
+        agent_id = agent['agent_id']
+        _swarm_oracle_value(driver, 'record.put', {
+            'namespace': SWARM_RUN_RESULT_NAMESPACE,
+            'key': swarm_run_result_key(_OWNER_ID, 'cut-run', agent_id),
+            'value': {'format': SWARM_RUN_RESULT_FORMAT, 'ownerId': _OWNER_ID,
+                      'tenantId': '', 'conversationId': 'cut-conv', 'swarmKey': key['swarm_key'],
+                      'swarmRunId': 'cut-run', 'agentId': agent_id,
+                      'role': agent['role'], 'objective': agent['objective'], 'status': agent['status'],
+                      'result': swarm_archive_result(agent['result'], rounds_used=agent['rounds_used'])},
         }, command=True)
-        assert result['deleted'] is True
+    result = _swarm_oracle_value(driver, 'swarm.session.delete_exact', {
+        **key, 'run_id': 'cut-run', 'owner_id': _OWNER_ID, 'tenant_id': '',
+        'conversation_id': 'cut-conv', 'project_path': '', 'disposition': 'stop',
+    }, command=True)
+    assert result['deleted'] is True
     _swarm_oracle_refusal(driver, _SWARM_PAGE, {
         **selectors, 'after_agent_id': 'a', 'snapshot_cut': page['snapshot_cut'],
     }, 'database_conflict')

@@ -88,7 +88,7 @@ LEGACY_PROJECT_BRAIN_CUTOVER_POLICY = {
 _FOLD_OCCUPANCY: set[str] = set()
 
 PLAN: dict[str, Any] = {
-    'id': 'tofu-db.offline-import.v28',
+    'id': 'tofu-db.offline-import.v29',
     'retiredSearchRebuildPolicy': 'fts5-internal-index-with-archived-content-and-config',
     'retiredTradingMirrorPolicy': 'exact-current-plugin-rows',
     'turnProjectionSourcePolicy': 'decode-private-storage-codec;require-materialized-inline-projection;reject-checkpoints-and-patch-heads',
@@ -514,6 +514,14 @@ PLAN: dict[str, Any] = {
                     'keys': ['swarm_key', 'agent_id'],
                     'columns': ['swarm_key', 'agent_id', 'result_json',
                                 'rounds_used', 'updated_at'],
+                },
+                {
+                    # Exact-run teardown receipts; run_identity is the SHA-256
+                    # of the run id (a BLOB primary key).
+                    'name': 'swarm_run_lifecycle',
+                    'keys': ['run_identity'],
+                    'columns': ['run_identity', 'swarm_key', 'owner_id',
+                                'receipt_json'],
                 },
             ],
             'operations': (

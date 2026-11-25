@@ -250,6 +250,30 @@ def test_unlisted_template_models_are_structurally_withdrawn():
             if row['wire_model_id'] in before} == {'kimi-k3'}
 
 
+def test_connecting_a_key_reconciles_an_existing_template_install(plan_boundary):
+    # A plan access installed without a probe (cold-start template install,
+    # or the generic Add-provider picker) converges when its key arrives.
+    from lib.model_routing import normalize_document
+
+    repo = InMemoryModelRoutingRepository()
+    document = normalize_document(_merged_document(OPEnCODE_PLAN, None))
+    document['credentials'] = []
+    document['subscription_accounts'] = []
+    repo.compare_and_swap(plan_boundary, document, expected_revision=0)
+    assert {row['wire_model_id'] for row in document['deployments']} == set(
+        _authored_wires(OPEnCODE_PLAN))
+
+    listed = _listing('kimi-k3')
+    with mock.patch.object(plan_accounts, 'verify_plan_key',
+                           lambda provider, key: {'ok': True, 'models': listed,
+                                                  'url': 'https://plan.test/models'}):
+        SubscriptionAccounts(repo).add_plan(
+            plan_boundary, OPEnCODE_PLAN, 1, api_key='sk-plan')
+
+    after = repo.get(plan_boundary).document
+    assert {row['wire_model_id'] for row in after['deployments']} == {'kimi-k3'}
+
+
 def _connect_plan(repo, boundary, *, record_listing: bool):
     """Connect OpenCode Go with a stored key, optionally recording a listing."""
     rows = _listing(*_authored_wires(OPEnCODE_PLAN))

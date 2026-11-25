@@ -266,6 +266,12 @@ class SubscriptionAccounts:
             # only supplies capability facts for these wire ids.
             plan_accounts.merge_plan_provider(
                 document, provider, probed_models=probed_models)
+        else:
+            # An access installed earlier (a cold-start template install, or
+            # another key) converges to this key's listing. Same membership
+            # rule, and owner supply is never touched.
+            plan_accounts.reconcile_plan_supply(
+                document, provider, probed_models)
         credential_id = plan_accounts.new_credential_id()
         staged = self.repository.put_secret(boundary, plan_accounts.secret_payload(key))
         try:

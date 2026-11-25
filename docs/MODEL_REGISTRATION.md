@@ -2228,8 +2228,9 @@ listing, then to the authored roster, reported as `catalog_source`
 reports are withdrawn structurally, the same shape as the catalogue sync's
 own `csync-offering-` withdrawal: only rows the template authored are
 candidates, sync-owned pending rows keep their own withdrawal rule, and an
-Offering no recipe authors is owner supply. Reconciliation runs at connect,
-at a plan-key replacement, on the Settings status read and on the existing
+Offering no recipe authors is owner supply. Reconciliation runs when a plan
+key is added (a fresh connect, or a key added to a cold-start template
+install) or replaced, on the Settings status read and on the existing
 catalogue-sync sweep; that sweep also refuses to add an undeclared plan row,
 and the user-tier template `record_probe_catalog` writes stores only declared
 chat rows, so a plan that declares nothing keeps its authored roster.

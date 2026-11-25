@@ -26,6 +26,9 @@ def test_defaults_keep_pinned_revision_when_checkout_changes(tmp_path, monkeypat
         'from lib.model_routing.inference import '
         'profile_from_metadata, resolve_inference_profile, validate_inference_profile\n')
     (package / 'model_defaults.py').write_text(Path(model_defaults.__file__).read_text())
+    (package / 'display_names.py').write_text(
+        Path(importlib.import_module(
+            'lib.model_routing.display_names').__file__).read_text())
     data = {'contract_version': 'tofu.model-inference-defaults/v1', 'groups': [{
         'creator_id': 'example', 'model_ids': ['example-model'],
         'inference_profile': {'reasoning': {'support': 'unsupported'}},

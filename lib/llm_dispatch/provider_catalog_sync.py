@@ -468,10 +468,14 @@ def _adopt_declared_display_names(repository, boundary: OwnerBoundary,
             model = by_identity.get((ref.get('creator_id'), ref.get('model_id')))
             if model is None:
                 continue
-            name = declared.get(str(model.get('model_id')))
-            if not name or name == model.get('model_id'):
+            from lib.model_routing.display_names import (
+                is_derived_display_name, resolve_display_name)
+            model_id = str(model.get('model_id'))
+            name = declared.get(model_id)
+            if not name or not is_derived_display_name(model.get('display_name'), model_id):
                 continue
-            if model.get('display_name') not in (None, '', model.get('model_id')):
+            name = resolve_display_name(model_id, name)
+            if name == model.get('display_name'):
                 continue
             model['display_name'] = name
             adopted += 1

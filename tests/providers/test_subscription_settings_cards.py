@@ -332,6 +332,11 @@ CASES = {
   assert.equal(rows.length, 1);
   assert.match(rows[0].textContent, /settings.oauthAccountAuthorized|Authorized/);
   assert.match(rows[0].textContent, /Work/);
+  const details = plan.querySelector('details.oauth-account-details');
+  assert.ok(details, 'account detail disclosure');
+  assert.equal(details.open, true);
+  assert.equal(details.querySelector('summary').textContent,
+    'settings.subscriptionAccountDetailsNoQuota');
   out.complete = true;
 ''',
 'plans_remove_last_account_disconnects': r'''
@@ -345,6 +350,7 @@ CASES = {
   confirmAnswer = true; remove.click(); await settle();
   assert.deepEqual(accountCommands.map(row => row.action), ['remove']);
   assert.equal(plan.querySelectorAll('.oauth-account-row').length, 0);
+  assert.equal(plan.querySelector('details.oauth-account-details').hidden, true);
   assert.equal(plan.querySelector('.oauth-status-badge').textContent,
     'settings.oauthNotLoggedIn');
   out.complete = true;

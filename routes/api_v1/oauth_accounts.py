@@ -138,6 +138,22 @@ def register_accounts(blueprint):
         except Exception as error:
             logger.warning('[OAuth] plan provider usage unavailable: %s', error)
             usage['planQuotas'] = {}
+        # Published plan prices are provider facts, kept separate from the
+        # local record. A missing or ambiguous price stays explicit and never
+        # removes the usage projection above.
+        try:
+            from lib.oauth.subscription_pricing import build_subscription_pricing
+
+            directory = _service().directory(boundary)
+            usage['subscriptionPricing'] = build_subscription_pricing(
+                directory.get('subscriptions') or [])
+        except Exception as error:
+            logger.warning('[OAuth] subscription pricing unavailable: %s', error)
+            usage['subscriptionPricing'] = {
+                'exchangeRate': {'usdToCny': None, 'source': 'unavailable',
+                                 'updatedAt': 0},
+                'providers': {},
+            }
         return api_ok(usage)
 
     @blueprint.route('/api/v1/oauth/accounts/commands', methods=['POST'])

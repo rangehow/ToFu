@@ -12,6 +12,148 @@ The first-round snapshot contained 279 messages and 240 MCP schemas; schema JSON
 
 A 2026-09-01 trace demonstrated why total input/output alone cannot explain price: adjacent rounds processed 56,412/158 and 57,143/163 tokens, but cache reads were 10,752 (19%) versus 55,680 (97%), so displayed cost differed by 5.95× (¥1.7261 versus ¥0.2899) under the same unit prices. In that trace, 25 of 34 comparable working-set rewrites were followed by another rewrite before their projected task-age payback. Cost policy and UI must therefore retain the uncached/cache-read split and reason about prefix lifetime, not total tokens or total task age.
 
+## Measurement spine: before/after numbers
+
+An optimization is a claim until it has numbers. `scripts/cost_latency_spine.py`
+is the shared measurement for cost, latency and context work: it folds the
+metering Tofu already records into one per-request-category report over any
+local-time window, and compares two windows or two saved runs. It is read-only
+— the storage handle is opened `mode=ro`, log files are opened for reading,
+the only write is `--save` when asked — and it adds no setting, threshold or
+switch. Frozen evidence: [`docs/evidence/cost-latency-spine-20261125/`](evidence/cost-latency-spine-20261125/README.md).
+
+### Where the numbers come from
+
+| category | request = | source |
+|---|---|---|
+| `conversation.turn_initial` | first API round of an assistant Turn | Turn projection `apiRounds[0]` |
+| `agent.tool_round` | a round whose predecessor returned tool calls | same, caused-by-tool classification |
+| `agent.continuation_round` | a later round with no preceding tool call (resume/retry) | same |
+| `translation` | one translation dispatch | `[Translation:timing]` `dispatch_total` + `response_usage` |
+| `title_generation` | one title attempt | `[TitleGen]` line |
+| `compaction` | one summary/compaction model call | `[CompactUsage]`, `[ManualCompact]` |
+| `daily_report` | one daily-report LLM request | `[DailyReport] Calling LLM` |
+
+Turn fields: `prompt_tokens` (input), `cache_read_tokens` (cached),
+`completion_tokens` (output), `stream_elapsed_ms` (per-round latency, set in
+`lib/llm/stream_result.py:265`), and the product's own per-round price snapshot
+`cost.costUsd` (`lib/cost.py:864`, `lib/pricing` USD per 1M tokens). Rounds carry
+`requestTimestampMs`, so a round belongs to the window it was requested in, not
+to the Turn's creation time. The lane split (`chat` / `worker` / `coordinator`)
+comes from the conversation id prefix.
+
+Log fields: `[TitleGen]` (`lib/conversations/title_gen.py:429`) has
+prompt/completion tokens and elapsed; `[CompactUsage]`
+(`lib/tasks_pkg/compaction/_compaction_usage.py:113`) has prompt/completion;
+`[Translation:timing]` (`lib/llm/diagnostic_timing.py:26`) has `output_tokens`
+on `response_usage` and `duration_ms` on `dispatch_total`; the daily report
+(`lib/daily_report/conversations.py:486`) logs the request only.
+
+### Command
+
+```sh
+PYTHONPATH=$PWD .venv/bin/python3 scripts/cost_latency_spine.py \
+  --since '2026-11-24 12:00:00' --until '2026-11-25 22:00:00' \
+  --db data/tofu.db --logs
+```
+
+`--since/--until` are local log time (half-open). `--db` defaults to
+`data/tofu.db` of this checkout — pass the live authority path when running
+from a worktree. `--logs` adds the four non-Turn categories; without it only
+Turn rounds are read. `--json` prints the full document, `--save FILE` freezes
+it. Exit 0 prints the report (coverage gaps included), 2 is invalid usage or an
+unreadable source.
+
+### Baseline (2026-11-24 12:00:00 → 2026-11-25 22:00:00, frozen in `docs/evidence/`)
+
+The window starts at the first retained Turn-native projection
+(2026-11-24 11:27:28 in `storage_conversation_turns`); earlier history exists
+only in rotated logs and has no per-Turn metering. It holds 3,483 metered API
+rounds. Costs are the recorded per-round projection price (USD); latency is the
+round's `stream_elapsed_ms`.
+
+| category | n | input | cached | output | cost USD | p50 ms | p95 ms | cache hit |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `conversation.turn_initial` | 86 | 10,320,318 | 6,725,265 | 198,283 | 2.1997 | 13,848 | 143,422 | 65.2% |
+| `agent.tool_round` | 3,381 | 937,382,479 | 914,860,323 | 3,655,416 | 30.6618 | 12,557 | 56,748 | 97.6% |
+| `agent.continuation_round` | 16 | 4,329,659 | 3,719,552 | 207,658 | 1.0746 | 148,684 | 173,684 | 85.9% |
+| `translation` | 1,127 | unavailable | unavailable | 46,927 (62 rows) | unavailable | 1,720.5 | 19,945.1 | unavailable |
+| `title_generation` | 0 | — | — | — | — | — | — | — |
+| `compaction` | 0 | — | — | — | — | — | — | — |
+| `daily_report` | 5 | unavailable | unavailable | unavailable | unavailable | unavailable | unavailable | unavailable |
+
+Quality gate for the same window: `chat` 23/28 settled Turns completed (82.1%),
+`coordinator` 44/69 (63.8%), `worker` 14/15 (93.3%); provider retries 7/3,381
+tool rounds and 2/86 initial rounds; zero empty-output rounds.
+
+Scope cross-check: `■ DONE` task lines (`lib/tasks_pkg/orchestrator/_completion_observers.py:96`)
+sum to ¥450.950 over 111 priced tasks = $62.286 at the table rate
+`DEFAULT_USD_CNY_RATE` 7.24, while the Turn-projection total is $33.9361. The
+two answer different questions — task DONE lines include translation,
+compaction, title and daily-report dispatch that the per-Turn projection cannot
+attribute — and the report prints both rather than blending them.
+
+### Comparing two windows or two revisions
+
+Same run, two windows:
+
+```sh
+PYTHONPATH=$PWD .venv/bin/python3 scripts/cost_latency_spine.py \
+  --since '2026-11-25 00:00:00' --until '2026-11-25 22:00:00' \
+  --base-since '2026-11-24 12:00:00' --base-until '2026-11-24 23:59:59' \
+  --db data/tofu.db --logs
+```
+
+Across a committed change: save the baseline on the old revision, then compare
+the new run against it (works from any later checkout, no live baseline run):
+
+```sh
+# before the change
+... --save /tmp/spine-before.json
+# after the change
+... --compare-to /tmp/spine-before.json
+```
+
+Output is base → current, absolute delta and percent per metric, plus
+`unavailable` when either side has no evidence, plus the quality-gate block
+(Turn success rate by lane, retry and zero-output ratios by category).
+
+### Quality gate: proving task performance did not regress
+
+The spine reports only metrics that exist, so reuse is mechanical:
+
+1. Freeze a same-window baseline before the change (`--save`).
+2. After the change, `--compare-to` it over the same window and read the three
+   gates in order: **success rate** per lane must not drop, **retry ratio** and
+   **zero-output ratio** per category must not rise, and **output-token
+   p50/p95** must stay inside the category's normal band. A cost or latency
+   win that moves any of them the wrong way is not a win.
+3. Quote the comparison block, not a prose summary; the numbers and their
+   evidence counts are the artifact.
+
+### What is still missing, and what would meter it
+
+These are printed in every report; they are findings, not excuses.
+
+- **Compaction/summary** has no separable per-call usage. `[CompactUsage]`
+  exists at `lib/tasks_pkg/compaction/_compaction_usage.py:113` but the
+  retained logs hold no rows, and `merge_compaction_usage_into_total`
+  (`:119`) folds compaction usage into the owning Turn total. Meter it by
+  persisting the compaction usage ledger on the Turn projection separately.
+- **Translation** logs `output_tokens` on some `response_usage` phases
+  (62/1,127 in the baseline) and `dispatch_total` latency, but no input tokens
+  and no price. Meter it by adding `prompt_tokens` to the `response_usage`
+  phase in `lib/llm/diagnostic_timing.py` (or recording a per-call price).
+- **Title generation** has prompt/completion tokens and elapsed but no cached
+  count, so its cost is labelled an upper bound (uncached rate). Meter it by
+  logging `usage["cache_read_tokens"]` in `lib/conversations/title_gen.py`.
+- **Daily report** logs the request, not its usage. Meter it in
+  `lib/daily_report/conversations.py`.
+
+A field with no evidence is never written as `0`: it is `null`, listed under
+`unavailable`, and excluded from the cache-hit ratio rather than counted as a
+miss.
+
 ## Policy
 
 ### 1. MCP schema exposure

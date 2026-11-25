@@ -1,0 +1,52 @@
+Cost/latency spine — 2026-11-24 12:00:00 → 2026-11-25 22:00:00 (local log time)
+turns: /mnt/rangehow/github-recovery-2026-11/ToFu/data/tofu.db  (88 metered Turns in window)
+logs:  /mnt/rangehow/github-recovery-2026-11/ToFu/logs  (enabled=True)
+
+category                            n           input          cached       output   cost_usd     p50_ms     p95_ms   hit%
+--------------------------------------------------------------------------------------------------------------------------
+conversation.turn_initial          86      10,320,318       6,725,265      198,283     2.1997   13,848.0  143,422.0   65.2
+agent.tool_round                3,381     937,382,479     914,860,323    3,655,416    30.6618   12,557.0   56,748.0   97.6
+agent.continuation_round           16       4,329,659       3,719,552      207,658     1.0746  148,684.0  173,684.0   85.9
+translation                     1,127             n/a             n/a       46,927        n/a    1,720.5   19,945.1      -
+title_generation                    0             n/a             n/a          n/a        n/a        n/a        n/a      -
+compaction                          0             n/a             n/a          n/a        n/a        n/a        n/a      -
+daily_report                        5             n/a             n/a          n/a        n/a        n/a        n/a      -
+
+by lane (Turn rounds):
+  chat         1,967 rounds  input=626,509,504  cached=606,943,023  output=2,608,450  cost=$22.3927  p50=13,399.0ms  p95=77,377.0ms
+  coordinator    186 rounds  input=27,917,118  cached=25,261,001  output=548,033  cost=$3.0889  p50=18,383.0ms  p95=148,984.0ms
+  worker       1,330 rounds  input=297,605,834  cached=293,101,116  output=904,874  cost=$8.4545  p50=11,095.0ms  p95=33,279.0ms
+
+by model (Turn rounds):
+  deepseek-v4.1-flash            732 rounds  input=215,140,502  cached=207,329,024  output=544,471  cost=$2.1204  p50=10,016.0ms
+  deepseek-v4.1-flash-1017     1,602 rounds  input=379,858,728  cached=376,075,008  output=948,309  cost=$2.2620  p50=11,319.0ms
+  hy4                            938 rounds  input=302,760,199  cached=294,034,048  output=2,261,006  cost=$25.0432  p50=19,215.0ms
+  qwen4-max                      211 rounds  input=54,273,027  cached=47,867,060  output=307,571  cost=$4.5105  p50=14,545.0ms
+
+quality gate (Turn outcomes, window by creation time):
+  chat         turns=28 completed=23 failed=5 interrupted=0 running=0 metered=25
+  coordinator  turns=69 completed=44 failed=24 interrupted=1 running=0 metered=48
+  worker       turns=15 completed=14 failed=1 interrupted=0 running=0 metered=15
+  rounds: agent.continuation_round=retried 1/16, zero-output 0  agent.tool_round=retried 7/3381, zero-output 0  conversation.turn_initial=retried 2/86, zero-output 0
+
+log-side task total (all task kinds): 146 DONE lines, 111 priced, ¥450.950 = $62.286 at 7.24 (lib/pricing DEFAULT_USD_CNY_RATE); Turn-projection total $33.9361
+
+gaps (unavailable evidence, and what would fill it):
+  - agent.tool_round: output_tokens present on 3380/3381 requests.
+  - agent.tool_round: cached_tokens present on 3380/3381 requests; the rest are excluded from the cache-hit ratio, not counted as misses.
+  - agent.tool_round: price recorded on 3380/3381 requests; the total is recorded-price-only, never estimated.
+  - translation: output_tokens present on 62/1127 requests.
+  - translation: cached_tokens present on 0/1127 requests; the rest are excluded from the cache-hit ratio, not counted as misses.
+  - translation: price recorded on 0/1127 requests; the total is recorded-price-only, never estimated.
+  - title_generation: 0 metered requests in window (no log marker and no Turn round); nothing is inferred.
+  - compaction: 0 metered requests in window (no log marker and no Turn round); nothing is inferred.
+  - daily_report: output_tokens present on 0/5 requests.
+  - daily_report: cached_tokens present on 0/5 requests; the rest are excluded from the cache-hit ratio, not counted as misses.
+  - daily_report: price recorded on 0/5 requests; the total is recorded-price-only, never estimated.
+  - compaction/summary: per-call usage is not separable today — lib/tasks_pkg/compaction/_compaction_usage.py:113 emits [CompactUsage] but the retained logs hold no rows, and merge_compaction_usage_into_total folds compaction usage into the owning Turn total. To meter it: persist the compaction usage ledger on the Turn projection instead of merging only.
+  - translation: input tokens and price are not logged — lib/llm/diagnostic_timing.py keeps output_tokens but no prompt-token field, and dispatch_total records latency only. To meter it: add prompt_tokens to the response_usage phase (or a per-call price) at the translation dispatch.
+  - title_generation: the [TitleGen] line has prompt/completion tokens and elapsed but no cached_tokens; cost is a labeled upper bound. To meter it: log usage["cache_read_tokens"] beside the existing token fields in lib/conversations/title_gen.py.
+  - daily_report: [DailyReport] logs the request, not its usage. To meter it: log the completion usage in lib/daily_report/conversations.py.
+  - agent.continuation_round: 1/16 rounds needed a provider retry (429 or attempt>1) — part of the quality gate.
+  - agent.tool_round: 7/3381 rounds needed a provider retry (429 or attempt>1) — part of the quality gate.
+  - conversation.turn_initial: 2/86 rounds needed a provider retry (429 or attempt>1) — part of the quality gate.

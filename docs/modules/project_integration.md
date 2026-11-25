@@ -335,9 +335,13 @@ the checkpoint and publication still refuses it at
 reported to the Coordinator instead of silently disappearing. The fence itself
 and `scope._METADATA_PREFIXES` are unchanged. Existing pinned checkpoints are
 immutable and already carry the metadata path, so they cannot be published
-directly: the workspace must be checkpointed again (the new checkpoint omits the
-metadata) and the Coordinator must publish that exact checkpoint under a new
-publication authorization; the old pin cannot be moved to a different commit.
+directly, and an assignment's publication pin cannot move to a different commit.
+Recovery is a new assignment: the Coordinator records `decision=rework` on the
+undelivered accept (which stops the pin), continues the Worker with a follow-up
+or `delegate_project_work(rework_of=...)`, and the fresh checkout merges the
+held checkpoint; its new `integration_checkpoint` omits `.tofu*` even though
+that held checkpoint tracks it. The Coordinator then accepts and pins the new
+checkpoint.
 Alternatives rejected: admitting the metadata in publication (drops the fence's
 whole metadata class), withholding committed content too (turns an explicit
 credential write into a silent drop), and refusing the checkpoint at staging

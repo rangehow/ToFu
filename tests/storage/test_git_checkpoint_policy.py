@@ -44,6 +44,30 @@ def roots(tmp_path, monkeypatch):
     return app, foreign
 
 
+@pytest.mark.parametrize('path', [
+    '.tofu/file-history/.gitignore', 'pkg/.tofu/state', '.tofu_trash/x',
+    '.tofu_env.json', '.tofu_sandbox/data'])
+def test_publication_fenced_metadata_is_never_a_checkpoint_path(path):
+    # capture and project_dispatch.scope must agree: every '.tofu*' path scope
+    # refuses at publication is refused here too, so capture cannot strand work.
+    assert policy.forbidden_checkpoint_paths([path]) == [path]
+
+
+@pytest.mark.parametrize('path', ['.env', 'pkg/.env.local', '.env.example'])
+def test_publication_bound_checkpoint_refuses_credentials(path):
+    # A local linear checkpoint keeps '.env*' so semantic_gate_paths can require
+    # a project gate; a checkpoint bound for publication refuses it outright,
+    # exactly as project_dispatch.scope would at publication.
+    assert policy.forbidden_checkpoint_paths([path]) == []
+    assert policy.forbidden_checkpoint_paths([path], publication_bound=True) == [path]
+
+
+@pytest.mark.parametrize('path', ['.envrc', 'docs/tofu.md', 'src/foo.env.txt',
+                                  'pkg/data.json', 'notes.md'])
+def test_ordinary_source_is_not_a_forbidden_checkpoint_path(path):
+    assert policy.forbidden_checkpoint_paths([path]) == []
+
+
 def test_environment_scope_uses_common_dir_and_preserves_linked_app(roots, tmp_path, monkeypatch):
     app, foreign = roots
     command = f'{shlex.quote(sys.executable)} scripts/test_select.py --base {{base}}'

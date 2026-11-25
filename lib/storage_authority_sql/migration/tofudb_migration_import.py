@@ -5846,29 +5846,82 @@ def _sync_change_owner(source, session, row) -> None:
         raise MigrationImportError('sync change owner is outside the operator scope')
 
 
-def _conversation_sync_event_document(session, row: dict[str, Any]) -> dict[str, Any]:
-    # event_json already stores the full sync envelope; the native restore
-    # re-encodes the decoded payload into the same envelope, so verify against
-    # the canonical text (same exact-equality pattern as attempt events).
-    event = _json_load(row['event_json'])
-    if not isinstance(event, dict):
-        raise MigrationImportError('conversation sync event payload is not an object')
-    occurred = _nonneg_int(row['created_at'])
+def _conversation_sync_event_envelope(source, row: dict[str, Any]) -> dict[str, Any]:
+    """The envelope the SQL authority itself returns for this change row."""
+    conversation_id = _text(row['conversation_id'])
+    sync_sequence = _nonneg_int(row['sync_sequence'])
+    attempt_sequence = row['attempt_sequence']
+    if attempt_sequence is None:
+        event = _json_load(row['event_json'])
+        if not isinstance(event, dict):
+            raise MigrationImportError('conversation sync event payload is not an object')
+        return event
+    # An attempt.event row stores only an exact reference (`{}` plus the
+    # sequence) to the imported Attempt event; the live reader rebuilds the
+    # same envelope. The native restore needs that envelope, not the reference.
+    from lib.storage_authority_sql.operations_pkg._turns_core import (
+        _conversation_change_envelope)
+    sequence = _nonneg_int(attempt_sequence)
+    turn_id = _text(row['turn_id']) if row['turn_id'] is not None else ''
+    attempt_id = _text(row['attempt_id']) if row['attempt_id'] is not None else ''
+    if _text(row['change_type']) != 'attempt.event' or not turn_id or not attempt_id:
+        raise MigrationImportError('attempt-event change reference is invalid')
+    stored = source.point(
+        'storage_attempt_events', ['payload_json'], ['attempt_id', 'sequence'],
+        [attempt_id, sequence])
+    attempt_event = _json_load(stored['payload_json']) if stored else None
+    if (not isinstance(attempt_event, dict)
+            or attempt_event.get('seq') != sequence
+            or attempt_event.get('conversationId') != conversation_id
+            or attempt_event.get('turnId') != turn_id
+            or attempt_event.get('attemptId') != attempt_id
+            or not isinstance(attempt_event.get('payload'), dict)):
+        raise MigrationImportError('attempt-event change reference is unresolved')
+    return _conversation_change_envelope(
+        conversation_id=conversation_id, sync_sequence=sync_sequence,
+        change_type='attempt.event', occurred_at=_nonneg_int(row['created_at']),
+        payload={'event': attempt_event}, turn_id=turn_id, attempt_id=attempt_id)
+
+
+def _conversation_sync_event_document(source, session, row: dict[str, Any]) -> dict[str, Any]:
+    # The native restore preserves the exact event bytes; `event_json_hex` is
+    # the envelope the SQL authority would return for this row. The extra row
+    # columns are restore-only shape (the get response is compared by
+    # _verify_conversation_sync_event).
+    event = _conversation_sync_event_envelope(source, row)
+    if event.get('conversationId') != _text(row['conversation_id']) or \
+            event.get('syncSeq') != _nonneg_int(row['sync_sequence']):
+        raise MigrationImportError('conversation sync event envelope identity differs')
+    event_text = _canonical(event).decode('ascii')
     document = {
         'tenant_id': session.tenant_id,
         'owner_user_id': session.owner_id,
         'conversation_id': _text(row['conversation_id']),
         'sync_sequence': _nonneg_int(row['sync_sequence']),
         'change_type': _text(row['change_type']),
-        'occurred_at_ms': occurred,
-        'committed_at_ms': occurred,
-        'payload_json': _canonical(event).decode('ascii'),
+        'created_at_ms': _nonneg_int(row['created_at']),
+        'event_json_hex': event_text.encode('utf-8').hex(),
     }
     for key in ('turn_id', 'attempt_id'):
         value = _text(row[key]) if row[key] is not None else ''
         if value:
             document[key] = value
+    if row['attempt_sequence'] is not None:
+        document['attempt_sequence'] = _nonneg_int(row['attempt_sequence'])
     return document
+
+
+_SYNC_EVENT_GET_FIELDS = (
+    'tenant_id', 'owner_user_id', 'conversation_id', 'sync_sequence', 'event_json_hex')
+
+
+def _verify_conversation_sync_event(session, document: dict[str, Any]) -> None:
+    observed = _query(session, 'migration.conversation.sync.event.get',
+                      {key: document[key] for key in _SYNC_EVENT_GET_FIELDS[:4]})
+    expected = {key: document[key] for key in _SYNC_EVENT_GET_FIELDS}
+    if observed != expected:
+        raise MigrationImportError(
+            'conversation_sync_events source and target snapshots differ')
 
 
 def _import_conversation_sync_events(source, session, checkpoint, *, batch_rows, after_verified_prefix):
@@ -5876,7 +5929,7 @@ def _import_conversation_sync_events(source, session, checkpoint, *, batch_rows,
         source, session, checkpoint, 'conversation_sync_events', batch_rows=batch_rows,
         after_verified_prefix=after_verified_prefix,
         table=_plan_table('conversation_sync_events'),
-        build_document=lambda row: _conversation_sync_event_document(session, row),
+        build_document=lambda row: _conversation_sync_event_document(source, session, row),
         restore_operation='migration.conversation.sync.event.restore',
         get_operation='migration.conversation.sync.event.get',
         get_identity=lambda document: {key: document[key] for key in (
@@ -5886,6 +5939,7 @@ def _import_conversation_sync_events(source, session, checkpoint, *, batch_rows,
         identity_of_row=lambda row: row,
         point_key=lambda row: (_text(row['conversation_id']), _nonneg_int(row['owner_user_id']), _nonneg_int(row['sync_sequence'])),
         chain_seed='tofu-db.conversation-sync-event-chain.v1',
+        verify_document=lambda document: _verify_conversation_sync_event(session, document),
         precheck=lambda row: _sync_change_owner(source, session, row),
         scan_payload_extra={'tenant_id': session.tenant_id, 'owner_user_id': session.owner_id},
     )

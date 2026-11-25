@@ -428,8 +428,15 @@ class FakeSession:
         return _Response({'inserted': inserted})
 
     def _sync_event_get(self, payload):
-        return _Response(self.sync_events.get(
-            (payload['conversation_id'], payload['sync_sequence'])))
+        # The native get returns the stored exact bytes, not the restore-only
+        # change/clock columns the request carries.
+        stored = self.sync_events.get(
+            (payload['conversation_id'], payload['sync_sequence']))
+        if stored is None:
+            return _Response(None)
+        return _Response({key: stored[key] for key in (
+            'tenant_id', 'owner_user_id', 'conversation_id', 'sync_sequence',
+            'event_json_hex')})
 
     def _sync_event_scan(self, payload):
         prefix = 'conversation_sync_events:'
@@ -6978,6 +6985,56 @@ def test_conversation_sync_state_imports_events_and_heads_with_owner_scoping(tmp
         },
     }
     assert binding.target_authority_uuid is not None
+
+
+def test_conversation_sync_event_document_uses_the_native_restore_shape():
+    class _Session:
+        tenant_id = _TENANT_ID
+        owner_id = _OWNER_ID
+
+    event = {'conversationId': 'conversation', 'syncSeq': 3,
+             'contract': 'tofu.conversation-sync.event/v1'}
+    document = importer._conversation_sync_event_document(None, _Session(), {
+        'conversation_id': 'conversation', 'user_id': _OWNER_ID, 'sync_sequence': 3,
+        'change_type': 'turn.upsert', 'turn_id': 'turn', 'attempt_id': '',
+        'attempt_sequence': None, 'event_json': json.dumps(event),
+        'created_at': 1700000000000,
+    })
+    # deny_unknown_fields on the native Restore: exactly these keys, and the
+    # canonical envelope bytes the SQL authority returns.
+    assert document == {
+        'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
+        'conversation_id': 'conversation', 'sync_sequence': 3,
+        'change_type': 'turn.upsert', 'created_at_ms': 1700000000000,
+        'event_json_hex': importer._canonical(event).hex(), 'turn_id': 'turn',
+    }
+
+
+def test_attempt_event_reference_document_rebuilds_the_reader_envelope():
+    attempt_event = {'seq': 1, 'conversationId': 'conversation', 'turnId': 'turn',
+                     'attemptId': 'attempt', 'payload': {'projectionPatch': {}}}
+
+    class _Source:
+        def point(self, table, columns, key_columns, key):
+            assert (table, tuple(columns), tuple(key_columns), tuple(key)) == (
+                'storage_attempt_events', ('payload_json',),
+                ('attempt_id', 'sequence'), ('attempt', 1))
+            return {'payload_json': json.dumps(attempt_event)}
+
+    class _Session:
+        tenant_id = _TENANT_ID
+        owner_id = _OWNER_ID
+
+    document = importer._conversation_sync_event_document(_Source(), _Session(), {
+        'conversation_id': 'conversation', 'user_id': _OWNER_ID, 'sync_sequence': 7,
+        'change_type': 'attempt.event', 'turn_id': 'turn', 'attempt_id': 'attempt',
+        'attempt_sequence': 1, 'event_json': '{}', 'created_at': 1700000000000,
+    })
+    envelope = json.loads(bytes.fromhex(document['event_json_hex']))
+    assert envelope['conversationId'] == 'conversation' and envelope['syncSeq'] == 7
+    assert envelope['type'] == 'attempt.event' and envelope['payload'] == {
+        'event': attempt_event}
+    assert document['attempt_sequence'] == 1
 
 
 def test_conversation_sync_event_owner_outside_operator_scope_fails_closed(tmp_path):

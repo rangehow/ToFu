@@ -37,7 +37,7 @@ def diagnostic(result):
 
 def test_finish_ready_observation_is_read_only_repeatable_and_request_scoped(run, monkeypatch):
     r = run
-    ready(r)
+    worker = ready(r)
     activate(r)
     stage = queued_stage(r, monkeypatch)
     args = report(r)
@@ -49,7 +49,9 @@ def test_finish_ready_observation_is_read_only_repeatable_and_request_scoped(run
         assert tool_result_failure_verdict(result) == 'error'
         shown = diagnostic(json.loads(result))
         assert shown == {'ready': [stage['id']], 'blocked': [], 'unknown': [],
-                         'unregistered_intentions': 'unknown', 'request_disposition': 'open'}
+                         'unregistered_intentions': 'unknown', 'request_disposition': 'open',
+                         'unfinished_workers': [{'assignmentId': worker['id'],
+                                                 'status': 'completed', 'review': None}]}
     assert r.c.repo._load()[0] == before and r.calls == calls
     assert not r.scheduled and not r.reports
     assert continuation.pre_park_witness(r.c.repo, before, 'other-request')['ready'] == []
@@ -100,6 +102,41 @@ def test_board_only_linkage_stays_unknown(run):
     shown = diagnostic(r.call('finish_project_request', **report(r)))
     assert shown['ready'] == shown['blocked'] == shown['unknown'] == []
     assert shown['unregistered_intentions'] == 'unknown'
+
+
+@pytest.mark.parametrize('status', ['failed', 'completed'])
+def test_refusal_names_the_started_worker_the_readiness_buckets_cannot_show(run, status):
+    """A started Worker is outside every readiness bucket, so name it explicitly.
+
+    Live case: a Worker's attempt settled ``failed`` with no review and no
+    revocation. The finish gate refused (correctly), while ``ready``,
+    ``blocked`` and ``unknown`` were all empty because the witness skips every
+    row that has an execution; the refusal named no assignment at all.
+    """
+    r = run
+    worker = ready(r, status)
+    activate(r)
+    before, calls = deepcopy(r.c.repo._load()[0]), list(r.calls)
+    result = r.call('finish_project_request', **report(r))
+    shown = diagnostic(result)
+    assert shown['ready'] == shown['blocked'] == shown['unknown'] == []
+    assert shown['unfinished_workers'] == [{'assignmentId': worker['id'],
+                                            'status': status, 'review': None}]
+    assert r.c.repo._load()[0] == before and r.calls == calls
+    assert not r.scheduled and not r.reports
+
+
+def test_withdrawing_the_named_worker_is_what_lets_the_request_close(run):
+    r = run
+    worker = ready(r, 'failed')
+    activate(r)
+    shown = diagnostic(r.call('finish_project_request', **report(r)))
+    assert shown['unfinished_workers'] == [{'assignmentId': worker['id'],
+                                            'status': 'failed', 'review': None}]
+    r.call('cancel_project_work', assignment_id=worker['id'])
+    assert r.c.repo.read(worker['id'])['grant']['revoked'] is True
+    done = r.call('finish_project_request', **report(r))
+    assert done['reason'] == 'complete'
 
 
 def test_observation_does_not_consume_independent_result_wake(run, monkeypatch):

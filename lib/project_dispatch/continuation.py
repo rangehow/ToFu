@@ -1221,6 +1221,21 @@ def request_decision(repository, task, arguments):
                           'If the human has not replied by due_at, you will be resumed to apply the recommendation.')}
 
 
+def _unfinished_worker(row, attempt):
+    """The started Worker evidence that keeps this request from completing.
+
+    ``pre_park_witness`` reports only registered, unlaunched assignments (it
+    skips every row with an execution); the finish gate refuses on a started
+    Worker's attempt status and review instead. Name that exact row here so a
+    refusal whose readiness buckets are empty still says what is missing.
+    """
+    status = (attempt or {}).get('status')
+    if not status:
+        status = 'unknown' if attempt is not None else 'not_started'
+    return {'assignmentId': row['id'], 'status': status,
+            'review': (row.get('review') or {}).get('decision')}
+
+
 def finish_request(repository, task, arguments):
     _validate_schema(arguments, 'finishProjectRequest')
     from .delegation import source_for_task, policy_for_task
@@ -1246,6 +1261,7 @@ def finish_request(repository, task, arguments):
             current = _attempt(repository, row)
             if not current or current.get('status') != 'completed' or not row['review'] or row['review']['decision'] != 'accept':
                 witness = pre_park_witness(repository, value, origin['attemptId'])
+                witness['unfinished_workers'] = [_unfinished_worker(row, current)]
                 raise ProjectDispatchError(
                     'Unfinished/unreviewed workers cannot complete the request. '
                     'Snapshot only: not permission to launch or a durable wake; '

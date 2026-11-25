@@ -473,7 +473,7 @@ def normalize_document(
     """Return a canonical, deeply copied v2 aggregate or fail closed."""
     if not isinstance(raw, Mapping):
         raise ModelRoutingError("model routing document must be an object")
-    allowed = {"contract_version", "revision", "migration", "revocation_history", "codex_seen_history", "subscription_accounts", *ENTITY_COLLECTIONS}
+    allowed = {"contract_version", "revision", "migration", "revocation_history", "codex_seen_history", "subscription_accounts", "subscription_tiers", *ENTITY_COLLECTIONS}
     unknown = set(raw) - allowed
     if unknown:
         raise ModelRoutingError(
@@ -1045,6 +1045,10 @@ def normalize_document(
     if "subscription_accounts" in raw:
         from .subscription_accounts import normalize_accounts
         result['subscription_accounts'] = normalize_accounts(raw['subscription_accounts'])
+    if "subscription_tiers" in raw:
+        from lib.oauth.subscription_tiers import normalize_subscription_tiers
+        result['subscription_tiers'] = normalize_subscription_tiers(
+            raw['subscription_tiers'])
     if "revocation_history" in raw:
         result["revocation_history"] = _normalize_revocation_history(raw)
     if "codex_seen_history" in raw:
@@ -1123,6 +1127,7 @@ def public_projection(document: Mapping[str, Any]) -> dict[str, Any]:
     """
     projected = normalize_document(document)
     projected.pop('subscription_accounts', None)
+    projected.pop('subscription_tiers', None)
     for model in projected["models"]:
         date = (model.get("registration_metadata", {}).get("release_date")
                 or _release_date(model["model_id"]))

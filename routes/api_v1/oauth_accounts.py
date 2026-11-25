@@ -58,7 +58,8 @@ def _error(error):
         return api_conflict(str(error))
     if kind in {'subscription_account_supply_unavailable',
                 'subscription_account_key_rejected',
-                'subscription_account_alias_invalid'}:
+                'subscription_account_alias_invalid',
+                'subscription_tier_invalid'}:
         return api_bad_request(str(error))
     if kind in {'subscription_account_unavailable', 'subscription_account_flow_unavailable'}:
         return api_not_found('Subscription account or flow unavailable')
@@ -143,16 +144,25 @@ def register_accounts(blueprint):
         # removes the usage projection above.
         try:
             from lib.oauth.subscription_pricing import build_subscription_pricing
+            from lib.oauth.subscription_tiers import detect_tiers
 
             directory = _service().directory(boundary)
+            subscriptions = directory.get('subscriptions') or []
+            selections = directory.get('tierSelections') or {}
             usage['subscriptionPricing'] = build_subscription_pricing(
-                directory.get('subscriptions') or [])
+                subscriptions, selections=selections,
+                detected=detect_tiers([
+                    row for row in subscriptions
+                    if row.get('provider') not in selections]))
+            usage['subscriptionPricing']['revision'] = directory.get(
+                'revision', 0)
         except Exception as error:
             logger.warning('[OAuth] subscription pricing unavailable: %s', error)
             usage['subscriptionPricing'] = {
                 'exchangeRate': {'usdToCny': None, 'source': 'unavailable',
                                  'updatedAt': 0},
                 'providers': {},
+                'revision': 0,
             }
         return api_ok(usage)
 
@@ -187,6 +197,13 @@ def register_accounts(blueprint):
             revision = body['expected_revision']
             if type(revision) is not int or revision < 0:
                 return api_bad_request('Expected a nonnegative JSON integer', field='expected_revision')
+            if action in {'select_tier', 'clear_tier'}:
+                if action == 'select_tier':
+                    tier = require_str(body, 'tier', max_len=128, strip=False)
+                    return api_ok(revision=service.select_tier(
+                        boundary, provider, tier, revision))
+                return api_ok(revision=service.clear_tier(
+                    boundary, provider, revision))
             account = _identifier(body, 'account_id', r'oa_[a-f0-9]{32}') if 'account_id' in required else None
             alias = (require_str(body, 'alias', max_len=128, allow_empty=True)
                      if 'alias' in body else None)

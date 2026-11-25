@@ -390,6 +390,41 @@ The same runbook owns the per-login local usage projection
 feeds both the Codex account attribution and the subscription-directory
 provider/plan totals with their public-price token equivalents.
 
+## Subscription plan tiers and value ranking
+
+Effective unit cost is the monthly price divided by the last 30 days of local
+tokens; the price catalogue is `lib/oauth/subscription_pricing.py`. It contains
+only vendor-published monthly tiers with an official HTTPS source and check
+date. A subscription with one published tier is unambiguous; a multi-tier
+subscription stays unranked until the owner records the tier they purchased.
+
+That choice is owner data, not a tuning parameter: `subscription_tiers` on the
+revisioned tenant/user-scoped model-routing aggregate maps provider → exact
+catalogue tier name. `SubscriptionAccounts.select_tier`/`clear_tier` write it
+through the same revision-CAS repository as `subscription_accounts`; an
+explicit clear stores `null` and suppresses provider hints so the row returns
+to unranked. Generic routing writes preserve the private field and cannot
+change it. `GET /api/v4/oauth/usage` stamps the routing revision into
+`subscriptionPricing.revision`; the ranking row sends that revision with
+`select_tier` / `clear_tier`, so concurrent edits are detected rather than
+silently overwritten.
+
+Tier detection never guesses. Codex's OAuth token `chatgpt_plan_type` claim is
+adopted only when it names exactly one catalogue tier (`plus` → Plus) and the
+subscription has one connected account; `pro` matches Pro 100/Pro 200/Pro 500
+and therefore stays undecidable, and a multi-account subscription is always
+ambiguous. Claude and Kimi expose no billing tier; plan-key meters report usage,
+never the purchased tier. Quota percentages are never used to infer a tier.
+
+The ranking row states the full calculation: monthly price (tier, official
+source, check date) + last-30-day tokens → $/1M tokens. Owner and provider
+sources are labelled with their basis. Verify with
+`tests/oauth/test_subscription_pricing.py`,
+`tests/oauth/test_subscription_tiers.py`, `tests/api/test_oauth_usage_api.py`,
+`frontend/src/features/settings/subscription-usage.test.ts`, and
+`tests/frontend/test_settings_subscription_directory_browser.py`; viewport
+screenshots live under `docs/evidence/subscription-tier-ranking-20261125/`.
+
 ## Billing flow
 `lib.cost.compute_cost` is the rate engine used by charging and user-visible
 cost projection. Model rates come from `lib/pricing/`; do not add a second live

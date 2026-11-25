@@ -769,7 +769,7 @@ fn disposition_priority(disposition: &str) -> Option<u64> {
 
 /// Canonical sorted-key JSON bytes, matching the SQL authority's
 /// `orjson.OPT_SORT_KEYS` comparison of accepted config/specs/roster.
-fn canonical_bytes(value: &Value) -> io::Result<Vec<u8>> {
+pub(super) fn canonical_bytes(value: &Value) -> io::Result<Vec<u8>> {
     let raw = serde_json::to_vec(value).map_err(|_| invalid_data("swarm canonical json"))?;
     crate::canonical_json_bytes::canonicalize_with_depth(&raw)
         .map(|body| body.bytes().to_vec())
@@ -876,6 +876,36 @@ pub(super) fn key_has_lifecycle(
     Ok(database
         .entity_get(tx, &lifecycle_index_key(tx, swarm_key)?)?
         .is_some())
+}
+
+/// Whether a different session of this owner already claims the run id (the
+/// SQL `swarm_sessions WHERE task_id = ? AND swarm_key <> ?` launch fence).
+pub(super) fn other_session_has_task(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    task_id: &str,
+    exclude_key: &str,
+) -> io::Result<bool> {
+    let (start, end) = EntityKey::prefix_range(
+        tx.tenant_id(),
+        tx.owner_user_id(),
+        SWARM_SESSION_STATE_NAMESPACE,
+        b"",
+    )?;
+    let rows = scan_paged(database, tx, start, &end, MAX_SWARM_SESSIONS_PER_OWNER + 1)?;
+    for (key, _) in rows {
+        let swarm_key = std::str::from_utf8(key.key_bytes())
+            .map_err(|_| invalid_data("swarm session catalog key is malformed"))?;
+        if swarm_key == exclude_key {
+            continue;
+        }
+        if let Some(document) = read_session_document(database, tx, swarm_key)? {
+            if document.task_id == task_id {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn required_identity_text(

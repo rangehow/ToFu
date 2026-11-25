@@ -631,6 +631,31 @@ fn session_save(
     if old_document.is_some() != old_state.is_some() {
         return Err(invalid_data("swarm session document/state split"));
     }
+    // SQL legacy-save fences (save_mode absent): a run id already consumed by a
+    // lifecycle receipt or another session cannot be relaunched, and an accepted
+    // header cannot be replaced by a different run, identity, parent or roster
+    // without exact teardown.
+    if !task_id.is_empty()
+        && (lifecycle::lifecycle_row(database, tx, &task_id, None)?.is_some()
+            || lifecycle::other_session_has_task(database, tx, &task_id, swarm_key)?)
+    {
+        return Err(conflict("swarm launch identity already consumed"));
+    }
+    if let Some(old) = &old_document {
+        if !old.task_id.is_empty() {
+            if old.task_id != task_id {
+                return Err(conflict("existing swarm session requires exact teardown"));
+            }
+            if conv_id != old.conv_id
+                || lifecycle::canonical_bytes(&config)? != lifecycle::canonical_bytes(&old.config)?
+                || lifecycle::canonical_bytes(&specs)? != lifecycle::canonical_bytes(&old.specs)?
+            {
+                return Err(conflict(
+                    "legacy swarm save cannot replace accepted identity, parent or roster",
+                ));
+            }
+        }
+    }
     let state = if let Some(old) = &old_state {
         SessionState {
             status,

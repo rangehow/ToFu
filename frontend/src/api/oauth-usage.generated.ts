@@ -24,6 +24,22 @@ export type OAuthLoginUsage = {
   days: Record<string, OAuthUsageDay>;
 };
 
+export type OAuthPlanQuotaWindow = {
+  name: string;
+  used_percent: number;
+  remaining_percent: number;
+  resets_at?: number | null;
+  status?: string;
+};
+
+export type OAuthPlanQuota = {
+  source: "provider_api";
+  status: "ok" | "unavailable";
+  reason?: string;
+  captured_at?: number;
+  windows?: Array<OAuthPlanQuotaWindow>;
+};
+
 export type OAuthUsageSummary = {
   source: "local_record";
   status?: "unavailable";
@@ -33,6 +49,7 @@ export type OAuthUsageSummary = {
   fromMs: number;
   toMs: number;
 } | null;
+  planQuotas?: Record<string, OAuthPlanQuota>;
   conversationsScanned?: number;
   truncated?: boolean;
 };

@@ -442,6 +442,23 @@ def executor_start_error_envelope(exc, config):
                       "The model's identity is not yet confirmed on any provider. Confirm the "
                       "model identity / provider mapping in Model settings, then retry."),
             )
+        elif exc.kind == "model_not_found":
+            envelope = make_envelope(
+                "task_start_failed",
+                detail=("model_not_found: the selected model is not registered in this "
+                        "installation's model catalogue (it may have been renamed to a "
+                        "dated checkpoint or retired), so no route was compiled."),
+                model=model,
+                context="turn-start",
+                source="conversation-turn-command",
+                raw=str(exc),
+                hint=("该会话固定的模型已不在当前模型目录中（可能已改名或退役），"
+                      "因此无法生成路由。请在模型选择器中改选当前已注册的模型后重试。\n"
+                      "The model this conversation pins is not registered in this "
+                      "installation's model catalogue (it may have been renamed to a "
+                      "dated checkpoint or retired). Pick the currently registered model "
+                      "in the model picker, then retry."),
+            )
         else:
             envelope = attempt_start_error_envelope(exc)
             if model and not envelope.get("model"):

@@ -907,20 +907,27 @@ fn a_torn_group_write_acknowledges_none_of_its_commits_and_recovers_the_acknowle
     let committers = Committers::new(log);
     committers.log.lock().unwrap().log.attach_barrier(&barrier);
 
-    let (in_write, release_write) = vfs.block_next_wal_write();
+    // Establish the acknowledged prefix before any fault: a latched write
+    // failure refuses every later wait, so a prefix observed after the tear
+    // would prove nothing about durability.
     let leader = committers.commit(&barrier, b"leader".to_vec()).unwrap();
+    barrier
+        .wait_acknowledged(&leader, std::time::Instant::now() + Duration::from_secs(10))
+        .unwrap();
+
+    let (in_write, release_write) = vfs.block_next_wal_write();
+    let _holder = committers
+        .commit(&barrier, b"held-before-the-group".to_vec())
+        .unwrap();
     in_write
         .recv_timeout(Duration::from_secs(10))
-        .expect("the worker writes the leader");
+        .expect("the worker writes the held frame");
     let followers = queue_behind_held_write(&committers, &barrier, 8);
-    // The held leader write is the next physical write; the group write follows it.
+    // The held frame is the next physical write; the group write follows it.
     inner
         .arm_operation_fault(Operation::Write, 2, FaultAction::ShortWrite(100))
         .unwrap();
     release_write.send(()).unwrap();
-    barrier
-        .wait_acknowledged(&leader, std::time::Instant::now() + Duration::from_secs(10))
-        .unwrap();
     for follower in followers {
         let (_, acknowledged) = follower.join().unwrap();
         assert!(
@@ -937,5 +944,10 @@ fn a_torn_group_write_acknowledges_none_of_its_commits_and_recovers_the_acknowle
     let (log, _) = committers.into_parts();
     std::mem::forget(log);
     inner.crash().unwrap();
-    assert_eq!(recovered_payloads(inner, 1), vec![b"leader".to_vec()]);
+    // Everything written before the torn group survives, acknowledged or not;
+    // the acknowledged prefix is the part the tear may never retract.
+    assert_eq!(
+        recovered_payloads(inner, 1),
+        vec![b"leader".to_vec(), b"held-before-the-group".to_vec()]
+    );
 }

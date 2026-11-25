@@ -972,12 +972,14 @@ _server_assembly.inject_runtime(
     tofu_do_mlock=_tofu_do_mlock,
     project_root=_PROJ_DIR,
     boot_started_at=_BOOT_T0,
-    # Resolve through the LIVE server module at call time: test_restart_smoke
-    # re-executes server.py into a temp module and re-runs inject_runtime, so a
-    # closure over _start_log_aggregate_runtime_after_recovery would go stale.
+    # Late-bound through THIS module's globals, never a sys.modules name
+    # lookup: test_restart_smoke re-executes server.py into a temp module and
+    # re-runs inject_runtime, so the call must reach the executing module's
+    # current definition. Looking the module up by name was unsound — the
+    # frozen launcher runs server.py through runpy (throwaway globals), where
+    # neither 'server' nor '__main__' resolves to it (Windows 0.19.3).
     start_log_aggregate_runtime_after_recovery=(
-        lambda: (sys.modules.get('server') or sys.modules.get('__main__'))
-        ._start_log_aggregate_runtime_after_recovery()),
+        lambda: _start_log_aggregate_runtime_after_recovery()),
 )
 
 
@@ -1194,7 +1196,6 @@ def register_server_runtime_lifecycle(
         announce_ready=announce_ready,
         host=host,
         port=port,
-        hooks=sys.modules[__name__],
         fault_shm_log=_fault_shm_log,
         fault_log=_fault_log,
         logger=_server_log,

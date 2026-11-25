@@ -698,6 +698,24 @@ def test_tools_sha_is_identical_across_attended_and_continuation_turns():
     assert sha(a) == sha(c)
     assert 'await_device' not in a
 
+    # The capability direction: a conversation that persisted the device
+    # selection keeps the tool on BOTH Turn types. The swarm builder clamps its
+    # own desktopEnabled off but must not clamp the conversation's selection.
+    capable_settings = {**INCIDENT_SETTINGS, 'desktopEnabled': True}
+    attended_capable = resolve_conv_config(
+        conv_settings=dict(capable_settings), is_active=True)
+    continuation_capable = _build_swarm_continuation_config(
+        dict(capable_settings), {},
+        {'_swarmAutoContinue': True, 'schedulerEnabled': False})
+    assert attended_capable['desktopEnabled'] is True
+    assert continuation_capable['desktopEnabled'] is False
+    assert attended_capable['convDesktopEnabled'] is True
+    assert continuation_capable['convDesktopEnabled'] is True
+    ac = _assembled_tools(attended_capable, desktop_enabled=attended_capable['desktopEnabled'])
+    cc = _assembled_tools(continuation_capable, desktop_enabled=continuation_capable['desktopEnabled'])
+    assert sha(ac) == sha(cc)
+    assert 'await_device' in ac and 'await_device' in cc
+
 
 def test_a_capable_conversation_can_still_register_a_wait(records, dispatch):
     """Capability is real, not only a schema: the offered tool registers a wait."""

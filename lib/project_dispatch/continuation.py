@@ -361,20 +361,20 @@ def pre_park_witness(repository, value, source_attempt):
     The existing finish refusal consumes this diagnostic. File evidence uses
     live publication validation, which can settle ended model intents; acquiring
     these observations is not guaranteed nonmutating.
+
+    Only the readiness buckets are reported. A settled request or a pending
+    owner decision leaves them empty; neither can change the finish verdict, so
+    neither is rendered as a label a reader could mistake for a cause.
     """
     from .repository import DispatchGrantRevoked, WITHDRAWN_DEPENDENCY_REASONS
-    witness = {'ready': [], 'blocked': [], 'unknown': [],
-               'unregistered_intentions': 'unknown', 'request_disposition': 'unknown'}
+    witness = {'ready': [], 'blocked': [], 'unknown': []}
     rows = _group(value, source_attempt)
     if any(row['sourceAttemptId'] == source_attempt for row in value.get('coordinatorSettlements', [])):
-        witness['request_disposition'] = 'settled'
         return witness
     if not rows:
         return witness
     if _decision(repository, value, rows[0]['request']['delegation']) is not None:
-        witness['request_disposition'] = 'owner_decision'
         return witness
-    witness['request_disposition'] = 'open'
     for row in rows:
         if row['request'].get('profile', {}).get('mode') == 'coordinator' or row['execution'] is not None:
             continue
@@ -1312,7 +1312,14 @@ def _worker_disposition(repository, value, row, attempt):
         return 'failed_with_output' if _worker_output(repository, row, attempt) else 'failed_no_output'
     if status == 'truncated':
         return 'truncated_unreviewed'
-    return 'interrupted' if status == 'interrupted' else 'in_flight'
+    if status == 'superseded':
+        return 'superseded_unreviewed'
+    if status == 'interrupted':
+        return 'interrupted'
+    if status in ('pending', 'running'):
+        return 'in_flight'
+    # An unknown or missing status must not claim liveness. The row still blocks.
+    return 'unknown_status'
 
 
 def _unfinished_worker(row, attempt, disposition):
@@ -1331,6 +1338,52 @@ def _unfinished_worker(row, attempt, disposition):
             'requestAttemptId': row['request']['delegation']['attemptId'],
             'status': status, 'review': (row.get('review') or {}).get('decision'),
             'disposition': disposition}
+
+
+def _worker_blocks_finish(repository, row, attempt, disposition):
+    """Read-only replay of the per-row finish checks, for the refusal count only.
+
+    It never decides the gate: ``finish_request.check`` runs the same checks in
+    the same order and raises on its own evidence. This mirror exists only so a
+    refusal can report how many rows block instead of naming just the first.
+    Delivery uses the diagnostic read (no authority revalidation): ``delivered``
+    versus not is the same predicate without that write. Evidence that cannot
+    be read counts as blocking, because the finish cannot proceed without it.
+    """
+    if disposition in ('failed_no_output', 'reworked_into_accept'):
+        return False
+    if disposition != 'completed_accepted':
+        return True
+    try:
+        turn = repository.turn_get(row['request']['recipientId'], attempt['turnId'],
+                                   user_id=repository.owner)
+        if (not turn or turn.get('turnId') != attempt['turnId']
+                or turn.get('conversationId') != row['request']['recipientId']
+                or turn.get('actor') != 'assistant'
+                or model_context_revision(turn) != row['review']['resultRevision']):
+            return True
+        from .accounting import unsettled_tool_effect
+        if any(unsettled_tool_effect(item, CONTRACT['terminalToolPhases'])
+               for item in row.get('toolAttempts', [])):
+            return True
+        from .publication import delivery_view
+        delivery = delivery_view(row, attempt, repository.get_workspace, diagnostic=True)
+        return delivery is None or delivery['status'] != 'delivered'
+    except Exception:
+        return True
+
+
+def _finish_refusal_order(repository, checked, row, disposition):
+    """The one-row refusal, placed in the whole set the gate decides on.
+
+    ``checked`` already holds every scoped row's exact attempt and disposition;
+    the count re-reads only the accepted rows' result/effect/delivery evidence.
+    The refusing row always counts, so this can never announce zero blockers.
+    """
+    blocking = max(1, sum(_worker_blocks_finish(repository, item, current, item_disposition)
+                          for item, current, item_disposition in checked))
+    return (f'{blocking} of {len(checked)} rows block; this is the first '
+            f'({row["id"]}, {disposition}).')
 
 
 def _closing_origin(repository, task, origin):
@@ -1398,21 +1451,28 @@ def finish_request(repository, task, arguments):
                     'A failed attempt that produced no result settles by itself; any other '
                     'unfinished Worker needs its lead to review, deliver or cancel it. '
                     'Snapshot only: not permission to launch or a durable wake; '
-                    'board-only linkage remains unknown. Registered work diagnostic: '
-                    + json.dumps(witness))
+                    'board-only linkage remains unknown. '
+                    + _finish_refusal_order(repository, checked, row, disposition)
+                    + ' Registered work diagnostic: ' + json.dumps(witness))
             turn = repository.turn_get(row['request']['recipientId'], current['turnId'], user_id=repository.owner)
             if (not turn or turn.get('turnId') != current['turnId']
                     or turn.get('conversationId') != row['request']['recipientId']
                     or turn.get('actor') != 'assistant' or model_context_revision(turn) != row['review']['resultRevision']):
-                raise ProjectDispatchError('Worker review no longer matches its exact result')
+                raise ProjectDispatchError(
+                    'Worker review no longer matches its exact result. '
+                    + _finish_refusal_order(repository, checked, row, disposition))
             from .accounting import unsettled_tool_effect
             if any(unsettled_tool_effect(item, CONTRACT['terminalToolPhases'])
                    for item in row.get('toolAttempts', [])):
-                raise ProjectDispatchError('Worker tool effects are not settled')
+                raise ProjectDispatchError(
+                    'Worker tool effects are not settled. '
+                    + _finish_refusal_order(repository, checked, row, disposition))
             from .publication import delivery_view
             delivery = delivery_view(row, current, repository.get_workspace)
             if delivery is None or delivery['status'] != 'delivered':
-                raise ProjectDispatchError('Worker canonical delivery is not confirmed')
+                raise ProjectDispatchError(
+                    'Worker canonical delivery is not confirmed. '
+                    + _finish_refusal_order(repository, checked, row, disposition))
     settled = _settle(repository, origin['attemptId'], {'sourceAttemptId': origin['attemptId'],
         'reportTurnId': report['turnId'], 'turnId': task['_turnId'], 'attemptId': task['_attemptId'],
         'taskId': task['id'], 'reason': arguments['outcome']}, check=check)

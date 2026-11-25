@@ -139,7 +139,8 @@ def test_probe_catalog_overwrites_authored_subscription_template(isolated, monke
                         lambda: [normalize_provider_template(authored)])
     saved = subscription_catalog.record_probe_catalog(
         boundary, 'https://plan.example/v1',
-        [{'model_id': 'fresh-plan-model', 'capabilities': ['text']}])
+        [{'model_id': 'fresh-plan-model', 'capabilities': ['text'],
+          'api_faces': ['chat.completions']}])
     assert saved['ok'] is True
     stored = json.loads(Path(path('provider_templates', 'plan-fixture.json')).read_text())
     normalized = normalize_provider_template(stored)
@@ -148,6 +149,25 @@ def test_probe_catalog_overwrites_authored_subscription_template(isolated, monke
     assert normalized['subscription'] == authored['subscription']
     assert 'api_key' not in json.dumps(stored)
     assert str(tmp_path) in path('provider_templates', 'plan-fixture.json')
+
+
+def test_probe_catalog_never_materials_an_undeclared_listing(isolated, monkeypatch):
+    boundary, _tmp, path = isolated
+    authored = {
+        'key': 'plan-fixture', 'name': 'Plan Fixture', 'brand': 'generic',
+        'category': 'subscription', 'catalog_mode': 'curated',
+        'base_url': 'https://plan.example/v1',
+        'subscription': {'key_console_url': 'https://plan.example/console'},
+        'offering_recipes': [{'model_id': 'old-plan-model'}],
+    }
+    monkeypatch.setattr('lib.provider.provider_template_recipes.load_provider_templates',
+                        lambda: [normalize_provider_template(authored)])
+    # Capabilities discovery inferred from the id are not a declaration.
+    saved = subscription_catalog.record_probe_catalog(
+        boundary, 'https://plan.example/v1',
+        [{'model_id': 'wan3.0-video', 'capabilities': ['text']}])
+    assert saved == {'ok': False, 'skipped': 'undeclared_listing'}
+    assert not Path(path('provider_templates', 'plan-fixture.json')).exists()
 
 
 def test_non_codex_new_supply_is_enabled_and_explicit_off_survives(isolated, monkeypatch):

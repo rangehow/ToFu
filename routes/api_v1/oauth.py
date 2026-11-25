@@ -147,7 +147,12 @@ def oauth_status():
         # Settle every connected subscription's catalog before status.
         from lib.model_routing import OwnerBoundary
         from lib.provider.subscription_catalog import refresh_subscription_catalogs
+        from lib.oauth.plan_accounts import refresh_plan_supplies
         refresh_subscription_catalogs(OwnerBoundary.create(owner_user_id))
+        # Plan-key subscriptions settle their members from their own listing
+        # here too, so opening Settings never shows a roster the plan no
+        # longer serves.
+        refresh_plan_supplies(OwnerBoundary.create(owner_user_id))
     try:
         from lib.oauth.manager import get_all_oauth_status, get_oauth_status
         from lib.oauth.token_store import token_snapshot

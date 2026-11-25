@@ -23,7 +23,9 @@ import {
   readI18nCatalog,
 } from './gen_i18n_contract.mjs';
 import {
+  planDanglingRetainedDeletions,
   planRetentionDeletions,
+  referencedAssets,
   retentionPolicyFromEnvironment,
 } from './vite_asset_retention.mjs';
 
@@ -297,13 +299,42 @@ async function main() {
       Date.now(),
       retentionPolicyFromEnvironment(),
     );
+    const deleted = new Set(deletions);
+    const pinned = new Set(
+      [...nextAssets, ...previousAssets].map((path) => path.slice('assets/'.length)),
+    );
+    const kept = new Set(pinned);
+    for (const candidate of retentionCandidates) {
+      if (!deleted.has(candidate.name)) kept.add(candidate.name);
+    }
+    // A retained older chunk whose sibling import was pruned can never load.
+    // Read the surviving older chunks' references and drop whole broken
+    // chains instead of leaving a cached page a dangling import to follow.
+    const references = new Map();
+    for (const name of kept) {
+      if (pinned.has(name) || !/\.(?:js|css)$/i.test(name)) continue;
+      let source;
+      try {
+        source = await readFile(join(assetsDir, ...name.split('/')), 'utf8');
+      } catch (error) {
+        if (error && error.code === 'ENOENT') continue;
+        throw error;
+      }
+      references.set(name, [...referencedAssets(source)]);
+    }
+    const dangling = planDanglingRetainedDeletions({ keep: kept, pinned, references });
+    for (const name of dangling) {
+      deletions.push(name);
+      deleted.add(name);
+    }
     for (const name of deletions) {
       await rm(join(assetsDir, ...name.split('/')), { force: true });
     }
     await artifactValidator.validateCandidate(await readJson(join(liveDir, 'manifest.json')), liveDir);
     process.stdout.write(
       `Published ${nextAssets.size} Vite assets; retained ${previousAssets.size} from the previous graph; `
-      + `kept ${retentionCandidates.length - deletions.length} older-generation files, pruned ${deletions.length}.\n`,
+      + `kept ${retentionCandidates.length - deletions.length} older-generation files, `
+      + `pruned ${deletions.length} (${dangling.length} with dangling imports).\n`,
     );
   } finally {
     delete process.env.TOFU_VITE_OUT_DIR;

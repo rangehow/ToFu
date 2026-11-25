@@ -894,16 +894,25 @@ reasoning, prompt, interaction mode, tool exposure, workspace roots and owner
 preference mappings, replayed as one `continuation_policy` override so the wake
 runs as the agent that registered it; a wait recorded without a model identity
 keeps the conversation's own selection), the awaited capability
-(`desktopEnabled`, a validated `project_remote` binding) and `schedulerEnabled`.
+(`convDesktopEnabled`, the conversation's persisted device selection, or a
+validated `project_remote` binding) and `schedulerEnabled`.
 Identity, grant and attended fields and a caller's tool-schema list are never
 captured; the notice is not owner text and grants no authority, and device tools
 keep their approvals. A conversation in Plan mode defers the wake (`busy`): it
 stays pending for the device's next connection instead of running outside the
 read-only plan (`docs/modules/scheduling_ops.md`).
 
-Only a conversation whose turn the task owns can wait. The tool is offered where
-device tools are, and to Coordinators and Routers through the coordinator
-ceiling (it executes nothing on a device). Headless requests, child invocations
+Only a conversation whose turn the task owns can wait. The tool follows the
+CONVERSATION's own device capability, not the Turn's resolved `desktopEnabled`:
+a stored `desktopEnabled` selection, a validated `project_remote` binding, or
+the Coordinator/Router ceiling (it executes nothing on a device). An owner's
+attended Turn forces `desktopEnabled` True server-side while scheduled and
+continuation Turns keep the stored value, so gating on the Turn value made
+`await_device` appear and disappear as Turn types alternated and re-billed the
+conversation's cached tools prefix; `convDesktopEnabled` (the persisted
+selection) keeps every Turn of one conversation on the same surface. A
+conversation whose selection is off therefore cannot register a wait at all;
+it can still run device tools when an attended Turn sees a device online. Headless requests, child invocations
 and conversation-less tasks are refused like other deferred lanes
 ([task engine](task_engine.md#background-command-delivery-owner)); project
 Workers are denied (`workerDeniedTools`) because the ordinary turn command

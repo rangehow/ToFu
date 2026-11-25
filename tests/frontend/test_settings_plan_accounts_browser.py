@@ -36,6 +36,13 @@ def test_plan_subscription_multiple_accounts(browser, live_server, tmp_path):
     def usage():
         quotas = {}
         for index, row in enumerate(state['accounts'], start=1):
+            if index == 1:
+                # The first account's plan publishes quota only to an
+                # account-level credential; the card must name that, not 0%.
+                quotas[row['account_id']] = {
+                    'source': 'provider_api', 'status': 'unavailable',
+                    'reason': 'account_credential_required'}
+                continue
             quotas[row['account_id']] = {
                 'source': 'provider_api', 'status': 'ok', 'captured_at': 1_764_000_000,
                 'windows': [
@@ -143,6 +150,8 @@ def test_plan_subscription_multiple_accounts(browser, live_server, tmp_path):
         work = rows.filter(has_text='Work')
         expect(personal.locator('.oauth-account-quota .oauth-quota-row')).to_have_count(3)
         expect(work.locator('.oauth-account-quota')).to_be_visible()
+        expect(work).to_contain_text('Aliyun AccessKey')
+        expect(work).not_to_contain_text('%')
         expect(personal).to_contain_text('Plan quota')
         page.locator('#settingsModal .settings-panel').screenshot(
             path=tmp_path / 'plan-accounts-filled.png')

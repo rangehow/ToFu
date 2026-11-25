@@ -7050,5 +7050,11 @@
   "settings.subscriptionAccountReplaceKey": "Заменить ключ",
   "settings.subscriptionAccountKeyRejected": "Не удалось проверить ключ тарифа. Убедитесь, что он относится к этому тарифу.",
   "settings.subscriptionAccountQuota": "Квота тарифа",
-  "settings.subscriptionAccountKeyShort": "Ключ"
+  "settings.subscriptionAccountKeyShort": "Ключ",
+  "settings.oauthQuotaReasonNotConnected": "Не подключено: у этого тарифа нет учётной записи для чтения квоты",
+  "settings.oauthQuotaReasonUnauthorized": "Поставщик отклонил чтение квоты (401/403)",
+  "settings.oauthQuotaReasonAccountCredential": "Квота этого тарифа читается только с учётными данными уровня аккаунта (Aliyun AccessKey или вход в консоль); ключ тарифа её не читает",
+  "settings.oauthQuotaReasonNetwork": "Сеть недоступна; квота не прочитана",
+  "settings.oauthQuotaReasonNotIntegrated": "Чтение квоты для этого поставщика ещё не подключено",
+  "settings.oauthQuotaReasonOther": "Не удалось прочитать квоту ({reason})"
 }

@@ -7050,5 +7050,11 @@
   "settings.subscriptionAccountReplaceKey": "Replace key",
   "settings.subscriptionAccountKeyRejected": "The plan key could not be verified. Check that it belongs to this plan.",
   "settings.subscriptionAccountQuota": "Plan quota",
-  "settings.subscriptionAccountKeyShort": "Key"
+  "settings.subscriptionAccountKeyShort": "Key",
+  "settings.oauthQuotaReasonNotConnected": "Not connected: this plan has no account to read quota from",
+  "settings.oauthQuotaReasonUnauthorized": "The provider refused the quota read (401/403)",
+  "settings.oauthQuotaReasonAccountCredential": "This plan's quota is readable only with an account-level credential (an Aliyun AccessKey or the console sign-in); the plan key cannot read it",
+  "settings.oauthQuotaReasonNetwork": "Network unreachable; no quota was read",
+  "settings.oauthQuotaReasonNotIntegrated": "Quota reading for this provider isn't integrated yet",
+  "settings.oauthQuotaReasonOther": "Quota read failed ({reason})"
 }

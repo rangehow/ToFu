@@ -7050,5 +7050,11 @@
   "settings.subscriptionAccountReplaceKey": "Remplacer la clé",
   "settings.subscriptionAccountKeyRejected": "La clé du forfait n’a pas pu être vérifiée. Vérifiez qu’elle appartient à ce forfait.",
   "settings.subscriptionAccountQuota": "Quota du forfait",
-  "settings.subscriptionAccountKeyShort": "Clé"
+  "settings.subscriptionAccountKeyShort": "Clé",
+  "settings.oauthQuotaReasonNotConnected": "Non connecté : ce forfait n'a aucun compte dont lire le quota",
+  "settings.oauthQuotaReasonUnauthorized": "Le fournisseur a refusé la lecture du quota (401/403)",
+  "settings.oauthQuotaReasonAccountCredential": "Le quota de ce forfait n'est lisible qu'avec un identifiant de compte (une AccessKey Aliyun ou la connexion à la console) ; la clé du forfait ne peut pas le lire",
+  "settings.oauthQuotaReasonNetwork": "Réseau inaccessible ; aucun quota n’a été lu",
+  "settings.oauthQuotaReasonNotIntegrated": "La lecture du quota de ce fournisseur n'est pas encore intégrée",
+  "settings.oauthQuotaReasonOther": "Échec de la lecture du quota ({reason})"
 }

@@ -7050,5 +7050,11 @@
   "settings.subscriptionAccountReplaceKey": "Schlüssel ersetzen",
   "settings.subscriptionAccountKeyRejected": "Der Tarifschlüssel konnte nicht geprüft werden. Prüfen Sie, ob er zu diesem Tarif gehört.",
   "settings.subscriptionAccountQuota": "Tarifkontingent",
-  "settings.subscriptionAccountKeyShort": "Schlüssel"
+  "settings.subscriptionAccountKeyShort": "Schlüssel",
+  "settings.oauthQuotaReasonNotConnected": "Nicht verbunden: Für dieses Abonnement gibt es kein Konto, dessen Kontingent gelesen werden kann",
+  "settings.oauthQuotaReasonUnauthorized": "Der Anbieter hat den Kontingentabruf abgelehnt (401/403)",
+  "settings.oauthQuotaReasonAccountCredential": "Das Kontingent dieses Abonnements ist nur mit einem kontobezogenen Nachweis lesbar (Aliyun-AccessKey oder Konsolen-Anmeldung); der Abonnement-Schlüssel kann es nicht lesen",
+  "settings.oauthQuotaReasonNetwork": "Netzwerk nicht erreichbar; es wurde kein Kontingent gelesen",
+  "settings.oauthQuotaReasonNotIntegrated": "Der Kontingentabruf für diesen Anbieter ist noch nicht angebunden",
+  "settings.oauthQuotaReasonOther": "Kontingentabruf fehlgeschlagen ({reason})"
 }

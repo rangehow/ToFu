@@ -49,13 +49,14 @@ def _create_watchdog(
     environ,
 ):
     from lib.server.server_loop_watchdog import LoopWatchdog
+    from lib.server.server_loop_watchdog_hooks import resolve_loop_watchdog_hooks
 
     return LoopWatchdog(
         loop,
         shutdown_requested,
         host=host,
         port=port,
-        hooks=hooks,
+        hooks=resolve_loop_watchdog_hooks(hooks),
         fault_shm_log=fault_shm_log,
         fault_log=fault_log,
         logger=logger,
@@ -148,7 +149,12 @@ def register_serving_loop_lifecycle(
     environ: Mapping[str, str] | None = None,
     process_role: str = 'all',
 ) -> bool:
-    """Register loop-bound owners once, before production startup handlers."""
+    """Register loop-bound owners once, before production startup handlers.
+
+    ``hooks`` supplies the loop watchdog's pure helpers; ``None`` resolves
+    ``lib.server.server_loop_watchdog_hooks.provider()``, so no entry point has
+    to be reachable as ``sys.modules['__main__']``.
+    """
     from lib.process_roles import (
         CAPABILITY_REQUEST_SERVICES,
         CAPABILITY_TASK_RECOVERY,

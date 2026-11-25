@@ -7050,5 +7050,11 @@
   "settings.subscriptionAccountReplaceKey": "キーを交換",
   "settings.subscriptionAccountKeyRejected": "プランキーを検証できませんでした。このプランのキーか確認してください。",
   "settings.subscriptionAccountQuota": "プラン枠",
-  "settings.subscriptionAccountKeyShort": "キー"
+  "settings.subscriptionAccountKeyShort": "キー",
+  "settings.oauthQuotaReasonNotConnected": "未接続：このプランには割当を読み取れるアカウントがありません",
+  "settings.oauthQuotaReasonUnauthorized": "プロバイダーが割当の読み取りを拒否しました（401/403）",
+  "settings.oauthQuotaReasonAccountCredential": "このプランの割当はアカウント単位の資格情報（Aliyun AccessKey またはコンソールログイン）でのみ読み取れます。プランのキーでは読み取れません",
+  "settings.oauthQuotaReasonNetwork": "ネットワークに到達できず、割当を読み取れませんでした",
+  "settings.oauthQuotaReasonNotIntegrated": "このプロバイダーの割当読み取りはまだ接続されていません",
+  "settings.oauthQuotaReasonOther": "割当の読み取りに失敗しました（{reason}）"
 }

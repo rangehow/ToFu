@@ -1,9 +1,12 @@
 """One bounded L1 candidate before L2, sharing its target and cache economics.
 
-Normal L1 never edits a warm prefix. Under pressure this owner evaluates a
-detached superseded-snapshot/tool/image candidate. Adopt only if it resolves the target and
-repays a prefix rewrite, or safety requires the space. A rejected candidate
-changes no messages/events/cache state. No LLM, durable reads, or new cache.
+Normal L1 never edits a warm prefix. Under pressure this owner tries a
+non-tool reduction first: retiring superseded managed snapshots preserves
+every tool result and avoids rewriting cold execution evidence; only if that
+cannot reach the target does it rewrite cold tool results. Adoption requires
+resolving the target and repaying the suffix the break invalidates, or safety
+requires the space. A rejected candidate changes no messages/events/cache
+state. No LLM, durable reads, or new cache.
 """
 
 from copy import deepcopy
@@ -113,84 +116,150 @@ def try_pressure_l1(messages, task, *, target_tokens, total_tokens,
         # retain the existing L2 path instead of producing speculative files.
         return False
     from lib.tasks_pkg.compaction._layer1 import micro_compact
-    from lib.tasks_pkg.compaction._tokens import _count_tokens_authoritative
+    from lib.tasks_pkg.compaction._tokens import (
+        _count_tokens_authoritative, _estimate_total_tokens)
     from lib.tasks_pkg.compaction._ownership import compaction_owner_key
+    from lib.tasks_pkg.compaction._constants import (
+        MICRO_HOT_TAIL_TOKENS, _AUTO_COMPACT_MIN_REDUCTION_RATIO)
+    from lib.tasks_pkg.context_composer import compact_context_snapshots
+
+    def _first_change(before, after):
+        """Index of the first changed message and the tokens before it.
+
+        Those leading tokens stay byte-identical, so the provider reads them
+        back from its cache; only the suffix after the index is written.
+        """
+        index = next((i for i, (old, new) in enumerate(zip(before, after))
+                      if old != new), min(len(before), len(after)))
+        return index, _estimate_total_tokens(before[:index])
+
+    def _accepts(after, *, rewrite_from_tokens, reduction_floor):
+        if after > target_tokens or after >= total_tokens:
+            return False, None
+        if reduction_floor and ((total_tokens - after) / max(1, total_tokens)
+                                < _AUTO_COMPACT_MIN_REDUCTION_RATIO):
+            return False, None
+        payback = None
+        if not mandatory:
+            from lib.tasks_pkg.compaction._cache_economics import (
+                _proactive_cache_economics, _proactive_payback_policy)
+            economics = _proactive_cache_economics(
+                task, tokens_before=total_tokens, candidate_tokens=after,
+                rewrite_from_tokens=rewrite_from_tokens)
+            horizon, _ = _proactive_payback_policy(
+                task, current_round=round_num,
+                remaining_api_rounds=remaining_api_rounds)
+            payback = economics['payback_rounds']
+            if economics['warm_prefix_tokens'] > 0 and payback > horizon:
+                return False, payback
+        return True, payback
+
+    def _measure_candidate(candidate):
+        if measure is not None:
+            return measure(candidate)
+        # The caller's exact tool surface may not yet be in the task counter.
+        # Never under-budget a candidate on that account.
+        return max(_count_tokens_authoritative(candidate, task)[0],
+                   _estimate_total_tokens(candidate) + schema_tokens)
+
+    def _publish(*, first_change, after, mode, payback):
+        owner = compaction_owner_key(task)
+        if owner and task is not None:
+            try:
+                from lib.tasks_pkg.manager import task_user_id
+                from lib.tasks_pkg.cache_tracking._roi import notify_compaction
+                notify_compaction(owner, user_id=task_user_id(task),
+                                  intended_rewrite_index=first_change)
+            except Exception as exc:
+                # Cache-break diagnostics cannot roll back an accepted projection.
+                logger.debug('[PressureL1] cache notification failed: %s', exc)
+        if task is not None:
+            task.pop('_autoCompactRetryAfterTokens', None)
+            task.pop('_autoCompactRetryWitness', None)
+        stable_prefix = _estimate_total_tokens(messages[:first_change])
+        evidence = dict(round=int(round_num or 0), mandatory=bool(mandatory),
+                        beforeTokens=int(total_tokens),
+                        candidateTokens=int(after),
+                        targetTokens=int(target_tokens), accepted=True,
+                        mode=mode, rewriteFromIndex=int(first_change),
+                        stablePrefixTokens=int(stable_prefix),
+                        rewriteTokens=int(max(0, after - stable_prefix)))
+        if payback is not None and payback != float('inf'):
+            evidence['paybackRounds'] = payback
+        if task is not None:
+            task['_lastPressureL1'] = evidence
+        # One grep-able line per accepted rewrite: its cost is the invalidated
+        # suffix, so the ordinary log can report it without the summary ledger.
+        logger.info('[PressureL1] conv=%s mode=%s before=%d after=%d '
+                    'stable=%d rewrite=%d target=%d',
+                    owner or '?', mode, int(total_tokens), int(after),
+                    int(stable_prefix), int(max(0, after - stable_prefix)),
+                    int(target_tokens))
+        try:
+            audit_log('context_pressure_l1', conv=owner,
+                      task=str((task or {}).get('id') or ''), **evidence)
+        except Exception as exc:
+            logger.debug('[PressureL1] audit unavailable: %s', exc)
+
+    # Non-tool reduction first: retiring superseded managed snapshots keeps
+    # every tool result and can resolve pressure without rewriting cold
+    # execution evidence. Only when it alone cannot reach the target do we
+    # rewrite cold tool results. A rejected candidate leaves the live list
+    # untouched.
+    snapshots = compact_context_snapshots(messages)
+    snapshots_changed = snapshots != messages
+    if snapshots_changed:
+        snap_after = _measure_candidate(snapshots)
+        snap_index, snap_prefix = _first_change(messages, snapshots)
+        ok, payback = _accepts(snap_after, rewrite_from_tokens=snap_prefix,
+                               reduction_floor=not mandatory)
+        if ok and not (task or {}).get('aborted'):
+            messages[:] = snapshots
+            _publish(first_change=snap_index, after=snap_after,
+                     mode='snapshots', payback=payback)
+            return True
 
     # Reserve most of the target for non-tool context. The newest complete
     # tool batch remains protected by the existing L1 step regardless of size.
-    from lib.tasks_pkg.compaction._constants import MICRO_HOT_TAIL_TOKENS
     hot_budget = min(MICRO_HOT_TAIL_TOKENS,
                      max(0, (target_tokens - schema_tokens) // 4))
     # An economic pass must not evict evidence the model re-fetched after an
     # earlier compaction: the saving is repaid by the next re-read. Safety
-    # passes keep the historical recency selection.
-    options = dict(steps=['compact_tool_results', 'strip_cold_images'],
+    # passes keep the historical recency selection. Because this pass already
+    # accepts a prefix break, it performs every deterministic cold reduction
+    # (thinking and cold assistant prose included) in the same break instead
+    # of leaving them for a second rewrite.
+    options = dict(steps=['strip_thinking', 'compact_tool_results',
+                          'strip_cold_images', 'compact_cold_assistant'],
                    ignore_cache_prefix=True,
                    keep_refetched_results=not mandatory,
                    constant_overrides={'MICRO_HOT_TAIL_TOKENS': hot_budget})
-    from lib.tasks_pkg.context_composer import compact_context_snapshots
-    snapshots = compact_context_snapshots(messages)
-    snapshots_changed = snapshots != messages
+    if not has_tools:
+        return False
     candidate = deepcopy(snapshots)
-    saved = (micro_compact(candidate, task=dict(task) if task is not None else None,
-                           _dry_run=True, **options) if has_tools else 0)
+    saved = micro_compact(candidate,
+                          task=dict(task) if task is not None else None,
+                          _dry_run=True, **options)
     if not saved and not snapshots_changed:
         return False
-    after = (measure(candidate) if measure else
-             _count_tokens_authoritative(candidate, task)[0])
-    # The caller's exact tool surface may not yet be in the task counter.
-    # Never under-budget a candidate on that account.
-    from lib.tasks_pkg.compaction._tokens import _estimate_total_tokens
-    if measure is None:
-        after = max(after, _estimate_total_tokens(candidate) + schema_tokens)
-    accepted = after <= target_tokens and after < total_tokens
-    payback = None
-    if accepted and not mandatory:
-        from lib.tasks_pkg.compaction._cache_economics import (
-            _proactive_cache_economics, _proactive_payback_policy)
-        economics = _proactive_cache_economics(
-            task, tokens_before=total_tokens, candidate_tokens=after)
-        horizon, _ = _proactive_payback_policy(
-            task, current_round=round_num,
-            remaining_api_rounds=remaining_api_rounds)
-        payback = economics['payback_rounds']
-        from lib.tasks_pkg.compaction._constants import _AUTO_COMPACT_MIN_REDUCTION_RATIO
-        accepted = ((total_tokens - after) / max(1, total_tokens)
-                    >= _AUTO_COMPACT_MIN_REDUCTION_RATIO
-                    and (economics['warm_prefix_tokens'] <= 0 or payback <= horizon))
-    evidence = dict(round=int(round_num or 0), mandatory=bool(mandatory),
-                    beforeTokens=int(total_tokens), candidateTokens=int(after),
-                    targetTokens=int(target_tokens), accepted=bool(accepted))
-    if payback is not None and payback != float('inf'):
-        evidence['paybackRounds'] = payback
+    after = _measure_candidate(candidate)
+    first_change, rewrite_from = _first_change(messages, candidate)
+    accepted, payback = _accepts(after, rewrite_from_tokens=rewrite_from,
+                                 reduction_floor=not mandatory)
     if task is not None:
-        task['_lastPressureL1'] = evidence
+        task['_lastPressureL1'] = dict(
+            round=int(round_num or 0), mandatory=bool(mandatory),
+            beforeTokens=int(total_tokens), candidateTokens=int(after),
+            targetTokens=int(target_tokens), accepted=bool(accepted),
+            mode='tool_results', rewriteFromIndex=int(first_change))
     if not accepted or (task or {}).get('aborted'):
         return False
     # Repeat the deterministic transform only after adoption; rejected trials
     # never emit tool_compacted or mark an expected provider cache break.
-    first_change = next((i for i, (old, new) in enumerate(zip(messages, candidate))
-                         if old != new), min(len(messages), len(candidate)))
-    if snapshots_changed:
-        messages[:] = snapshots
-    if has_tools:
-        micro_compact(messages, task=task, **options)
-    owner = compaction_owner_key(task)
-    if owner and task is not None:
-        try:
-            from lib.tasks_pkg.manager import task_user_id
-            from lib.tasks_pkg.cache_tracking._roi import notify_compaction
-            notify_compaction(owner, user_id=task_user_id(task),
-                              intended_rewrite_index=first_change)
-        except Exception as exc:
-            # Cache-break diagnostics cannot roll back an accepted projection.
-            logger.debug('[PressureL1] cache notification failed: %s', exc)
-    if task is not None:
-        task.pop('_autoCompactRetryAfterTokens', None)
-        task.pop('_autoCompactRetryWitness', None)
-    try:
-        audit_log('context_pressure_l1', conv=owner,
-                  task=str((task or {}).get('id') or ''), **evidence)
-    except Exception as exc:
-        logger.debug('[PressureL1] audit unavailable: %s', exc)
+    # Re-running it on the live list (rather than assigning the dry-run copy)
+    # emits the ordinary request-local evidence events.
+    messages[:] = snapshots
+    micro_compact(messages, task=task, **options)
+    _publish(first_change=first_change, after=after,
+             mode='tool_results', payback=payback)
     return True

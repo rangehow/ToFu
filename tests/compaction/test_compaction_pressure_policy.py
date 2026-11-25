@@ -54,6 +54,69 @@ def test_required_l1_resolves_pressure_preserving_newest_batch_and_reasoning(har
     assert history() == original  # durable source was never rewritten
 
 
+def test_snapshot_only_reduction_preserves_the_cached_dialogue_prefix(harness):
+    """The cheapest sufficient break wins: a superseded tail snapshot retires
+    without rewriting the earlier, already-cached tool results."""
+    from lib.tasks_pkg.context_composer import ComposeRequest, context_block
+    from lib.tasks_pkg.context_composer._render import render_context
+
+    task, events, notices = harness
+    messages = history()
+    render_context(messages, [context_block('project_rules', 'OLD RULES ' + 'x' * 40_000)],
+                   ComposeRequest())
+    superseded_index = len(messages) - 1
+    render_context(messages, [context_block('project_rules', 'CURRENT RULES')],
+                   ComposeRequest())
+    original = deepcopy(messages)
+    total = _estimate_total_tokens(messages)
+
+    assert try_pressure_l1(messages, task, target_tokens=total - 1,
+                           total_tokens=total, mandatory=True)
+
+    assert task['_lastPressureL1']['mode'] == 'snapshots'
+    assert task['_lastPressureL1']['rewriteFromIndex'] == superseded_index
+    assert notices[0]['intended_rewrite_index'] == superseded_index
+    # Every tool result is still the exact cached byte sequence.
+    assert [m for m in messages if m.get('role') == 'tool'] == [
+        m for m in original if m.get('role') == 'tool']
+    assert 'OLD RULES' not in str(messages)
+    assert 'CURRENT RULES' in str(messages)
+    # No tool-compaction evidence was emitted for a dialogue rewrite.
+    assert events == []
+    # Snapshot retirement is idempotent, and a view that already fits is
+    # returned byte-identical.
+    settled = deepcopy(messages)
+    from lib.tasks_pkg.context_composer import compact_context_snapshots
+    assert compact_context_snapshots(messages) == messages
+    current = _estimate_total_tokens(messages)
+    assert not try_pressure_l1(messages, task, target_tokens=current,
+                               total_tokens=current, mandatory=True)
+    assert messages == settled
+
+
+def test_snapshot_only_reduction_that_cannot_reach_the_target_does_not_apply(harness):
+    from lib.tasks_pkg.context_composer import ComposeRequest, context_block
+    from lib.tasks_pkg.context_composer._render import render_context
+
+    task, events, notices = harness
+    messages = history()
+    render_context(messages, [context_block('project_rules', 'OLD RULES')],
+                   ComposeRequest())
+    render_context(messages, [context_block('project_rules', 'CURRENT RULES')],
+                   ComposeRequest())
+    original = deepcopy(messages)
+    total = _estimate_total_tokens(messages)
+
+    assert try_pressure_l1(messages, task, target_tokens=total - 5_000,
+                           total_tokens=total, mandatory=True)
+
+    # The insufficient snapshot candidate is speculative; the tool rewrite
+    # that does reach the target is adopted instead.
+    assert task['_lastPressureL1']['mode'] == 'tool_results'
+    assert _estimate_total_tokens(messages) <= total - 5_000
+    assert messages[:2] == original[:2]
+
+
 def test_rejected_cache_negative_candidate_emits_nothing(harness, monkeypatch):
     task, events, notices = harness
     monkeypatch.setattr('lib.tasks_pkg.compaction._cache_economics._proactive_cache_economics',
@@ -86,6 +149,26 @@ def test_trial_has_no_durable_or_telemetry_side_effects_and_bounded_passes(harne
     assert passes == [True, False]
     assert len(telemetry) == 1  # no dry-run compaction event
     assert isinstance(task['_lastPressureL1'], dict)  # one bounded receipt, no growing log
+
+
+def test_rewrite_economics_prices_only_the_invalidated_suffix(monkeypatch):
+    from lib.tasks_pkg.compaction._cache_economics import _proactive_cache_economics
+
+    monkeypatch.setattr(
+        'lib.tasks_pkg.compaction._cache_evidence.current_warm_prefix_tokens',
+        lambda task: 100_000)
+
+    whole = _proactive_cache_economics(
+        {'config': {'model': 'unregistered-fixture-model'}},
+        tokens_before=100_000, candidate_tokens=60_000)
+    tail = _proactive_cache_economics(
+        {'config': {'model': 'unregistered-fixture-model'}},
+        tokens_before=100_000, candidate_tokens=60_000,
+        rewrite_from_tokens=58_000)
+
+    assert whole['cache_rewrite_tokens'] == 60_000
+    assert tail['cache_rewrite_tokens'] == 2_000
+    assert tail['dropped_tokens'] == whole['dropped_tokens'] == 40_000
 
 
 def test_archival_experiment_never_creates_speculative_artifacts(harness, monkeypatch):

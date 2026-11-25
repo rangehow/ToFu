@@ -98,7 +98,8 @@ def _proactive_cache_economics(task: dict | None, *, tokens_before: int,
                                 candidate_tokens: int,
                                 summary_usage_tokens: int = 0,
                                 summary_usage=_UNSET,
-                                summary_cost=_UNSET) -> dict:
+                                summary_cost=_UNSET,
+                                rewrite_from_tokens: int = 0) -> dict:
     """Project all-in API-equivalent break-even, not token-percent savings.
 
     Resolve current/candidate tiers independently and compare only the observed
@@ -140,8 +141,16 @@ def _proactive_cache_economics(task: dict | None, *, tokens_before: int,
     total_before = max(0, int(tokens_before))
     total_after = max(0, int(candidate_tokens))
     dropped = max(0, total_before - total_after)
+    # A layout that leaves the leading bytes untouched keeps them readable;
+    # only the suffix after the first changed token is written again. The
+    # default 0 prices the historical whole-prefix rewrite.
+    stable_prefix = max(0, min(int(rewrite_from_tokens or 0),
+                              total_before, total_after))
     cache_replay_before = min(total_before, warm_prefix)
     cache_replay_after = min(total_after, warm_prefix)
+    # The one-time write is only the warm suffix after the stable head; a cold
+    # remainder is billed as ordinary input either way.
+    rewrite_tokens = max(0, cache_replay_after - stable_prefix)
     # A route with no evidenced cache bills plain input too: it need not first
     # create a warm prefix and fail to read it back to earn uncached savings.
     # A healthy warm route can cache its new tail next round, so that tail
@@ -157,14 +166,14 @@ def _proactive_cache_economics(task: dict | None, *, tokens_before: int,
         'uncached_dropped_tokens': uncached_dropped,
         'cache_replay_tokens_before': cache_replay_before,
         'cache_replay_tokens_after': cache_replay_after,
-        'cache_rewrite_tokens': cache_replay_after,
+        'cache_rewrite_tokens': rewrite_tokens,
         'dropped_tokens': dropped,
         'cache_write_mul': 1.0,
         'cache_read_mul': 1.0,
         'marginal_savings_per_dropped_token': 1.0,
         # These legacy token-equivalent fields remain for retry-floor callers.
         # Without route prices there is no meaningful money-to-token conversion.
-        'rewrite_cost_tokens': cache_replay_after,
+        'rewrite_cost_tokens': rewrite_tokens,
         'summary_cost_tokens': None,
         'savings_per_round_tokens': (max(0, cache_replay_before - cache_replay_after)
                                      + uncached_dropped),
@@ -199,7 +208,7 @@ def _proactive_cache_economics(task: dict | None, *, tokens_before: int,
         savings_usd = (max(0.0, replay_before_usd - replay_after_usd)
                        + uncached_dropped * after_input_usd / 1_000_000)
         rewrite_usd = (
-            cache_replay_after * after_input_usd * after['cacheWriteMul']
+            rewrite_tokens * after_input_usd * after['cacheWriteMul']
             / 1_000_000)
         total_usd = rewrite_usd + summary_usd if summary_usd is not None else None
         if any(not math.isfinite(value) for value in (

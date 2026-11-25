@@ -1444,6 +1444,7 @@ def sanitize_wire_tools(
     if not isinstance(tools, list):
         return []
     from lib.model_info import is_kimi
+    from lib.tools.wire_schema import canonicalize_tool_definition
 
     # Source validation already establishes the ordinary wire invariant.
     # Kimi has a distinct projected dialect and always needs its final check.
@@ -1452,6 +1453,7 @@ def sanitize_wire_tools(
     repaired_types: list[str] = []
     repaired_schemas: list[str] = []
     out: list[dict[str, Any]] | None = None
+    kept_names: set[str] = set()
     for idx, tool in enumerate(tools):
         keep = tool
         drop = False
@@ -1515,6 +1517,19 @@ def sanitize_wire_tools(
                 elif repair_paths:
                     repaired_schemas.append(
                         f'#{idx}:{name}({",".join(repair_paths[:8])})')
+            if not drop and name in kept_names:
+                # One callable name cannot have two definitions: the second
+                # copy inflates the cached prefix and makes provider tool
+                # selection ambiguous. Keep the first (authority order).
+                drop = True
+                offenders.append(f'#{idx}:{name}:duplicate-name')
+                _report_tool_isolation(
+                    on_tool_isolated,
+                    tool_name=name,
+                    stage='wire_preflight',
+                    reason_code='duplicate_name',
+                    detail='another entry already defines this provider name',
+                )
             if not drop and isinstance(keep.get('function'), dict) \
                     and keep.get('type') != 'function':
                 keep = {**keep, 'type': 'function'}
@@ -1530,6 +1545,12 @@ def sanitize_wire_tools(
                         projected = memo_put(tool, _DECODED_RESULT_PROJECTION_KEY,
                                              settle_or_none(projected) or projected)
                 keep = projected
+            if not drop:
+                # Canonical key order is part of the cached prefix contract:
+                # the same semantics must serialize to the same bytes no
+                # matter which producer built the entry.
+                keep = canonicalize_tool_definition(keep)
+                kept_names.add(name)
         if out is None and (drop or keep is not tool):
             out = list(tools[:idx])
         if out is not None and not drop:

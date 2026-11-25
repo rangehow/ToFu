@@ -512,6 +512,10 @@ def build_task_config(tools_config: dict, conv_settings: dict, *, owner: int) ->
         # is also how a human turn's policy witness records them.
         'autopilot': False, 'autopilotEnabled': False,
         'desktopEnabled': False, 'humanGuidanceEnabled': False,
+        # A scheduled turn keeps desktop tools off, but the conversation's own
+        # persisted device capability still decides a conversation capability
+        # tool such as ``await_device`` (lib/tools/registry/_build.py).
+        'convDesktopEnabled': conversation['convDesktopEnabled'],
         'searchMode': tools_config.get('searchMode', conv_settings.get('searchMode', 'multi')),
         'fetchEnabled': tools_config.get('fetchEnabled', conv_settings.get('fetchEnabled', True)),
         'projectPath': tools_config.get('projectPath', conv_settings.get('projectPath', '')),

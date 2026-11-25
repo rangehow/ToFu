@@ -30,7 +30,10 @@ def resolve_conv_config(
 ) -> dict:
     """Resolve the runtime config dict that goes to chat task endpoints.
 
-    Mirrors the JS ``_buildConvConfig`` field-by-field.
+    Mirrors the JS ``_buildConvConfig`` field-by-field, plus the derived
+    ``convDesktopEnabled`` (the conversation's persisted device selection, not
+    the Turn-resolved ``desktopEnabled``) so conversation-capability tools do
+    not flip with the Turn type.
 
     Returns a fresh dict (caller may mutate freely).
     """
@@ -198,6 +201,15 @@ def resolve_conv_config(
             _coerce_bool(conv.get('desktopEnabled')),
             is_active=is_active,
         ),
+        # The conversation's PERSISTED device capability, independent of the
+        # Turn type. ``desktopEnabled`` above is the per-Turn resolution (an
+        # owner's attended Turn is forced True while scheduled/continuation
+        # turns keep the stored value), so a tool gated on it appears and
+        # disappears when Turn types alternate and rebills the conversation's
+        # cached tools prefix. ``await_device`` is a conversation capability,
+        # not an attended-Turn power, so it follows this value instead
+        # (lib/tools/registry/_build.py::_build_device_wait).
+        'convDesktopEnabled': _coerce_bool(conv.get('desktopEnabled')),
         'imageGenEnabled': _pick(
             _coerce_bool(ov.get('imageGenEnabled')),
             _coerce_bool(conv.get('imageGenEnabled')),

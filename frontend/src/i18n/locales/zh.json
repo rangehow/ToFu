@@ -7017,5 +7017,11 @@
   "settings.subscriptionAccountReplaceKey": "更换 Key",
   "settings.subscriptionAccountKeyRejected": "无法验证该套餐 Key，请确认它属于当前套餐。",
   "settings.subscriptionAccountQuota": "套餐额度",
-  "settings.subscriptionAccountKeyShort": "Key"
+  "settings.subscriptionAccountKeyShort": "Key",
+  "settings.oauthQuotaReasonNotConnected": "未连接：此套餐没有可读取额度的账号",
+  "settings.oauthQuotaReasonUnauthorized": "供应商拒绝读取额度（401/403）",
+  "settings.oauthQuotaReasonAccountCredential": "此套餐的额度只对账号级凭据开放（阿里云 AccessKey 或控制台登录），套餐 Key 读不到",
+  "settings.oauthQuotaReasonNetwork": "网络不可达，未读取到额度",
+  "settings.oauthQuotaReasonNotIntegrated": "此供应商的额度读取尚未接入",
+  "settings.oauthQuotaReasonOther": "额度读取失败（{reason}）"
 }

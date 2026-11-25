@@ -18,7 +18,8 @@ Public API
 ----------
 
   resolve_conv_config(conv_settings, overrides, server_defaults, *, is_active)
-      → dict (32 fields) — drop-in for `_buildConvConfig` output
+      → dict (33 fields, including the derived `convDesktopEnabled`) — drop-in
+        for `_buildConvConfig` output
 
   resolve_conv_settings(conv_settings, overrides)
       → dict (19 fields) — drop-in for `_buildConvSettings` output

@@ -413,6 +413,14 @@ def measure(*, since, until, db_path, logs_dir, with_logs):
     else:
         for name in LOG_CATEGORIES:
             buckets.setdefault(name, Bucket())
+    gaps = _gaps(buckets, quality)
+    if with_logs and triggers['compaction']:
+        gaps.insert(0, (
+            f"compaction: {triggers['compaction']} [Compact] Force-compact TRIGGERED "
+            'event(s) in the window prove compaction model work happened, but no '
+            '[CompactUsage] row was emitted and the usage is merged into the owning '
+            'Turn — its token cost cannot be separated. This is a metering gap, not '
+            'zero compaction cost.'))
     turn_cost = sum(buckets[name].cost_usd for name in TURN_CATEGORIES)
     reconciliation = None
     if with_logs:
@@ -444,7 +452,7 @@ def measure(*, since, until, db_path, logs_dir, with_logs):
         'models': {name: bucket.as_dict() for name, bucket in sorted(models.items())},
         'quality': quality,
         'reconciliation': reconciliation,
-        'gaps': _gaps(buckets, quality),
+        'gaps': gaps,
     }
 
 

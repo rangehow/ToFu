@@ -32,6 +32,7 @@ quality gate (Turn outcomes, window by creation time):
 log-side task total (all task kinds): 146 DONE lines, 111 priced, ¥450.950 = $62.286 at 7.24 (lib/pricing DEFAULT_USD_CNY_RATE); Turn-projection total $33.9361
 
 gaps (unavailable evidence, and what would fill it):
+  - compaction: 2 [Compact] Force-compact TRIGGERED event(s) in the window prove compaction model work happened, but no [CompactUsage] row was emitted and the usage is merged into the owning Turn — its token cost cannot be separated. This is a metering gap, not zero compaction cost.
   - agent.tool_round: output_tokens present on 3380/3381 requests.
   - agent.tool_round: cached_tokens present on 3380/3381 requests; the rest are excluded from the cache-hit ratio, not counted as misses.
   - agent.tool_round: price recorded on 3380/3381 requests; the total is recorded-price-only, never estimated.

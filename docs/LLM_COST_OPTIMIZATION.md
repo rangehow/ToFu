@@ -135,11 +135,12 @@ The spine reports only metrics that exist, so reuse is mechanical:
 
 These are printed in every report; they are findings, not excuses.
 
-- **Compaction/summary** has no separable per-call usage. `[CompactUsage]`
-  exists at `lib/tasks_pkg/compaction/_compaction_usage.py:113` but the
-  retained logs hold no rows, and `merge_compaction_usage_into_total`
-  (`:119`) folds compaction usage into the owning Turn total. Meter it by
-  persisting the compaction usage ledger on the Turn projection separately.
+- **Compaction/summary** has no separable per-call usage. The baseline window
+  records 2 `[Compact] Force-compact TRIGGERED` events, so the model work
+  happened, but `[CompactUsage]` (`lib/tasks_pkg/compaction/_compaction_usage.py:113`)
+  emitted no row and `merge_compaction_usage_into_total` (`:119`) folds that
+  usage into the owning Turn total. Meter it by persisting the compaction
+  usage ledger on the Turn projection separately.
 - **Translation** logs `output_tokens` on some `response_usage` phases
   (62/1,127 in the baseline) and `dispatch_total` latency, but no input tokens
   and no price. Meter it by adding `prompt_tokens` to the `response_usage`

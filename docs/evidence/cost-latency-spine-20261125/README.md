@@ -86,11 +86,12 @@ its own file; do not mix rows across files.
 
 Printed by every run; see `docs/LLM_COST_OPTIMIZATION.md` for the ownership.
 
-- Compaction/summary: `[CompactUsage]` exists
-  (`lib/tasks_pkg/compaction/_compaction_usage.py:113`) but the retained logs
-  hold no rows, and `merge_compaction_usage_into_total` (`:119`) folds those
-  tokens into the owning Turn, so they cannot be separated. Persist the
-  compaction usage ledger on the Turn projection separately.
+- Compaction/summary: the window records 2 `[Compact] Force-compact
+  TRIGGERED` events (compaction ran), but `[CompactUsage]`
+  (`lib/tasks_pkg/compaction/_compaction_usage.py:113`) emitted no row and
+  `merge_compaction_usage_into_total` (`:119`) folds those tokens into the
+  owning Turn. Persist the compaction usage ledger on the Turn projection
+  separately.
 - Translation: `output_tokens` on 62/1,127 dispatches; `dispatch_total` latency
   for 1,127; no input tokens and no price. Add `prompt_tokens` to
   `response_usage` in `lib/llm/diagnostic_timing.py` (or log a per-call price).

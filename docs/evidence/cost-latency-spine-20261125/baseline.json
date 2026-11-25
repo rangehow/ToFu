@@ -6,7 +6,7 @@
   "sources": {
     "turns": {
       "db": "/mnt/rangehow/github-recovery-2026-11/ToFu/data/tofu.db",
-      "rows_scanned": 385,
+      "rows_scanned": 397,
       "metered_turns": 88
     },
     "logs": {
@@ -364,7 +364,7 @@
       }
     },
     "notes": [
-      "137 Turn(s) in the database carry per-round metering; Turns created or settled outside the window are excluded by round timestamp.",
+      "143 Turn(s) in the database carry per-round metering; Turns created or settled outside the window are excluded by round timestamp.",
       "[Compact] Force-compact TRIGGERED fired 2 time(s); the trigger line carries no token counts."
     ]
   },
@@ -380,6 +380,7 @@
     "note": "Task DONE lines are task-scoped and include translation, compaction, title and daily-report dispatch; the Turn projection covers settled assistant Turns only. The two totals answer different questions and are not expected to match."
   },
   "gaps": [
+    "compaction: 2 [Compact] Force-compact TRIGGERED event(s) in the window prove compaction model work happened, but no [CompactUsage] row was emitted and the usage is merged into the owning Turn \u2014 its token cost cannot be separated. This is a metering gap, not zero compaction cost.",
     "agent.tool_round: output_tokens present on 3380/3381 requests.",
     "agent.tool_round: cached_tokens present on 3380/3381 requests; the rest are excluded from the cache-hit ratio, not counted as misses.",
     "agent.tool_round: price recorded on 3380/3381 requests; the total is recorded-price-only, never estimated.",

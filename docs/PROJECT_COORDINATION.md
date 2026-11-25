@@ -911,6 +911,17 @@ attempt that produced no result — by the rule in [a terminally failed attempt
 with no result is settled](#a-terminally-failed-attempt-with-no-result-is-settled-not-a-finish-blocker).
 This adds no launch or completion authority and does not relax the gate.
 
+The four sentences of the refusal are one raise, not several gates: "Snapshot
+only…board-only linkage remains unknown" is the readiness diagnostic's own
+caveat, and `unfinished_workers` is the entry that names the blocker when the
+buckets are empty. Within that one gate the per-row checks run in assignment
+order — disposition, exact result pin, settled effects, canonical delivery —
+and the delivery refusal is reached only for a row whose review was accepted.
+So a later row's disposition refusal is masked by an earlier accepted-but-
+undelivered row, and the visible message changes only when the row or check that
+is really failing moves: it reports the first failing check of the first failing
+row, never every outstanding problem.
+
 **Decision:** no passive recommendation consumer is installed at continuation
 birth, ordinary wait or park. Qualify a canonical nonmutating dependency-read
 profile in its owner before using this witness for that purpose; do not add a
@@ -3112,9 +3123,11 @@ answer text and that has no publication (`failed_no_output`). Every other
 disposition blocks exactly as before: `completed_unreviewed` (an accept is
 required), `failed_with_output` (the Worker produced an answer or a publication,
 so its lead must review or cancel it), `review_not_accepted`, `interrupted`,
-`in_flight` and `not_started`. Completion still requires every remaining
-Worker's exact accepted result, settled effects and confirmed canonical
-delivery; human review, approval and publication semantics are unchanged, no
+`truncated_unreviewed` (a terminal attempt that never completed; calling it
+`in_flight` would claim a liveness it does not have), `in_flight` (a live
+`pending`/`running` attempt) and `not_started`. Completion still requires every
+remaining Worker's exact accepted result, settled effects and confirmed
+canonical delivery; human review, approval and publication semantics are unchanged, no
 threshold, switch or new automation is added, and the rule never writes a review
 nor drops a result. The refusal names each row's owning `requestAttemptId`,
 attempt `status`, `review` decision and readable `disposition`, and lists

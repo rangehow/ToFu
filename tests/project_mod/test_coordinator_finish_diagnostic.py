@@ -120,7 +120,8 @@ def test_board_only_linkage_stays_unknown(run):
 
 
 @pytest.mark.parametrize('status,disposition', [('failed', 'failed_with_output'),
-                                                ('completed', 'completed_unreviewed')])
+                                                ('completed', 'completed_unreviewed'),
+                                                ('truncated', 'truncated_unreviewed')])
 def test_refusal_names_the_started_worker_the_readiness_buckets_cannot_show(run, status, disposition):
     """A started Worker is outside every readiness bucket, so name it explicitly.
 
@@ -129,7 +130,8 @@ def test_refusal_names_the_started_worker_the_readiness_buckets_cannot_show(run,
     ``blocked`` and ``unknown`` were all empty because the witness skips every
     row that has an execution; the refusal named no assignment at all. The row
     now also names its request and the readable disposition: this failed attempt
-    produced an answer, so its lead must review or cancel it.
+    produced an answer, so its lead must review or cancel it. A ``truncated``
+    attempt is terminal too, so it must not read as ``in_flight``.
     """
     r = run
     worker = ready(r, status)

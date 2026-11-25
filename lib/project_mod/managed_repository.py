@@ -1234,7 +1234,9 @@ def unversioned_paths(checkout, git) -> tuple[str, ...]:
     nested-project answer is not applied: a project a worker creates may be its
     deliverable. ``git(args)`` runs Git in CHECKOUT against the staging's own
     index and returns its standard output. A repository without a Tofu manifest
-    answers () after one ``rev-parse``.
+    answers its root Tofu artifact paths (``.tofu*``), which publication would
+    refuse, from the directory listing after one ``rev-parse``; no second
+    working-tree walk is added.
     """
     checkout = Path(checkout)
 
@@ -1245,12 +1247,25 @@ def unversioned_paths(checkout, git) -> tuple[str, ...]:
     common = Path(os.fsdecode(run(['rev-parse', '--git-common-dir']).strip()))
     manifest = _read_manifest(common if common.is_absolute() else checkout / common)
     if manifest is None:
-        return ()
+        # A user repository records no content policy, but Tofu's own artifact
+        # trees are still never source: publication refuses every '.tofu*'
+        # segment, so staging one would make the checkpoint unpublishable. The
+        # directory root, not the file, is what staging must exclude: a private
+        # core.excludesFile is weaker than a nested .gitignore, and
+        # .tofu/file-history/.gitignore deliberately re-includes itself.
+        # Artifacts live at the checkout root (file_history's store is
+        # <root>/.tofu), so listing the root costs no working-tree walk; a
+        # nested '.tofu*' is still refused by the checkpoint policy.
+        try:
+            return tuple(sorted(name for name in os.listdir(checkout)
+                                if name.startswith(ARTIFACT_PREFIX)))
+        except OSError:
+            return ()
+    untracked = _paths(run(['ls-files', '--others', '--exclude-standard', '-z']))
     recorded = manifest.get('policy')
     policy = (ContentPolicy(recorded['largeFileBytes'], recorded['bulkDirectoryFiles'])
               if recorded else DEFAULT_CONTENT_POLICY)
-    plan = plan_content(checkout, _paths(run(['ls-files', '--others', '--exclude-standard', '-z'])),
-                        _paths(run(['ls-files', '-z'])), policy)
+    plan = plan_content(checkout, untracked, _paths(run(['ls-files', '-z'])), policy)
     return tuple(_outermost([*plan.shared, *plan.skipped]))
 
 

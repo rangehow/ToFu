@@ -302,7 +302,13 @@ keeps a checkout that holds it: retirement, recycling and the removal of
 discarded local checkouts never delete it, and a local checkout's withheld data
 is as durable as its volume. Data that must outlive a checkout belongs in a
 shared folder. The linear capture-consistency check ignores the same paths.
-Repositories without a Tofu manifest stage exactly as before. Alternatives
+A repository without a Tofu manifest has no recorded content policy, but its
+untracked `.tofu*` artifact trees are withheld too: the publication fence
+(`project_dispatch.scope`) refuses every `.tofu*` segment, so a checkpoint that
+captured one could never publish. A publication-bound task checkpoint (its
+workspace carries `_projectDispatchAdmission`) additionally refuses `.env` and
+`.env.*`, which that fence never publishes; a local linear checkpoint still
+leaves them to the semantic gate (`semantic_gate_paths`). Alternatives
 rejected: a size or file-count cutoff in staging is a new knob (AGENTS.md
 principle 5) and would disagree with the policy preparation applies; recording
 newly found paths in the manifest's shared set would make the canonical folder

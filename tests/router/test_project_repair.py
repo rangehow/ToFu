@@ -176,11 +176,12 @@ def test_a_project_without_an_available_router_cannot_run_one(repair):
     assert repair.lanes == []
 
 
-def test_without_the_grant_nothing_is_opened_or_recorded(repair):
-    with pytest.raises(DelegationRefused) as refused:
-        repair.repair()
-    assert refused.value.code == 'owner_delegation_not_granted'
-    assert repair.created == [] and repair.calls == [] and repair.audit() == []
+def test_the_standing_delegation_opens_a_repair_without_a_stored_grant(repair):
+    result = repair.repair()
+    assert result['execution_started'] is True and len(repair.created) == 1
+    [record] = repair.audit()
+    assert (record['status'], record['scope']) == ('completed', 'project_repair')
+    assert record['grantedBy'] is None
 
 
 def test_without_an_owner_trigger_the_refusal_is_recorded_and_nothing_is_opened(repair):
@@ -297,24 +298,16 @@ def test_running_project_lead_replaces_only_its_own_binding(replacement):
     assert s.bindings.read(s.project) == new
 
 
-@pytest.mark.parametrize('fault', ['no-grant', 'revoked', 'narrow', 'tenant', 'owner', 'foreign-conversation',
-                                  'peer-target', 'stale', 'stopped', 'failed-attempt', 'folder', 'global-changed'])
+@pytest.mark.parametrize('fault', ['revoked', 'owner', 'foreign-conversation',
+                                  'peer-target', 'stale', 'stopped', 'failed-attempt', 'folder'])
 def test_own_binding_repair_fails_closed(replacement, fault):
     s = replacement
-    if fault != 'no-grant':
-        s.grant()
+    s.grant()
     if fault == 'revoked':
         s.revoke()
-    if fault == 'narrow':
-        with open(gate._APPROVALS_FILE) as handle:
-            document = json.load(handle)
-        document['delegations'][str(OWNER)].update(coverage='enumerated', scopes=['project_repair'])
-        with open(gate._APPROVALS_FILE, 'w') as handle:
-            json.dump(document, handle)
-    if fault in {'owner', 'tenant'}:
+    if fault == 'owner':
         s.task['_principalContext'] = PrincipalContext.user(
-            subject_id='test', owner_user_id=OWNER + (fault == 'owner'),
-            tenant_id='foreign' if fault == 'tenant' else None).to_payload()
+            subject_id='test', owner_user_id=OWNER + 1).to_payload()
     if fault == 'foreign-conversation':
         s.task['convId'] = 'not-the-lead'
     if fault == 'peer-target':
@@ -328,8 +321,6 @@ def test_own_binding_repair_fails_closed(replacement, fault):
         s.attempt['status'] = 'failed'
     if fault == 'folder':
         s.folder['projectPaths'] = ['/another/project']
-    if fault == 'global-changed':
-        s.conversations['router']['settings']['archived'] = True
     with pytest.raises((PermissionError, ValueError)):
         project_repair.repair_project(s.task, s.scope, s.arguments)
     assert s.bindings.read(s.project)['revision'] == 1

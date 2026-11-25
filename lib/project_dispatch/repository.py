@@ -130,8 +130,8 @@ class NonhumanRequest(SyntheticSource):
     code = 'nonhuman_request'
     execution_started = False
     recovery = ('Nothing was started, and repeating the call fails the same way. Worker actions need '
-                'the owner\u2019s own message or the owner\u2019s delegation to every lead ("Act for me" '
-                'in the main coordinator\u2019s header, docs/ROUTER.md R9): an owner message sent into this '
+                'the owner\u2019s own message or the owner\u2019s standing delegation to every lead '
+                '(docs/ROUTER.md R9): an owner message sent into this '
                 'conversation while this turn runs authorizes it; otherwise their next message does, and '
                 'an open request continues on its own. Here, read Workers, report_to_user or ask_human '
                 'instead.')

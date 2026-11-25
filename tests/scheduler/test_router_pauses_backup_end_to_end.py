@@ -176,7 +176,7 @@ def test_the_router_pauses_and_resumes_the_nightly_backup_through_its_tool(world
     assert world['runs'] == [BACKUP]
 
     # The owner's audit log: one record per use, with the owner's words, the
-    # target and the grant it used, the way the Act-for-me disclosure reads it.
+    # target and the delegation it used, the way the "Act for me" disclosure reads it.
     from lib.router.owner_delegation import owner_delegation_state
     state = owner_delegation_state(OWNER)
     assert state['active'] and state['grant']['coverage'] == 'full' and 'scheduler' in state['grant']['scopes']
@@ -193,7 +193,7 @@ def test_the_router_pauses_and_resumes_the_nightly_backup_through_its_tool(world
         'disable', 'enable']
 
 
-def test_without_the_grant_the_router_is_refused_and_the_backup_keeps_running(world, monkeypatch):
+def test_a_revoked_delegation_refuses_the_router_and_the_backup_keeps_running(world, monkeypatch):
     monkeypatch.setattr(manager_module, 'datetime', _Clock)
     gate.set_delegation(OWNER, False, grantee=None, provenance={
         'kind': 'authenticated-request', 'ownerUserId': OWNER, 'credential': 'header'})
@@ -206,7 +206,7 @@ def test_without_the_grant_the_router_is_refused_and_the_backup_keeps_running(wo
 
     assert refused['status'] == 'error', refused
     text = _result_text(refused)
-    assert 'owner_delegation_not_granted' in text and 'Act for me' in text and 'Nothing changed.' in text
+    assert 'owner_delegation_not_granted' in text and 'revoked the leads' in text and 'Nothing ran.' in text
     assert _enabled(world)
     _tick(world, datetime(2026, 11, 12, 2, 0, 5))
     assert world['runs'] == [BACKUP]

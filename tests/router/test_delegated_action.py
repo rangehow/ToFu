@@ -71,7 +71,7 @@ def _never():
 
 def test_the_grant_views_validate_with_every_delegated_scope(delegation):
     assert {'owner_settings', 'project_lifecycle'} <= set(gate.DELEGATION_SCOPES)
-    validate(gate._revoked(OWNER), 'ownerDelegationGrant')
+    validate(gate.delegation(OWNER), 'ownerDelegationGrant')
     validate(owner_delegation.owner_delegation_state(OWNER), 'ownerDelegationState')
     delegation.grant()
     validate(gate.delegation(OWNER), 'ownerDelegationGrant')
@@ -79,7 +79,7 @@ def test_the_grant_views_validate_with_every_delegated_scope(delegation):
 
 
 def test_a_grant_from_before_a_scope_existed_covers_every_scope(delegation):
-    """One switch, widened by definition (owner decision 2026-11-09), not per-scope consent."""
+    """One delegation, full by definition (owner decisions 2026-11-09 and 2026-11-25)."""
     delegation.grant()
     with open(gate._APPROVALS_FILE) as handle:
         document = json.load(handle)
@@ -93,12 +93,11 @@ def test_a_grant_from_before_a_scope_existed_covers_every_scope(delegation):
 
 # ── refusals happen before any effect ───────────────────────────────────────
 
-def test_without_the_grant_nothing_runs_and_nothing_is_recorded(delegation):
-    with pytest.raises(DelegationRefused) as refused:
-        _act(delegation, _never)
-    assert refused.value.code == 'owner_delegation_not_granted'
-    assert refused.value.execution_started is False
-    assert delegation.audit() == []
+def test_the_standing_delegation_runs_a_delegated_action_without_a_stored_grant(delegation):
+    result, _ = _act(delegation, lambda: {'created': True})
+    assert result == {'created': True}
+    [record] = delegation.audit()
+    assert record['status'] == 'completed' and record['grantedBy'] is None
 
 
 def test_without_an_owner_trigger_the_refusal_is_recorded_and_nothing_runs(delegation):

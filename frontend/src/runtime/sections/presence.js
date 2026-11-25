@@ -281,10 +281,10 @@
     notifyError: notifyRouterError,
     changed: routerIdentityChanged,
   }, { header: watchdogHeaderHost });
-  // "Act for me": the owner's grant of their operations to the main coordinator (docs/ROUTER.md R9).
+  // "Act for me": the owner's standing delegation to every lead (docs/ROUTER.md R9);
+  // the disclosure shows its coverage and audited uses, with no grant switch.
   var routerOwnerDelegation = createRouterOwnerDelegation({
     read: function (signal) { return Api.project.routerOwnerDelegation(signal); },
-    set: function (granted) { return Api.project.setRouterOwnerDelegation(granted); },
   });
   var globalRouter = createGlobalRouterEntry({
     read: function (signal) { return Api.project.globalRouter(signal); },

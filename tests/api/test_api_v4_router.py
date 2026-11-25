@@ -438,7 +438,8 @@ def test_owner_delegation_is_granted_only_from_the_owners_browser_and_revoked_at
     endpoint = '/api/v4/router/owner-delegation'
     before = flask_client.get(endpoint)
     assert before.status_code == 200, before.get_json()
-    assert before.get_json()['grant']['state'] == 'revoked' and before.get_json()['active'] is False
+    assert before.get_json()['grant']['state'] == 'granted' and before.get_json()['active'] is True
+    assert before.get_json()['grant']['grantee'] is None
     assert before.get_json()['actions'] == []
     unbound = flask_client.post(endpoint, json={'granted': True},
                                 headers={'Idempotency-Key': 'g0', 'Sec-Fetch-Site': 'same-origin'})
@@ -449,7 +450,7 @@ def test_owner_delegation_is_granted_only_from_the_owners_browser_and_revoked_at
                     {'Idempotency-Key': 'g3', 'Origin': 'http://evil.example'}):
         refused = flask_client.post(endpoint, json={'granted': True}, headers=headers)
         assert refused.status_code in (401, 403), (headers, refused.get_json())
-    assert flask_client.get(endpoint).get_json()['grant']['state'] == 'revoked'
+    assert flask_client.get(endpoint).get_json()['grant']['state'] == 'granted'
     granted = flask_client.post(endpoint, json={'granted': True},
                                 headers={'Idempotency-Key': 'g4', 'Sec-Fetch-Site': 'same-origin',
                                          'User-Agent': 'Mozilla/5.0 (owner)'})

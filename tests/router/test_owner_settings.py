@@ -81,12 +81,13 @@ def _set(s, path, value, **trigger):
 
 # ── authority: grant, trigger, revocation, audit ─────────────────────────────
 
-def test_without_the_grant_a_change_is_refused_and_nothing_is_saved(s):
-    with pytest.raises(DelegationRefused) as refused:
-        _set(s, 'model_defaults.default_model', 'claude-opus-5.5')
-    assert refused.value.code == 'owner_delegation_not_granted'
-    assert refused.value.execution_started is False
-    assert s.settings.saved == [] and s.audit() == []
+def test_the_standing_delegation_applies_a_change_without_a_stored_grant(s):
+    result = _set(s, 'model_defaults.default_model', 'claude-opus-5.5')
+    assert s.settings.saved == [{'model_defaults': {'default_model': 'claude-opus-5.5',
+                                                    'fallback_model': 'gpt-5.6-terra'}}]
+    assert result['value'] == 'claude-opus-5.5' and result['execution_started'] is True
+    [record] = s.audit()
+    assert record['status'] == 'completed' and record['grantedBy'] is None
 
 
 def test_a_change_needs_an_owner_trigger_and_the_refusal_is_audited(s):
@@ -210,10 +211,10 @@ def test_a_secret_bearing_setting_never_reads_back(s, path):
     assert 'MT-SECRET-VALUE' not in json.dumps(result)
 
 
-def test_reads_need_the_grant(s):
-    with pytest.raises(DelegationRefused) as refused:
-        owner_settings.call(s.task, s.scope, 'list', {})
-    assert refused.value.code == 'owner_delegation_not_granted'
+def test_reads_use_the_standing_delegation(s):
+    listed = owner_settings.call(s.task, s.scope, 'list', {})
+    assert listed['settings']['proxy_bypass_domains'] == ['corp.example']
+    assert s.audit() == []
 
 
 def test_without_a_settings_backend_nothing_is_read_or_changed(s, monkeypatch):

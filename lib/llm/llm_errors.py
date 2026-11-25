@@ -459,8 +459,23 @@ class RequestTransportError(RequestScopedError):
         super().__init__(message)
 
 
-class RequestUploadTimeoutError(RequestTransportError):
-    """The HTTP request did not finish writing after a connection existed."""
+class RequestUploadTimeoutError(RequestTransportError, RetryableAPIError):
+    """The HTTP request did not finish writing after a connection existed.
+
+    A body write that never completes leaves the request framing incomplete
+    (no final Content-Length byte or chunk terminator), so the provider cannot
+    dispatch it: resending the unchanged body is safe. This is the class a
+    STALE pooled keep-alive produces once the body is large enough that the
+    write blocks instead of completing into the socket buffer; a small body
+    reaches the retried response-read phase instead. The shared bounded
+    transport retry loop owns the resend, and urllib3/httpcore discard the
+    timed-out connection, so the retry cannot inherit the dead socket.
+    Residual ambiguity: the final bytes can be acknowledged while the client's
+    write still blocks — the same ambiguity response-read retries already
+    accept, bounded by the shared retry budget. Exhaustion stays
+    request-scoped: no model/credential health penalty, and a manual retry is
+    safe.
+    """
 
     def __init__(self, *, base_url='', timeout_seconds=None,
                  request_bytes=None, cause_type=''):

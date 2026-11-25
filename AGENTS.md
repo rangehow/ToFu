@@ -313,10 +313,10 @@ Five long-term product constraints govern every change in this repo.
    policy and graph paths, not model/tool loops or presentation state machines.
    Inspect the common owner first; extend it with explicit policy ports where
    needed, and remove redundant paths with behavioral parity tests. Synthetic
-   users never inherit human authorization, except through an explicit,
-   revocable, audited delegation the owner grants (owner decision 2026-11-06:
-   the Global Router acts, never speaks, for the owner; `docs/ROUTER.md` R9),
-   and domain-specific verification,
+   users never inherit human authorization, except through the owner's
+   audited, revocable, standing delegation (owner decision 2026-11-06;
+   standing form 2026-11-25: the leads act, never speak, for the owner;
+   `docs/ROUTER.md` R9), and domain-specific verification,
    learning and durable settlement remain explicit rather than flattened away.
 
 5. **Optimizations add no tuning hyperparameters.** Owner decision

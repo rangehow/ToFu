@@ -355,7 +355,8 @@ def call(task: dict, scope: dict, action: str, arguments: dict) -> dict:
         return _set(task, scope, arguments)
     if action == 'channel':
         return _channel(task, scope, arguments)
-    # Reads need the grant too, but no owner trigger and no audit record: they change nothing.
+    # Reads need the standing delegation too, but no owner trigger and no audit record:
+    # they change nothing.
     gate.check_delegation(scope['user_id'], router_requester(task, scope), SCOPE)
     if action == 'list':
         current = _read_server_config()

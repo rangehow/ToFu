@@ -35,14 +35,12 @@ def test_owner_delegation_refusal_is_readable_without_hover(frontend_visual_page
                                 '#fixture{max-width:680px;margin:auto;}')
     page.evaluate('''async () => {
       await ready();
-      window.authorityWrites = 0;
       window.views = delegationReceiptProjects.map(fixture => {
         let current = fixture.standing, failRead = false;
         const view = createRouterOwnerDelegation({read: async () => {
           if (failRead) throw new Error('Passive refresh unavailable');
           return current;
-        },
-          set: async () => { authorityWrites++; throw new Error('Unexpected authority write'); }});
+        }});
         document.querySelector('#fixture').append(view.settings);
         return {view, revokeReceipt: () => {current = fixture.revoked;},
           failRead: () => {failRead = true;},
@@ -65,11 +63,10 @@ def test_owner_delegation_refusal_is_readable_without_hover(frontend_visual_page
         disclosure.locator('summary').focus()
         disclosure.locator('summary').press('Enter')
         expect(disclosure.locator('summary')).to_have_text(locale['routerDelegation.summaryOff'])
-        expect(disclosure.locator('input')).not_to_be_checked()
         expect(disclosure.locator('.router-owner-delegation-last')).to_contain_text(locale['routerDelegation.status.refused'])
         detail = disclosure.locator('.router-owner-delegation-detail')
         expect(detail).to_be_visible()
-        expect(detail).to_contain_text('No approval request was created.')
+        expect(detail).to_contain_text('The owner revoked the leads\' standing delegation.')
         assert detail.evaluate('(el) => el.scrollWidth <= el.clientWidth + 1')
         assert disclosure.locator('button').count() == 0
     page.evaluate('views.forEach(({failRead}) => failRead())')
@@ -81,7 +78,6 @@ def test_owner_delegation_refusal_is_readable_without_hover(frontend_visual_page
         expect(disclosure.locator('summary')).to_contain_text(locale['rich.unknown'])
         expect(disclosure.locator('.router-owner-delegation-last')).not_to_be_visible()
         expect(disclosure.locator('.router-owner-delegation-detail')).not_to_be_visible()
-        expect(disclosure.locator('input')).to_be_disabled()
     page.evaluate('views.forEach(({recoverEmpty}) => recoverEmpty())')
     for index in range(2):
         disclosure = disclosures.nth(index)
@@ -92,8 +88,7 @@ def test_owner_delegation_refusal_is_readable_without_hover(frontend_visual_page
         expect(disclosure.locator('[role="alert"]')).not_to_be_visible()
     page.evaluate('''() => {
       window.initialFailure = createRouterOwnerDelegation({
-        read: async () => {throw new Error('Passive initial read unavailable');},
-        set: async () => {authorityWrites++; throw new Error('Unexpected authority write');}
+        read: async () => {throw new Error('Passive initial read unavailable');}
       });
       document.querySelector('#fixture').append(initialFailure.settings);
       initialFailure.settings.open = true;
@@ -102,7 +97,6 @@ def test_owner_delegation_refusal_is_readable_without_hover(frontend_visual_page
     expect(failed.locator('summary')).to_contain_text(locale['rich.unknown'])
     expect(failed.locator('[role="alert"]')).to_contain_text('Passive initial read unavailable')
     expect(failed.locator('.router-owner-delegation-last')).not_to_be_visible()
-    expect(failed.locator('input')).to_be_disabled()
     # The existing Settings approval owner, not a delegated refusal, owns pending clicks.
     page.evaluate('''locale => {
       window.t = key => locale[key] || key;
@@ -118,6 +112,5 @@ def test_owner_delegation_refusal_is_readable_without_hover(frontend_visual_page
     expect(page.locator('.upd-lc-approve')).to_be_visible()
     expect(page.locator('.upd-lc-deny')).to_be_visible()
     expect(page.locator('.upd-lc-approve')).to_have_text(locale['update.approveExecuteRestart'])
-    assert page.evaluate('authorityWrites') == 0
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1')
     page.evaluate('views.forEach(({view}) => view.destroy()); initialFailure.destroy()')

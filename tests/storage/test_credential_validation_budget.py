@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from lib.storage import StorageError
+from lib.storage.deadline_policy import storage_write_deadline
 
 
 pytestmark = pytest.mark.unit
@@ -52,12 +53,15 @@ class _WriteClient:
 @pytest.fixture
 def validation_module(monkeypatch):
     from lib.api_keys import _validate
+    from lib.storage.deadline_policy import reset_storage_service_observations
 
     _validate._reset_touch_budget_for_test()
+    reset_storage_service_observations()
     monkeypatch.setattr(_validate, '_TOUCH_INTERVAL_S', 60.0)
     monkeypatch.setattr(_validate, '_TOUCH_RETRY_S', 10.0)
     yield _validate
     _validate._reset_touch_budget_for_test()
+    reset_storage_service_observations()
 
 
 def _install_clients(monkeypatch, module, read_client, write_client):
@@ -91,7 +95,9 @@ def test_every_request_revalidates_but_audit_touch_is_rate_limited(
     assert payload['touch_if_before'] == 940.0
     assert command_id is None
     assert priority == 'maintenance'
-    assert deadline == 0.25
+    # The budget is the shared service-time policy's cold floor, never a
+    # private constant an in-flight COMMIT can outrun.
+    assert deadline == storage_write_deadline('credential.touch') == 1.0
 
 
 def test_revocation_is_observed_even_inside_the_touch_interval(
@@ -160,6 +166,34 @@ def test_audit_touch_never_waits_on_a_live_authority(monkeypatch, validation_mod
     assert validation_module.validate_token('tofu_live_valid') is not None
     # Each declined touch is deferred like a failed one and retried later.
     assert len(writes.calls) == 2
+
+
+def test_audit_touch_budget_covers_the_authority_service_time(
+    monkeypatch, validation_module,
+):
+    """A congested writer's own service time, not a constant, sizes the touch.
+
+    2026-11-26: the touch carried a private 250 ms budget while one
+    ``worker_job.heartbeat`` COMMIT held the writer for 0.5 s, so every
+    last-used audit write was refused and logged as a writer fault.
+    """
+    from lib.storage.deadline_policy import observe_storage_service
+
+    writes = _WriteClient()
+    _install_clients(monkeypatch, validation_module, _ReadClient(_row()), writes)
+    monkeypatch.setattr(validation_module.time, 'time', lambda: 1_000.0)
+    monotonic_values = iter((100.0, 101.0))
+    monkeypatch.setattr(
+        validation_module.time, 'monotonic', lambda: next(monotonic_values))
+
+    for _ in range(8):
+        observe_storage_service('command', 'credential.touch', 0.4)
+
+    assert validation_module.validate_token('tofu_live_valid') is not None
+
+    deadline = writes.calls[0][4]
+    assert deadline == storage_write_deadline('credential.touch')
+    assert deadline >= 1.6
 
 
 def test_recent_database_touch_suppresses_the_first_process_local_write(

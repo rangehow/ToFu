@@ -1460,29 +1460,61 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
         let current_task = "n".repeat(600);
-        for task in ["old", current_task.as_str()] {
-            commit_request(
-                &mut database,
-                11,
-                &request(
-                    "swarm.session.save",
-                    json!({
-                        "swarm_key":"fenced", "task_id":task, "specs":[],
-                        "config":{"user_id":11}, "now_ms":100
-                    }),
-                    100,
-                ),
+        let save = |task: &str, now: u64| {
+            request(
+                "swarm.session.save",
+                json!({
+                    "swarm_key":"fenced", "task_id":task, "specs":[],
+                    "config":{"user_id":11}, "now_ms":now
+                }),
+                now,
             )
-            .unwrap();
-        }
+        };
+        commit_request(&mut database, 11, &save("old", 100)).unwrap();
+        // SQL parity: a legacy save cannot replace an accepted run; the
+        // replacement needs the exact teardown first.
+        assert_eq!(
+            commit_request(&mut database, 11, &save(current_task.as_str(), 110))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        commit_request(
+            &mut database,
+            11,
+            &request(
+                "swarm.session.delete_exact",
+                json!({
+                    "swarm_key":"fenced", "run_id":"old", "owner_id":11,
+                    "tenant_id":"", "conversation_id":"", "project_path":"",
+                    "disposition":"replacement", "checkpoint_writer_epoch":0
+                }),
+                120,
+            ),
+        )
+        .unwrap();
+        commit_request(
+            &mut database,
+            11,
+            &request(
+                "swarm.session.save",
+                json!({
+                    "swarm_key":"fenced", "task_id":current_task, "save_mode":"launch",
+                    "specs":[], "config":{"user_id":11}, "now_ms":130
+                }),
+                130,
+            ),
+        )
+        .unwrap();
         commit_request(
             &mut database,
             11,
             &request(
                 "swarm.agent.save",
                 json!({
-                    "swarm_key":"fenced", "agent_id":"worker", "status":"completed",
-                    "messages":[], "result":{"final_answer":"new evidence"},
+                    "swarm_key":"fenced", "run_id":current_task, "agent_id":"worker",
+                    "status":"completed", "messages":[],
+                    "result":{"final_answer":"new evidence"},
                     "delivered":false, "now_ms":200
                 }),
                 200,
@@ -1773,14 +1805,16 @@ mod tests {
     fn appended_checkpoints_read_exactly_as_full_saves_and_refuse_any_other_base() {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        for swarm_key in ["appended", "saved"] {
+        // One launch run id is single-use across sessions (SQL parity), so
+        // each session gets its own accepted run identity.
+        for (swarm_key, task_id) in [("appended", "launch-appended"), ("saved", "launch-saved")] {
             commit_request(
                 &mut database,
                 11,
                 &request(
                     "swarm.session.save",
                     json!({
-                        "swarm_key":swarm_key, "task_id":"launch", "specs":[],
+                        "swarm_key":swarm_key, "task_id":task_id, "specs":[],
                         "config":{"user_id":11}, "now_ms":100
                     }),
                     100,

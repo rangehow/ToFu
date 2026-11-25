@@ -80,7 +80,8 @@ import time
 
 from lib.agent_loop.agent_artifacts import ARTIFACT_PREFIX, GITIGNORE_PATTERN
 from lib.git_checkpoint_policy import (
-    FORBIDDEN_CHECKPOINT_PARTS, FORBIDDEN_CHECKPOINT_ROOTS, git_policy_environment,
+    FORBIDDEN_CHECKPOINT_PARTS, FORBIDDEN_CHECKPOINT_ROOTS, checkpoint_harness_path,
+    checkpoint_metadata_path, git_policy_environment,
 )
 from lib.git_runtime import GIT_STALL_SECONDS, git_executable
 from lib.json_store import JsonStoreReadError, locked_path, read_json
@@ -1286,3 +1287,26 @@ def excludes_file(paths):
         with open(path, 'wb') as stream:
             stream.write(b''.join(os.fsencode(_anchored_pattern(item)) + b'\n' for item in paths))
         yield path
+
+
+def checkpoint_credential_paths(checkout, git) -> tuple[str, ...]:
+    """Untracked credentials a task checkpoint must withhold before Git reads them.
+
+    ``project_dispatch.scope`` refuses ``.env``/``.env.*`` for every grant, so a
+    task checkpoint that recorded one could never publish. A credential the
+    Worker committed in its own HEAD is content: it stays in the checkpoint for
+    publication to refuse and report. Harness metadata is handled by
+    ``unversioned_paths`` (root ``.tofu*``) and the checkpoint policy (any
+    depth). ``git(args)`` runs Git in CHECKOUT against the staging's own index,
+    like ``unversioned_paths``.
+    """
+    def run(args) -> bytes:
+        output = git(args)
+        return output if isinstance(output, bytes) else os.fsencode(output)
+
+    untracked = [path for path in _paths(run(['ls-files', '--others', '--exclude-standard', '-z']))
+                 if checkpoint_metadata_path(path) and not checkpoint_harness_path(path)]
+    if not untracked:
+        return ()
+    committed = set(_paths(run(['ls-tree', '-r', '--name-only', '-z', 'HEAD'])))
+    return tuple(_outermost(path for path in untracked if path not in committed))

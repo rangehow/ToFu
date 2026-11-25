@@ -102,6 +102,33 @@ def semantic_gate_paths(paths: list[str]) -> list[str]:
             or Path(normalize_checkpoint_path(path)).name.lower().startswith('.env')]
 
 
+# Collection's names for the same refusal set. Staging withholds these names
+# before Git reads them (``managed_repository.checkpoint_credential_paths``);
+# the fence still owns refusal of anything already committed. Aliased, not
+# duplicated: collection and the fence must agree, or a checkpoint could mint a
+# tree that publication would never take.
+HARNESS_METADATA_PREFIXES = FORBIDDEN_CHECKPOINT_PREFIXES
+CHECKPOINT_METADATA_PARTS = PUBLICATION_CREDENTIAL_PARTS
+CHECKPOINT_METADATA_PREFIXES = PUBLICATION_CREDENTIAL_PREFIXES
+
+
+def _named_path(path: str, parts: frozenset, prefixes: tuple[str, ...]) -> bool:
+    return any(name in parts or name.startswith(prefixes)
+               for name in (part.lower() for part in normalize_checkpoint_path(path).split('/')
+                            if part))
+
+
+def checkpoint_harness_path(path: str) -> bool:
+    """Whether PATH is the harness's own metadata, which is never checkpoint content."""
+    return _named_path(path, frozenset(), HARNESS_METADATA_PREFIXES)
+
+
+def checkpoint_metadata_path(path: str) -> bool:
+    """Whether PATH names harness metadata or a credential at any depth."""
+    return (checkpoint_harness_path(path)
+            or _named_path(path, CHECKPOINT_METADATA_PARTS, CHECKPOINT_METADATA_PREFIXES))
+
+
 class GatePolicyError(RuntimeError):
     """Repository identity or configured policy could not be safely selected."""
 

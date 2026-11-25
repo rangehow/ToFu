@@ -76,7 +76,7 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
         overview = page.locator('#oauthSubscriptionOverview')
         detail = page.locator('#oauthSubscriptionDetail')
         back = page.locator('#oauthSubscriptionBack button')
-        chatgpt = overview.get_by_role('button', name='ChatGPT', exact=True)
+        chatgpt = overview.get_by_role('button', name='Codex subscription', exact=True)
         plan = overview.get_by_role('button', name='Bailian Coding Plan', exact=True)
         expect(chatgpt).to_contain_text('13')
         expect(overview.get_by_role('button', name='CatPaw (Credit Hub)')).to_contain_text('51')
@@ -94,7 +94,7 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
         modal.screenshot(path=tmp_path / f'subscriptions-overview-{width}.png')
 
         chatgpt.press('Enter')
-        heading = detail.get_by_role('heading', name='ChatGPT', exact=True)
+        heading = detail.get_by_role('heading', name='Codex subscription', exact=True)
         expect(heading).to_be_focused()
         assert heading.evaluate("node => node.clientHeight <= Math.ceil(parseFloat(getComputedStyle(node).lineHeight))")
         expect(detail.get_by_text('work@example.test')).to_be_visible()
@@ -102,6 +102,31 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
         expect(detail.get_by_text('Personal', exact=True)).to_be_visible()
         expect(detail.locator('#oauthCodexCard').get_by_text('Usage (local record)')).to_be_visible()
         assert detail.locator('#oauthCodexCard svg.oauth-usage-chart rect').count() == 14
+        codex_usage = detail.locator('#oauthCodexCard .oauth-usage')
+        # Display values, units and labels are unchanged by the presentation work.
+        expect(codex_usage.locator('.oauth-usage-value')).to_have_text(['$12.34', '1.2M', '3'])
+        expect(codex_usage.locator('.oauth-usage-label')).to_have_text(
+            ['API-price equivalent', 'Tokens', 'Requests'])
+        expect(codex_usage.locator('.oauth-usage-axis span')).to_have_count(2)
+        expect(codex_usage.locator('.oauth-usage-notes .oauth-usage-note')).to_have_count(3)
+        layout = codex_usage.evaluate("""node => {
+          const boxes = [...node.querySelectorAll('.oauth-usage-stat .oauth-usage-value')]
+            .map(el => el.getBoundingClientRect());
+          const unit = node.querySelector('.oauth-usage-value .oauth-usage-unit');
+          const value = node.querySelector('.oauth-usage-value');
+          const chart = node.querySelector('.oauth-usage-chart').getBoundingClientRect();
+          return {
+            topSpread: Math.max(...boxes.map(box => box.top)) - Math.min(...boxes.map(box => box.top)),
+            unitSize: parseFloat(getComputedStyle(unit).fontSize),
+            valueSize: parseFloat(getComputedStyle(value).fontSize),
+            chartRatio: chart.width / chart.height,
+            overflow: node.scrollWidth - node.clientWidth,
+          };
+        }""")
+        assert layout['topSpread'] <= 1, layout
+        assert layout['unitSize'] < layout['valueSize'], layout
+        assert layout['chartRatio'] >= 4, layout
+        assert layout['overflow'] <= 0, layout
         expect(detail.get_by_role('heading', name='Claude')).to_have_count(0)
         expect(overview).to_be_hidden()
         assert inventory_reads == ['GET']

@@ -6,7 +6,7 @@
  */
 import {t} from '../../i18n';
 import {request} from '../../api/transport';
-import {createOAuthUsageClient, type OAuthLoginUsage, type OAuthUsageSummary} from '../../api/oauth-usage.generated';
+import {createOAuthUsageClient, type OAuthLoginUsage, type OAuthPlanQuota, type OAuthUsageSummary} from '../../api/oauth-usage.generated';
 import {currentSettingsReadSession} from './panel-read-session';
 
 /** Display window of the detail chart; the server projection carries all days. */
@@ -89,7 +89,7 @@ function svgEl(name: string, attrs: Record<string, string>): SVGElement {
   return el;
 }
 
-function chart(login: OAuthLoginUsage): SVGElement {
+function chart(login: OAuthLoginUsage): HTMLElement {
   const today = new Date();
   const days: Array<{key: string; cost: number; tokens: number}> = [];
   for (let back = CHART_DAYS - 1; back >= 0; back--) {
@@ -99,15 +99,22 @@ function chart(login: OAuthLoginUsage): SVGElement {
     days.push({key, cost: row?.costUsd ?? 0, tokens: row?.tokens ?? 0});
   }
   const max = Math.max(0, ...days.map(day => day.cost));
-  const svg = svgEl('svg', {viewBox: '0 0 280 60', class: 'oauth-usage-chart', role: 'img',
-    'aria-label': t('settings.subscriptionUsageChart', {n: CHART_DAYS})});
-  const baseline = svgEl('line', {x1: '0', y1: '48', x2: '280', y2: '48', class: 'oauth-usage-chart-base'});
-  svg.append(baseline);
+  // The plot stretches to its container (preserveAspectRatio="none"); axis
+  // copy is HTML so labels keep their font size instead of scaling with the
+  // bar geometry.
+  const svg = svgEl('svg', {viewBox: '0 0 280 44', class: 'oauth-usage-chart', role: 'img',
+    preserveAspectRatio: 'none', 'aria-label': t('settings.subscriptionUsageChart', {n: CHART_DAYS})});
+  for (const y of [14, 27]) {
+    svg.append(svgEl('line', {x1: '0', y1: String(y), x2: '280', y2: String(y),
+      class: 'oauth-usage-chart-grid', 'vector-effect': 'non-scaling-stroke'}));
+  }
+  svg.append(svgEl('line', {x1: '0', y1: '40', x2: '280', y2: '40',
+    class: 'oauth-usage-chart-base', 'vector-effect': 'non-scaling-stroke'}));
   days.forEach((day, index) => {
     const positive = day.cost > 0;
-    const height = positive ? Math.max(2, (day.cost / max) * 40) : 2;
+    const height = positive ? Math.max(3, (day.cost / max) * 34) : 2;
     const bar = svgEl('rect', {
-      x: String(index * 20 + 3), y: String(48 - height), width: '14', height: String(height),
+      x: String(index * 20 + 3), y: String(40 - height), width: '14', height: String(height),
       rx: '1.5', class: positive ? 'oauth-usage-chart-bar' : 'oauth-usage-chart-zero',
     });
     const title = svgEl('title', {});
@@ -115,23 +122,35 @@ function chart(login: OAuthLoginUsage): SVGElement {
     bar.append(title);
     svg.append(bar);
   });
-  for (const [index, anchor] of [[0, 'start'], [CHART_DAYS - 1, 'end']] as const) {
-    const label = svgEl('text', {
-      x: String(index * 20 + (anchor === 'start' ? 3 : 17)), y: '58',
-      'text-anchor': anchor, class: 'oauth-usage-chart-label',
-    });
-    label.textContent = days[index].key.slice(5);
-    svg.append(label);
+  const figure = document.createElement('div');
+  figure.className = 'oauth-usage-figure';
+  const axis = document.createElement('div');
+  axis.className = 'oauth-usage-axis';
+  for (const key of [days[0].key, days[CHART_DAYS - 1].key]) {
+    const label = document.createElement('span');
+    label.textContent = key.slice(5);
+    axis.append(label);
   }
-  return svg;
+  figure.append(svg, axis);
+  return figure;
 }
 
-function stat(value: string, label: string): HTMLElement {
+function stat(value: string, label: string, unit = ''): HTMLElement {
   const cell = document.createElement('div');
   cell.className = 'oauth-usage-stat';
   const strong = document.createElement('span');
   strong.className = 'oauth-usage-value';
-  strong.textContent = value;
+  // The unit keeps the exact display text; it is only a smaller typographic
+  // part so the digits carry the hierarchy.
+  if (unit && (value.startsWith(unit) || value.endsWith(unit))) {
+    const badge = document.createElement('span');
+    badge.className = 'oauth-usage-unit';
+    badge.textContent = unit;
+    if (value.startsWith(unit)) strong.append(badge, value.slice(unit.length));
+    else strong.append(value.slice(0, -unit.length), badge);
+  } else {
+    strong.textContent = value;
+  }
   const caption = document.createElement('span');
   caption.className = 'oauth-usage-label';
   caption.textContent = label;
@@ -157,31 +176,107 @@ function paintCard(card: HTMLElement): void {
   const heading = document.createElement('h4');
   heading.className = 'oauth-usage-heading';
   heading.textContent = t('settings.subscriptionUsageHeading');
+  const head = document.createElement('div');
+  head.className = 'oauth-usage-head';
+  head.append(heading);
   const stats = document.createElement('div');
   stats.className = 'oauth-usage-stats';
+  const cost = login.pricedRequests > 0 ? usd(login.costUsd) : '—';
+  const tokenText = tokens(login.tokens);
   stats.append(
-    stat(login.pricedRequests > 0 ? usd(login.costUsd) : '—', t('settings.subscriptionUsageEquivalent')),
-    stat(tokens(login.tokens), t('settings.subscriptionUsageTokens')),
+    stat(cost, t('settings.subscriptionUsageEquivalent'), cost.startsWith('$') ? '$' : ''),
+    stat(tokenText, t('settings.subscriptionUsageTokens'), /[A-Z]$/.test(tokenText) ? tokenText.slice(-1) : ''),
     stat(count(login.requests), t('settings.subscriptionUsageRequests')),
   );
+  const notes = document.createElement('div');
+  notes.className = 'oauth-usage-notes';
   const note = document.createElement('p');
   note.className = 'oauth-usage-note';
   note.textContent = t('settings.subscriptionUsageNote');
-  section.replaceChildren(heading, stats, chart(login), note);
+  notes.append(note);
+  section.replaceChildren(head, stats, chart(login), notes);
   const window = summary?.window;
   if (window) {
     const line = document.createElement('p');
     line.className = 'oauth-usage-note';
     line.textContent = t('settings.oauthAccountsUsageWindow', {from: moment(window.fromMs), to: moment(window.toMs)});
-    section.append(line);
+    notes.append(line);
   }
   const lastUsed = moment(login.lastUsedAtMs);
   if (lastUsed) {
     const line = document.createElement('p');
     line.className = 'oauth-usage-note';
     line.textContent = t('settings.oauthAccountLastUsed', {time: lastUsed});
-    section.append(line);
+    notes.append(line);
   }
+}
+
+function windowLabel(name: string): string {
+  if (name === 'rolling') return t('quota.window5h');
+  if (name === 'weekly') return t('quota.window7d');
+  if (name === 'monthly') return t('quota.windowDays', {n: 30});
+  return name;
+}
+
+function resetLabel(seconds: number | null | undefined): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '';
+  try {
+    return t('settings.oauthQuotaResetsAt', {time: new Date(seconds * 1000).toLocaleString(
+      document.documentElement.lang || undefined, {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'})});
+  } catch {
+    return '';
+  }
+}
+
+/** The plan's own provider meters (OpenCode Go: 5-hour / weekly / monthly).
+ * Painted only for a real reading: an unavailable provider leaves the card
+ * without a quota block instead of showing a local estimate as its usage. */
+function paintPlanQuota(card: HTMLElement): void {
+  const existing = card.querySelector<HTMLElement>(':scope > .oauth-plan-quota');
+  const key = card.dataset.planKey;
+  const quota: OAuthPlanQuota | undefined = key ? summary?.planQuotas?.[key] : undefined;
+  if (!quota || quota.status !== 'ok' || !quota.windows?.length) {
+    existing?.remove();
+    return;
+  }
+  if (existing?.dataset.generation === String(generation)) return;
+  const section = existing ?? document.createElement('section');
+  section.className = 'oauth-quota oauth-plan-quota';
+  if (!existing) card.append(section);
+  section.dataset.generation = String(generation);
+  const title = document.createElement('div');
+  title.className = 'oauth-quota-title';
+  title.textContent = t('settings.oauthQuotaTitle');
+  const rows: HTMLElement[] = [];
+  for (const meter of quota.windows) {
+    const remaining = Math.max(0, Math.min(100, Number(meter.remaining_percent)));
+    const row = document.createElement('div');
+    row.className = 'oauth-quota-row';
+    const head = document.createElement('div');
+    head.className = 'oauth-quota-row-head';
+    const label = document.createElement('span');
+    label.className = 'oauth-quota-window';
+    label.textContent = windowLabel(meter.name);
+    const reset = resetLabel(meter.resets_at);
+    if (reset) {
+      const span = document.createElement('span');
+      span.className = 'oauth-quota-reset';
+      span.textContent = reset;
+      label.append(span);
+    }
+    const value = document.createElement('span');
+    value.textContent = t('settings.oauthQuotaRemaining', {
+      remaining: (Math.round(remaining * 10) / 10).toFixed(1).replace(/\.0$/, '')});
+    head.append(label, value);
+    const track = document.createElement('div');
+    track.className = 'oauth-quota-track';
+    const fill = document.createElement('span');
+    fill.style.width = `${remaining}%`;
+    track.append(fill);
+    row.append(head, track);
+    rows.push(row);
+  }
+  section.replaceChildren(title, ...rows);
 }
 
 function paintDetails(): void {
@@ -191,6 +286,7 @@ function paintDetails(): void {
   }
   for (const card of document.querySelectorAll<HTMLElement>('#oauthPlanKeyCards > [data-plan-key]')) {
     paintCard(card);
+    paintPlanQuota(card);
   }
 }
 
@@ -220,6 +316,7 @@ function mount(): void {
     for (const observer of observers) observer.disconnect();
     document.querySelectorAll('.oauth-subscription-usage').forEach(node => node.remove());
     document.querySelectorAll('.oauth-usage').forEach(node => node.remove());
+    document.querySelectorAll('.oauth-plan-quota').forEach(node => node.remove());
     teardown = undefined;
   };
   session.scope.signal.addEventListener('abort', close, {once: true});

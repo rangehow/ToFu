@@ -31,6 +31,16 @@ function summary(): OAuthUsageSummary {
     source: 'local_record',
     providers: { claude: login(12.34), codex: login(56.78), kimi: login(0, 3, 0) },
     plans: { 'glm-coding-plan': login(4.5, 1) },
+    planQuotas: {
+      'glm-coding-plan': {
+        source: 'provider_api', status: 'ok', captured_at: 1,
+        windows: [
+          {name: 'rolling', used_percent: 30, remaining_percent: 70, resets_at: 1_795_273_200},
+          {name: 'weekly', used_percent: 100, remaining_percent: 0},
+          {name: 'monthly', used_percent: 50, remaining_percent: 50},
+        ],
+      },
+    },
     window: { fromMs: Date.UTC(2026, 10, 1), toMs: Date.UTC(2026, 10, 24) },
     conversationsScanned: 4, truncated: false,
   };
@@ -86,8 +96,38 @@ describe('subscription usage projection', () => {
       expect(block).not.toBeNull();
       expect(block!.querySelectorAll('.oauth-usage-stat').length).toBe(3);
       expect(block!.querySelectorAll('svg.oauth-usage-chart rect').length).toBe(14);
+      expect(block!.querySelectorAll('.oauth-usage-figure .oauth-usage-axis span').length).toBe(2);
+      expect(block!.querySelectorAll('.oauth-usage-notes .oauth-usage-note').length).toBe(3);
     }
-    expect(document.querySelector('#oauthClaudeCard .oauth-usage-value')!.textContent).toBe('$12.34');
+    const claude = document.querySelector('#oauthClaudeCard .oauth-usage')!;
+    expect([...claude.querySelectorAll('.oauth-usage-value')].map(node => node.textContent)).toEqual(['$12.34', '1.2M', '3']);
+    // The unit is a separate, smaller typographic part; the display text is unchanged.
+    expect(claude.querySelector('.oauth-usage-value .oauth-usage-unit')!.textContent).toBe('$');
+    expect(claude.querySelectorAll('.oauth-usage-value .oauth-usage-unit').length).toBe(2);
+  });
+
+  it('paints the plan\'s own provider meters, never a local estimate', async () => {
+    await subscriptionUsage.refresh();
+    const quotas = document.querySelectorAll('#oauthPlanDetail-glm-coding-plan > .oauth-plan-quota');
+    expect(quotas.length).toBe(1);
+    const rows = quotas[0].querySelectorAll('.oauth-quota-row');
+    expect(rows.length).toBe(3);
+    expect([...rows].map(row => row.querySelector('.oauth-quota-window')!.firstChild!.textContent))
+      .toEqual(['quota.window5h', 'quota.window7d', 'quota.windowDays:{"n":30}']);
+    expect([...rows].map(row => (row.querySelector('.oauth-quota-track > span') as HTMLElement).style.width))
+      .toEqual(['70%', '0%', '50%']);
+    expect(rows[0].querySelector('.oauth-quota-reset')).not.toBeNull();
+    expect(rows[1].querySelector('.oauth-quota-reset')).toBeNull();
+  });
+
+  it('never paints a quota block for an unavailable provider reading', async () => {
+    const data = summary();
+    data.planQuotas = {'glm-coding-plan': {source: 'provider_api', status: 'unavailable', reason: 'entitlement'}};
+    request.mockImplementation(async () => data);
+    await subscriptionUsage.refresh();
+    expect(document.querySelector('.oauth-plan-quota')).toBeNull();
+    // The local record still paints; an absent provider reading only omits meters.
+    expect(document.querySelector('#oauthPlanDetail-glm-coding-plan > .oauth-usage')).not.toBeNull();
   });
 
   it('shows a dash instead of a zero equivalent when nothing was priced', async () => {

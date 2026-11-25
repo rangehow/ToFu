@@ -3,6 +3,7 @@
 import { featureRegistry as runtimeScope } from '../feature-registry';
 import { _i18nLang, t } from '../i18n/index';
 import { escapeHtml, raw, safeHtml } from '../html-safety';
+import { providerIdentityLabel, resolveProviderIdentity } from '../core/provider-identity';
 import { createMcpCommands } from '../features/settings/mcp-commands';
 import { createMcpToolSelection } from '../features/settings/mcp-tool-selection';
 import { captureMcpSettingsReads, refreshMcpSettingsAfterWrite } from '../features/settings/mcp-settings-reads';
@@ -673,18 +674,23 @@ function _modelRoutingProviderContext(providerId) {
   return createProviderSettingsProjection(_stgModelRouting, providerId).context(providerId);
 }
 
-function _modelRoutingProviderBrand(context) {
+function _modelRoutingProviderIdentity(context) {
   var provider = context.provider;
-  var evidence = [provider.name, provider.provider_id].concat(
-    context.connections.map(function(item) { return item.row.base_url; })).join(' ');
-  var brand = provider.brand === 'oauth'
-    ? _detectBrand(evidence)
-    : (provider.brand || _detectBrand(evidence));
-  if (provider.brand === 'oauth' && brand === 'generic') {
-    brand = /codex|chatgpt|openai/i.test(evidence) ? 'openai' :
-      (/claude|anthropic/i.test(evidence) ? 'claude' : brand);
-  }
-  return brand;
+  return resolveProviderIdentity({
+    providerId: provider.provider_id,
+    name: provider.name,
+    displayName: context.access && context.access.display_name,
+    brand: provider.brand,
+    baseUrls: context.connections.map(function(item) { return item.row.base_url; }),
+  });
+}
+
+function _modelRoutingProviderBrand(context) {
+  return _modelRoutingProviderIdentity(context).brand;
+}
+
+function _modelRoutingProviderName(context) {
+  return providerIdentityLabel(_modelRoutingProviderIdentity(context), t);
 }
 
 function _renderModelRoutingProvidersTab(list) {
@@ -736,7 +742,7 @@ function _renderModelRoutingProvidersTab(list) {
       '<summary class="stg-provider-head stg-provider-head-v2 ui-disclosure">' +
         '<div class="stg-provider-icon">' + _brandSvg(providerBrand, 22) + '</div>' +
         '<div class="stg-provider-info"><div class="stg-provider-name">' +
-          escapeHtml(access.display_name || provider.name || provider.provider_id) + '</div>' +
+          escapeHtml(_modelRoutingProviderName(context)) + '</div>' +
           '<div class="stg-provider-url">' + escapeHtml(headSubtitle) + '</div></div>' +
         '<div class="stg-provider-badges">' +
           '<span class="stg-badge">' + context.credentials.length + ' 个凭证</span>' +
@@ -1498,7 +1504,7 @@ async function _removeV2Offering(providerId, offeringId) {
   if (!offering) return;
   var label = _modelRoutingRefLabel(offering.row, context.modelNames);
   if (!await showConfirm(
-    '从「' + (context.access.display_name || context.provider.name || providerId) +
+    '从「' + _modelRoutingProviderName(context) +
     '」移除模型「' + label + '」的供给？随全局保存生效。',
     { danger: true })) return;
   _stgModelRouting.offerings = (_stgModelRouting.offerings || []).filter(function(row) {
@@ -1558,7 +1564,7 @@ function _createProviderModelPickerView(context) {
   panel.setAttribute('aria-label', '添加模型');
   panel.innerHTML = '<header class="stg-v2-manager-head"><div class="stg-v2-manager-brand">' +
     _brandSvg(_modelRoutingProviderBrand(context), 22) + '<div><strong>' +
-    escapeHtml(context.access.display_name || context.provider.name || context.provider.provider_id) +
+    escapeHtml(_modelRoutingProviderName(context)) +
     '</strong><span>添加模型</span></div></div>' +
     '<button type="button" class="stg-v2-close" data-tofu-action="_closeProviderModelPicker()" aria-label="关闭">×</button></header>' +
     '<div class="stg-v2-manager-body">' +
@@ -1731,7 +1737,7 @@ async function _deleteModelRoutingProvider(providerId) {
   var context = _modelRoutingProviderContext(providerId);
   if (!context) return;
   var remove = _getProviderMutations().prepareRemoval(providerId);
-  var name = context.access.display_name || context.provider.name || providerId;
+  var name = _modelRoutingProviderName(context);
   if (!await showConfirm('删除服务商「' + name + '」？其凭证、接入点与模型供给会一并移除。',
     { danger: true })) return;
   try {

@@ -83,15 +83,27 @@ def register_accounts(blueprint):
         if request.args:
             return api_bad_request('Unexpected usage parameters')
         boundary = _identity()
+        plan_ids = []
         try:
             from lib.oauth.account_usage import load_subscription_usage
 
+            plan_ids = _plan_provider_ids(boundary)
             usage = load_subscription_usage(
-                boundary.owner_user_id,
-                plan_provider_ids=_plan_provider_ids(boundary))
+                boundary.owner_user_id, plan_provider_ids=plan_ids)
         except (StorageError, RuntimeError, ModelRoutingError) as error:  # local analytics must not hide account management
             logger.warning('[OAuth] local subscription usage unavailable: %s', error)
             usage = {'source': 'local_record', 'status': 'unavailable'}
+        # A plan that publishes a usage API reports the provider's own meters;
+        # any failure stays an explicit unavailable entry beside the local
+        # record and never hides it.
+        try:
+            from lib.provider.opencode_go_usage import load_plan_quotas
+
+            usage['planQuotas'] = load_plan_quotas(
+                _service().repository, boundary, plan_ids)
+        except Exception as error:
+            logger.warning('[OAuth] plan provider usage unavailable: %s', error)
+            usage['planQuotas'] = {}
         return api_ok(usage)
 
     @blueprint.route('/api/v1/oauth/accounts/commands', methods=['POST'])

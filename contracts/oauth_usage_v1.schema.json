@@ -40,6 +40,32 @@
         "days": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthUsageDay"}}
       }
     },
+    "OAuthPlanQuotaWindow": {
+      "description": "One provider-reported subscription meter: used share of the limit plus its reset instant.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "used_percent", "remaining_percent"],
+      "properties": {
+        "name": {"type": "string"},
+        "used_percent": {"type": "number", "minimum": 0, "maximum": 100},
+        "remaining_percent": {"type": "number", "minimum": 0, "maximum": 100},
+        "resets_at": {"type": ["integer", "null"]},
+        "status": {"type": "string"}
+      }
+    },
+    "OAuthPlanQuota": {
+      "description": "A coding plan's own usage reading; unavailable is explicit and never replaced by an estimate.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "status"],
+      "properties": {
+        "source": {"const": "provider_api"},
+        "status": {"enum": ["ok", "unavailable"]},
+        "reason": {"type": "string"},
+        "captured_at": {"type": "integer"},
+        "windows": {"type": "array", "items": {"$ref": "#/$defs/OAuthPlanQuotaWindow"}}
+      }
+    },
     "OAuthUsageSummary": {
       "description": "Tofu's local request record per subscription login; dollar figures are public-price equivalents, never provider billing.",
       "type": "object",
@@ -55,6 +81,7 @@
           "required": ["fromMs", "toMs"],
           "properties": {"fromMs": {"type": "integer"}, "toMs": {"type": "integer"}}
         },
+        "planQuotas": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthPlanQuota"}},
         "conversationsScanned": {"type": "integer", "minimum": 0},
         "truncated": {"type": "boolean"}
       }

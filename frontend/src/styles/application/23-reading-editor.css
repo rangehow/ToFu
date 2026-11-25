@@ -129,6 +129,22 @@
   background: var(--bg-secondary);
 }
 
+.conversation-surface .turn-inline-editor-chip-open {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.conversation-surface .turn-inline-editor-chip-open:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .conversation-surface .turn-inline-editor-chip img {
   display: block;
   width: 100%;

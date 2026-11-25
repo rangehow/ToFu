@@ -37,6 +37,12 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
                  'connected': False, 'account_count': 0, 'ready_account_count': 0,
                  'default_account_id': None, 'model_count': 0,
                  'key_console_url': '', 'terms_url': ''},
+                {'provider': 'opencode_go', 'name': 'OpenCode Go',
+                 'brand': 'opencode', 'method': 'plan_key', 'multi_account': True,
+                 'connected': True, 'account_count': 2, 'ready_account_count': 2,
+                 'default_account_id': None, 'model_count': 27,
+                 'key_console_url': 'https://console.example.test/opencode',
+                 'terms_url': ''},
             ]})
         if parsed.path == '/api/v4/oauth/status':
             return success(route, {
@@ -67,7 +73,34 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
                      'days': {date.today().isoformat(): day}}
             return success(route, {'source': 'local_record',
                                    'providers': {'claude': login, 'codex': login},
-                                   'plans': {'bailian_coding_plan': login},
+                                   'plans': {'bailian_coding_plan': login,
+                                             'opencode_go': login},
+                                   'planQuotas': {'opencode_go': {
+                                       'source': 'provider_api', 'status': 'ok', 'captured_at': 1_764_000_000,
+                                       'accounts': {
+                                           'oa_' + 'a' * 32: {'source': 'provider_api', 'status': 'ok', 'captured_at': 1_764_000_000,
+                                               'windows': [{'name': 'monthly', 'used_percent': 62, 'remaining_percent': 38}]},
+                                           'oa_' + 'b' * 32: {'source': 'provider_api', 'status': 'ok', 'captured_at': 1_764_000_000,
+                                               'windows': [{'name': 'monthly', 'used_percent': 40, 'remaining_percent': 60}]},
+                                       }}},
+                                   'subscriptionPricing': {
+                                       'exchangeRate': {'usdToCny': 7.0, 'source': 'api', 'updatedAt': 1_764_000_000_000},
+                                       'providers': {
+                                           'claude': {'status': 'known', 'accountCount': 1,
+                                               'monthlyPriceUsd': 20.0, 'selected': {'name': 'Pro', 'amount': 20, 'currency': 'USD', 'period': 'month', 'unit': 'plan', 'amountUsd': 20.0, 'sourceUrl': 'https://www.anthropic.com/pricing', 'checkedAt': '2026-11-25'},
+                                               'tiers': [{'name': 'Pro', 'amount': 20, 'currency': 'USD', 'period': 'month', 'unit': 'plan', 'amountUsd': 20.0, 'sourceUrl': 'https://www.anthropic.com/pricing', 'checkedAt': '2026-11-25'}]},
+                                           'codex': {'status': 'known', 'accountCount': 1,
+                                               'monthlyPriceUsd': 40.0, 'selected': {'name': 'Plus', 'amount': 40, 'currency': 'USD', 'period': 'month', 'unit': 'plan', 'amountUsd': 40.0, 'sourceUrl': 'https://openai.com/chatgpt/pricing', 'checkedAt': '2026-11-25'},
+                                               'tiers': [{'name': 'Plus', 'amount': 40, 'currency': 'USD', 'period': 'month', 'unit': 'plan', 'amountUsd': 40.0, 'sourceUrl': 'https://openai.com/chatgpt/pricing', 'checkedAt': '2026-11-25'}]},
+                                           'bailian_coding_plan': {'status': 'known', 'accountCount': 0,
+                                               'missing': 'account_not_connected', 'selected': {'name': 'Pro', 'amount': 200, 'currency': 'CNY', 'period': 'month', 'unit': 'plan', 'amountUsd': 28.571429, 'sourceUrl': 'https://help.aliyun.com/zh/model-studio/coding-plan', 'checkedAt': '2026-11-25'},
+                                               'tiers': [{'name': 'Pro', 'amount': 200, 'currency': 'CNY', 'period': 'month', 'unit': 'plan', 'amountUsd': 28.571429, 'sourceUrl': 'https://help.aliyun.com/zh/model-studio/coding-plan', 'checkedAt': '2026-11-25'}]},
+                                           'opencode_go': {'status': 'ambiguous', 'accountCount': 2,
+                                               'missing': 'tier_unknown', 'tiers': [
+                                                   {'name': 'Go', 'amount': 10, 'currency': 'USD', 'period': 'month', 'unit': 'plan', 'amountUsd': 10.0, 'sourceUrl': 'https://opencode.ai/docs/console/go/', 'checkedAt': '2026-11-25'},
+                                                   {'name': 'Go Plus', 'amount': 40, 'currency': 'USD', 'period': 'month', 'unit': 'plan', 'amountUsd': 40.0, 'sourceUrl': 'https://opencode.ai/docs/console/go/', 'checkedAt': '2026-11-25'},
+                                                   {'name': 'Go Teams', 'amount': 20, 'currency': 'USD', 'period': 'month', 'unit': 'member', 'amountUsd': 20.0, 'sourceUrl': 'https://opencode.ai/docs/console/go/', 'checkedAt': '2026-11-25'}]},
+                                       }},
                                    'window': {'fromMs': 1_762_000_000_000, 'toMs': 1_764_000_000_000},
                                    'conversationsScanned': 2, 'truncated': False})
         if parsed.path == '/api/v4/oauth/antigravity':
@@ -108,6 +141,27 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
         expect(overview.get_by_role('button', name='Claude')).to_contain_text('$12.34')
         expect(plan).to_be_visible()
         expect(plan).to_contain_text('$12.34')
+        value = overview.locator('#oauthSubscriptionValue')
+        expect(value).to_be_visible()
+        ranked = value.locator('#oauthSubscriptionValueRanked .oauth-value-row')
+        expect(ranked).to_have_count(2)
+        assert ranked.nth(0).get_attribute('data-provider') == 'claude'
+        assert ranked.nth(1).get_attribute('data-provider') == 'codex'
+        expect(ranked.nth(0)).to_contain_text('$16.20')
+        expect(ranked.nth(1)).to_contain_text('$32.40')
+        expect(ranked.nth(0)).to_contain_text('Effective unit cost')
+        unranked = value.locator('#oauthSubscriptionValueUnrankedList .oauth-value-row')
+        assert unranked.count() >= 2
+        opencode = unranked.filter(has_text='OpenCode Go')
+        expect(opencode).to_contain_text('62%')
+        expect(opencode).to_contain_text('Official tiers')
+        expect(opencode).to_contain_text('$16.20/1M tokens')
+        expect(opencode).to_contain_text('$64.80/1M tokens')
+        expect(value).to_contain_text('No connected account')
+        assert value.evaluate('(node) => node.scrollWidth <= node.clientWidth')
+        value.screenshot(path=tmp_path / f'subscriptions-value-section-{width}.png')
+        opencode.screenshot(path=tmp_path / f'subscriptions-value-opencode-{width}.png')
+        modal.screenshot(path=tmp_path / f'subscriptions-value-{width}.png')
         expect(overview.get_by_role('button', name='Pay as you go')).to_have_count(0)
         expect(overview).not_to_contain_text('work@example.test')
         expect(detail).to_be_hidden()

@@ -62,7 +62,8 @@ export type AccountCopyKey =
   | 'keyLabel' | 'keyHint' | 'keyPlaceholder' | 'aliasPlaceholder'
   | 'connect' | 'replaceKey' | 'keyRejected' | 'methodOauth' | 'methodKey'
   | 'expires' | 'resetsAt' | 'quotaHeading' | 'quotaRemaining' | 'keyShort'
-  | 'window5h' | 'window7d' | 'window30d';
+  | 'window5h' | 'window7d' | 'window30d'
+  | 'accountDetails' | 'accountDetailsNoQuota';
 
 export interface AccountTextParams {
   n?: number;
@@ -74,6 +75,8 @@ export interface AccountTextParams {
   to?: string;
   time?: string;
   remaining?: number;
+  tokenText?: string;
+  used?: number;
 }
 
 export interface SubscriptionAccountActions {
@@ -119,6 +122,23 @@ function moment(ms: number | null | undefined): string {
   return typeof ms === 'number' && Number.isFinite(ms) ? new Date(ms).toLocaleString() : '';
 }
 
+function compactTokens(value: number): string {
+  return new Intl.NumberFormat(undefined, {notation: 'compact', maximumFractionDigits: 1})
+    .format(Math.max(0, value));
+}
+
+/** The tightest account reading in the longest reported window. */
+function quotaUsed(quota: AccountQuota | undefined): number | null {
+  if (!quota || quota.status !== 'ok' || !quota.windows?.length) return null;
+  const byWindow = new Map<string, number>();
+  for (const meter of quota.windows) {
+    byWindow.set(meter.name, Math.max(byWindow.get(meter.name) ?? 0, meter.used_percent));
+  }
+  const name = ['monthly', 'weekly', 'rolling'].find(key => byWindow.has(key))
+    ?? [...byWindow.keys()][0];
+  return Math.max(0, Math.min(100, byWindow.get(name)!));
+}
+
 function resetLabel(seconds: number | null | undefined, textFor: SubscriptionAccountActions['text']): string {
   if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '';
   try {
@@ -140,6 +160,11 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
   const doc = root.ownerDocument;
   const title = doc.createElement('h4');
   const list = doc.createElement('ul');
+  const details = doc.createElement('details');
+  details.className = 'oauth-account-details';
+  const detailsSummary = doc.createElement('summary');
+  details.append(detailsSummary, list);
+  details.open = true;
   const toolbar = doc.createElement('div');
   const header = doc.createElement('div');
   const notice = doc.createElement('p');
@@ -163,7 +188,7 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
   usageNote.hidden = true;
   usageWindow.className = 'oauth-account-notice oauth-account-usage-window';
   usageWindow.hidden = true;
-  root.replaceChildren(header, notice, empty, list, usageNote, usageWindow);
+  root.replaceChildren(header, notice, empty, details, usageNote, usageWindow);
   let snapshot: SubscriptionAccounts | null = null;
   let pending = false;
   let failure = false;
@@ -238,6 +263,16 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
       }
       toolbar.append(button('refresh', textFor('refresh'), () => void run()));
     }
+    const accounts = snapshot?.accounts ?? [];
+    const totalTokens = accounts.reduce((sum, account) => sum + (account.usage?.tokens ?? 0), 0);
+    const used = accounts.map(account => quotaUsed(account.quota))
+      .filter((value): value is number => value !== null);
+    details.hidden = accounts.length === 0;
+    detailsSummary.textContent = accounts.length === 0 ? textFor('heading')
+      : used.length
+        ? textFor('accountDetails', {n: accounts.length, tokenText: compactTokens(totalTokens),
+                                     used: Math.max(...used)})
+        : textFor('accountDetailsNoQuota', {n: accounts.length, tokenText: compactTokens(totalTokens)});
     const aliases = snapshot?.accounts.map(account => label(account.alias)) ?? [];
     const counts = new Map<string, number>();
     for (const alias of aliases) counts.set(alias, (counts.get(alias) ?? 0) + 1);

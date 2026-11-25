@@ -138,6 +138,7 @@ __pycache__/
 !/benchmarks/mcp_live_schema_projection.py
 !/benchmarks/verification_bundle_reuse.py
 !/benchmarks/sse_text_accumulation.py
+!/benchmarks/preset_prompt_moderation.py
 !/benchmarks/project_assignment_page_reads.py
 !/benchmarks/catalog_origin_reads.py
 !/benchmarks/wake_drain_contention.py

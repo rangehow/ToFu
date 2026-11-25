@@ -676,24 +676,53 @@ def _tofudb_sidecar_pin(path: str) -> str | None:
     return expected
 
 
-def _tofudb_provenance_note(path: str) -> str:
-    """Best-effort deployment provenance recorded beside the binary, for remedies."""
+def _tofudb_deployment_record(path: str) -> dict:
+    """The deployment's ``build.json`` beside the artifact, or ``{}``.
+
+    Written by ``scripts/deploy_tofudb_engine.py`` next to the engine. Reading
+    it is optional provenance, never an admission input: a source checkout or a
+    hand copy has none, and the admitted bytes' own digest stays authoritative
+    for what is running.
+    """
     record = Path(path).parent / 'build.json'
     try:
         raw = record.read_bytes()
         if len(raw) > MAX_TOFUDB_PROVENANCE_BYTES:
-            return ''
+            return {}
         fields = json.loads(raw.decode('utf-8'))
     except (OSError, ValueError):
-        return ''
-    if not isinstance(fields, dict):
-        return ''
+        return {}
+    return fields if isinstance(fields, dict) else {}
+
+
+#: Build-identity fields published in storage status; all strings, all optional.
+TOFUDB_BUILD_IDENTITY_FIELDS = (
+    'source_sha256', 'source_head', 'binary_sha256', 'library_sha256',
+    'storage_contract_sha256', 'certification',
+)
+
+
+def _tofudb_build_identity(path: str) -> dict[str, str]:
+    """The serving engine's recorded build identity, taken once at admission.
+
+    ``status()`` never reads a file: this runs where the artifact is admitted
+    (after its content pin and source checks), so every later status call
+    answers from memory and can report which engine bytes serve.
+    """
+    fields = _tofudb_deployment_record(path)
+    return {key: fields[key] for key in TOFUDB_BUILD_IDENTITY_FIELDS
+            if isinstance(fields.get(key), str) and fields[key]}
+
+
+def _tofudb_provenance_note(path: str) -> str:
+    """Best-effort deployment provenance recorded beside the binary, for remedies."""
+    fields = _tofudb_deployment_record(path)
     parts = [f'{key}={fields[key]}'
              for key in ('source_head', 'deployment_utc', 'certification')
              if isinstance(fields.get(key), str)]
     if not parts:
         return ''
-    return f'; provenance ({record}): ' + ', '.join(parts)
+    return f'; provenance ({Path(path).parent / "build.json"}): ' + ', '.join(parts)
 
 
 TOFUDB_ENGINE_SOURCE_SUBPATH = 'packages/tofu-db'
@@ -1175,6 +1204,10 @@ class StorageSupervisor:
         self._verified_artifact_path = ''
         self._verified_artifact_sample: tuple[int, str] | None = None
         self._admitted_native_artifact: tuple[str, str] | None = None
+        # The serving engine's build identity, captured once where the artifact
+        # is admitted so status() can answer "which engine bytes serve" from
+        # memory (never a file read or a probe).
+        self._native_engine_identity: dict[str, str] | None = None
         # The private copy every launch runs (lib/storage/admitted_engine.py);
         # None for attachments, which never launch an engine.
         self._admitted_engine = None
@@ -1216,10 +1249,13 @@ class StorageSupervisor:
         else:
             digest = _tofudb_binary_digest(path)
             _verify_tofudb_binary(path, admitted_sha256=digest, actual_sha256=digest)
+        identity = {'executable_sha256': digest, 'transport': 'daemon',
+                    **_tofudb_build_identity(path)}
         with self._lock:
             # Concurrent launch attempts share the first admitted identity.
             if self._admitted_native_artifact is None:
                 self._admitted_native_artifact = (path, digest)
+                self._native_engine_identity = identity
                 self._admitted_engine, engine = engine, None
             path = self._admitted_native_artifact[0]
         if engine is not None:
@@ -1361,6 +1397,9 @@ class StorageSupervisor:
         if snapshot['backend'] == 'tofudb':
             snapshot['search_projection_directory'] = search_projection_directory
             snapshot['native_fastpath'] = native_fastpath
+            engine_identity = self._native_engine_identity if alive else None
+            if engine_identity is not None:
+                snapshot['engine'] = dict(engine_identity)
         return snapshot
 
     def _defer_while_lease_held(self) -> None:
@@ -1883,6 +1922,9 @@ class StorageSupervisor:
                 'embedded transport serves strict durability only; '
                 'TOFU_DB_DURABILITY=normal requires the daemon transport')
         binary, library = _resolve_tofudb_embedded_engine()
+        with self._lock:
+            self._native_engine_identity = {
+                'transport': 'embedded', **_tofudb_build_identity(binary)}
         if self._project_root is not None:
             data_dir = self._project_root / 'data'
         else:

@@ -120,6 +120,31 @@ def test_listing_within_the_retained_size_is_imported_whole() -> None:
     assert len(_relay_bundle(listing)["offerings"]) == DISCOVERY_RETAINED_MODEL_COUNT
 
 
+def test_listing_is_the_chat_usable_supply_not_every_catalog_row() -> None:
+    """A partial/provider-declared listing decides the model list: free-tier,
+    embedding and decision rows never become chat offerings."""
+    listing = [
+        {'model_id': 'deepseek-v4.1-flash', 'capabilities': ['text'],
+         'declared_type': 'chat', 'api_faces': ['chat-completions'],
+         'included_in_plans': ['go', 'go-plus']},
+        {'model_id': 'beam-free', 'capabilities': ['text'],
+         'declared_type': 'chat', 'api_faces': ['chat-completions'],
+         'included_in_plans': []},
+        {'model_id': 'text-embedding-3-small', 'capabilities': [],
+         'declared_type': 'embedding', 'api_faces': ['embeddings'],
+         'included_in_plans': ['go']},
+        {'model_id': 'gemini-decision-1', 'capabilities': ['text'],
+         'declared_type': 'decision', 'api_faces': ['systemone'],
+         'included_in_plans': ['go']},
+    ]
+    bundle = _relay_bundle(listing)
+    assert {row['pending_model_id'] for row in bundle['offerings']} == {
+        'deepseek-v4.1-flash'}
+    assert {row['wire_model_id'] for row in bundle['deployments']} == {
+        'deepseek-v4.1-flash'}
+    assert all(row['enabled'] for row in bundle['offerings'])
+
+
 def test_provider_contract_accepts_a_fully_loaded_large_listing() -> None:
     """After "load all", a relay provider holds its whole listing; saving the
     card and probing every row must not be refused for its size."""

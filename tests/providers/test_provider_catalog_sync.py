@@ -10,8 +10,10 @@ keeps a configured provider current when the vendor ships a new model (the
 
 Owner-ratified semantics:
 
-  * Add-only: existing rows (enabled state, confirmed identities) are never
-    modified; nothing is ever deleted.
+  * Add-only for real supply: existing rows (enabled state, confirmed
+    identities, curated Offerings) are never modified or deleted. The one
+    exception is a pending row this worker created whose model the current
+    listing no longer declares as chat supply.
   * Idempotent: ids already served in ANY form (confirmed, pending, wire)
     are skipped; a second pass adds nothing.
   * No zombies: a synced model whose offering the user deletes moves to the
@@ -183,6 +185,74 @@ class TestCatalogSync:
         assert stats['added'][0]['models'] == ['model-b']
         _doc, access, _offerings, _dep = _access_rows(sandbox)
         assert access['enabled'] is False
+
+    def test_provider_declared_display_name_replaces_a_raw_id_only(self, sandbox):
+        cs.sweep_once(discover=lambda _url, _key: [{
+            'model_id': 'model-a', 'display_name': 'Model A',
+            'capabilities': ['text']}])
+        names = {row['model_id']: row['display_name']
+                 for row in _document(sandbox)['models']}
+        assert names['model-a'] == 'Model A'
+
+        def _rename(working):
+            next(row for row in working['models']
+                 if row['model_id'] == 'model-a')['display_name'] = 'Owner Name'
+            return working
+        sandbox['repository'].mutate(sandbox['boundary'], _rename)
+        cs.sweep_once(discover=lambda _url, _key: [{
+            'model_id': 'model-a', 'display_name': 'Provider Name',
+            'capabilities': ['text']}])
+        names = {row['model_id']: row['display_name']
+                 for row in _document(sandbox)['models']}
+        assert names['model-a'] == 'Owner Name'
+
+    def test_only_chat_face_paid_plan_rows_become_offerings(self, sandbox):
+        listing = [
+            {'model_id': 'chat-paid', 'capabilities': ['text'],
+             'declared_type': 'chat', 'api_faces': ['chat-completions'],
+             'included_in_plans': ['go', 'go-plus']},
+            {'model_id': 'free-chat', 'capabilities': ['text'],
+             'declared_type': 'chat', 'api_faces': ['chat-completions'],
+             'included_in_plans': []},
+            {'model_id': 'embedding', 'capabilities': [],
+             'declared_type': 'embedding', 'api_faces': ['embeddings'],
+             'included_in_plans': ['go']},
+            {'model_id': 'decision', 'capabilities': ['text'],
+             'declared_type': 'decision', 'api_faces': ['systemone'],
+             'included_in_plans': ['go']},
+        ]
+        stats = cs.sweep_once(discover=lambda _url, _key: listing)
+        assert stats['added'][0]['models'] == ['chat-paid']
+        _doc, _access, offerings, _dep = _access_rows(sandbox)
+        served = {row.get('pending_model_id') or row['model']['model_id']
+                  for row in offerings}
+        assert served == {'model-a', 'chat-paid'}
+
+    def test_ineligible_auto_added_row_is_withdrawn_on_next_listing(self, sandbox):
+        cs.sweep_once(discover=lambda _url, _key: _discover_rows('free-chat'))
+        assert len(_access_rows(sandbox)[2]) == 2
+
+        stats = cs.sweep_once(discover=lambda _url, _key: [{
+            'model_id': 'free-chat', 'capabilities': ['text'],
+            'declared_type': 'chat', 'api_faces': ['chat-completions'],
+            'included_in_plans': []}])
+        assert stats['withdrawn'] and stats['withdrawn'][0]['models'] == ['free-chat']
+        _doc, _access, offerings, deployments = _access_rows(sandbox)
+        assert [row.get('pending_model_id') for row in offerings] == [None]
+        assert {row['wire_model_id'] for row in deployments} == {'wire/model-a'}
+        state = json.loads(sandbox['state'].read_text())
+        assert not state['owners'][':1']['added'].get('provider-a-access')
+
+    def test_only_auto_added_pending_rows_are_withdrawn(self, sandbox):
+        # A confirmed identity is never removed even when a partial listing
+        # stops declaring the row eligible.
+        stats = cs.sweep_once(discover=lambda _url, _key: [{
+            'model_id': 'model-a', 'declared_type': 'embedding',
+            'api_faces': ['embeddings']}])
+        assert stats['added'] == []
+        _doc, _access, offerings, deployments = _access_rows(sandbox)
+        assert [row['model']['model_id'] for row in offerings] == ['model-a']
+        assert {row['wire_model_id'] for row in deployments} == {'wire/model-a'}
 
     def test_known_ids_in_any_form_never_duplicated(self, sandbox):
         # 'model-a' is confirmed, 'wire/model-a' is its wire id: both known.

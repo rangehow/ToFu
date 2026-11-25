@@ -52,12 +52,17 @@ let pending = false;
 
 function container(): HTMLElement | null { return document.getElementById('oauthPlanKeyCards'); }
 
-function connectedModels(key: string): number | null {
+/** Identified Models, the same projection as the provider card badge. A
+ * pending catalog row is not a usable model; counting it made this card show
+ * 37 while the provider card showed 27. */
+export function connectedModels(key: string): number | null {
   const routing = globals()._stgModelRouting;
   if (!routing?.providers.some(row => row.provider_id === key)) return null;
   const accesses = new Set(routing.provider_accesses.filter(row => row.provider_id === key)
     .map(row => row.provider_access_id));
-  return routing.offerings.filter(row => accesses.has(row.provider_access_id)).length;
+  return new Set(routing.offerings.filter(row => accesses.has(row.provider_access_id)
+      && row.identity_state === 'confirmed' && !!row.model)
+    .map(row => `${row.model!.creator_id}::${row.model!.model_id}`)).size;
 }
 
 function link(href: string | undefined, label: string): HTMLAnchorElement | null {

@@ -129,6 +129,36 @@ def test_maintained_prices_carry_the_documented_rates():
         assert (row['input'], row['output'], row['cacheReadMul']) == expected['pricing']
 
 
+def test_deepseek_v41_flash_is_visible_enabled_and_routable():
+    """The owner's actual OpenCode Go model resolves to its wire id and compiles."""
+    from lib.model_routing import (
+        NativeModelSelection, ProviderOfferingRef, RouteCandidateCompiler)
+
+    document = _opencode_document()
+    offering = next(
+        row for row in document['offerings']
+        if row.get('model') == {
+            'creator_id': 'deepseek', 'model_id': 'deepseek-v4.1-flash'})
+    deployment = next(
+        row for row in document['deployments']
+        if row['offering_id'] == offering['offering_id'])
+    model = next(
+        row for row in document['models']
+        if (row['creator_id'], row['model_id']) == (
+            'deepseek', 'deepseek-v4.1-flash'))
+
+    assert deployment['wire_model_id'] == 'deepseek-v4.1-flash'
+    assert offering['enabled'] is True
+    assert model['registration_state'] == 'ready'
+    assert not model.get('registration_issues')
+
+    candidates = RouteCandidateCompiler(document).compile(NativeModelSelection(
+        None, ProviderOfferingRef('opencode_go', offering['offering_id'])))
+    assert candidates, 'ready OpenCode Go DeepSeek offering did not compile'
+    assert candidates[0].deployment['wire_model_id'] == 'deepseek-v4.1-flash'
+    assert candidates[0].provider_id == 'opencode_go'
+
+
 def test_opencode_go_admits_every_model_as_ready(directory):
     document = _opencode_document()
     states = {(model['creator_id'], model['model_id']): model.get('registration_state')

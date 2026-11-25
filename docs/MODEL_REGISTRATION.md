@@ -2174,6 +2174,33 @@ in authenticated, account-scoped registration, not the generic probe path.
 Other providers retain positive recommendation behavior and revocation-history
 protection.
 
+### Chat supply in a provider catalogue
+
+A provider's OpenAI-compatible `/models` listing is a catalogue, not a chat
+roster. One listing can mix chat completions, embeddings, decision endpoints,
+and free-tier rows the vendor serves only inside its own client. `discovery`
+preserves the provider's declarations (`type`, the `api` face map and, for
+OpenCode Go, `go.monthly_usage`); `lib/model_info/catalog_supply.py` admits a
+row as chat supply only when the provider declares a chat face and, when plan
+usage is declared, a paid plan. Unknown face names fail open, so ordinary
+relays and local engines are unaffected.
+
+Discovery (probe/custom-provider creation) and the background catalog sync
+apply that filter. The automatic sync also withdraws a pending
+`csync-offering-` row it created earlier when the provider's current listing
+no longer declares it as chat supply; confirmed identities, curated Offerings
+and owner-created rows are never touched. An explicit
+`POST /providers/{id}/listed-models/import` imports only chat-usable rows. A
+provider-declared display name replaces a Model's raw-id placeholder (never an
+owner-chosen name). Problem: OpenCode Go's public catalogue listed 37 rows
+(27 paid chat models plus four free-tier, three decision and three embedding
+faces), so Tofu offered uncallable models and its 27/37 counts disagreed.
+Alternatives rejected: trusting every catalogue row, and pruning confirmed or
+owner rows to force agreement. Specifications:
+`tests/model_routing/test_catalog_supply.py`,
+`tests/providers/test_provider_catalog_sync.py` and
+`tests/model_routing/test_model_routing_discovered_provider.py`.
+
 ### Oversized listings
 
 Owner decision 2026-10-31. Problem: creating a provider from an authenticated

@@ -103,12 +103,26 @@ def test_codex_account_management_wire(monkeypatch):
     asyncio.run(exercise())
 
 
+def _authored_plan_listing(provider, *_args, **_kwargs):
+    """A key proof whose listing is the plan's own authored wire roster."""
+    from lib.provider.provider_template_recipes import load_provider_templates
+
+    template = next(row for row in load_provider_templates()
+                    if row['key'] == provider)
+    wires = sorted({str(wire) for recipe in template['offering_recipes']
+                    for wire in (recipe.get('request_ids') or [recipe['model_id']])})
+    return {'ok': True, 'model_count': len(wires), 'source': 'probe', 'url': '',
+            'models': [{'model_id': wire, 'capabilities': ['text']}
+                       for wire in wires]}
+
+
 def test_account_commit_preserves_other_subscriptions(monkeypatch):
     from lib.model_routing.repository import InMemoryModelRoutingRepository, OwnerBoundary
     from lib.oauth import plan_accounts
     from lib.oauth.accounts import SubscriptionAccounts
 
-    monkeypatch.setattr(plan_accounts, 'verify_plan_key', lambda *a, **k: {'ok': True})
+    monkeypatch.setattr(plan_accounts, 'verify_plan_key', _authored_plan_listing)
+    monkeypatch.setattr(plan_accounts, 'record_plan_catalog', lambda *a, **k: True)
     repo = InMemoryModelRoutingRepository()
     boundary = OwnerBoundary.create(52, 'accounts-fixture')
     service = SubscriptionAccounts(repo)
@@ -133,7 +147,8 @@ def test_plan_subscription_holds_many_key_accounts(monkeypatch):
 
     repo = InMemoryModelRoutingRepository()
     monkeypatch.setattr(oauth_accounts, 'ModelRoutingRepository', lambda: repo)
-    monkeypatch.setattr(plan_accounts, 'verify_plan_key', lambda *a, **k: {'ok': True})
+    monkeypatch.setattr(plan_accounts, 'verify_plan_key', _authored_plan_listing)
+    monkeypatch.setattr(plan_accounts, 'record_plan_catalog', lambda *a, **k: True)
     app = create_base_app(__name__, {'TESTING': True})
     register_http_error_handlers(app)
     app.register_blueprint(attach_v4_envelope(copy_blueprint_to_v4(api_v1_oauth_bp, name='oauth_plan_test_v4')))

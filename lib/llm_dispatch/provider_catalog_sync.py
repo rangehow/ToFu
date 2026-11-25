@@ -407,6 +407,38 @@ def _withdraw_ineligible_synced(repository, boundary: OwnerBoundary,
     return withdrawn
 
 
+def _withdraw_plan_offline_supply(repository, boundary: OwnerBoundary,
+                                  provider_id: str, model_ids: set[str]) -> list[str]:
+    """Withdraw a plan subscription's template rows its own listing omits.
+
+    A plan template is a cold-start baseline; the listing is the member
+    authority, so a template model the listing no longer declares stops being
+    routed supply. Same structural rule as :func:`_withdraw_ineligible_synced`:
+    only rows the template authored are candidates, ``csync-`` rows keep their
+    own withdrawal rule, and an Offering no recipe authors is owner supply.
+    """
+    if not model_ids:
+        return []
+    from lib.oauth.plan_accounts import reconcile_plan_supply
+
+    withdrawn: list[str] = []
+
+    def _mutate(working: dict):
+        found = reconcile_plan_supply(
+            working, provider_id,
+            [{'model_id': model_id} for model_id in sorted(model_ids)])
+        if not found:
+            return None
+        withdrawn.extend(found)
+        return working
+
+    repository.mutate(boundary, _mutate)
+    if withdrawn:
+        logger.info('[CatalogSync] withdrew %d unlisted plan model(s) on %s: %s',
+                    len(withdrawn), provider_id, sorted(set(withdrawn)))
+    return sorted(set(withdrawn))
+
+
 def _adopt_declared_display_names(repository, boundary: OwnerBoundary,
                                   access_id: str, models: list) -> int:
     """Give raw-id Models this access serves the provider's declared name.
@@ -475,6 +507,7 @@ def sweep_once(discover=None, *, boundary: OwnerBoundary | None = None,
         'unchanged': [],
         'added': [],
         'withdrawn': [],
+        'plan_withdrawn': [],
         'truncated': [],
         'authority_loaded': False,
     }
@@ -558,7 +591,10 @@ def sweep_once(discover=None, *, boundary: OwnerBoundary | None = None,
                         target['display_name'], len(models),
                         _MAX_CATALOG_MODELS)
             continue
-        from lib.model_info.catalog_supply import eligible_catalog_rows
+        from lib.model_info.catalog_supply import (
+            declares_chat_supply, eligible_catalog_rows)
+        from lib.oauth.subscriptions import plan_subscription
+        is_plan = plan_subscription(str(target['provider_id'] or '')) is not None
         listed = [row for row in models if isinstance(row, dict)]
         eligible = eligible_catalog_rows(listed)
         eligible_ids = {str(row['model_id']).strip() for row in eligible}
@@ -571,6 +607,11 @@ def sweep_once(discover=None, *, boundary: OwnerBoundary | None = None,
                 repository, boundary, access_id, ineligible_ids)
             adopted = _adopt_declared_display_names(
                 repository, boundary, access_id, eligible)
+            plan_withdrawn = (
+                _withdraw_plan_offline_supply(
+                    repository, boundary, str(target['provider_id'] or ''),
+                    eligible_ids)
+                if is_plan else [])
         except ModelRoutingError as e:
             logger.error('[CatalogSync] supply reconcile failed for %s: %s',
                          access_id, e, exc_info=True)
@@ -589,11 +630,21 @@ def sweep_once(discover=None, *, boundary: OwnerBoundary | None = None,
             if not state['added'][access_id]:
                 state['added'].pop(access_id, None)
             _save_state(boundary, state)
-        if withdrawn or adopted:
+        if plan_withdrawn:
+            stats['plan_withdrawn'].append({
+                'access_id': access_id,
+                'provider_id': target['provider_id'],
+                'models': plan_withdrawn,
+            })
+        if withdrawn or adopted or plan_withdrawn:
             authority = repository.get(boundary)
             document = authority.document
             revision = authority.revision
-        models = eligible
+        # A plan's listing may name video, image, audio, decision or free-tier
+        # rows without declaring them; only a row that declares chat supply
+        # may join the roster from the listing alone.
+        models = ([row for row in eligible if declares_chat_supply(row)]
+                  if is_plan else eligible)
         known = _known_model_ids(document, access_id)
         dismissed = set(state['dismissed'].get(access_id) or [])
         new_models = [

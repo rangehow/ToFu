@@ -1,0 +1,122 @@
+before: 2026-11-24 12:00:00 → 2026-11-24 23:59:59
+after:  2026-11-25 00:00:00 → 2026-11-25 22:00:00
+
+conversation.turn_initial
+  samples                      43 →             43   Δ              0   +0.0%
+  input_tokens          5,123,839 →      5,196,479   Δ        +72,640   +1.4%
+  cached_tokens         3,692,241 →      3,033,024   Δ       -659,217   -17.9%
+  output_tokens           121,213 →         77,070   Δ        -44,143   -36.4%
+  cost_usd                 1.3411 →         0.8586   Δ        -0.4825   -36.0%
+  p50_ms                 17,265.0 →       11,287.0   Δ       -5,978.0   -34.6%
+  p95_ms                143,422.0 →       89,785.0   Δ      -53,637.0   -37.4%
+  cache_hit_ratio          72.06% →         58.37%   Δ      -13.69 pp   -19.0%
+
+agent.tool_round
+  samples                   1,044 →          2,337   Δ         +1,293   +123.9%
+  input_tokens        339,301,965 →    598,080,514   Δ   +258,778,549   +76.3%
+  cached_tokens       327,536,415 →    587,323,908   Δ   +259,787,493   +79.3%
+  output_tokens         2,110,588 →      1,544,828   Δ       -565,760   -26.8%
+  cost_usd                25.5697 →         5.0921   Δ       -20.4776   -80.1%
+  p50_ms                 18,042.0 →       10,999.0   Δ       -7,043.0   -39.0%
+  p95_ms                 89,824.0 →       29,114.0   Δ      -60,710.0   -67.6%
+  cache_hit_ratio          96.53% →         98.20%   Δ       +1.67 pp   +1.7%
+
+agent.continuation_round
+  samples                      14 →              2   Δ            -12   -85.7%
+  input_tokens          3,952,885 →        376,774   Δ     -3,576,111   -90.5%
+  cached_tokens         3,375,808 →        343,744   Δ     -3,032,064   -89.8%
+  output_tokens           174,890 →         32,768   Δ       -142,122   -81.3%
+  cost_usd                 0.9515 →         0.1231   Δ        -0.8284   -87.1%
+  p50_ms                138,139.0 →      148,684.0   Δ      +10,545.0   +7.6%
+  p95_ms                173,684.0 →      150,337.0   Δ      -23,347.0   -13.4%
+  cache_hit_ratio          85.40% →         91.23%   Δ       +5.83 pp   +6.8%
+
+translation
+  samples                       8 →          1,119   Δ         +1,111   +13887.5%
+  input_tokens     unavailable (unavailable: no evidence on both sides)
+  cached_tokens    unavailable (unavailable: no evidence on both sides)
+  output_tokens    unavailable (unavailable: no evidence on base)
+  cost_usd         unavailable (unavailable: no evidence on both sides)
+  p50_ms                  2,098.5 →        1,711.9   Δ         -386.6   -18.4%
+  p95_ms                  2,987.2 →       20,587.4   Δ      +17,600.2   +589.2%
+  cache_hit_ratio  unavailable (unavailable: no evidence on both sides)
+
+title_generation
+  samples                       0 →              0   Δ              0   n/a
+  input_tokens     unavailable (unavailable: no evidence on both sides)
+  cached_tokens    unavailable (unavailable: no evidence on both sides)
+  output_tokens    unavailable (unavailable: no evidence on both sides)
+  cost_usd         unavailable (unavailable: no evidence on both sides)
+  p50_ms           unavailable (unavailable: no evidence on both sides)
+  p95_ms           unavailable (unavailable: no evidence on both sides)
+  cache_hit_ratio  unavailable (unavailable: no evidence on both sides)
+
+compaction
+  samples                       0 →              0   Δ              0   n/a
+  input_tokens     unavailable (unavailable: no evidence on both sides)
+  cached_tokens    unavailable (unavailable: no evidence on both sides)
+  output_tokens    unavailable (unavailable: no evidence on both sides)
+  cost_usd         unavailable (unavailable: no evidence on both sides)
+  p50_ms           unavailable (unavailable: no evidence on both sides)
+  p95_ms           unavailable (unavailable: no evidence on both sides)
+  cache_hit_ratio  unavailable (unavailable: no evidence on both sides)
+
+daily_report
+  samples                       0 →              5   Δ             +5   n/a
+  input_tokens     unavailable (unavailable: no evidence on both sides)
+  cached_tokens    unavailable (unavailable: no evidence on both sides)
+  output_tokens    unavailable (unavailable: no evidence on both sides)
+  cost_usd         unavailable (unavailable: no evidence on both sides)
+  p50_ms           unavailable (unavailable: no evidence on both sides)
+  p95_ms           unavailable (unavailable: no evidence on both sides)
+  cache_hit_ratio  unavailable (unavailable: no evidence on both sides)
+
+by model (Turn rounds)
+deepseek-v4.1-flash
+  samples          unavailable (unavailable: no evidence on base)
+  input_tokens     unavailable (unavailable: no evidence on base)
+  cached_tokens    unavailable (unavailable: no evidence on base)
+  output_tokens    unavailable (unavailable: no evidence on base)
+  cost_usd         unavailable (unavailable: no evidence on base)
+  p50_ms           unavailable (unavailable: no evidence on base)
+  p95_ms           unavailable (unavailable: no evidence on base)
+  cache_hit_ratio  unavailable (unavailable: no evidence on base)
+
+deepseek-v4.1-flash-1017
+  samples          unavailable (unavailable: no evidence on base)
+  input_tokens     unavailable (unavailable: no evidence on base)
+  cached_tokens    unavailable (unavailable: no evidence on base)
+  output_tokens    unavailable (unavailable: no evidence on base)
+  cost_usd         unavailable (unavailable: no evidence on base)
+  p50_ms           unavailable (unavailable: no evidence on base)
+  p95_ms           unavailable (unavailable: no evidence on base)
+  cache_hit_ratio  unavailable (unavailable: no evidence on base)
+
+hy4
+  samples                     892 →             46   Δ           -846   -94.8%
+  input_tokens        295,068,216 →      7,691,983   Δ   -287,376,233   -97.4%
+  cached_tokens       287,218,048 →      6,816,000   Δ   -280,402,048   -97.6%
+  output_tokens         2,099,725 →        161,281   Δ     -1,938,444   -92.3%
+  cost_usd                23.6333 →         1.4099   Δ       -22.2234   -94.0%
+  p50_ms                 19,644.0 →       16,279.0   Δ       -3,365.0   -17.1%
+  p95_ms                103,957.0 →      150,337.0   Δ      +46,380.0   +44.6%
+  cache_hit_ratio          97.34% →         88.61%   Δ       -8.73 pp   -9.0%
+
+qwen4-max
+  samples                     209 →              2   Δ           -207   -99.0%
+  input_tokens         53,310,473 →        962,554   Δ    -52,347,919   -98.2%
+  cached_tokens        47,386,416 →        480,644   Δ    -46,905,772   -99.0%
+  output_tokens           306,966 →            605   Δ       -306,361   -99.8%
+  cost_usd                 4.2290 →         0.2815   Δ        -3.9475   -93.3%
+  p50_ms                 14,545.0 →       10,035.0   Δ       -4,510.0   -31.0%
+  p95_ms                 63,745.0 →       48,556.0   Δ      -15,189.0   -23.8%
+  cache_hit_ratio          88.89% →         49.93%   Δ      -38.96 pp   -43.8%
+
+quality gate (change in success and retry rates)
+  chat         success  90.9% →  76.5%   Δ -14.4 pp
+  coordinator  success  52.2% →  87.0%   Δ +34.8 pp
+  worker       success 100.0% →  88.9%   Δ -11.1 pp
+  agent.continuation_round       retry_ratio 7.14% → 0.00% (-7.14 pp); zero_output_ratio 0.00% → 0.00% (+0.00 pp)
+  agent.tool_round               retry_ratio 0.38% → 0.13% (-0.25 pp); zero_output_ratio 0.00% → 0.00% (+0.00 pp)
+  conversation.turn_initial      retry_ratio 2.33% → 2.33% (+0.00 pp); zero_output_ratio 0.00% → 0.00% (+0.00 pp)
+

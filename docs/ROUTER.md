@@ -1869,7 +1869,8 @@ overdue where he follows progress.
   preferences he stated or confirmed. Only `active` entries are injected;
   entries inherited from the legacy open-mode store stay inactive until he
   confirms them ([context engineering](modules/context_engineering.md)).
-  Report language follows his `ui_language` setting, not a My Context entry.
+  Report language follows his `ui_language` setting (the UI's `uiLang`), not a
+  My Context entry.
 - His own Turns and answered questions remain the canonical wording.
 
 A model's summary of a decision is never the record: it cites the
@@ -1921,6 +1922,27 @@ work.
   only what cannot wait.
 - Every message: conclusion first, numbers, verified and unverified marked,
   and the exact action needed from him. Related decisions go in one card.
+
+**Digest message.** `assemble_digest` writes its own copy in the owner's UI
+language: the `uiLang` recorded on the owner's most recently updated
+conversation — the same value every UI turn carries — defaulting to the UI
+manifest's default. Fault-kind titles come from the shipped UI catalogs
+(`err.k.<kind>.title`), so the producer key and the kind enum never reach the
+owner. Each section names concrete subjects: counts, projects, conversation
+ids, and first-seen or due times. Embedded owner- and agent-authored text
+(question text, titles, commits, messages) stays verbatim. An empty digest is
+not sent; there is no filler for a quiet day.
+
+**Problem:** the digest's copy was hardcoded English, and its fault section
+printed the producer key (`turn`), the kind enum (`worker_lost`), one raw
+English detail cut at 120 characters, and only a conversation count, so the
+owner could not tell which work stalled. **Decision:** the seven-language
+catalog above plus the durable `uiLang` record, and fault lines grouped by
+the interface's own kind title with every affected role and conversation id.
+**Alternatives rejected:** translating the assembled text through a model
+request (the digest must stay zero-model, and translation can mangle ids and
+project names); translating only the header (mixed-language output); printing
+raw fields (unreadable).
 
 **Owner preferences** are settings he chooses (principle 5): digest times,
 quiet hours and push channels (the enabled command chats). Until he chooses:

@@ -4027,7 +4027,7 @@
     "settings.oauthPreparing": "106066630f3909dd",
     "settings.oauthProviderCatpaw": "b178532e00ec2ed2",
     "settings.oauthProviderClaude": "fa25f3e56a1c08a3",
-    "settings.oauthProviderCodex": "7193bdbc5739b579",
+    "settings.oauthProviderCodex": "1bb224edbfee98a0",
     "settings.oauthProviderKimi": "b9931d372e89fba2",
     "settings.oauthKimiDesc": "16c1f6eaecb327f4",
     "settings.oauthKimiDeviceHint": "04263df19021539c",
@@ -6987,6 +6987,7 @@
     "settings.subscriptionUsageNote": "ac098d7b48c37854",
     "settings.subscriptionUsageChart": "0cc41c16c920c78e",
     "settings.subscriptionUsageDay": "1e584799a93a2b73",
-    "settings.subscriptionUsageTile": "24870629d5327549"
+    "settings.subscriptionUsageTile": "24870629d5327549",
+    "providerIdentity.bailianTokenPlan": "3140819a50dcb358"
   }
 }

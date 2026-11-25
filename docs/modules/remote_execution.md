@@ -343,6 +343,17 @@ unconditional fallback. Specs: `tests/desktop/test_desktop_egress.py`
 (reason codes), `tests/oauth/test_oauth_codex_device_flow.py` (propagation),
 `tests/frontend/test_settings_oauth_lifecycle_browser.py` (panel behavior).
 
+**Settings status surface.** `egress_status(host)` is page-load-safe: it reads
+the cached verdict and never probes inline. A missing verdict fires one
+single-flight background probe, and so does a cached failure — a transient
+outage is therefore revalidated by the next status read instead of staying
+unavailable until unrelated subscription traffic happens. The probe cadence is
+still owned by the shared `RouteManager` circuits, so this adds no retry loop or
+interval. Server-route diagnostics are keyed by the route manager's origin
+(`scheme://host:effective-port`), not the bare host, so a working proxy route
+is named as a proxy rather than defaulting to direct. Specs:
+`tests/desktop/test_oauth_egress_status.py`.
+
 The authenticated owner is captured at each HTTP/task boundary and propagated
 through dispatch, preflight, OAuth callback/device workers, token refresh, and
 provider probes. No transport layer guesses a personal owner: an ownerless

@@ -233,7 +233,8 @@ def _assemble_tool_list(cfg, project_path, project_enabled, task_id,
                          image_gen_enabled=False,
                          human_guidance_enabled=False, scheduler_enabled=False,
                          messages=None, conv_id='', no_saved_conversation=False,
-                         completion_delivery=True):
+                         completion_delivery=True, coordinator_scope=None,
+                         coordinator_scope_known=False):
     """Build the tool_list based on enabled features.
 
     Returns ``(tool_list, has_real_tools)`` where ``tool_list`` may be ``None``
@@ -407,6 +408,8 @@ def _assemble_tool_list(cfg, project_path, project_enabled, task_id,
         conv_id='' if cfg.get('_storageFreeRuntime') else conv_id,
         no_saved_conversation=no_saved_conversation,
         completion_delivery=completion_delivery,
+        coordinator_scope=coordinator_scope,
+        coordinator_scope_known=coordinator_scope_known,
         owner_user_id=int(
             cfg.get('userId') or cfg.get('_turnOwnerUserId') or 0),
     )

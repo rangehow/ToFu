@@ -38,8 +38,9 @@ from ._registry import (
 
 # ── Worker-facing verbs, routed to the process that owns extension polls ──
 from ._owner import (
-    get_connected_clients, is_extension_connected, client_owner_user_id,
-    get_credit_hub_quota, wait_for_connected_clients, send_browser_command,
+    get_connected_clients, has_retained_client, is_extension_connected,
+    client_owner_user_id, get_credit_hub_quota, wait_for_connected_clients,
+    send_browser_command,
 )
 
 # ── Command dispatch & resolution (SYNC + ASYNC) ──
@@ -54,7 +55,7 @@ from ._limits import (
 )
 
 __all__ = [
-    'mark_poll', 'get_connected_clients', 'send_browser_command',
+    'mark_poll', 'get_connected_clients', 'has_retained_client', 'send_browser_command',
     'get_pending_commands', 'wait_for_commands', 'wait_for_commands_async',
     'resolve_command', 'resolve_batch', 'is_extension_connected',
     'mark_locked_out', 'get_locked_out_clients',

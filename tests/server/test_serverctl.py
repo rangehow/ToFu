@@ -1879,6 +1879,36 @@ def test_login_url_open_mode_never_reads_token(monkeypatch, capsys):
     assert captured.err == ''
 
 
+def test_login_url_open_mode_remote_names_loopback_boundary(
+        monkeypatch, capsys):
+    monkeypatch.setattr(serverctl, '_resolved_auth_mode', lambda: 'open')
+    monkeypatch.setattr(
+        serverctl, '_read_first_run_token',
+        lambda: (_ for _ in ()).throw(FileNotFoundError()))
+    args = SimpleNamespace(base_url='http://192.0.2.10:15000')
+
+    assert serverctl.cmd_login_url(args) == 1
+    captured = capsys.readouterr()
+    assert 'not a loopback origin' in captured.err
+    assert 'TOFU_OPEN_MODE_ALLOW_REMOTE=1' in captured.err
+    assert captured.out == ''
+
+
+def test_login_url_open_mode_remote_presents_a_token_when_available(
+        tmp_path, monkeypatch, capsys):
+    token_path = tmp_path / '.first_run_token'
+    monkeypatch.setattr(serverctl, '_resolved_auth_mode', lambda: 'open')
+    monkeypatch.setattr(
+        serverctl, '_read_first_run_token', lambda: ('tofu_admin_remote', token_path))
+    args = SimpleNamespace(base_url='http://192.0.2.10:15000')
+
+    assert serverctl.cmd_login_url(args) == 0
+    captured = capsys.readouterr()
+    assert 'Open once: http://192.0.2.10:15000/?token=tofu_admin_remote' \
+        in captured.out
+    assert 'not a loopback origin' in captured.err
+
+
 def test_login_url_private_mode_is_explicit_and_copyable(
         tmp_path, monkeypatch, capsys):
     token_path = tmp_path / '.first_run_token'

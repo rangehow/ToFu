@@ -237,6 +237,22 @@ def _read_first_run_token() -> tuple[str, Path]:
     return token, path
 
 
+def _origin_is_loopback(base_url: str) -> bool:
+    """Whether this origin's host is a loopback peer (open-mode grant)."""
+    import ipaddress
+    host = (urllib.parse.urlsplit(base_url).hostname or '').strip()
+    if host in ('localhost', '<local>'):
+        return True
+    try:
+        address = ipaddress.ip_address(host.split('%', 1)[0])
+    except ValueError:
+        return False
+    if address.is_loopback:
+        return True
+    mapped = getattr(address, 'ipv4_mapped', None)
+    return bool(mapped and mapped.is_loopback)
+
+
 def cmd_login_url(args: argparse.Namespace) -> int:
     """Print a copyable browser URL only after an explicit operator request."""
     try:
@@ -246,17 +262,29 @@ def cmd_login_url(args: argparse.Namespace) -> int:
         print(f'Could not resolve login URL: {exc}', file=sys.stderr)
         return 1
 
-    if mode == 'open':
+    if mode == 'open' and _origin_is_loopback(base_url):
         print('Auth mode is open; no login token is required.')
         print(f'Open: {base_url}')
         return 0
+
+    open_remote = mode == 'open'
+    if open_remote:
+        # Open mode synthesizes the admin context only for loopback peers
+        # (routes/api_v1/auth.py). Saying "no token is required" here sent
+        # remote users to a 401 page, so name the actual boundary.
+        print(f'Auth mode is open, but {base_url} is not a loopback origin; '
+              'open-mode remote peers are refused by default.', file=sys.stderr)
 
     try:
         token, path = _read_first_run_token()
     except FileNotFoundError:
         print('No recoverable first-run token exists.', file=sys.stderr)
-        print('Use an existing API key, or create a new key from an already '
-              'authenticated Settings session.', file=sys.stderr)
+        if open_remote:
+            print('Open a loopback or forwarded URL, switch to private mode, '
+                  'or opt in with TOFU_OPEN_MODE_ALLOW_REMOTE=1.', file=sys.stderr)
+        else:
+            print('Use an existing API key, or create a new key from an already '
+                  'authenticated Settings session.', file=sys.stderr)
         return 1
     except (OSError, PermissionError, RuntimeError, ValueError) as exc:
         print(f'Could not read first-run token: {exc}', file=sys.stderr)

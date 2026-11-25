@@ -815,6 +815,25 @@ training-permission setting. All 27 roster models now have official Model
 facts; Qwen4-Max, Muse Spark 1.2, MiniMax M3.1 Flash, Hy3 and Hy4 Preview were
 registered on 2026-11-24, so every plan Deployment admits as `ready`.
 
+**Subscription value comparison.** Settings → 订阅登录 leads with a
+subscription-level ranking. Effective unit cost = monthly price (per connected
+account) ÷ tokens actually used in the local record over the plan's 30-day
+billing period; the dollar amount stays the existing public-API-price
+equivalent, never provider billing. Quota utilization is the provider's own
+meter for the tightest account in its longest window. Prices live in
+`lib/oauth/subscription_pricing.py`, which admits only an unambiguous official
+list price (Bailian Pro ¥200/month). A plan that publishes several tiers
+(OpenCode Go, Tencent) is `ambiguous`; a plan with no published price is
+`unknown`; a published price with no connected account is
+`account_not_connected`. Those rows stay visible with the missing input named
+and never enter the ranking. CNY prices use the shared display exchange rate
+(`lib.pricing`) and the rate travels with the projection; a missing rate is
+explicit rather than guessed. Multi-account subscriptions sum their local
+usage and use the tightest account's quota; the per-account rows remain under
+a disclosure. Specs: `tests/oauth/test_subscription_pricing.py`,
+`frontend/src/features/settings/subscription-usage.test.ts` and
+`tests/frontend/test_settings_subscription_directory_browser.py`.
+
 OpenCode publishes each Go plan's own meters at
 `GET https://opencode.ai/inference/go/v1/usage` with the plan's API key as a
 `Bearer` credential: `rolling` (5-hour), `weekly` and `monthly` each state

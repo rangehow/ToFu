@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { OAuthUsageSummary } from '../../api/oauth-usage.generated';
-import { subscriptionUsage } from './subscription-usage';
+import { aggregateQuota, periodTokenCount, subscriptionUsage } from './subscription-usage';
 
 const { request, session } = vi.hoisted(() => ({
   request: vi.fn(),
@@ -26,11 +26,20 @@ function login(costUsd: number, requests = 3, priced = requests) {
   };
 }
 
+const tier = (name: string, amount: number, currency: 'USD' | 'CNY', amountUsd: number) => ({
+  name, amount, currency, period: 'month' as const, unit: 'plan' as const, amountUsd,
+  sourceUrl: 'https://prices.example.test', checkedAt: '2026-11-25',
+});
+
 function summary(): OAuthUsageSummary {
+  const old = new Date(Date.now() - 40 * 86_400_000).toISOString().slice(0, 10);
+  const bailian = login(4.5, 1);
+  bailian.days[old] = {requests: 1, tokens: 999_999, costUsd: 9};
   return {
     source: 'local_record',
     providers: { claude: login(12.34), codex: login(56.78), kimi: login(0, 3, 0) },
-    plans: { 'glm-coding-plan': login(4.5, 1) },
+    plans: { 'glm-coding-plan': login(4.5, 1), bailian_coding_plan: bailian,
+      opencode_go: login(39.12, 2) },
     planQuotas: {
       'glm-coding-plan': {
         source: 'provider_api', status: 'ok', captured_at: 1,
@@ -39,6 +48,32 @@ function summary(): OAuthUsageSummary {
           {name: 'weekly', used_percent: 100, remaining_percent: 0},
           {name: 'monthly', used_percent: 50, remaining_percent: 50},
         ],
+      },
+      opencode_go: {
+        source: 'provider_api', status: 'ok', captured_at: 1,
+        accounts: {
+          a: {source: 'provider_api', status: 'ok', captured_at: 1,
+            windows: [{name: 'monthly', used_percent: 40, remaining_percent: 60},
+              {name: 'weekly', used_percent: 90, remaining_percent: 10}]},
+          b: {source: 'provider_api', status: 'ok', captured_at: 2,
+            windows: [{name: 'monthly', used_percent: 75, remaining_percent: 25}]},
+        },
+      },
+    },
+    subscriptionPricing: {
+      exchangeRate: {usdToCny: 7, source: 'api', updatedAt: 1},
+      providers: {
+        claude: {status: 'known', tiers: [tier('Pro', 20, 'USD', 20)],
+          selected: tier('Pro', 20, 'USD', 20), accountCount: 1, monthlyPriceUsd: 20},
+        bailian_coding_plan: {status: 'known',
+          tiers: [tier('Pro', 200, 'CNY', 28.571429)],
+          selected: tier('Pro', 200, 'CNY', 28.571429), accountCount: 1,
+          monthlyPriceUsd: 28.571429},
+        opencode_go: {status: 'ambiguous',
+          tiers: [tier('Go', 10, 'USD', 10), tier('Go Plus', 40, 'USD', 40)],
+          missing: 'tier_unknown', accountCount: 2},
+        'glm-coding-plan': {status: 'unknown', tiers: [], missing: 'not_published',
+          accountCount: 1},
       },
     },
     window: { fromMs: Date.UTC(2026, 10, 1), toMs: Date.UTC(2026, 10, 24) },
@@ -53,10 +88,36 @@ function tile(controls: string): HTMLButtonElement {
   return button;
 }
 
-function card(id: string, planKey?: string): HTMLElement {
+function card(id: string, planKey?: string, name = id): HTMLElement {
   const section = document.createElement('section');
   section.id = id;
   if (planKey) section.dataset.planKey = planKey;
+  section.dataset.subscriptionBrand = 'qwen';
+  const heading = document.createElement('h3');
+  heading.className = 'oauth-provider-name';
+  heading.textContent = name;
+  section.append(heading);
+  return section;
+}
+
+function valueHost(): HTMLElement {
+  const section = document.createElement('section');
+  section.id = 'oauthSubscriptionValue';
+  const ranked = document.createElement('ol');
+  ranked.id = 'oauthSubscriptionValueRanked';
+  const zero = document.createElement('div');
+  zero.id = 'oauthSubscriptionValueZero';
+  const zeroList = document.createElement('ul');
+  zeroList.id = 'oauthSubscriptionValueZeroList';
+  zero.append(zeroList);
+  const unranked = document.createElement('div');
+  unranked.id = 'oauthSubscriptionValueUnranked';
+  const unrankedList = document.createElement('ul');
+  unrankedList.id = 'oauthSubscriptionValueUnrankedList';
+  unranked.append(unrankedList);
+  const rate = document.createElement('p');
+  rate.id = 'oauthSubscriptionValueRate';
+  section.append(ranked, zero, unranked, rate);
   return section;
 }
 
@@ -68,12 +129,17 @@ beforeEach(() => {
                 tile('oauthDetailAntigravity'));
   const planTiles = document.createElement('div');
   planTiles.id = 'oauthPlanTiles';
-  planTiles.append(tile('oauthPlanDetail-glm-coding-plan'));
+  planTiles.append(tile('oauthPlanDetail-glm-coding-plan'),
+    tile('oauthPlanDetail-bailian_coding_plan'), tile('oauthPlanDetail-opencode_go'));
   const planCards = document.createElement('div');
   planCards.id = 'oauthPlanKeyCards';
-  planCards.append(card('oauthPlanDetail-glm-coding-plan', 'glm-coding-plan'));
-  document.body.replaceChildren(signIn, planTiles, planCards,
-                                card('oauthClaudeCard'), card('oauthCodexCard'), card('oauthKimiCard'));
+  planCards.append(card('oauthPlanDetail-glm-coding-plan', 'glm-coding-plan', 'GLM Coding Plan'),
+    card('oauthPlanDetail-bailian_coding_plan', 'bailian_coding_plan', 'Bailian Coding Plan'),
+    card('oauthPlanDetail-opencode_go', 'opencode_go', 'OpenCode Go'));
+  document.body.replaceChildren(valueHost(), signIn, planTiles, planCards,
+                                card('oauthClaudeCard', undefined, 'Claude'),
+                                card('oauthCodexCard', undefined, 'Codex subscription'),
+                                card('oauthKimiCard', undefined, 'Kimi Code'));
   request.mockReset().mockImplementation(async (path: string) => {
     if (path === USAGE_PATH) return summary();
     throw new Error(`unexpected path ${path}`);
@@ -89,7 +155,7 @@ describe('subscription usage projection', () => {
   it('paints a tile summary and a detail block per login', async () => {
     await subscriptionUsage.refresh();
     const tiles = document.querySelectorAll('.oauth-subscription-usage');
-    expect(tiles.length).toBe(4); // claude, codex, kimi, one plan; antigravity has no record
+    expect(tiles.length).toBe(6); // three OAuth logins and three plans; antigravity has no record
     for (const line of tiles) expect(line.textContent).toContain('$');
     for (const id of ['oauthClaudeCard', 'oauthCodexCard', 'oauthKimiCard', 'oauthPlanDetail-glm-coding-plan']) {
       const block = document.querySelector(`#${id} > .oauth-usage`);
@@ -156,8 +222,67 @@ describe('subscription usage projection', () => {
   it('retires its presentation when the panel read session aborts', async () => {
     await subscriptionUsage.refresh();
     expect(document.querySelector('.oauth-usage')).not.toBeNull();
+    expect(document.getElementById('oauthSubscriptionValue')!.hidden).toBe(false);
     session.scope.abort();
     expect(document.querySelector('.oauth-usage')).toBeNull();
     expect(document.querySelector('.oauth-subscription-usage')).toBeNull();
+    expect(document.querySelectorAll('#oauthSubscriptionValueRanked .oauth-value-row').length).toBe(0);
+    expect(document.getElementById('oauthSubscriptionValue')!.hidden).toBe(true);
+  });
+
+  it('ranks priced subscriptions by effective unit cost', async () => {
+    await subscriptionUsage.refresh();
+    const rows = [...document.querySelectorAll<HTMLElement>('#oauthSubscriptionValueRanked .oauth-value-row')];
+    expect(rows.map(row => row.dataset.provider)).toEqual(['claude', 'bailian_coding_plan']);
+    expect(rows[0].querySelector('.oauth-value-rank')!.textContent).toBe('1');
+    expect(rows[0].querySelector('.oauth-value-number')!.textContent).toContain('"cost":"$16.20"');
+    expect(rows[1].querySelector('.oauth-value-number')!.textContent).toContain('"cost":"$23.14"');
+    // The 40-day-old record is outside the monthly window and never buys a better unit cost.
+    expect(rows[1].textContent).toContain('settings.subscriptionValueTokensLabel');
+    expect(rows[0].textContent).toContain('settings.subscriptionValueWhyFirst');
+    expect(rows[1].textContent).toContain('settings.subscriptionValueWhyHigher');
+    expect(document.getElementById('oauthSubscriptionValue')!.hidden).toBe(false);
+  });
+
+  it('never ranks a subscription whose price is not verifiable', async () => {
+    await subscriptionUsage.refresh();
+    const ranked = [...document.querySelectorAll<HTMLElement>('#oauthSubscriptionValueRanked .oauth-value-row')]
+      .map(row => row.dataset.provider);
+    expect(ranked).not.toContain('opencode_go');
+    expect(ranked).not.toContain('glm-coding-plan');
+    const unranked = [...document.querySelectorAll<HTMLElement>(
+      '#oauthSubscriptionValueUnrankedList .oauth-value-row')];
+    expect(unranked.map(row => row.dataset.provider))
+      .toEqual(expect.arrayContaining(['glm-coding-plan', 'opencode_go']));
+    const opencode = unranked.find(row => row.dataset.provider === 'opencode_go')!;
+    expect(opencode.querySelector('.oauth-value-unknown')!.textContent).toBe('settings.subscriptionValueUnknown');
+    expect(opencode.textContent).toContain('settings.subscriptionValueMissingTier');
+    expect(opencode.textContent).toContain('settings.subscriptionValueTiers');
+    // Each official tier's own unit cost is shown, without choosing one.
+    expect(opencode.textContent).toContain('settings.subscriptionValueTierCost');
+    expect(opencode.textContent).toContain('"cost":"$16.20"');
+    expect(opencode.textContent).toContain('"cost":"$64.80"');
+    expect(document.getElementById('oauthSubscriptionValueUnranked')!.hidden).toBe(false);
+  });
+
+  it('aggregates a plan quota from its accounts and keeps only the monthly window', () => {
+    expect(aggregateQuota(summary().planQuotas!.opencode_go)).toEqual({
+      used: 75, window: 'monthly', capturedAt: 2,
+    });
+    expect(aggregateQuota({source: 'provider_api', status: 'unavailable', reason: 'entitlement'})).toBeNull();
+  });
+
+  it('counts only tokens inside the monthly billing window', () => {
+    const today = new Date();
+    const recent = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(),
+      today.getUTCDate() - 29)).toISOString().slice(0, 10);
+    const old = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(),
+      today.getUTCDate() - 30)).toISOString().slice(0, 10);
+    const record = login(1, 2);
+    record.days = {
+      [recent]: {requests: 1, tokens: 120, costUsd: 1},
+      [old]: {requests: 1, tokens: 999, costUsd: 1},
+    };
+    expect(periodTokenCount(record, Date.now())).toBe(120);
   });
 });

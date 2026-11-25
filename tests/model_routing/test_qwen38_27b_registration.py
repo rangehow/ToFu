@@ -33,7 +33,7 @@ def test_official_template_registers_complete_first_party_facts():
     from lib.model_routing.registration import registration_missing_fields
 
     model = _official_model()
-    assert model['display_name'] == 'Qwen3.8-27B'
+    assert model['display_name'] == 'Qwen 3.8 27B'
     assert model['release_date'] == '2026-08-17'
     assert model['context_window'] == 1_000_000
     assert {'text', 'vision', 'video', 'thinking'} <= set(model['capabilities'])

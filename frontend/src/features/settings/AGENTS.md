@@ -49,11 +49,14 @@
   `codex-shared-login.ts` captures separate commit and presentation callbacks.
   Device observation is per provider; a card retires only its own.
 - `subscription-usage.ts` owns the local usage record presentation: one
-  `/api/v4/oauth/usage` read per opening paints tile summaries and per-login
-  detail blocks (public-price equivalent, 14-day chart). It reads only the
-  projection, never credentials; container observers re-paint retained
-  summaries when the directory or plan presenters rebuild their lists.
-  Start with `subscription-usage.test.ts`, then
+  `/api/v4/oauth/usage` read per opening paints the subscription-level value
+  ranking, tile summaries and per-login detail blocks (public-price equivalent,
+  14-day chart). Effective unit cost = monthly price (per connected account) ÷
+  last-30-day local tokens; only a known, unambiguous published price ranks,
+  and every missing or ambiguous field stays visible as `Unknown` with what is
+  needed. It reads only the projection, never credentials; container observers
+  re-paint retained summaries when the directory or plan presenters rebuild
+  their lists. Start with `subscription-usage.test.ts`, then
   `tests/frontend/test_settings_subscription_directory_browser.py`.
 - `subscription-navigation.ts` owns the unified subscription directory, focus
   and selection. It merges static OAuth/local detail cards and directory-driven
@@ -67,9 +70,12 @@
   subscription: Codex uses the existing browser/device flow; every plan key uses
   Add account → verified key → independent credential. `oauth-account-view.ts`
   owns the shared rows, alias/default/remove commands, per-account quota meters
-  and key replacement form. `subscription-plans.ts` owns the directory read and
-  plan detail cards, mounts accounts lazily, and never stages a second Provider
-  for a second key. Start with
+  and key replacement form. Account rows sit under a disclosure whose summary
+  carries the subscription-level account count, total local tokens and tightest
+  quota reading; the disclosure is open by default so existing account actions
+  stay visible. `subscription-plans.ts` owns the directory read and plan detail
+  cards, mounts accounts lazily, and never stages a second Provider for a second
+  key. Start with
   `tests/providers/test_subscription_settings_cards.py` and
   `tests/frontend/test_settings_plan_accounts_browser.py`, then the Codex
   account API browser test and the Kimi scenarios of

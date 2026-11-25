@@ -6,7 +6,10 @@
  */
 import {t} from '../../i18n';
 import {request} from '../../api/transport';
-import {createOAuthUsageClient, type OAuthLoginUsage, type OAuthUsageSummary} from '../../api/oauth-usage.generated';
+import {brandIconHtml} from '../../core/model-brand-icons';
+import {createOAuthUsageClient, type OAuthLoginUsage, type OAuthPlanQuota,
+  type OAuthSubscriptionPriceTier, type OAuthSubscriptionPricing,
+  type OAuthUsageSummary} from '../../api/oauth-usage.generated';
 import {currentSettingsReadSession} from './panel-read-session';
 
 /** Display window of the detail chart; the server projection carries all days. */
@@ -55,6 +58,298 @@ function loginForTile(tile: HTMLElement): OAuthLoginUsage | null {
     return summary.plans?.[controls.slice('oauthPlanDetail-'.length)] ?? null;
   }
   return null;
+}
+
+export interface SubscriptionValueMeta {
+  name: string;
+  brand: string;
+}
+
+export interface SubscriptionQuotaAggregate {
+  used: number;
+  window: string;
+  capturedAt: number | null;
+}
+
+export interface SubscriptionValueRow {
+  provider: string;
+  name: string;
+  brand: string;
+  pricing: OAuthSubscriptionPricing;
+  accountCount: number;
+  periodTokens: number;
+  quota: SubscriptionQuotaAggregate | null;
+  unitCostUsd: number | null;
+  monthlyPriceUsd: number | null;
+  selected: OAuthSubscriptionPriceTier | null;
+  usageWindow: {fromMs: number; toMs: number} | null;
+  lastUsedAtMs: number | null;
+  rank: number | null;
+}
+
+export interface SubscriptionValueProjection {
+  ranked: SubscriptionValueRow[];
+  zero: SubscriptionValueRow[];
+  unranked: SubscriptionValueRow[];
+}
+
+/** Every catalogue plan bills monthly; the window is the plan period, not a knob. */
+const VALUE_PERIOD_DAYS = 30;
+
+export function periodTokenCount(login: OAuthLoginUsage | null | undefined, nowMs: number): number {
+  if (!login?.days) return 0;
+  const end = new Date(nowMs);
+  const start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth(),
+                                 end.getUTCDate() - (VALUE_PERIOD_DAYS - 1)));
+  const startKey = start.toISOString().slice(0, 10);
+  const endKey = end.toISOString().slice(0, 10);
+  let total = 0;
+  for (const [day, row] of Object.entries(login.days)) {
+    if (day >= startKey && day <= endKey) total += row.tokens || 0;
+  }
+  return total;
+}
+
+/** One subscription's quota reading: the tightest account in the longest window. */
+export function aggregateQuota(quota: OAuthPlanQuota | undefined): SubscriptionQuotaAggregate | null {
+  if (!quota || quota.status !== 'ok') return null;
+  const sources = [quota, ...Object.values(quota.accounts ?? {})];
+  const byWindow = new Map<string, number>();
+  let capturedAt = 0;
+  for (const source of sources) {
+    if (source.status !== 'ok') continue;
+    for (const meter of source.windows ?? []) {
+      byWindow.set(meter.name, Math.max(byWindow.get(meter.name) ?? 0, meter.used_percent));
+    }
+    if (typeof source.captured_at === 'number') capturedAt = Math.max(capturedAt, source.captured_at);
+  }
+  if (!byWindow.size) return null;
+  const name = ['monthly', 'weekly', 'rolling'].find(key => byWindow.has(key))
+    ?? [...byWindow.keys()][0];
+  return {used: Math.max(0, Math.min(100, byWindow.get(name)!)), window: name,
+    capturedAt: capturedAt || null};
+}
+
+function tierPrice(tier: OAuthSubscriptionPriceTier): string {
+  const amount = tier.currency === 'USD' ? '$' + tier.amount : '¥' + tier.amount;
+  return tier.unit === 'member'
+    ? t('settings.subscriptionValueTierMember', {name: tier.name, price: amount})
+    : t('settings.subscriptionValueTierPlan', {name: tier.name, price: amount});
+}
+
+/** Pure ranking projection; the renderer owns wording and DOM. */
+export function computeSubscriptionValues(
+  usage: OAuthUsageSummary,
+  meta: (provider: string) => SubscriptionValueMeta,
+  nowMs = Date.now(),
+): SubscriptionValueProjection {
+  const prices = usage.subscriptionPricing?.providers ?? {};
+  const providers = new Set<string>([
+    ...Object.keys(usage.providers ?? {}), ...Object.keys(usage.plans ?? {}),
+    ...Object.keys(usage.planQuotas ?? {}), ...Object.keys(prices),
+  ]);
+  const ranked: SubscriptionValueRow[] = [], zero: SubscriptionValueRow[] = [], unranked: SubscriptionValueRow[] = [];
+  for (const provider of providers) {
+    const login = usage.providers?.[provider] ?? usage.plans?.[provider] ?? null;
+    const pricing: OAuthSubscriptionPricing = prices[provider]
+      ?? {status: 'unknown', tiers: [], accountCount: 0, missing: 'not_published'};
+    const accountCount = Math.max(0, Math.trunc(Number(pricing.accountCount) || 0));
+    if (!accountCount && (login?.requests ?? 0) <= 0) continue;
+    const info = meta(provider);
+    const tokens = periodTokenCount(login, nowMs);
+    const quota = aggregateQuota(usage.planQuotas?.[provider]);
+    const selected = pricing.selected ?? null;
+    const price = typeof pricing.monthlyPriceUsd === 'number' && pricing.monthlyPriceUsd > 0
+      ? pricing.monthlyPriceUsd : null;
+    const unit = price !== null && tokens > 0 ? price / (tokens / 1_000_000) : null;
+    const row: SubscriptionValueRow = {
+      provider, name: info.name, brand: info.brand, pricing, accountCount,
+      periodTokens: tokens, quota, unitCostUsd: unit, monthlyPriceUsd: price,
+      selected, usageWindow: usage.window ?? null,
+      lastUsedAtMs: login?.lastUsedAtMs ?? null, rank: null,
+    };
+    if (unit !== null) ranked.push(row);
+    else if (price !== null && tokens === 0) zero.push(row);
+    else unranked.push(row);
+  }
+  ranked.sort((a, b) => (a.unitCostUsd! - b.unitCostUsd!) || a.name.localeCompare(b.name));
+  ranked.forEach((row, index) => { row.rank = index + 1; });
+  zero.sort((a, b) => a.name.localeCompare(b.name));
+  unranked.sort((a, b) => a.name.localeCompare(b.name));
+  return {ranked, zero, unranked};
+}
+
+function metaForProvider(provider: string): SubscriptionValueMeta {
+  const ids: Record<string, string> = {claude: 'oauthClaudeCard', codex: 'oauthCodexCard', kimi: 'oauthKimiCard'};
+  const card = document.getElementById(ids[provider] ?? `oauthPlanDetail-${provider}`);
+  const holder = card?.closest<HTMLElement>('[data-subscription-brand]') ?? card;
+  return {
+    name: card?.querySelector<HTMLElement>('.oauth-provider-name')?.textContent?.trim() || provider,
+    brand: holder?.dataset.subscriptionBrand || '',
+  };
+}
+
+function missingText(pricing: OAuthSubscriptionPricing): string {
+  if (pricing.missing === 'tier_unknown') return t('settings.subscriptionValueMissingTier');
+  if (pricing.missing === 'exchange_rate_unavailable') return t('settings.subscriptionValueMissingRate');
+  if (pricing.missing === 'account_not_connected') return t('settings.subscriptionValueMissingAccount');
+  return t('settings.subscriptionValueMissingNotPublished');
+}
+
+function billingText(row: SubscriptionValueRow): string {
+  const selected = row.selected!;
+  const amount = selected.currency === 'USD' ? '$' + selected.amount : '¥' + selected.amount;
+  const price = amount + '/月';
+  return row.accountCount > 1
+    ? t('settings.subscriptionValueBilling', {price, accounts: row.accountCount, usd: usd(row.monthlyPriceUsd ?? 0)})
+    : t('settings.subscriptionValueBillingSingle', {price, usd: usd(row.monthlyPriceUsd ?? 0)});
+}
+
+function whyText(row: SubscriptionValueRow, firstUnit: number | null): string {
+  const used = row.quota ? Math.round(row.quota.used * 10) / 10 : null;
+  if (row.rank === 1) {
+    return used === null ? t('settings.subscriptionValueWhyFirstNoQuota')
+      : t('settings.subscriptionValueWhyFirst', {used});
+  }
+  const percent = firstUnit && row.unitCostUsd
+    ? Math.round((row.unitCostUsd / firstUnit - 1) * 100) : 0;
+  return used === null ? t('settings.subscriptionValueWhyHigherNoQuota', {percent})
+    : t('settings.subscriptionValueWhyHigher', {percent, used});
+}
+
+function sourceText(row: SubscriptionValueRow): string {
+  const parts = [t('settings.subscriptionValueSourceLocal',
+    {to: moment(row.usageWindow?.toMs) || t('settings.subscriptionValueUnknown')})];
+  if (row.quota?.capturedAt) {
+    parts.push(t('settings.subscriptionValueSourceQuota', {time: moment(row.quota.capturedAt * 1000)}));
+  }
+  if (row.selected) parts.push(t('settings.subscriptionValueSourceChecked', {date: row.selected.checkedAt}));
+  return parts.join(' · ');
+}
+
+function valueMetric(value: string, label: string): HTMLElement {
+  const cell = document.createElement('div');
+  cell.className = 'oauth-value-metric';
+  const strong = document.createElement('span');
+  strong.className = 'oauth-value-number';
+  strong.textContent = value;
+  const caption = document.createElement('span');
+  caption.className = 'oauth-value-label';
+  caption.textContent = label;
+  cell.append(strong, caption);
+  return cell;
+}
+
+function valueRow(row: SubscriptionValueRow, firstUnit: number | null): HTMLElement {
+  const item = document.createElement('li');
+  item.className = 'oauth-value-row' + (row.rank === null ? ' oauth-value-row-unranked' : '');
+  item.dataset.provider = row.provider;
+  const main = document.createElement('div');
+  main.className = 'oauth-value-main';
+  const marker = document.createElement('span');
+  marker.className = row.rank === null ? 'oauth-value-unknown' : 'oauth-value-rank';
+  marker.textContent = row.rank === null ? t('settings.subscriptionValueUnknown') : String(row.rank);
+  const icon = document.createElement('span');
+  icon.className = 'oauth-value-icon';
+  icon.setAttribute('aria-hidden', 'true');
+  icon.innerHTML = brandIconHtml(row.brand || 'generic', 20);
+  const name = document.createElement('bdi');
+  name.className = 'oauth-value-name';
+  name.textContent = row.name;
+  main.append(marker, icon, name);
+  if (row.accountCount) {
+    const accounts = document.createElement('span');
+    accounts.className = 'oauth-value-accounts';
+    accounts.textContent = t('settings.subscriptionValueAccounts', {n: row.accountCount});
+    main.append(accounts);
+  }
+  item.append(main);
+  if (row.rank !== null || row.quota !== null || row.periodTokens > 0) {
+    const metrics = document.createElement('div');
+    metrics.className = 'oauth-value-metrics';
+    metrics.append(
+      valueMetric(row.unitCostUsd !== null
+        ? t('settings.subscriptionValueUnitCostValue', {cost: usd(row.unitCostUsd)})
+        : t('settings.subscriptionValueUnknown'),
+      t('settings.subscriptionValueUnitCostLabel')),
+      valueMetric(row.quota
+        ? `${Math.round(row.quota.used * 10) / 10}% / ${Math.round((100 - row.quota.used) * 10) / 10}%`
+        : t('settings.subscriptionValueUnknown'),
+      t('settings.subscriptionValueQuotaUsedLeft')),
+      valueMetric(tokens(row.periodTokens), t('settings.subscriptionValueTokensLabel')),
+    );
+    item.append(metrics);
+  }
+  if (row.pricing.status === 'known' && row.monthlyPriceUsd !== null) {
+    const billing = document.createElement('p');
+    billing.className = 'oauth-value-billing';
+    billing.textContent = billingText(row);
+    const why = document.createElement('p');
+    why.className = 'oauth-value-why';
+    why.textContent = row.rank === null ? t('settings.subscriptionValueWhyZero') : whyText(row, firstUnit);
+    item.append(billing, why);
+  } else {
+    const missing = document.createElement('p');
+    missing.className = 'oauth-value-billing';
+    missing.textContent = missingText(row.pricing);
+    item.append(missing);
+    if (row.pricing.tiers.length) {
+      const tiers = document.createElement('p');
+      tiers.className = 'oauth-value-why';
+      tiers.textContent = t('settings.subscriptionValueTiers',
+        {tiers: row.pricing.tiers.map(tierPrice).join(' · ')});
+      item.append(tiers);
+    }
+    // Each official tier's own unit cost, never a guess about which tier the
+    // owner bought. This keeps an ambiguous plan actionable without ranking it.
+    if (row.pricing.tiers.length > 1 && row.periodTokens > 0) {
+      const accounts = Math.max(1, row.accountCount);
+      for (const tier of row.pricing.tiers) {
+        if (typeof tier.amountUsd !== 'number') continue;
+        const cost = (tier.amountUsd * accounts) / (row.periodTokens / 1_000_000);
+        const line = document.createElement('p');
+        line.className = 'oauth-value-why';
+        line.textContent = t('settings.subscriptionValueTierCost',
+          {tier: tierPrice(tier), cost: usd(cost)});
+        item.append(line);
+      }
+    }
+  }
+  const source = document.createElement('p');
+  source.className = 'oauth-value-source';
+  source.textContent = sourceText(row);
+  item.append(source);
+  return item;
+}
+
+function paintValue(): void {
+  const section = document.getElementById('oauthSubscriptionValue');
+  if (!section) return;
+  if (!summary) {
+    section.hidden = true;
+    return;
+  }
+  const projection = computeSubscriptionValues(summary, metaForProvider);
+  const ranked = document.getElementById('oauthSubscriptionValueRanked');
+  const zeroList = document.getElementById('oauthSubscriptionValueZeroList');
+  const zeroGroup = document.getElementById('oauthSubscriptionValueZero');
+  const unrankedList = document.getElementById('oauthSubscriptionValueUnrankedList');
+  const unrankedGroup = document.getElementById('oauthSubscriptionValueUnranked');
+  const rate = document.getElementById('oauthSubscriptionValueRate');
+  const firstUnit = projection.ranked[0]?.unitCostUsd ?? null;
+  ranked?.replaceChildren(...projection.ranked.map(row => valueRow(row, firstUnit)));
+  zeroList?.replaceChildren(...projection.zero.map(row => valueRow(row, firstUnit)));
+  unrankedList?.replaceChildren(...projection.unranked.map(row => valueRow(row, firstUnit)));
+  if (zeroGroup) zeroGroup.hidden = projection.zero.length === 0;
+  if (unrankedGroup) unrankedGroup.hidden = projection.unranked.length === 0;
+  const exchange = summary.subscriptionPricing?.exchangeRate;
+  if (rate) {
+    rate.textContent = exchange?.usdToCny
+      ? t('settings.subscriptionValueRate', {rate: exchange.usdToCny.toFixed(2), source: exchange.source})
+      : '';
+  }
+  section.hidden = projection.ranked.length === 0
+    && projection.zero.length === 0 && projection.unranked.length === 0;
 }
 
 function paintTiles(): void {
@@ -223,6 +518,7 @@ function paintDetails(): void {
 
 function paint(): void {
   paintTiles();
+  paintValue();
   paintDetails();
 }
 
@@ -248,6 +544,13 @@ function mount(): void {
     document.querySelectorAll('.oauth-subscription-usage').forEach(node => node.remove());
     document.querySelectorAll('.oauth-usage').forEach(node => node.remove());
     document.querySelectorAll('.oauth-plan-quota').forEach(node => node.remove());
+    document.getElementById('oauthSubscriptionValueRanked')?.replaceChildren();
+    document.getElementById('oauthSubscriptionValueZeroList')?.replaceChildren();
+    document.getElementById('oauthSubscriptionValueUnrankedList')?.replaceChildren();
+    const value = document.getElementById('oauthSubscriptionValue');
+    if (value) value.hidden = true;
+    const rate = document.getElementById('oauthSubscriptionValueRate');
+    if (rate) rate.textContent = '';
     teardown = undefined;
   };
   session.scope.signal.addEventListener('abort', close, {once: true});

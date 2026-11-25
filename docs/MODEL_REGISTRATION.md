@@ -1801,10 +1801,62 @@ registration CAS (correct for one owner, but every other affected installation
 would keep compacting at 128,000). Specification:
 `tests/model_routing/test_generated_model_context_repair.py`.
 
-`display_name` is the MODEL's name. Recipes may author it, and the sync adopts
-it for a row whose stored name merely echoes its `model_id` (that value is
-what migration wrote when nothing was declared); any other stored name is an
-owner edit and wins. It is deliberately separate from
+### Model display names
+
+Problem: the Model list mixed naming conventions inside one provider card —
+`DeepSeek V4 Flash` beside `deepseek-flash` and `deepseek-v3.2`, `Gemini 4
+Argon` beside `gemini-4-carbon` and `gemini-4-hydrogen`. A Model whose template
+declared no name was published with its wire id as the display name, so the
+picker showed separators, lowercase and dotted versions in the same list as
+human names, and nothing rejected it.
+
+Decision: a display name is a presentation fact of one Model, written for
+people; the wire id remains exactly the provider's spelling and is shown
+separately. `lib/model_routing/display_names.py` is the executable rule:
+
+- Words are separated by single spaces — never `-`, `_` or `/` — and each
+  word is capitalized (`MiniMax M2.5 Highspeed`, not `MiniMax-M2.5-highspeed`).
+- A version reads `V4`, `V4.1`, `2.5`: an uppercase `V` marker, dotted parts,
+  no padding. A dashed tail folds into one version (`claude-fable-5-1` →
+  `Claude Fable 5.1`); a lone `1017`/`001` stays a checkpoint or generation
+  token.
+- A display name is never the wire id, nor a mere respelling of it (case and
+  separators only) published as-is.
+- Names are unique per Creator. Two Creators may supply the same model name;
+  one Creator may not list two Models under one name. A dated or `preview`
+  suffix that distinguishes two Models is part of the name, never dropped.
+
+Name source, strongest first, is recorded in the audit:
+
+1. **provider** — a name authored in the provider template recipe
+   (`display_name`/`name`). Reviewed provider text; only separators and casing
+   are normalized.
+2. **pricing** — the maintained price card's `name` for this wire, accepted
+   only when it spells the same words as the wire id. It may respell
+   `qwen3.5-plus` as `Qwen 3.5 Plus`; it may not rename `deepseek-flash` to the
+   rolling target it currently routes to, and may not drop a `preview`/dated
+   suffix that distinguishes two Models.
+3. **wire** — mechanical normalization of the wire id.
+
+No source invents a marketing name: the brand table carries casing only, every
+entry evidenced by a spelling already in the price card or provider
+documentation. When neither a provider name nor a same-words price name
+exists, the mechanical form is published and the audit marks the row
+`wire`. An entry whose provenance cannot be established keeps its stored value
+and is marked unknown rather than guessed.
+
+The sync adopts the resolved name only for a catalog-derived stored value — the
+wire id, a respelling of it, or this wire's price-card name. Any other stored
+name is an owner edit and wins. `wire_identity_conflicts` reports one
+provider-scoped wire bound to two Models; that is a registration/identity
+decision, never repaired by renaming. Specifications:
+`tests/model_routing/test_model_display_names.py`.
+
+`display_name` is the MODEL's name. Recipes may author it; when none is
+authored, migration and the sync derive it mechanically (see "Model display
+names"). The sync replaces a catalog-derived stored name — the wire id, a
+respelling of it, or this wire's price-card name — and any other stored name is
+an owner edit and wins. It is deliberately separate from
 `MODEL_PRICING[wire_id].name`: a pricing row is keyed on the ids routed on the
 wire and exists so cost and display fall back sensibly, while a registry row
 names one Model. The two V4 Flash generations are the worked example —

@@ -614,6 +614,46 @@ verify first send, tool delta, Continue and accepted compaction selection
 (`tests/cache/test_search_schema_prefix_golden.py`); they do not establish upstream
 cache reads or billed savings.
 
+## Preset prompt assembly and gateway content filter
+
+**Problem:** the built-in ("preset") static prompt is assembled on the Turn
+path, and the gateway blocked-term filter re-scanned every message's text on
+every request, including history that had not changed. The first request of a
+Turn is the category with the lowest measured cache hit (`turn_initial` 65.2%
+in the frozen 2026-11-24/25 baseline), so repeated local work there is worth
+removing even when it does not move provider tokens.
+
+**Decision:** `compose_context` assembles the static prompt once per Turn
+composition; per-round `append_context_blocks` refreshes add bounded tail
+blocks and never rebuild it
+(`tests/context/test_context_composer.py::test_static_prompt_is_assembled_once_and_not_on_round_append`).
+`build_static_blocks` now builds the merged function-result-clearing section
+once instead of constructing it twice. The gateway filter is a local,
+content-only transform (`lib/llm_sanitize/_gateway.py`), not a model dispatch,
+so it has no input/output token or price row; it is measured in-process.
+Unchanged text reuses the invocation's existing `TextMemo` (current + previous
+round, discarded at Turn exit); new or changed text is still scanned term by
+term, and a span-carrying message bypasses the memo and replays the replacement
+so lineage stays exact. The shipped blocked-term map and ZWSP replacement are
+unchanged.
+
+**Evidence:** `benchmarks/preset_prompt_moderation.py` (deterministic history,
+no storage/provider/model). On the same main revision, whole-history gateway
+filtering at 2.9 MiB fell from 1.925 ms p50 / 1.960 p95 to 0.388 / 0.403 ms,
+and a round appending one new message from 1.926 to 0.389 ms; at 866 KiB it
+fell from 0.575 / 0.578 to 0.090 / 0.098 ms. Static prompt bytes, SHA-256 and
+approximate tokens are identical before and after (2,553 / 4,056 / 573 / 1,829
+approx tokens by request class), and the sanitized bytes of a blocked sample
+hash identically. Because no prefix byte or token changes, this change does not
+alter the spine's `turn_initial` input/cached/hit%: the preset prompt is about
+2.1-3.4% of the 120K-token average initial request and is byte-stable, so the
+remaining first-turn miss must be sought in the variable prefix (project,
+tool surface or history), not in this assembly.
+
+**Specs:** `tests/llm_sanitize/test_gateway_sanitize.py` (round reuse, changed
+text, span replay, stable prompt bytes), `tests/context/test_context_lineage.py`
+(forced-gateway lineage), `tests/meta/test_preset_prompt_moderation_measure.py`.
+
 ## Cache diagnostic ownership
 
 For historical input-minus-cache-read attribution, `scripts/cache_usage_window.py`
@@ -778,6 +818,25 @@ a gateway routing boundary. Specs: `tests/tools/test_tool_registry.py`,
 `tests/context/test_full_prompt_integrity.py`,
 `tests/tasks_pkg/test_prompt_profile_adoption.py`, and the named-tool-choice
 contract in `tests/tasks_pkg/test_unified_tool_gateway.py`.
+
+**Tool-definition canonicalization and uniqueness (2026-11-25).** Problem: one
+tool's semantics could serialize from different producers with different dict
+key order, and a catalog could carry two entries for one provider name; either
+changes bytes inside the cached prompt prefix or pays for an unreachable
+duplicate. Decision and mechanics are owned by
+[tools_execution.md](modules/tools_execution.md) ("Canonical wire
+definitions"); no threshold, budget, setting or env var is added. On the
+375-round metered DeepSeek turn `mwvwdvscmmf8p1`, per-round
+`promptAdmission.toolSchemaTokens` was p50 12,414 against p50 454,005 total
+input (2.73%; p95 5.84%), while the 49-tool built-in catalog is 18,589 tokens
+and the Tool Search wire is 10,204 (47,559 bytes / 10,564 tokens after the
+decoded-result projection). Canonicalization therefore changes no token count;
+it protects the cached prefix and removes duplicate definitions (two copies of
+`spawn_agents`: 13,327 bytes / 2,782 tokens → 6,664 / 1,392). Production
+`CacheRoundRecord` traffic (4,207 rounds) had no duplicate names and 12 wire
+changes (0.29%), so deployed savings are not claimed. Tool results remain the
+volume owner and are re-sent as cached prefix; reducing their absolute tokens
+is a compaction decision (`CONTEXT_BUDGET_POLICY.md`), not a wire-format one.
 
 Request-local switches support single-factor ablation without process-global
 state. Every tool-capable request defers the declared-searchable residual

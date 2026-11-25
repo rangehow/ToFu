@@ -138,11 +138,40 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
       definition(list, t('devicesPage.drawer.running'), String(row.running));
       definition(list, t('devicesPage.drawer.waiting'), String(row.waiting));
     }
+    if (row.kind === 'self') {
+      const home = store.snapshot().sources?.home;
+      if (home?.state === 'ok') {
+        if (home.value.storage) definition(list, t('devicesPage.drawer.storage'), home.value.storage);
+        if (home.value.bootedAt) definition(list, t('devicesPage.drawer.uptime'), t('devicesPage.drawer.ago', {
+          age: ageLabel(home.value.bootedAt, now()),
+        }));
+      }
+    }
     section.append(list);
     if (row.route === 'browser_relay' && row.state !== 'online') {
       section.append(createButton({ label: t('devicesPage.relay.start'), variant: 'secondary', size: 'sm',
         onClick: () => ports.ensureRelay() }));
     }
+    return section;
+  };
+
+  const homeHelp = (row: DeviceRow) => {
+    if (row.kind !== 'self') return null;
+    const section = el('section', 'devices-drawer__section');
+    section.append(el('h3', '', t('devicesPage.drawer.elsewhereTitle')));
+    const home = store.snapshot().sources?.home;
+    const host = home?.state === 'ok' ? home.value.host : window.location.host;
+    section.append(el('p', '', t('devicesPage.drawer.elsewhere', { host })));
+    section.append(el('p', 'devices-note', t('devicesPage.drawer.remoteGap')));
+    section.append(createButton({ label: t('devicesPage.drawer.copyAddress'), variant: 'secondary', size: 'sm',
+      onClick: async () => {
+        try {
+          await navigator.clipboard.writeText(`${window.location.protocol}//${host}`);
+          toast(t('devicesPage.drawer.addressCopied'), { variant: 'success' });
+        } catch (error) {
+          toast(t('devicesPage.error.copy', { message: errorText(error) }), { variant: 'error' });
+        }
+      } }));
     return section;
   };
 
@@ -337,8 +366,8 @@ export function openDeviceDrawer(store: DevicesStore, key: string, ports: Drawer
       return;
     }
     lastRow = row;
-    body.replaceChildren(...[header(row), removalAlert, health(row), capabilities(row, snapshot), folders(row), routing(row, snapshot),
-      removal(row)].filter((node): node is HTMLElement => !!node));
+    body.replaceChildren(...[header(row), removalAlert, health(row), homeHelp(row), capabilities(row, snapshot), folders(row),
+      routing(row, snapshot), removal(row)].filter((node): node is HTMLElement => !!node));
     if (focusLabel) {
       const match = [...body.querySelectorAll('label')].find(label => label.textContent === focusLabel);
       match?.querySelector('input')?.focus();

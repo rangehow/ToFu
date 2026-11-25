@@ -573,7 +573,9 @@ pub(crate) fn execute(
         "swarm.session.quarantine_ownerless" => session_quarantine(database, tx, request),
         "swarm.session.delete" => {
             let swarm_key = required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
-            if lifecycle::key_has_lifecycle(database, tx, swarm_key)? {
+            if lifecycle::key_has_lifecycle(database, tx, swarm_key)?
+                || lifecycle::has_disposed_mailbox(database, tx)?
+            {
                 return Err(conflict("swarm key requires exact-run teardown"));
             }
             session_delete(database, tx, request)

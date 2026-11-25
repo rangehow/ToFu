@@ -8,7 +8,8 @@
 
 use super::*;
 use crate::generated_tofudb_ir::{
-    SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE, SWARM_RUN_LIFECYCLE_NAMESPACE,
+    RECORD_DOCUMENT_NAMESPACE, SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE,
+    SWARM_RUN_LIFECYCLE_NAMESPACE,
 };
 
 /// Application record namespaces shared verbatim with the SQL authority
@@ -800,6 +801,34 @@ fn lifecycle_receipt_key(tx: &AuthorityTransaction, run: &str) -> io::Result<Ent
 /// owner transactions may point-read tenant-global claims but not scan them.
 fn lifecycle_index_key(tx: &AuthorityTransaction, swarm_key: &str) -> io::Result<EntityKey> {
     global_key(tx, SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE, swarm_key.as_bytes())
+}
+
+/// Mirror `guard_legacy_delete`'s second clause: once any of the owner's run
+/// mailboxes carries a disposition, key-only legacy teardown is refused so it
+/// cannot bypass exact-run settlement.
+pub(super) fn has_disposed_mailbox(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+) -> io::Result<bool> {
+    let prefix = crate::versioned_document::record_composite_key(MAILBOX_NAMESPACE, "")?;
+    let (start, end) = EntityKey::prefix_range(
+        tx.tenant_id(),
+        tx.owner_user_id(),
+        RECORD_DOCUMENT_NAMESPACE,
+        &prefix,
+    )?;
+    let rows = scan_paged(database, tx, start, &end, MAX_ENTITY_RANGE_ROWS)?;
+    for (key, _) in rows {
+        let composite = key.key_bytes();
+        let logical = std::str::from_utf8(&composite[prefix.len()..])
+            .map_err(|_| invalid_data("swarm mailbox catalog key is malformed"))?;
+        if let Some((value, _)) = record_read(database, tx, MAILBOX_NAMESPACE, logical)? {
+            if value.get(MAILBOX_DISPOSITION_FIELD).is_some_and(|v| !v.is_null()) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The stored row mirrors the SQL columns: swarm_key, owner_id, receipt_json.

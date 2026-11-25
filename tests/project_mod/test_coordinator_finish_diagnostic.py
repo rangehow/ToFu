@@ -7,6 +7,7 @@ import pytest
 from tests.project_mod.test_coordinator_continuation import (
     run, runtime, base_runtime, context, ready, activate, delegate, end, report, controls,
 )
+from tests.project_mod.test_coordinator_worker_handoff import next_human_attempt
 from lib.project_dispatch import continuation
 __all__ = ['run']
 
@@ -35,6 +36,17 @@ def diagnostic(result):
     return json.loads(result['error'].split(' Registered work diagnostic: ')[1])
 
 
+def failed_without_output(r, key='one'):
+    """A Worker whose attempt failed before its Turn produced any answer text."""
+    worker = delegate(r, key)
+    end(r, worker, 'failed', delivered=False)
+    r.turns[worker['execution']['turnId']]['projection'] = {}
+    assert r.wake() == []  # A live original human task owns follow-through.
+    r.attempts['coordinator-attempt']['status'] = 'completed'
+    assert r.wake() == ['accepted']
+    return worker
+
+
 def test_finish_ready_observation_is_read_only_repeatable_and_request_scoped(run, monkeypatch):
     r = run
     worker = ready(r)
@@ -51,7 +63,10 @@ def test_finish_ready_observation_is_read_only_repeatable_and_request_scoped(run
         assert shown == {'ready': [stage['id']], 'blocked': [], 'unknown': [],
                          'unregistered_intentions': 'unknown', 'request_disposition': 'open',
                          'unfinished_workers': [{'assignmentId': worker['id'],
-                                                 'status': 'completed', 'review': None}]}
+                                                 'requestAttemptId': 'coordinator-attempt',
+                                                 'status': 'completed', 'review': None,
+                                                 'disposition': 'completed_unreviewed'}],
+                         'settled_failures': []}
     assert r.c.repo._load()[0] == before and r.calls == calls
     assert not r.scheduled and not r.reports
     assert continuation.pre_park_witness(r.c.repo, before, 'other-request')['ready'] == []
@@ -104,14 +119,17 @@ def test_board_only_linkage_stays_unknown(run):
     assert shown['unregistered_intentions'] == 'unknown'
 
 
-@pytest.mark.parametrize('status', ['failed', 'completed'])
-def test_refusal_names_the_started_worker_the_readiness_buckets_cannot_show(run, status):
+@pytest.mark.parametrize('status,disposition', [('failed', 'failed_with_output'),
+                                                ('completed', 'completed_unreviewed')])
+def test_refusal_names_the_started_worker_the_readiness_buckets_cannot_show(run, status, disposition):
     """A started Worker is outside every readiness bucket, so name it explicitly.
 
     Live case: a Worker's attempt settled ``failed`` with no review and no
     revocation. The finish gate refused (correctly), while ``ready``,
     ``blocked`` and ``unknown`` were all empty because the witness skips every
-    row that has an execution; the refusal named no assignment at all.
+    row that has an execution; the refusal named no assignment at all. The row
+    now also names its request and the readable disposition: this failed attempt
+    produced an answer, so its lead must review or cancel it.
     """
     r = run
     worker = ready(r, status)
@@ -121,9 +139,132 @@ def test_refusal_names_the_started_worker_the_readiness_buckets_cannot_show(run,
     shown = diagnostic(result)
     assert shown['ready'] == shown['blocked'] == shown['unknown'] == []
     assert shown['unfinished_workers'] == [{'assignmentId': worker['id'],
-                                            'status': status, 'review': None}]
+                                            'requestAttemptId': 'coordinator-attempt',
+                                            'status': status, 'review': None,
+                                            'disposition': disposition}]
+    assert shown['settled_failures'] == []
     assert r.c.repo._load()[0] == before and r.calls == calls
     assert not r.scheduled and not r.reports
+
+
+def test_failed_attempt_without_output_settles_and_the_request_closes(run):
+    """A terminally failed attempt with no result is settled work, not a blocker.
+
+    Its Turn carries no answer text and it has no publication, so there is
+    nothing to review and nothing to deliver: refusing forever left the request
+    unclosable because no review can ever be recorded for a failed attempt.
+    """
+    r = run
+    worker = failed_without_output(r)
+    activate(r)
+    done = r.call('finish_project_request', **report(r))
+    assert done['reason'] == 'complete', done
+    assert r.c.repo.read(worker['id'])['review'] is None, 'the rule must not invent an accept'
+    assert [row['sourceAttemptId'] for row in r.c.repo._load()[0]['coordinatorSettlements']] == [
+        'coordinator-attempt']
+
+
+def test_failed_attempt_with_partial_output_keeps_blocking(run):
+    """A failed attempt that produced answer text stays its lead's to review or cancel."""
+    r = run
+    worker = ready(r, 'failed')
+    activate(r)
+    before = deepcopy(r.c.repo._load()[0])
+    result = r.call('finish_project_request', **report(r))
+    shown = diagnostic(result)
+    assert shown['unfinished_workers'] == [{'assignmentId': worker['id'],
+                                            'requestAttemptId': 'coordinator-attempt',
+                                            'status': 'failed', 'review': None,
+                                            'disposition': 'failed_with_output'}]
+    assert shown['settled_failures'] == []
+    assert r.c.repo._load()[0] == before
+    # The lead's own action resolves it; the request then closes.
+    r.call('cancel_project_work', assignment_id=worker['id'])
+    assert r.call('finish_project_request', **report(r))['reason'] == 'complete'
+
+
+def test_completed_result_without_an_accept_keeps_blocking(run):
+    """The same gate still refuses a completed, unreviewed result (nothing is written off)."""
+    r = run
+    worker = ready(r, 'completed')
+    activate(r)
+    shown = diagnostic(r.call('finish_project_request', **report(r)))
+    assert shown['unfinished_workers'][0]['disposition'] == 'completed_unreviewed'
+    assert r.c.repo.read(worker['id'])['review'] is None
+    r.call('review_project_work', assignment_id=worker['id'], result_revision=1,
+           decision='accept', note='Verified')
+    assert r.call('finish_project_request', **report(r))['reason'] == 'complete'
+
+
+def test_diagnostic_reads_settled_failure_and_blocking_worker_apart(run):
+    """Each unfinished Worker names its own disposition, so the refusal says what to do."""
+    r = run
+    unreviewed = delegate(r)
+    end(r, unreviewed)
+    settled = delegate(r, 'second')
+    end(r, settled, 'failed', delivered=False)
+    r.turns[settled['execution']['turnId']]['projection'] = {}
+    assert r.wake() == []  # A live original human task owns follow-through.
+    r.attempts['coordinator-attempt']['status'] = 'completed'
+    assert r.wake() == ['accepted']
+    activate(r)
+    shown = diagnostic(r.call('finish_project_request', **report(r)))
+    assert [row['disposition'] for row in shown['unfinished_workers']] == ['completed_unreviewed']
+    assert shown['unfinished_workers'][0]['assignmentId'] == unreviewed['id']
+    assert shown['settled_failures'] == [{'assignmentId': settled['id'],
+                                          'requestAttemptId': 'coordinator-attempt',
+                                          'status': 'failed', 'review': None,
+                                          'disposition': 'failed_no_output'}]
+    r.call('review_project_work', assignment_id=unreviewed['id'], result_revision=1,
+           decision='accept', note='Verified')
+    assert r.call('finish_project_request', **report(r))['reason'] == 'complete'
+
+
+@pytest.mark.parametrize('cancelled', [True, False])
+def test_another_requests_failure_never_blocks_this_requests_finish(run, cancelled):
+    """A failure belongs to the request that dispatched it, and never resurfaces here.
+
+    Lead A's failed Worker (with output) is withdrawn by A in the cancelled case
+    and left open in the other; either way it is not this request's work. A
+    withdrawn grant is permanent, so A's cancelled row can appear neither in
+    ``unfinished_workers`` nor in ``settled_failures`` of B's refusal.
+    """
+    r = run
+    earlier = delegate(r)  # Request A: its attempt fails and produces an answer.
+    end(r, earlier, 'failed')
+    if cancelled:
+        r.call('cancel_project_work', assignment_id=earlier['id'])
+        assert r.c.repo.read(earlier['id'])['grant']['revoked'] is True
+    next_human_attempt(r, new_input=True)  # Request B: the owner's next message.
+    current = delegate(r, 'current-request')
+    end(r, current)
+    shown = diagnostic(r.call('finish_project_request', **report(r)))
+    assert [row['assignmentId'] for row in shown['unfinished_workers']] == [current['id']]
+    assert shown['settled_failures'] == []
+    assert earlier['id'] not in json.dumps(shown)
+    r.call('review_project_work', assignment_id=current['id'], result_revision=1,
+           decision='accept', note='Verified')
+    assert r.call('finish_project_request', **report(r))['reason'] == 'complete'
+
+
+def test_cancelled_worker_never_appears_in_the_refusal_of_its_own_request(run):
+    """A withdrawn grant is settled work: no bucket, no unfinished entry, no failure."""
+    r = run
+    withdrawn = delegate(r)
+    end(r, withdrawn, 'failed', delivered=False)
+    r.turns[withdrawn['execution']['turnId']]['projection'] = {}
+    r.call('cancel_project_work', assignment_id=withdrawn['id'])
+    assert r.c.repo.read(withdrawn['id'])['grant']['revoked'] is True
+    blocking = delegate(r, 'blocking')
+    end(r, blocking)
+    assert r.wake() == []  # A live original human task owns follow-through.
+    r.attempts['coordinator-attempt']['status'] = 'completed'
+    assert r.wake() == ['accepted']
+    activate(r)
+    shown = diagnostic(r.call('finish_project_request', **report(r)))
+    assert [row['assignmentId'] for row in shown['unfinished_workers']] == [blocking['id']]
+    assert shown['settled_failures'] == []
+    assert withdrawn['id'] not in json.dumps(shown)
 
 
 def test_withdrawing_the_named_worker_is_what_lets_the_request_close(run):
@@ -132,7 +273,9 @@ def test_withdrawing_the_named_worker_is_what_lets_the_request_close(run):
     activate(r)
     shown = diagnostic(r.call('finish_project_request', **report(r)))
     assert shown['unfinished_workers'] == [{'assignmentId': worker['id'],
-                                            'status': 'failed', 'review': None}]
+                                            'requestAttemptId': 'coordinator-attempt',
+                                            'status': 'failed', 'review': None,
+                                            'disposition': 'failed_with_output'}]
     r.call('cancel_project_work', assignment_id=worker['id'])
     assert r.c.repo.read(worker['id'])['grant']['revoked'] is True
     done = r.call('finish_project_request', **report(r))

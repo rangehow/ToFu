@@ -1221,19 +1221,80 @@ def request_decision(repository, task, arguments):
                           'If the human has not replied by due_at, you will be resumed to apply the recommendation.')}
 
 
-def _unfinished_worker(row, attempt):
-    """The started Worker evidence that keeps this request from completing.
+def _worker_output(repository, row, attempt):
+    """Whether a terminally failed attempt durably produced something to review.
+
+    The Worker's answer text is its result (the projection a lead reviews); a
+    publication names one too, though only a completed attempt can have one.
+    An unreadable or mismatched Turn is not proof of no output, so such a row
+    keeps blocking. A checkout's captured files stay preserved evidence, not a
+    result its lead could accept, so they are not read here.
+    """
+    if row.get('publication') is not None:
+        return True
+    conversation = row['request']['recipientId']
+    turn = repository.read_turn(conversation, attempt['turnId'])
+    if (not isinstance(turn, dict) or turn.get('turnId') != attempt['turnId']
+            or turn.get('conversationId') != conversation or turn.get('actor') != 'assistant'):
+        return True
+    projection = turn.get('projection') or {}
+    content = projection.get('content')
+    return (isinstance(content, str) and bool(content.strip())) or bool(projection.get('_bgCommandInjects'))
+
+
+def _finish_scope(value, source_attempt):
+    """This request's rows the finish gate decides on, and only those.
+
+    ``_group`` is the request's raw selector (recovery and the readiness witness
+    also read it): it carries no authority verdict. Two kinds of row can never
+    keep a request open, whatever their attempt says: a Coordinator wake (it is
+    the request itself) and a withdrawn grant (its owner cancelled the Worker;
+    ``grant.revoked`` is permanent and the cancelled attempt is settled work).
+    Deciding that here, once, is what keeps a cancelled attempt from being
+    resurrected as a finish blocker or as an ``unfinished_workers`` entry.
+    """
+    return [row for row in _group(value, source_attempt)
+            if row['request'].get('profile', {}).get('mode') != 'coordinator'
+            and not row['grant']['revoked']]
+
+
+def _worker_disposition(repository, row, attempt):
+    """What the finish gate must do about one started Worker, in readable terms.
+
+    ``failed_no_output`` is the only settled disposition: the attempt ended
+    with no result, so it neither needs a review nor can block completion.
+    Every other name is a refusal reason (an accepted completed result is the
+    one disposition that proceeds to the exact-result/delivery checks).
+    """
+    status = (attempt or {}).get('status')
+    if attempt is None:
+        return 'not_started'
+    if status == 'completed':
+        review = row.get('review') or {}
+        if not review:
+            return 'completed_unreviewed'
+        return 'completed_accepted' if review.get('decision') == 'accept' else 'review_not_accepted'
+    if status == 'failed':
+        return 'failed_with_output' if _worker_output(repository, row, attempt) else 'failed_no_output'
+    return 'interrupted' if status == 'interrupted' else 'in_flight'
+
+
+def _unfinished_worker(row, attempt, disposition):
+    """The started Worker evidence the finish gate refused on or settled.
 
     ``pre_park_witness`` reports only registered, unlaunched assignments (it
-    skips every row with an execution); the finish gate refuses on a started
-    Worker's attempt status and review instead. Name that exact row here so a
-    refusal whose readiness buckets are empty still says what is missing.
+    skips every row with an execution); the finish gate decides on a started
+    Worker's attempt status and review instead. Name that exact row, its owning
+    request and its readable disposition here, so a refusal whose readiness
+    buckets are empty still says what is missing and who can act on it.
     """
     status = (attempt or {}).get('status')
     if not status:
         status = 'unknown' if attempt is not None else 'not_started'
-    return {'assignmentId': row['id'], 'status': status,
-            'review': (row.get('review') or {}).get('decision')}
+    return {'assignmentId': row['id'],
+            'requestAttemptId': row['request']['delegation']['attemptId'],
+            'status': status, 'review': (row.get('review') or {}).get('decision'),
+            'disposition': disposition}
 
 
 def finish_request(repository, task, arguments):
@@ -1255,15 +1316,23 @@ def finish_request(repository, task, arguments):
             raise ProjectDispatchError('Finish requires an existing delegated request')
         if arguments['outcome'] != 'complete':
             return
-        for row in rows:
-            if row['request'].get('profile', {}).get('mode') == 'coordinator' or row['grant']['revoked']:
-                continue
+        checked = []
+        for row in _finish_scope(value, origin['attemptId']):
             current = _attempt(repository, row)
-            if not current or current.get('status') != 'completed' or not row['review'] or row['review']['decision'] != 'accept':
+            checked.append((row, current, _worker_disposition(repository, row, current)))
+        settled_failures = [_unfinished_worker(row, current, disposition)
+                            for row, current, disposition in checked if disposition == 'failed_no_output']
+        for row, current, disposition in checked:
+            if disposition == 'failed_no_output':
+                continue
+            if disposition != 'completed_accepted':
                 witness = pre_park_witness(repository, value, origin['attemptId'])
-                witness['unfinished_workers'] = [_unfinished_worker(row, current)]
+                witness['unfinished_workers'] = [_unfinished_worker(row, current, disposition)]
+                witness['settled_failures'] = settled_failures
                 raise ProjectDispatchError(
                     'Unfinished/unreviewed workers cannot complete the request. '
+                    'A failed attempt that produced no result settles by itself; any other '
+                    'unfinished Worker needs its lead to review, deliver or cancel it. '
                     'Snapshot only: not permission to launch or a durable wake; '
                     'board-only linkage remains unknown. Registered work diagnostic: '
                     + json.dumps(witness))

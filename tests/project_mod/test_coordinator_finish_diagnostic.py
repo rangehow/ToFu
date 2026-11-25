@@ -33,7 +33,9 @@ def diagnostic(result):
     assert result['execution_started'] is False
     assert 'Unfinished/unreviewed' in result['error']
     assert 'not permission' in result['error']
-    return json.loads(result['error'].split(' Registered work diagnostic: ')[1])
+    tail = result['error'].split(' Registered work diagnostic: ')[1]
+    shown, _ = json.JSONDecoder().raw_decode(tail)  # a row-order sentence may follow
+    return shown
 
 
 def failed_without_output(r, key='one'):
@@ -102,14 +104,18 @@ def test_finish_ready_observation_is_read_only_repeatable_and_request_scoped(run
     for _ in range(2):
         result = execute_coordinator_tool(r.task, 'finish_project_request', args)
         assert tool_result_failure_verdict(result) == 'error'
-        shown = diagnostic(json.loads(result))
+        failure = json.loads(result)
+        shown = diagnostic(failure)
         assert shown == {'ready': [stage['id']], 'blocked': [], 'unknown': [],
-                         'unregistered_intentions': 'unknown', 'request_disposition': 'open',
                          'unfinished_workers': [{'assignmentId': worker['id'],
                                                  'requestAttemptId': 'coordinator-attempt',
                                                  'status': 'completed', 'review': None,
                                                  'disposition': 'completed_unreviewed'}],
                          'settled_failures': []}
+        # Both the started Worker and the unborn stage block; the message says so.
+        assert '2 of 2 rows block; this is the first' in failure['error']
+        assert 'unregistered_intentions' not in failure['error']
+        assert 'request_disposition' not in failure['error']
     assert r.c.repo._load()[0] == before and r.calls == calls
     assert not r.scheduled and not r.reports
     assert continuation.pre_park_witness(r.c.repo, before, 'other-request')['ready'] == []
@@ -159,7 +165,6 @@ def test_board_only_linkage_stays_unknown(run):
              'blocker': {'kind': 'next_action', 'action': 'Draft the stage plan'}}]})
     shown = diagnostic(r.call('finish_project_request', **report(r)))
     assert shown['ready'] == shown['blocked'] == shown['unknown'] == []
-    assert shown['unregistered_intentions'] == 'unknown'
 
 
 @pytest.mark.parametrize('status,disposition', [('failed', 'failed_with_output'),
@@ -190,6 +195,90 @@ def test_refusal_names_the_started_worker_the_readiness_buckets_cannot_show(run,
     assert shown['settled_failures'] == []
     assert r.c.repo._load()[0] == before and r.calls == calls
     assert not r.scheduled and not r.reports
+
+
+def test_refusal_drops_constant_and_consumerless_display_fields(run):
+    """Only observations that can affect the verdict are rendered.
+
+    ``unregistered_intentions`` was always the constant ``'unknown'`` and
+    ``request_disposition`` had no consumer in the repository; both still
+    appeared in the refusal, where two leads read them as causes. A field that
+    cannot change the outcome is removed rather than annotated as informational:
+    any label beside a refusal is read as causal.
+    """
+    r = run
+    worker = ready(r, 'completed')
+    activate(r)
+    result = r.call('finish_project_request', **report(r))
+    shown = diagnostic(result)
+    assert set(shown) == {'ready', 'blocked', 'unknown',
+                          'unfinished_workers', 'settled_failures'}
+    assert 'unregistered_intentions' not in result['error']
+    assert 'request_disposition' not in result['error']
+    assert shown['unfinished_workers'][0]['assignmentId'] == worker['id']
+
+
+def test_refusal_counts_every_blocking_row_and_names_the_first(run):
+    """A later blocker is not hidden by an earlier accepted-but-undelivered row.
+
+    Live confusion: the per-row loop stops at the first failing row, so an
+    accepted result whose canonical delivery is missing masked a later
+    unreviewed Worker. The reader fixed the later row and still saw the earlier
+    refusal, concluding the fix had not taken. The refusal now places that first
+    row in the whole set: ``N of M rows block; this is the first``.
+    """
+    r = run
+    first = delegate(r)
+    end(r, first, delivered=False)  # accepted below; canonical delivery missing
+    second = delegate(r, 'second')
+    end(r, second)  # completed, unreviewed
+    assert r.wake() == []  # A live original human task owns follow-through.
+    r.attempts['coordinator-attempt']['status'] = 'completed'
+    assert r.wake() == ['accepted']
+    activate(r)
+    assert r.call('review_project_work', assignment_id=first['id'], result_revision=1,
+                  decision='accept', note='Verified')['decision'] == 'accept'
+    refused = r.call('finish_project_request', **report(r))
+    assert refused['error'].startswith('Worker canonical delivery is not confirmed')
+    assert ('2 of 2 rows block; this is the first '
+            f'({first["id"]}, completed_accepted)') in refused['error']
+    # Confirm the earlier row's delivery: the later unreviewed row is now the
+    # first (and only) blocker, and the count says so instead of naming `first`.
+    end(r, first)
+    refused = r.call('finish_project_request', **report(r))
+    shown = diagnostic(refused)
+    assert [row['assignmentId'] for row in shown['unfinished_workers']] == [second['id']]
+    assert ('1 of 2 rows block; this is the first '
+            f'({second["id"]}, completed_unreviewed)') in refused['error']
+
+
+@pytest.mark.parametrize('status,disposition', [
+    ('pending', 'in_flight'), ('running', 'in_flight'),
+    ('interrupted', 'interrupted'), ('truncated', 'truncated_unreviewed'),
+    ('superseded', 'superseded_unreviewed'), ('unexpected', 'unknown_status')])
+def test_attempt_status_labels_never_claim_terminal_work_is_in_flight(status, disposition):
+    """The contract marks every status but pending/running terminal.
+
+    A terminal or unknown attempt reported as ``in_flight`` claims a liveness it
+    does not have; ``truncated`` was the first such label, and ``superseded``
+    and unknown values had the same defect. The row still blocks either way.
+    """
+    assert continuation._worker_disposition(
+        None, {}, {'id': 'row', 'review': {}}, {'status': status}) == disposition
+
+
+def test_superseded_attempt_is_named_and_still_blocks_the_request(run):
+    """A terminal superseded Worker is not reported as in flight, and still blocks."""
+    r = run
+    worker = ready(r, 'superseded')
+    activate(r)
+    before = deepcopy(r.c.repo._load()[0])
+    shown = diagnostic(r.call('finish_project_request', **report(r)))
+    assert shown['unfinished_workers'] == [{'assignmentId': worker['id'],
+                                            'requestAttemptId': 'coordinator-attempt',
+                                            'status': 'superseded', 'review': None,
+                                            'disposition': 'superseded_unreviewed'}]
+    assert r.c.repo._load()[0] == before
 
 
 def test_failed_attempt_without_output_settles_and_the_request_closes(run):
@@ -499,7 +588,8 @@ def test_exact_registered_dependency_evidence_in_finish_response(run, phase):
     if phase == 'unknown':
         # The earlier canonical-delivery refusal keeps its original precedence.
         result = r.call('finish_project_request', **args)
-        assert result['error'] == 'Worker canonical delivery is not confirmed'
+        assert result['error'].startswith('Worker canonical delivery is not confirmed')
+        assert '2 of 2 rows block; this is the first' in result['error']
         shown = continuation.pre_park_witness(r.c.repo, before, 'coordinator-attempt')
     else:
         shown = diagnostic(r.call('finish_project_request', **args))

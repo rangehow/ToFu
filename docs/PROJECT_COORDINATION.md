@@ -917,10 +917,20 @@ caveat, and `unfinished_workers` is the entry that names the blocker when the
 buckets are empty. Within that one gate the per-row checks run in assignment
 order — disposition, exact result pin, settled effects, canonical delivery —
 and the delivery refusal is reached only for a row whose review was accepted.
-So a later row's disposition refusal is masked by an earlier accepted-but-
-undelivered row, and the visible message changes only when the row or check that
-is really failing moves: it reports the first failing check of the first failing
-row, never every outstanding problem.
+The gate still stops at the first failing check of the first failing row, but
+the refusal now states where that row sits in the whole set it decides:
+`N of M rows block; this is the first (<assignmentId>, <disposition>)`. `M` is
+every row in `_finish_scope`; `N` counts every row the gate would refuse. The
+count replays the same four checks per row with `delivery_view(diagnostic=True)`,
+whose delivered-vs-not answer is the same predicate without that read's
+authority revalidation; a row whose evidence cannot be read counts as blocking,
+and the refusing row always counts. So an earlier accepted-but-undelivered row
+no longer hides a later unreviewed one, and fixing one row changes `N` rather
+than leaving the reader unable to tell whether the fix took. The diagnostic
+renders only the readiness buckets and the per-row entries: a display-only
+constant (`unregistered_intentions`) or a label with no consumer
+(`request_disposition`) would be read as a cause beside a refusal, so neither
+is emitted.
 
 **Decision:** no passive recommendation consumer is installed at continuation
 birth, ordinary wait or park. Qualify a canonical nonmutating dependency-read
@@ -3126,9 +3136,11 @@ answer text and that has no publication (`failed_no_output`). Every other
 disposition blocks exactly as before: `completed_unreviewed` (an accept is
 required), `failed_with_output` (the Worker produced an answer or a publication,
 so its lead must review or cancel it), `review_not_accepted`, `interrupted`,
-`truncated_unreviewed` (a terminal attempt that never completed; calling it
-`in_flight` would claim a liveness it does not have), `in_flight` (a live
-`pending`/`running` attempt) and `not_started`. Completion still requires every
+`truncated_unreviewed`, `superseded_unreviewed` (terminal attempts that never
+completed; calling either `in_flight` would claim a liveness it does not have),
+`in_flight` (only a live `pending`/`running` attempt), `unknown_status` (a
+missing or out-of-contract status, which likewise must not claim liveness) and
+`not_started`. Completion still requires every
 remaining Worker's exact accepted result, settled effects and confirmed
 canonical delivery; human review, approval and publication semantics are unchanged, no
 threshold, switch or new automation is added, and the rule never writes a review

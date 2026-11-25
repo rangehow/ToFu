@@ -61,6 +61,29 @@ def write_run_outputs(checkout, *, readable=True):
     return outputs
 
 
+def test_unmanaged_repository_withholds_only_tofu_artifacts(tmp_path):
+    """A user repository has commits but no tofu-managed.json: harness metadata
+    created by file tools must be withheld, while the deliverable stays staged."""
+    root = tmp_path / 'user'
+    write(root / 'notes.md', b'# notes\n')
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'config', 'user.name', 'User')
+    git(root, 'config', 'user.email', 'user@example.invalid')
+    git(root, 'add', '.')
+    git(root, 'commit', '-qm', 'base')
+    assert not (root / '.git' / 'tofu-managed.json').exists()
+    write(root / '.tofu/file-history/.gitignore', b'*\n!.gitignore\n')
+    write(root / '.tofu_env.json', b'{}\n')
+    write(root / 'deliverable.txt', b'keep me\n')
+
+    from lib.project_mod.managed_repository import unversioned_paths
+    def run(args):
+        return subprocess.run(['git', '-C', str(root), *args], check=True,
+                              capture_output=True).stdout
+
+    assert set(unversioned_paths(root, run)) == {'.tofu', '.tofu_env.json'}
+
+
 @pytest.fixture
 def folder(tmp_path):
     root = tmp_path / 'knowledge'

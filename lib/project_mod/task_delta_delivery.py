@@ -1070,7 +1070,9 @@ def checkout_reconstructible(root: Path, workspace: Path, captured: str) -> bool
     environments, caches, shared-data links and the FileHistory undo store go
     with it, so retired checkouts become spares instead of filling the volume.
     Untracked data the content policy withholds from staging keeps it: Git
-    holds no copy, so the checkout is its only one.
+    holds no copy, so the checkout is its only one. Harness metadata
+    (``.tofu*``) is the exception: it is Tofu's own rebuildable local state,
+    never the Worker's source, so staging withholds it without retaining.
     """
     from lib import integration_control as ic
     discovered = ic._git(workspace, ['rev-parse', '--show-toplevel', '--git-common-dir'])
@@ -1091,7 +1093,13 @@ def checkout_reconstructible(root: Path, workspace: Path, captured: str) -> bool
     with tempfile.TemporaryDirectory(prefix='tofu-reclaim-index-') as directory:
         current = ic._alternate_index_tree(workspace, captured, str(Path(directory) / 'index'),
                                            withheld=withheld)
-    return not withheld and current == ic._rev(root, captured + '^{tree}')
+    # Harness metadata (``.tofu*``) is Tofu's own rebuildable local state, not
+    # the Worker's uncaptured source: staging withholds it from every
+    # repository, and the owner decision retires it with the checkout. Any
+    # other withheld path is the only copy Git holds, so it keeps the checkout.
+    from lib.git_checkpoint_policy import checkpoint_harness_path
+    return (not [path for path in withheld if not checkpoint_harness_path(path)]
+            and current == ic._rev(root, captured + '^{tree}'))
 
 
 def _retire_captured_workspace(row, root, workspace, baseline, checkpoint):

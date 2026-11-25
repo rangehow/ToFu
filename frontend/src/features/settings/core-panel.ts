@@ -21,6 +21,7 @@ import {beginSettingsReadSession, currentSettingsReadSession, type SettingsReadS
 import {loadServerConfig, type CoreServerConfig} from './server-config-reader';
 import {renderSettingsDesktopCard, renderSettingsClientInfo} from './client-downloads';
 import { _i18nLang, t } from '../../i18n';
+import { resolveProviderIdentity, providerIdentityLabel } from '../../core/provider-identity';
 
 interface ProjectedModelEntry {
   model: ModelRoutingModelRow & {
@@ -106,6 +107,13 @@ function getAllModels(): ProjectedModelEntry[] {
   if (!routing) return result;
   const providers = new Map((routing.providers || []).map((row) => [row.provider_id, row] as const));
   const accesses = new Map((routing.provider_accesses || []).map((row) => [row.provider_access_id, row] as const));
+  const baseUrls = new Map<string, string[]>();
+  for (const connection of routing.connections || []) {
+    if (!connection.provider_access_id || !connection.base_url) continue;
+    const urls = baseUrls.get(connection.provider_access_id) || [];
+    urls.push(connection.base_url);
+    baseUrls.set(connection.provider_access_id, urls);
+  }
   const models = new Map((routing.models || []).map((row) => [
     (row.creator_id || '') + '\0' + (row.model_id || ''), row,
   ] as const));
@@ -130,11 +138,16 @@ function getAllModels(): ProjectedModelEntry[] {
       offering_id: offering.offering_id,
       pending_identity: false,
     });
+    const identity = resolveProviderIdentity({
+      providerId: provider.provider_id, name: provider.name,
+      displayName: access.display_name, brand: provider.brand,
+      baseUrls: baseUrls.get(access.provider_access_id) || [],
+    });
     const projectedProvider = {
       id: provider.provider_id,
       provider_id: provider.provider_id,
-      name: access.display_name || provider.name || provider.provider_id,
-      brand: provider.brand || '',
+      name: providerIdentityLabel(identity, t),
+      brand: identity.brand,
       enabled: (access.enabled as boolean | undefined) !== false,
     };
     result.push({

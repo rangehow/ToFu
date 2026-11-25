@@ -119,7 +119,7 @@ def test_account_candidate_layout_and_identity(browser, live_server, account_fix
             page.get_by_role('button', name='Toggle sidebar').click()
         page.locator('[data-tofu-action="openSettings()"]').first.click(timeout=6000)
         page.locator('.settings-tab[data-tab="oauth"]').click()
-        page.get_by_role('button', name='ChatGPT', exact=True).click()
+        page.get_by_role('button', name='Codex subscription', exact=True).click()
         expect(page.locator('#oauthCodexLoginBtn')).to_be_visible()
         page.add_script_tag(path=account_fixture_bundle)
         root = page.locator('#testAccountInventory')

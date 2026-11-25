@@ -1,5 +1,7 @@
 /** Owner-routing aggregate → model-first display rows. One capability union per model; pending offerings remain provider-scoped. */
 import type { ModelRoutingDocument, ReasoningControls } from '../../api/api-v1-model-routing.generated';
+import { resolveProviderIdentity, providerIdentityLabel } from '../../core/provider-identity';
+import { t } from '../../i18n';
 import type { PickerModel } from './types';
 export function projectModelPickerCatalog(value: ModelRoutingDocument | null | undefined,
   controls: readonly ReasoningControls[] = []): PickerModel[] {
@@ -13,6 +15,13 @@ export function projectModelPickerCatalog(value: ModelRoutingDocument | null | u
   ]));
   const providers = new Map((value.providers || []).map(row => [row.provider_id, row]));
   const accesses = new Map((value.provider_accesses || []).map(row => [row.provider_access_id, row]));
+  const baseUrls = new Map<string, string[]>();
+  for (const connection of value.connections || []) {
+    if (!connection.provider_access_id || !connection.base_url) continue;
+    const urls = baseUrls.get(connection.provider_access_id) || [];
+    urls.push(connection.base_url);
+    baseUrls.set(connection.provider_access_id, urls);
+  }
   const creators = new Map((value.creators || []).map(row => [row.creator_id, row]));
   const identity = (creator: string, model: string) => JSON.stringify([creator, model]);
   const models = new Map((value.models || []).map(row => [identity(row.creator_id, row.model_id), row]));
@@ -25,14 +34,20 @@ export function projectModelPickerCatalog(value: ModelRoutingDocument | null | u
     if (!provider || !access?.enabled || !offering.enabled || offering.stale || !supplied.has(offering.offering_id)) continue;
     const ref = offering.identity_state === 'confirmed' && offering.model;
     const model = ref ? models.get(identity(ref.creator_id, ref.model_id)) : null;
-    const name = access.display_name || provider.name || provider.provider_id;
+    const providerIdentity = resolveProviderIdentity({
+      providerId: provider.provider_id, name: provider.name,
+      displayName: access.display_name, brand: provider.brand,
+      baseUrls: baseUrls.get(access.provider_access_id) || [],
+    });
+    const name = providerIdentityLabel(providerIdentity, t);
+    const brand = providerIdentity.brand;
     if (!model) {
       const modelId = offering.pending_model_id || '';
       pending.push({ model_id: modelId, creator_id: '', creator_name: '',
         availability: availability.get(selectionKey('', modelId, provider.provider_id, offering.offering_id)),
         offering_id: offering.offering_id, provider_id: provider.provider_id, provider_name: name,
         capabilities: offering.capabilities || [], thinking_default: (offering.capabilities || []).includes('thinking'),
-        brand: provider.brand || '', routing_v2: true, pending_identity: true });
+        brand, routing_v2: true, pending_identity: true });
       continue;
     }
     const key = identity(model.creator_id, model.model_id);
@@ -47,7 +62,7 @@ export function projectModelPickerCatalog(value: ModelRoutingDocument | null | u
     }
     for (const capability of offering.capabilities || []) entry.capabilities.add(capability);
     entry.row.provider_options!.push({ provider_id: provider.provider_id, provider_name: name,
-      offering_id: offering.offering_id, brand: provider.brand || '',
+      offering_id: offering.offering_id, brand,
       availability: availability.get(selectionKey(model.creator_id, model.model_id, provider.provider_id, '')) });
   }
   for (const { row, capabilities } of automatic.values()) {

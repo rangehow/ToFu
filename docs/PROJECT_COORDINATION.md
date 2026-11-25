@@ -3125,12 +3125,12 @@ authority; it drops Coordinator wakes (the request itself) and withdrawn grants
 answer text and that has no publication (`failed_no_output`). Every other
 disposition blocks exactly as before: `completed_unreviewed` (an accept is
 required), `failed_with_output` (the Worker produced an answer or a publication,
-so its lead must review or cancel it), `review_not_accepted`,
+so its lead must review or cancel it), `review_not_accepted`, `interrupted`,
 `truncated_unreviewed` (a terminal attempt that never completed; calling it
-`in_flight` would claim a liveness it does not have), `interrupted`,
-`in_flight` (a live `pending`/`running` attempt) and `not_started`. Completion still requires every remaining
-Worker's exact accepted result, settled effects and confirmed canonical
-delivery; human review, approval and publication semantics are unchanged, no
+`in_flight` would claim a liveness it does not have), `in_flight` (a live
+`pending`/`running` attempt) and `not_started`. Completion still requires every
+remaining Worker's exact accepted result, settled effects and confirmed
+canonical delivery; human review, approval and publication semantics are unchanged, no
 threshold, switch or new automation is added, and the rule never writes a review
 nor drops a result. The refusal names each row's owning `requestAttemptId`,
 attempt `status`, `review` decision and readable `disposition`, and lists

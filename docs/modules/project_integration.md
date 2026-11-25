@@ -227,6 +227,24 @@ network volume, the reason it was removed; checking for a Stop only between comm
 waits out the one whole-tree walk. Specification:
 `tests/tasks_pkg/test_integration_checkpoint_stop.py`.
 
+**A checkpoint appears after the attempt settles; a delay is normal, a refusal is visible.**
+Automatic capture belongs to the delivery receiver, not to a write tool: a Worker's file edit
+or shell command changes bytes, the attempt settles, and the receiver's next pass mints the
+checkpoint. Delayed appearance is therefore normal and is not a missing checkpoint. The tool
+form (`integration_checkpoint`) is synchronous and returns the exact SHA or an error; the
+automatic form is polled through `origin.delivery` (`get_project_assignment`'s
+`delivery.status`/`reason`, also `GET /api/v4/project/integration/status`):
+- `pending` with `reason: ''` -- the receiver has not captured yet (not a failure);
+- `pending` with a `retryable ...` reason -- capture was interrupted and the next pass retries;
+- `blocked`/`failed` with the refusal reason -- capture refused and will not succeed until the
+  bytes change (`failed` is the classifier's permanent form, e.g. a forbidden runtime path);
+- `delivered` with a `checkpointSha` -- capture and publication finished.
+A pending state must never be reported as a verification failure. Specifications:
+`test_settlement_captures_a_shell_heredoc_change_without_a_file_tool`,
+`test_runtime_paths_refused_before_checkpoint_ref_and_index_untouched` and
+`test_transient_checkpoint_failure_remains_recoverable` in
+`tests/storage/test_integration_delivery.py`.
+
 **Repository admission does not span tests.** Problem: the integration worker,
 canonical-HEAD reconciliation and stable promotion held the repository-wide
 admission lock while their complete test command ran, so unrelated workspace

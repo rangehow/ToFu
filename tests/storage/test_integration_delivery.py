@@ -1573,3 +1573,27 @@ def test_task_registration_lost_ack_preserves_checkout_and_retry_input(repo, mon
     assert created['workspacePath'] == str(work)
     assert (work / 'base.txt').read_text() == 'base\n'
     assert (root / 'base.txt').read_text() == 'later source WIP\n'
+
+
+def test_settlement_captures_a_shell_heredoc_change_without_a_file_tool(repo):
+    """A Worker may author bytes only through the shell; settlement still captures them."""
+    root, work, owner = repo
+    delivery.bind_task_workspace(str(work), 'task', user_id=owner,
+                                 conversation_id='conv')
+    subprocess.run(
+        ['/bin/sh', '-c', "mkdir -p docs && cat >> docs/notes.md <<'EOF'\nshell only\nEOF\n"],
+        cwd=work, check=True)
+    receipt = delivery.settle_task_workspace(str(work), 'task', user_id=owner,
+                                             outcome='completed')
+    # Settlement records intent; the receiver lane mints the checkpoint later.
+    assert receipt['state'] == 'pending' and receipt['reason'] == ''
+    assert state.get_workspace(str(root), 'task', user_id=owner)['checkpoint_sha'] == ''
+    assert delivery.resume_pending_workspace_deliveries()
+    row = state.get_workspace(str(root), 'task', user_id=owner)
+    assert row['checkpoint_sha']
+    assert git(root, 'show', row['checkpoint_sha'] + ':docs/notes.md') == 'shell only'
+    assert ic.process_ready_once()
+    assert delivery.resume_pending_workspace_deliveries()
+    row = state.get_workspace(str(root), 'task', user_id=owner)
+    assert row['origin']['delivery']['state'] == 'delivered'
+    assert (root / 'docs' / 'notes.md').read_text() == 'shell only\n'

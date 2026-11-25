@@ -84,7 +84,7 @@
       }
     },
     "OAuthSubscriptionPricing": {
-      "description": "A subscription's price state. Known requires one unambiguous published tier; ambiguous lists tiers without choosing one; unknown names what is missing.",
+      "description": "A subscription's price state. Known requires one unambiguous published tier or the owner's stored choice; ambiguous lists tiers without choosing one; unknown names what is missing.",
       "type": "object",
       "additionalProperties": false,
       "required": ["status", "tiers", "accountCount"],
@@ -92,7 +92,11 @@
         "status": {"enum": ["known", "ambiguous", "unknown"]},
         "tiers": {"type": "array", "items": {"$ref": "#/$defs/OAuthSubscriptionPriceTier"}},
         "selected": {"$ref": "#/$defs/OAuthSubscriptionPriceTier"},
-        "missing": {"enum": ["not_published", "tier_unknown", "exchange_rate_unavailable", "account_not_connected"]},
+        "selectedTier": {"type": "string", "maxLength": 128},
+        "selectionSource": {"enum": ["owner", "provider", "published"]},
+        "selectionBasis": {"type": "string"},
+        "detectionNote": {"type": "string"},
+        "missing": {"enum": ["not_published", "tier_unknown", "tier_cleared", "tier_selection_invalid", "exchange_rate_unavailable", "account_not_connected"]},
         "accountCount": {"type": "integer", "minimum": 0},
         "monthlyPriceUsd": {"type": "number", "minimum": 0}
       }
@@ -101,7 +105,7 @@
       "description": "Price state per subscription plus the one display exchange rate used for every CNY conversion.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["exchangeRate", "providers"],
+      "required": ["exchangeRate", "providers", "revision"],
       "properties": {
         "exchangeRate": {
           "type": "object",
@@ -113,7 +117,8 @@
             "updatedAt": {"type": "integer", "minimum": 0}
           }
         },
-        "providers": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthSubscriptionPricing"}}
+        "providers": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthSubscriptionPricing"}},
+        "revision": {"type": "integer", "minimum": 0}
       }
     },
     "OAuthPlanQuota": {

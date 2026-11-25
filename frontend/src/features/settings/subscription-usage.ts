@@ -7,6 +7,7 @@
 import {t} from '../../i18n';
 import {request} from '../../api/transport';
 import {brandIconHtml} from '../../core/model-brand-icons';
+import {createOAuthAccountClient, type OAuthAccountCommand} from '../../api/oauth-accounts.generated';
 import {createOAuthUsageClient, type OAuthLoginUsage, type OAuthPlanQuota,
   type OAuthSubscriptionPriceTier, type OAuthSubscriptionPricing,
   type OAuthUsageSummary} from '../../api/oauth-usage.generated';
@@ -19,6 +20,7 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 let summary: OAuthUsageSummary | null = null;
 let generation = 0;
 let teardown: (() => void) | undefined;
+const busy = new Set<string>();
 
 function usd(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return '$0';
@@ -191,6 +193,8 @@ function metaForProvider(provider: string): SubscriptionValueMeta {
 
 function missingText(pricing: OAuthSubscriptionPricing): string {
   if (pricing.missing === 'tier_unknown') return t('settings.subscriptionValueMissingTier');
+  if (pricing.missing === 'tier_cleared') return t('settings.subscriptionValueMissingTierCleared');
+  if (pricing.missing === 'tier_selection_invalid') return t('settings.subscriptionValueMissingTierInvalid');
   if (pricing.missing === 'exchange_rate_unavailable') return t('settings.subscriptionValueMissingRate');
   if (pricing.missing === 'account_not_connected') return t('settings.subscriptionValueMissingAccount');
   return t('settings.subscriptionValueMissingNotPublished');
@@ -215,6 +219,80 @@ function whyText(row: SubscriptionValueRow, firstUnit: number | null): string {
     ? Math.round((row.unitCostUsd / firstUnit - 1) * 100) : 0;
   return used === null ? t('settings.subscriptionValueWhyHigherNoQuota', {percent})
     : t('settings.subscriptionValueWhyHigher', {percent, used});
+}
+
+function formulaText(row: SubscriptionValueRow): string | null {
+  if (!row.selected || row.unitCostUsd === null || row.monthlyPriceUsd === null
+      || row.monthlyPriceUsd <= 0) return null;
+  const amount = row.selected.currency === 'USD'
+    ? '$' + row.selected.amount : '¥' + row.selected.amount;
+  const base = {
+    price: amount,
+    tier: row.selected.name,
+    source: row.selected.sourceUrl,
+    checked: row.selected.checkedAt,
+    tokens: tokens(row.periodTokens),
+    cost: usd(row.unitCostUsd),
+  };
+  return row.accountCount > 1
+    ? t('settings.subscriptionValueFormulaAccounts', {
+        ...base, accounts: row.accountCount, usd: usd(row.monthlyPriceUsd)})
+    : t('settings.subscriptionValueFormula', base);
+}
+
+function selectionBasisText(row: SubscriptionValueRow): string | null {
+  if (row.pricing.selectionSource === 'provider' && row.pricing.selectionBasis) {
+    return t('settings.subscriptionValueSelectionBasis',
+      {basis: row.pricing.selectionBasis});
+  }
+  return null;
+}
+
+function detectionNoteText(row: SubscriptionValueRow): string | null {
+  if (row.pricing.selectionSource === 'owner' || !row.pricing.detectionNote) return null;
+  return t('settings.subscriptionValueDetectionNote',
+    {note: row.pricing.detectionNote});
+}
+
+function tierControl(row: SubscriptionValueRow): HTMLElement | null {
+  if (row.pricing.tiers.length < 2) return null;
+  const wrap = document.createElement('div');
+  wrap.className = 'oauth-value-tier';
+  const id = `oauthValueTier-${row.provider.replace(/[^a-z0-9_-]/gi, '-')}`;
+  const label = document.createElement('label');
+  label.className = 'oauth-value-tier-label';
+  label.setAttribute('for', id);
+  label.textContent = t('settings.subscriptionValueTierLabel');
+  const select = document.createElement('select');
+  select.id = id;
+  select.className = 'oauth-value-tier-select';
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = t('settings.subscriptionValueTierPlaceholder');
+  select.append(placeholder);
+  for (const tier of row.pricing.tiers) {
+    const option = document.createElement('option');
+    option.value = tier.name;
+    option.textContent = tierPrice(tier);
+    if (row.selected?.name === tier.name) option.selected = true;
+    select.append(option);
+  }
+  if (!row.selected) placeholder.selected = true;
+  select.disabled = busy.has(row.provider);
+  select.addEventListener('change', () => {
+    void writeTier(row.provider, select.value || null);
+  });
+  wrap.append(label, select);
+  if (row.selected) {
+    const clear = document.createElement('button');
+    clear.type = 'button';
+    clear.className = 'btn-small oauth-value-tier-clear';
+    clear.textContent = t('settings.subscriptionValueTierClear');
+    clear.disabled = busy.has(row.provider);
+    clear.addEventListener('click', () => void writeTier(row.provider, null));
+    wrap.append(clear);
+  }
+  return wrap;
 }
 
 function sourceText(row: SubscriptionValueRow): string {
@@ -288,11 +366,32 @@ function valueRow(row: SubscriptionValueRow, firstUnit: number | null): HTMLElem
     why.className = 'oauth-value-why';
     why.textContent = row.rank === null ? t('settings.subscriptionValueWhyZero') : whyText(row, firstUnit);
     item.append(billing, why);
+    const formula = formulaText(row);
+    if (formula) {
+      const line = document.createElement('p');
+      line.className = 'oauth-value-formula';
+      line.textContent = formula;
+      item.append(line);
+    }
+    const basis = selectionBasisText(row);
+    if (basis) {
+      const line = document.createElement('p');
+      line.className = 'oauth-value-basis';
+      line.textContent = basis;
+      item.append(line);
+    }
   } else {
     const missing = document.createElement('p');
     missing.className = 'oauth-value-billing';
     missing.textContent = missingText(row.pricing);
     item.append(missing);
+    const note = detectionNoteText(row);
+    if (note) {
+      const line = document.createElement('p');
+      line.className = 'oauth-value-detection';
+      line.textContent = note;
+      item.append(line);
+    }
     if (row.pricing.tiers.length) {
       const tiers = document.createElement('p');
       tiers.className = 'oauth-value-why';
@@ -315,6 +414,8 @@ function valueRow(row: SubscriptionValueRow, firstUnit: number | null): HTMLElem
       }
     }
   }
+  const tier = tierControl(row);
+  if (tier) item.append(tier);
   const source = document.createElement('p');
   source.className = 'oauth-value-source';
   source.textContent = sourceText(row);
@@ -547,6 +648,7 @@ function mount(): void {
     document.getElementById('oauthSubscriptionValueRanked')?.replaceChildren();
     document.getElementById('oauthSubscriptionValueZeroList')?.replaceChildren();
     document.getElementById('oauthSubscriptionValueUnrankedList')?.replaceChildren();
+    busy.clear();
     const value = document.getElementById('oauthSubscriptionValue');
     if (value) value.hidden = true;
     const rate = document.getElementById('oauthSubscriptionValueRate');
@@ -558,18 +660,56 @@ function mount(): void {
   paint();
 }
 
-async function refresh(): Promise<void> {
+async function writeTier(provider: string, tier: string | null): Promise<void> {
+  const revision = summary?.subscriptionPricing?.revision;
+  if (typeof revision !== 'number') return;
   const session = currentSettingsReadSession();
   if (!session?.isCurrent()) return;
-  const client = createOAuthUsageClient({get: path => request(path, {signal: session.scope.signal})});
-  let data: OAuthUsageSummary | null = null;
+  busy.add(provider);
+  paintValue();
   try {
-    data = await client.usage();
+    const client = createOAuthAccountClient({
+      get: path => request(path, {signal: session.scope.signal}),
+      post: (path, json) => request(path, {method: 'POST', json, signal: session.scope.signal}),
+    });
+    const body: OAuthAccountCommand = tier === null
+      ? {action: 'clear_tier', provider, expected_revision: revision}
+      : {action: 'select_tier', provider, tier, expected_revision: revision};
+    await client.command(body);
   } catch {
-    return; // A failed read leaves the cards without a usage block.
+    // A revision conflict or failed write leaves the committed choice in
+    // place; re-read it below instead of painting an optimistic selection.
+  } finally {
+    busy.delete(provider);
   }
-  if (!session.isCurrent()) return;
-  summary = data && data.status !== 'unavailable' ? data : null;
+  await reloadValue();
+}
+
+async function loadUsage(): Promise<{ok: boolean; data: OAuthUsageSummary | null}> {
+  const session = currentSettingsReadSession();
+  if (!session?.isCurrent()) return {ok: false, data: null};
+  const client = createOAuthUsageClient({get: path => request(path, {signal: session.scope.signal})});
+  try {
+    const data = await client.usage();
+    if (!session.isCurrent()) return {ok: false, data: null};
+    return {ok: true, data: data && data.status !== 'unavailable' ? data : null};
+  } catch {
+    return {ok: false, data: null}; // A failed read leaves the cards untouched.
+  }
+}
+
+async function reloadValue(): Promise<void> {
+  const read = await loadUsage();
+  if (!read.ok) return;
+  summary = read.data;
+  generation++;
+  paint();
+}
+
+async function refresh(): Promise<void> {
+  const read = await loadUsage();
+  if (!read.ok) return;
+  summary = read.data;
   generation++;
   mount();
 }

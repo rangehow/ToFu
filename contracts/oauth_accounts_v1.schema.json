@@ -11,6 +11,7 @@
     "flowId": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
     "alias": {"type": "string", "maxLength": 128},
     "apiKey": {"type": "string", "minLength": 1, "maxLength": 16384},
+    "tier": {"type": "string", "minLength": 1, "maxLength": 128},
     "accountStatus": {"enum": ["authorized", "needs_reauth", "disabled"]},
     "flowStatus": {"enum": ["pending", "exchanging", "authorized", "error"]},
     "code": {"type": "string", "minLength": 1, "maxLength": 16384},
@@ -91,7 +92,8 @@
         "default_account_id": {"type": ["string", "null"]},
         "model_count": {"type": "integer", "minimum": 0},
         "key_console_url": {"type": "string"},
-        "terms_url": {"type": "string"}
+        "terms_url": {"type": "string"},
+        "selectedTier": {"type": ["string", "null"], "maxLength": 128}
       }
     },
     "directory": {
@@ -100,7 +102,17 @@
       "required": ["revision", "subscriptions"],
       "properties": {
         "revision": {"$ref": "#/$defs/revision"},
-        "subscriptions": {"type": "array", "items": {"$ref": "#/$defs/subscription"}}
+        "subscriptions": {"type": "array", "items": {"$ref": "#/$defs/subscription"}},
+        "tierSelections": {
+          "type": "object",
+          "propertyNames": {"pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"},
+          "additionalProperties": {
+            "oneOf": [
+              {"$ref": "#/$defs/tier"},
+              {"type": "null"}
+            ]
+          }
+        }
       }
     },
     "flow": {
@@ -185,6 +197,23 @@
         },
         {
           "type": "object", "additionalProperties": false,
+          "required": ["action", "provider", "tier", "expected_revision"],
+          "properties": {
+            "action": {"const": "select_tier"}, "provider": {"$ref": "#/$defs/provider"},
+            "tier": {"$ref": "#/$defs/tier"},
+            "expected_revision": {"$ref": "#/$defs/revision"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["action", "provider", "expected_revision"],
+          "properties": {
+            "action": {"const": "clear_tier"}, "provider": {"$ref": "#/$defs/provider"},
+            "expected_revision": {"$ref": "#/$defs/revision"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
           "required": ["action", "provider", "flow_id", "code", "state"],
           "properties": {
             "action": {"const": "complete"}, "provider": {"$ref": "#/$defs/provider"},
@@ -211,6 +240,8 @@
     {"action": "default", "required": ["account_id", "expected_revision"], "optional": []},
     {"action": "remove", "required": ["account_id", "expected_revision"], "optional": []},
     {"action": "admit_supply", "required": ["account_id", "expected_revision"], "optional": []},
+    {"action": "select_tier", "required": ["tier", "expected_revision"], "optional": []},
+    {"action": "clear_tier", "required": ["expected_revision"], "optional": []},
     {"action": "complete", "required": ["flow_id", "code", "state"], "optional": []},
     {"action": "poll", "required": ["flow_id"], "optional": []}
   ],

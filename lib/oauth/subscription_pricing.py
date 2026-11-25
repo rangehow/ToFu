@@ -67,10 +67,57 @@ SUBSCRIPTION_PRICES: dict[str, tuple[PlanTier, ...]] = {
                  'https://opencode.ai/docs/console/go/', '2026-11-25',
                  'Per member per month; two-member minimum.'),
     ),
+    # ChatGPT plans are bought per account, not per workspace.  The Codex OAuth
+    # token's ``chatgpt_plan_type`` claim distinguishes ``plus`` from ``pro``
+    # but not which Pro plan was bought, so Pro always needs an explicit choice.
+    'codex': (
+        PlanTier('Plus', 20.0, 'USD', UNIT_PLAN,
+                 'https://help.openai.com/en/articles/6950777-what-is-chatgpt-plus',
+                 '2026-11-25'),
+        PlanTier('Pro 100', 100.0, 'USD', UNIT_PLAN,
+                 'https://help.openai.com/en/articles/9793128-what-is-chatgpt-pro',
+                 '2026-11-25'),
+        PlanTier('Pro 200', 200.0, 'USD', UNIT_PLAN,
+                 'https://help.openai.com/en/articles/9793128-what-is-chatgpt-pro',
+                 '2026-11-25'),
+        PlanTier('Pro 500', 500.0, 'USD', UNIT_PLAN,
+                 'https://help.openai.com/en/articles/9793128-what-is-chatgpt-pro',
+                 '2026-11-25'),
+    ),
+    'claude': (
+        PlanTier('Pro', 20.0, 'USD', UNIT_PLAN,
+                 'https://support.claude.com/en/articles/8325606-what-is-claude-pro',
+                 '2026-11-25'),
+        PlanTier('Max', 100.0, 'USD', UNIT_PLAN,
+                 'https://support.claude.com/en/articles/11049741-what-is-the-max-plan',
+                 '2026-11-25'),
+        PlanTier('Ultra', 200.0, 'USD', UNIT_PLAN,
+                 'https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan',
+                 '2026-11-25'),
+    ),
+    # Kimi sells region-specific memberships; the official help centre lists
+    # the China plans in CNY and the shared display rate converts them.  Kimi
+    # Code is included from Plus upward; Go does not include it.
+    'kimi': (
+        PlanTier('Plus', 99.0, 'CNY', UNIT_PLAN,
+                 'https://www.kimi.com/en/help/membership/membership-pricing',
+                 '2026-11-25', 'China membership plan; Kimi Code included.'),
+        PlanTier('Pro', 199.0, 'CNY', UNIT_PLAN,
+                 'https://www.kimi.com/en/help/membership/membership-pricing',
+                 '2026-11-25', 'China membership plan; Kimi Code included.'),
+        PlanTier('Max', 699.0, 'CNY', UNIT_PLAN,
+                 'https://www.kimi.com/en/help/membership/membership-pricing',
+                 '2026-11-25', 'China membership plan; Kimi Code included.'),
+        PlanTier('Ultra', 1399.0, 'CNY', UNIT_PLAN,
+                 'https://www.kimi.com/en/help/membership/membership-pricing',
+                 '2026-11-25', 'China membership plan; Kimi Code included.'),
+    ),
 }
 
 MISSING_NOT_PUBLISHED = 'not_published'
 MISSING_TIER_UNKNOWN = 'tier_unknown'
+MISSING_TIER_CLEARED = 'tier_cleared'
+MISSING_TIER_SELECTION_INVALID = 'tier_selection_invalid'
 MISSING_EXCHANGE_RATE = 'exchange_rate_unavailable'
 MISSING_ACCOUNT = 'account_not_connected'
 
@@ -127,31 +174,63 @@ def _tier_payload(tier: PlanTier, rate: float | None) -> dict:
     return row
 
 
-def subscription_price(provider: str, rate: float | None) -> dict:
-    """One provider's entitlement price state; never guesses a tier."""
+def subscription_price(provider: str, rate: float | None,
+                       selected_tier: str | None = None, *,
+                       cleared: bool = False) -> dict:
+    """One provider's entitlement price state; never guesses a tier.
+
+    ``selected_tier`` is the owner's explicit choice.  ``cleared`` records an
+    explicit clear, which suppresses any provider-side hint and stays
+    unranked.  With neither, one published tier is unambiguous; several tiers
+    stay ``ambiguous`` until the owner chooses.
+    """
     tiers = SUBSCRIPTION_PRICES.get(str(provider or ''))
     if not tiers:
         return {'status': 'unknown', 'tiers': [],
                 'missing': MISSING_NOT_PUBLISHED}
     payload = [_tier_payload(tier, rate) for tier in tiers]
+    if cleared:
+        return {'status': 'unknown', 'tiers': payload,
+                'missing': MISSING_TIER_CLEARED}
+    if selected_tier is not None:
+        match = next((tier for tier in payload
+                      if tier['name'] == selected_tier), None)
+        if match is None:
+            return {'status': 'unknown', 'tiers': payload,
+                    'missing': MISSING_TIER_SELECTION_INVALID,
+                    'selectedTier': selected_tier}
+        if 'amountUsd' not in match:
+            return {'status': 'unknown', 'tiers': payload,
+                    'missing': MISSING_EXCHANGE_RATE,
+                    'selectedTier': selected_tier}
+        return {'status': 'known', 'tiers': payload, 'selected': match,
+                'selectionSource': 'owner'}
     if len(payload) > 1:
         return {'status': 'ambiguous', 'tiers': payload,
                 'missing': MISSING_TIER_UNKNOWN}
     if 'amountUsd' not in payload[0]:
         return {'status': 'unknown', 'tiers': payload,
                 'missing': MISSING_EXCHANGE_RATE}
-    return {'status': 'known', 'tiers': payload, 'selected': payload[0]}
+    return {'status': 'known', 'tiers': payload, 'selected': payload[0],
+            'selectionSource': 'published'}
 
 
-def build_subscription_pricing(subscriptions) -> dict:
+def build_subscription_pricing(subscriptions, selections=None, detected=None) -> dict:
     """Project every directory subscription's price state.
 
     ``monthlyPriceUsd`` multiplies one plan's price by its connected account
     count.  A plan key is a separately purchased subscription (vendors forbid
     sharing it), and a ChatGPT account is its own plan; a plan with zero
     accounts has no current charge.  An ambiguous tier never multiplies.
+
+    ``selections`` is the owner's stored decision per provider: a tier name,
+    or ``None`` for an explicit clear.  ``detected`` carries provider claims
+    that name exactly one catalogue tier; it is consulted only when the owner
+    made no decision for that provider.
     """
     exchange = _exchange_rate()
+    selections = selections if isinstance(selections, dict) else {}
+    detected = detected if isinstance(detected, dict) else {}
     providers: dict[str, dict] = {}
     for row in subscriptions or ():
         if not isinstance(row, dict):
@@ -159,7 +238,26 @@ def build_subscription_pricing(subscriptions) -> dict:
         provider = str(row.get('provider') or '')
         if not provider:
             continue
-        pricing = subscription_price(provider, exchange.get('usdToCny'))
+        cleared = provider in selections and selections[provider] is None
+        selected_tier = selections.get(provider) if provider in selections else None
+        detection = (detected.get(provider)
+                     if provider not in selections and not cleared else None)
+        source = 'owner' if selected_tier is not None else None
+        basis = ''
+        if (source is None and isinstance(detection, dict)
+                and detection.get('tier')):
+            selected_tier = detection['tier']
+            source = 'provider'
+            basis = str(detection.get('basis') or '')
+        pricing = subscription_price(
+            provider, exchange.get('usdToCny'), selected_tier, cleared=cleared)
+        if source and pricing.get('status') == 'known':
+            pricing['selectionSource'] = source
+            if basis:
+                pricing['selectionBasis'] = basis
+        if (isinstance(detection, dict) and detection.get('note')
+                and not cleared):
+            pricing['detectionNote'] = str(detection['note'])
         account_count = row.get('account_count')
         account_count = (account_count if type(account_count) is int
                          and account_count > 0 else 0)
@@ -180,6 +278,8 @@ __all__ = [
     'MISSING_ACCOUNT',
     'MISSING_EXCHANGE_RATE',
     'MISSING_NOT_PUBLISHED',
+    'MISSING_TIER_CLEARED',
+    'MISSING_TIER_SELECTION_INVALID',
     'MISSING_TIER_UNKNOWN',
     'PERIOD_MONTH',
     'SUBSCRIPTION_PRICES',

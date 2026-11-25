@@ -131,8 +131,11 @@ class SubscriptionAccounts:
 
     def directory(self, boundary):
         """One read of every subscription's connection and account summary."""
+        from lib.oauth.subscription_tiers import tier_selections
+
         current = self.repository.get(boundary)
         accounts = current.document.get(ACCOUNT_FIELD, ())
+        selections = tier_selections(current.document)
         subscriptions = []
         for spec in subscription_specs():
             namespace = account_provider_for_subscription(spec.provider_id)
@@ -180,8 +183,10 @@ class SubscriptionAccounts:
                 'model_count': model_count,
                 'key_console_url': spec.key_console_url,
                 'terms_url': spec.terms_url,
+                'selectedTier': selections.get(spec.provider_id),
             })
-        return {'revision': current.revision, 'subscriptions': subscriptions}
+        return {'revision': current.revision, 'subscriptions': subscriptions,
+                'tierSelections': selections}
 
     # ── OAuth account flows ────────────────────────────────────────────
 
@@ -373,6 +378,48 @@ class SubscriptionAccounts:
             except Exception:
                 pass
             raise
+        return committed.revision
+
+    # ── Subscription tier selection ────────────────────────────────────
+
+    def select_tier(self, boundary, provider, tier, expected_revision):
+        """Record the owner's purchased official tier for one subscription."""
+        from lib.oauth import subscription_tiers
+
+        subscription_tiers.validate_tier(provider, tier)
+        current = self.repository.get(boundary)
+        if current.revision != expected_revision:
+            raise ModelRoutingError(
+                'Subscription tier selections changed',
+                kind='model_routing_revision_conflict')
+        selections = subscription_tiers.tier_selections(current.document)
+        if selections.get(provider) == tier:
+            return current.revision
+        selections[provider] = tier
+        committed = self.repository.compare_and_swap(
+            boundary,
+            {**current.document, subscription_tiers.TIER_FIELD: selections},
+            expected_revision=expected_revision, tier_mutation=True)
+        return committed.revision
+
+    def clear_tier(self, boundary, provider, expected_revision):
+        """Forget the owner's tier; an explicit clear stays unranked."""
+        from lib.oauth import subscription_tiers
+
+        subscription_tiers.selectable_tiers(provider)
+        current = self.repository.get(boundary)
+        if current.revision != expected_revision:
+            raise ModelRoutingError(
+                'Subscription tier selections changed',
+                kind='model_routing_revision_conflict')
+        selections = subscription_tiers.tier_selections(current.document)
+        if selections.get(provider, 'absent') is None:
+            return current.revision
+        selections[provider] = None
+        committed = self.repository.compare_and_swap(
+            boundary,
+            {**current.document, subscription_tiers.TIER_FIELD: selections},
+            expected_revision=expected_revision, tier_mutation=True)
         return committed.revision
 
     # ── Shared account commands ────────────────────────────────────────

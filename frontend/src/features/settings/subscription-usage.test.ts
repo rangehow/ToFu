@@ -16,6 +16,7 @@ vi.mock('../../i18n', () => ({
 vi.mock('./panel-read-session', () => ({ currentSettingsReadSession: () => session }));
 
 const USAGE_PATH = '/api/v4/oauth/usage';
+const COMMANDS_PATH = '/api/v4/oauth/accounts/commands';
 
 function login(costUsd: number, requests = 3, priced = requests) {
   const today = new Date().toISOString().slice(0, 10);
@@ -62,12 +63,15 @@ function summary(): OAuthUsageSummary {
     },
     subscriptionPricing: {
       exchangeRate: {usdToCny: 7, source: 'api', updatedAt: 1},
+      revision: 7,
       providers: {
         claude: {status: 'known', tiers: [tier('Pro', 20, 'USD', 20)],
-          selected: tier('Pro', 20, 'USD', 20), accountCount: 1, monthlyPriceUsd: 20},
+          selected: tier('Pro', 20, 'USD', 20), selectionSource: 'published',
+          accountCount: 1, monthlyPriceUsd: 20},
         bailian_coding_plan: {status: 'known',
           tiers: [tier('Pro', 200, 'CNY', 28.571429)],
-          selected: tier('Pro', 200, 'CNY', 28.571429), accountCount: 1,
+          selected: tier('Pro', 200, 'CNY', 28.571429),
+          selectionSource: 'published', accountCount: 1,
           monthlyPriceUsd: 28.571429},
         opencode_go: {status: 'ambiguous',
           tiers: [tier('Go', 10, 'USD', 10), tier('Go Plus', 40, 'USD', 40)],
@@ -256,8 +260,11 @@ describe('subscription usage projection', () => {
       .toEqual(expect.arrayContaining(['glm-coding-plan', 'opencode_go']));
     const opencode = unranked.find(row => row.dataset.provider === 'opencode_go')!;
     expect(opencode.querySelector('.oauth-value-unknown')!.textContent).toBe('settings.subscriptionValueUnknown');
+    expect(opencode.querySelector('.oauth-value-rank')).toBeNull();
     expect(opencode.textContent).toContain('settings.subscriptionValueMissingTier');
     expect(opencode.textContent).toContain('settings.subscriptionValueTiers');
+    expect(opencode.textContent).not.toContain('settings.subscriptionValueFormula');
+    expect(opencode.querySelector('select.oauth-value-tier-select')).not.toBeNull();
     // Each official tier's own unit cost is shown, without choosing one.
     expect(opencode.textContent).toContain('settings.subscriptionValueTierCost');
     expect(opencode.textContent).toContain('"cost":"$16.20"');
@@ -284,5 +291,133 @@ describe('subscription usage projection', () => {
       [old]: {requests: 1, tokens: 999, costUsd: 1},
     };
     expect(periodTokenCount(record, Date.now())).toBe(120);
+  });
+
+  it('ranks after the owner selects a tier and unranks after clearing', async () => {
+    let selected: string | null = null;
+    const go = tier('Go', 10, 'USD', 10);
+    const plus = tier('Go Plus', 40, 'USD', 40);
+    request.mockReset().mockImplementation(async (path: string, options?: {json?: any}) => {
+      if (path === USAGE_PATH) {
+        const data = summary();
+        if (selected) {
+          data.subscriptionPricing!.providers.opencode_go = {
+            status: 'known', tiers: [go, plus], selected: plus,
+            selectionSource: 'owner', accountCount: 2, monthlyPriceUsd: 80,
+          };
+          data.subscriptionPricing!.revision = 8;
+        }
+        return data;
+      }
+      if (path === COMMANDS_PATH) {
+        selected = options?.json?.action === 'select_tier' ? options.json.tier : null;
+        return {revision: 8};
+      }
+      throw new Error(`unexpected path ${path}`);
+    });
+
+    await subscriptionUsage.refresh();
+    const before = document.querySelector<HTMLElement>(
+      '#oauthSubscriptionValueUnrankedList [data-provider="opencode_go"]')!;
+    expect(before.querySelector('.oauth-value-rank')).toBeNull();
+    expect(before.textContent).toContain('settings.subscriptionValueMissingTier');
+    const select = before.querySelector<HTMLSelectElement>('select.oauth-value-tier-select')!;
+    expect(select).not.toBeNull();
+
+    select.value = 'Go Plus';
+    select.dispatchEvent(new Event('change', {bubbles: true}));
+    await vi.waitFor(() => {
+      expect([...document.querySelectorAll<HTMLElement>('#oauthSubscriptionValueRanked .oauth-value-row')]
+        .map(row => row.dataset.provider)).toContain('opencode_go');
+    });
+
+    const rankedRows = [...document.querySelectorAll<HTMLElement>(
+      '#oauthSubscriptionValueRanked .oauth-value-row')];
+    expect(rankedRows.map(row => row.dataset.provider))
+      .toEqual(['claude', 'bailian_coding_plan', 'opencode_go']);
+    expect(rankedRows.map(row => row.querySelector('.oauth-value-number')!.textContent))
+      .toEqual([
+        expect.stringContaining('$16.20'),
+        expect.stringContaining('$23.14'),
+        expect.stringContaining('$64.80'),
+      ]);
+    const ranked = document.querySelector<HTMLElement>(
+      '#oauthSubscriptionValueRanked [data-provider="opencode_go"]')!;
+    expect(ranked.querySelector('.oauth-value-rank')).not.toBeNull();
+    expect(ranked.textContent).toContain('settings.subscriptionValueFormula');
+    expect(ranked.textContent).toContain('"price":"$40"');
+    expect(ranked.textContent).toContain('"tier":"Go Plus"');
+    expect(ranked.textContent).toContain('"tokens":"1.2M"');
+    expect(ranked.textContent).toContain('"cost":"$64.80"');
+
+    const clear = ranked.querySelector<HTMLButtonElement>('.oauth-value-tier-clear')!;
+    clear.click();
+    await vi.waitFor(() => {
+      expect([...document.querySelectorAll<HTMLElement>('#oauthSubscriptionValueUnrankedList .oauth-value-row')]
+        .map(row => row.dataset.provider)).toContain('opencode_go');
+    });
+
+    const calls = request.mock.calls.filter(([path]) => path === COMMANDS_PATH)
+      .map(([, options]) => options.json);
+    expect(calls).toEqual([
+      {action: 'select_tier', provider: 'opencode_go', tier: 'Go Plus', expected_revision: 7},
+      {action: 'clear_tier', provider: 'opencode_go', expected_revision: 8},
+    ]);
+  });
+
+  it('shows a provider claim basis and an undecidable hint', async () => {
+    const data = summary();
+    data.subscriptionPricing!.providers.codex = {
+      status: 'known', tiers: [tier('Plus', 20, 'USD', 20)],
+      selected: tier('Plus', 20, 'USD', 20), selectionSource: 'provider',
+      selectionBasis: 'Codex token chatgpt_plan_type=plus', accountCount: 1,
+      monthlyPriceUsd: 20,
+    };
+    data.subscriptionPricing!.providers.opencode_go = {
+      status: 'ambiguous', tiers: [tier('Go', 10, 'USD', 10), tier('Go Plus', 40, 'USD', 40)],
+      missing: 'tier_unknown', detectionNote: 'plan_type=pro matches three Pro tiers',
+      accountCount: 2,
+    };
+    request.mockReset().mockImplementation(async (path: string) => {
+      if (path === USAGE_PATH) return data;
+      throw new Error(`unexpected path ${path}`);
+    });
+
+    await subscriptionUsage.refresh();
+    const codex = document.querySelector<HTMLElement>(
+      '#oauthSubscriptionValueRanked [data-provider="codex"]')!;
+    expect(codex.textContent).toContain('settings.subscriptionValueSelectionBasis');
+    expect(codex.textContent).toContain('chatgpt_plan_type=plus');
+    const opencode = document.querySelector<HTMLElement>(
+      '#oauthSubscriptionValueUnrankedList [data-provider="opencode_go"]')!;
+    expect(opencode.textContent).toContain('settings.subscriptionValueDetectionNote');
+    expect(opencode.textContent).toContain('plan_type=pro matches three Pro tiers');
+  });
+
+  it('keeps a cleared or stale tier unranked without a price', async () => {
+    const data = summary();
+    data.subscriptionPricing!.providers.opencode_go = {
+      status: 'unknown', tiers: [tier('Go', 10, 'USD', 10), tier('Go Plus', 40, 'USD', 40)],
+      missing: 'tier_cleared', accountCount: 2,
+    };
+    data.subscriptionPricing!.providers.tencent_coding_plan = {
+      status: 'unknown',
+      tiers: [tier('Lite', 40, 'CNY', 5.714286), tier('Pro', 200, 'CNY', 28.571429)],
+      missing: 'tier_selection_invalid', selectedTier: 'Retired', accountCount: 1,
+    };
+    request.mockReset().mockImplementation(async (path: string) => {
+      if (path === USAGE_PATH) return data;
+      throw new Error(`unexpected path ${path}`);
+    });
+
+    await subscriptionUsage.refresh();
+    const cleared = document.querySelector<HTMLElement>(
+      '#oauthSubscriptionValueUnrankedList [data-provider="opencode_go"]')!;
+    expect(cleared.textContent).toContain('settings.subscriptionValueMissingTierCleared');
+    expect(cleared.querySelector('.oauth-value-rank')).toBeNull();
+    const stale = document.querySelector<HTMLElement>(
+      '#oauthSubscriptionValueUnrankedList [data-provider="tencent_coding_plan"]')!;
+    expect(stale.textContent).toContain('settings.subscriptionValueMissingTierInvalid');
+    expect(stale.querySelector('.oauth-value-rank')).toBeNull();
   });
 });

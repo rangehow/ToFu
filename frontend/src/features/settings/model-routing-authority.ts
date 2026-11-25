@@ -42,6 +42,7 @@ export interface ModelRoutingDocument {
   contract_version?: string;
   providers?: ReadonlyArray<ModelRoutingProviderRow>;
   provider_accesses?: ReadonlyArray<ModelRoutingAccessRow>;
+  connections?: ReadonlyArray<{ provider_access_id?: string; base_url?: string }>;
   models?: ReadonlyArray<ModelRoutingModelRow>;
   offerings?: ReadonlyArray<ModelRoutingOfferingRow>;
   deployments?: ReadonlyArray<{ offering_id: string }>;

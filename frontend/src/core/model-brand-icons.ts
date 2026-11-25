@@ -108,6 +108,11 @@ export const MODEL_BRAND_ICONS: Readonly<Record<string, string>> = Object.freeze
   // the `.stg-brand-icon svg { fill: currentColor }` rule (same pattern as
   // openbmb's hardcoded blue).
   longcat: '<svg viewBox="0 0 24 24" fill-rule="evenodd"><path clip-rule="evenodd" fill="#29E154" d="M.507 19.883a.507.507 0 01-.489-.642L4.29 3.745a1.013 1.013 0 011.533-.578l5.622 3.687a1.013 1.013 0 001.11 0L18.2 3.165a1.013 1.013 0 011.532.58l4.25 15.497a.506.506 0 01-.49.64H18.07a6.297 6.297 0 001.53-4.115v-.177a6.09 6.09 0 00-1.513-4.017l-.697-3.495a.438.438 0 00-.694-.266L14.07 9.781a.748.748 0 01-.654.121 5.156 5.156 0 00-2.833 0 .746.746 0 01-.653-.121L7.302 7.81a.435.435 0 00-.688.269l-.675 3.652a5.36 5.36 0 00-1.539 3.76v.333c0 1.474.527 2.9 1.488 4.02l.032.038H.507z"/><path d="M9.213 16.843h1.52v-3.546h-1.29l-.23 3.546zm5.573 0h-1.52v-3.546h1.29l.23 3.546z" fill="#fff"/></svg>',
+  // Alibaba Bailian (阿里云百炼) — mono mark verbatim from lobehub/lobe-icons
+  // (MIT), packages/static-svg/icons/bailian.svg; brand color #615ced is that
+  // source's COLOR_PRIMARY. Used by the Token Plan endpoint family
+  // (token-plan-*.maas.aliyuncs.com).
+  bailian: '<svg viewBox="0 0 24 24" fill="currentColor" fill-rule="evenodd"><path d="M6.336 8.919v6.162l5.335-3.083L6.337 8.92z" fill-opacity=".4"/><path d="M21.394 5.288s-.006-.006-.01-.006L17.01 2.754 6.336 8.92l5.335 3.082 9.701-5.6.016-.01a.635.635 0 00.006-1.1v-.003z" fill-opacity=".8"/><path d="M21.71 12.465a.62.62 0 00-.316.085s-.006 0-.009.003l-4.375 2.528 5.05 2.915h.006a2.06 2.06 0 00.28-1.04v-3.855a.637.637 0 00-.636-.636z"/><path d="M22.06 17.996l-5.05-2.915L6.34 21.242l4.27 2.465s.016.006.022.012a2.102 2.102 0 002.093 0c.006-.003.016-.006.022-.012l8.538-4.93c.003 0 .006-.003.01-.006.321-.183.589-.45.775-.772h-.006l-.004-.003z" fill-opacity=".8"/><path d="M11.672 11.998l-5.336 3.083-1.444.832-3.605 2.083H1.28c.173.303.416.555.709.738l.078.044.016.01.02.012 4.232 2.442 10.671-6.161-5.335-3.082z"/><path d="M12.74.29c-.1-.06-.208-.107-.315-.148-.02-.006-.038-.016-.057-.022a2.121 2.121 0 00-.7-.12c-.233 0-.457.038-.668.11l-.031.01a2.196 2.196 0 00-.372.17L2.068 5.222s-.003 0-.006.003c-.324.183-.592.451-.781.773h.006l5.049 2.918L17.01 2.758 12.74.29z" fill-opacity=".6"/><path d="M1.287 6.001H1.28A2.06 2.06 0 001 7.041v9.915c0 .378.1.735.28 1.043h.007l5.049-2.918V8.919l-5.05-2.918z" fill-opacity=".3"/></svg>',
   // OpenCode — the console favicon's terminal-frame mark (opencode.ai/favicon.svg):
   // a white frame and recessed inner block on the brand's near-black square,
   // reduced to the frame so it reads as a coherent badge on either theme.
@@ -154,6 +159,7 @@ export const MODEL_BRAND_COLORS: Readonly<Record<string, string>> = Object.freez
   ovhcloud: '#777777', aihubmix: '#777777', demonroute: '#777777', xiaomi: '#FF6900',
   longcat: '#29E154',
   opencode: '#888888',
+  bailian: '#615ced',
   catpaw: '#F97316',
   generic: '#888',
 });

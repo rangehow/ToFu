@@ -188,6 +188,13 @@ def try_pressure_l1(messages, task, *, target_tokens, total_tokens,
             evidence['paybackRounds'] = payback
         if task is not None:
             task['_lastPressureL1'] = evidence
+        # One grep-able line per accepted rewrite: its cost is the invalidated
+        # suffix, so the ordinary log can report it without the summary ledger.
+        logger.info('[PressureL1] conv=%s mode=%s before=%d after=%d '
+                    'stable=%d rewrite=%d target=%d',
+                    owner or '?', mode, int(total_tokens), int(after),
+                    int(stable_prefix), int(max(0, after - stable_prefix)),
+                    int(target_tokens))
         try:
             audit_log('context_pressure_l1', conv=owner,
                       task=str((task or {}).get('id') or ''), **evidence)

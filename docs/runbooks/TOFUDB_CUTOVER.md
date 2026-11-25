@@ -143,8 +143,8 @@ service on SQLite.
 ## 3. Backup (checksum + location)
 
 ```sh
-STAMP=$(date +%Y%m%d-%H%M%S)
-BK="data/backups/cutover-$STAMP"
+export STAMP=$(date +%Y%m%d-%H%M%S)
+export BK="data/backups/cutover-$STAMP"
 mkdir -p "$BK"
 cp --reflink=auto data/tofu.db "$BK/tofu.db"
 for ext in wal shm; do [ -f "data/tofu.db-$ext" ] && cp --reflink=auto "data/tofu.db-$ext" "$BK/tofu.db-$ext"; done

@@ -158,6 +158,11 @@ def _cause_observed(repository, coordinator_id, summaries, *, predecessor_id=Non
     if predecessor and predecessor.get('status') == 'failed':
         return _durably_observed(repository, coordinator_id, predecessor, phases)
     if observation is None:
+        # The hint is process-local; a completed predecessor's own durable
+        # settlement observations survive a recovery pass in another process.
+        if predecessor and predecessor.get('status') == 'completed':
+            return _durably_observed(repository, coordinator_id, predecessor, phases,
+                                     include_predecessor=True)
         return False
     reported = observation['reported']
     return all(reported.get(summary['assignment_id'])
@@ -165,7 +170,7 @@ def _cause_observed(repository, coordinator_id, summaries, *, predecessor_id=Non
                for summary, phase in phases if phase in _CAUSE_PHASES)
 
 
-def _durably_observed(repository, coordinator_id, predecessor, phases):
+def _durably_observed(repository, coordinator_id, predecessor, phases, *, include_predecessor=False):
     if predecessor.get('conversationId') != coordinator_id:
         return False
     before = repository.read_turn(coordinator_id, predecessor['turnId'], projection=False) or {}
@@ -174,11 +179,14 @@ def _durably_observed(repository, coordinator_id, predecessor, phases):
         return False
     later = repository.turn_list(coordinator_id, user_id=repository.owner,
                                  lane_id=lane, after_ordinal=ordinal, light=True).get('turns', [])
+    turns = ([before] if include_predecessor else []) + later
     causes = [row for row, phase in phases if phase in _CAUSE_PHASES]
-    for turn in reversed(later):
+    for turn in reversed(turns):
         observed = (turn.get('settlement') or {}).get('coordinatorWorkerObservations')
+        is_predecessor = include_predecessor and turn is before
         if (turn.get('status') != 'completed' or turn.get('laneId') != lane
-                or type(turn.get('ordinal')) is not int or turn['ordinal'] <= ordinal
+                or type(turn.get('ordinal')) is not int
+                or (turn['ordinal'] < ordinal if is_predecessor else turn['ordinal'] <= ordinal)
                 or not turn.get('currentAttemptId') or not observed):
             continue
         for row in causes:
@@ -194,7 +202,10 @@ def _durably_observed(repository, coordinator_id, predecessor, phases):
                     or witness.get('resultRevision') != model_context_revision(result)):
                 break
         else:
-            return bool(causes)
+            # A completed predecessor that observed only pending Workers has no
+            # actionable cause left; its delivering/running frontier wakes on the
+            # next settlement, not on an empty recovery pass.
+            return True if (include_predecessor and not causes) else bool(causes)
     return False
 
 

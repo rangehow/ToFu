@@ -278,6 +278,64 @@ def test_a_newer_settlement_than_the_reported_one_wakes(run):
     assert r.wake() == ['accepted']
 
 
+def test_a_cross_process_empty_poll_observation_suppresses_the_results_wake(run):
+    """The 12:32 incident: an empty poll saw two delivering Workers, the Turn ended,
+    and another process's recovery pass must not mint a no-news results wake."""
+    from copy import deepcopy
+    from lib.project_dispatch import admission
+
+    r = run
+    r.service.publication_wake = lambda: None
+    r.service.publication_release = lambda *a, **kw: None
+
+    def publishing(key):
+        worker = delegate(r, key)
+        end(r, worker, delivered=False)
+        attempt = r.attempts[worker['execution']['attemptId']]
+        work_id = worker['execution']['taskId']
+        r.workspaces[work_id] = {
+            'task_id': work_id, 'user_id': 7, 'project_root': '/project',
+            'checkpoint_sha': 'a' * 40, 'state': 'checkpointed',
+            'origin': {admission.KEY: r.c.repo.admission(worker['id']),
+                       'sourceSnapshot': 'b' * 40,
+                       'delivery': {'state': 'pending', 'phase': 'checkpoint',
+                                    'taskOutcome': 'completed', 'checkpointSha': 'a' * 40,
+                                    'executorTaskId': attempt['taskId']}}}
+        review = r.call('review_project_work', assignment_id=worker['id'], result_revision=1,
+                        decision='accept', note='Verified exact code', checkpoint_sha='a' * 40)
+        assert 'error' not in review, review
+        return worker
+
+    first = publishing('first')
+    second = publishing('second')
+    outcome = r.call('poll', ids=[first['id'], second['id']], wait_s=0)
+    assert 'error' not in outcome, outcome
+    assert set(outcome['pending']['delivering']) == {first['id'], second['id']}
+    # The Turn ends in another process: its durable settlement carries what the
+    # empty poll observed, but this process has no lane hint.
+    reports = r.task['_coordinatorWorkerReports']
+    turn_id = r.attempts['coordinator-attempt']['turnId']
+    r.turns.setdefault(turn_id, {'turnId': turn_id}).update({
+        'conversationId': 'coordinator', 'status': 'completed', 'laneId': 'main', 'ordinal': 10,
+        'currentAttemptId': 'coordinator-attempt',
+        'settlement': {'coordinatorWorkerObservations': dict(reports['observed_results'])}})
+    r.attempts['coordinator-attempt']['status'] = 'completed'
+    continuation._LANE_OBSERVATIONS.clear()
+    before = deepcopy(r.c.repo.list())
+    created_before = len(r.created)
+    # The recovery pass may authorize its own row, but the durable observation
+    # gate must defer its birth: no Coordinator Turn starts on unchanged news.
+    assert r.wake() == ['deferred']
+    assert len(r.created) == created_before
+    assert controls(r)[0]['execution'] is None
+    # Its assignment bytes are the pending authorization, not a started Turn.
+    assert r.c.repo.list()[:len(before)] == before
+    # A genuinely new held delivery is still news and wakes the lead once.
+    r.workspaces[second['execution']['taskId']]['origin']['delivery'].update(
+        state='blocked', reason='project_publication_authority_missing')
+    assert r.wake() == ['accepted'] and len(controls(r)) == 1
+
+
 def test_the_settlement_drain_records_a_completed_coordinator_attempts_reports(monkeypatch):
     from lib import turn_lifecycle
     from threading import RLock

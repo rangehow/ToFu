@@ -13,6 +13,9 @@
   `client-downloads.ts` owns desktop/mobile release-card projection.
   `model-routing-authority.ts` owns routing reads, draft/CAS state and
   serialized persistence through those existing live bindings.
+  A never-loaded editor (null document) is not a draft: preserveDraft and
+  keepDirtyDraft reads must load and adopt the committed authority on a fresh
+  page, so subscription cards cannot project a saved login as signed out.
   Credential replacements use the same queue and settle each acknowledged key
   before refreshing the complete authority; Save never clears the whole draft.
 - `save-export.ts` coordinates the Settings save. `save-input.ts` captures
@@ -45,6 +48,13 @@
   close; committed routing refreshes preserve current drafts and credentials.
   `codex-shared-login.ts` captures separate commit and presentation callbacks.
   Device observation is per provider; a card retires only its own.
+- `subscription-usage.ts` owns the local usage record presentation: one
+  `/api/v4/oauth/usage` read per opening paints tile summaries and per-login
+  detail blocks (public-price equivalent, 14-day chart). It reads only the
+  projection, never credentials; container observers re-paint retained
+  summaries when the directory or plan presenters rebuild their lists.
+  Start with `subscription-usage.test.ts`, then
+  `tests/frontend/test_settings_subscription_directory_browser.py`.
 - `subscription-navigation.ts` owns the brand directory, focus and selection;
   `oauth-accounts.ts` mounts the revisioned inventory only in ChatGPT detail.
   The directory reads rendered badges, never provider credentials or endpoints.
@@ -53,8 +63,13 @@
   but its notice only paints the original mount.
 - `kimi-code-login.ts` owns the Kimi Code card (device sign-in, status,
   sign-out). `subscription-plans.ts` owns the coding-plan key cards, one per
-  `subscription` provider template: Connect stages through the existing Provider
-  add command, Disconnect through `prepareProviderRemoval`. Start with
+  `subscription` provider template: Connect probes the plan's authenticated
+  `/models` listing, stages that bundle through the existing Provider add
+  command and lets the server persist a secret-free last-good static roster;
+  a failed probe falls back to the compiled template. The staged provider
+  keeps the template key identity — the probe supplies the roster, never the
+  identity the card projects and disconnect removes. Disconnect uses
+  `prepareProviderRemoval`. Start with
   `tests/providers/test_subscription_settings_cards.py`, then the Kimi scenarios
   of `test_settings_import_oauth_lifecycle.py`.
 - `speech-provider.ts` owns pure STT projection, activation and bundle policy;

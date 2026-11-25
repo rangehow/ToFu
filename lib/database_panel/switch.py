@@ -312,7 +312,8 @@ def _run_migration(job: dict[str, Any], binary: str) -> None:
 def request_switch(target: str, *, migrate: bool = False) -> dict[str, Any]:
     """Validate and apply a backend switch; returns restart instructions."""
     global _migration_job
-    from lib.database_panel.probe import configured_backend, resolve_tofudb_binary
+    from lib.database_panel.probe import (
+        EngineUnavailableError, configured_backend, resolve_tofudb_binary)
 
     target = (target or '').strip().lower()
     if target not in _VALID_BACKENDS:
@@ -327,11 +328,10 @@ def request_switch(target: str, *, migrate: bool = False) -> dict[str, Any]:
 
     notices: list[str] = []
     if target == 'tofudb':
-        binary = resolve_tofudb_binary()
-        if binary is None:
-            raise SwitchError(
-                'engine_missing',
-                'tofu-db engine binary is not installed on this deployment')
+        try:
+            binary = resolve_tofudb_binary()
+        except EngineUnavailableError as exc:
+            raise SwitchError(exc.code, str(exc)) from exc
         snapshot = describe(full=True)
         sqlite_has_data = snapshot['sqlite']['hasData']
         authority_ready = snapshot['tofudb']['hasData']

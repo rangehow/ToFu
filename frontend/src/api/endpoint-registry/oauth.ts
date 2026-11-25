@@ -19,7 +19,7 @@ const ANTIGRAVITY_PATH = '/api/v4/oauth/antigravity';
 export function createOauthEndpoints(ports: EndpointPorts) {
   const { request, get, post } = ports;
   const oauth = {
-    status:      (options: Pick<RequestOptions, 'signal'> = {}) => get('/api/v4/oauth/status', { ...options, onError: 'null' }),
+    status:      (options: Pick<RequestOptions, 'signal' | 'query'> = {}) => get('/api/v4/oauth/status', { ...options, onError: 'null' }),
     antigravityStatus: (options: Pick<RequestOptions, 'signal'>) => get<AntigravityStatus>(ANTIGRAVITY_PATH, options),
     antigravityLogin: (options: Pick<RequestOptions, 'signal'>) =>
       post<AntigravityStatus>(`${ANTIGRAVITY_PATH}/login`, undefined, options),

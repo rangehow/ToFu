@@ -27,6 +27,37 @@ and removing an account moves only its own old rows to `unknown`.
 cannot be read). A scan that reaches the conversation repository's own bound
 reports `truncated: true` rather than implying a complete history.
 
+## Per-login usage across the subscription directory
+
+`GET /api/v4/oauth/usage` (admin, owner-scoped, no parameters) projects the
+same local record for every subscription login, not only Codex accounts:
+`providers` aggregates every round carrying a `subscriptionProvider` marker
+(whatever the marker names), and `plans` aggregates marker-less rounds whose
+stored `providerId` names one of the owner's committed providers that compile
+from a `subscription`-category template. Each bucket carries the same
+requests/tokens/cost/priced-requests/first-last-used fields plus a UTC `days`
+breakdown. The dollar figure is the public-price equivalent the cost engine
+stamped on the round (`lib.cost.compute_cost`), never provider billing; an
+unpriced round contributes tokens and requests but no cost. The contract is
+`contracts/oauth_usage_v1.schema.json`; `scripts/gen_oauth_usage.py` derives
+the browser client. Storage or routing-authority failure degrades to
+`status: unavailable`, never a failed page.
+
+Both endpoints share one scan. A scan lists conversation metadata once and
+hydrates only conversations whose `(rev, msg_count, updated_at)` witness
+changed since the previous scan for the same owner and storage client — the
+exact-invalidation pattern of `lib/conversations/usage_snapshot.py`. Retained
+rows are compacted to the fields the summaries read; the cache is one
+reconstructible slot, replaced wholesale per scan, and an injected repository
+is its own cache identity. Receipt deduplication stays global across the scan,
+so cloned conversations never double-count.
+
+Settings' 订阅登录 page renders the projection (`subscription-usage.ts`): each
+overview tile with records shows `≈$… · … tokens`, and each provider/plan
+detail card shows the equivalent value, tokens, requests, a 14-day equivalent
+USD bar chart, the coverage window and last-used time. Antigravity (ACP CLI)
+and CatPaw rounds do not enter the `apiRounds` ledger and show no local block.
+
 Codex exposes two different reset concepts and they must never be conflated:
 
 - quota-window `resets_at` / `reset_at` means scheduled rolling-window

@@ -119,6 +119,15 @@ export function renderTextBlock(
     node.prepend(body);
   }
   body.className = 'md-content';
+  if (block.terminal && turn?.source.projection.translation?.skippedReason === 'coordinator_idle_wait') {
+    const status = node.ownerDocument.createElement('p');
+    status.className = 'conversation-coordinator-idle-wait';
+    status.textContent = textFor(ports, 'conversation.coordinatorIdleWait',
+      'Waiting for Workers. It will continue automatically when a result settles, a delivery changes, or a message arrives.');
+    status.title = block.markdown;
+    body.replaceChildren(status);
+    return;
+  }
   const setBodyHtml = block.terminal ? setCompletedMarkdownHtml : setStreamingMarkdownHtml;
   if (turn?.actor === 'human') disposeRichMarkdown(body);
   if (turn?.actor === 'human' || !renderRichMarkdown(body, block.markdown, block.terminal, ports, turn?.source.conversationId, turn?.turnId)) setBodyHtml(body, ports.renderSafeMarkdownHtml(

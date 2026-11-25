@@ -188,6 +188,37 @@ Candidate initialization skips only typed missing/invalid credential secrets and
 
 The native direct-stream relay follows the same steps without persisting a Turn: its server-minted request record owns billing idempotency while the shared `ExecutionSession` owns route disposal and the admission lease. Provider binding uses an execution `ContextVar`, so concurrent asyncio Tasks on one event-loop thread cannot see one another's request-scoped route group.
 
+Problem: a subscription login could provision an old authored roster and wait
+for a later worker sweep; only Codex had an owner-initiated `/models` refresh,
+while Claude, Kimi and plan-key subscriptions kept stale first-run templates.
+Decision: `lib/provider/subscription_catalog.py` is the common owner. Every
+successful OAuth login settles that provider's authenticated catalog before its
+readiness response; the one explicit owner-initiated status read from opening
+Settings settles every connected OAuth subscription. Coding-plan Connect probes
+the plan endpoint with its key, then persists the secret-free listing as a
+same-key user-tier template drop-in. The staged provider keeps the template key
+identity: the card's connected projection and disconnect are keyed by that
+template, so importing the probe's discovered `byo-…` identity would project a
+committed login as signed out and block reconnect on the existing endpoint
+(alternative rejected: matching the card by connection URL instead, which
+leaves disconnect and the provider identity split across two keys). Last-good snapshots are keyed by explicit
+owner/tenant and replace authored static cold-start rosters; newer successful
+listings replace them atomically, while failure keeps the last good one. Fresh
+Codex account evidence still uses scoped grants; other OAuth providers receive
+ordinary new-model grants through the same registration CAS. Antigravity's ACP
+card owns no model-routing supply, so it has no roster to refresh. Ordinary
+status repolls and all-provider status reads remain read-only, and the existing
+Codex refresher owns later supply changes; no polling interval, tuning knob or
+new setting is added.
+Alternatives rejected: shortening the background poll, refreshing on every
+status repoll, adding a browser-owned discovery timer, writing tracked source
+templates at runtime, widening unscoped Codex grants, and treating a cached
+listing as registration or consent evidence.
+Specifications: `tests/providers/test_subscription_catalog_baseline.py`,
+`tests/oauth/test_codex_subscription_discovery.py`,
+`tests/providers/test_subscription_settings_cards.py`, and
+`tests/frontend/test_settings_load_lifecycle.py`.
+
 Subscription OAuth follows a separate token lifecycle but converges on the same LLM transport. `provider_ready` requires an eligible OAuth route from the owner-scoped candidate compiler; catalog counts, token validity and live health remain separate facts. `lib/oauth/outbound.py` is the sole owner of upstream identity headers; control-plane and request routes must not copy those rules. Codex refresh tokens rejected with a terminal OAuth code are cleared atomically and not retried; the access token is kept only until its recorded expiry, and later requests require a fresh project sign-in. The browser accepts a relayed `oauth_callback` only from the loopback relay origin of a pending flow echoing its state nonce; `exchange_code` requires an exact state match, the manual-paste path (`manual: true`, implied by `callback_url`) being the sole state-fallback exception.
 Problem: the two OAuth status cards separately read, normalize and index the
 same owner routing aggregate. Decision: `managed_oauth_provider_statuses` shares
@@ -354,6 +385,10 @@ Measurement (synthetic, Python 3.12.13): with a 250 ms fetch delay, 30 cold reso
 Quota-window rollover and manually redeemable reset credits are distinct.
 Their owner-scoped cache, refresh, Push, logout, and notification lifecycle is
 specified in [`../CODEX_ACCOUNT_USAGE.md`](../runbooks/CODEX_ACCOUNT_USAGE.md).
+The same runbook owns the per-login local usage projection
+(`GET /api/v4/oauth/usage`, `lib/oauth/account_usage.py`): one witnessed scan
+feeds both the Codex account attribution and the subscription-directory
+provider/plan totals with their public-price token equivalents.
 
 ## Billing flow
 `lib.cost.compute_cost` is the rate engine used by charging and user-visible

@@ -21,6 +21,8 @@ def ts_type(rule: dict) -> str:
     if kind == 'array':
         return f'Array<{ts_type(rule["items"])}>'
     if kind == 'object':
+        if isinstance(rule.get('additionalProperties'), dict) and 'properties' not in rule:
+            return f'Record<string, {ts_type(rule["additionalProperties"])}>'
         required = rule.get('required', [])
         return '{\n' + ''.join(
             f'  {k}{"" if k in required else "?"}: {ts_type(v)};\n'

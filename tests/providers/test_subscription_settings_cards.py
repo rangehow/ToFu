@@ -97,9 +97,11 @@ let deviceResponse = () => ({ok: true, status: 200,
 // ── Coding plans: committed routing authority and template catalogue ──
 const PLAN_TEMPLATES = [
   {key: 'bailian_coding_plan', name: 'Bailian Coding Plan', brand: 'qwen', category: 'subscription',
+   base_url: 'https://bailian.fixture.invalid/v1',
    catalog_source: {url: 'https://docs.fixture.invalid/bailian'},
    subscription: {key_console_url: 'https://console.fixture.invalid/bailian'}},
   {key: 'minimax_mplan', name: 'MiniMax M Plan', brand: 'minimax', category: 'subscription',
+   base_url: 'https://minimax.fixture.invalid/v1',
    subscription: {key_console_url: 'javascript:alert(1)'}},
   {key: 'pay_as_you_go', name: 'Pay as you go', brand: 'openai', category: 'official'},
 ];
@@ -121,8 +123,8 @@ function connectPlan(key) {
   }
 }
 adopt(); bridge._stgPendingCredentialSecrets = {};
-const compiled = [], staged = [], deletes = [];
-let stageResult = true, renders = 0;
+const compiled = [], staged = [], deletes = [], probes = [];
+let stageResult = true, renders = 0, probeBundle = null;
 bridge._adoptModelRoutingResponse = () => true;
 bridge._renderModelRoutingTabs = () => { renders++; };
 bridge.showConfirm = async () => { confirmations++; return confirmAnswer; };
@@ -140,6 +142,10 @@ bridge.Api = {
     compileTemplate: async key => {
       compiled.push(key);
       return {provider_bundle: {provider: {provider_id: key}, connections: [], credentials: [], offerings: []}};
+    },
+    probe: async (baseUrl, apiKey, modelsPath) => {
+      probes.push([baseUrl, apiKey, modelsPath]);
+      return probeBundle ? clone(probeBundle) : null;
     },
   },
   modelRouting: {
@@ -184,8 +190,10 @@ def run_cards(bundle, scenario):
     'kimi_signed_out', 'kimi_device_login_connects', 'kimi_unsafe_verification_link',
     'kimi_login_refused', 'kimi_close_during_login', 'kimi_expired_login', 'kimi_logout',
     'kimi_copy_code', 'plans_render_subscription_templates', 'plans_key_required',
-    'plans_connect_stages_key', 'plans_connect_failure_keeps_key', 'plans_disconnect',
+    'plans_connect_stages_key', 'plans_connect_uses_discovered_models',
+    'plans_connect_failure_keeps_key', 'plans_disconnect',
     'plans_close_retires_late_catalogue',
+    'plans_refresh_loads_authority_when_none_staged',
 ]))
 def test_subscription_settings_cards(cards_bundle, scenario):
     assert run_cards(cards_bundle, CASES[scenario]) == {'complete': True}
@@ -329,6 +337,30 @@ CASES = {
   assert.deepEqual(alerts, []);
   out.complete = true;
 ''',
+'plans_connect_uses_discovered_models': r'''
+  probeBundle = {ok: true, provider_bundle: {provider: {provider_id: 'bailian_discovered'},
+    provider_access: {provider_access_id: 'bailian_discovered-access', provider_id: 'bailian_discovered'},
+    connections: [], credentials: [], offerings: []}};
+  let captured = null; const originalStage = planPorts.stage;
+  planPorts.stage = async (bundle, apiKey) => { captured = clone(bundle); return originalStage(bundle, apiKey); };
+  beginSettingsReadSession(); await subscriptionPlans.refresh(planPorts);
+  const input = card('bailian_coding_plan').querySelector('input');
+  input.value = 'sk-sp-synthetic-plan-key';
+  card('bailian_coding_plan').querySelector('button').click(); await settle();
+  assert.deepEqual(probes, [['https://bailian.fixture.invalid/v1',
+    'sk-sp-synthetic-plan-key', '']]);
+  assert.deepEqual(compiled, []);
+  // The card, its connected projection and disconnect are keyed by the
+  // template key: a probed roster must not import the endpoint's discovered
+  // identity, or the committed login would read back as signed out.
+  assert.deepEqual(staged, [['bailian_coding_plan', 'sk-sp-synthetic-plan-key']]);
+  assert.equal(captured.provider.provider_id, 'bailian_coding_plan');
+  assert.equal(captured.provider_access.provider_id, 'bailian_coding_plan');
+  assert.match(card('bailian_coding_plan').querySelector('.oauth-status-badge').className, /authenticated/);
+  assert.equal(card('bailian_coding_plan').querySelector('input'), null);
+  planPorts.stage = originalStage;
+  out.complete = true;
+''',
 'plans_connect_failure_keeps_key': r'''
   beginSettingsReadSession(); await subscriptionPlans.refresh(planPorts);
   bridge.Api.providers.compileTemplate = async () => { throw new Error('synthetic compile refusal'); };
@@ -361,6 +393,19 @@ CASES = {
   const pending = subscriptionPlans.refresh(planPorts); await tick();
   bridge.closeSettings(); gate.resolve(clone(PLAN_TEMPLATES)); await pending;
   assert.equal(byId('oauthPlanKeyCards').childElementCount, 0);
+  out.complete = true;
+''',
+'plans_refresh_loads_authority_when_none_staged': r'''
+  // A fresh page (e.g. after a server restart) has no staged authority yet;
+  // the committed subscription must still project as connected, not as a
+  // lost login.
+  connectPlan('bailian_coding_plan'); server.revision++;
+  bridge._stgModelRouting = null; bridge._stgModelRoutingSavedJson = '';
+  bridge._stgModelRoutingRevision = 0; bridge._stgPendingCredentialSecrets = {};
+  beginSettingsReadSession(); await subscriptionPlans.refresh(planPorts);
+  assert.ok(bridge._stgModelRouting, 'refresh must load the committed authority');
+  assert.match(card('bailian_coding_plan').querySelector('.oauth-status-badge').className, /authenticated/);
+  assert.equal(card('bailian_coding_plan').querySelector('input'), null);
   out.complete = true;
 ''',
 }

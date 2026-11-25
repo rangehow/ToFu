@@ -376,19 +376,20 @@ def mark_turn_translation_complete(
     turn_id: str,
     *,
     user_id: Any,
+    reason: str = "already_target_language",
 ) -> dict[str, Any] | None:
-    """Persist the terminal no-output verdict for already-target content."""
+    """Persist the terminal no-output verdict for already-target or fixed control text."""
+    reason = str(reason or "already_target_language")[:64]
     def _attempt_mark() -> dict[str, Any]:
         latest_conflict: LifecycleConflict | None = None
         for attempt in range(_MAX_PROJECTION_ATTEMPTS):
             turn = get_turn(conversation_id, turn_id, user_id=user_id)
             projection = deepcopy(dict(turn.get("projection") or {}))
             if (projection.get("_translateDone") is True
-                    and projection.get("_translateSkippedReason")
-                    == "already_target_language"):
+                    and projection.get("_translateSkippedReason") == reason):
                 return {"turn": turn, "conversationRevision": None}
             projection["_translateDone"] = True
-            projection["_translateSkippedReason"] = "already_target_language"
+            projection["_translateSkippedReason"] = reason
             projection.pop("translatedContent", None)
             projection.pop("_showingTranslation", None)
             try:

@@ -162,6 +162,43 @@ def _open_database(page, live_server):
     page.evaluate("() => { window.openSettings(); window.switchSettingsTab('database'); }")
 
 
+def test_backend_switch_refusal_toasts_the_real_engine_reason(page, live_server, screenshot_dir):
+    """The canonical v4 Problem must reach the user as readable, red Toast text.
+
+    Regression: the settings owner passed a UI-kit options object to the classic
+    Toast, which rendered "[object Object]" and dropped the backend reason.
+    """
+    reason = ('Storage engine 0e96a9e1f86d does not match this application '
+              '(745881327ed8). Restart to deploy the certified engine for this source.')
+    page.route('**/api/v4/database/status*', lambda route: route.fulfill(json=_status('sqlite')))
+    page.route('**/api/v4/database/paths*', lambda route: route.fulfill(json={'candidates': []}))
+    page.route('**/api/v4/database/backend', lambda route: route.fulfill(
+        status=400, content_type='application/problem+json',
+        json={'type': 'urn:tofu:problem:engine_unavailable', 'title': 'Bad request',
+              'status': 400, 'detail': reason, 'instance': '/api/v4/database/backend',
+              'code': 'engine_unavailable', 'requestId': 'rid-switch-1'}))
+    _open_database(page, live_server)
+    page.locator('#dbEngineDisclosure > summary').click()
+    page.wait_for_function(
+        "() => { const b = document.querySelector('#dbEngineTofudb');"
+        " return b && !b.disabled && b.getClientRects().length > 0; }", timeout=20000)
+    page.locator('#dbEngineTofudb').click()
+    page.locator('#dbSwitchBtn').click()
+    page.locator('dialog.ui-dialog .ui-dialog__footer button').last.click()
+    page.wait_for_function(
+        "() => document.querySelector('#toastContainer .toast.t-error .toast-title')"
+        "?.textContent.includes('Restart to deploy the certified engine')", timeout=20000)
+    toast = page.locator('#toastContainer .toast').last
+    assert reason in toast.locator('.toast-title').inner_text()
+    assert '[object Object]' not in page.locator('#toastContainer').inner_text()
+    # The toast slides in; capture the settled frame instead of a mid-animation one.
+    page.wait_for_function(
+        "() => { const el = document.querySelector('#toastContainer .toast.t-error');"
+        " if (!el) return false; const rect = el.getBoundingClientRect();"
+        " return rect.left >= 0 && rect.right <= window.innerWidth + 1; }", timeout=5000)
+    page.screenshot(path=str(Path(screenshot_dir) / 'database-switch-refusal-toast.png'))
+
+
 def test_database_initial_loading_and_failed_status_offer_honest_retry(page, live_server, screenshot_dir):
     held = []
     state = {'phase': 'hold'}

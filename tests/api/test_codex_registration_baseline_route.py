@@ -22,7 +22,9 @@ def baseline_command(monkeypatch):
         calls.append((enabled, repository, owner, expected_revision))
         if expected_revision != 4:
             raise ModelRoutingError('model-routing revision changed', kind='model_routing_revision_conflict')
-        return SimpleNamespace(revision=5, public_document=empty_document)
+        document = empty_document()
+        return SimpleNamespace(revision=5, document=document,
+                               public_document=lambda: document)
 
     def establish(repository, owner, *, expected_revision):
         return execute(True, repository, owner, expected_revision)

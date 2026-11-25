@@ -203,7 +203,7 @@ unknown wire protocols and Responses dialect profiles fail locally instead of
 silently selecting another format. Missing/empty wire protocol retains the
 documented Chat default. Alternative rejected: broad retries cannot repair a
 deterministic local request and would distort provider health or usage accounting.
-Provider refusals and learned restrict-only repair retain their existing owners.
+Provider refusals and learned request repair retain their existing owners.
 Learned signature withdrawal records digests from native blocks, flat signatures
 and signed `reasoning_details`, including redacted state. On a later destination
 requiring unsigned reasoning replay, it removes the rejected signatures while
@@ -592,14 +592,15 @@ reasoning-state recovery above. Specs: `tests/llm/test_responses_state_origin.py
 
 **Problem:** routes reject optional controls they do not implement
 (`Unsupported parameter: 'temperature'`, Anthropic `top_k: Extra inputs are not
-permitted`), and preserved-thinking Anthropic routes reject a replayed thinking
+permitted`), preserved-thinking Anthropic routes reject a replayed thinking
 block whose prefix changed (``messages.N.content.M: Invalid `signature` in
-`thinking` block. The block is bound to a different conversation.``). Both were
-generic `BadRequestError`s: the request failed, dispatch excluded the
-`(key, wire)` pair for that dispatch only, and the next request repeated the
-mistake.
+`thinking` block. The block is bound to a different conversation.``), and a
+gateway can reject every generation request that lacks one opaque
+session/request header (OpenCode Go's ``MissingSessionID``). All were generic
+`BadRequestError`s: the request failed, dispatch excluded the `(key, wire)`
+pair for that dispatch only, and the next request repeated the mistake.
 
-**Decision:** `lib/llm/llm_errors.py` types two repairable HTTP 400 shapes as
+**Decision:** `lib/llm/llm_errors.py` types three repairable HTTP 400 shapes as
 `BadRequestError` subclasses, so an escaped error keeps existing dispatch
 bookkeeping. `UnsupportedRequestParameterError(param)` requires exactly one
 parameter path named by a recognized phrasing (OpenAI
@@ -612,13 +613,25 @@ logprobs, explicitly named reasoning_effort and thinking.display. Required
 fields, nested paths, several names, value errors and non-400 statuses stay
 generic. `ThinkingBlockBindingError` matches only the documented binding
 sentence; a bare invalid (tampered) signature stays generic.
+`MissingRequestHeaderError(header)` requires exactly one syntactically valid
+header name named as missing/required, and the name must end in a session,
+request-id, trace-id, correlation-id or idempotency-key vocabulary. Credential,
+cookie, routing-selector and framing headers, several names and free-text
+hints without a named header stay generic; the provider is never allowed to
+make Tofu synthesize an arbitrary header value.
 
-`lib/llm/request_repair.py` owns the restrict-only repair. Sync/async stream
+`lib/llm/request_repair.py` owns the evidence-driven repair. Sync/async stream
 loops and non-stream `chat` retry the same request once per repair kind
 (per-request `RequestRepairState`, mirroring the `ModelLimitError` same-slot
 retry and `on_attempt_restart`); a repeated or no-op repair re-raises, and
 repairs plus the limit clamp share the stream loop's `MAX_STREAM_RETRIES`
-restart bound on both paths. A clamped or repaired rejection answered by a
+restart bound on both paths. The missing-header repair adds one generated UUID
+only for the provider-named safe header; owner-configured `extra_headers` still
+win case-insensitively. Header values are generated into the private request
+copy, merged at header assembly, never embedded in provider JSON, and learned
+under the same deployment route key in `server_config.json`
+`route_request_headers` with the same TTL/capacity/sanitize discipline as
+omissions. A clamped or repaired rejection answered by a
 non-200 status ran no prompt: `mark_status_line_refusal` (shared classifier
 and `chat`'s non-200 branch) witnesses it as a provider refusal and `chat`
 settles the attempt with `refused=True`, so a finite execution budget admits
@@ -646,7 +659,8 @@ conversation (`_conv_id`, else `_task_id`) in a process-local LRU (1,024
 conversations x 512 digests, 7-day sliding TTL). The pre-send hook
 `apply_learned_request_facts` runs on the canonical body copy before protocol
 translation in `prepare_request` and `chat`: it omits the route's learned
-parameters and withdraws only the Anthropic-signed state bound to remembered
+parameters, supplies freshly generated values for the route's learned required
+headers, and withdraws only the Anthropic-signed state bound to remembered
 digests (thinking blocks, `thinking_signature`, signed `reasoning_details`
 entries and the `reasoning_content` projected into them); plain reasoning stays
 for a later non-Anthropic route, and blocks produced after the withdrawal stay.
@@ -660,7 +674,8 @@ is exact. Dispatch-level exclusion only rotates keys within one dispatch and
 learns nothing, while every key of the deployment rejects the same payload.
 Unbounded learning would let a noisy gateway grow durable config without limit,
 never re-probe a fixed gateway, and could strip required fields; the closed
-vocabulary, TTL and capacity bound keep each fact restrict-only,
+vocabulary, TTL and capacity bound keep each body fact restrict-only, the
+header vocabulary admits only generated opaque identifiers, and every fact is
 provenance-bearing and self-expiring. Witnessing every non-200 as a refusal
 would hide billable policy blocks; only validation rejections the transport
 repairs or clamps qualify. Repairing after streamed output with a restart

@@ -123,7 +123,10 @@ authority. A wake refused `lane_busy` waits for the refusing Turn's settlement
 drain (`hold_lane`), a final authority verdict settles the request once
 (`authority_ended`), and a results wake the lane's last completed Turn was
 already told about waits for its request's next settlement (`observe_turn_end`).
-No synthetic human, durable scheduler or new task store. Verify
+The process-local hint is an accelerator: the completed attempt's durable Turn
+settlement (`coordinatorWorkerObservations`) is read after a cross-process
+recovery pass, including the delivering Workers an empty poll observed. No
+synthetic human, durable scheduler or new task store. Verify
 continuation race/Stop/backoff/decision tests, `test_coordinator_wake_lane_events.py`
 and the native Coordinator journey.
 

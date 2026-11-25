@@ -41,7 +41,8 @@ def _post_admitted_request(url, headers, body, timeout, oauth, *, payload=None):
 
 
 def _attempt_headers(*, api_protocol, api_key, extra_headers, oauth, base_url,
-                     inference_profile, cache_affinity_key, trace_id, body):
+                     inference_profile, cache_affinity_key, trace_id, body,
+                     required_headers=None):
     """Headers for one physical attempt: protocol credentials, caller extras,
     the prompt-cache affinity carrier, the trace id and the Responses
     multi-agent beta marker."""
@@ -64,6 +65,8 @@ def _attempt_headers(*, api_protocol, api_key, extra_headers, oauth, base_url,
     merge_cache_affinity_headers(
         hdrs, inference_profile, protocol=api_protocol, oauth=oauth,
         key=cache_affinity_key)
+    from lib.llm.request_repair import merge_required_request_headers
+    merge_required_request_headers(hdrs, required_headers)
     hdrs['M-TraceId'] = trace_id
     if (api_protocol == 'responses' and isinstance(body.get('multi_agent'), dict)
             and body['multi_agent'].get('enabled')):
@@ -166,6 +169,21 @@ def _send_nonstream_attempt(budget, body, send, args, kwargs, *, desktop):
         if budget is not None:
             return budget.send(body, send, *args, **kwargs)
         return send(*args, **kwargs)
+
+
+def _prepare_request_body_for_transport(body, *, provider_id, log_prefix,
+                                        repair_state):
+    """Apply learned request facts before the body becomes a wire request."""
+    from lib.tools.gateway import preflight_wire_tool_body
+    from lib.llm.request_repair import (
+        RequestRepairState, apply_learned_request_facts,
+    )
+    preflight_wire_tool_body(body, log_prefix=log_prefix)
+    if repair_state is None:
+        repair_state = RequestRepairState()
+    required_headers = apply_learned_request_facts(
+        body, provider_id=provider_id, repair_state=repair_state)
+    return repair_state, required_headers
 
 
 @budgeted_nonstream_chat
@@ -272,6 +290,7 @@ def chat(messages, model=None, *, max_tokens=4096, temperature=0,
         is_claude,
     )
     from lib.subscription_quota import USAGE_QUOTA_KEY, record_codex_quota
+    from lib.llm.request_repair import mark_status_line_refusal, repair_rejected_request
     from lib.llm.request import request_preparation
     with request_preparation():
         from lib.llm.request import require_wire_protocol
@@ -322,22 +341,9 @@ def chat(messages, model=None, *, max_tokens=4096, temperature=0,
         if route_output_limit_key:
             body['_route_output_limit_key'] = route_output_limit_key
 
-        # The sync transport must share the exact final tool-schema preflight used
-        # by sync/async streaming. Otherwise background probes, compaction, and
-        # other non-stream callers can still send a Kimi-invalid catalog even when
-        # ordinary turns are repaired.
-        from lib.tools.gateway import preflight_wire_tool_body
-        preflight_wire_tool_body(body, log_prefix=log_prefix)
-
-        # Learned restrict-only facts shape the canonical body before protocol
-        # translation, exactly like the streaming pre-send hook.
-        from lib.llm.request_repair import (
-            RequestRepairState, apply_learned_request_facts,
-            mark_status_line_refusal, repair_rejected_request)
-        if _repair_state is None:
-            _repair_state = RequestRepairState()
-        apply_learned_request_facts(
-            body, provider_id=provider_id, repair_state=_repair_state)
+        _repair_state, _required_headers = _prepare_request_body_for_transport(
+            body, provider_id=provider_id, log_prefix=log_prefix,
+            repair_state=_repair_state)
         _canonical_body = body
         _repair_reason = ''
 
@@ -466,7 +472,7 @@ def chat(messages, model=None, *, max_tokens=4096, temperature=0,
                 extra_headers=extra_headers, oauth=oauth, base_url=base_url,
                 inference_profile=inference_profile,
                 cache_affinity_key=_cache_affinity_key, trace_id=trace_id,
-                body=body)
+                body=body, required_headers=_required_headers)
             if log_prefix:
                 logger.debug('%s M-TraceId=%s', log_prefix, trace_id)
             try:

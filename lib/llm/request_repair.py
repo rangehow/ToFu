@@ -1,8 +1,10 @@
-"""lib/llm/request_repair.py — Evidence-driven, restrict-only request repair.
+"""lib/llm/request_repair.py — Evidence-driven request repair.
 
 Responsibility: shape canonical (OpenAI-shape) request bodies from typed
 provider rejections observed on a route, instead of from model-name rules.
-Every repair only REMOVES optional request state; nothing is ever added.
+Body repairs only REMOVE optional request state; a provider that explicitly
+rejects a missing opaque-id header may receive one generated value, never a
+credential or transport-reserved header.
 
 * Route-scoped learned omissions. An ``UnsupportedRequestParameterError``
   names one parameter from the closed ``REPAIRABLE_PARAMETER_WIRE_NAMES``
@@ -13,6 +15,13 @@ Every repair only REMOVES optional request state; nothing is ever added.
   rejection (so a gateway fix is re-learned), and persist in
   ``server_config.json`` under ``route_request_omissions`` with the same
   sanitize/repair discipline as ``lib/model_info/_limits.py``.
+* Route-scoped learned required headers. A ``MissingRequestHeaderError``
+  names exactly one syntactically valid session/request/trace/correlation/
+  idempotency header. The retry receives a fresh UUID for that header, and the
+  requirement is learned for the same deployment route under
+  ``route_request_headers`` with the same TTL/capacity/sanitize discipline.
+  Owner-configured headers always win; credentials, cookies, routing selectors
+  and framing headers never enter this vocabulary.
 * Conversation-scoped thinking withdrawal. A ``ThinkingBlockBindingError``
   (Anthropic preserved-thinking prefix mismatch) withdraws every replayed
   thinking/redacted_thinking block once. sha256 digests of the withdrawn
@@ -40,15 +49,18 @@ import math
 import os
 import threading
 import time
+import uuid
 from collections import OrderedDict
 
 from lib.llm.llm_errors import (
     REPAIRABLE_PARAMETER_WIRE_NAMES,
     REQUEST_REPAIR_ERRORS,
+    MissingRequestHeaderError,
     ModelLimitError,
     ThinkingBlockBindingError,
     UnsupportedRequestParameterError,
     _PROVIDER_REFUSAL_ATTR,
+    _safe_generated_header_name,
     mark_provider_refusal,
 )
 from lib.log import get_logger
@@ -75,6 +87,11 @@ _PARAMETER_BODY_KEYS = {
 ROUTE_OMISSIONS_CONFIG_KEY = 'route_request_omissions'
 OMISSION_TTL_S = 7 * 24 * 3600
 MAX_OMISSION_ROUTES = 2_048
+REQUEST_HEADERS_KEY = '_required_request_headers'
+ROUTE_HEADERS_CONFIG_KEY = 'route_request_headers'
+HEADER_TTL_S = 7 * 24 * 3600
+MAX_HEADER_ROUTES = 2_048
+_MAX_HEADERS_PER_ROUTE = 8
 _MAX_ROUTE_KEY_CHARS = 80
 _MAX_FACT_COUNT = 1_000_000
 _MAX_ERROR_CODE_CHARS = 64
@@ -101,11 +118,12 @@ class RequestRepairState:
     body.
     """
 
-    __slots__ = ('omitted_parameters', 'thinking_withdrawn', 'route_key',
-                 'conversation_key')
+    __slots__ = ('omitted_parameters', 'required_headers',
+                 'thinking_withdrawn', 'route_key', 'conversation_key')
 
     def __init__(self):
         self.omitted_parameters: set[str] = set()
+        self.required_headers: dict[str, str] = {}
         self.thinking_withdrawn = False
         self.route_key = ''
         self.conversation_key = ''
@@ -113,7 +131,8 @@ class RequestRepairState:
     @property
     def repairs(self) -> int:
         """Repaired attempts this request has already made."""
-        return len(self.omitted_parameters) + int(self.thinking_withdrawn)
+        return (len(self.omitted_parameters) + len(self.required_headers)
+                + int(self.thinking_withdrawn))
 
 
 def mark_status_line_refusal(error):
@@ -410,6 +429,189 @@ class _RouteOmissionStore:
 _ROUTE_OMISSIONS = _RouteOmissionStore()
 
 
+# ── Route-scoped learned required headers (durable) ──────────────────────
+
+def _sanitize_header_fact(header, fact, now):
+    if (not isinstance(header, str)
+            or _safe_generated_header_name(header) != header
+            or not isinstance(fact, dict) or fact.get('header') != header):
+        return None
+    first_seen, last_seen = fact.get('first_seen'), fact.get('last_seen')
+    if not (_is_timestamp(first_seen) and _is_timestamp(last_seen)):
+        return None
+    if first_seen > last_seen or last_seen > now + _CLOCK_SKEW_S:
+        return None
+    if now - last_seen > HEADER_TTL_S:
+        return None
+    count = fact.get('count')
+    if (not isinstance(count, int) or isinstance(count, bool)
+            or not 1 <= count <= _MAX_FACT_COUNT):
+        return None
+    return {
+        'header': header,
+        'first_seen': float(first_seen),
+        'last_seen': float(last_seen),
+        'count': count,
+        'error_code': _valid_error_code(fact.get('error_code')),
+    }
+
+
+def _sanitize_route_headers(raw, *, now, max_routes=MAX_HEADER_ROUTES):
+    source = raw if isinstance(raw, dict) else {}
+    cleaned = {}
+    for route_key, facts in source.items():
+        if not _valid_route_key(route_key) or not isinstance(facts, dict):
+            continue
+        kept = {}
+        for header, fact in facts.items():
+            valid = _sanitize_header_fact(header, fact, now)
+            if valid is not None:
+                kept[header] = valid
+        if kept:
+            cleaned[route_key] = dict(list(kept.items())[:_MAX_HEADERS_PER_ROUTE])
+    cleaned = _keep_newest_routes(cleaned, max_routes)
+    changed = raw is not None and (not isinstance(raw, dict) or cleaned != raw)
+    return cleaned, changed
+
+
+def _next_header_fact(previous, header, error_code, now):
+    if previous is None or now - previous['last_seen'] > HEADER_TTL_S:
+        return {'header': header, 'first_seen': now, 'last_seen': now,
+                'count': 1, 'error_code': error_code}
+    return {
+        'header': header,
+        'first_seen': previous['first_seen'],
+        'last_seen': max(now, previous['last_seen']),
+        'count': min(previous['count'] + 1, _MAX_FACT_COUNT),
+        'error_code': error_code or previous['error_code'],
+    }
+
+
+def _load_route_headers(now):
+    try:
+        from lib.config_dir import config_path
+        cfg_path = config_path('server_config.json')
+        if not os.path.isfile(cfg_path):
+            return {}
+        with open(cfg_path, encoding='utf-8') as handle:
+            cfg = json.load(handle)
+        if not isinstance(cfg, dict):
+            return {}
+        facts, changed = _sanitize_route_headers(
+            cfg.get(ROUTE_HEADERS_CONFIG_KEY), now=now)
+        if changed:
+            try:
+                from lib.json_store import update_json_atomic
+                def _mutate(current):
+                    if not isinstance(current, dict):
+                        current = {}
+                    current[ROUTE_HEADERS_CONFIG_KEY] = facts
+                    return current
+                update_json_atomic(cfg_path, _mutate, default={})
+            except Exception as error:
+                logger.warning('[RequestRepair] Failed to repair learned '
+                               'request headers: %s', error)
+        if facts:
+            logger.info('[RequestRepair] Loaded learned request headers for '
+                        '%d routes', len(facts))
+        return facts
+    except Exception as error:
+        logger.warning('[RequestRepair] Failed to load learned request '
+                       'headers: %s', error)
+        return {}
+
+
+class _RouteHeaderStore:
+    """Process-wide learned required headers, loaded lazily on first use."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._facts = None
+
+    def _snapshot(self, now):
+        facts = self._facts
+        if facts is None:
+            with self._lock:
+                if self._facts is None:
+                    self._facts = _load_route_headers(now)
+                facts = self._facts
+        return facts
+
+    def headers_for(self, route_key, now):
+        if not route_key:
+            return ()
+        facts = self._snapshot(now).get(route_key) or {}
+        return tuple(sorted(
+            header for header, fact in facts.items()
+            if now - fact['last_seen'] <= HEADER_TTL_S))
+
+    def facts_for(self, route_key, now):
+        facts = self._snapshot(now).get(route_key) or {}
+        return {header: dict(fact) for header, fact in facts.items()
+                if now - fact['last_seen'] <= HEADER_TTL_S}
+
+    def learn(self, route_key, header, error_code, now):
+        if (not _valid_route_key(route_key)
+                or _safe_generated_header_name(header) != header):
+            return False
+        code = _valid_error_code(error_code)
+        self._snapshot(now)
+        with self._lock:
+            facts = dict(self._facts or {})
+            route_facts = dict(facts.pop(route_key, {}))
+            previous = route_facts.get(header)
+            is_new = (previous is None
+                      or now - previous['last_seen'] > HEADER_TTL_S)
+            route_facts[header] = _next_header_fact(
+                previous, header, code, now)
+            facts[route_key] = dict(
+                list(route_facts.items())[-_MAX_HEADERS_PER_ROUTE:])
+            while len(facts) > MAX_HEADER_ROUTES:
+                facts.pop(next(iter(facts)))
+            self._facts = facts
+        stored = self._persist(route_key, header, code, now)
+        if stored is not None:
+            with self._lock:
+                self._facts = _merge_newest_facts(
+                    self._facts or {}, stored)
+        if is_new:
+            logger.info('[RequestRepair] Learned required request header: '
+                        'header=%s route=%s code=%s', header, route_key,
+                        code or '-')
+        return is_new
+
+    def _persist(self, route_key, header, code, now):
+        try:
+            from lib.config_dir import config_path
+            from lib.json_store import update_json_atomic
+            cfg_path = config_path('server_config.json')
+
+            def _mutate(cfg):
+                if not isinstance(cfg, dict):
+                    cfg = {}
+                persisted, _ = _sanitize_route_headers(
+                    cfg.get(ROUTE_HEADERS_CONFIG_KEY), now=now)
+                route_facts = persisted.pop(route_key, {})
+                route_facts[header] = _next_header_fact(
+                    route_facts.get(header), header, code, now)
+                persisted[route_key] = dict(
+                    list(route_facts.items())[-_MAX_HEADERS_PER_ROUTE:])
+                persisted, _ = _sanitize_route_headers(persisted, now=now)
+                cfg[ROUTE_HEADERS_CONFIG_KEY] = persisted
+                return cfg
+
+            stored = update_json_atomic(cfg_path, _mutate, default={})
+            return _sanitize_route_headers(
+                (stored or {}).get(ROUTE_HEADERS_CONFIG_KEY), now=now)[0]
+        except Exception as error:
+            logger.error('[RequestRepair] Failed to persist learned request '
+                         'header: %s', error, exc_info=True)
+            return None
+
+
+_ROUTE_HEADERS = _RouteHeaderStore()
+
+
 # ── Conversation-scoped thinking withdrawal (process-local) ──────────────
 
 class _WithdrawnThinkingMemory:
@@ -603,6 +805,41 @@ def _withdraw_thinking(body: dict, withdrawn):
 
 # ── Body transforms and entry points ─────────────────────────────────────
 
+def merge_required_request_headers(headers: dict, required) -> None:
+    """Add learned/generated request headers unless the owner already set one."""
+    if not isinstance(required, dict):
+        return
+    present = {str(name).lower() for name in headers}
+    for name, value in required.items():
+        if (not isinstance(name, str) or not isinstance(value, str)
+                or not value or name.lower() in present):
+            continue
+        headers[name] = value
+        present.add(name.lower())
+
+
+def _assign_required_headers(body, route_key, repair_state, now):
+    existing = body.get(REQUEST_HEADERS_KEY)
+    values = dict(existing) if isinstance(existing, dict) else {}
+    requested = set(_ROUTE_HEADERS.headers_for(route_key, now))
+    if repair_state is not None:
+        requested.update(repair_state.required_headers)
+    for raw_header in sorted(requested):
+        header = _safe_generated_header_name(raw_header)
+        if not header:
+            continue
+        value = ''
+        if repair_state is not None:
+            value = repair_state.required_headers.get(header, '')
+        value = value or values.get(header, '') or str(uuid.uuid4())
+        values[header] = value
+        if repair_state is not None:
+            repair_state.required_headers.setdefault(header, value)
+    if values:
+        body[REQUEST_HEADERS_KEY] = values
+    return values
+
+
 def omit_request_parameter(body: dict, param: str) -> bool:
     """Remove one repairable parameter in place; True when the body changed."""
     if param == THINKING_DISPLAY:
@@ -621,11 +858,13 @@ def omit_request_parameter(body: dict, param: str) -> bool:
 
 def apply_learned_request_facts(body: dict, *, provider_id: str = '',
                                 repair_state: RequestRepairState | None = None,
-                                now: float | None = None) -> None:
-    """Restrict a canonical body by learned facts before protocol translation.
+                                now: float | None = None) -> dict:
+    """Apply learned request shape facts before protocol translation.
 
     Mutates ``body``'s top level in place — callers pass their own copy — and
-    replaces (never mutates) nested containers shared with the caller.
+    replaces (never mutates) nested containers shared with the caller. Returns
+    the generated/learned required headers so header assembly can merge them
+    without re-reading a body that protocol translation may replace.
     """
     now = time.time() if now is None else now
     route_key = request_fact_route_key(body, provider_id=provider_id)
@@ -641,12 +880,15 @@ def apply_learned_request_facts(body: dict, *, provider_id: str = '',
     if removed:
         logger.debug('[RequestRepair] Omitted learned parameters %s',
                      ','.join(removed))
+    required_headers = _assign_required_headers(
+        body, route_key, repair_state, now)
     if repair_state is not None and repair_state.thinking_withdrawn:
         _withdraw_thinking(body, None)
-        return
+        return required_headers
     withdrawn = _WITHDRAWN_THINKING.digests(conversation, now)
     if withdrawn:
         _withdraw_thinking(body, withdrawn)
+    return required_headers
 
 
 def repair_rejected_request(body: dict, error: Exception,
@@ -674,6 +916,23 @@ def repair_rejected_request(body: dict, error: Exception,
         logger.warning('%s Retrying without unsupported optional parameter '
                        '%s', log_prefix, param)
         return f'request repair: omit unsupported parameter {param}'
+    if isinstance(error, MissingRequestHeaderError):
+        header = _safe_generated_header_name(error.header)
+        if not header or header in state.required_headers:
+            return ''
+        headers = body.get(REQUEST_HEADERS_KEY)
+        headers = dict(headers) if isinstance(headers, dict) else {}
+        value = headers.get(header) or str(uuid.uuid4())
+        headers[header] = value
+        body[REQUEST_HEADERS_KEY] = headers
+        state.required_headers[header] = value
+        _ROUTE_HEADERS.learn(
+            state.route_key or request_fact_route_key(
+                body, provider_id=provider_id),
+            header, error.error_code, now)
+        logger.warning('%s Retrying with generated required request header %s',
+                       log_prefix, header)
+        return f'request repair: add required header {header}'
     if isinstance(error, ThinkingBlockBindingError):
         if state.thinking_withdrawn:
             return ''

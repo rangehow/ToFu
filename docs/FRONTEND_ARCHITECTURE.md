@@ -877,6 +877,32 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   Alternatives rejected: hiding the surface behind a feature flag (dead code
   that still ships and drifts) and keeping the desktop half under a new name
   (pre-empts the multi-device design).
+- **One pairing flow and a first-use extension CTA (owner decision 2026-11-24).**
+  Problem: the add-device wizard offered five radio "device kinds" even though
+  the Home mints ONE pairing (`POST /api/v4/desktop/pair-code` returns a link, a
+  headless command and a 6-digit code and ignores a front-end `kind` — the
+  redeeming node declares its own `NodeKind`). Only desktop/headless nodes
+  paired; the browser row was a disguised jump to the extension dialog, while
+  phone and another Home were explanatory text on a four-step stepper. The
+  extension is recommended after first login but had no first-class entry: it
+  was reachable only through Settings → Search or the Devices wizard.
+  Decision: the wizard has one real flow that shows all three pairing forms at
+  once, with browser install, phone and other-Home notes beside it. The welcome
+  screen (static shell and the new-chat render) carries a first-class CTA that
+  opens `#browserExtensionModal`; `features/devices-pill.ts` hides it from the
+  same shared devices projection as soon as a browser client is connected, and
+  re-applies that state when a new chat rebuilds the welcome screen. Settings →
+  Search keeps the canonical install/upgrade action. Backend kinds, the fleet
+  grouping, the per-kind default slots (decision 7) and the top-level Devices
+  workspace (decision 4) are unchanged.
+  Alternatives rejected: keeping five choices (a fake stepper and a redundant
+  classification the server overrides), a composer button for browser control
+  (recreates the removed Local Control surface), a second browser-status poll
+  (duplicates the store's authority), and deleting backend kinds (would change
+  `contracts/device_routing_v1.schema.json` and owner decision 7).
+  Specs: `frontend/src/features/devices/wizard.test.ts`,
+  `frontend/src/features/devices-pill.test.ts` and
+  `tests/frontend/test_frontend_browser_extension_dialog.py`.
 - **Devices workspace: computer control returns as a device capability**
   ([multi-device design](MULTI_DEVICE_NETWORK_DESIGN.md) §9, decision 4).
   Problem: the removal above left pairing, fleet health and permissions with
@@ -884,9 +910,10 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   workspace `#/devices` (`page-host.ts` workspace `devices`,
   `features/devices.ts`, lazy chunk with `38-devices.css`) holds the Home
   card, the fleet grouped by kind with live health, the add-device wizard
-  (`#/devices/add[/<nodeId>]`: kind → one-shot code/link/one-line headless
-  command → confirm the pending node with its fingerprint → name, Home-ceiling
-  preset, default), the device drawer (`#/devices/<key>`: health, Home /
+  (`#/devices/add[/<nodeId>]`: ONE one-shot pairing showing the link, the
+  one-line headless command and the 6-digit code → confirm the pending node
+  with its fingerprint → name, Home-ceiling preset, default), the device drawer
+  (`#/devices/<key>`: health, Home /
   Device (read-only) / Effective capability table, default per kind, remove &
   revoke) and the topology explainer. A sidebar-foot pill
   (`#sidebarDevicesPill`, a plain link; `features/devices-pill.ts` loads at
@@ -2309,6 +2336,22 @@ pending save. Subscription refresh also uses this committed projection and never
 repaints the composer from the unsaved editor draft. Even synchronous read refusal
 retires the shared in-flight promise
 so the next action can retry.
+
+Problem: on a fresh page the never-loaded editor state (null document, saved
+sentinel `''`) compared unequal to its own snapshot JSON (`'null'`), so
+preserveDraft reads refused to load and keepDirtyDraft adoptions refused to
+adopt. The coding-plan cards then rendered a committed subscription as signed
+out after every restart-plus-reload, while the provider tabs loaded the same
+authority correctly later. Decision: a null staged document is not a draft —
+`draftUnchanged` treats it as clean unless credential secrets are pending, and
+the keepDirtyDraft clause only guards an existing document. PreserveDraft
+callers therefore load and adopt the committed authority on a fresh page.
+Alternatives rejected: initializing the saved sentinel to `'null'` (the retained
+dirty-check readers test the sentinel for truthiness); re-rendering plan cards
+on every later adoption (papers over the refused load and leaves other
+preserveDraft readers, e.g. Catpaw, broken on a fresh page). Specification:
+`plans_refresh_loads_authority_when_none_staged` in
+`tests/providers/test_subscription_settings_cards.py`.
 
 Alternatives rejected: another whole-catalog GET wastes the successful PUT
 response; painting only the model list leaves reasoning controls stale; sharing

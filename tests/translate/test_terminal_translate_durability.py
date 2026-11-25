@@ -73,6 +73,37 @@ def test_root_turn_commits_through_durable_spawn(monkeypatch):
     assert ('stamp_only', 'root') in calls
 
 
+def test_coordinator_idle_wait_control_text_skips_machine_translation(monkeypatch):
+    """A fixed harness status is not prose: record the skip, never spend a model
+    translation on the English control sentence."""
+    import lib.translate.terminal as terminal
+    import lib.translate.commit as commit
+    from lib.tasks_pkg.orchestrator._tool_loop_breaker import IDLE_COORDINATOR_WAIT_TEXT
+
+    marked, spawned = [], []
+    monkeypatch.setattr(commit, 'mark_turn_translation_complete',
+                        lambda conv, turn, *, user_id, reason='already_target_language':
+                        marked.append((conv, turn, reason)) or {})
+    monkeypatch.setattr(terminal, '_spawn_whole_turn_translation',
+                        lambda **kw: spawned.append(kw))
+    monkeypatch.setattr('lib.translate.incremental.finalize_incremental_stamp_only',
+                        lambda _task: True)
+    monkeypatch.setattr('lib.translate.incremental.cancel_incremental', lambda _task: True)
+    monkeypatch.setattr('lib.translate.incremental.submit_thinking_segment',
+                        lambda *a, **k: False)
+    monkeypatch.setattr('lib.turn_lifecycle.get_turn',
+                        lambda conv, turn, *, user_id: {
+                            'status': 'completed', 'turnId': turn,
+                            'projection': {'content': IDLE_COORDINATOR_WAIT_TEXT}})
+
+    task = _task(_turnId='root', _turnVisibleRunTurnIds=['root'],
+                 _toolLoopCleanFinish={'reason': 'coordinator_idle_wait'})
+    terminal._translate_settled_turns(task)
+
+    assert spawned == []
+    assert marked == [('conv-terminal-durable', 'root', 'coordinator_idle_wait')]
+
+
 def test_root_turn_durable_spawn_carries_message_id(monkeypatch):
     """The durable spawn for the root turn forwards ``_assistantMsgId`` so
     the live preview addresses the same message the committed translation

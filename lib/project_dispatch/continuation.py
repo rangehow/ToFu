@@ -1276,6 +1276,8 @@ def _worker_disposition(repository, row, attempt):
         return 'completed_accepted' if review.get('decision') == 'accept' else 'review_not_accepted'
     if status == 'failed':
         return 'failed_with_output' if _worker_output(repository, row, attempt) else 'failed_no_output'
+    if status == 'truncated':
+        return 'truncated_unreviewed'
     return 'interrupted' if status == 'interrupted' else 'in_flight'
 
 

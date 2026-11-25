@@ -145,14 +145,13 @@ def build_static_blocks(*, cwd: str, is_git: bool, model: str,
                                            web_tools=_web_tools)))
         raw.append(('output_efficiency', section_output_efficiency()))
         if has_real_tools:
-            raw.append(('function_result_clearing',
-                        section_function_result_clearing()))
-            raw.append(('system_reminders', section_system_reminders()))
             # NOTE: summarize-tool-results is folded into function_result_clearing
-            # for toggling purposes — they're one conceptual unit.
-            raw[-2] = ('function_result_clearing',
-                       section_function_result_clearing() + "\n\n"
-                       + section_summarize_tool_results())
+            # for toggling purposes — they're one conceptual unit. Build the
+            # section once; the merged block is its only consumer.
+            raw.append(('function_result_clearing',
+                        section_function_result_clearing() + "\n\n"
+                        + section_summarize_tool_results()))
+            raw.append(('system_reminders', section_system_reminders()))
         else:
             raw.append(('system_reminders', section_system_reminders()))
     if include_environment:

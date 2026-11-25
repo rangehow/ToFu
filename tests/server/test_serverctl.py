@@ -1847,6 +1847,63 @@ def test_inspect_conversation_line_limit_is_validated_by_cli():
     assert exc.value.code == 2
 
 
+def _access_line(moment: str, request: str, user_agent: str) -> str:
+    return (
+        f'2026-11-25 11:37:20 [INFO] hypercorn.access [MainThread]: '
+        f'127.0.0.1:1 - - [{moment}] "{request}" 200 1 "-" "{user_agent}"'
+    )
+
+
+def test_last_browser_ui_request_ignores_probes_and_headless(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    moment = '25/Nov/2026:12:00:00 +0800'
+    log = tmp_path / 'access.log'
+    log.write_text('\n'.join([
+        _access_line('25/Nov/2026:11:37:20 +0800', 'GET / HTTP/1.1',
+                     'Mozilla/5.0 (Windows NT 10.0) Chrome/158.0.0.0'),
+        _access_line('25/Nov/2026:11:52:26 +0800', 'GET /api/ready HTTP/1.1',
+                     'Python-urllib/3.12'),
+        _access_line('25/Nov/2026:11:55:00 +0800', 'GET / HTTP/1.1',
+                     'Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/151.0'),
+        _access_line('25/Nov/2026:11:59:00 +0800', 'GET / HTTP/1.1', 'curl/8.5.0'),
+        _access_line(moment, 'GET /?token=x HTTP/1.1',
+                     'Mozilla/5.0 (Windows NT 10.0) Chrome/158.0.0.0'),
+    ]) + '\n', encoding='utf-8')
+
+    expected = datetime(
+        2026, 11, 25, 12, 0, 0, tzinfo=timezone(timedelta(hours=8))).timestamp()
+    assert serverctl._last_browser_ui_request(log) == pytest.approx(expected)
+
+
+def test_client_ui_load_state_flags_a_worker_no_browser_loaded(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    zone = timezone(timedelta(hours=8))
+    log = tmp_path / 'access.log'
+    log.write_text(
+        _access_line('25/Nov/2026:11:37:20 +0800', 'GET / HTTP/1.1',
+                     'Mozilla/5.0 (Windows NT 10.0) Chrome/158.0.0.0') + '\n',
+        encoding='utf-8',
+    )
+    last = datetime(2026, 11, 25, 11, 37, 20, tzinfo=zone).timestamp()
+
+    stale = serverctl._client_ui_load_state(
+        {'processStartedAt': datetime(
+            2026, 11, 25, 11, 52, 24, tzinfo=zone).timestamp()},
+        access_log=log)
+    assert stale == {
+        'clientUiLastRequestAt': pytest.approx(last),
+        'clientUiLoadStale': True,
+    }
+
+    current = serverctl._client_ui_load_state(
+        {'processStartedAt': datetime(
+            2026, 11, 25, 11, 0, 0, tzinfo=zone).timestamp()},
+        access_log=log)
+    assert current['clientUiLoadStale'] is False
+
+
 def test_login_base_url_normalizes_wildcard_and_docker_port(
         tmp_path, monkeypatch):
     monkeypatch.setattr(serverctl, 'PROJECT', str(tmp_path))

@@ -145,7 +145,9 @@ def _provider_response_rows(provider: str, payload) -> list[dict]:
             row['capabilities'] = ['text'] + [
                 'vision' for modality in item['input_modalities'] if modality == 'image']
         row['model_id'] = model_id
-        row['display_name'] = str(item.get('display_name') or item.get('name') or model_id)
+        from lib.model_routing.display_names import resolve_display_name
+        row['display_name'] = resolve_display_name(
+            model_id, item.get('display_name') or item.get('name'))
         if isinstance(item.get('context_window'), int):
             row['context_window'] = item['context_window']
         rows.append(row)

@@ -425,6 +425,42 @@ sources are labelled with their basis. Verify with
 `tests/frontend/test_settings_subscription_directory_browser.py`; viewport
 screenshots live under `docs/evidence/subscription-tier-ranking-20261125/`.
 
+## Plan quota: the vendor's own meters
+
+A coding plan's remaining allowance is provider accounting, never a local
+estimate: `lib/provider/plan_quota.py` holds the one registry that maps a
+subscription provider id to the reader that asks that vendor, and
+`GET /api/v4/oauth/usage` publishes its answer as `planQuotas` beside the local
+`$/Tokens/Requests` record. A reader returns either the vendor's meters
+(`windows[]` with `used_percent`, `remaining_percent`, `resets_at`) or an
+explicit `unavailable` plus a `reason`; every requested plan gets an entry, and
+the reason is repeated per connected account so the Settings account row can
+name it.
+
+The reason vocabulary is the contract's: `not_connected`, `unauthorized` /
+`entitlement` (the provider refused this key), `account_credential_required`
+(the vendor exposes quota only to an account-level credential),
+`usage_not_integrated` (no reader for that vendor yet), `network_failed`,
+`credential_unavailable`, `shape_drift`, `http_<status>`. A plan is never
+rendered as `0%` and never borrows the local record when the vendor did not
+answer.
+
+Alibaba Model Studio is the measured `account_credential_required` case: the
+console percentage comes from `GET /tokenplan/subscription/stats` (and
+`/seat-detail`) on `modelstudio.cn-beijing.aliyuncs.com`, which answers only to
+an Aliyun AccessKey signature or a console session. A Token Plan key
+(`sk-sp-…`) authenticates inference only — every path under
+`/compatible-mode/v1/` is the chat handler, and `/v1/usage` answers 404. OpenCode
+Go is the readable counterpart (`GET /inference/go/v1/usage` with the plan
+key). The probe log, the per-provider audit and the minimal AccessKey plan are
+in `docs/evidence/subscription-quota-20261125/`.
+
+Verify with `tests/providers/test_plan_quota.py`,
+`tests/providers/test_opencode_go_usage.py`,
+`tests/api/test_oauth_usage_api.py`,
+`frontend/src/features/settings/quota-reason.test.ts` and the plan-account
+browser journey.
+
 ## Billing flow
 `lib.cost.compute_cost` is the rate engine used by charging and user-visible
 cost projection. Model rates come from `lib/pricing/`; do not add a second live

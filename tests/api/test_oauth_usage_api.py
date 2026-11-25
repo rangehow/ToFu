@@ -138,7 +138,14 @@ def test_usage_projects_logins_and_configured_plans(monkeypatch):
         assert resp.status_code == 200
         data = (await resp.get_json())['data']
         pricing = data.pop('subscriptionPricing')
-        assert data == summary
+        quotas = data.pop('planQuotas')
+        assert data == {key: value for key, value in summary.items()
+                        if key != 'planQuotas'}
+        # This fixture's repository cannot answer, so the plan states that
+        # instead of vanishing from the projection.
+        assert quotas == {'glm-coding-plan': {
+            'source': 'provider_api', 'status': 'unavailable',
+            'reason': 'credential_unavailable'}}
         assert pricing['exchangeRate'] == {
             'usdToCny': 7.0, 'source': 'api', 'updatedAt': 123}
         assert pricing['providers']['glm-coding-plan'] == {
@@ -284,7 +291,7 @@ def test_an_unknown_tier_is_a_bad_request(monkeypatch):
 
 def test_usage_includes_a_connected_plans_provider_meters(monkeypatch):
     from lib.oauth import account_usage
-    from lib.provider import opencode_go_usage
+    from lib.provider import plan_quota
 
     app, oauth_accounts = _app(monkeypatch)
     monkeypatch.setattr(oauth_accounts, '_plan_provider_ids',
@@ -296,7 +303,7 @@ def test_usage_includes_a_connected_plans_provider_meters(monkeypatch):
     monkeypatch.setattr(
         account_usage, 'load_subscription_usage',
         lambda *args, **kwargs: {'source': 'local_record'})
-    monkeypatch.setattr(opencode_go_usage, 'PLAN_READERS', {
+    monkeypatch.setattr(plan_quota, 'PLAN_READERS', {
         'opencode_go': lambda repository, boundary: {
             'source': 'provider_api', 'status': 'ok', 'captured_at': 10,
             'windows': [{'name': 'rolling', 'used_percent': 0.0,
@@ -317,7 +324,7 @@ def test_usage_includes_a_connected_plans_provider_meters(monkeypatch):
 
 def test_plan_provider_failure_never_hides_the_local_record(monkeypatch):
     from lib.oauth import account_usage
-    from lib.provider import opencode_go_usage
+    from lib.provider import plan_quota
 
     app, oauth_accounts = _app(monkeypatch)
     monkeypatch.setattr(oauth_accounts, '_plan_provider_ids',
@@ -337,7 +344,7 @@ def test_plan_provider_failure_never_hides_the_local_record(monkeypatch):
     def refuse(repository, boundary):
         raise RuntimeError('provider reader crashed')
 
-    monkeypatch.setattr(opencode_go_usage, 'PLAN_READERS',
+    monkeypatch.setattr(plan_quota, 'PLAN_READERS',
                         {'opencode_go': refuse})
 
     async def exercise():
@@ -347,6 +354,55 @@ def test_plan_provider_failure_never_hides_the_local_record(monkeypatch):
         data = (await resp.get_json())['data']
         assert data['plans'] == local['plans']
         assert data['planQuotas'] == {}
+
+    asyncio.run(exercise())
+
+
+def test_a_connected_plan_without_a_usage_api_states_its_reason(monkeypatch):
+    """The Bailian card names the credential it needs; it never shows an empty 0."""
+    from lib.oauth import account_usage
+    from lib.oauth.plan_accounts import account_id_for_credential
+    from lib.provider import plan_quota
+
+    account_id = account_id_for_credential('bailian_token_plan', 'cred_bailian')
+    document = {
+        'provider_accesses': [{'provider_access_id': 'pa_plan',
+                               'provider_id': 'bailian_token_plan'}],
+        'credentials': [{'credential_id': 'cred_bailian',
+                         'provider_access_id': 'pa_plan', 'enabled': True,
+                         'kind': 'api_key', 'secret_reference': 'plan-key'}],
+        'subscription_accounts': [{'provider': 'bailian_token_plan',
+                                   'account_id': account_id,
+                                   'credential_id': 'cred_bailian',
+                                   'is_default': True, 'method': 'api_key',
+                                   'secret_reference': '', 'expires_at': 0}],
+    }
+    app, oauth_accounts = _app(monkeypatch)
+    monkeypatch.setattr(oauth_accounts, '_plan_provider_ids',
+                        lambda boundary: ['bailian_token_plan'])
+    monkeypatch.setattr(oauth_accounts, '_service',
+                        lambda: SimpleNamespace(
+                            repository=SimpleNamespace(
+                                get=lambda boundary: SimpleNamespace(
+                                    document=document)),
+                            directory=lambda boundary: {'subscriptions': []}))
+    monkeypatch.setattr(
+        account_usage, 'load_subscription_usage',
+        lambda *args, **kwargs: {'source': 'local_record'})
+    monkeypatch.setattr(plan_quota, 'PLAN_READERS', {})
+
+    async def exercise():
+        client = app.test_client()
+        resp = await client.get('/api/v4/oauth/usage')
+        assert resp.status_code == 200
+        data = (await resp.get_json())['data']
+        entry = data['planQuotas']['bailian_token_plan']
+        assert entry['status'] == 'unavailable'
+        assert entry['reason'] == 'account_credential_required'
+        assert entry['accounts'][account_id]['reason'] == 'account_credential_required'
+        assert entry['accounts'][account_id]['status'] == 'unavailable'
+        # The local record is never replaced by, or blended into, this reason.
+        assert data['source'] == 'local_record'
 
     asyncio.run(exercise())
 

@@ -1,5 +1,6 @@
 /** Subscription account inventory presentation. Provider adapters own wire fields. */
 import {createButton, createField} from '../../ui';
+import {quotaReasonCopy, type QuotaReasonCopy} from './quota-reason';
 
 export interface AccountUsageBucket {
   requests: number;
@@ -52,7 +53,8 @@ export interface SubscriptionAccounts {
   quotas?: Record<string, AccountQuota>;
 }
 export type AccountCopyKey =
-  'cancel' | 'actionFailed' | 'add' | 'alias' | 'default'
+  QuotaReasonCopy
+  | 'cancel' | 'actionFailed' | 'add' | 'alias' | 'default'
   | 'expired' | 'disabled' | 'loadFailed' | 'loading' | 'makeDefault' | 'noneSelected'
   | 'number' | 'quotaUnavailable' | 'ready' | 'refresh' | 'relogin'
   | 'remove' | 'rename' | 'unknown' | 'working' | 'heading'
@@ -77,6 +79,7 @@ export interface AccountTextParams {
   remaining?: number;
   tokenText?: string;
   used?: number;
+  reason?: string;
 }
 
 export interface SubscriptionAccountActions {
@@ -331,7 +334,10 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
     if (!quota || quota.status !== 'ok' || !quota.windows?.length) {
       const unavailable = doc.createElement('div');
       unavailable.className = 'oauth-quota-pending';
-      unavailable.textContent = textFor('quotaUnavailable');
+      unavailable.dataset.quotaReason = quota?.reason ?? '';
+      unavailable.textContent = quota?.reason
+        ? textFor(quotaReasonCopy(quota.reason), {reason: quota.reason})
+        : textFor('quotaUnavailable');
       section.append(unavailable);
       return section;
     }

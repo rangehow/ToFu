@@ -111,6 +111,7 @@ def render_migration_suffix(document) -> list[str]:
                       ("MIGRATION_SESSION_ORCHESTRATION_EVENT_OPERATIONS", "orchestrationEventOperations"),
                       ("MIGRATION_SESSION_SWARM_SESSION_OPERATIONS", "swarmSessionOperations"),
                       ("MIGRATION_SESSION_SWARM_AGENT_OPERATIONS", "swarmAgentOperations"),
+                      ("MIGRATION_SESSION_SWARM_RUN_LIFECYCLE_OPERATIONS", "swarmRunLifecycleOperations"),
                       ("MIGRATION_SESSION_INTEGRATION_WORKSPACE_OPERATIONS", "integrationWorkspaceOperations"),
                       ("MIGRATION_SESSION_INTEGRATION_EVENT_OPERATIONS", "integrationEventOperations"),
                       ("MIGRATION_SESSION_INTEGRATION_META_OPERATIONS", "integrationMetaOperations"),

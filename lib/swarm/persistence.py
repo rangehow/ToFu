@@ -100,7 +100,7 @@ def uses_sql_lifecycle() -> bool:
     except StorageError:
         from lib.storage import storage_status
         if storage_status().get('backend') == 'tofudb':
-            return False  # Native's ordinary writer is still best-effort.
+            return True  # Native executes the exact-run lifecycle fences.
         raise
 
 

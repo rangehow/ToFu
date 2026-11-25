@@ -517,14 +517,14 @@ class SQLiteMigrationSource:
             raise MigrationSourceError('migration scan requires the exact declared primary key')
         if after is not None and (
                 len(after) != len(key_columns)
-                or any(not isinstance(value, str) and type(value) is not int for value in after)
+                or any(not isinstance(value, (str, bytes)) and type(value) is not int for value in after)
                 or any(type(value) is int and not -(2**63) <= value <= 2**63 - 1 for value in after)
                 or _row_bytes(after) > self._maximum_row_bytes):
             raise MigrationSourceError('invalid migration resume key')
         prefix = () if key_prefix is None else tuple(key_prefix)
         if key_prefix is not None and (
                 not 1 <= len(prefix) <= len(key_columns)
-                or any(not isinstance(value, str) and type(value) is not int for value in prefix)
+                or any(not isinstance(value, (str, bytes)) and type(value) is not int for value in prefix)
                 or any(type(value) is int and not -(2**63) <= value <= 2**63 - 1 for value in prefix)
                 or _row_bytes(prefix) > self._maximum_row_bytes
                 or (after is not None and tuple(after[:len(prefix)]) != prefix)):
@@ -552,7 +552,7 @@ class SQLiteMigrationSource:
                     if _row_bytes(row) > self._maximum_row_bytes:
                         raise MigrationSourceError('migration source row exceeds its byte bound')
                     current = tuple(row[key] for key in key_columns)
-                    if (current == last or any(not isinstance(value, str) and type(value) is not int
+                    if (current == last or any(not isinstance(value, (str, bytes)) and type(value) is not int
                                                for value in current)):
                         raise MigrationSourceError('migration primary key is nullable or unsupported')
                     count += 1

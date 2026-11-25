@@ -428,11 +428,18 @@ class FakeSession:
         return _Response({'inserted': inserted})
 
     def _sync_event_get(self, payload):
-        return _Response(self.sync_events.get(
-            (payload['conversation_id'], payload['sync_sequence'])))
+        # The native get returns the stored exact bytes, not the restore-only
+        # change/clock columns the request carries.
+        stored = self.sync_events.get(
+            (payload['conversation_id'], payload['sync_sequence']))
+        if stored is None:
+            return _Response(None)
+        return _Response({key: stored[key] for key in (
+            'tenant_id', 'owner_user_id', 'conversation_id', 'sync_sequence',
+            'event_json_hex')})
 
     def _sync_event_scan(self, payload):
-        prefix = 'conversation_sync_events:'
+        prefix = 'sync-events:'
         after = (payload.get('cursor') or prefix).removeprefix(prefix)
         rows = sorted(self.sync_events)
         rows = [key for key in rows if (key[0] + ':' + str(key[1])) > after][:128]
@@ -448,10 +455,14 @@ class FakeSession:
         return _Response({'inserted': inserted})
 
     def _sync_head_get(self, payload):
-        return _Response(self.sync_heads.get(payload['conversation_id']))
+        stored = self.sync_heads.get(payload['conversation_id'])
+        if stored is None:
+            return _Response(None)
+        return _Response({key: stored[key] for key in (
+            'tenant_id', 'owner_user_id', 'conversation_id', 'sync_sequence')})
 
     def _sync_head_scan(self, payload):
-        prefix = 'conversation_sync_heads:'
+        prefix = 'sync-heads:'
         after = (payload.get('cursor') or prefix).removeprefix(prefix)
         rows = [key for key in sorted(self.sync_heads) if key > after][:128]
         cursor = prefix + rows[-1] if len(rows) == 128 else None
@@ -3003,7 +3014,7 @@ def _seed_source(
             'conversation_id TEXT NOT NULL, user_id INTEGER NOT NULL,'
             'sync_sequence INTEGER NOT NULL, change_type TEXT NOT NULL,'
             'turn_id TEXT, attempt_id TEXT, event_json TEXT NOT NULL,'
-            'created_at INTEGER NOT NULL, attempt_sequence INTEGER NOT NULL,'
+            'created_at INTEGER NOT NULL, attempt_sequence INTEGER,'
             'PRIMARY KEY (conversation_id, user_id, sync_sequence))')
         for row in sync_events:
             connection.execute(
@@ -3012,7 +3023,7 @@ def _seed_source(
                     row['conversation_id'], row['user_id'], row['sync_sequence'],
                     row['change_type'], row.get('turn_id'), row.get('attempt_id'),
                     json.dumps(row.get('event') or {}), row['created_at'],
-                    row.get('attempt_sequence', 0),
+                    row.get('attempt_sequence'),
                 ),
             )
     if sync_heads is not None:
@@ -6935,12 +6946,18 @@ def test_conversation_sync_state_imports_events_and_heads_with_owner_scoping(tmp
         'id': 'conv-sync', 'user_id': _OWNER_ID, 'title': 'sync',
         'created_at_ms': 1_700_000_000_000, 'updated_at_ms': 1_700_000_000_100,
     }
+    def envelope(sequence, role, text):
+        return {'contract': 'tofu.conversation-sync.event/v1', 'type': 'message.append',
+                'conversationId': 'conv-sync', 'syncSeq': sequence,
+                'occurredAt': 1_700_000_000_000 + sequence,
+                'payload': {'role': role, 'text': text}}
+
     sync_events = [
         {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': 1,
-         'change_type': 'message.append', 'event': {'role': 'user', 'text': 'hello'},
+         'change_type': 'message.append', 'event': envelope(1, 'user', 'hello'),
          'created_at': 1_700_000_000_001},
         {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': 2,
-         'change_type': 'message.append', 'event': {'role': 'assistant', 'text': 'world'},
+         'change_type': 'message.append', 'event': envelope(2, 'assistant', 'world'),
          'created_at': 1_700_000_000_002},
     ]
     sync_heads = [
@@ -6954,30 +6971,73 @@ def test_conversation_sync_state_imports_events_and_heads_with_owner_scoping(tmp
 
     # Heads import only after every event has landed; verify both snapshots.
     assert session.sync_events == {
-        ('conv-sync', 1): {
+        ('conv-sync', sequence): {
             'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
-            'conversation_id': 'conv-sync', 'sync_sequence': 1,
-            'change_type': 'message.append',
-            'occurred_at_ms': 1_700_000_000_001, 'committed_at_ms': 1_700_000_000_001,
-            'payload_json': json.dumps({'role': 'user', 'text': 'hello'},
-                                       separators=(',', ':'), sort_keys=True),
-        },
-        ('conv-sync', 2): {
-            'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
-            'conversation_id': 'conv-sync', 'sync_sequence': 2,
-            'change_type': 'message.append',
-            'occurred_at_ms': 1_700_000_000_002, 'committed_at_ms': 1_700_000_000_002,
-            'payload_json': json.dumps({'role': 'assistant', 'text': 'world'},
-                                       separators=(',', ':'), sort_keys=True),
-        },
+            'conversation_id': 'conv-sync', 'sync_sequence': sequence,
+            'change_type': 'message.append', 'created_at_ms': 1_700_000_000_000 + sequence,
+            'event_json_hex': json.dumps(event).encode('utf-8').hex(),
+        }
+        for sequence, event in ((1, envelope(1, 'user', 'hello')),
+                                (2, envelope(2, 'assistant', 'world')))
     }
     assert session.sync_heads == {
         'conv-sync': {
             'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
             'conversation_id': 'conv-sync', 'sync_sequence': 2,
+            'updated_at_ms': 1_700_000_000_002,
         },
     }
     assert binding.target_authority_uuid is not None
+
+
+def test_conversation_sync_event_document_uses_the_native_restore_shape():
+    class _Session:
+        tenant_id = _TENANT_ID
+        owner_id = _OWNER_ID
+
+    event = {'conversationId': 'conversation', 'syncSeq': 3,
+             'contract': 'tofu.conversation-sync.event/v1'}
+    document = importer._conversation_sync_event_document(None, _Session(), {
+        'conversation_id': 'conversation', 'user_id': _OWNER_ID, 'sync_sequence': 3,
+        'change_type': 'turn.upsert', 'turn_id': 'turn', 'attempt_id': '',
+        'attempt_sequence': None, 'event_json': json.dumps(event),
+        'created_at': 1700000000000,
+    })
+    # deny_unknown_fields on the native Restore: exactly these keys, and the
+    # canonical envelope bytes the SQL authority returns.
+    assert document == {
+        'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
+        'conversation_id': 'conversation', 'sync_sequence': 3,
+        'change_type': 'turn.upsert', 'created_at_ms': 1700000000000,
+        'event_json_hex': json.dumps(event).encode('utf-8').hex(), 'turn_id': 'turn',
+    }
+
+
+def test_attempt_event_reference_document_rebuilds_the_reader_envelope():
+    attempt_event = {'seq': 1, 'conversationId': 'conversation', 'turnId': 'turn',
+                     'attemptId': 'attempt', 'payload': {'projectionPatch': {}}}
+
+    class _Source:
+        def point(self, table, columns, key_columns, key):
+            assert (table, tuple(columns), tuple(key_columns), tuple(key)) == (
+                'storage_attempt_events', ('payload_json',),
+                ('attempt_id', 'sequence'), ('attempt', 1))
+            return {'payload_json': json.dumps(attempt_event)}
+
+    class _Session:
+        tenant_id = _TENANT_ID
+        owner_id = _OWNER_ID
+
+    document = importer._conversation_sync_event_document(_Source(), _Session(), {
+        'conversation_id': 'conversation', 'user_id': _OWNER_ID, 'sync_sequence': 7,
+        'change_type': 'attempt.event', 'turn_id': 'turn', 'attempt_id': 'attempt',
+        'attempt_sequence': 1, 'event_json': '{}', 'created_at': 1700000000000,
+    })
+    envelope = json.loads(bytes.fromhex(document['event_json_hex']))
+    assert envelope['conversationId'] == 'conversation' and envelope['syncSeq'] == 7
+    assert envelope['type'] == 'attempt.event' and envelope['payload'] == {
+        'event': attempt_event}
+    assert document['attempt_sequence'] == 1
 
 
 def test_conversation_sync_event_owner_outside_operator_scope_fails_closed(tmp_path):

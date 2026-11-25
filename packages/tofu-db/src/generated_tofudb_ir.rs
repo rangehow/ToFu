@@ -245,6 +245,8 @@ pub const SWARM_SESSION_COUNT_NAMESPACE: &str = "swarm_session_counts";
 pub const SWARM_AGENT_CORE_NAMESPACE: &str = "swarm_agent_cores";
 pub const SWARM_AGENT_STATE_NAMESPACE: &str = "swarm_agent_states";
 pub const SWARM_AGENT_COUNT_NAMESPACE: &str = "swarm_agent_counts";
+pub const SWARM_RUN_LIFECYCLE_NAMESPACE: &str = "swarm_run_lifecycle_receipts";
+pub const SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE: &str = "swarm_run_lifecycle_by_swarm_key";
 pub const MAX_SWARM_SESSIONS_PER_OWNER: usize = 512;
 pub const MAX_SWARM_AGENTS_PER_SESSION: usize = 1000;
 pub const MAX_SWARM_SESSION_DOCUMENT_BYTES: usize = 8388608;
@@ -1032,7 +1034,9 @@ pub static EXECUTABLE_STORAGE_OPERATIONS: &[&str] = &[
     "swarm.agents.page",
     "swarm.resumable.list",
     "swarm.session.delete",
+    "swarm.session.delete_exact",
     "swarm.session.get",
+    "swarm.session.lifecycle.get",
     "swarm.session.quarantine_ownerless",
     "swarm.session.save",
     "swarm.session.terminate",
@@ -1418,6 +1422,11 @@ pub const MIGRATION_SESSION_SWARM_AGENT_OPERATIONS: &[&str] = &[
     "migration.swarm.agent.restore",
     "migration.swarm.agent.get",
     "migration.swarm.agent.scan",
+];
+pub const MIGRATION_SESSION_SWARM_RUN_LIFECYCLE_OPERATIONS: &[&str] = &[
+    "migration.swarm.lifecycle.restore",
+    "migration.swarm.lifecycle.get",
+    "migration.swarm.lifecycle.scan",
 ];
 pub const MIGRATION_SESSION_INTEGRATION_WORKSPACE_OPERATIONS: &[&str] = &[
     "migration.integration.workspace.restore",

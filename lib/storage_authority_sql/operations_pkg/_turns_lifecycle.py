@@ -507,6 +507,13 @@ def _turn_recover(session: Session, payload: Mapping[str, Any]) -> Any:
         if isinstance(_exclude, (list, tuple, set))
         else set()
     )
+    # Boot recovery leaves a live conversation-executor attempt to its own
+    # resume owner. An operator settling a stopped source for offline import
+    # passes the flag, because nothing can resume those attempts any more.
+    include_conversation_attempts = payload.get("include_conversation_attempts") is True
+    attempt_scope_filter = (
+        "" if include_conversation_attempts
+        else " AND COALESCE(a.task_id,'') NOT LIKE 'conversation-attempt:%'")
     rows = session.fetch_all(
         "SELECT a.*,t.user_id,t.current_attempt_id,t.projection_json,"
         "t.projection_revision,t.projection_checkpoint_revision,"
@@ -519,8 +526,8 @@ def _turn_recover(session: Session, payload: Mapping[str, Any]) -> Any:
         "cp.turn_id=t.turn_id AND cp.conversation_id=t.conversation_id "
         "AND cp.user_id=t.user_id AND cp.attempt_id=t.current_attempt_id "
         "AND cp.projection_revision=t.projection_checkpoint_revision "
-        "WHERE a.status IN ('pending','running') "
-        "AND COALESCE(a.task_id,'') NOT LIKE 'conversation-attempt:%'"
+        "WHERE a.status IN ('pending','running')"
+        + attempt_scope_filter
         + (" AND a.created_at < ?" if created_before_ms is not None else ""),
         ((created_before_ms,) if created_before_ms is not None else ()),
     )

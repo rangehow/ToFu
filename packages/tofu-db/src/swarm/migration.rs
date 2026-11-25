@@ -600,6 +600,42 @@ pub(crate) fn execute(
         }
         "migration.swarm.agent.get" => get_agent(database, &mut tx, payload),
         "migration.swarm.agent.scan" => scan_agents(database, &mut tx, payload),
+        "migration.swarm.lifecycle.restore" => {
+            let swarm_key = payload
+                .get("swarm_key")
+                .and_then(Value::as_str)
+                .filter(|key| !key.is_empty() && key.chars().count() <= 512)
+                .ok_or_else(|| migration_invalid("invalid swarm lifecycle restore request"))?;
+            let owner = payload
+                .get("owner_id")
+                .and_then(Value::as_u64)
+                .filter(|owner| *owner > 0)
+                .ok_or_else(|| migration_invalid("invalid swarm lifecycle restore request"))?;
+            let receipt = payload
+                .get("receipt")
+                .filter(|value| value.is_object())
+                .ok_or_else(|| migration_invalid("invalid swarm lifecycle restore request"))?;
+            let inserted =
+                super::lifecycle::restore_receipt(database, &mut tx, swarm_key, owner, receipt)?;
+            if inserted {
+                database.commit(tx)?;
+            }
+            Ok(json!({"inserted": inserted}))
+        }
+        "migration.swarm.lifecycle.get" => {
+            let run = payload
+                .get("run_id")
+                .and_then(Value::as_str)
+                .filter(|run| !run.is_empty())
+                .ok_or_else(|| migration_invalid("invalid swarm lifecycle get request"))?;
+            Ok(super::lifecycle::lifecycle_row(database, &mut tx, run, None)?
+                .unwrap_or(Value::Null))
+        }
+        "migration.swarm.lifecycle.scan" => {
+            let request: CatalogScan = serde_json::from_value(payload)
+                .map_err(|_| migration_invalid("invalid swarm lifecycle scan request"))?;
+            super::lifecycle::scan_receipts(database, &mut tx, request.cursor.as_deref())
+        }
         _ => Err(migration_invalid("unknown swarm migration operation")),
     }
 }

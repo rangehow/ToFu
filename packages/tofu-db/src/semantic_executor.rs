@@ -6572,23 +6572,9 @@ fn compile_swarm(
     now_unix_ms: u64,
 ) -> Result<TransactionIr, SemanticExecutionError> {
     let payload = payload_object(&admitted.request.payload)?;
-    // SQL exact lifecycle variants must not fall through to the native legacy
-    // handlers. Refuse before compiling any mutation, receipt, or outbox effects.
-    // task_id on session.save (without save_mode) and acknowledge_results is legacy.
-    let exact_field = match admitted.operation.name {
-        "swarm.session.save" => Some("save_mode"),
-        "swarm.session.terminate"
-        | "swarm.agent.save"
-        | "swarm.agent.append"
-        | "swarm.agent.checkpoint.mark" => Some("run_id"),
-        "swarm.agents.mark_delivered" => Some("task_id"),
-        _ => None,
-    };
-    if exact_field.is_some_and(|field| payload.contains_key(field)) {
-        return Err(SemanticExecutionError::InvalidPayloadFence(
-            "Native exact swarm lifecycle is unsupported",
-        ));
-    }
+    // Exact-run lifecycle variants (save_mode, run_id, task_id) are executed by
+    // the swarm authority's lifecycle module; legacy shapes without those
+    // selectors keep their existing handlers.
     let tenant_id = admitted
         .request
         .tenant_id

@@ -88,7 +88,7 @@ LEGACY_PROJECT_BRAIN_CUTOVER_POLICY = {
 _FOLD_OCCUPANCY: set[str] = set()
 
 PLAN: dict[str, Any] = {
-    'id': 'tofu-db.offline-import.v28',
+    'id': 'tofu-db.offline-import.v29',
     'retiredSearchRebuildPolicy': 'fts5-internal-index-with-archived-content-and-config',
     'retiredTradingMirrorPolicy': 'exact-current-plugin-rows',
     'turnProjectionSourcePolicy': 'decode-private-storage-codec;require-materialized-inline-projection;reject-checkpoints-and-patch-heads',
@@ -514,6 +514,14 @@ PLAN: dict[str, Any] = {
                     'keys': ['swarm_key', 'agent_id'],
                     'columns': ['swarm_key', 'agent_id', 'result_json',
                                 'rounds_used', 'updated_at'],
+                },
+                {
+                    # Exact-run teardown receipts; run_identity is the SHA-256
+                    # of the run id (a BLOB primary key).
+                    'name': 'swarm_run_lifecycle',
+                    'keys': ['run_identity'],
+                    'columns': ['run_identity', 'swarm_key', 'owner_id',
+                                'receipt_json'],
                 },
             ],
             'operations': (
@@ -4608,6 +4616,15 @@ def _verify_swarm_agent(
         raise MigrationImportError('swarm agent source and target differ')
 
 
+def _verify_swarm_lifecycle(
+    session: OfflineMigrationSession, document: dict[str, Any],
+) -> None:
+    run = document['receipt']['identity']['run_id']
+    observed = _query(session, 'migration.swarm.lifecycle.get', {'run_id': run})
+    if observed != document['receipt']:
+        raise MigrationImportError('swarm run lifecycle source and target differ')
+
+
 def _integration_workspace_document(
     row: dict[str, Any], meta: dict[str, Any] | None, owner: int,
 ) -> dict[str, Any]:
@@ -4753,6 +4770,18 @@ def _import_swarm(
         rows += 1
     if markers:
         raise MigrationImportError('swarm checkpoint marker has no agent checkpoint')
+    lifecycle_table = _plan_table('swarm', 'swarm_run_lifecycle')
+    if lifecycle_table['name'] in source.tables:
+        for row in _scan(source, lifecycle_table):
+            if _int(row['owner_id']) != owner:
+                continue
+            receipt = json.loads(_text(row['receipt_json']))
+            document = {'swarm_key': _text(row['swarm_key']),
+                        'owner_id': owner, 'receipt': receipt}
+            _command(session, 'migration.swarm.lifecycle.restore', document)
+            _verify_swarm_lifecycle(session, document)
+            digest = _record_chain(digest, document)
+            rows += 1
     progress = _resume_or_empty(checkpoint, 'swarm')
     if progress and (not progress['complete'] or progress['rows'] != rows
                      or progress['sha256'] != digest):
@@ -5817,29 +5846,83 @@ def _sync_change_owner(source, session, row) -> None:
         raise MigrationImportError('sync change owner is outside the operator scope')
 
 
-def _conversation_sync_event_document(session, row: dict[str, Any]) -> dict[str, Any]:
-    # event_json already stores the full sync envelope; the native restore
-    # re-encodes the decoded payload into the same envelope, so verify against
-    # the canonical text (same exact-equality pattern as attempt events).
-    event = _json_load(row['event_json'])
-    if not isinstance(event, dict):
-        raise MigrationImportError('conversation sync event payload is not an object')
-    occurred = _nonneg_int(row['created_at'])
+def _conversation_sync_event_envelope(source, row: dict[str, Any]) -> dict[str, Any]:
+    """The envelope the SQL authority itself returns for this change row."""
+    conversation_id = _text(row['conversation_id'])
+    sync_sequence = _nonneg_int(row['sync_sequence'])
+    attempt_sequence = row['attempt_sequence']
+    if attempt_sequence is None:
+        event = _json_load(row['event_json'])
+        if not isinstance(event, dict):
+            raise MigrationImportError('conversation sync event payload is not an object')
+        return event
+    # An attempt.event row stores only an exact reference (`{}` plus the
+    # sequence) to the imported Attempt event; the live reader rebuilds the
+    # same envelope. The native restore needs that envelope, not the reference.
+    from lib.storage_authority_sql.operations_pkg._turns_core import (
+        _conversation_change_envelope)
+    sequence = _nonneg_int(attempt_sequence)
+    turn_id = _text(row['turn_id']) if row['turn_id'] is not None else ''
+    attempt_id = _text(row['attempt_id']) if row['attempt_id'] is not None else ''
+    if _text(row['change_type']) != 'attempt.event' or not turn_id or not attempt_id:
+        raise MigrationImportError('attempt-event change reference is invalid')
+    stored = source.point(
+        'storage_attempt_events', ['payload_json'], ['attempt_id', 'sequence'],
+        [attempt_id, sequence])
+    attempt_event = _json_load(stored['payload_json']) if stored else None
+    if (not isinstance(attempt_event, dict)
+            or attempt_event.get('seq') != sequence
+            or attempt_event.get('conversationId') != conversation_id
+            or attempt_event.get('turnId') != turn_id
+            or attempt_event.get('attemptId') != attempt_id
+            or not isinstance(attempt_event.get('payload'), dict)):
+        raise MigrationImportError('attempt-event change reference is unresolved')
+    return _conversation_change_envelope(
+        conversation_id=conversation_id, sync_sequence=sync_sequence,
+        change_type='attempt.event', occurred_at=_nonneg_int(row['created_at']),
+        payload={'event': attempt_event}, turn_id=turn_id, attempt_id=attempt_id)
+
+
+def _conversation_sync_event_document(source, session, row: dict[str, Any]) -> dict[str, Any]:
+    # The native restore preserves the exact event bytes. An inline row keeps
+    # its stored bytes; an attempt.event reference is rebuilt into the envelope
+    # the SQL authority returns for it. The extra row columns are restore-only
+    # shape (the get response is compared by _verify_conversation_sync_event).
+    event = _conversation_sync_event_envelope(source, row)
+    if event.get('conversationId') != _text(row['conversation_id']) or \
+            event.get('syncSeq') != _nonneg_int(row['sync_sequence']):
+        raise MigrationImportError('conversation sync event envelope identity differs')
+    event_bytes = (_text(row['event_json']).encode('utf-8')
+                   if row['attempt_sequence'] is None else _canonical(event))
     document = {
         'tenant_id': session.tenant_id,
         'owner_user_id': session.owner_id,
         'conversation_id': _text(row['conversation_id']),
         'sync_sequence': _nonneg_int(row['sync_sequence']),
         'change_type': _text(row['change_type']),
-        'occurred_at_ms': occurred,
-        'committed_at_ms': occurred,
-        'payload_json': _canonical(event).decode('ascii'),
+        'created_at_ms': _nonneg_int(row['created_at']),
+        'event_json_hex': event_bytes.hex(),
     }
     for key in ('turn_id', 'attempt_id'):
         value = _text(row[key]) if row[key] is not None else ''
         if value:
             document[key] = value
+    if row['attempt_sequence'] is not None:
+        document['attempt_sequence'] = _nonneg_int(row['attempt_sequence'])
     return document
+
+
+_SYNC_EVENT_GET_FIELDS = (
+    'tenant_id', 'owner_user_id', 'conversation_id', 'sync_sequence', 'event_json_hex')
+
+
+def _verify_conversation_sync_event(session, document: dict[str, Any]) -> None:
+    observed = _query(session, 'migration.conversation.sync.event.get',
+                      {key: document[key] for key in _SYNC_EVENT_GET_FIELDS[:4]})
+    expected = {key: document[key] for key in _SYNC_EVENT_GET_FIELDS}
+    if observed != expected:
+        raise MigrationImportError(
+            'conversation_sync_events source and target snapshots differ')
 
 
 def _import_conversation_sync_events(source, session, checkpoint, *, batch_rows, after_verified_prefix):
@@ -5847,16 +5930,17 @@ def _import_conversation_sync_events(source, session, checkpoint, *, batch_rows,
         source, session, checkpoint, 'conversation_sync_events', batch_rows=batch_rows,
         after_verified_prefix=after_verified_prefix,
         table=_plan_table('conversation_sync_events'),
-        build_document=lambda row: _conversation_sync_event_document(session, row),
+        build_document=lambda row: _conversation_sync_event_document(source, session, row),
         restore_operation='migration.conversation.sync.event.restore',
         get_operation='migration.conversation.sync.event.get',
         get_identity=lambda document: {key: document[key] for key in (
             'tenant_id', 'owner_user_id', 'conversation_id', 'sync_sequence')},
         scan_operation='migration.conversation.sync.event.scan',
-        cursor_label='conversation_sync_events:',
+        cursor_label='sync-events:',
         identity_of_row=lambda row: row,
         point_key=lambda row: (_text(row['conversation_id']), _nonneg_int(row['owner_user_id']), _nonneg_int(row['sync_sequence'])),
         chain_seed='tofu-db.conversation-sync-event-chain.v1',
+        verify_document=lambda document: _verify_conversation_sync_event(session, document),
         precheck=lambda row: _sync_change_owner(source, session, row),
         scan_payload_extra={'tenant_id': session.tenant_id, 'owner_user_id': session.owner_id},
     )
@@ -5869,7 +5953,19 @@ def _import_conversation_sync_heads(source, session, checkpoint, *, batch_rows, 
             'owner_user_id': session.owner_id,
             'conversation_id': _text(row['conversation_id']),
             'sync_sequence': _nonneg_int(row['sync_sequence']),
+            'updated_at_ms': _nonneg_int(row['updated_at']),
         }
+
+    def verify_head(document):
+        observed = _query(session, 'migration.conversation.sync.head.get', {
+            key: document[key]
+            for key in ('tenant_id', 'owner_user_id', 'conversation_id')})
+        expected = {key: document[key] for key in (
+            'tenant_id', 'owner_user_id', 'conversation_id', 'sync_sequence')}
+        if observed != expected:
+            raise MigrationImportError(
+                'conversation_sync_heads source and target snapshots differ')
+
     _import_document_domain(
         source, session, checkpoint, 'conversation_sync_heads', batch_rows=batch_rows,
         after_verified_prefix=after_verified_prefix,
@@ -5880,7 +5976,8 @@ def _import_conversation_sync_heads(source, session, checkpoint, *, batch_rows, 
         get_identity=lambda document: {key: document[key] for key in (
             'tenant_id', 'owner_user_id', 'conversation_id')},
         scan_operation='migration.conversation.sync.head.scan',
-        cursor_label='conversation_sync_heads:',
+        verify_document=verify_head,
+        cursor_label='sync-heads:',
         identity_of_row=lambda row: row,
         point_key=lambda row: (_text(row['conversation_id']), _nonneg_int(row['owner_user_id'])),
         chain_seed='tofu-db.conversation-sync-head-chain.v1',
@@ -7297,6 +7394,10 @@ def _verify_redeem_catalog(
         raise MigrationImportError('billing redeem batch catalog differs')
 
 def _require_source_table_coverage(source: SQLiteMigrationSource) -> None:
+    # A populated live projection head is not an unknown table: report the
+    # precise settle instruction before the generic unmapped-table refusal.
+    from lib.storage_authority_sql.migration.tofudb_migration_projection import require_materialized_turns
+    require_materialized_turns(source)
     from lib.storage_authority_sql.migration.tofudb_migration_coverage import source_table_coverage
 
     coverage = source_table_coverage(source, PLAN)

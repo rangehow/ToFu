@@ -62,8 +62,7 @@ def test_one_explicit_witness_at_wait_exit_does_not_install_a_runtime_consumer(r
         assert reads == []
         # This explicit fixture read is the oracle, not a callback or runtime field.
         shown = continuation.pre_park_witness(r.c.repo, before, 'coordinator-attempt')
-        assert shown == {'ready': [child['id']], 'blocked': [], 'unknown': [],
-                         'unregistered_intentions': 'unknown', 'request_disposition': 'open'}
+        assert shown == {'ready': [child['id']], 'blocked': [], 'unknown': []}
         assert reads == ['coordinator-attempt']
         patch.setattr(continuation, 'pre_park_witness', lambda *a: pytest.fail('extra witness'))
         patch.setattr(r.c.repo, 'dependency_states', lambda *a, **kw: pytest.fail('extra graph read'))

@@ -266,6 +266,11 @@ Turn retirement; verify selected-store crash/Continue/query parity and recovery 
   `src/response_json.rs` validates encoded responses and certifies its own Value encoder.
   `turn.rs` consumes the scoped reader's parsed private object; legacy-message
   conversion moves projection/metadata fields and retains public/error/byte fences.
+  Listed Turn responses encode each Turn exactly once (`visit_turns_until` →
+  `encode_turn_item` → `assemble_turn_array`; `list_delta` writes its envelope
+  around those same bytes): the bytes that prove the response bound are the
+  bytes that ship. Never re-serialize a Turn to measure it, and keep the
+  envelope keys in `serde_json`'s own key order so responses stay byte-identical.
   `SyncSnapshotResponse` moves private turns/settings into a complete Value whose
   frozen encoding carries canonical/depth evidence; attempt RawValue bytes retain
   their original normalization and response bounds. No arbitrary-byte proof factory.

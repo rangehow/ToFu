@@ -1816,4 +1816,41 @@ above former limits, malformed JSON/counts, wrong identities, reopen and faults.
 paid-work ROOT pair on disposable native storage. Performance/default promotion
 and remaining domains are not admitted by this functional cohort.
 
+## Remaining parity gaps against the SQL authority (2026-11-25)
+
+**Method.** The 391 `name:` entries in `src/generated_storage_operations.rs` were
+sent to a disposable authority with an empty payload and the answer classified.
+148 reject the payload (`database_protocol_error`), 226 require a command id,
+15 succeed, one answers `database_invalid_payload`, and **one** answers
+`operation_not_implemented`: `swarm.session.lifecycle.get`.
+`swarm.session.delete_exact` reaches its executor and is then refused
+(`database_protocol_error`, "Native exact swarm lifecycle is unsupported"; the
+refusal is itself specified in `src/listener.rs`), together with every
+`run_id`-bearing exact `swarm.session.save`/`swarm.agent.*` shape.
+
+**Gap.** Both exact-lifecycle operations are SQL-prerequisite by decision
+(`docs/STORAGE_OPERATIONS.md`, "Exact Swarm lifecycle receipts (SQL
+prerequisite)"). Native therefore cannot read or write a run's committed
+disposition, so the swarm runtime degrades instead of failing: on a native
+backend `lib/swarm/persistence.py::uses_sql_lifecycle` is false, exact run
+fields are omitted from ordinary writes and `has_committed_stop` always
+answers false. Swarm session/checkpoint writes are consequently best-effort
+with respect to exact run identity — the largest functional difference left
+between the two authorities, and the reason native cannot yet host the swarm
+replacement/Stop reconciliation path.
+
+Intentional, adjudicated semantic differences (foreign-owner payload identity,
+`system.reclaim` physical metrics, `turn.cleanup` shape and retention,
+`turn.search.backfill` authority, legacy route-snapshot synthesis) stay in the
+differential manifest's `KNOWN_DIVERGENCES`
+(`tests/tofudb/test_tofudb_differential.py`), which fails both on an unexpected
+divergence and on a documented one that disappears.
+
+**Next step (not done here).** Port the exact lifecycle to native as one
+transaction family over the existing Turn/Attempt/session/run lock order, with
+`swarm.session.lifecycle.get` as the read half; the differential gate then
+activates the two scripts currently skipped for native, and the swarm runtime
+drops its `uses_sql_lifecycle` branch. That is an authority change, not a
+tuning change, and needs its own certification.
+
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

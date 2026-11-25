@@ -550,6 +550,19 @@ engine size in RSS per supervisor; content-addressed release directories would
 change the `TOFUDB_BIN` deployment contract; refusing staged preparation while
 an engine runs would block the supported update flow.
 
+**Serving engine identity.** `status()` (the `/api/ready` `storage` payload)
+reports, for a live native authority, an `engine` object built once where the
+artifact is admitted: `executable_sha256` (the admitted bytes every launch
+runs), `transport` (`daemon` or `embedded`) and the string fields of the
+deployment's `build.json` (`source_sha256`, `source_head`, `binary_sha256`,
+`library_sha256`, `storage_contract_sha256`, `certification`). The record is
+optional provenance — a source checkout has none and publishes only the
+transport — but it makes "which engine build serves" answerable from the
+readiness surface instead of only by `scripts/check_tofudb_engine_drift.py`.
+`status()` still performs no I/O: the record is read at admission (after the
+content pin and source checks) and cached in memory. Verify
+`tests/storage/test_storage_engine_identity.py`.
+
 **Deterministic start refusals.** Problem: an identical refusal was retried
 after 0.1-1.6 s and fed the restart breaker as crash pressure. Decision:
 `StorageStartRefused` (`reason`, `detail`, `remedy`) marks a lost admission

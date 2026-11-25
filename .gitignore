@@ -168,6 +168,7 @@ __pycache__/
 !/benchmarks/harness_perf/
 !/benchmarks/tofudb_cached_read.py
 !/benchmarks/tofudb_context_controls.py
+!/benchmarks/tofudb_key_paths.py
 !/benchmarks/harness_sqlite_reference.rs
 !/benchmarks/harness_graph_controls.py
 !/benchmarks/harness_graph/

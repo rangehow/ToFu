@@ -5884,15 +5884,16 @@ def _conversation_sync_event_envelope(source, row: dict[str, Any]) -> dict[str, 
 
 
 def _conversation_sync_event_document(source, session, row: dict[str, Any]) -> dict[str, Any]:
-    # The native restore preserves the exact event bytes; `event_json_hex` is
-    # the envelope the SQL authority would return for this row. The extra row
-    # columns are restore-only shape (the get response is compared by
-    # _verify_conversation_sync_event).
+    # The native restore preserves the exact event bytes. An inline row keeps
+    # its stored bytes; an attempt.event reference is rebuilt into the envelope
+    # the SQL authority returns for it. The extra row columns are restore-only
+    # shape (the get response is compared by _verify_conversation_sync_event).
     event = _conversation_sync_event_envelope(source, row)
     if event.get('conversationId') != _text(row['conversation_id']) or \
             event.get('syncSeq') != _nonneg_int(row['sync_sequence']):
         raise MigrationImportError('conversation sync event envelope identity differs')
-    event_text = _canonical(event).decode('ascii')
+    event_bytes = (_text(row['event_json']).encode('utf-8')
+                   if row['attempt_sequence'] is None else _canonical(event))
     document = {
         'tenant_id': session.tenant_id,
         'owner_user_id': session.owner_id,
@@ -5900,7 +5901,7 @@ def _conversation_sync_event_document(source, session, row: dict[str, Any]) -> d
         'sync_sequence': _nonneg_int(row['sync_sequence']),
         'change_type': _text(row['change_type']),
         'created_at_ms': _nonneg_int(row['created_at']),
-        'event_json_hex': event_text.encode('utf-8').hex(),
+        'event_json_hex': event_bytes.hex(),
     }
     for key in ('turn_id', 'attempt_id'):
         value = _text(row[key]) if row[key] is not None else ''
@@ -5935,7 +5936,7 @@ def _import_conversation_sync_events(source, session, checkpoint, *, batch_rows,
         get_identity=lambda document: {key: document[key] for key in (
             'tenant_id', 'owner_user_id', 'conversation_id', 'sync_sequence')},
         scan_operation='migration.conversation.sync.event.scan',
-        cursor_label='conversation_sync_events:',
+        cursor_label='sync-events:',
         identity_of_row=lambda row: row,
         point_key=lambda row: (_text(row['conversation_id']), _nonneg_int(row['owner_user_id']), _nonneg_int(row['sync_sequence'])),
         chain_seed='tofu-db.conversation-sync-event-chain.v1',
@@ -5963,7 +5964,7 @@ def _import_conversation_sync_heads(source, session, checkpoint, *, batch_rows, 
         get_identity=lambda document: {key: document[key] for key in (
             'tenant_id', 'owner_user_id', 'conversation_id')},
         scan_operation='migration.conversation.sync.head.scan',
-        cursor_label='conversation_sync_heads:',
+        cursor_label='sync-heads:',
         identity_of_row=lambda row: row,
         point_key=lambda row: (_text(row['conversation_id']), _nonneg_int(row['owner_user_id'])),
         chain_seed='tofu-db.conversation-sync-head-chain.v1',

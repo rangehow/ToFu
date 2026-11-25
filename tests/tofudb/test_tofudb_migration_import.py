@@ -439,7 +439,7 @@ class FakeSession:
             'event_json_hex')})
 
     def _sync_event_scan(self, payload):
-        prefix = 'conversation_sync_events:'
+        prefix = 'sync-events:'
         after = (payload.get('cursor') or prefix).removeprefix(prefix)
         rows = sorted(self.sync_events)
         rows = [key for key in rows if (key[0] + ':' + str(key[1])) > after][:128]
@@ -458,7 +458,7 @@ class FakeSession:
         return _Response(self.sync_heads.get(payload['conversation_id']))
 
     def _sync_head_scan(self, payload):
-        prefix = 'conversation_sync_heads:'
+        prefix = 'sync-heads:'
         after = (payload.get('cursor') or prefix).removeprefix(prefix)
         rows = [key for key in sorted(self.sync_heads) if key > after][:128]
         cursor = prefix + rows[-1] if len(rows) == 128 else None
@@ -3010,7 +3010,7 @@ def _seed_source(
             'conversation_id TEXT NOT NULL, user_id INTEGER NOT NULL,'
             'sync_sequence INTEGER NOT NULL, change_type TEXT NOT NULL,'
             'turn_id TEXT, attempt_id TEXT, event_json TEXT NOT NULL,'
-            'created_at INTEGER NOT NULL, attempt_sequence INTEGER NOT NULL,'
+            'created_at INTEGER NOT NULL, attempt_sequence INTEGER,'
             'PRIMARY KEY (conversation_id, user_id, sync_sequence))')
         for row in sync_events:
             connection.execute(
@@ -3019,7 +3019,7 @@ def _seed_source(
                     row['conversation_id'], row['user_id'], row['sync_sequence'],
                     row['change_type'], row.get('turn_id'), row.get('attempt_id'),
                     json.dumps(row.get('event') or {}), row['created_at'],
-                    row.get('attempt_sequence', 0),
+                    row.get('attempt_sequence'),
                 ),
             )
     if sync_heads is not None:
@@ -6942,12 +6942,18 @@ def test_conversation_sync_state_imports_events_and_heads_with_owner_scoping(tmp
         'id': 'conv-sync', 'user_id': _OWNER_ID, 'title': 'sync',
         'created_at_ms': 1_700_000_000_000, 'updated_at_ms': 1_700_000_000_100,
     }
+    def envelope(sequence, role, text):
+        return {'contract': 'tofu.conversation-sync.event/v1', 'type': 'message.append',
+                'conversationId': 'conv-sync', 'syncSeq': sequence,
+                'occurredAt': 1_700_000_000_000 + sequence,
+                'payload': {'role': role, 'text': text}}
+
     sync_events = [
         {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': 1,
-         'change_type': 'message.append', 'event': {'role': 'user', 'text': 'hello'},
+         'change_type': 'message.append', 'event': envelope(1, 'user', 'hello'),
          'created_at': 1_700_000_000_001},
         {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': 2,
-         'change_type': 'message.append', 'event': {'role': 'assistant', 'text': 'world'},
+         'change_type': 'message.append', 'event': envelope(2, 'assistant', 'world'),
          'created_at': 1_700_000_000_002},
     ]
     sync_heads = [
@@ -6961,22 +6967,14 @@ def test_conversation_sync_state_imports_events_and_heads_with_owner_scoping(tmp
 
     # Heads import only after every event has landed; verify both snapshots.
     assert session.sync_events == {
-        ('conv-sync', 1): {
+        ('conv-sync', sequence): {
             'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
-            'conversation_id': 'conv-sync', 'sync_sequence': 1,
-            'change_type': 'message.append',
-            'occurred_at_ms': 1_700_000_000_001, 'committed_at_ms': 1_700_000_000_001,
-            'payload_json': json.dumps({'role': 'user', 'text': 'hello'},
-                                       separators=(',', ':'), sort_keys=True),
-        },
-        ('conv-sync', 2): {
-            'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
-            'conversation_id': 'conv-sync', 'sync_sequence': 2,
-            'change_type': 'message.append',
-            'occurred_at_ms': 1_700_000_000_002, 'committed_at_ms': 1_700_000_000_002,
-            'payload_json': json.dumps({'role': 'assistant', 'text': 'world'},
-                                       separators=(',', ':'), sort_keys=True),
-        },
+            'conversation_id': 'conv-sync', 'sync_sequence': sequence,
+            'change_type': 'message.append', 'created_at_ms': 1_700_000_000_000 + sequence,
+            'event_json_hex': json.dumps(event).encode('utf-8').hex(),
+        }
+        for sequence, event in ((1, envelope(1, 'user', 'hello')),
+                                (2, envelope(2, 'assistant', 'world')))
     }
     assert session.sync_heads == {
         'conv-sync': {
@@ -7006,7 +7004,7 @@ def test_conversation_sync_event_document_uses_the_native_restore_shape():
         'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
         'conversation_id': 'conversation', 'sync_sequence': 3,
         'change_type': 'turn.upsert', 'created_at_ms': 1700000000000,
-        'event_json_hex': importer._canonical(event).hex(), 'turn_id': 'turn',
+        'event_json_hex': json.dumps(event).encode('utf-8').hex(), 'turn_id': 'turn',
     }
 
 

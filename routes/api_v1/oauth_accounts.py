@@ -83,10 +83,11 @@ def register_accounts(blueprint):
         if request.args:
             return api_bad_request('Unexpected usage parameters')
         boundary = _identity()
-        plan_ids = _plan_provider_ids(boundary)
+        plan_ids = []
         try:
             from lib.oauth.account_usage import load_subscription_usage
 
+            plan_ids = _plan_provider_ids(boundary)
             usage = load_subscription_usage(
                 boundary.owner_user_id, plan_provider_ids=plan_ids)
         except (StorageError, RuntimeError, ModelRoutingError) as error:  # local analytics must not hide account management

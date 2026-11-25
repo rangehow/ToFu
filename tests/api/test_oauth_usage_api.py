@@ -65,7 +65,9 @@ def test_usage_reports_unavailable_when_the_record_cannot_be_read(monkeypatch, f
         client = app.test_client()
         resp = await client.get('/api/v4/oauth/usage')
         assert resp.status_code == 200
-        assert (await resp.get_json())['data'] == {'source': 'local_record', 'status': 'unavailable'}
+        assert (await resp.get_json())['data'] == {
+            'source': 'local_record', 'status': 'unavailable',
+            'planQuotas': {}}
 
     asyncio.run(exercise())
 
@@ -108,6 +110,71 @@ def test_usage_projects_logins_and_configured_plans(monkeypatch):
 
     asyncio.run(exercise())
     assert captured == {'owner': 31, 'plans': ['glm-coding-plan']}
+
+
+def test_usage_includes_a_connected_plans_provider_meters(monkeypatch):
+    from lib.oauth import account_usage
+    from lib.provider import opencode_go_usage
+
+    app, oauth_accounts = _app(monkeypatch)
+    monkeypatch.setattr(oauth_accounts, '_plan_provider_ids',
+                        lambda boundary: ['opencode_go'])
+    monkeypatch.setattr(oauth_accounts, '_service',
+                        lambda: SimpleNamespace(repository='owner-repository'))
+    monkeypatch.setattr(
+        account_usage, 'load_subscription_usage',
+        lambda *args, **kwargs: {'source': 'local_record'})
+    monkeypatch.setattr(opencode_go_usage, 'PLAN_READERS', {
+        'opencode_go': lambda repository, boundary: {
+            'source': 'provider_api', 'status': 'ok', 'captured_at': 10,
+            'windows': [{'name': 'rolling', 'used_percent': 0.0,
+                         'remaining_percent': 100.0}]}})
+
+    async def exercise():
+        client = app.test_client()
+        resp = await client.get('/api/v4/oauth/usage')
+        assert resp.status_code == 200
+        data = (await resp.get_json())['data']
+        assert data['planQuotas']['opencode_go']['status'] == 'ok'
+        assert data['planQuotas']['opencode_go']['windows'] == [
+            {'name': 'rolling', 'used_percent': 0.0,
+             'remaining_percent': 100.0}]
+
+    asyncio.run(exercise())
+
+
+def test_plan_provider_failure_never_hides_the_local_record(monkeypatch):
+    from lib.oauth import account_usage
+    from lib.provider import opencode_go_usage
+
+    app, oauth_accounts = _app(monkeypatch)
+    monkeypatch.setattr(oauth_accounts, '_plan_provider_ids',
+                        lambda boundary: ['opencode_go'])
+    monkeypatch.setattr(oauth_accounts, '_service',
+                        lambda: SimpleNamespace(repository='owner-repository'))
+    local = {'source': 'local_record',
+             'plans': {'opencode_go': {'requests': 3, 'tokens': 9,
+                                       'costUsd': 0.2, 'pricedRequests': 3,
+                                       'firstUsedAtMs': 1, 'lastUsedAtMs': 3,
+                                       'days': {}}}}
+    monkeypatch.setattr(account_usage, 'load_subscription_usage',
+                        lambda *args, **kwargs: local)
+
+    def refuse(repository, boundary):
+        raise RuntimeError('provider reader crashed')
+
+    monkeypatch.setattr(opencode_go_usage, 'PLAN_READERS',
+                        {'opencode_go': refuse})
+
+    async def exercise():
+        client = app.test_client()
+        resp = await client.get('/api/v4/oauth/usage')
+        assert resp.status_code == 200
+        data = (await resp.get_json())['data']
+        assert data['plans'] == local['plans']
+        assert data['planQuotas'] == {}
+
+    asyncio.run(exercise())
 
 
 def test_generated_client_matches_the_contract():

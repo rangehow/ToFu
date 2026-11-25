@@ -807,6 +807,17 @@ training-permission setting. All 27 roster models now have official Model
 facts; Qwen4-Max, Muse Spark 1.2, MiniMax M3.1 Flash, Hy3 and Hy4 Preview were
 registered on 2026-11-24, so every plan Deployment admits as `ready`.
 
+OpenCode publishes each Go plan's own meters at
+`GET https://opencode.ai/inference/go/v1/usage` with the plan's API key as a
+`Bearer` credential: `rolling` (5-hour), `weekly` and `monthly` each state
+`status`, the used `percent` and `resetsAt`. `lib/provider/opencode_go_usage.py`
+reads them for the connected plan on a Settings open and
+`GET /api/v4/oauth/usage` returns them as `planQuotas`; the plan card renders
+these provider meters beside the local record. A missing key (401), an
+uncovered key (403), an unreachable endpoint or a drifted body stays an
+explicit `unavailable` reason — never a zero or a local estimate. Specs:
+`tests/providers/test_opencode_go_usage.py`, `tests/api/test_oauth_usage_api.py`.
+
 Not integrated: Zhipu's GLM Coding Plan, whose terms name the permitted tools
 (Tofu is not one; outside them the plan quota does not apply and the account
 balance is charged); Qwen OAuth (free tier discontinued 2026-04-15) and iFlow

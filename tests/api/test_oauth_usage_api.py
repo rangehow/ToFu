@@ -1,5 +1,6 @@
 """Public v4 subscription usage projection: local record, owner-scoped."""
 import asyncio
+import copy
 from types import SimpleNamespace
 
 import pytest
@@ -50,6 +51,12 @@ def test_usage_reports_unavailable_when_the_record_cannot_be_read(monkeypatch, f
     from lib.oauth import account_usage
 
     app, oauth_accounts = _app(monkeypatch)
+    monkeypatch.setattr('lib.pricing.get_pricing_data', lambda: {
+        'usdRates': {'CNY': 7.0}, 'exchangeRateSource': 'api',
+        'exchangeRateUpdated': 123})
+    monkeypatch.setattr(oauth_accounts, '_service', lambda: SimpleNamespace(
+        repository=SimpleNamespace(),
+        directory=lambda boundary: {'subscriptions': []}))
 
     def refuse(*args, **kwargs):
         raise (StorageError('database_unavailable', 'Storage sidecar is unavailable', True)
@@ -67,7 +74,11 @@ def test_usage_reports_unavailable_when_the_record_cannot_be_read(monkeypatch, f
         assert resp.status_code == 200
         assert (await resp.get_json())['data'] == {
             'source': 'local_record', 'status': 'unavailable',
-            'planQuotas': {}}
+            'planQuotas': {},
+            'subscriptionPricing': {
+                'exchangeRate': {'usdToCny': 7.0, 'source': 'api',
+                                 'updatedAt': 123},
+                'providers': {}}}
 
     asyncio.run(exercise())
 
@@ -77,6 +88,24 @@ def test_usage_projects_logins_and_configured_plans(monkeypatch):
     from lib.provider import provider_template_recipes
 
     app, oauth_accounts = _app(monkeypatch)
+    monkeypatch.setattr('lib.pricing.get_pricing_data', lambda: {
+        'usdRates': {'CNY': 7.0}, 'exchangeRateSource': 'api',
+        'exchangeRateUpdated': 123})
+    directory = {'subscriptions': [
+        {'provider': 'glm-coding-plan', 'name': 'GLM Coding Plan',
+         'brand': 'generic', 'method': 'plan_key', 'multi_account': True,
+         'connected': True, 'account_count': 2, 'ready_account_count': 2,
+         'default_account_id': None, 'model_count': 0,
+         'key_console_url': '', 'terms_url': ''},
+        {'provider': 'bailian_coding_plan', 'name': 'Bailian Coding Plan',
+         'brand': 'qwen', 'method': 'plan_key', 'multi_account': True,
+         'connected': True, 'account_count': 1, 'ready_account_count': 1,
+         'default_account_id': None, 'model_count': 0,
+         'key_console_url': '', 'terms_url': ''},
+    ]}
+    monkeypatch.setattr(oauth_accounts, '_service', lambda: SimpleNamespace(
+        repository=SimpleNamespace(),
+        directory=lambda boundary: directory))
     monkeypatch.setattr(oauth_accounts, 'ModelRoutingRepository', lambda: SimpleNamespace(
         get=lambda boundary: SimpleNamespace(document={'providers': [
             {'provider_id': 'glm-coding-plan'}, {'provider_id': 'ordinary-api-key'}]})))
@@ -93,12 +122,13 @@ def test_usage_projects_logins_and_configured_plans(monkeypatch):
                'plans': {'glm-coding-plan': {'requests': 1, 'tokens': 15, 'costUsd': 0.1,
                                              'pricedRequests': 1, 'firstUsedAtMs': 1, 'lastUsedAtMs': 1,
                                              'days': {}}},
-               'window': {'fromMs': 1, 'toMs': 2}, 'conversationsScanned': 1, 'truncated': False}
+               'window': {'fromMs': 1, 'toMs': 2}, 'conversationsScanned': 1,
+               'truncated': False, 'planQuotas': {}}
 
     def fake_load(owner_user_id, *, plan_provider_ids=(), **kwargs):
         captured['owner'] = owner_user_id
         captured['plans'] = list(plan_provider_ids)
-        return summary
+        return copy.deepcopy(summary)
 
     monkeypatch.setattr(account_usage, 'load_subscription_usage', fake_load)
 
@@ -106,7 +136,21 @@ def test_usage_projects_logins_and_configured_plans(monkeypatch):
         client = app.test_client()
         resp = await client.get('/api/v4/oauth/usage')
         assert resp.status_code == 200
-        assert (await resp.get_json())['data'] == summary
+        data = (await resp.get_json())['data']
+        pricing = data.pop('subscriptionPricing')
+        assert data == summary
+        assert pricing['exchangeRate'] == {
+            'usdToCny': 7.0, 'source': 'api', 'updatedAt': 123}
+        assert pricing['providers']['glm-coding-plan'] == {
+            'status': 'unknown', 'tiers': [],
+            'missing': 'not_published', 'accountCount': 2}
+        bailian = pricing['providers']['bailian_coding_plan']
+        assert bailian['status'] == 'known'
+        assert bailian['selected']['name'] == 'Pro'
+        assert bailian['selected']['amount'] == 200.0
+        assert bailian['selected']['amountUsd'] == 28.571429
+        assert bailian['accountCount'] == 1
+        assert bailian['monthlyPriceUsd'] == 28.571429
 
     asyncio.run(exercise())
     assert captured == {'owner': 31, 'plans': ['glm-coding-plan']}
@@ -120,7 +164,9 @@ def test_usage_includes_a_connected_plans_provider_meters(monkeypatch):
     monkeypatch.setattr(oauth_accounts, '_plan_provider_ids',
                         lambda boundary: ['opencode_go'])
     monkeypatch.setattr(oauth_accounts, '_service',
-                        lambda: SimpleNamespace(repository='owner-repository'))
+                        lambda: SimpleNamespace(
+                            repository='owner-repository',
+                            directory=lambda boundary: {'subscriptions': []}))
     monkeypatch.setattr(
         account_usage, 'load_subscription_usage',
         lambda *args, **kwargs: {'source': 'local_record'})
@@ -151,7 +197,9 @@ def test_plan_provider_failure_never_hides_the_local_record(monkeypatch):
     monkeypatch.setattr(oauth_accounts, '_plan_provider_ids',
                         lambda boundary: ['opencode_go'])
     monkeypatch.setattr(oauth_accounts, '_service',
-                        lambda: SimpleNamespace(repository='owner-repository'))
+                        lambda: SimpleNamespace(
+                            repository='owner-repository',
+                            directory=lambda boundary: {'subscriptions': []}))
     local = {'source': 'local_record',
              'plans': {'opencode_go': {'requests': 3, 'tokens': 9,
                                        'costUsd': 0.2, 'pricedRequests': 3,

@@ -10,14 +10,21 @@ edit or an app restart.
 
 Safety rails
 ------------
-* **Add-only.** Existing rows are never modified — a user-disabled offering
-  stays disabled, a confirmed identity stays confirmed — and nothing is
-  ever deleted.
- A disabled provider ACCESS still gets its catalog
+* **Add-only for real supply.** Curated, owner-created and confirmed rows are
+  never modified or deleted; a user-disabled offering stays disabled. The one
+  exception is a pending row this worker created (`csync-offering-`) whose
+  model the provider's current listing no longer declares as chat supply: it
+  is withdrawn because it was never routable and carries no owner state.
+  A disabled provider ACCESS still gets its catalog
   maintained: the access switch gates routing, not freshness, so
   re-enabling a provider never reveals a stale model list. A disabled
   connection or credential stays untouched — that is a per-component
   revocation, not a routing switch.
+* **Chat supply, not every catalog row.** `lib/model_info/catalog_supply.py`
+  reads the provider's own `type`, `api` face map and plan-usage declarations;
+  embedding/decision faces and free-tier rows outside every paid plan never
+  become chat Offerings. A provider display name replaces a Model's raw id
+  only when the owner has not chosen a name.
 * **No zombies.** A synced model whose offering the user deletes moves to a
   per-owner ``dismissed`` ledger and is never re-added.
 * **Bounded.** Aggregator-scale catalogs (more than ``_MAX_CATALOG_MODELS``
@@ -355,6 +362,94 @@ def _append_synced_models(repository, boundary: OwnerBoundary, target: dict,
     return len(models), authority.revision
 
 
+def _withdraw_ineligible_synced(repository, boundary: OwnerBoundary,
+                                 access_id: str, model_ids: set[str]) -> list[str]:
+    """Remove auto-synced pending rows the provider no longer offers as chat supply.
+
+    Only identities this worker created (``csync-offering-`` + pending) are
+    candidates: a confirmed identity, a curated Offering or an owner-created
+    row is never touched. Withdrawal is the mirror of an add — the row was
+    never routable and carries no owner state — so a later eligible listing
+    simply adds it again.
+    """
+    if not model_ids:
+        return []
+    withdrawn: list[str] = []
+
+    def _mutate(working: dict):
+        doomed = {
+            str(row.get('offering_id'))
+            for row in working.get('offerings') or []
+            if isinstance(row, dict)
+            and row.get('provider_access_id') == access_id
+            and row.get('identity_state') == 'pending_identity'
+            and str(row.get('pending_model_id') or '') in model_ids
+            and str(row.get('offering_id') or '').startswith('csync-offering-')
+        }
+        if not doomed:
+            return None
+        withdrawn.extend(sorted({
+            str(row.get('pending_model_id'))
+            for row in working['offerings']
+            if str(row.get('offering_id')) in doomed}))
+        working['offerings'] = [
+            row for row in working['offerings']
+            if str(row.get('offering_id')) not in doomed]
+        working['deployments'] = [
+            row for row in working['deployments']
+            if str(row.get('offering_id')) not in doomed]
+        return working
+
+    repository.mutate(boundary, _mutate)
+    if withdrawn:
+        logger.info('[CatalogSync] withdrew %d ineligible synced model(s) on '
+                    '%s: %s', len(withdrawn), access_id, withdrawn)
+    return withdrawn
+
+
+def _adopt_declared_display_names(repository, boundary: OwnerBoundary,
+                                  access_id: str, models: list) -> int:
+    """Give raw-id Models this access serves the provider's declared name.
+
+    Only a display name still echoing the model id is replaced, the same
+    no-owner-decision rule the world catalogue uses for template names.
+    """
+    declared = {
+        str(row.get('model_id')): str(row['display_name']).strip()
+        for row in models
+        if isinstance(row, dict) and row.get('model_id')
+        and isinstance(row.get('display_name'), str) and row['display_name'].strip()
+    }
+    if not declared:
+        return 0
+    adopted = 0
+
+    def _mutate(working: dict):
+        nonlocal adopted
+        by_identity = {(row['creator_id'], row['model_id']): row
+                       for row in working.get('models') or []}
+        changed = False
+        for offering in working.get('offerings') or []:
+            if offering.get('provider_access_id') != access_id:
+                continue
+            ref = offering.get('model') or {}
+            model = by_identity.get((ref.get('creator_id'), ref.get('model_id')))
+            if model is None:
+                continue
+            name = declared.get(str(model.get('model_id')))
+            if not name or name == model.get('model_id'):
+                continue
+            if model.get('display_name') not in (None, '', model.get('model_id')):
+                continue
+            model['display_name'] = name
+            adopted += 1
+            changed = True
+        return working if changed else None
+
+    repository.mutate(boundary, _mutate)
+    return adopted
+
+
 def _log_failure(target: dict, error) -> None:
     access_id = target['access_id']
     count = _failure_counts.get(access_id, 0) + 1
@@ -379,6 +474,7 @@ def sweep_once(discover=None, *, boundary: OwnerBoundary | None = None,
         'failed': [],
         'unchanged': [],
         'added': [],
+        'withdrawn': [],
         'truncated': [],
         'authority_loaded': False,
     }
@@ -462,6 +558,42 @@ def sweep_once(discover=None, *, boundary: OwnerBoundary | None = None,
                         target['display_name'], len(models),
                         _MAX_CATALOG_MODELS)
             continue
+        from lib.model_info.catalog_supply import eligible_catalog_rows
+        listed = [row for row in models if isinstance(row, dict)]
+        eligible = eligible_catalog_rows(listed)
+        eligible_ids = {str(row['model_id']).strip() for row in eligible}
+        ineligible_ids = {
+            str(row.get('model_id')).strip() for row in listed
+            if str(row.get('model_id') or '').strip()
+            and str(row.get('model_id')).strip() not in eligible_ids}
+        try:
+            withdrawn = _withdraw_ineligible_synced(
+                repository, boundary, access_id, ineligible_ids)
+            adopted = _adopt_declared_display_names(
+                repository, boundary, access_id, eligible)
+        except ModelRoutingError as e:
+            logger.error('[CatalogSync] supply reconcile failed for %s: %s',
+                         access_id, e, exc_info=True)
+            stats['failed'].append(access_id)
+            continue
+        if withdrawn:
+            stats['withdrawn'].append({
+                'access_id': access_id,
+                'provider_id': target['provider_id'],
+                'models': withdrawn,
+            })
+            remaining = set(withdrawn)
+            state['added'][access_id] = [
+                mid for mid in state['added'].get(access_id) or []
+                if mid not in remaining]
+            if not state['added'][access_id]:
+                state['added'].pop(access_id, None)
+            _save_state(boundary, state)
+        if withdrawn or adopted:
+            authority = repository.get(boundary)
+            document = authority.document
+            revision = authority.revision
+        models = eligible
         known = _known_model_ids(document, access_id)
         dismissed = set(state['dismissed'].get(access_id) or [])
         new_models = [
@@ -563,9 +695,20 @@ def import_listed_models(boundary: OwnerBoundary, repository, provider_id: str,
                                   timeout=_DISCOVER_TIMEOUT,
                                   protocol=target['protocol'],
                                   extra_headers=target['extra_headers']))
-        rows = [row for row in models or []
-                if isinstance(row, dict) and str(row.get('model_id') or '').strip()]
-        listed.update(str(row['model_id']).strip() for row in rows)
+        from lib.model_info.catalog_supply import eligible_catalog_rows
+        raw = [row for row in models or []
+               if isinstance(row, dict) and str(row.get('model_id') or '').strip()]
+        rows = eligible_catalog_rows(raw)
+        eligible_ids = {str(row['model_id']).strip() for row in rows}
+        listed.update(eligible_ids)
+        withdrawn = _withdraw_ineligible_synced(repository, boundary, access_id, {
+            str(row['model_id']).strip() for row in raw
+            if str(row['model_id']).strip() not in eligible_ids})
+        adopted = _adopt_declared_display_names(repository, boundary, access_id, rows)
+        if withdrawn or adopted:
+            authority = repository.get(boundary)
+            document = authority.document
+            revision = authority.revision
         known = _known_model_ids(document, access_id)
         new_models = [row for row in rows
                       if str(row['model_id']).strip() not in known]

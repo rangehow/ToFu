@@ -167,6 +167,8 @@ def build_discovered_provider_bundle(
             kind="discovered_provider_invalid",
             field="models",
         )
+    from lib.model_info.catalog_supply import eligible_catalog_rows
+    models = eligible_catalog_rows(models)
     models = retain_discovered_models(
         models, official_directory=official_directory, keep_model_ids=keep_model_ids)
 

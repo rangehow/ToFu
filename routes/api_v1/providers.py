@@ -494,7 +494,10 @@ def probe_provider_route():
             official_directory=_repository().get(boundary).document['models'],
         )
         from lib.provider.subscription_catalog import record_probe_catalog
-        record_probe_catalog(boundary, effective_url, result.get("models") or [])
+        from lib.model_info.catalog_supply import eligible_catalog_rows
+        record_probe_catalog(
+            boundary, effective_url,
+            eligible_catalog_rows(result.get("models") or []))
         public_result = {
             key: value for key, value in result.items()
             if key not in {"models", "balance_url", "thinking_format"}

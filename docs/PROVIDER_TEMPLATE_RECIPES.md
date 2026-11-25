@@ -512,7 +512,12 @@ declares `cache_affinity_opencode_session`; the shared lineage key is sent as
 plan to answer at all. Cell probes mint a fresh one-request session instead of
 borrowing a live conversation's key. The roster omits free-tier models because
 OpenCode documents those as available only inside OpenCode, while other
-harnesses receive HTTP 403. All 27 roster models, including Qwen4-Max,
+harnesses receive HTTP 403. That omission is enforced at the catalogue
+boundary too: `/models` returns 37 rows, and `lib/model_info/catalog_supply.py`
+admits only the 27 paid chat-face rows, so an authenticated probe cannot
+re-introduce the four free-tier, three decision and three embedding entries
+(`docs/MODEL_REGISTRATION.md`, "Chat supply in a provider catalogue"). All 27
+roster models, including Qwen4-Max,
 Muse Spark 1.2, MiniMax M3.1 Flash, Hy3 and Hy4 Preview, have official Model
 facts and admit as `ready`.
 

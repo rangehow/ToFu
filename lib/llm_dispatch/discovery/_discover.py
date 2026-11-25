@@ -308,6 +308,29 @@ def discover_models(base_url: str, api_key: str,
         else:
             entry['context_window'] = context
         entry['inherited_model_fields'] = inherited
+        # Provider-declared catalog facts (native Models API extensions). They
+        # let catalog consumers separate chat supply from embeddings, decision
+        # endpoints and free-tier rows the vendor does not include in a plan.
+        declared_type = model_data.get('type')
+        if isinstance(declared_type, str) and declared_type.strip():
+            entry['declared_type'] = declared_type.strip()[:64]
+        declared_faces = model_data.get('api')
+        if isinstance(declared_faces, dict):
+            entry['api_faces'] = sorted(
+                str(face)[:64] for face in declared_faces if isinstance(face, str))
+        plan = model_data.get('go')
+        if isinstance(plan, dict):
+            usage = plan.get('monthly_usage')
+            if isinstance(usage, dict):
+                entry['included_in_plans'] = sorted(
+                    str(name)[:64] for name in usage if isinstance(name, str))
+            elif usage is None:
+                entry['included_in_plans'] = []
+        declared_name = model_data.get('name')
+        if (isinstance(declared_name, str) and declared_name.strip()
+                and len(declared_name.strip()) <= 240
+                and not any(ord(ch) < 32 for ch in declared_name)):
+            entry['display_name'] = declared_name.strip()
         # Preserve a supplier-declared profile when present; otherwise the
         # evidence registry may recognize a documented product hierarchy from
         # the wire id (for example Sol > Terra > Luna). Unknown names remain

@@ -774,7 +774,9 @@ and plan-details links, a password input, then status and Disconnect. Connect
 compiles the template and stages it with the key through the same Provider add
 command as the 服务商 picker, which lists these templates under 订阅套餐;
 Disconnect is the ordinary Provider removal. The browser keeps no plan list or
-credential.
+credential. A card's "N 个模型" badge and the 服务商 provider badge both count
+identified Models (`identity_state: confirmed`), never unresolved pending wire
+ids, so the two views cannot disagree (OpenCode Go previously read 37 vs 27).
 
 | Plan | Template | Terms for a tool such as Tofu |
 |---|---|---|

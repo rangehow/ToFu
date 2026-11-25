@@ -86,8 +86,14 @@ describe('subscription usage projection', () => {
       expect(block).not.toBeNull();
       expect(block!.querySelectorAll('.oauth-usage-stat').length).toBe(3);
       expect(block!.querySelectorAll('svg.oauth-usage-chart rect').length).toBe(14);
+      expect(block!.querySelectorAll('.oauth-usage-figure .oauth-usage-axis span').length).toBe(2);
+      expect(block!.querySelectorAll('.oauth-usage-notes .oauth-usage-note').length).toBe(3);
     }
-    expect(document.querySelector('#oauthClaudeCard .oauth-usage-value')!.textContent).toBe('$12.34');
+    const claude = document.querySelector('#oauthClaudeCard .oauth-usage')!;
+    expect([...claude.querySelectorAll('.oauth-usage-value')].map(node => node.textContent)).toEqual(['$12.34', '1.2M', '3']);
+    // The unit is a separate, smaller typographic part; the display text is unchanged.
+    expect(claude.querySelector('.oauth-usage-value .oauth-usage-unit')!.textContent).toBe('$');
+    expect(claude.querySelectorAll('.oauth-usage-value .oauth-usage-unit').length).toBe(2);
   });
 
   it('shows a dash instead of a zero equivalent when nothing was priced', async () => {

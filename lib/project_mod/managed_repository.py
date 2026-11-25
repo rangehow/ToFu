@@ -370,6 +370,11 @@ def _runtime_patterns() -> list[str]:
     return patterns
 
 
+def is_artifact_path(path: str) -> bool:
+    """Whether any segment is Tofu's own artifact tree or a '.tofu*' sibling."""
+    return any(part.startswith(ARTIFACT_PREFIX) for part in str(path).split('/'))
+
+
 def _runtime_path(path: str) -> bool:
     """Whether _runtime_patterns() exclude this repository-relative path."""
     parts = path.split('/')

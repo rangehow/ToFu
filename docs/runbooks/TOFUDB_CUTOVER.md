@@ -236,18 +236,26 @@ from lib.storage_authority_sql.migration.tofudb_migration_import import PLAN
 checkpoint = json.load(open('data/tofudb-import-checkpoint.json'))
 domains = checkpoint['body']['domains']
 source = sqlite3.connect('file:data/tofu.db?mode=ro', uri=True)
+tables = {row[0] for row in source.execute(
+    "SELECT name FROM sqlite_schema WHERE type='table'")}
 problems = []
-total = 0
 for domain in PLAN['domains']:
     entry = domains.get(domain['name'])
-    rows = sum(source.execute(f"SELECT COUNT(*) FROM {t['name']}").fetchone()[0]
-               for t in domain['tables'] if t['name'] in _tables(source))
-    total += rows
-    ok = bool(entry) and entry['complete'] and entry['rows'] == rows
-    print(f"{'ok ' if ok else 'BAD'} {domain['name']:40s} source={rows:>9} recorded={entry and entry['rows']}")
+    names = [table['name'] for table in domain['tables'] if table['name'] in tables]
+    if set(names) & {'storage_records'}:
+        # task_results, continuation, records and the paper budgets are
+        # namespace-filtered views of one physical table. The importer's own
+        # per-domain target enumeration (and 5a) verifies those rows; a
+        # table-wide count would count the same bytes once per namespace.
+        ok = bool(entry) and entry['complete']
+        print(f"{'ok ' if ok else 'BAD'} {domain['name']:36s} namespace rows={entry and entry['rows']}")
+    else:
+        rows = sum(source.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+                   for name in names)
+        ok = bool(entry) and entry['complete'] and entry['rows'] == rows
+        print(f"{'ok ' if ok else 'BAD'} {domain['name']:36s} source={rows:>7} recorded={entry and entry['rows']}")
     if not ok:
         problems.append(domain['name'])
-print(f'total source rows={total}')
 print('PROBLEMS:', problems or 'none')
 sys.exit(1 if problems else 0)
 PY
@@ -260,21 +268,17 @@ before publishing each domain.
 ### 5d — key-table spot checks
 
 ```sh
-sqlite3 data/tofu.db "SELECT 'conversations',COUNT(*) FROM storage_conversations \
-UNION ALL SELECT 'turns',COUNT(*) FROM storage_conversation_turns \
-UNION ALL SELECT 'attempts',COUNT(*) FROM storage_generation_attempts \
-UNION ALL SELECT 'records',COUNT(*) FROM storage_records \
-UNION ALL SELECT 'swarm_sessions',COUNT(*) FROM swarm_sessions \
-UNION ALL SELECT 'swarm_agents',COUNT(*) FROM swarm_agents;"
-printf 'SELECT COUNT(*) FROM conversation_headers;\n' | "$BIN" sql --data-dir data/tofudb-authority --tenant-id 1 --owner-id 1
-printf 'SELECT COUNT(*) FROM conversation_turns;\n'   | "$BIN" sql --data-dir data/tofudb-authority --tenant-id 1 --owner-id 1
-printf 'SELECT COUNT(*) FROM generation_attempts;\n'  | "$BIN" sql --data-dir data/tofudb-authority --tenant-id 1 --owner-id 1
+sqlite3 data/tofu.db "SELECT COUNT(*) FROM storage_conversations; \
+SELECT COUNT(*) FROM storage_generation_attempts;"
+printf 'SELECT COUNT(*) AS n FROM conversation_headers;\n'  | "$BIN" sql --data-dir data/tofudb-authority --tenant-id 1 --owner-id 1
+printf 'SELECT COUNT(*) AS n FROM generation_attempts;\n'    | "$BIN" sql --data-dir data/tofudb-authority --tenant-id 1 --owner-id 1
 ```
 
-Success: `conversation_headers` equals `conversations`, `conversation_turns`
-equals `turns`, `generation_attempts` equals `attempts`. (The native SQL
-catalog exposes those three durable tables; other namespaces are covered by
-5a/5c.)
+Success: `conversation_headers` equals the source conversation count and
+`generation_attempts` equals the source attempt count. The native SQL catalog
+is key-prefix scoped: a global `COUNT(*) FROM conversation_turns` is refused
+by design, so turns and the other durable tables are covered by 5a (the
+importer independently enumerated every target domain) and 5c.
 
 Any mismatch: **do not edit `.env`**; go to step 9.
 
@@ -375,32 +379,67 @@ compaction slice exits with `history routing root header mismatch`.
 
 ## Known defects found while preparing this runbook
 
-1. `cutover_tofudb.sh` step `[1.5]` calls
+Fixed in this preparation (production-shaped drill):
+
+1. The v29 importer sent `occurred_at_ms`/`committed_at_ms`/`payload_json` to
+   `migration.conversation.sync.event.restore`, whose native request requires
+   `created_at_ms` and the exact event bytes. Most source rows are
+   `attempt.event` references (`{}` + `attempt_sequence`); the importer now
+   rebuilds the envelope the SQL authority returns and preserves inline bytes.
+2. The sync-event catalog verifier required the `conversation_sync_events:`
+   cursor while the native scan returns `sync-events:`; heads likewise needed
+   `sync-heads:` and the `updated_at_ms` restore field.
+
+Still blocking certification (pre-existing on `main`, not caused by the lane):
+
+3. `maintenance::tests::idle_rounds_commit_sync_marker_release_after_conversation_delete`
+   fails deterministically (`maintenance never settled`, 200 rounds) on
+   `main` alone. The engine certification gate cannot publish until it is
+   fixed; do not weaken the test.
+4. `maintenance::tests::a_long_scope_round_never_starves_the_background_overlay_drain`
+   and `embed::query_cache_tests::query_result_cache_snapshot_tracks_acknowledged_turns_and_exact_window_identity`
+   are load-sensitive: each passes serially on some runs and fails on others.
+   Reproduce with the exact commands in the final report before attributing
+   them to a change.
+
+Legacy operator tool (do not use):
+
+5. `cutover_tofudb.sh` step `[1.5]` calls
    `scripts/tofudb_normalize_source.py`, which does not exist in this tree (and
-   never appears in its history). The script therefore rolls back before the
-   import. Do not use it; use this runbook. The importer's own clock-skew
-   refusal (`updated_at_ms < created_at_ms`) is the authoritative check.
-2. The same script stops the server and imports without settling in-flight
-   conversation attempts, so any Turn active at stop time blocks the import.
-   Step 2 supplies the missing settlement.
-3. The database-panel switch (`lib/database_panel/switch.py`) imports against a
-   live `system.backup` snapshot; that snapshot can also contain running
-   attempts, so a mid-Turn switch fails with the settle refusal. Use the
-   maintenance window above when any Turn is active.
+   never appears in its history), so the script rolls back before the import.
+   It also imports without settling in-flight conversation attempts. Use this
+   runbook.
+6. The database-panel switch (`lib/database_panel/switch.py`) imports against a
+   live `system.backup` snapshot; that snapshot can contain running attempts,
+   so a mid-Turn switch fails with the settle refusal. Use the maintenance
+   window above when any Turn is active.
 
 ---
 
 ## Rehearsal evidence (2026-11-25, copies only)
 
-See the final report for the exact commands and outputs. Summary:
+Exact commands and outputs are in the final report. Summary:
 
 - Consistent live snapshot: `VACUUM INTO` from a read-only connection
-  (5,160,902,656 bytes), WAL-safe and non-restarting.
-- Unsettled snapshot: coverage refused with the settle instruction
-  (`storage_turn_projection_checkpoints`, 15 rows); the entry check now names
-  the instruction before the generic unmapped-table refusal.
-- Settlement: 15 running conversation attempts + 15 checkpoints → 0, idempotent.
-- Full import + `--rollback` + `verify` + per-domain counts on a
-  production-shaped SQLite source.
+  (5,160,902,656 bytes), WAL-safe and non-restarting. It held 15 running
+  conversation attempts and 15 projection checkpoints.
+- Unsettled snapshot: the importer refused with the settle instruction; the
+  preflight now names that instruction before the generic unmapped-table
+  refusal.
+- Settlement: `scripts/tofudb_settle_source.py` took 15 attempts + 15
+  checkpoints to 0, idempotently.
+- Full drill on a production-shaped SQLite authority (117 conversations, 838
+  turns, 419 attempts, 948 sync changes, 1,115 command receipts, created by the
+  load harness through the application storage code): import `ok`, 86
+  checkpoint domains, 4,191 rows, `--rollback` `rollbackSafe=true`,
+  `sourceUntouched=true`, `incompleteDomains=[]`, `tofu-db verify`
+  `verdict=ok missing_blocks=0`, and 117/419 key-table counts.
+- Certification gate on the final tree: build, both isolated certifications,
+  ff-native (227 passed), load (624 s, clean stop, empty WAL) and the
+  multi-engine rollback drill (8 legs, one digest) pass; only `cargo-lib`
+  fails, on the pre-existing maintenance tests above. No record was published.
 - Not rehearsable here: stopping the live server, the live settle, the `.env`
-  flip, engine deployment and restart, and the live-census import duration.
+  flip, engine deployment and restart, and the live-census import duration
+  (4.7 GB: 142 conversations, 615 turns, 489k attempt events, 726k storage
+  events, 487k sync changes, 51k receipts; a partial attempt-events import was
+  stopped after the preflight and is not a certification result).

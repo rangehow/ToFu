@@ -691,6 +691,86 @@ def test_upload_image_chip_renders(page, tmp_path, assert_no_js_errors):
 
 
 
+def _preview_modal_open(page) -> bool:
+    return page.evaluate(
+        "document.getElementById('previewModal').classList.contains('open')")
+
+
+def _wait_preview_modal(page, open_state: bool, timeout: int = 5000) -> None:
+    page.wait_for_function(
+        "(open) => document.getElementById('previewModal').classList.contains('open') === open",
+        arg=open_state, timeout=timeout)
+
+
+def test_edit_mode_image_chip_opens_preview_and_remove_is_independent(
+        page, tmp_path, assert_no_js_errors):
+    """A message image stays enlargable while its message is being edited.
+
+    Regression: the in-place editor's attachment strip painted a bare <img>
+    chip, so the surface's delegated preview handler found no preview source
+    and a click in edit mode did nothing, while the same image in the
+    read-only bubble opened the lightbox. The chip is now a native button
+    carrying data-preview-src (Enter/Space reuse the click path), and the x
+    remove control stays an independent action that never opens the preview.
+    """
+    _fresh_chat(page)
+    png = tmp_path / 'tiny-edit.png'
+    png.write_bytes(_TINY_PNG)
+    page.set_input_files('#fileInput', str(png))
+    page.locator('.image-previews .img-preview[data-img-idx="0"]').wait_for(
+        state='visible', timeout=10000)
+    _send_and_wait_done(page, 'editing an image message keeps the preview')
+
+    human = page.locator('.conversation-turn.user-msg').last
+    human.hover()
+
+    # Read-only parity: the submitted bubble thumbnail opens the same lightbox.
+    bubble_thumb = human.locator(
+        '.msg-image-grid [data-conversation-action="preview-image"]').first
+    bubble_thumb.wait_for(state='visible', timeout=10000)
+    bubble_thumb.click()
+    _wait_preview_modal(page, True)
+    read_only_source = page.evaluate(
+        "document.querySelector('#previewBody .preview-image')?.getAttribute('src') || ''")
+    assert '/api/' in read_only_source, read_only_source
+    page.keyboard.press('Escape')
+    _wait_preview_modal(page, False)
+
+    human.locator('[data-conversation-action="edit"]').click()
+    editor = page.locator('.turn-inline-editor')
+    editor.wait_for(state='visible', timeout=10000)
+    chip = editor.locator('.turn-inline-editor-chip-open')
+    chip.wait_for(state='visible', timeout=10000)
+    assert chip.count() == 1, 'the edited message keeps exactly its submitted image'
+    assert chip.get_attribute('type') == 'button'
+    chip_source = chip.get_attribute('data-preview-src') or ''
+    assert '/api/' in chip_source, chip_source
+
+    # Pointer: the edit-mode chip opens the real preview modal.
+    chip.click()
+    _wait_preview_modal(page, True)
+    preview_source = page.evaluate(
+        "document.querySelector('#previewBody .preview-image')?.getAttribute('src') || ''")
+    assert preview_source == chip_source, (preview_source, chip_source)
+    page.keyboard.press('Escape')
+    _wait_preview_modal(page, False)
+
+    # Keyboard parity with the read-only image: Enter and Space both open it.
+    for key in ('Enter', 'Space'):
+        chip.focus()
+        page.keyboard.press(key)
+        _wait_preview_modal(page, True)
+        page.keyboard.press('Escape')
+        _wait_preview_modal(page, False)
+
+    # The close control removes the image and never triggers the preview.
+    editor.locator('.turn-inline-editor-chip-remove').click()
+    page.wait_for_function(
+        "document.querySelectorAll('.turn-inline-editor-chip').length === 0")
+    assert not _preview_modal_open(page), 'x must not bubble into a preview'
+    assert editor.locator('.turn-inline-editor-attachments').is_hidden()
+
+
 def test_translation_overlay_keeps_completed_checkpoint_and_updates_browser(page, assert_no_js_errors):
     """Real app/storage/translation/invalidation/DOM; provider transport is stubbed."""
     from lib.storage.model_continuation import ModelContinuationStore

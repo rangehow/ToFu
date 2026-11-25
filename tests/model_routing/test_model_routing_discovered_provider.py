@@ -144,6 +144,18 @@ def test_listing_is_the_chat_usable_supply_not_every_catalog_row() -> None:
         'deepseek-v4.1-flash'}
     assert all(row['enabled'] for row in bundle['offerings'])
 
+    # An already-registered exact identity binds instead of staying pending:
+    # the model the owner has is immediately callable on the new access.
+    bound = _relay_bundle(listing, official_directory=[{
+        'creator_id': 'deepseek', 'model_id': 'deepseek-v4.1-flash',
+        'display_name': 'DeepSeek V4.1 Flash 1017',
+        'capabilities': ['text'], 'context_window': 1_000_000}])
+    offering = bound['offerings'][0]
+    assert offering['identity_state'] == 'confirmed'
+    assert offering['model'] == {
+        'creator_id': 'deepseek', 'model_id': 'deepseek-v4.1-flash'}
+    assert bound['deployments'][0]['identity_confidence'] == 'high'
+
 
 def test_provider_contract_accepts_a_fully_loaded_large_listing() -> None:
     """After "load all", a relay provider holds its whole listing; saving the

@@ -354,6 +354,21 @@ credential write into a silent drop), and refusing the checkpoint at staging
 Specification: `tests/project_mod/test_project_publication.py` and
 `tests/project_mod/test_managed_repository_staging.py`.
 
+**Withheld harness metadata never retains a delivered checkout (2026-11-26).**
+Problem: the unmanaged-repository exclusion above made `unversioned_paths()`
+report its root `.tofu*` trees, so staging reported them as withheld, while
+`checkout_reconstructible` took every withheld path for uncaptured work. An
+empty FileHistory store or an undo history therefore kept each delivered clone
+alive: production disk grew with no bytes Git could recover.
+Decision: `checkout_reconstructible` ignores withheld paths
+`git_checkpoint_policy.checkpoint_harness_path` names, because `.tofu*` is
+rebuildable local harness state rather than the Worker's source; every other
+withheld path still keeps the checkout as Git's only copy. The staging
+exclusion and the publication fence are unchanged. Alternatives rejected: not
+withholding `.tofu*` in an unmanaged repository (restores the unpublishable
+checkpoint defect above), and retaining on every withheld path (this
+regression). Specification: `tests/project_mod/test_workspace_completion.py`.
+
 ## Task-owned canonical delivery
 Problem: candidate `merged` does not mean the user's checkout has the work; shared-root defaults
 also let conversations collide. Decision: `origin.delivery` owns intent; automatic registrations

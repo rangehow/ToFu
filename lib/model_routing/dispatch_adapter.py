@@ -125,13 +125,11 @@ def _account_quota_snapshots(document: Mapping) -> dict:
     rows = document.get('subscription_accounts') or ()
     if not rows:
         return {}
-    from lib.subscription_quota import latest_subscription_quota
+    from lib.subscription_quota import account_quota_cache_key, latest_subscription_quota
     snapshots = {}
     for row in rows:
-        if row.get('provider') != 'codex':
-            continue
-        snapshot = latest_subscription_quota(
-            cache_key=f"oauth_codex:{row['account_id']}")
+        snapshot = latest_subscription_quota(cache_key=account_quota_cache_key(
+            row.get('provider', ''), row.get('account_id', '')))
         if snapshot is not None:
             snapshots[row['account_id']] = snapshot
     return snapshots

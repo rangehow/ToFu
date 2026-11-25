@@ -1,10 +1,16 @@
-/** Subscription account Settings controller. The generated client owns every wire path. */
+/** Subscription account Settings controller. The generated client owns wire paths. */
 import {ApiError, request} from '../../api/transport';
-import {createOAuthAccountClient, type OAuthAccountCommand, type OAuthAccountFlow} from '../../api/oauth-accounts.generated';
+import {
+  createOAuthAccountClient, type flow,
+} from '../../api/oauth-accounts.generated';
+import {createOAuthUsageClient, type OAuthUsageSummary} from '../../api/oauth-usage.generated';
 import {t} from '../../i18n';
-import {createLifecycleScope} from '../../lifecycle';
+import {createLifecycleScope, type LifecycleScope} from '../../lifecycle';
 import {currentSettingsReadSession} from './panel-read-session';
-import {createSubscriptionAccountView, type AccountCopyKey, type AccountTextParams} from './oauth-account-view';
+import {
+  createSubscriptionAccountView, type AccountCopyKey, type AccountQuota,
+  type AccountTextParams,
+} from './oauth-account-view';
 import {runAccountFlow} from './oauth-account-flow';
 
 function copy(key: AccountCopyKey, params?: AccountTextParams): string {
@@ -15,12 +21,31 @@ function copy(key: AccountCopyKey, params?: AccountTextParams): string {
   if (key === 'lastUsed') return t('settings.oauthAccountLastUsed', {time: params?.time ?? ''});
   if (key === 'unknownUsage') return t('settings.oauthAccountUnknownUsage', {requests: params?.requests ?? 0, tokens: params?.tokens ?? 0});
   if (key === 'usageWindow') return t('settings.oauthAccountsUsageWindow', {from: params?.from ?? '', to: params?.to ?? ''});
+  if (key === 'expires') return t('settings.subscriptionAccountExpires', {time: params?.time ?? ''});
+  if (key === 'resetsAt') return t('settings.oauthQuotaResetsAt', {time: params?.time ?? ''});
+  if (key === 'keyLabel') return t('settings.subscriptionAccountKeyLabel');
+  if (key === 'keyHint') return t('settings.subscriptionAccountKeyHint');
+  if (key === 'keyPlaceholder') return t('settings.subscriptionAccountKeyPlaceholder');
+  if (key === 'aliasPlaceholder') return t('settings.subscriptionAccountAliasLabel');
+  if (key === 'connect') return t('settings.subscriptionAccountConnect');
+  if (key === 'replaceKey') return t('settings.subscriptionAccountReplaceKey');
+  if (key === 'keyRejected') return t('settings.subscriptionAccountKeyRejected');
+  if (key === 'methodOauth') return t('settings.subscriptionAccountMethodOauth');
+  if (key === 'methodKey') return t('settings.subscriptionAccountMethodKey');
+  if (key === 'quotaHeading') return t('settings.subscriptionAccountQuota');
+  if (key === 'quotaRemaining') return t('settings.oauthQuotaRemaining', {remaining: params?.remaining ?? 0});
+  if (key === 'keyShort') return t('settings.subscriptionAccountKeyShort');
+  if (key === 'window5h') return t('quota.window5h');
+  if (key === 'window7d') return t('quota.window7d');
+  if (key === 'window30d') return t('quota.windowDays', {n: 30});
   const keys = {
-    heading: 'settings.oauthAccountsHeading', add: 'settings.oauthAccountsAdd', empty: 'settings.oauthAccountsEmpty',
+    heading: 'settings.subscriptionAccountsHeading', add: 'settings.subscriptionAccountsAdd',
+    empty: 'settings.subscriptionAccountsEmpty',
     default: 'settings.oauthAccountDefault', makeDefault: 'settings.oauthAccountMakeDefault',
     noneSelected: 'settings.oauthAccountNoneSelected', quotaUnavailable: 'settings.oauthAccountQuotaUnknown',
     cancel: 'settings.cancel', remove: 'common.remove', rename: 'paper.folderRename', save: 'settings.save',
-    expired: 'err.k.oauth_reauth.chip', relogin: 'settings.oauthAccountsRelogin', refresh: 'ri.refresh',
+    expired: 'err.k.oauth_reauth.chip', disabled: 'settings.oauthAccountDisabled',
+    relogin: 'settings.oauthAccountsRelogin', refresh: 'ri.refresh',
     ready: 'settings.oauthAccountAuthorized', unknown: 'ri.statusUnknown', working: 'settings.channels.working',
     error: 'settings.oauthError', waitingAuth: 'settings.oauthWaitingAuth', loading: 'common.loading',
     actionFailed: 'settings.oauthAccountCommandFailed', loadFailed: 'settings.authSourcesLoadFail',
@@ -30,55 +55,108 @@ function copy(key: AccountCopyKey, params?: AccountTextParams): string {
   return t(keys[key]);
 }
 
-type RowWrite = Extract<OAuthAccountCommand, {action: 'rename' | 'default' | 'remove'}>;
-type WriteFields = Omit<Extract<RowWrite, {action: 'rename'}>, 'provider' | 'expected_revision'>
-  | Omit<Extract<RowWrite, {action: 'default' | 'remove'}>, 'provider' | 'expected_revision'>;
-let retire: (() => void) | undefined;
+type WriteFields =
+  | {action: 'rename'; account_id: string; alias: string}
+  | {action: 'default'; account_id: string}
+  | {action: 'remove'; account_id: string};
 
-export function setCodexAccountDetailActive(active: boolean): void {
-  if (!active) { retire?.(); return; }
-  if (retire) return;
+export interface SubscriptionAccountOptions {
+  provider: string;
+  method: 'oauth' | 'api_key';
+  multiAccount: boolean;
+  /** False for a subscription whose only sign-in is the legacy hero card. */
+  manage: boolean;
+  onInventory?(summary: {total: number; ready: number;
+    defaultId: string | null; revision: number}): void;
+}
+
+const mounted = new Map<string, () => void>();
+
+function usageClient(scope: LifecycleScope) {
+  return createOAuthUsageClient({get: path => request(path, {signal: scope.signal})});
+}
+
+function planQuotas(summary: OAuthUsageSummary | null, provider: string):
+    Record<string, AccountQuota> {
+  const quotas = (summary?.planQuotas as unknown as Record<string, {
+    accounts?: Record<string, AccountQuota>;
+  }> | undefined)?.[provider];
+  return quotas?.accounts ?? {};
+}
+
+/** Mount one provider's account inventory into a disposable detail root. */
+export function mountSubscriptionAccounts(
+  root: HTMLElement, options: SubscriptionAccountOptions,
+): void {
+  const key = `${options.provider}:${root.id}`;
+  mounted.get(key)?.();
+  if (!options.manage) return;
   const session = currentSettingsReadSession();
-  const root = document.getElementById('oauthCodexAccounts');
-  if (!session?.isCurrent() || !root) return;
+  if (!session?.isCurrent()) return;
   const scope = createLifecycleScope(window);
-  const close = () => scope.destroy();
-  session.scope.signal.addEventListener('abort', close, {once: true});
-  retire = close;
-  scope.add(() => {
-    retire = undefined;
-    session.scope.signal.removeEventListener('abort', close);
+  const close = () => {
+    scope.destroy();
+    mounted.delete(key);
     root.replaceChildren();
-  });
+  };
+  session.scope.signal.addEventListener('abort', close, {once: true});
+  mounted.set(key, close);
+  scope.add(() => session.scope.signal.removeEventListener('abort', close));
+
   const isCurrent = () => session.isCurrent() && !scope.signal.aborted && root.isConnected;
   const client = createOAuthAccountClient({
     get: path => request(path, {signal: scope.signal}),
     post: (path, json) => request(path, {method: 'POST', json}),
   });
+  const usage = usageClient(scope);
   const list = document.createElement('div'), flowRoot = document.createElement('div');
   const notice = document.createElement('p'), help = document.createElement('p');
   notice.className = 'oauth-account-notice';
   help.className = 'oauth-account-help';
   notice.setAttribute('role', 'status');
-  help.textContent = t('settings.oauthAccountsHelp');
-  root.setAttribute('aria-label', t('settings.oauthAccountsHeading'));
+  help.textContent = t('settings.subscriptionAccountsHelp');
+  root.setAttribute('aria-label', t('settings.subscriptionAccountsHeading'));
   root.append(list, notice, help, flowRoot);
   let revision: number | null = null;
   let generation = 0;
+  let quotas: Record<string, AccountQuota> = {};
 
   async function refresh() {
     if (!isCurrent()) return;
     const read = ++generation;
     try {
-      const inventory = await client.inventory();
+      const [inventory, summary] = await Promise.all([
+        client.inventory(options.provider),
+        options.method === 'api_key'
+          ? usage.usage().catch(() => null)
+          : Promise.resolve(null),
+      ]);
       if (!isCurrent() || generation !== read) return;
       revision = inventory.revision;
-      view.present({selectedId: inventory.default_account_id, usage: inventory.usage ?? null,
+      quotas = planQuotas(summary, options.provider);
+      view.present({
+        provider: options.provider,
+        selectedId: inventory.default_account_id,
+        usage: inventory.usage ?? null,
+        quotas,
         accounts: inventory.accounts.map(row => ({
-          id: row.account_id, alias: row.alias, status: row.status === 'authorized' ? 'ready'
-            : row.status === 'needs_reauth' ? 'expired' : 'unknown',
+          id: row.account_id, alias: row.alias,
+          status: row.status === 'authorized' ? 'ready'
+            : row.status === 'needs_reauth' ? 'expired'
+            : row.status === 'disabled' ? 'disabled' : 'unknown',
+          method: row.method, credentialId: row.credential_id,
+          isDefault: row.is_default, keyHint: row.key_hint,
+          expiresAt: row.expires_at,
           usage: inventory.usage?.accounts?.[row.account_id],
-        }))});
+          quota: quotas[row.account_id],
+        })),
+      });
+      options.onInventory?.({
+        total: inventory.accounts.length,
+        ready: inventory.accounts.filter(row => row.status === 'authorized').length,
+        defaultId: inventory.default_account_id,
+        revision: inventory.revision,
+      });
     } catch {
       if (!isCurrent() || generation !== read) return;
       revision = null;
@@ -97,15 +175,38 @@ export function setCodexAccountDetailActive(active: boolean): void {
         await refresh();
         return false;
       }
+      if (error instanceof ApiError && error.status === 400 && context === 'account' && isCurrent()) {
+        notice.textContent = t('settings.subscriptionAccountKeyRejected');
+        await refresh();
+        return false;
+      }
       throw error;
     }
   }
 
   async function write(fields: WriteFields): Promise<void | false> {
     const expected_revision = revision!;
-    const result = await command(() => client.command({provider: 'codex', expected_revision, ...fields}));
+    const result = await command(() => client.command({provider: options.provider, expected_revision, ...fields}));
     if (result === false) return false;
     if (!('revision' in result)) throw new Error('Missing account acknowledgement');
+  }
+
+  async function addKey(apiKey: string, alias: string): Promise<void | false> {
+    const expected_revision = revision!;
+    const result = await command(() => client.command({
+      action: 'add', provider: options.provider, method: 'api_key', api_key: apiKey,
+      expected_revision, ...(alias ? {alias} : {}),
+    }));
+    if (result === false) return false;
+  }
+
+  async function rekey(id: string, apiKey: string): Promise<void | false> {
+    const expected_revision = revision!;
+    const result = await command(() => client.command({
+      action: 'reauth', provider: options.provider, method: 'api_key',
+      account_id: id, api_key: apiKey, expected_revision,
+    }));
+    if (result === false) return false;
   }
 
   async function login(id?: string, alias?: string): Promise<void | false> {
@@ -113,15 +214,17 @@ export function setCodexAccountDetailActive(active: boolean): void {
     const result = await command(() => runAccountFlow(flowRoot, id ? `${copy('relogin')}: ${alias}` : copy('add'), {
       scope,
       async start(method) {
-        if (!isCurrent()) throw new Error('Retired OAuth settings');
-        const base = {provider: 'codex' as const, expected_revision, method};
-        const result = await client.command(id ? {...base, action: 'reauth', account_id: id} : {...base, action: 'add'});
+        if (!isCurrent()) throw new Error('Retired subscription settings');
+        const base = {provider: options.provider, expected_revision, method};
+        const result = await client.command(id
+          ? {...base, action: 'reauth', account_id: id}
+          : {...base, action: 'add'});
         if (!('flow_id' in result) || (id && result.account_id !== id)) throw new Error('Wrong authorization target');
         return result;
       },
-      async complete(flow_id, callback): Promise<OAuthAccountFlow> {
-        if (!isCurrent()) throw new Error('Retired OAuth settings');
-        const base = {provider: 'codex' as const, flow_id};
+      async complete(flow_id, callback): Promise<flow> {
+        if (!isCurrent()) throw new Error('Retired subscription settings');
+        const base = {provider: options.provider, flow_id};
         try {
           const result = await client.command(callback ? {...base, action: 'complete', ...callback} : {...base, action: 'poll'});
           if (!('flow_id' in result)) throw new Error('Missing flow acknowledgement');
@@ -141,11 +244,31 @@ export function setCodexAccountDetailActive(active: boolean): void {
 
   const view = createSubscriptionAccountView(list, {
     text: copy, isCurrent, refresh,
-    add: () => login(), relogin: login,
+    multiAccount: options.multiAccount,
+    addOauth: options.method === 'oauth' ? () => login() : undefined,
+    addKey: options.method === 'api_key' ? addKey : undefined,
+    rekey: options.method === 'api_key' ? rekey : undefined,
+    relogin: login,
     rename: (account_id, alias) => write({action: 'rename', account_id, alias}),
     remove: account_id => write({action: 'remove', account_id}),
     select: account_id => write({action: 'default', account_id}),
     confirmRemove: async alias => isCurrent() && window.confirm(t('settings.oauthAccountRemoveConfirm', {name: alias})),
   });
   void refresh();
+}
+
+export function unmountSubscriptionAccounts(provider: string, root: HTMLElement): void {
+  mounted.get(`${provider}:${root.id}`)?.();
+}
+
+export function setCodexAccountDetailActive(active: boolean): void {
+  const session = currentSettingsReadSession();
+  const root = document.getElementById('oauthCodexAccounts');
+  if (!session?.isCurrent() || !root) return;
+  if (!active) {
+    mounted.get('codex:oauthCodexAccounts')?.();
+    return;
+  }
+  mountSubscriptionAccounts(root, {provider: 'codex', method: 'oauth',
+    multiAccount: true, manage: true});
 }

@@ -6,7 +6,7 @@
  */
 import {t} from '../../i18n';
 import {request} from '../../api/transport';
-import {createOAuthUsageClient, type OAuthLoginUsage, type OAuthPlanQuota, type OAuthUsageSummary} from '../../api/oauth-usage.generated';
+import {createOAuthUsageClient, type OAuthLoginUsage, type OAuthUsageSummary} from '../../api/oauth-usage.generated';
 import {currentSettingsReadSession} from './panel-read-session';
 
 /** Display window of the detail chart; the server projection carries all days. */
@@ -211,74 +211,6 @@ function paintCard(card: HTMLElement): void {
   }
 }
 
-function windowLabel(name: string): string {
-  if (name === 'rolling') return t('quota.window5h');
-  if (name === 'weekly') return t('quota.window7d');
-  if (name === 'monthly') return t('quota.windowDays', {n: 30});
-  return name;
-}
-
-function resetLabel(seconds: number | null | undefined): string {
-  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return '';
-  try {
-    return t('settings.oauthQuotaResetsAt', {time: new Date(seconds * 1000).toLocaleString(
-      document.documentElement.lang || undefined, {month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'})});
-  } catch {
-    return '';
-  }
-}
-
-/** The plan's own provider meters (OpenCode Go: 5-hour / weekly / monthly).
- * Painted only for a real reading: an unavailable provider leaves the card
- * without a quota block instead of showing a local estimate as its usage. */
-function paintPlanQuota(card: HTMLElement): void {
-  const existing = card.querySelector<HTMLElement>(':scope > .oauth-plan-quota');
-  const key = card.dataset.planKey;
-  const quota: OAuthPlanQuota | undefined = key ? summary?.planQuotas?.[key] : undefined;
-  if (!quota || quota.status !== 'ok' || !quota.windows?.length) {
-    existing?.remove();
-    return;
-  }
-  if (existing?.dataset.generation === String(generation)) return;
-  const section = existing ?? document.createElement('section');
-  section.className = 'oauth-quota oauth-plan-quota';
-  if (!existing) card.append(section);
-  section.dataset.generation = String(generation);
-  const title = document.createElement('div');
-  title.className = 'oauth-quota-title';
-  title.textContent = t('settings.oauthQuotaTitle');
-  const rows: HTMLElement[] = [];
-  for (const meter of quota.windows) {
-    const remaining = Math.max(0, Math.min(100, Number(meter.remaining_percent)));
-    const row = document.createElement('div');
-    row.className = 'oauth-quota-row';
-    const head = document.createElement('div');
-    head.className = 'oauth-quota-row-head';
-    const label = document.createElement('span');
-    label.className = 'oauth-quota-window';
-    label.textContent = windowLabel(meter.name);
-    const reset = resetLabel(meter.resets_at);
-    if (reset) {
-      const span = document.createElement('span');
-      span.className = 'oauth-quota-reset';
-      span.textContent = reset;
-      label.append(span);
-    }
-    const value = document.createElement('span');
-    value.textContent = t('settings.oauthQuotaRemaining', {
-      remaining: (Math.round(remaining * 10) / 10).toFixed(1).replace(/\.0$/, '')});
-    head.append(label, value);
-    const track = document.createElement('div');
-    track.className = 'oauth-quota-track';
-    const fill = document.createElement('span');
-    fill.style.width = `${remaining}%`;
-    track.append(fill);
-    row.append(head, track);
-    rows.push(row);
-  }
-  section.replaceChildren(title, ...rows);
-}
-
 function paintDetails(): void {
   for (const id of ['oauthClaudeCard', 'oauthCodexCard', 'oauthKimiCard']) {
     const card = document.getElementById(id);
@@ -286,7 +218,6 @@ function paintDetails(): void {
   }
   for (const card of document.querySelectorAll<HTMLElement>('#oauthPlanKeyCards > [data-plan-key]')) {
     paintCard(card);
-    paintPlanQuota(card);
   }
 }
 

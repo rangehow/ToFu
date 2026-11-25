@@ -152,9 +152,25 @@ def _model_routing_commit(session: Session, payload: Mapping[str, Any]) -> Any:
     accounts = document.get('subscription_accounts', [])
     if not isinstance(accounts, list):
         raise StorageError('database_protocol_error', 'Invalid subscription accounts')
+    credential_ids = {
+        row.get('credential_id') for row in document.get('credentials', [])
+        if isinstance(row, dict) and row.get('credential_id')
+    }
     for account in accounts:
         if not isinstance(account, dict):
             raise StorageError('database_protocol_error', 'Invalid subscription account')
+        if account.get('method') == 'api_key':
+            # A plan-key account owns no token generation; its routing
+            # credential owns the key and must exist in the same commit.
+            if account.get('secret_reference'):
+                raise StorageError(
+                    'database_protocol_error',
+                    'Plan-key subscription account must not carry a secret reference')
+            credential_id = _required_text(account, 'credential_id', 256)
+            if credential_id not in credential_ids:
+                raise StorageError(
+                    'database_conflict', 'Plan-key subscription credential unavailable')
+            continue
         reference = _required_text(account, 'secret_reference', 256)
         if not reference.startswith('oauth_') or session.fetch_one(
                 'SELECT secret_reference FROM storage_model_routing_secrets '

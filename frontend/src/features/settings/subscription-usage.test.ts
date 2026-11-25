@@ -106,21 +106,16 @@ describe('subscription usage projection', () => {
     expect(claude.querySelectorAll('.oauth-usage-value .oauth-usage-unit').length).toBe(2);
   });
 
-  it('paints the plan\'s own provider meters, never a local estimate', async () => {
+  it('leaves provider meters to the account inventory', async () => {
     await subscriptionUsage.refresh();
-    const quotas = document.querySelectorAll('#oauthPlanDetail-glm-coding-plan > .oauth-plan-quota');
-    expect(quotas.length).toBe(1);
-    const rows = quotas[0].querySelectorAll('.oauth-quota-row');
-    expect(rows.length).toBe(3);
-    expect([...rows].map(row => row.querySelector('.oauth-quota-window')!.firstChild!.textContent))
-      .toEqual(['quota.window5h', 'quota.window7d', 'quota.windowDays:{"n":30}']);
-    expect([...rows].map(row => (row.querySelector('.oauth-quota-track > span') as HTMLElement).style.width))
-      .toEqual(['70%', '0%', '50%']);
-    expect(rows[0].querySelector('.oauth-quota-reset')).not.toBeNull();
-    expect(rows[1].querySelector('.oauth-quota-reset')).toBeNull();
+    // The subscription summary paints only the local record. Per-account
+    // provider meters belong to the account panel, so a plan-level snapshot
+    // must not create a second quota block here.
+    expect(document.querySelector('#oauthPlanDetail-glm-coding-plan > .oauth-plan-quota')).toBeNull();
+    expect(document.querySelector('#oauthPlanDetail-glm-coding-plan > .oauth-usage')).not.toBeNull();
   });
 
-  it('never paints a quota block for an unavailable provider reading', async () => {
+  it('never turns an unavailable provider reading into a local estimate', async () => {
     const data = summary();
     data.planQuotas = {'glm-coding-plan': {source: 'provider_api', status: 'unavailable', reason: 'entitlement'}};
     request.mockImplementation(async () => data);

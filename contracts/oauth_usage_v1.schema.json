@@ -53,8 +53,8 @@
         "status": {"type": "string"}
       }
     },
-    "OAuthPlanQuota": {
-      "description": "A coding plan's own usage reading; unavailable is explicit and never replaced by an estimate.",
+    "OAuthPlanAccountQuota": {
+      "description": "One plan account's own provider meters.",
       "type": "object",
       "additionalProperties": false,
       "required": ["source", "status"],
@@ -64,6 +64,21 @@
         "reason": {"type": "string"},
         "captured_at": {"type": "integer"},
         "windows": {"type": "array", "items": {"$ref": "#/$defs/OAuthPlanQuotaWindow"}}
+      }
+    },
+    "OAuthPlanQuota": {
+      "description": "A coding plan's own usage reading; unavailable is explicit and never replaced by an estimate. Per-account meters sit beside the provider summary.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "status"],
+      "properties": {
+        "source": {"const": "provider_api"},
+        "status": {"enum": ["ok", "unavailable"]},
+        "reason": {"type": "string"},
+        "captured_at": {"type": "integer"},
+        "windows": {"type": "array", "items": {"$ref": "#/$defs/OAuthPlanQuotaWindow"}},
+        "accounts": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthPlanAccountQuota"}},
+        "default_account_id": {"type": "string"}
       }
     },
     "OAuthUsageSummary": {

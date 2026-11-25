@@ -493,6 +493,13 @@ wire IDs from another provider's catalog, and adding a TTL or opt-in flag.
 Specification: `tests/providers/test_subscription_catalog_baseline.py` and
 `tests/providers/test_subscription_settings_cards.py`.
 
+Every subscription template is a multi-account product. Each pasted plan key
+becomes one routing credential and one account of the same template; the
+account card lists aliases, default selection, provider meters and
+Remove/Replace-key actions, and routing rotates across ready keys. A second key
+never creates a second Provider, roster or disconnect identity
+(`lib/oauth/plan_accounts.py`, `contracts/oauth_accounts_v1.schema.json`).
+
 | Template | OpenAI-compatible endpoint | Source |
 |---|---|---|
 | `kimi_code` | `https://api.kimi.com/coding/v1` | [Kimi Code models](https://www.kimi.com/code/docs/en/kimi-code/models.html) |

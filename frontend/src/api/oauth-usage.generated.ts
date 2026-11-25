@@ -32,12 +32,22 @@ export type OAuthPlanQuotaWindow = {
   status?: string;
 };
 
+export type OAuthPlanAccountQuota = {
+  source: "provider_api";
+  status: "ok" | "unavailable";
+  reason?: string;
+  captured_at?: number;
+  windows?: Array<OAuthPlanQuotaWindow>;
+};
+
 export type OAuthPlanQuota = {
   source: "provider_api";
   status: "ok" | "unavailable";
   reason?: string;
   captured_at?: number;
   windows?: Array<OAuthPlanQuotaWindow>;
+  accounts?: Record<string, OAuthPlanAccountQuota>;
+  default_account_id?: string;
 };
 
 export type OAuthUsageSummary = {

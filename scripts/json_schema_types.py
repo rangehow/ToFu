@@ -15,6 +15,8 @@ def ts_type(rule: dict) -> str:
         return ' | '.join(json.dumps(v) for v in rule['enum'])
     if 'anyOf' in rule:
         return ' | '.join(ts_type(v) for v in rule['anyOf'])
+    if 'oneOf' in rule:
+        return ' | '.join(ts_type(v) for v in rule['oneOf'])
     kind = rule['type']
     if isinstance(kind, list):
         return ' | '.join(ts_type({**rule, 'type': k}) for k in kind)

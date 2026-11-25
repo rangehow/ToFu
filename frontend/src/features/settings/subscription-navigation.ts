@@ -4,6 +4,7 @@ import {t} from '../../i18n';
 import {createButton} from '../../ui';
 import {setCodexAccountDetailActive} from './oauth-accounts';
 import {prepareAntigravityDetail} from './antigravity-card';
+import {preparePlanDetail} from './subscription-plans';
 import {currentSettingsReadSession} from './panel-read-session';
 
 const byId = (id: string) => document.getElementById(id);
@@ -33,6 +34,12 @@ interface Surface {
 
 type OpenDetail = (card: HTMLElement, returnTo: HTMLButtonElement) => void;
 
+function methodLabel(method: string | undefined): string {
+  if (method === 'plan_key') return t('settings.subscriptionAccountMethodKey');
+  if (method === 'local') return t('settings.subscriptionAccountMethodLocal');
+  return t('settings.subscriptionAccountMethodOauth');
+}
+
 function tile(card: HTMLElement, open: OpenDetail, observer: ReturnType<typeof createMirrors>): HTMLButtonElement {
   const name = card.querySelector<HTMLElement>('.oauth-provider-name')!;
   const status = card.querySelector<HTMLElement>('.oauth-status-badge')!;
@@ -47,14 +54,21 @@ function tile(card: HTMLElement, open: OpenDetail, observer: ReturnType<typeof c
   const title = document.createElement('span');
   title.className = 'oauth-subscription-name';
   title.id = `${card.id}-tile-name`;
+  const meta = document.createElement('span');
+  meta.className = 'oauth-subscription-meta';
+  const method = document.createElement('span');
+  method.className = 'oauth-account-method';
+  method.textContent = methodLabel(card.dataset.subscriptionMethod);
   const badge = document.createElement('span');
+  badge.className = status.className;
   badge.id = `${card.id}-tile-status`;
+  meta.append(method, badge);
   button.setAttribute('aria-labelledby', title.id);
   button.setAttribute('aria-describedby', badge.id);
   const arrow = document.createElement('span');
   arrow.className = 'oauth-subscription-arrow';
   arrow.setAttribute('aria-hidden', 'true');
-  button.replaceChildren(icon, title, badge, arrow);
+  button.replaceChildren(icon, title, meta, arrow);
   const sync = () => {
     title.textContent = name.textContent;
     badge.className = status.className;
@@ -132,6 +146,7 @@ function mount(surface: Surface, signal: AbortSignal): void {
     card.hidden = false;
     if (card.id === 'oauthDetailCodex') setCodexAccountDetailActive(true);
     if (card.id === 'oauthDetailAntigravity') prepareAntigravityDetail();
+    if (card.dataset.planKey) preparePlanDetail(card);
     if (scroller) scroller.scrollTop = 0;
     card.querySelector<HTMLElement>('.oauth-provider-name')?.focus({preventScroll: true});
   }
@@ -163,6 +178,7 @@ function mount(surface: Surface, signal: AbortSignal): void {
       if (!selected) showOverview(true);
       else {
         selected.hidden = false;
+        if (selected.dataset.planKey) preparePlanDetail(selected);
         if (document.activeElement === document.body) {
           selected.querySelector<HTMLElement>('.oauth-provider-name')?.focus({preventScroll: true});
         }

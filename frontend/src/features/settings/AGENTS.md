@@ -55,23 +55,27 @@
   summaries when the directory or plan presenters rebuild their lists.
   Start with `subscription-usage.test.ts`, then
   `tests/frontend/test_settings_subscription_directory_browser.py`.
-- `subscription-navigation.ts` owns the brand directory, focus and selection;
-  `oauth-accounts.ts` mounts the revisioned inventory only in ChatGPT detail.
-  The directory reads rendered badges, never provider credentials or endpoints.
-  Entering Antigravity detail asks `antigravity-card.ts` to prepare a missing CLI;
+- `subscription-navigation.ts` owns the unified subscription directory, focus
+  and selection. It merges static OAuth/local detail cards and directory-driven
+  plan cards into one grid, mirrors only rendered name/status, and prepares a
+  plan's account inventory on first open (`preparePlanDetail`). The directory
+  reads rendered badges, never provider credentials or endpoints. Entering
+  Antigravity detail asks `antigravity-card.ts` to prepare a missing CLI;
   overview status reads never install. Accepted installation settles after close,
   but its notice only paints the original mount.
+- `oauth-accounts.ts` mounts the revisioned account inventory for any
+  subscription: Codex uses the existing browser/device flow; every plan key uses
+  Add account → verified key → independent credential. `oauth-account-view.ts`
+  owns the shared rows, alias/default/remove commands, per-account quota meters
+  and key replacement form. `subscription-plans.ts` owns the directory read and
+  plan detail cards, mounts accounts lazily, and never stages a second Provider
+  for a second key. Start with
+  `tests/providers/test_subscription_settings_cards.py` and
+  `tests/frontend/test_settings_plan_accounts_browser.py`, then the Codex
+  account API browser test and the Kimi scenarios of
+  `test_settings_import_oauth_lifecycle.py`.
 - `kimi-code-login.ts` owns the Kimi Code card (device sign-in, status,
-  sign-out). `subscription-plans.ts` owns the coding-plan key cards, one per
-  `subscription` provider template: Connect probes the plan's authenticated
-  `/models` listing, stages that bundle through the existing Provider add
-  command and lets the server persist a secret-free last-good static roster;
-  a failed probe falls back to the compiled template. The staged provider
-  keeps the template key identity — the probe supplies the roster, never the
-  identity the card projects and disconnect removes. Disconnect uses
-  `prepareProviderRemoval`. Start with
-  `tests/providers/test_subscription_settings_cards.py`, then the Kimi scenarios
-  of `test_settings_import_oauth_lifecycle.py`.
+  sign-out).
 - `speech-provider.ts` owns pure STT projection, activation and bundle policy;
   `speech.ts` owns form intent and view lifetime. Save commands enter the
   shared routing queue with explicit draft-persistence policy; no private

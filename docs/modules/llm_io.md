@@ -575,7 +575,14 @@ state keep existing routing. A marker adds 87–95 serialized bytes (measured fo
 the two production Deployment ids) to an assistant message that already
 carries ciphertext; nothing else is persisted. Separately, a gateway servlet's
 `nested exception is java.lang.OutOfMemoryError` in a 4xx body is classified
-as a gateway transient rather than a payload rejection.
+as a gateway transient rather than a payload rejection. A provider 4xx whose
+body reports that its own multimodal media fetch timed out (Alibaba Model
+Studio's `Temporary multimodal download failure` / data-inspection wording) is
+re-sent on the SAME route through the existing `RetryableAPIError` budget: the
+body carries inline media and no URL of ours, so the payload is valid and the
+vendor itself calls the condition temporary (2026-11-25, task 79ba205e round
+74 died as a deterministic `BadRequestError`). A genuine image or payload
+rejection keeps its typed path.
 
 **Alternatives rejected:** stripping foreign ciphertext loses active-turn
 continuity and is the recovery already rejected above. A hard sticky pin is

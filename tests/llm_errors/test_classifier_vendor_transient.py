@@ -222,5 +222,98 @@ class TestRetryLabelI18nCoverage:
         assert f['detailKey'] == 'stream.phase.retryRateLimited'
 
 
+# ══════════════════════════════════════════════════════════
+#  Provider media-fetch timeout — 2026-11-25 Alibaba Model Studio
+# ══════════════════════════════════════════════════════════
+
+# The exact production body (logs/app.log, 2026-11-25 14:52:24, task
+# 79ba205e round 74). The request carried three inline base64 images and no
+# URL; the gateway's own media staging/inspection download timed out and it
+# reported that temporary condition as invalid_parameter_error HTTP 400. As a
+# deterministic BadRequestError it killed a 74-round Turn with no retry.
+_MULTIMODAL_FETCH_TIMEOUT_400 = (
+    'API HTTP 400: {"error":{"code":"invalid_parameter_error","param":null,'
+    '"message":"An error occurred in model serving, error message is: '
+    '[Temporary multimodal download failure: timeout]",'
+    '"type":"invalid_request_error"},'
+    '"id":"chatcmpl-f04b7ddc-b1c9-985d-a722-9b6b56390eda"}')
+
+
+@pytest.mark.unit
+class TestMultimodalFetchTimeoutIsRetryable:
+
+    def test_temporary_multimodal_fetch_timeout_retries_same_request(self):
+        """THE 2026-11-25 14:52 production body must use the same-key retry
+        budget, never die as a deterministic payload rejection."""
+        from lib.llm.llm_errors import RetryableAPIError, _classify_http_error
+        with pytest.raises(RetryableAPIError) as ei:
+            _classify_http_error(400, _MULTIMODAL_FETCH_TIMEOUT_400,
+                                 'deepseek-v4.1-flash-1017', '[t]')
+        assert ei.value.status_code == 400
+        assert 'Temporary multimodal download failure' in str(ei.value)
+        assert '{"error"' not in str(ei.value)
+
+    def test_data_inspection_timeout_retries_same_request(self):
+        """The vendor's documented sibling wording classifies identically."""
+        from lib.llm.llm_errors import RetryableAPIError, _classify_http_error
+        raw = ('API HTTP 400: {"error":{"message":"Download the media '
+               'resource timed out during the data inspection process."}}')
+        with pytest.raises(RetryableAPIError):
+            _classify_http_error(400, raw, 'm', '[t]')
+
+    def test_predicate_is_conservative(self):
+        from lib.llm.llm_errors import _is_multimodal_fetch_transient
+        assert _is_multimodal_fetch_transient(
+            'Temporary multimodal download failure: timeout')
+        assert _is_multimodal_fetch_transient(
+            'download the media resource timed out during the data inspection')
+        assert not _is_multimodal_fetch_transient('invalid image: too large')
+        assert not _is_multimodal_fetch_transient('signature: Field required')
+        assert not _is_multimodal_fetch_transient('')
+        assert not _is_multimodal_fetch_transient(None)
+
+    def test_real_image_and_payload_rejections_are_unchanged(self):
+        from lib.llm.llm_errors import (
+            BadRequestError, InvalidImageError, _classify_http_error)
+        with pytest.raises(InvalidImageError):
+            _classify_http_error(
+                400, 'API HTTP 400: could not process image', 'm', '[t]')
+        with pytest.raises(BadRequestError):
+            _classify_http_error(
+                400, 'API HTTP 400: invalid request: signature: Field required',
+                'm', '[t]')
+
+    def test_transport_retries_the_classified_body_then_succeeds(self, monkeypatch):
+        """The classified 400 must reach stream_chat's same-key retry loop and
+        the identical body must be able to succeed on the next attempt — the
+        behaviour the 2026-11-25 74-round Turn lacked."""
+        import lib.llm.stream as _stream_mod
+        from lib.llm.llm_errors import _classify_http_error
+
+        monkeypatch.setattr(_stream_mod, 'abortable_sleep', lambda *a, **k: None)
+        calls = {'n': 0}
+        bodies = []
+
+        def _fake_once(body, **kwargs):
+            calls['n'] += 1
+            bodies.append(dict(body))
+            if calls['n'] == 1:
+                _classify_http_error(
+                    400, _MULTIMODAL_FETCH_TIMEOUT_400,
+                    'deepseek-v4.1-flash-1017', '[t]')
+            return ({'role': 'assistant', 'content': 'ANSWER',
+                     'reasoning_content': ''}, 'stop',
+                    {'prompt_tokens': 10})
+
+        monkeypatch.setattr(_stream_mod, '_stream_chat_once', _fake_once)
+        body = {'model': 'deepseek-v4.1-flash-1017', 'messages': []}
+        message, finish, _usage = _stream_mod.stream_chat(body)
+
+        assert calls['n'] == 2, 'the temporary fetch timeout must be retried'
+        assert bodies[0] == bodies[1], 'a same-key retry resends the same body'
+        assert message['content'] == 'ANSWER'
+        assert finish == 'stop'
+
+
 if __name__ == '__main__':
     sys.exit(pytest.main([__file__, '-v']))

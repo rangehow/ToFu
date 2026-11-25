@@ -819,6 +819,25 @@ a gateway routing boundary. Specs: `tests/tools/test_tool_registry.py`,
 `tests/tasks_pkg/test_prompt_profile_adoption.py`, and the named-tool-choice
 contract in `tests/tasks_pkg/test_unified_tool_gateway.py`.
 
+**Tool-definition canonicalization and uniqueness (2026-11-25).** Problem: one
+tool's semantics could serialize from different producers with different dict
+key order, and a catalog could carry two entries for one provider name; either
+changes bytes inside the cached prompt prefix or pays for an unreachable
+duplicate. Decision and mechanics are owned by
+[tools_execution.md](modules/tools_execution.md) ("Canonical wire
+definitions"); no threshold, budget, setting or env var is added. On the
+375-round metered DeepSeek turn `mwvwdvscmmf8p1`, per-round
+`promptAdmission.toolSchemaTokens` was p50 12,414 against p50 454,005 total
+input (2.73%; p95 5.84%), while the 49-tool built-in catalog is 18,589 tokens
+and the Tool Search wire is 10,204 (47,559 bytes / 10,564 tokens after the
+decoded-result projection). Canonicalization therefore changes no token count;
+it protects the cached prefix and removes duplicate definitions (two copies of
+`spawn_agents`: 13,327 bytes / 2,782 tokens → 6,664 / 1,392). Production
+`CacheRoundRecord` traffic (4,207 rounds) had no duplicate names and 12 wire
+changes (0.29%), so deployed savings are not claimed. Tool results remain the
+volume owner and are re-sent as cached prefix; reducing their absolute tokens
+is a compaction decision (`CONTEXT_BUDGET_POLICY.md`), not a wire-format one.
+
 Request-local switches support single-factor ablation without process-global
 state. Every tool-capable request defers the declared-searchable residual
 catalog behind the local Tool Search gateway; eager tools stay direct:

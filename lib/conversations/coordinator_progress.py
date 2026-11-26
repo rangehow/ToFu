@@ -94,7 +94,8 @@ BLOCKER_PAYLOADS = {
 }
 _BLOCKER_PAYLOAD_HINTS = {
     'active_dispatch': 'name the id of a Worker assignment this board\'s Coordinator dispatched and that is active now (starting, queued or running)',
-    'blocked_by_dependency': 'name the assignment this task waits on and the revision that must settle',
+    'blocked_by_dependency': ('name the assignment this task waits on and its current grant revision that must settle; '
+                              'that assignment must still be running'),
     'needs_external_resource': ('name the exact external resource, the check that proves it is present, and '
                                 'either ownerAction (the one concrete thing the owner does elsewhere to obtain '
                                 'it) or unavailable with the limit that stays unverified'),
@@ -105,8 +106,8 @@ _PENDING_HELP = (
     'say what it waits for with exactly one typed blocker: ' + '; '.join(
         kind + ' (' + hint + ')' for kind, hint in _BLOCKER_PAYLOAD_HINTS.items())
     + '. A free-text note (reason) is supplemental prose and never states the wait by itself')
-# A dependency wait ends when the named assignment leaves these live phases; the
-# board's own evidence read uses the work-evidence spellings.
+# A dependency wait ends when the named assignment enters one of these settled
+# phases; the board's own evidence read uses the work-evidence spellings.
 _DEAD_DEPENDENCY_PHASES = frozenset({'awaiting_review', 'awaiting_delivery', 'delivered', 'held', 'ended'})
 # An action made only of these words names no action: nothing a Worker can start now.
 _NON_ACTION_WORDS = frozenset(

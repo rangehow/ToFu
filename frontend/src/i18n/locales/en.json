@@ -4584,6 +4584,7 @@
   "sync.transportDegraded": "Connection degraded — the transcript below may be stale while it resyncs.",
   "sync.transportOffline": "You appear to be offline — the transcript resyncs when the connection returns.",
   "sync.transportRecovering": "Reconnecting — the transcript catches up automatically; in-flight replies are not lost.",
+  "sync.transportLoadFailed": "Could not open this conversation: {reason} — retrying automatically.",
   "systemNote.actionContinue": "Continuation requested",
   "systemNote.actionPrompt": "Context appended",
   "systemNote.actionStop": "Stopped",

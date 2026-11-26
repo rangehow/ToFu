@@ -4580,6 +4580,7 @@
     "sync.transportDegraded": "e3f0c4e3b32ae2cf",
     "sync.transportOffline": "fce5559f03c79182",
     "sync.transportRecovering": "6d827d2c1bc6121f",
+    "sync.transportLoadFailed": "6463886f299748b1",
     "systemNote.actionContinue": "55e556e313e5a27d",
     "systemNote.actionPrompt": "e16e2692faeb985a",
     "systemNote.actionStop": "87a71c8aa5c84678",

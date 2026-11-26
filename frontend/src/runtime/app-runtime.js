@@ -14824,6 +14824,16 @@ const _conversationSurfaceController = createConversationSurfaceController({
       degraded: 'sync.transportDegraded',
       offline: 'sync.transportOffline',
     };
+    if (state === 'recovering') {
+      const failure = getActiveConv()?._conversationSyncFailure;
+      if (failure) {
+        // Keep the banner on one readable line: the typed envelope lives in
+        // the toast/log, the first line carries the human reason.
+        return t('sync.transportLoadFailed', {
+          reason: String(failure).split('\n')[0].slice(0, 300),
+        });
+      }
+    }
     return t(keys[state] || 'sync.transportRecovering');
   },
   onIntent(intent) {
@@ -15360,6 +15370,9 @@ runtimeScope.requestAuthoritativeConversationRender = function (
       }
     },
     applySnapshotMetadata(conv, snapshot) {
+      // A successful snapshot is the one fact that clears a prior open
+      // failure; health alone cannot prove the projection was replaced.
+      conv._conversationSyncFailure = '';
       void runtimeScope.Artifacts?.hydrateConversation?.(
         conv,
         typeof snapshot?.hasArtifacts === 'boolean'
@@ -15697,6 +15710,7 @@ function loadConversation(id) {
       try {
         // One snapshot hydrates turns, attempts, revision, and settings.
         await hydrateConversationRuntime(c.id);
+        c._conversationSyncFailure = '';
         if (activeConvId === id) {
           runtimeScope.requestAuthoritativeConversationRender(c.id);
           if (typeof restoreConversationSettingsToComposer === 'function') restoreConversationSettingsToComposer(c, modelRestoreEligible);
@@ -15705,6 +15719,9 @@ function loadConversation(id) {
         _resumePendingTranslations(id);
       } catch (error) {
         c._turnSnapshotRequired = true;
+        // The Surface's recovery banner reads the same typed failure so the
+        // owner sees the server's own reason, not a generic spinner.
+        c._conversationSyncFailure = _conversationLoadFailureText(error);
         console.error('[loadConversation] authoritative hydration failed:',
                       error?.message || error);
         if (activeConvId === id) {

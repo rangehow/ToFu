@@ -1,0 +1,1125 @@
+{
+  "browser": "159.0.8154.6",
+  "scope": "Sidebar conversation switch: trusted click to first transcript paint.\n\nReal local app and Chromium. By default the conversations are synthetic\nowner-scoped history seeded through the public API. When\n``TOFU_SWITCH_PAINT_CAPTURED`` names a local directory of captured\n``snap_<id>.json``/``hist_<id>.json`` documents, their Turns replace the\nseeded Turns in the real /sync and history responses (route interception);\ncursor, revision and owner scope still come from the isolated server.\nTimings are diagnostics written to ``TOFU_SWITCH_PAINT_OUTPUT``; there are no\nhost-dependent thresholds. ``TOFU_SWITCH_PAINT_PROFILE=1`` adds CDP CPU\nprofiles of every switch.\n",
+  "samples": [
+    {
+      "conversationId": "switch-paint-0063062cce-c0",
+      "label": "i0-cold-c0",
+      "clickAt": 3000.800000011921,
+      "surfaceMs": 28.299999952316284,
+      "domMs": 265.5999999642372,
+      "paintMs": 293.39999997615814,
+      "elementPaintMs": 303.19999998807907,
+      "surfaceCommits": 2,
+      "mountedTurns": 1,
+      "mountedBlocks": 21,
+      "commitsAfterPaint": 2,
+      "turnCountsAfterPaint": [
+        1,
+        2
+      ],
+      "sync": [
+        {
+          "start": 3015.699999988079,
+          "responseStart": 3131.899999976158,
+          "responseEnd": 3143.599999964237,
+          "encoded": 103089,
+          "decoded": 1147636
+        }
+      ],
+      "longTasksToPaint": [
+        {
+          "start": 3192.699999988079,
+          "duration": 96
+        }
+      ],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 3169.800000011921,
+          "duration": 117.39999997615814,
+          "renderStart": 3192.699999988079,
+          "styleAndLayoutStart": 3273.899999976158,
+          "blockingDuration": 67.1,
+          "scripts": [
+            {
+              "start": 3170.099999964237,
+              "duration": 22.400000035762787,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 4.4
+            },
+            {
+              "start": 3194.5,
+              "duration": 72.30000001192093,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 659634,
+              "forcedStyleAndLayoutDuration": 26.2
+            },
+            {
+              "start": 3267,
+              "duration": 6.899999976158142,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 1774614,
+              "forcedStyleAndLayoutDuration": 6.4
+            },
+            {
+              "start": 3277.399999976158,
+              "duration": 6.100000023841858,
+              "invoker": "ResizeObserverCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "l",
+              "sourceCharPosition": 119331,
+              "forcedStyleAndLayoutDuration": 6.1
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-0063062cce-c0/compactions",
+        "PATCH v4/conversations/switch-paint-0063062cce-start/settings/resolve",
+        "GET v4/conversations/switch-paint-0063062cce-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c0/attempts/465a64d9-87db-4d4f-9854-816a5ba5aa88/presentations",
+        "GET v4/conversations?meta=1",
+        "GET v4/conversations/switch-paint-0063062cce-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50"
+      ],
+      "iteration": 0,
+      "phase": "cold",
+      "target": 0,
+      "source": "synthetic-long"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c1",
+      "label": "i0-cold-c1",
+      "clickAt": 5546.300000011921,
+      "surfaceMs": 25.19999998807907,
+      "domMs": 98.69999998807907,
+      "paintMs": 113.19999998807907,
+      "elementPaintMs": 121.69999998807907,
+      "surfaceCommits": 2,
+      "mountedTurns": 2,
+      "mountedBlocks": 8,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [
+        {
+          "start": 5559.399999976158,
+          "responseStart": 5598.899999976158,
+          "responseEnd": 5601.399999976158,
+          "encoded": 20725,
+          "decoded": 302743
+        }
+      ],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 5595.599999964237,
+          "duration": 57.30000001192093,
+          "renderStart": 5620.5,
+          "styleAndLayoutStart": 5649.599999964237,
+          "blockingDuration": 0,
+          "scripts": [
+            {
+              "start": 5607.5,
+              "duration": 12.800000011920929,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 0.7
+            },
+            {
+              "start": 5623.199999988079,
+              "duration": 22,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 659634,
+              "forcedStyleAndLayoutDuration": 9.7
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-0063062cce-c1/compactions",
+        "PATCH v4/conversations/switch-paint-0063062cce-c0/settings/resolve",
+        "GET v4/conversations/switch-paint-0063062cce-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c1/attempts/eb2b532a-0bee-49d1-91e0-17a0bf8ea4f7/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=3b83bcd1-be7c-44d6-8084-aec77ac54558",
+        "GET v4/conversations?meta=1"
+      ],
+      "iteration": 0,
+      "phase": "cold",
+      "target": 1,
+      "source": "synthetic-mid"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c2",
+      "label": "i0-cold-c2",
+      "clickAt": 7931,
+      "surfaceMs": 44.09999996423721,
+      "domMs": 218.80000001192093,
+      "paintMs": 231.0999999642372,
+      "elementPaintMs": 253,
+      "surfaceCommits": 2,
+      "mountedTurns": 8,
+      "mountedBlocks": 24,
+      "commitsAfterPaint": 1,
+      "turnCountsAfterPaint": [
+        1
+      ],
+      "sync": [
+        {
+          "start": 7960.899999976158,
+          "responseStart": 8006.800000011921,
+          "responseEnd": 8009.899999976158,
+          "encoded": 24213,
+          "decoded": 344829
+        }
+      ],
+      "longTasksToPaint": [
+        {
+          "start": 8035.099999964237,
+          "duration": 124
+        }
+      ],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 8016,
+          "duration": 140.5,
+          "renderStart": 8035.099999964237,
+          "styleAndLayoutStart": 8152.699999988079,
+          "blockingDuration": 86.3,
+          "scripts": [
+            {
+              "start": 8020.099999964237,
+              "duration": 14.800000011920929,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 0.7
+            },
+            {
+              "start": 8037.899999976158,
+              "duration": 112,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 659634,
+              "forcedStyleAndLayoutDuration": 39
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-0063062cce-c2/compactions",
+        "PATCH v4/conversations/switch-paint-0063062cce-c1/settings/resolve",
+        "GET v4/conversations/switch-paint-0063062cce-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c2/attempts/9f811814-f9e4-4311-ae92-f8b5456e6cac/presentations",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c2/attempts/3dd84088-7c68-4fe5-9e26-cf498225dd8d/presentations",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c2/attempts/84048c29-0f6b-4be1-9941-98b086e72688/presentations",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c2/attempts/8cd86dad-259c-4870-a9f6-75473cd60812/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50&anchorTurnId=d7ad4307-f008-4310-bfc5-56f7701c5229",
+        "GET v4/conversations?meta=1"
+      ],
+      "iteration": 0,
+      "phase": "cold",
+      "target": 2,
+      "source": "synthetic-many"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c0",
+      "label": "i0-warm-c0",
+      "clickAt": 11114.099999964237,
+      "surfaceMs": 50.90000003576279,
+      "domMs": 50.90000003576279,
+      "paintMs": 66.70000004768372,
+      "elementPaintMs": 77.90000003576279,
+      "surfaceCommits": 1,
+      "mountedTurns": 2,
+      "mountedBlocks": 22,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 11114.300000011921,
+          "duration": 59.5,
+          "renderStart": 11130.800000011921,
+          "styleAndLayoutStart": 11172.699999988079,
+          "blockingDuration": 6.8,
+          "scripts": [
+            {
+              "start": 11117.399999976158,
+              "duration": 9.900000035762787,
+              "invoker": "DIV#sidebarBody.onpointerdown",
+              "invokerType": "event-listener",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 115143,
+              "forcedStyleAndLayoutDuration": 1.3
+            },
+            {
+              "start": 11130.899999976158,
+              "duration": 34.69999998807907,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 659634,
+              "forcedStyleAndLayoutDuration": 17.3
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-0063062cce-c0/attempts/465a64d9-87db-4d4f-9854-816a5ba5aa88/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=2f54ea51-a680-4f87-9424-98e7c666a86d",
+        "PATCH v4/conversations/switch-paint-0063062cce-c2/settings/resolve",
+        "GET v4/conversations?meta=1"
+      ],
+      "iteration": 0,
+      "phase": "warm",
+      "target": 0,
+      "source": "synthetic-long"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c1",
+      "label": "i0-warm-c1",
+      "clickAt": 13446.800000011921,
+      "surfaceMs": 31.19999998807907,
+      "domMs": 31.19999998807907,
+      "paintMs": 48.19999998807907,
+      "elementPaintMs": 53.19999998807907,
+      "surfaceCommits": 1,
+      "mountedTurns": 2,
+      "mountedBlocks": 8,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-0063062cce-c1/attempts/eb2b532a-0bee-49d1-91e0-17a0bf8ea4f7/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=3b83bcd1-be7c-44d6-8084-aec77ac54558"
+      ],
+      "iteration": 0,
+      "phase": "warm",
+      "target": 1,
+      "source": "synthetic-mid"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c2",
+      "label": "i0-warm-c2",
+      "clickAt": 15763.800000011921,
+      "surfaceMs": 42.09999996423721,
+      "domMs": 42.09999996423721,
+      "paintMs": 60.59999996423721,
+      "elementPaintMs": 72.19999998807907,
+      "surfaceCommits": 1,
+      "mountedTurns": 1,
+      "mountedBlocks": 5,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 15763.800000011921,
+          "duration": 54.39999997615814,
+          "renderStart": 15777.5,
+          "styleAndLayoutStart": 15816.899999976158,
+          "blockingDuration": 1.4,
+          "scripts": [
+            {
+              "start": 15767,
+              "duration": 7.5,
+              "invoker": "DIV#sidebarBody.onpointerdown",
+              "invokerType": "event-listener",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 115143,
+              "forcedStyleAndLayoutDuration": 1.3
+            },
+            {
+              "start": 15777.599999964237,
+              "duration": 29.100000023841858,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 659634,
+              "forcedStyleAndLayoutDuration": 18.3
+            },
+            {
+              "start": 15807,
+              "duration": 7.5,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 1774614,
+              "forcedStyleAndLayoutDuration": 7.2
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-0063062cce-c2/attempts/8cd86dad-259c-4870-a9f6-75473cd60812/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50&anchorTurnId=d7ad4307-f008-4310-bfc5-56f7701c5229"
+      ],
+      "iteration": 0,
+      "phase": "warm",
+      "target": 2,
+      "source": "synthetic-many"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c0",
+      "label": "i1-cold-c0",
+      "clickAt": 3001.199999988079,
+      "surfaceMs": 25.600000023841858,
+      "domMs": 216.19999998807907,
+      "paintMs": 239.39999997615814,
+      "elementPaintMs": 258.80000001192093,
+      "surfaceCommits": 2,
+      "mountedTurns": 1,
+      "mountedBlocks": 21,
+      "commitsAfterPaint": 2,
+      "turnCountsAfterPaint": [
+        1,
+        2
+      ],
+      "sync": [
+        {
+          "start": 3015.5,
+          "responseStart": 3100.399999976158,
+          "responseEnd": 3112.300000011921,
+          "encoded": 102957,
+          "decoded": 1148321
+        }
+      ],
+      "longTasksToPaint": [
+        {
+          "start": 3164,
+          "duration": 75
+        }
+      ],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 3137.699999988079,
+          "duration": 99.80000001192093,
+          "renderStart": 3164.099999964237,
+          "styleAndLayoutStart": 3222,
+          "blockingDuration": 49.7,
+          "scripts": [
+            {
+              "start": 3137.899999976158,
+              "duration": 26.100000023841858,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 0.7
+            },
+            {
+              "start": 3165.599999964237,
+              "duration": 52.10000002384186,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 659634,
+              "forcedStyleAndLayoutDuration": 16.5
+            },
+            {
+              "start": 3225.199999988079,
+              "duration": 7.800000011920929,
+              "invoker": "ResizeObserverCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "l",
+              "sourceCharPosition": 119331,
+              "forcedStyleAndLayoutDuration": 7.8
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-0063062cce-c0/compactions",
+        "GET v4/conversations/switch-paint-0063062cce-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c0/attempts/465a64d9-87db-4d4f-9854-816a5ba5aa88/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50"
+      ],
+      "iteration": 1,
+      "phase": "cold",
+      "target": 0,
+      "source": "synthetic-long"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c1",
+      "label": "i1-cold-c1",
+      "clickAt": 5499.099999964237,
+      "surfaceMs": 22.30000001192093,
+      "domMs": 81.70000004768372,
+      "paintMs": 91.60000002384186,
+      "elementPaintMs": 104.90000003576279,
+      "surfaceCommits": 2,
+      "mountedTurns": 2,
+      "mountedBlocks": 8,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [
+        {
+          "start": 5510.5,
+          "responseStart": 5554.399999976158,
+          "responseEnd": 5556.599999964237,
+          "encoded": 21540,
+          "decoded": 303428
+        }
+      ],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-0063062cce-c1/compactions",
+        "GET v4/conversations/switch-paint-0063062cce-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c1/attempts/eb2b532a-0bee-49d1-91e0-17a0bf8ea4f7/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=3b83bcd1-be7c-44d6-8084-aec77ac54558"
+      ],
+      "iteration": 1,
+      "phase": "cold",
+      "target": 1,
+      "source": "synthetic-mid"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c2",
+      "label": "i1-cold-c2",
+      "clickAt": 7849,
+      "surfaceMs": 20,
+      "domMs": 195.5,
+      "paintMs": 207.30000001192093,
+      "elementPaintMs": 259,
+      "surfaceCommits": 2,
+      "mountedTurns": 8,
+      "mountedBlocks": 24,
+      "commitsAfterPaint": 1,
+      "turnCountsAfterPaint": [
+        1
+      ],
+      "sync": [
+        {
+          "start": 7859,
+          "responseStart": 7903,
+          "responseEnd": 7905.5,
+          "encoded": 24942,
+          "decoded": 345514
+        }
+      ],
+      "longTasksToPaint": [
+        {
+          "start": 7923.300000011921,
+          "duration": 131
+        }
+      ],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 7897.699999988079,
+          "duration": 153.39999997615814,
+          "renderStart": 7923.399999976158,
+          "styleAndLayoutStart": 8047.300000011921,
+          "blockingDuration": 90.4,
+          "scripts": [
+            {
+              "start": 7910.599999964237,
+              "duration": 12.700000047683716,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 0.6
+            },
+            {
+              "start": 7925.5,
+              "duration": 119.19999998807907,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 659634,
+              "forcedStyleAndLayoutDuration": 27.6
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-0063062cce-c2/compactions",
+        "GET v4/conversations/switch-paint-0063062cce-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c2/attempts/9f811814-f9e4-4311-ae92-f8b5456e6cac/presentations",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c2/attempts/3dd84088-7c68-4fe5-9e26-cf498225dd8d/presentations",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c2/attempts/84048c29-0f6b-4be1-9941-98b086e72688/presentations",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c2/attempts/8cd86dad-259c-4870-a9f6-75473cd60812/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50&anchorTurnId=d7ad4307-f008-4310-bfc5-56f7701c5229"
+      ],
+      "iteration": 1,
+      "phase": "cold",
+      "target": 2,
+      "source": "synthetic-many"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c0",
+      "label": "i1-warm-c0",
+      "clickAt": 10949.099999964237,
+      "surfaceMs": 49.60000002384186,
+      "domMs": 49.60000002384186,
+      "paintMs": 63.90000003576279,
+      "elementPaintMs": 74.90000003576279,
+      "surfaceCommits": 1,
+      "mountedTurns": 2,
+      "mountedBlocks": 22,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 10949.300000011921,
+          "duration": 57.5,
+          "renderStart": 10965.199999988079,
+          "styleAndLayoutStart": 11005.800000011921,
+          "blockingDuration": 4.7,
+          "scripts": [
+            {
+              "start": 10952.5,
+              "duration": 9.599999964237213,
+              "invoker": "DIV#sidebarBody.onpointerdown",
+              "invokerType": "event-listener",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 115143,
+              "forcedStyleAndLayoutDuration": 1.4
+            },
+            {
+              "start": 10965.399999976158,
+              "duration": 33.60000002384186,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 659634,
+              "forcedStyleAndLayoutDuration": 16.4
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-0063062cce-c0/attempts/465a64d9-87db-4d4f-9854-816a5ba5aa88/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=2f54ea51-a680-4f87-9424-98e7c666a86d"
+      ],
+      "iteration": 1,
+      "phase": "warm",
+      "target": 0,
+      "source": "synthetic-long"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c1",
+      "label": "i1-warm-c1",
+      "clickAt": 13281.099999964237,
+      "surfaceMs": 25.80000001192093,
+      "domMs": 25.80000001192093,
+      "paintMs": 37,
+      "elementPaintMs": 50.90000003576279,
+      "surfaceCommits": 1,
+      "mountedTurns": 2,
+      "mountedBlocks": 8,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-0063062cce-c1/attempts/eb2b532a-0bee-49d1-91e0-17a0bf8ea4f7/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=3b83bcd1-be7c-44d6-8084-aec77ac54558",
+        "POST v4/logs/client"
+      ],
+      "iteration": 1,
+      "phase": "warm",
+      "target": 1,
+      "source": "synthetic-mid"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c2",
+      "label": "i1-warm-c2",
+      "clickAt": 15582.099999964237,
+      "surfaceMs": 41.90000003576279,
+      "domMs": 41.90000003576279,
+      "paintMs": 57.30000001192093,
+      "elementPaintMs": 69.90000003576279,
+      "surfaceCommits": 1,
+      "mountedTurns": 1,
+      "mountedBlocks": 5,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 15582.099999964237,
+          "duration": 52,
+          "renderStart": 15596.199999988079,
+          "styleAndLayoutStart": 15632.899999976158,
+          "blockingDuration": 0,
+          "scripts": [
+            {
+              "start": 15585.599999964237,
+              "duration": 8,
+              "invoker": "DIV#sidebarBody.onpointerdown",
+              "invokerType": "event-listener",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 115143,
+              "forcedStyleAndLayoutDuration": 1.3
+            },
+            {
+              "start": 15596.300000011921,
+              "duration": 28.299999952316284,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 659634,
+              "forcedStyleAndLayoutDuration": 18.1
+            },
+            {
+              "start": 15624.899999976158,
+              "duration": 5.600000023841858,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 1774614,
+              "forcedStyleAndLayoutDuration": 5.4
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-0063062cce-c2/attempts/8cd86dad-259c-4870-a9f6-75473cd60812/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50&anchorTurnId=d7ad4307-f008-4310-bfc5-56f7701c5229"
+      ],
+      "iteration": 1,
+      "phase": "warm",
+      "target": 2,
+      "source": "synthetic-many"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c0",
+      "label": "i2-cold-c0",
+      "clickAt": 2974.199999988079,
+      "surfaceMs": 29.80000001192093,
+      "domMs": 195,
+      "paintMs": 215.19999998807907,
+      "elementPaintMs": 237.80000001192093,
+      "surfaceCommits": 2,
+      "mountedTurns": 1,
+      "mountedBlocks": 21,
+      "commitsAfterPaint": 2,
+      "turnCountsAfterPaint": [
+        1,
+        2
+      ],
+      "sync": [
+        {
+          "start": 2989.699999988079,
+          "responseStart": 3057,
+          "responseEnd": 3070.600000023842,
+          "encoded": 102957,
+          "decoded": 1148321
+        }
+      ],
+      "longTasksToPaint": [
+        {
+          "start": 3116.600000023842,
+          "duration": 71
+        }
+      ],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 3081.100000023842,
+          "duration": 105.29999995231628,
+          "renderStart": 3116.600000023842,
+          "styleAndLayoutStart": 3174.399999976158,
+          "blockingDuration": 39.2,
+          "scripts": [
+            {
+              "start": 3097.300000011921,
+              "duration": 19.19999998807907,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 0.8
+            },
+            {
+              "start": 3118.800000011921,
+              "duration": 50.69999998807907,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 659634,
+              "forcedStyleAndLayoutDuration": 16.4
+            },
+            {
+              "start": 3177.199999988079,
+              "duration": 5.900000035762787,
+              "invoker": "ResizeObserverCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "l",
+              "sourceCharPosition": 119331,
+              "forcedStyleAndLayoutDuration": 5.8
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-0063062cce-c0/compactions",
+        "GET v4/conversations/switch-paint-0063062cce-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c0/attempts/465a64d9-87db-4d4f-9854-816a5ba5aa88/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50"
+      ],
+      "iteration": 2,
+      "phase": "cold",
+      "target": 0,
+      "source": "synthetic-long"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c1",
+      "label": "i2-cold-c1",
+      "clickAt": 5456.399999976158,
+      "surfaceMs": 19.700000047683716,
+      "domMs": 141.4000000357628,
+      "paintMs": 155.4000000357628,
+      "elementPaintMs": 171.60000002384186,
+      "surfaceCommits": 2,
+      "mountedTurns": 2,
+      "mountedBlocks": 8,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [
+        {
+          "start": 5466.300000011921,
+          "responseStart": 5547.5,
+          "responseEnd": 5550.399999976158,
+          "encoded": 21540,
+          "decoded": 303428
+        }
+      ],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 5555,
+          "duration": 52,
+          "renderStart": 5570.300000011921,
+          "styleAndLayoutStart": 5602.699999988079,
+          "blockingDuration": 0,
+          "scripts": [
+            {
+              "start": 5558.399999976158,
+              "duration": 11.300000011920929,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 0.7
+            },
+            {
+              "start": 5573.600000023842,
+              "duration": 24.399999976158142,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 659634,
+              "forcedStyleAndLayoutDuration": 10.4
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-0063062cce-c1/compactions",
+        "GET v4/conversations/switch-paint-0063062cce-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c1/attempts/eb2b532a-0bee-49d1-91e0-17a0bf8ea4f7/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=3b83bcd1-be7c-44d6-8084-aec77ac54558"
+      ],
+      "iteration": 2,
+      "phase": "cold",
+      "target": 1,
+      "source": "synthetic-mid"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c2",
+      "label": "i2-cold-c2",
+      "clickAt": 7872.600000023842,
+      "surfaceMs": 22.099999964237213,
+      "domMs": 232.69999998807907,
+      "paintMs": 245.89999997615814,
+      "elementPaintMs": 259.39999997615814,
+      "surfaceCommits": 2,
+      "mountedTurns": 8,
+      "mountedBlocks": 24,
+      "commitsAfterPaint": 1,
+      "turnCountsAfterPaint": [
+        1
+      ],
+      "sync": [
+        {
+          "start": 7884.199999988079,
+          "responseStart": 7933.899999976158,
+          "responseEnd": 7936.399999976158,
+          "encoded": 24942,
+          "decoded": 345514
+        }
+      ],
+      "longTasksToPaint": [
+        {
+          "start": 7993.100000023842,
+          "duration": 123
+        }
+      ],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 7936.199999988079,
+          "duration": 176.60000002384186,
+          "renderStart": 7993.199999988079,
+          "styleAndLayoutStart": 8108.600000023842,
+          "blockingDuration": 119.3,
+          "scripts": [
+            {
+              "start": 7942.5,
+              "duration": 49.5,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 5.1
+            },
+            {
+              "start": 7999,
+              "duration": 106.60000002384186,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 659634,
+              "forcedStyleAndLayoutDuration": 27.8
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-0063062cce-c2/compactions",
+        "GET v4/conversations/switch-paint-0063062cce-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c2/attempts/9f811814-f9e4-4311-ae92-f8b5456e6cac/presentations",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c2/attempts/3dd84088-7c68-4fe5-9e26-cf498225dd8d/presentations",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c2/attempts/84048c29-0f6b-4be1-9941-98b086e72688/presentations",
+        "GET v4/automations/conversations/switch-paint-0063062cce-c2/attempts/8cd86dad-259c-4870-a9f6-75473cd60812/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50&anchorTurnId=d7ad4307-f008-4310-bfc5-56f7701c5229"
+      ],
+      "iteration": 2,
+      "phase": "cold",
+      "target": 2,
+      "source": "synthetic-many"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c0",
+      "label": "i2-warm-c0",
+      "clickAt": 11022.5,
+      "surfaceMs": 48.89999997615814,
+      "domMs": 48.89999997615814,
+      "paintMs": 63.10000002384186,
+      "elementPaintMs": 73.5,
+      "surfaceCommits": 1,
+      "mountedTurns": 2,
+      "mountedBlocks": 22,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 11022.699999988079,
+          "duration": 56.80000001192093,
+          "renderStart": 11038.199999988079,
+          "styleAndLayoutStart": 11078.5,
+          "blockingDuration": 4.2,
+          "scripts": [
+            {
+              "start": 11025.899999976158,
+              "duration": 8.800000011920929,
+              "invoker": "DIV#sidebarBody.onpointerdown",
+              "invokerType": "event-listener",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 115143,
+              "forcedStyleAndLayoutDuration": 1.3
+            },
+            {
+              "start": 11038.399999976158,
+              "duration": 33.5,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 659634,
+              "forcedStyleAndLayoutDuration": 16
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-0063062cce-c0/attempts/465a64d9-87db-4d4f-9854-816a5ba5aa88/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=2f54ea51-a680-4f87-9424-98e7c666a86d"
+      ],
+      "iteration": 2,
+      "phase": "warm",
+      "target": 0,
+      "source": "synthetic-long"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c1",
+      "label": "i2-warm-c1",
+      "clickAt": 13355.899999976158,
+      "surfaceMs": 33.30000001192093,
+      "domMs": 33.30000001192093,
+      "paintMs": 48.10000002384186,
+      "elementPaintMs": 60.10000002384186,
+      "surfaceCommits": 1,
+      "mountedTurns": 2,
+      "mountedBlocks": 8,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-0063062cce-c1/attempts/eb2b532a-0bee-49d1-91e0-17a0bf8ea4f7/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=3b83bcd1-be7c-44d6-8084-aec77ac54558"
+      ],
+      "iteration": 2,
+      "phase": "warm",
+      "target": 1,
+      "source": "synthetic-mid"
+    },
+    {
+      "conversationId": "switch-paint-0063062cce-c2",
+      "label": "i2-warm-c2",
+      "clickAt": 15655.899999976158,
+      "surfaceMs": 42.200000047683716,
+      "domMs": 42.200000047683716,
+      "paintMs": 57.10000002384186,
+      "elementPaintMs": 64.10000002384186,
+      "surfaceCommits": 1,
+      "mountedTurns": 1,
+      "mountedBlocks": 5,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 15656.100000023842,
+          "duration": 51,
+          "renderStart": 15671.199999988079,
+          "styleAndLayoutStart": 15706,
+          "blockingDuration": 0,
+          "scripts": [
+            {
+              "start": 15659.5,
+              "duration": 8.399999976158142,
+              "invoker": "DIV#sidebarBody.onpointerdown",
+              "invokerType": "event-listener",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 115143,
+              "forcedStyleAndLayoutDuration": 1.3
+            },
+            {
+              "start": 15671.399999976158,
+              "duration": 27.30000001192093,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:44471/static/vite/assets/application-BnUZ_Vpg.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 659634,
+              "forcedStyleAndLayoutDuration": 16.4
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-0063062cce-c2/attempts/8cd86dad-259c-4870-a9f6-75473cd60812/presentations",
+        "GET v4/conversations/switch-paint-0063062cce-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50&anchorTurnId=d7ad4307-f008-4310-bfc5-56f7701c5229"
+      ],
+      "iteration": 2,
+      "phase": "warm",
+      "target": 2,
+      "source": "synthetic-many"
+    }
+  ]
+}

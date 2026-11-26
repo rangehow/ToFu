@@ -5685,6 +5685,7 @@
   "sync.transportDegraded": "接続品質が低下しています — 再同期中のため、以下の会話内容が最新でない可能性があります。",
   "sync.transportOffline": "オフラインのようです — 接続が回復すると、会話内容は自動的に再同期されます。",
   "sync.transportRecovering": "再接続中 — 会話内容は自動的に最新の状態に更新されます。処理中の返信は失われません。",
+  "sync.transportLoadFailed": "この会話を開けませんでした：{reason} — 自動的に再試行しています。",
   "systemNote.actionContinue": "続行を要求済み",
   "systemNote.actionPrompt": "コンテキストを追加済み",
   "systemNote.actionStop": "停止済み",

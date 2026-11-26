@@ -9,7 +9,8 @@ export type QuotaReasonCopy =
   'quotaReasonNotConnected' | 'quotaReasonUnauthorized'
   | 'quotaReasonAccountCredential' | 'quotaReasonNetwork'
   | 'quotaReasonTimeout' | 'quotaReasonReadFailed'
-  | 'quotaReasonNotIntegrated' | 'quotaReasonOther';
+  | 'quotaReasonNotIntegrated' | 'quotaReasonCliUsageOnly'
+  | 'quotaReasonOther';
 
 export function quotaReasonCopy(reason: string): QuotaReasonCopy {
   switch (reason) {
@@ -24,6 +25,7 @@ export function quotaReasonCopy(reason: string): QuotaReasonCopy {
     case 'timeout': return 'quotaReasonTimeout';
     case 'read_failed': return 'quotaReasonReadFailed';
     case 'usage_not_integrated': return 'quotaReasonNotIntegrated';
+    case 'cli_usage_only': return 'quotaReasonCliUsageOnly';
     default: return 'quotaReasonOther';
   }
 }

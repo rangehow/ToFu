@@ -2120,6 +2120,7 @@ class LLMDispatcher:
         self.initialize()
         return [
             {
+                'owner_user_id': int(s.routing_owner_user_id or 0),
                 'key': s.key_name,
                 'model': s.model,
                 'capabilities': sorted(s.capabilities),

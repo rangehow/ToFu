@@ -38,6 +38,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any, Callable
 
 from lib.agent_core.storage_errors import StorageError, is_resource_bound_refusal
@@ -47,7 +48,7 @@ from lib.log import get_logger
 logger = get_logger(__name__)
 StorageClientFactory = Callable[..., Any]
 _TRANSCRIPT_SCAN_BATCH_SIZE = 4
-_TRANSCRIPT_SCAN_MAX_BATCH_SIZE = 32
+_HISTORY_SCAN_MAX_BATCH_SIZE = 32
 _ACTIVITY_DATE_MAX_INTERVALS = 366
 MAX_MESSAGE_WINDOW = 500
 
@@ -162,6 +163,24 @@ class ConversationTurnUsage:
     message_count: int
     title_fallback: str
     turns: list[dict[str, Any]]
+
+
+def _turn_usage_payload(conversation_id, user_id, timestamp_gte, timestamp_lt,
+                        title_fallback_characters):
+    for value in (timestamp_gte, timestamp_lt, title_fallback_characters):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("turn usage bounds must be integers")
+    if timestamp_gte >= timestamp_lt:
+        raise ValueError("timestamp_gte must precede timestamp_lt")
+    if not 0 <= title_fallback_characters <= 256:
+        raise ValueError("title_fallback_characters must be between 0 and 256")
+    return {
+        "user_id": _owner_id(user_id),
+        "conv_id": _conversation_id(conversation_id),
+        "timestamp_gte": timestamp_gte,
+        "timestamp_lt": timestamp_lt,
+        "title_fallback_characters": title_fallback_characters,
+    }
 
 
 def _turn_usage_projection(result: Any) -> ConversationTurnUsage:
@@ -555,11 +574,11 @@ class ConversationRepository:
         if (
             isinstance(batch_size, bool)
             or not isinstance(batch_size, int)
-            or not 1 <= batch_size <= _TRANSCRIPT_SCAN_MAX_BATCH_SIZE
+            or not 1 <= batch_size <= _HISTORY_SCAN_MAX_BATCH_SIZE
         ):
             raise ValueError(
                 "batch_size must be an integer between 1 and "
-                f"{_TRANSCRIPT_SCAN_MAX_BATCH_SIZE}"
+                f"{_HISTORY_SCAN_MAX_BATCH_SIZE}"
             )
         if oversized_messages_since_ms is not None and (
             isinstance(oversized_messages_since_ms, bool)
@@ -667,21 +686,36 @@ class ConversationRepository:
         title_fallback_characters: int = 0,
     ) -> ConversationTurnUsage | None:
         """Read one conversation's usage rows in ``[gte, lt)`` Turn time."""
-        for value in (timestamp_gte, timestamp_lt, title_fallback_characters):
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise ValueError("turn usage bounds must be integers")
-        if timestamp_gte >= timestamp_lt:
-            raise ValueError("timestamp_gte must precede timestamp_lt")
-        if not 0 <= title_fallback_characters <= 256:
-            raise ValueError("title_fallback_characters must be between 0 and 256")
-        result = self._client().query("conversation.turn_usage", {
-            "user_id": _owner_id(user_id),
-            "conv_id": _conversation_id(conversation_id),
-            "timestamp_gte": timestamp_gte,
-            "timestamp_lt": timestamp_lt,
-            "title_fallback_characters": title_fallback_characters,
-        })
+        payload = _turn_usage_payload(conversation_id, user_id, timestamp_gte,
+                                      timestamp_lt, title_fallback_characters)
+        result = self._client().query("conversation.turn_usage", payload)
         return None if result is None else _turn_usage_projection(result)
+
+    def read_turn_usage_batch(
+        self,
+        conversation_ids: list[str],
+        *,
+        user_id: int,
+        timestamp_gte: int,
+        timestamp_lt: int,
+    ) -> Iterator[tuple[str, ConversationTurnUsage | None]]:
+        """Hydrate known history candidates in order using the shared storage pipeline.
+
+        Reuse the history scan's response-residency bound, so a long history
+        never keeps every raw response alive at once. Missing rows and errors
+        have the same meaning as a single ``turn_usage`` call.
+        """
+        from lib.storage.port import query_many
+
+        remaining = iter(conversation_ids)
+        while batch := list(islice(remaining, _HISTORY_SCAN_MAX_BATCH_SIZE)):
+            requests = [("conversation.turn_usage", _turn_usage_payload(
+                conversation_id, user_id, timestamp_gte, timestamp_lt, 0))
+                for conversation_id in batch]
+            for conversation_id, answer in zip(batch, query_many(self._client(), requests), strict=True):
+                if isinstance(answer, StorageError):
+                    raise answer
+                yield conversation_id, None if answer is None else _turn_usage_projection(answer)
 
     def scan_turn_usage(
         self,

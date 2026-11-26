@@ -38,7 +38,8 @@ Read cost
 A scan lists conversation metadata once and hydrates only conversations whose
 ``(rev, msg_count, updated_at)`` witness changed since the previous scan for
 the same owner and cache identity (the same exact-invalidation pattern as
-``lib/conversations/usage_snapshot.py``). Retained per-conversation rows are
+``lib/conversations/usage_snapshot.py``). Cold/changed reads share pipelined
+storage exchanges. Retained per-conversation rows are
 compacted to the fields the summaries read. The cache is one slot keyed by
 owner and identity: reconstructible telemetry, replaced wholesale on every
 scan. An injected repository is its own cache identity, so an explicit
@@ -256,17 +257,18 @@ def _scan_local_records(owner_user_id: int, *, repository=None,
                 and _SCAN_CACHE[0] == owner_user_id
                 and _SCAN_CACHE[1] is cache_identity else {})
     entries: dict[str, tuple] = {}
-    records: list[dict] = []
+    changed = {}
     for row in metadata:
         conversation_id = str(row['id'])
         witness = (row.get('rev'), row.get('msg_count'), row.get('updated_at'))
         retained = previous.get(conversation_id)
         if retained is not None and retained[0] == witness:
-            rows = retained[1]
+            entries[conversation_id] = retained
         else:
-            projection = repository.turn_usage(
-                conversation_id, user_id=owner_user_id,
-                timestamp_gte=0, timestamp_lt=now + 1)
+            changed[conversation_id] = witness
+    if changed:
+        for conversation_id, projection in repository.read_turn_usage_batch(
+                list(changed), user_id=owner_user_id, timestamp_gte=0, timestamp_lt=now + 1):
             rows = []
             if projection is not None:
                 for turn in projection.turns:
@@ -274,8 +276,9 @@ def _scan_local_records(owner_user_id: int, *, repository=None,
                     if isinstance(rounds, list):
                         rows.extend(_compact_row(record) for record in rounds
                                     if isinstance(record, dict))
-        entries[conversation_id] = (witness, rows)
-        records.extend(rows)
+            entries[conversation_id] = (changed[conversation_id], rows)
+    # Preserve metadata order: the first sighting of a duplicated receipt wins.
+    records = [record for row in metadata for record in entries[str(row['id'])][1]]
     _SCAN_CACHE = (owner_user_id, cache_identity, entries)
     return len(metadata), records
 

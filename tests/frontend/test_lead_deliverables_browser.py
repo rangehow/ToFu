@@ -26,13 +26,22 @@ pytestmark = pytest.mark.visual
 OUTPUT = Path(__file__).resolve().parents[2] / 'output/playwright/lead-deliverables' / os.environ.get(
     'LEAD_DELIVERABLES_SHOT_LABEL', 'after')
 TITLE = 'Login fix delivered'
+OFFICE_REPORT_TITLE = '发布验收报告：移动端登录修复、回归验证与上线结果汇总'
+OFFICE_REPORT = '\n\n'.join([
+    '**验收结论**：移动端登录修复已交付，回归结果如下。',
+    '## 验证结果',
+    '\n'.join(f'{index}. **检查项 {index}**：登录、会话恢复与退出流程均通过。' for index in range(1, 29)),
+    '构建记录：' + 'a1b2c3d4' * 28,
+    '报告结束。',
+])
 
 
 def _settle(page):
     page.evaluate('() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))')
 
 
-def _seed(page, tmp_path, monkeypatch):
+def _seed(page, tmp_path, monkeypatch, *, title=TITLE,
+          message='**Outcome**: login no longer drops on Safari.\n- Merged to main\n- Regression suite green'):
     from lib.conversations.coordinator_reports import CoordinatorReports
     from lib.conversations.project_identity import normalize_project_path
     import routes.api_v1.folders as folders
@@ -87,7 +96,7 @@ def _seed(page, tmp_path, monkeypatch):
     append_settled_turn(leader, user_id=1, command_id='reply-' + uuid.uuid4().hex[:8], actor='assistant',
                         kind='message', projection={'content': 'Reported.', 'segments': [call]})
     receipt = CoordinatorReports(1, project).publish(scope,
-        {'title': TITLE, 'message': '**Outcome**: login no longer drops on Safari.\n- Merged to main\n- Regression suite green',
+        {'title': title, 'message': message,
          'kind': 'delivery', 'idempotency_key': 'delivery-' + uuid.uuid4().hex[:8]}, tasks=[tasks['login']])
     delivered = {**call, 'blockId': 'tool:call-delivery', 'id': 'call-delivery', 'result': {'status': 'done', 'content': json.dumps(
         {'conversationId': leader, 'turnId': receipt['turnId'], 'published': True, 'tasks': [tasks['login']]})}}
@@ -212,9 +221,14 @@ def test_studio_desk_opens_the_delivery_itself(browser, live_server, monkeypatch
     try:
         page.goto(live_server, wait_until='domcontentloaded')
         _dismiss_onboarding_modals(page)
-        _, leader, report_turn, _, _ = _seed(page, tmp_path, monkeypatch)
+        _, leader, report_turn, _, _ = _seed(page, tmp_path, monkeypatch,
+                                             title=OFFICE_REPORT_TITLE, message=OFFICE_REPORT)
         OUTPUT.mkdir(parents=True, exist_ok=True)
-        page.evaluate('() => { localStorage.setItem("tofu_ui_lang", "en"); localStorage.setItem("tofu_landing_workspace", "world"); }')
+        page.evaluate('''() => {
+            localStorage.setItem('tofu_ui_lang', 'zh');
+            localStorage.setItem('claude_ui_theme', 'tofu');
+            localStorage.setItem('tofu_landing_workspace', 'world');
+        }''')
         page.goto(live_server + '/#/world', wait_until='domcontentloaded')
         page.reload(wait_until='domcontentloaded')  # A hash change alone keeps the earlier locale.
         # The office is painted on the game stage's canvas; each desk document is mirrored by its
@@ -226,15 +240,52 @@ def test_studio_desk_opens_the_delivery_itself(browser, live_server, monkeypatch
         # A pointer click lands on the canvas, which hit-tests the document under it.
         box = desk.bounding_box()
         page.mouse.click(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
-        dialog = page.locator('dialog.lead-deliverable-dialog')
-        expect(dialog).to_be_visible()
-        expect(dialog.locator('[data-tool-card="report_to_user"]')).to_contain_text('no longer drops on Safari')
+        dialog = page.get_by_role('dialog', name=OFFICE_REPORT_TITLE)
+        title = dialog.get_by_role('heading', name=OFFICE_REPORT_TITLE)
+        expect(title).to_be_visible()
+        card = dialog.locator('[data-tool-card="report_to_user"]')
+        receipt = card.locator('summary')
+        expect(receipt).to_contain_text('已交付')
+        expect(card).to_have_js_property('open', True)
+        prose = card.locator('.md-content')
+        expect(prose.locator('ol > li')).to_have_count(28)
+        expect(prose.locator('strong').first).to_have_text('验收结论')
+        expect(card.locator('.ptool-coord-field')).to_be_visible()
         # Not the lead's conversation: the chat column stays closed.
         assert page.evaluate('document.body.dataset.conversationDock') != 'chat'
         _settle(page)
         page.screenshot(path=str(OUTPUT / 'studio-report-card.png'), animations='disabled')
+
+        page.set_viewport_size({'width': 360, 'height': 640})
+        pane = dialog.get_by_role('region', name=OFFICE_REPORT_TITLE)
+        close = dialog.get_by_role('button', name='关闭')
+        expect(close).to_be_in_viewport()
+        expect(title).to_be_in_viewport()
+        assert pane.evaluate('el => el.scrollWidth === el.clientWidth && el.scrollHeight > el.clientHeight')
+        assert dialog.evaluate('el => el.scrollWidth === el.clientWidth && el.scrollHeight === el.clientHeight')
+        assert prose.get_by_text('构建记录：').evaluate('''el =>
+            el.scrollWidth === el.clientWidth && el.offsetHeight > parseFloat(getComputedStyle(el).lineHeight)
+        ''')
+        title_size = float(title.evaluate('el => parseFloat(getComputedStyle(el).fontSize)'))
+        body_size, body_weight = prose.locator('p').first.evaluate(
+            'el => [parseFloat(getComputedStyle(el).fontSize), Number(getComputedStyle(el).fontWeight)]')
+        receipt_size = float(receipt.locator('.ptool-coord-title').evaluate('el => parseFloat(getComputedStyle(el).fontSize)'))
+        strong_weight = int(prose.locator('strong').first.evaluate('el => Number(getComputedStyle(el).fontWeight)'))
+        assert 22 <= title_size <= 24 and 15 <= body_size <= 16 and 12 <= receipt_size <= 13
+        assert strong_weight > body_weight
+        page.screenshot(path=str(OUTPUT / 'studio-report-card-narrow.png'), animations='disabled')
+        # The disclosure still folds (and unfolds) by keyboard.
+        receipt.focus()
+        page.keyboard.press('Enter')
+        expect(prose).to_be_hidden()
+        page.keyboard.press('Enter')
+        expect(prose).to_be_visible()
+        pane.focus()
+        page.keyboard.press('End')
+        expect(prose.get_by_text('报告结束。')).to_be_in_viewport()
+        expect(close).to_be_in_viewport()
         # The message is the transcript's: it opens in the classic view, never docked in the office.
-        dialog.get_by_role('button', name='Go to message').click()
+        dialog.get_by_role('button', name='跳到原消息').click()
         page.wait_for_function("document.body.dataset.workspace === 'chat'")
         page.wait_for_function('(id) => window.activeConvId === id', arg=leader)
         expect(page.locator(f'[data-turn-id="{report_turn}"], [data-report-turn-id="{report_turn}"]').first).to_be_visible()

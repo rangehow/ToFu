@@ -1,6 +1,6 @@
 /** Settings → 订阅登录 local usage record. One local read per opening paints
- * an overview summary on each tile and a per-login stats block (public-price
- * token equivalent plus a recent-day chart) on the detail cards. Provider
+ * an overview summary on each tile and, on demand, per-login stats (public-price
+ * token equivalent plus a recent-day chart) in the selected detail. Provider
  * meters are a second, independent read: the last reading stays visible while
  * the background refresh runs, and a failed read names its reason without
  * blocking the local record. It never reads credentials or provider billing.
@@ -8,7 +8,7 @@
  */
 import {t} from '../../i18n';
 import {ApiError, request} from '../../api/transport';
-import {createButton} from '../../ui';
+import {createButton, createDisclosureSummary} from '../../ui';
 import {brandIconHtml} from '../../core/model-brand-icons';
 import {createOAuthAccountClient, type OAuthAccountCommand} from '../../api/oauth-accounts.generated';
 import {createOAuthUsageClient, type OAuthLoginUsage, type OAuthPlanQuota,
@@ -21,8 +21,11 @@ const CHART_DAYS = 14;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 let summary: OAuthUsageSummary | null = null;
+let selectedDetail: HTMLElement | null = null;
 let generation = 0;
-let teardown: (() => void) | undefined;
+let mountedSession: ReturnType<typeof currentSettingsReadSession> = null;
+let usageFlight: Promise<void> | null = null;
+let usagePhase: 'loading' | 'ready' | 'failed' = 'loading';
 const busy = new Set<string>();
 
 export type SubscriptionQuotaPhase = 'idle' | 'loading' | 'ready' | 'failed';
@@ -111,7 +114,6 @@ export interface SubscriptionValueRow {
   usageWindow: {fromMs: number; toMs: number} | null;
   lastUsedAtMs: number | null;
   rank: number | null;
-  isPlan: boolean;
 }
 
 export interface SubscriptionValueProjection {
@@ -195,7 +197,6 @@ export function computeSubscriptionValues(
       periodTokens: tokens, quota, unitCostUsd: unit, monthlyPriceUsd: price,
       selected, usageWindow: usage.window ?? null,
       lastUsedAtMs: login?.lastUsedAtMs ?? null, rank: null,
-      isPlan: !!usage.plans?.[provider],
     };
     if (unit !== null) ranked.push(row);
     else if (price !== null && tokens === 0) zero.push(row);
@@ -256,8 +257,6 @@ function formulaText(row: SubscriptionValueRow): string | null {
   const base = {
     price: amount,
     tier: row.selected.name,
-    source: row.selected.sourceUrl,
-    checked: row.selected.checkedAt,
     tokens: tokens(row.periodTokens),
     cost: usd(row.unitCostUsd),
   };
@@ -311,29 +310,40 @@ function tierControl(row: SubscriptionValueRow): HTMLElement | null {
   });
   wrap.append(label, select);
   if (row.selected) {
-    const clear = document.createElement('button');
-    clear.type = 'button';
-    clear.className = 'btn-small oauth-value-tier-clear';
-    clear.textContent = t('settings.subscriptionValueTierClear');
-    clear.disabled = busy.has(row.provider);
-    clear.addEventListener('click', () => void writeTier(row.provider, null));
+    const clear = createButton({label: t('settings.subscriptionValueTierClear'),
+      size: 'sm', disabled: busy.has(row.provider),
+      onClick: () => void writeTier(row.provider, null)}, document);
+    clear.classList.add('oauth-value-tier-clear');
     wrap.append(clear);
   }
   return wrap;
 }
 
-function sourceText(row: SubscriptionValueRow): string {
-  const parts = [t('settings.subscriptionValueSourceLocal',
-    {to: moment(row.usageWindow?.toMs) || t('settings.subscriptionValueUnknown')})];
+function sourceLine(row: SubscriptionValueRow): HTMLElement {
+  const line = document.createElement('p');
+  line.className = 'oauth-value-source';
+  line.append(t('settings.subscriptionValueSourceLocal',
+    {to: moment(row.usageWindow?.toMs) || t('settings.subscriptionValueUnknown')}));
   if (row.quota?.capturedAt) {
-    parts.push(t('settings.subscriptionValueSourceQuota', {time: moment(row.quota.capturedAt * 1000)}));
+    line.append(' · ', t('settings.subscriptionValueSourceQuota', {time: moment(row.quota.capturedAt * 1000)}));
   }
-  if (row.selected) parts.push(t('settings.subscriptionValueSourceChecked', {date: row.selected.checkedAt}));
-  return parts.join(' · ');
+  if (row.selected) {
+    const label = t('settings.subscriptionValueSourceChecked', {date: row.selected.checkedAt});
+    line.append(' · ');
+    if (row.selected.sourceUrl.startsWith('https://')) {
+      const link = document.createElement('a');
+      link.href = row.selected.sourceUrl;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = label;
+      line.append(link);
+    } else line.append(label);
+  }
+  return line;
 }
 
 function valueMetric(value: string, label: string, unit = '', hero = false): HTMLElement {
-  const cell = document.createElement('div');
+  const cell = document.createElement('span');
   cell.className = 'oauth-value-metric' + (hero ? ' oauth-value-metric-hero' : '');
   const strong = document.createElement('span');
   strong.className = 'oauth-value-number';
@@ -352,133 +362,103 @@ function valueMetric(value: string, label: string, unit = '', hero = false): HTM
   return cell;
 }
 
-function valueRow(row: SubscriptionValueRow, firstUnit: number | null): HTMLElement {
+function valueDetails(row: SubscriptionValueRow, firstUnit: number | null): HTMLElement {
+  const detail = document.createElement('div');
+  detail.className = 'oauth-value-detail';
+  const add = (text: string | null, className = '') => {
+    if (!text) return;
+    const line = document.createElement('p');
+    line.className = className;
+    line.textContent = text;
+    detail.append(line);
+  };
+  if (row.pricing.status === 'known' && row.monthlyPriceUsd !== null) {
+    add(formulaText(row) ?? billingText(row), 'oauth-value-formula');
+    add(row.rank === null ? t('settings.subscriptionValueWhyZero') : whyText(row, firstUnit));
+    add(selectionBasisText(row));
+  } else {
+    add(missingText(row.pricing), 'oauth-value-formula');
+    add(detectionNoteText(row));
+    if (row.pricing.tiers.length) add(t('settings.subscriptionValueTiers',
+      {tiers: row.pricing.tiers.map(tierPrice).join(' · ')}));
+    // Show each official tier's own cost without guessing the purchased tier.
+    if (row.pricing.tiers.length > 1 && row.periodTokens > 0) {
+      for (const tier of row.pricing.tiers) {
+        if (typeof tier.amountUsd !== 'number') continue;
+        const cost = tier.amountUsd * Math.max(1, row.accountCount) / (row.periodTokens / 1_000_000);
+        add(t('settings.subscriptionValueTierCost', {tier: tierPrice(tier), cost: usd(cost)}));
+      }
+    }
+  }
+  const control = tierControl(row);
+  if (control) detail.append(control);
+  detail.append(sourceLine(row));
+  return detail;
+}
+
+function valueRow(row: SubscriptionValueRow, firstUnit: number | null, open: boolean): HTMLElement {
   const item = document.createElement('li');
-  item.className = 'oauth-value-row' + (row.rank === null ? ' oauth-value-row-unranked' : '')
-    + (row.rank === 1 ? ' oauth-value-row-first' : '');
+  item.className = 'oauth-value-row' + (row.rank === 1 ? ' oauth-value-row-first' : '');
   item.dataset.provider = row.provider;
-  const main = document.createElement('div');
+  const fold = document.createElement('details');
+  fold.open = open;
+  const headline = createDisclosureSummary(document);
+  headline.classList.add('oauth-value-headline');
+  const main = document.createElement('span');
   main.className = 'oauth-value-main';
   const marker = document.createElement('span');
   marker.className = row.rank === null ? 'oauth-value-unknown' : 'oauth-value-rank';
-  marker.textContent = row.rank === null ? t('settings.subscriptionValueUnknown') : String(row.rank);
+  marker.textContent = row.rank === null ? '—' : String(row.rank);
+  if (row.rank === null) marker.setAttribute('aria-hidden', 'true');
   const icon = document.createElement('span');
   icon.className = 'oauth-value-icon';
   icon.setAttribute('aria-hidden', 'true');
   icon.innerHTML = brandIconHtml(row.brand || 'generic', 20);
+  const identity = document.createElement('span');
+  identity.className = 'oauth-value-identity';
   const name = document.createElement('bdi');
   name.className = 'oauth-value-name';
   name.textContent = row.name;
-  main.append(marker, icon, name);
-  if (row.accountCount) {
-    const accounts = document.createElement('span');
-    accounts.className = 'oauth-value-accounts';
-    accounts.textContent = t('settings.subscriptionValueAccounts', {n: row.accountCount});
-    main.append(accounts);
+  identity.append(name);
+  const meta = [row.accountCount ? t('settings.subscriptionValueAccounts', {n: row.accountCount}) : '',
+    row.selected?.name || (row.pricing.missing?.startsWith('tier_')
+      ? t('settings.subscriptionValueChooseTier') : '')].filter(Boolean);
+  if (meta.length) {
+    const subline = document.createElement('span');
+    subline.className = 'oauth-value-label';
+    subline.textContent = meta.join(' · ');
+    identity.append(subline);
   }
-  item.append(main);
-  const detail = document.createElement('div');
-  detail.className = 'oauth-value-detail';
-  if (row.rank !== null || row.quota !== null || row.periodTokens > 0) {
-    const metrics = document.createElement('div');
-    metrics.className = 'oauth-value-metrics';
-    const cost = row.unitCostUsd !== null ? usd(row.unitCostUsd) : '';
-    const costWhole = cost
-      ? t('settings.subscriptionValueUnitCostValue', {cost}) : '';
-    const costUnit = cost && costWhole.startsWith(cost) ? costWhole.slice(cost.length) : '';
-    let quotaValue = t('settings.subscriptionValueUnknown');
-    let quotaUnit = '';
-    if (row.quota) {
-      const used = Math.round(row.quota.used * 10) / 10;
-      const left = Math.round((100 - row.quota.used) * 10) / 10;
-      quotaValue = `${used}%`;
-      quotaUnit = `/ ${left}%`;
-    } else if (row.isPlan && quotaState.phase === 'loading') {
-      quotaValue = t('settings.subscriptionValueQuotaReadingShort');
-    }
-    metrics.append(
-      valueMetric(cost || t('settings.subscriptionValueUnknown'),
-        t('settings.subscriptionValueUnitCostLabel'), costUnit, true),
-      valueMetric(quotaValue, t('settings.subscriptionValueQuotaUsedLeft'), quotaUnit),
-      valueMetric(tokens(row.periodTokens), t('settings.subscriptionValueTokensLabel')),
-    );
-    item.append(metrics);
+  main.append(marker, icon, identity);
+  const unknown = t('settings.subscriptionValueUnknown');
+  const cost = row.unitCostUsd !== null ? usd(row.unitCostUsd) : '';
+  const costText = cost ? t('settings.subscriptionValueUnitCostValue', {cost}) : '';
+  const splitCost = cost && costText.startsWith(cost);
+  const value = cost ? (splitCost ? cost : costText) : (row.monthlyPriceUsd !== null ? '—' : unknown);
+  const quota = row.quota;
+  let quotaValue = unknown;
+  let quotaUnit = '';
+  if (quota) {
+    quotaValue = `${Math.round(quota.used * 10) / 10}%`;
+    quotaUnit = `/ ${Math.round((100 - quota.used) * 10) / 10}%`;
+  } else if (summary?.plans?.[row.provider] && quotaState.phase === 'loading') {
+    quotaValue = t('settings.subscriptionValueQuotaReadingShort');
   }
-  if (row.pricing.status === 'known' && row.monthlyPriceUsd !== null) {
-    const billing = document.createElement('p');
-    billing.className = 'oauth-value-billing';
-    billing.textContent = billingText(row);
-    const why = document.createElement('p');
-    why.className = 'oauth-value-why';
-    why.textContent = row.rank === null ? t('settings.subscriptionValueWhyZero') : whyText(row, firstUnit);
-    item.append(billing, why);
-    const formula = formulaText(row);
-    if (formula) {
-      const line = document.createElement('p');
-      line.className = 'oauth-value-formula';
-      line.textContent = formula;
-      detail.append(line);
-    }
-    const basis = selectionBasisText(row);
-    if (basis) {
-      const line = document.createElement('p');
-      line.className = 'oauth-value-basis';
-      line.textContent = basis;
-      detail.append(line);
-    }
-  } else {
-    const missing = document.createElement('p');
-    missing.className = 'oauth-value-billing';
-    missing.textContent = missingText(row.pricing);
-    item.append(missing);
-    const note = detectionNoteText(row);
-    if (note) {
-      const line = document.createElement('p');
-      line.className = 'oauth-value-detection';
-      line.textContent = note;
-      detail.append(line);
-    }
-    if (row.pricing.tiers.length) {
-      const tiers = document.createElement('p');
-      tiers.className = 'oauth-value-why';
-      tiers.textContent = t('settings.subscriptionValueTiers',
-        {tiers: row.pricing.tiers.map(tierPrice).join(' · ')});
-      item.append(tiers);
-    }
-    // Each official tier's own unit cost, never a guess about which tier the
-    // owner bought. This keeps an ambiguous plan actionable without ranking it.
-    if (row.pricing.tiers.length > 1 && row.periodTokens > 0) {
-      const accounts = Math.max(1, row.accountCount);
-      for (const tier of row.pricing.tiers) {
-        if (typeof tier.amountUsd !== 'number') continue;
-        const cost = (tier.amountUsd * accounts) / (row.periodTokens / 1_000_000);
-        const line = document.createElement('p');
-        line.className = 'oauth-value-why';
-        line.textContent = t('settings.subscriptionValueTierCost',
-          {tier: tierPrice(tier), cost: usd(cost)});
-        detail.append(line);
-      }
-    }
-  }
-  if (detail.childElementCount) item.append(detail);
-  const tier = tierControl(row);
-  if (tier) item.append(tier);
-  const source = document.createElement('p');
-  source.className = 'oauth-value-source';
-  source.textContent = sourceText(row);
-  item.append(source);
+  headline.append(main,
+    valueMetric(value, t('settings.subscriptionValueUnitCostLabel'), splitCost ? costText.slice(cost.length) : '', !!cost),
+    valueMetric(tokens(row.periodTokens), t('settings.subscriptionValueTokensLabel')),
+    valueMetric(quotaValue, t('settings.subscriptionValueQuotaUsedLeft'), quotaUnit));
+  fold.append(headline, valueDetails(row, firstUnit));
+  item.append(fold);
   return item;
 }
 
 function paintValue(): void {
   const section = document.getElementById('oauthSubscriptionValue');
   if (!section) return;
-  if (!summary) {
-    section.hidden = true;
-    return;
-  }
-  const projection = computeSubscriptionValues(
-    summary, metaForProvider, Date.now(), quotaState.planQuotas);
+  section.hidden = false;
+  const projection = summary ? computeSubscriptionValues(
+    summary, metaForProvider, Date.now(), quotaState.planQuotas) : {ranked: [], zero: [], unranked: []};
   const ranked = document.getElementById('oauthSubscriptionValueRanked');
   const zeroList = document.getElementById('oauthSubscriptionValueZeroList');
   const zeroGroup = document.getElementById('oauthSubscriptionValueZero');
@@ -486,20 +466,56 @@ function paintValue(): void {
   const unrankedGroup = document.getElementById('oauthSubscriptionValueUnranked');
   const rate = document.getElementById('oauthSubscriptionValueRate');
   const firstUnit = projection.ranked[0]?.unitCostUsd ?? null;
-  ranked?.replaceChildren(...projection.ranked.map(row => valueRow(row, firstUnit)));
-  zeroList?.replaceChildren(...projection.zero.map(row => valueRow(row, firstUnit)));
-  unrankedList?.replaceChildren(...projection.unranked.map(row => valueRow(row, firstUnit)));
+  // Quota and directory can arrive while a row is in use; keep its disclosure
+  // and keyboard focus by subscription identity, even when a tier re-ranks it.
+  const expanded = new Set([...section.querySelectorAll<HTMLDetailsElement>('.oauth-value-row > details[open]')]
+    .map(fold => fold.parentElement!.dataset.provider));
+  const active = document.activeElement;
+  const focused = active?.closest<HTMLElement>('.oauth-value-row')?.dataset.provider;
+  const render = (list: HTMLElement | null, rows: SubscriptionValueRow[]) => {
+    list?.replaceChildren(...rows.map(row => valueRow(row, firstUnit, expanded.has(row.provider))));
+  };
+  render(ranked, projection.ranked);
+  render(zeroList, projection.zero);
+  render(unrankedList, projection.unranked);
+  if (focused) {
+    const row = [...section.querySelectorAll<HTMLElement>('.oauth-value-row')]
+      .find(row => row.dataset.provider === focused);
+    const control = active instanceof HTMLSelectElement ? row?.querySelector('select')
+      : active?.classList.contains('oauth-value-tier-clear') ? row?.querySelector<HTMLButtonElement>('.oauth-value-tier-clear')
+      : active instanceof HTMLAnchorElement ? row?.querySelector('a') : null;
+    if (control && !control.matches(':disabled')) control.focus({preventScroll: true});
+    else row?.querySelector('summary')?.focus({preventScroll: true});
+  }
   if (zeroGroup) zeroGroup.hidden = projection.zero.length === 0;
   if (unrankedGroup) unrankedGroup.hidden = projection.unranked.length === 0;
-  const exchange = summary.subscriptionPricing?.exchangeRate;
+  const exchange = summary?.subscriptionPricing?.exchangeRate;
   if (rate) {
     rate.textContent = exchange?.usdToCny
       ? t('settings.subscriptionValueRate', {rate: exchange.usdToCny.toFixed(2), source: exchange.source})
       : '';
   }
-  section.hidden = projection.ranked.length === 0
-    && projection.zero.length === 0 && projection.unranked.length === 0;
-  paintQuotaStatus();
+  const hasRows = !!(projection.ranked.length || projection.zero.length || projection.unranked.length);
+  paintUsageStatus(hasRows);
+  paintQuotaStatus(hasRows);
+}
+
+function paintUsageStatus(hasRows: boolean): void {
+  const host = document.getElementById('oauthSubscriptionUsageStatus');
+  if (!host) return;
+  const state = usagePhase === 'ready' ? (hasRows ? '' : 'empty') : usagePhase;
+  if (host.dataset.state === state) return;
+  host.dataset.state = state;
+  host.hidden = !state;
+  host.replaceChildren();
+  if (!state) return;
+  const text = document.createElement('span');
+  text.className = 'oauth-value-status-text';
+  text.textContent = state === 'loading' ? t('common.loading') : state === 'failed'
+    ? t('settings.subscriptionValueReadFailed') : t('settings.subscriptionValueEmpty');
+  host.append(text);
+  if (state === 'failed') host.append(createButton({label: t('settings.subscriptionValueRetry'),
+    size: 'sm', onClick: () => void reloadValue()}, document));
 }
 
 function quotaFailureText(reason: string): string {
@@ -511,11 +527,11 @@ function quotaFailureText(reason: string): string {
 }
 
 /** The quota read's own state; every other value stays visible around it. */
-function paintQuotaStatus(): void {
+function paintQuotaStatus(hasRows: boolean): void {
   const host = document.getElementById('oauthSubscriptionValueStatus');
   if (!host) return;
   host.replaceChildren();
-  if (quotaState.phase !== 'loading' && quotaState.phase !== 'failed') {
+  if (!hasRows || (quotaState.phase !== 'loading' && quotaState.phase !== 'failed')) {
     host.hidden = true;
     host.dataset.state = quotaState.phase;
     return;
@@ -697,13 +713,13 @@ function paintCard(card: HTMLElement): void {
 }
 
 function paintDetails(): void {
-  for (const id of ['oauthClaudeCard', 'oauthCodexCard', 'oauthKimiCard']) {
-    const card = document.getElementById(id);
-    if (card) paintCard(card);
-  }
-  for (const card of document.querySelectorAll<HTMLElement>('#oauthPlanKeyCards > [data-plan-key]')) {
-    paintCard(card);
-  }
+  if (selectedDetail?.isConnected) paintCard(selectedDetail);
+}
+
+/** Reuse the directory selection; charts are built only when opened. */
+function showDetail(card: HTMLElement | null): void {
+  selectedDetail = card?.querySelector<HTMLElement>('.oauth-provider-card') ?? card;
+  paintDetails();
 }
 
 function paint(): void {
@@ -712,45 +728,38 @@ function paint(): void {
   paintDetails();
 }
 
-function mount(): void {
-  const session = currentSettingsReadSession();
-  if (!session?.isCurrent()) return;
-  teardown?.();
+function mount(session: NonNullable<typeof mountedSession>): void {
+  mountedSession = session;
   const observers: MutationObserver[] = [];
-  const watch = (id: string) => {
-    const node = document.getElementById(id);
-    if (!node) return;
-    const observer = new MutationObserver(() => paint());
-    observer.observe(node, {childList: true});
+  const watch = (ids: string[], render: () => void) => {
+    const observer = new MutationObserver(render);
     observers.push(observer);
+    for (const id of ids) {
+      const node = document.getElementById(id);
+      if (node) observer.observe(node, {childList: true});
+    }
   };
-  // Tiles and plan cards are rebuilt by their own presenters; re-paint the
-  // retained summary whenever their lists change, and re-append a detail
-  // block a provider presenter may have displaced.
-  for (const id of ['oauthSignInTiles', 'oauthPlanTiles', 'oauthPlanKeyCards',
-                    'oauthClaudeCard', 'oauthCodexCard', 'oauthKimiCard']) watch(id);
-  const close = () => {
+  // Tile append/remove callbacks only update tiles. A plan roster replacement
+  // can resolve names for the rank rows, but unrelated tile/chart work cannot.
+  watch(['oauthSignInTiles', 'oauthPlanTiles'], paintTiles);
+  watch(['oauthPlanKeyCards'], () => { if (summary) { paintValue(); paintDetails(); } });
+  session.scope.signal.addEventListener('abort', () => {
     for (const observer of observers) observer.disconnect();
-    document.querySelectorAll('.oauth-subscription-usage').forEach(node => node.remove());
-    document.querySelectorAll('.oauth-usage').forEach(node => node.remove());
-    document.querySelectorAll('.oauth-plan-quota').forEach(node => node.remove());
+    document.querySelectorAll('.oauth-subscription-usage, .oauth-usage, .oauth-plan-quota').forEach(node => node.remove());
     document.getElementById('oauthSubscriptionValueRanked')?.replaceChildren();
     document.getElementById('oauthSubscriptionValueZeroList')?.replaceChildren();
     document.getElementById('oauthSubscriptionValueUnrankedList')?.replaceChildren();
     busy.clear();
-    // Local usage is re-read on every opening; only the provider reading is
-    // retained across openings so a slow vendor never hides other content.
     summary = null;
+    selectedDetail = null;
     generation++;
+    mountedSession = null;
+    usageFlight = null;
+    usagePhase = 'loading';
+    quotaInFlight = null;
     const value = document.getElementById('oauthSubscriptionValue');
     if (value) value.hidden = true;
-    const rate = document.getElementById('oauthSubscriptionValueRate');
-    if (rate) rate.textContent = '';
-    teardown = undefined;
-  };
-  session.scope.signal.addEventListener('abort', close, {once: true});
-  teardown = close;
-  paint();
+  }, {once: true});
 }
 
 async function writeTier(provider: string, tier: string | null): Promise<void> {
@@ -763,7 +772,7 @@ async function writeTier(provider: string, tier: string | null): Promise<void> {
   try {
     const client = createOAuthAccountClient({
       get: path => request(path, {signal: session.scope.signal}),
-      post: (path, json) => request(path, {method: 'POST', json, signal: session.scope.signal}),
+      post: (path, json) => request(path, {method: 'POST', json}),
     });
     const body: OAuthAccountCommand = tier === null
       ? {action: 'clear_tier', provider, expected_revision: revision}
@@ -773,9 +782,12 @@ async function writeTier(provider: string, tier: string | null): Promise<void> {
     // A revision conflict or failed write leaves the committed choice in
     // place; re-read it below instead of painting an optimistic selection.
   } finally {
-    busy.delete(provider);
+    if (session.isCurrent() && mountedSession === session) busy.delete(provider);
   }
-  await reloadValue();
+  // A read started before the acknowledgement may still carry the old tier.
+  if (!session.isCurrent() || mountedSession !== session) return;
+  await usageFlight;
+  if (session.isCurrent() && mountedSession === session) await reloadValue();
 }
 
 async function loadUsage(): Promise<{ok: boolean; data: OAuthUsageSummary | null}> {
@@ -785,7 +797,7 @@ async function loadUsage(): Promise<{ok: boolean; data: OAuthUsageSummary | null
   try {
     const data = await client.usage();
     if (!session.isCurrent()) return {ok: false, data: null};
-    return {ok: true, data: data && data.status !== 'unavailable' ? data : null};
+    return data && data.status !== 'unavailable' ? {ok: true, data} : {ok: false, data: null};
   } catch {
     return {ok: false, data: null}; // A failed read leaves the cards untouched.
   }
@@ -827,12 +839,9 @@ function ensureQuotas(force = false): Promise<void> {
   if (!session?.isCurrent()) return Promise.resolve();
   if (!force && quotaState.phase !== 'idle') return Promise.resolve();
   const retained = quotaState.planQuotas;
-  quotaInFlight = (async () => {
-    quotaState = {...quotaState, phase: 'loading', reason: ''};
-    notifyQuota();
-    paint();
-    const result = await loadQuotas(session);
-    if (!session.isCurrent()) return;
+  quotaState = {...quotaState, phase: 'loading', reason: ''};
+  const flight = loadQuotas(session).then(result => {
+    if (!session.isCurrent() || mountedSession !== session || quotaInFlight !== flight) return;
     if (result.ok) {
       quotaState = {phase: 'ready', planQuotas: result.planQuotas,
                     readAt: result.readAt ?? Math.floor(Date.now() / 1000), reason: ''};
@@ -841,9 +850,12 @@ function ensureQuotas(force = false): Promise<void> {
                     readAt: quotaState.readAt, reason: result.reason};
     }
     notifyQuota();
-    paint();
-  })().finally(() => { quotaInFlight = null; });
-  return quotaInFlight;
+    if (summary) paintValue();
+  }).finally(() => { if (quotaInFlight === flight) quotaInFlight = null; });
+  quotaInFlight = flight;
+  notifyQuota();
+  if (summary) paintValue();
+  return flight;
 }
 
 function notifyQuota(): void {
@@ -863,24 +875,37 @@ function onQuotaChange(listener: () => void): () => void {
   return () => quotaListeners.delete(listener);
 }
 
-async function reloadValue(): Promise<void> {
-  const read = await loadUsage();
-  if (!read.ok) return;
-  summary = read.data;
-  generation++;
-  paint();
+function reloadValue(): Promise<void> {
+  if (usageFlight) return usageFlight;
+  const session = mountedSession;
+  if (!session?.isCurrent()) return Promise.resolve();
+  if (!summary) {
+    usagePhase = 'loading';
+    paintValue();
+  }
+  const flight = loadUsage().then(read => {
+    if (!session.isCurrent() || mountedSession !== session || usageFlight !== flight) return;
+    usagePhase = read.ok ? 'ready' : 'failed';
+    if (read.ok) {
+      summary = read.data;
+      generation++;
+    }
+    paint();
+  }).finally(() => { if (usageFlight === flight) usageFlight = null; });
+  usageFlight = flight;
+  return flight;
 }
 
-async function refresh(): Promise<void> {
-  mount();
-  void ensureQuotas(true);
-  const read = await loadUsage();
-  if (!read.ok) return;
-  summary = read.data;
-  generation++;
-  paint();
+function refresh(): Promise<void> {
+  const session = currentSettingsReadSession();
+  if (!session?.isCurrent()) return Promise.resolve();
+  const first = mountedSession !== session;
+  if (first) mount(session);
+  const local = reloadValue();
+  if (first) void ensureQuotas(true);
+  return local;
 }
 
 export const subscriptionUsage = {
-  refresh, ensureQuotas, quotaReading, onQuotaChange,
+  refresh, showDetail, ensureQuotas, quotaReading, onQuotaChange,
 };

@@ -11,7 +11,7 @@
  * roomFurniture, drawGrade, wallClock. */
 import { COMMONS_MIN_H, COMMONS_MIN_W, furnishArea, groupOf } from './commons';
 import { stableHash } from './hash';
-import type { DecorKind, OfficeLayout, Rect, ZoneLayout } from './layout';
+import { ROOM_CLOCK, type DecorKind, type OfficeLayout, type Rect, type ZoneLayout } from './layout';
 import { mix, rr, seeded, stamp, type Atlas, type Ctx, type Palette } from './paint';
 
 /** The room's back wall: the band the team sign hangs in (layout's banner row). */
@@ -408,7 +408,8 @@ export function drawPiece(ctx: Ctx, atlas: Atlas | null, piece: Piece, color: st
 
 /** The room's wall clock showing the local time (drawn every frame on the back wall at its right end). */
 export function wallClock(ctx: Ctx, zone: Rect, date: Date, day: boolean) {
-  const cx = zone.x + zone.w - 26, cy = zone.y + 18, r = 9;
+  const { fromRight, fromTop, radius: r } = ROOM_CLOCK;
+  const cx = zone.x + zone.w - fromRight, cy = zone.y + fromTop;
   ctx.fillStyle = 'rgba(0,0,0,0.18)'; ctx.beginPath(); ctx.arc(cx + 1, cy + 1.5, r, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = INK; ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
   ctx.fillStyle = day ? '#fffaf0' : '#e9e2d2'; ctx.beginPath(); ctx.arc(cx, cy, r - 1.6, 0, Math.PI * 2); ctx.fill();

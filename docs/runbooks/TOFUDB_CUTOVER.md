@@ -431,6 +431,19 @@ Legacy operator tool (do not use):
    live `system.backup` snapshot; that snapshot can contain running attempts,
    so a mid-Turn switch fails with the settle refusal. Use the maintenance
    window above when any Turn is active.
+7. The live-shape import (2026-11-26) failed at the turns domain with
+   `turn snapshot is invalid`: seven `storage_conversation_turns` rows carry a
+   129-character `presentation_id`
+   (`steer-requeue:injection:user-steer:router-watchdog-review:<sha>:output`).
+   The SQL authority and live native Turn creation accept up to 512 characters
+   (`lib/storage_authority_sql/operations_pkg/_turns_write.py:318`,
+   `packages/tofu-db/src/semantic_executor.rs:2542`), but the native migration
+   restore caps `presentation_id` at 128
+   (`packages/tofu-db/src/turn/migration.rs:108`) and the importer mirrors that
+   cap (`lib/storage_authority_sql/migration/tofudb_migration_import.py:2344`).
+   Widen the migration restore contract to 512 (matching live writes) or
+   repair the seven source rows; never truncate user data silently. Until one
+   of those lands, the live cutover cannot pass the turns domain.
 
 ---
 

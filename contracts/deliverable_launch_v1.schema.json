@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tofu.local/contracts/deliverable_launch_v1.schema.json",
   "title": "Deliverable launch contract v1",
-  "description": "Declared artifact contract for one headless non-coding deliverable run. Owner: lib/production/deliverable_launch.py (load_contract validates exactly these fields; tests/production/test_deliverable_launch.py keeps them aligned). Entry point: scripts/deliverable_run.py. Relative paths resolve against the contract file's folder.",
+  "description": "Declared artifact contract for one headless non-coding deliverable run. Owner: lib/production/deliverable_launch.py (load_contract validates exactly these fields; tests/production/test_deliverable_launch.py keeps them aligned). CLI entry point: scripts/document_pipeline.py run; library entry point: deliverable_launch.launch. Relative paths resolve against the contract file's folder.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "kind", "output_dir"],

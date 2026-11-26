@@ -133,6 +133,20 @@ def test_key_override_rejects_an_unnamespaced_provider(monkeypatch):
     _run(exercise())
 
 
+def test_key_stats_http_surface_uses_the_request_owner(flask_client, monkeypatch):
+    """The mounted v4 route derives the namespace from the request principal."""
+    from lib import key_stats
+    from routes import common
+
+    monkeypatch.setattr(key_stats, 'get_all_stats', _snapshot)
+    monkeypatch.setattr(common, 'request_user_id', lambda: 2)
+    response = flask_client.get('/api/v4/dispatch/key-stats')
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body['key_namespace'] == 'owner:2:'
+    assert set(body['providers']) == {OWNER_TWO}
+
+
 def test_key_override_accepts_the_request_owners_provider(monkeypatch):
     from lib import key_stats
     from routes import common

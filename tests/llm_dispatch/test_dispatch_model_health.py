@@ -263,6 +263,7 @@ def test_route_serves_health_envelope(flask_client, monkeypatch):
     class _StubDispatcher:
         def get_slots_info(self):
             return [{
+                'owner_user_id': 1,
                 'key': 'key_0', 'model': 'wire-x', 'provider_id': 'prov1',
                 'total_requests': 10, 'total_errors': 2, 'consecutive_errors': 3,
                 'inflight': 1, 'available': True,

@@ -7166,6 +7166,43 @@ def test_import_storage_events_round_trip_and_resume(tmp_path):
     assert len(session.storage_events) == 5
 
 
+def test_import_storage_events_decodes_compressed_task_payload(tmp_path):
+    """The SQL authority's private zlib envelope restores as decoded JSON."""
+    from lib.storage_authority_sql.task_event_codec import (
+        COMPRESSED_TASK_EVENT_MAGIC,
+        encode_task_event_payload,
+    )
+
+    source = tmp_path / 'source.db'
+    _seed_source(source)
+    connection = sqlite3.connect(source)
+    connection.execute(
+        'CREATE TABLE storage_events ('
+        'task_id TEXT NOT NULL, sequence INTEGER NOT NULL, event_json BLOB NOT NULL,'
+        'created_at_ms INTEGER NOT NULL, stream_kind TEXT, event_type TEXT, event_kind TEXT,'
+        'owner_user_id INTEGER, project_key TEXT, project_sequence INTEGER,'
+        'PRIMARY KEY (task_id, sequence))')
+    payload = json.dumps({
+        'seq': 0, 'messages': ['large task-event evidence ' * 4096],
+    }).encode('utf-8')
+    encoded = encode_task_event_payload(payload)
+    assert encoded.startswith(COMPRESSED_TASK_EVENT_MAGIC)
+    assert len(encoded) < len(payload)
+    connection.execute(
+        'INSERT INTO storage_events VALUES (?,?,?,?,?,?,?,?,?,?)',
+        ('task-compressed', 0, sqlite3.Binary(encoded), 1000, 'task', 'log', '',
+         1, '', 0))
+    connection.commit()
+    connection.close()
+
+    session = FakeSession()
+    import_sqlite_authority(
+        source, session, tmp_path / 'progress.json', str(uuid4()))
+
+    assert (session.storage_events[('task-compressed', 0)]['payload_json_hex']
+            == payload.hex())
+
+
 def test_import_worker_wake_observation_preserves_nonzero_and_legacy_default(tmp_path):
     source = tmp_path/'wake-source.db'
     _seed_source(source,worker_jobs=_sample_worker_jobs())

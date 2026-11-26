@@ -1079,6 +1079,27 @@ ordinary landing families (every contract change would need rustfmt to land). Sp
 source conflict is held naming it; a held delivery lands when another landing clears it) and
 `tests/project_mod/test_delivery_contract_generated_conflicts.py`.
 
+**Vite serving manifests are conflict-only generated outputs (2026-11-26).** Problem: every
+frontend change rebuilds `static/vite/manifest.json` and `previous-manifest.json`, and a task
+worktree records `../../...node_modules/...` ids because its packages link to the canonical
+installation. Delivery three-way merged those bytes as text, so a held delivery could never
+land while the canonical checkout held its own build. Decision: the Vite manifests and
+assets are a `CONFLICT_GENERATORS` family (`vite`), rebuilt by
+`scripts/gen_vite_conflict_outputs.mjs` from the merged sources in the private merge tree only
+when a conflict is confined to those outputs. They are not an ordinary landing family: every
+frontend landing waiting for Node and a browser canary would re-create the cost the frontend
+refresh already owns after publication. `portableViteManifest` normalizes emitted module ids
+to `node_modules/...`; the canonical `../../../node_modules/...` form remains readable, and
+`tests/frontend/test_frontend_vite_manifest_portability.py` rejects anything deeper or
+absolute before it can enter a delivery. When the merged previous graph is invalid, the
+generator copies the new graph to `previous-manifest.json` instead of deleting it, so the
+output never becomes a modify/delete merge. Alternatives rejected: hand-merging hash lines;
+rebuilding the graph on every landing (waits for a browser build under the merge lock);
+removing `static/vite` from version control (install.sh and `prepare-frontend` still define
+the prebuilt-graph contract, and a deletion conflicts with the canonical checkout's
+uncommitted graph instead of settling the delivery that owns it). Specification:
+the portability test and `tests/vite_asset_manifest.test.cjs`.
+
 Problem: branch-conflict recovery alone left uncommitted generated catalogs on the ordinary
 line-merge path. Compact JSON blocked independent source edits; an unchanged catalog could
 instead land successfully while becoming stale relative to dirty sources. Decision: the same

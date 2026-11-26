@@ -237,6 +237,7 @@ FRONTEND_ESM_TESTS = \
 	tests/frontend/test_frontend_translate_guard.py \
 	tests/frontend/test_frontend_vite_asset_base.py \
 	tests/frontend/test_frontend_vite_domains.py \
+	tests/frontend/test_frontend_vite_manifest_portability.py \
 	tests/agent_core/test_agent_mode_selector.py \
 	tests/meta/test_vite_migration_residuals.py \
 	tests/i18n/test_i18n_pack_emission.py \

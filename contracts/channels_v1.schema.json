@@ -356,7 +356,7 @@
         "updatedAtMs": {"type": "integer", "minimum": 0},
         "externalId": {"type": ["string", "null"]},
         "error": {"type": ["string", "null"],
-                 "description": "The typed refusal code. `invalid_input` is the provider refusing this message; a missing bridge is never reported as this code."},
+                 "description": "The typed refusal code. `invalid_input` is the provider refusing this message; `context_expired` is the provider refusing the chat's stale reply context (the peer must write again, not the owner log in again); a missing bridge is never reported as either code."},
         "errorDetail": {"type": ["string", "null"],
                         "description": "The sender's or platform's own reason text for `error`, for example `iLink sendmessage returned -2: prepare failed`. Null when the sender gave none."},
         "attachments": {"type": "array", "items": {"$ref": "#/$defs/OutboxAttachmentView"},

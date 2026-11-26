@@ -159,7 +159,6 @@ import { createPreferenceActionsController } from '../features/memory/preference
 import { createProjectCoordinationSurface } from '../features/project-coordination-surface';
 import { createGlobalRouterEntry } from '../features/global-router';
 import { createRouterWatchdogEntry } from '../features/router-watchdog';
-import { createRouterOwnerDelegation } from '../features/router-owner-delegation';
 import { createSameTaskReadJoin } from '../features/project-coordination-read-join';
 import { createCoordinatorConversationGroups } from '../features/coordinator-conversation-group';
 
@@ -22285,11 +22284,6 @@ let backgroundConversationActivity = new Map();
     notifyError: notifyRouterError,
     changed: routerIdentityChanged,
   }, { header: watchdogHeaderHost });
-  // "Act for me": the owner's standing delegation to every lead (docs/ROUTER.md R9);
-  // the disclosure shows its coverage and audited uses, with no grant switch.
-  var routerOwnerDelegation = createRouterOwnerDelegation({
-    read: function (signal) { return Api.project.routerOwnerDelegation(signal); },
-  });
   var globalRouter = createGlobalRouterEntry({
     read: function (signal) { return Api.project.globalRouter(signal); },
     ensure: function () { return Api.project.ensureGlobalRouter(); },
@@ -22307,7 +22301,7 @@ let backgroundConversationActivity = new Map();
       cancel: function (id) { return Api.project.cancelRouterInstruction(id); },
     },
   }, { sidebar: routerEntryHost, header: routerHeaderHost,
-    controls: [routerOwnerDelegation.settings, routerWatchdog.settings] });
+    controls: [routerWatchdog.settings] });
   // Other surfaces (the studio's compute-stall dialog) ensure the Watchdog through its
   // owner, so the header and composer steering adopt the binding they open.
   runtimeScope.ensureRouterWatchdogConversation = function () { return routerWatchdog.ensure(); };

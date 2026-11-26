@@ -6,7 +6,7 @@ import { buildProjectContinuityEndpoints } from './project-continuity';
 import type { CoordinatorProgressHistoryGroup, CoordinatorProgressHistoryPage, LeadDeliverablePage } from '../project-coordination.generated';
 
 import type { CoordinatorConversationPage, CoordinatorReportState, CoordinatorReportReadRequest, CoordinationBinding, CoordinatorProgressState, ProjectMessagePage } from '../project-coordination.generated';
-import type { RouterInstruction, RouterInstructionPage, RouterOwnerDelegationState, RouterProjectsPage,
+import type { RouterInstruction, RouterInstructionPage, RouterProjectsPage,
   RouterState, RouterWatchdogState } from '../router.generated';
 
 import type { ProjectDispatchRequest, ProjectDispatchRetry, ProjectDispatchRevoke,
@@ -174,14 +174,6 @@ export function createProjectEndpoints(ports: EndpointPorts) {
     routerProjects: (cursor?: string, signal?: AbortSignal) =>
       get<RouterProjectsPage>('/api/v4/router/projects',
         { query: cursor ? { cursor } : {}, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
-    // The owner's delegation to the main coordinator (docs/ROUTER.md R9): only the
-    // owner's own browser session grants it; any owner request revokes it.
-    routerOwnerDelegation: (signal?: AbortSignal) =>
-      get<RouterOwnerDelegationState>('/api/v4/router/owner-delegation',
-        { signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
-    setRouterOwnerDelegation: (granted: boolean) =>
-      post<RouterOwnerDelegationState>('/api/v4/router/owner-delegation', { granted },
-        { headers: { 'Idempotency-Key': ports.newIdempotencyKey() }, onError: 'throw' }),
     // The office facts snapshot (docs/PROJECT_COORDINATION.md "Office team facts"): its
     // streamId and seq order the office.fact push frames that follow it. No client deadline: a
     // cold baseline answers when the server's single-flight first pass ends (13-20 s on

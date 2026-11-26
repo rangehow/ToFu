@@ -1,314 +1,314 @@
 {
-  "../../../node_modules/@codemirror/autocomplete/dist/index.js": {
+  "../../../../../../node_modules/@codemirror/autocomplete/dist/index.js": {
     "file": "assets/index-VStVOoX8.js",
     "name": "index",
-    "src": "../../../node_modules/@codemirror/autocomplete/dist/index.js",
+    "src": "../../../../../../node_modules/@codemirror/autocomplete/dist/index.js",
     "isDynamicEntry": true,
     "imports": [
-      "../../../node_modules/@codemirror/state/dist/index.js",
+      "../../../../../../node_modules/@codemirror/state/dist/index.js",
       "_index-D0E_tUjN.js",
       "_index-DwFhY3XE.js"
     ]
   },
-  "../../../node_modules/@codemirror/commands/dist/index.js": {
+  "../../../../../../node_modules/@codemirror/commands/dist/index.js": {
     "file": "assets/index-Bu3jtoI7.js",
     "name": "index",
-    "src": "../../../node_modules/@codemirror/commands/dist/index.js",
+    "src": "../../../../../../node_modules/@codemirror/commands/dist/index.js",
     "isDynamicEntry": true,
     "imports": [
-      "../../../node_modules/@codemirror/state/dist/index.js",
+      "../../../../../../node_modules/@codemirror/state/dist/index.js",
       "_index-D0E_tUjN.js",
       "_index-DwFhY3XE.js"
     ]
   },
-  "../../../node_modules/@codemirror/legacy-modes/mode/stex.js": {
+  "../../../../../../node_modules/@codemirror/legacy-modes/mode/stex.js": {
     "file": "assets/stex-C3f8Ysf7.js",
     "name": "stex",
-    "src": "../../../node_modules/@codemirror/legacy-modes/mode/stex.js",
+    "src": "../../../../../../node_modules/@codemirror/legacy-modes/mode/stex.js",
     "isDynamicEntry": true
   },
-  "../../../node_modules/@codemirror/search/dist/index.js": {
+  "../../../../../../node_modules/@codemirror/search/dist/index.js": {
     "file": "assets/index-B7NegqaM.js",
     "name": "index",
-    "src": "../../../node_modules/@codemirror/search/dist/index.js",
+    "src": "../../../../../../node_modules/@codemirror/search/dist/index.js",
     "isDynamicEntry": true,
     "imports": [
       "_index-D0E_tUjN.js",
-      "../../../node_modules/@codemirror/state/dist/index.js"
+      "../../../../../../node_modules/@codemirror/state/dist/index.js"
     ]
   },
-  "../../../node_modules/@codemirror/state/dist/index.js": {
+  "../../../../../../node_modules/@codemirror/state/dist/index.js": {
     "file": "assets/index-CnpNcRwM.js",
     "name": "index",
-    "src": "../../../node_modules/@codemirror/state/dist/index.js",
+    "src": "../../../../../../node_modules/@codemirror/state/dist/index.js",
     "isDynamicEntry": true
   },
-  "../../../node_modules/html2canvas/dist/html2canvas.esm.js": {
+  "../../../../../../node_modules/html2canvas/dist/html2canvas.esm.js": {
     "file": "assets/html2canvas.esm-DXEQVQnt.js",
     "name": "html2canvas.esm",
-    "src": "../../../node_modules/html2canvas/dist/html2canvas.esm.js",
+    "src": "../../../../../../node_modules/html2canvas/dist/html2canvas.esm.js",
     "isDynamicEntry": true
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_AMS-Regular.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_AMS-Regular.ttf": {
     "file": "assets/KaTeX_AMS-Regular-DRggAlZN.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_AMS-Regular.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_AMS-Regular.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_AMS-Regular.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_AMS-Regular.woff": {
     "file": "assets/KaTeX_AMS-Regular-DMm9YOAa.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_AMS-Regular.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_AMS-Regular.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_AMS-Regular.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_AMS-Regular.woff2": {
     "file": "assets/KaTeX_AMS-Regular-BQhdFMY1.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_AMS-Regular.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_AMS-Regular.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Bold.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Bold.ttf": {
     "file": "assets/KaTeX_Caligraphic-Bold-ATXxdsX0.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Bold.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Bold.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Bold.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Bold.woff": {
     "file": "assets/KaTeX_Caligraphic-Bold-BEiXGLvX.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Bold.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Bold.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Bold.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Bold.woff2": {
     "file": "assets/KaTeX_Caligraphic-Bold-Dq_IR9rO.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Bold.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Bold.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Regular.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Regular.ttf": {
     "file": "assets/KaTeX_Caligraphic-Regular-wX97UBjC.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Regular.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Regular.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Regular.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Regular.woff": {
     "file": "assets/KaTeX_Caligraphic-Regular-CTRA-rTL.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Regular.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Regular.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Regular.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Regular.woff2": {
     "file": "assets/KaTeX_Caligraphic-Regular-Di6jR-x-.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Regular.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Caligraphic-Regular.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Bold.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Bold.ttf": {
     "file": "assets/KaTeX_Fraktur-Bold-BdnERNNW.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Bold.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Bold.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Bold.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Bold.woff": {
     "file": "assets/KaTeX_Fraktur-Bold-BsDP51OF.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Bold.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Bold.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Bold.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Bold.woff2": {
     "file": "assets/KaTeX_Fraktur-Bold-CL6g_b3V.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Bold.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Bold.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Regular.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Regular.ttf": {
     "file": "assets/KaTeX_Fraktur-Regular-CB_wures.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Regular.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Regular.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Regular.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Regular.woff": {
     "file": "assets/KaTeX_Fraktur-Regular-Dxdc4cR9.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Regular.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Regular.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Regular.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Regular.woff2": {
     "file": "assets/KaTeX_Fraktur-Regular-CTYiF6lA.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Regular.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Fraktur-Regular.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Main-Bold.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Bold.ttf": {
     "file": "assets/KaTeX_Main-Bold-waoOVXN0.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Main-Bold.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Bold.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Main-Bold.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Bold.woff": {
     "file": "assets/KaTeX_Main-Bold-Jm3AIy58.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Main-Bold.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Bold.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Main-Bold.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Bold.woff2": {
     "file": "assets/KaTeX_Main-Bold-Cx986IdX.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Main-Bold.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Bold.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Main-BoldItalic.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-BoldItalic.ttf": {
     "file": "assets/KaTeX_Main-BoldItalic-DzxPMmG6.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Main-BoldItalic.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-BoldItalic.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Main-BoldItalic.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-BoldItalic.woff": {
     "file": "assets/KaTeX_Main-BoldItalic-SpSLRI95.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Main-BoldItalic.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-BoldItalic.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Main-BoldItalic.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-BoldItalic.woff2": {
     "file": "assets/KaTeX_Main-BoldItalic-DxDJ3AOS.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Main-BoldItalic.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-BoldItalic.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Main-Italic.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Italic.ttf": {
     "file": "assets/KaTeX_Main-Italic-3WenGoN9.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Main-Italic.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Italic.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Main-Italic.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Italic.woff": {
     "file": "assets/KaTeX_Main-Italic-BMLOBm91.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Main-Italic.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Italic.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Main-Italic.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Italic.woff2": {
     "file": "assets/KaTeX_Main-Italic-NWA7e6Wa.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Main-Italic.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Italic.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Main-Regular.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Regular.ttf": {
     "file": "assets/KaTeX_Main-Regular-ypZvNtVU.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Main-Regular.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Regular.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Main-Regular.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Regular.woff": {
     "file": "assets/KaTeX_Main-Regular-Dr94JaBh.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Main-Regular.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Regular.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Main-Regular.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Regular.woff2": {
     "file": "assets/KaTeX_Main-Regular-B22Nviop.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Main-Regular.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Main-Regular.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Math-BoldItalic.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Math-BoldItalic.ttf": {
     "file": "assets/KaTeX_Math-BoldItalic-B3XSjfu4.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Math-BoldItalic.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Math-BoldItalic.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Math-BoldItalic.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Math-BoldItalic.woff": {
     "file": "assets/KaTeX_Math-BoldItalic-iY-2wyZ7.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Math-BoldItalic.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Math-BoldItalic.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Math-BoldItalic.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Math-BoldItalic.woff2": {
     "file": "assets/KaTeX_Math-BoldItalic-CZnvNsCZ.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Math-BoldItalic.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Math-BoldItalic.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Math-Italic.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Math-Italic.ttf": {
     "file": "assets/KaTeX_Math-Italic-flOr_0UB.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Math-Italic.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Math-Italic.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Math-Italic.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Math-Italic.woff": {
     "file": "assets/KaTeX_Math-Italic-DA0__PXp.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Math-Italic.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Math-Italic.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Math-Italic.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Math-Italic.woff2": {
     "file": "assets/KaTeX_Math-Italic-t53AETM-.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Math-Italic.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Math-Italic.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Bold.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Bold.ttf": {
     "file": "assets/KaTeX_SansSerif-Bold-CFMepnvq.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Bold.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Bold.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Bold.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Bold.woff": {
     "file": "assets/KaTeX_SansSerif-Bold-DbIhKOiC.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Bold.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Bold.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Bold.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Bold.woff2": {
     "file": "assets/KaTeX_SansSerif-Bold-D1sUS0GD.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Bold.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Bold.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Italic.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Italic.ttf": {
     "file": "assets/KaTeX_SansSerif-Italic-YYjJ1zSn.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Italic.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Italic.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Italic.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Italic.woff": {
     "file": "assets/KaTeX_SansSerif-Italic-DN2j7dab.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Italic.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Italic.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Italic.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Italic.woff2": {
     "file": "assets/KaTeX_SansSerif-Italic-C3H0VqGB.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Italic.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Italic.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Regular.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Regular.ttf": {
     "file": "assets/KaTeX_SansSerif-Regular-BNo7hRIc.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Regular.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Regular.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Regular.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Regular.woff": {
     "file": "assets/KaTeX_SansSerif-Regular-CS6fqUqJ.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Regular.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Regular.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Regular.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Regular.woff2": {
     "file": "assets/KaTeX_SansSerif-Regular-DDBCnlJ7.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Regular.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_SansSerif-Regular.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Script-Regular.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Script-Regular.ttf": {
     "file": "assets/KaTeX_Script-Regular-C5JkGWo-.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Script-Regular.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Script-Regular.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Script-Regular.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Script-Regular.woff": {
     "file": "assets/KaTeX_Script-Regular-D5yQViql.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Script-Regular.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Script-Regular.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Script-Regular.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Script-Regular.woff2": {
     "file": "assets/KaTeX_Script-Regular-D3wIWfF6.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Script-Regular.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Script-Regular.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Size1-Regular.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size1-Regular.ttf": {
     "file": "assets/KaTeX_Size1-Regular-Dbsnue_I.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Size1-Regular.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size1-Regular.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Size1-Regular.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size1-Regular.woff": {
     "file": "assets/KaTeX_Size1-Regular-C195tn64.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Size1-Regular.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size1-Regular.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Size1-Regular.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size1-Regular.woff2": {
     "file": "assets/KaTeX_Size1-Regular-mCD8mA8B.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Size1-Regular.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size1-Regular.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Size2-Regular.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size2-Regular.ttf": {
     "file": "assets/KaTeX_Size2-Regular-B7gKUWhC.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Size2-Regular.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size2-Regular.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Size2-Regular.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size2-Regular.woff": {
     "file": "assets/KaTeX_Size2-Regular-oD1tc_U0.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Size2-Regular.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size2-Regular.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Size2-Regular.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size2-Regular.woff2": {
     "file": "assets/KaTeX_Size2-Regular-Dy4dx90m.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Size2-Regular.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size2-Regular.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Size3-Regular.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size3-Regular.ttf": {
     "file": "assets/KaTeX_Size3-Regular-DgpXs0kz.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Size3-Regular.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size3-Regular.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Size3-Regular.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size3-Regular.woff": {
     "file": "assets/KaTeX_Size3-Regular-CTq5MqoE.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Size3-Regular.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size3-Regular.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Size4-Regular.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size4-Regular.ttf": {
     "file": "assets/KaTeX_Size4-Regular-DWFBv043.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Size4-Regular.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size4-Regular.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Size4-Regular.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size4-Regular.woff": {
     "file": "assets/KaTeX_Size4-Regular-BF-4gkZK.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Size4-Regular.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size4-Regular.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Size4-Regular.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size4-Regular.woff2": {
     "file": "assets/KaTeX_Size4-Regular-Dl5lxZxV.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Size4-Regular.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Size4-Regular.woff2"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Typewriter-Regular.ttf": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Typewriter-Regular.ttf": {
     "file": "assets/KaTeX_Typewriter-Regular-D3Ib7_Hf.ttf",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Typewriter-Regular.ttf"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Typewriter-Regular.ttf"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Typewriter-Regular.woff": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Typewriter-Regular.woff": {
     "file": "assets/KaTeX_Typewriter-Regular-C0xS9mPB.woff",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Typewriter-Regular.woff"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Typewriter-Regular.woff"
   },
-  "../../../node_modules/katex/dist/fonts/KaTeX_Typewriter-Regular.woff2": {
+  "../../../../../../node_modules/katex/dist/fonts/KaTeX_Typewriter-Regular.woff2": {
     "file": "assets/KaTeX_Typewriter-Regular-CO6r4hn1.woff2",
-    "src": "../../../node_modules/katex/dist/fonts/KaTeX_Typewriter-Regular.woff2"
+    "src": "../../../../../../node_modules/katex/dist/fonts/KaTeX_Typewriter-Regular.woff2"
   },
-  "../../../node_modules/katex/dist/katex.min.css": {
+  "../../../../../../node_modules/katex/dist/katex.min.css": {
     "file": "assets/katex-DDY15Z93.css",
-    "src": "../../../node_modules/katex/dist/katex.min.css"
+    "src": "../../../../../../node_modules/katex/dist/katex.min.css"
   },
-  "../../../node_modules/katex/dist/katex.mjs": {
+  "../../../../../../node_modules/katex/dist/katex.mjs": {
     "file": "assets/katex-DLSO0Xi6.js",
     "name": "katex",
-    "src": "../../../node_modules/katex/dist/katex.mjs",
+    "src": "../../../../../../node_modules/katex/dist/katex.mjs",
     "isDynamicEntry": true
   },
-  "../../../node_modules/pdfjs-dist/legacy/build/pdf.mjs": {
+  "../../../../../../node_modules/pdfjs-dist/legacy/build/pdf.mjs": {
     "file": "assets/pdf-z6sF223D.js",
     "name": "pdf",
-    "src": "../../../node_modules/pdfjs-dist/legacy/build/pdf.mjs",
+    "src": "../../../../../../node_modules/pdfjs-dist/legacy/build/pdf.mjs",
     "isDynamicEntry": true
   },
-  "../../../node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs": {
+  "../../../../../../node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs": {
     "file": "assets/pdf.worker.min-rsCePomN.mjs",
-    "src": "../../../node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs"
+    "src": "../../../../../../node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs"
   },
-  "../../../node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs?url": {
+  "../../../../../../node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs?url": {
     "file": "assets/pdf.worker.min-7WEkucD6.js",
     "name": "pdf.worker.min",
-    "src": "../../../node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs?url",
+    "src": "../../../../../../node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs?url",
     "isDynamicEntry": true,
     "assets": [
       "assets/pdf.worker.min-rsCePomN.mjs"
@@ -318,15 +318,15 @@
     "file": "assets/action-registry-BG2lWHJ2.js",
     "name": "action-registry"
   },
-  "_application-DSzE-Pzt.js": {
-    "file": "assets/application-DSzE-Pzt.js",
+  "_application-DfIM4d4B.js": {
+    "file": "assets/application-DfIM4d4B.js",
     "name": "application",
     "isDynamicEntry": true,
     "imports": [
       "frontend/src/main.ts",
-      "_transport-CIrfFgnv.js",
-      "_index-Bc9yozqS.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_index-Bwl4DMxe.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "dynamicImports": [
@@ -337,18 +337,18 @@
       "frontend/src/features/turn-review/dialog.ts",
       "frontend/src/features/working-facts/dialog.ts",
       "frontend/src/hljs-lazy-langs.ts",
-      "../../../node_modules/katex/dist/katex.mjs",
-      "../../../node_modules/html2canvas/dist/html2canvas.esm.js",
+      "../../../../../../node_modules/katex/dist/katex.mjs",
+      "../../../../../../node_modules/html2canvas/dist/html2canvas.esm.js",
       "frontend/src/features/project-coordination.ts",
       "frontend/src/features/coordinator-task-history.ts",
       "frontend/src/conversation/ui/folder-settings.ts",
       "frontend/src/core/conversation-metadata-cache.ts",
-      "_task-request-D1Vs3yVh.js",
+      "_task-request-BwSdpi83.js",
       "frontend/src/features/world.ts",
-      "_settings-CXPdThwb.js",
+      "_settings-9ryGL4hV.js",
       "frontend/src/features/memory.ts",
       "frontend/src/features/skills.ts",
-      "_paper-MGKNn4i2.js",
+      "_paper-S5KR_gra.js",
       "frontend/src/features/paper-preview.ts",
       "frontend/src/features/image.ts",
       "frontend/src/features/project-brain.ts",
@@ -376,36 +376,36 @@
     "file": "assets/application-KBaUs7E2.css",
     "src": "_application-KBaUs7E2.css"
   },
-  "_dom-CwKA1Nmo.js": {
-    "file": "assets/dom-CwKA1Nmo.js",
+  "_dom-yihQ6x-H.js": {
+    "file": "assets/dom-yihQ6x-H.js",
     "name": "dom",
     "imports": [
-      "_index-Bc9yozqS.js",
-      "_model-BSOl1KgB.js"
+      "_index-Bwl4DMxe.js",
+      "_model-Dd4kFiNG.js"
     ]
   },
-  "_drawer-I3PWzzUR.js": {
-    "file": "assets/drawer-I3PWzzUR.js",
+  "_drawer-DBXKpd8p.js": {
+    "file": "assets/drawer-DBXKpd8p.js",
     "name": "drawer",
     "imports": [
-      "_application-DSzE-Pzt.js"
+      "_application-DfIM4d4B.js"
     ]
   },
   "_fonts-DCADp7Ph.css": {
     "file": "assets/fonts-DCADp7Ph.css",
     "src": "_fonts-DCADp7Ph.css"
   },
-  "_index-Bc9yozqS.js": {
-    "file": "assets/index-Bc9yozqS.js",
+  "_index-Bwl4DMxe.js": {
+    "file": "assets/index-Bwl4DMxe.js",
     "name": "index",
     "assets": [
-      "assets/zh.generated-5PbfQpbN.json",
-      "assets/en.generated-CS3t3ZKd.json",
-      "assets/ja.generated-lLFJNY74.json",
-      "assets/ko.generated-KfYbjms2.json",
-      "assets/fr.generated-CnhF-6d7.json",
-      "assets/de.generated-BV2zUF_W.json",
-      "assets/ru.generated-DlGc4bYm.json"
+      "assets/zh.generated-LG-vNMhM.json",
+      "assets/en.generated-1TLHqjIF.json",
+      "assets/ja.generated-DMoDWnT8.json",
+      "assets/ko.generated-BWfyC3am.json",
+      "assets/fr.generated-ozO7lX0_.json",
+      "assets/de.generated-TYbGmumQ.json",
+      "assets/ru.generated-BZUCtJyb.json"
     ]
   },
   "_index-D0E_tUjN.js": {
@@ -413,7 +413,7 @@
     "name": "index",
     "isDynamicEntry": true,
     "imports": [
-      "../../../node_modules/@codemirror/state/dist/index.js"
+      "../../../../../../node_modules/@codemirror/state/dist/index.js"
     ]
   },
   "_index-DwFhY3XE.js": {
@@ -421,44 +421,44 @@
     "name": "index",
     "isDynamicEntry": true,
     "imports": [
-      "../../../node_modules/@codemirror/state/dist/index.js",
+      "../../../../../../node_modules/@codemirror/state/dist/index.js",
       "_index-D0E_tUjN.js"
     ]
   },
-  "_marked.esm-C-4ZzW0P.js": {
-    "file": "assets/marked.esm-C-4ZzW0P.js",
+  "_marked.esm-C6b9RCoO.js": {
+    "file": "assets/marked.esm-C6b9RCoO.js",
     "name": "marked.esm",
     "imports": [
-      "_transport-CIrfFgnv.js"
-    ]
-  },
-  "_model-BSOl1KgB.js": {
-    "file": "assets/model-BSOl1KgB.js",
-    "name": "model",
-    "imports": [
-      "_transport-CIrfFgnv.js"
+      "_transport-CPEQqSHl.js"
     ]
   },
   "_model-Ba9BtY-C.js": {
     "file": "assets/model-Ba9BtY-C.js",
     "name": "model"
   },
-  "_package-installer-BAdBFHx-.js": {
-    "file": "assets/package-installer-BAdBFHx-.js",
-    "name": "package-installer",
+  "_model-Dd4kFiNG.js": {
+    "file": "assets/model-Dd4kFiNG.js",
+    "name": "model",
     "imports": [
-      "_application-DSzE-Pzt.js"
+      "_transport-CPEQqSHl.js"
     ]
   },
-  "_paper-MGKNn4i2.js": {
-    "file": "assets/paper-MGKNn4i2.js",
+  "_package-installer-DN2BD6hQ.js": {
+    "file": "assets/package-installer-DN2BD6hQ.js",
+    "name": "package-installer",
+    "imports": [
+      "_application-DfIM4d4B.js"
+    ]
+  },
+  "_paper-S5KR_gra.js": {
+    "file": "assets/paper-S5KR_gra.js",
     "name": "paper",
     "isDynamicEntry": true,
     "imports": [
       "frontend/src/main.ts",
-      "_runtime-bridge-COlYjPLR.js",
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js"
+      "_runtime-bridge-E7zWW6oS.js",
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js"
     ],
     "dynamicImports": [
       "frontend/src/features/paper/panel-owners.ts"
@@ -468,105 +468,105 @@
     "file": "assets/pdf-reader-0jENnGDv.css",
     "src": "_pdf-reader-0jENnGDv.css"
   },
-  "_pdf-reader-Cb1ddCvT.js": {
-    "file": "assets/pdf-reader-Cb1ddCvT.js",
+  "_pdf-reader-BWa0gST_.js": {
+    "file": "assets/pdf-reader-BWa0gST_.js",
     "name": "pdf-reader",
     "imports": [
-      "_application-DSzE-Pzt.js",
+      "_application-DfIM4d4B.js",
       "frontend/src/main.ts"
     ],
     "dynamicImports": [
-      "../../../node_modules/pdfjs-dist/legacy/build/pdf.mjs",
-      "../../../node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs?url"
+      "../../../../../../node_modules/pdfjs-dist/legacy/build/pdf.mjs",
+      "../../../../../../node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs?url"
     ],
     "css": [
       "assets/pdf-reader-0jENnGDv.css"
     ]
   },
-  "_runtime-bridge-COlYjPLR.js": {
-    "file": "assets/runtime-bridge-COlYjPLR.js",
+  "_runtime-bridge-E7zWW6oS.js": {
+    "file": "assets/runtime-bridge-E7zWW6oS.js",
     "name": "runtime-bridge",
     "imports": [
-      "_application-DSzE-Pzt.js"
+      "_application-DfIM4d4B.js"
     ]
   },
-  "_settings-CXPdThwb.js": {
-    "file": "assets/settings-CXPdThwb.js",
+  "_settings-9ryGL4hV.js": {
+    "file": "assets/settings-9ryGL4hV.js",
     "name": "settings",
     "isDynamicEntry": true,
     "imports": [
       "frontend/src/main.ts",
-      "_runtime-bridge-COlYjPLR.js",
-      "_application-DSzE-Pzt.js",
-      "_transport-CIrfFgnv.js",
-      "_index-Bc9yozqS.js",
+      "_runtime-bridge-E7zWW6oS.js",
+      "_application-DfIM4d4B.js",
+      "_transport-CPEQqSHl.js",
+      "_index-Bwl4DMxe.js",
       "_action-registry-BG2lWHJ2.js",
-      "_model-BSOl1KgB.js",
-      "_dom-CwKA1Nmo.js"
+      "_model-Dd4kFiNG.js",
+      "_dom-yihQ6x-H.js"
     ],
     "dynamicImports": [
       "frontend/src/runtime/knowledge-presenters.generated.js",
       "frontend/src/features/model-catalog/panel.ts"
     ],
     "css": [
-      "assets/settings-DT09fH9l.css"
+      "assets/settings-teMBMqgO.css"
     ]
   },
-  "_settings-DT09fH9l.css": {
-    "file": "assets/settings-DT09fH9l.css",
-    "src": "_settings-DT09fH9l.css"
+  "_settings-teMBMqgO.css": {
+    "file": "assets/settings-teMBMqgO.css",
+    "src": "_settings-teMBMqgO.css"
   },
-  "_shell-BfGyg0d1.js": {
-    "file": "assets/shell-BfGyg0d1.js",
+  "_shell-hZ8D-odF.js": {
+    "file": "assets/shell-hZ8D-odF.js",
     "name": "shell",
     "imports": [
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js",
-      "_model-BSOl1KgB.js"
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js",
+      "_model-Dd4kFiNG.js"
     ]
   },
-  "_task-request-D1Vs3yVh.js": {
-    "file": "assets/task-request-D1Vs3yVh.js",
+  "_task-request-BwSdpi83.js": {
+    "file": "assets/task-request-BwSdpi83.js",
     "name": "task-request",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js"
+      "_application-DfIM4d4B.js"
     ]
   },
-  "_transport-CIrfFgnv.js": {
-    "file": "assets/transport-CIrfFgnv.js",
+  "_transport-CPEQqSHl.js": {
+    "file": "assets/transport-CPEQqSHl.js",
     "name": "transport"
   },
-  "_workspace-rail-6aN8_gxT.js": {
-    "file": "assets/workspace-rail-6aN8_gxT.js",
+  "_workspace-rail-j6JGhdj8.js": {
+    "file": "assets/workspace-rail-j6JGhdj8.js",
     "name": "workspace-rail",
     "imports": [
-      "_application-DSzE-Pzt.js"
+      "_application-DfIM4d4B.js"
     ]
   },
   "frontend/src/admin.ts": {
-    "file": "assets/admin-B8YVPrFn.js",
+    "file": "assets/admin-ChPtEEwO.js",
     "name": "admin",
     "src": "frontend/src/admin.ts",
     "isEntry": true,
     "imports": [
       "_action-registry-BG2lWHJ2.js",
-      "_transport-CIrfFgnv.js",
-      "_index-Bc9yozqS.js"
+      "_transport-CPEQqSHl.js",
+      "_index-Bwl4DMxe.js"
     ]
   },
   "frontend/src/conversation/ui/folder-settings.ts": {
-    "file": "assets/folder-settings-kFR1NftN.js",
+    "file": "assets/folder-settings-C783_DWW.js",
     "name": "folder-settings",
     "src": "frontend/src/conversation/ui/folder-settings.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
-      "_workspace-rail-6aN8_gxT.js",
+      "_application-DfIM4d4B.js",
+      "_workspace-rail-j6JGhdj8.js",
       "frontend/src/main.ts",
-      "_index-Bc9yozqS.js",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_index-Bwl4DMxe.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -607,16 +607,16 @@
     ]
   },
   "frontend/src/features/background.ts": {
-    "file": "assets/background-D-jdZPL3.js",
+    "file": "assets/background-CY_CSL4s.js",
     "name": "background",
     "src": "frontend/src/features/background.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_index-Bc9yozqS.js",
-      "_transport-CIrfFgnv.js",
-      "_application-DSzE-Pzt.js",
+      "_index-Bwl4DMxe.js",
+      "_transport-CPEQqSHl.js",
+      "_application-DfIM4d4B.js",
       "frontend/src/main.ts",
-      "_marked.esm-C-4ZzW0P.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -642,17 +642,17 @@
     ]
   },
   "frontend/src/features/browser-extension.ts": {
-    "file": "assets/browser-extension-CngIUYlC.js",
+    "file": "assets/browser-extension-DVpn5Ts5.js",
     "name": "browser-extension",
     "src": "frontend/src/features/browser-extension.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js",
-      "_runtime-bridge-COlYjPLR.js",
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js",
+      "_runtime-bridge-E7zWW6oS.js",
       "frontend/src/main.ts",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -679,17 +679,17 @@
     ]
   },
   "frontend/src/features/compaction-viewer.ts": {
-    "file": "assets/compaction-viewer-DGTL2CUS.js",
+    "file": "assets/compaction-viewer-Bp42E20R.js",
     "name": "compaction-viewer",
     "src": "frontend/src/features/compaction-viewer.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js",
-      "_runtime-bridge-COlYjPLR.js",
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js",
+      "_runtime-bridge-E7zWW6oS.js",
       "frontend/src/main.ts",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -715,17 +715,17 @@
     ]
   },
   "frontend/src/features/coordinator-progress.ts": {
-    "file": "assets/coordinator-progress-Dyr-hRbI.js",
+    "file": "assets/coordinator-progress-5ul1ZW9j.js",
     "name": "coordinator-progress",
     "src": "frontend/src/features/coordinator-progress.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js",
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js",
       "_model-Ba9BtY-C.js",
       "frontend/src/main.ts",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -751,17 +751,17 @@
     ]
   },
   "frontend/src/features/coordinator-task-deliverables.ts": {
-    "file": "assets/coordinator-task-deliverables-C_HMh5xn.js",
+    "file": "assets/coordinator-task-deliverables-B7UCylip.js",
     "name": "coordinator-task-deliverables",
     "src": "frontend/src/features/coordinator-task-deliverables.ts",
     "isDynamicEntry": true,
     "imports": [
       "frontend/src/main.ts",
-      "_index-Bc9yozqS.js",
-      "_application-DSzE-Pzt.js",
-      "_transport-CIrfFgnv.js",
+      "_index-Bwl4DMxe.js",
+      "_application-DfIM4d4B.js",
+      "_transport-CPEQqSHl.js",
       "_model-Ba9BtY-C.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "dynamicImports": [
@@ -791,18 +791,18 @@
     ]
   },
   "frontend/src/features/coordinator-task-history.ts": {
-    "file": "assets/coordinator-task-history-DeOi6krc.js",
+    "file": "assets/coordinator-task-history-DoR35I-3.js",
     "name": "coordinator-task-history",
     "src": "frontend/src/features/coordinator-task-history.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
-      "_drawer-I3PWzzUR.js",
-      "_index-Bc9yozqS.js",
+      "_application-DfIM4d4B.js",
+      "_drawer-DBXKpd8p.js",
+      "_index-Bwl4DMxe.js",
       "frontend/src/features/coordinator-progress.ts",
       "frontend/src/main.ts",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js",
       "_model-Ba9BtY-C.js"
     ],
@@ -830,18 +830,18 @@
     ]
   },
   "frontend/src/features/devices-pill.ts": {
-    "file": "assets/devices-pill-CvjPqtjG.js",
+    "file": "assets/devices-pill-0_wOBgFb.js",
     "name": "devices-pill",
     "src": "frontend/src/features/devices-pill.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_index-Bc9yozqS.js",
-      "_model-BSOl1KgB.js",
-      "_shell-BfGyg0d1.js",
-      "_transport-CIrfFgnv.js",
-      "_application-DSzE-Pzt.js",
+      "_index-Bwl4DMxe.js",
+      "_model-Dd4kFiNG.js",
+      "_shell-hZ8D-odF.js",
+      "_transport-CPEQqSHl.js",
+      "_application-DfIM4d4B.js",
       "frontend/src/main.ts",
-      "_marked.esm-C-4ZzW0P.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -867,26 +867,26 @@
     ]
   },
   "frontend/src/features/devices.ts": {
-    "file": "assets/devices-2qorVCwn.js",
+    "file": "assets/devices-CFlZU9Z9.js",
     "name": "devices",
     "src": "frontend/src/features/devices.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
-      "_runtime-bridge-COlYjPLR.js",
-      "_index-Bc9yozqS.js",
-      "_dom-CwKA1Nmo.js",
-      "_model-BSOl1KgB.js",
+      "_application-DfIM4d4B.js",
+      "_runtime-bridge-E7zWW6oS.js",
+      "_index-Bwl4DMxe.js",
+      "_dom-yihQ6x-H.js",
+      "_model-Dd4kFiNG.js",
       "frontend/src/features/devices/relay.ts",
-      "_drawer-I3PWzzUR.js",
-      "_shell-BfGyg0d1.js",
+      "_drawer-DBXKpd8p.js",
+      "_shell-hZ8D-odF.js",
       "frontend/src/main.ts",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
-      "assets/devices-qGbgK8L-.css",
+      "assets/devices-Dc3Nmjos.css",
       "assets/fonts-DCADp7Ph.css"
     ],
     "assets": [
@@ -909,27 +909,27 @@
     ]
   },
   "frontend/src/features/devices/relay.ts": {
-    "file": "assets/relay-DzkRYgg9.js",
+    "file": "assets/relay-DIl35ric.js",
     "name": "relay",
     "src": "frontend/src/features/devices/relay.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_transport-CIrfFgnv.js",
-      "_index-Bc9yozqS.js"
+      "_transport-CPEQqSHl.js",
+      "_index-Bwl4DMxe.js"
     ]
   },
   "frontend/src/features/diagnostics-presenters.ts": {
-    "file": "assets/diagnostics-presenters-BOi9GPQM.js",
+    "file": "assets/diagnostics-presenters-CCtfnKqM.js",
     "name": "diagnostics-presenters",
     "src": "frontend/src/features/diagnostics-presenters.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js",
-      "_runtime-bridge-COlYjPLR.js",
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js",
+      "_runtime-bridge-E7zWW6oS.js",
       "frontend/src/main.ts",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -956,16 +956,16 @@
     ]
   },
   "frontend/src/features/diagnostics.ts": {
-    "file": "assets/diagnostics-Cb27NNVc.js",
+    "file": "assets/diagnostics-B7O04T0K.js",
     "name": "diagnostics",
     "src": "frontend/src/features/diagnostics.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
+      "_application-DfIM4d4B.js",
       "frontend/src/main.ts",
-      "_index-Bc9yozqS.js",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_index-Bwl4DMxe.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -991,17 +991,17 @@
     ]
   },
   "frontend/src/features/image.ts": {
-    "file": "assets/image-zVBoOv0D.js",
+    "file": "assets/image-CV7ol_3o.js",
     "name": "image",
     "src": "frontend/src/features/image.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
-      "_runtime-bridge-COlYjPLR.js",
+      "_application-DfIM4d4B.js",
+      "_runtime-bridge-E7zWW6oS.js",
       "frontend/src/main.ts",
-      "_index-Bc9yozqS.js",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_index-Bwl4DMxe.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -1027,17 +1027,17 @@
     ]
   },
   "frontend/src/features/infrastructure.ts": {
-    "file": "assets/infrastructure-B3tZYNyD.js",
+    "file": "assets/infrastructure-Bjpq0puh.js",
     "name": "infrastructure",
     "src": "frontend/src/features/infrastructure.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_runtime-bridge-COlYjPLR.js",
-      "_application-DSzE-Pzt.js",
+      "_runtime-bridge-E7zWW6oS.js",
+      "_application-DfIM4d4B.js",
       "frontend/src/main.ts",
-      "_index-Bc9yozqS.js",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_index-Bwl4DMxe.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -1063,17 +1063,17 @@
     ]
   },
   "frontend/src/features/lead-deliverables/open.ts": {
-    "file": "assets/open-8buwuRGK.js",
+    "file": "assets/open-BJQezXwd.js",
     "name": "open",
     "src": "frontend/src/features/lead-deliverables/open.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_index-Bc9yozqS.js",
-      "_application-DSzE-Pzt.js",
+      "_index-Bwl4DMxe.js",
+      "_application-DfIM4d4B.js",
       "_model-Ba9BtY-C.js",
       "frontend/src/main.ts",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -1099,18 +1099,18 @@
     ]
   },
   "frontend/src/features/memory.ts": {
-    "file": "assets/memory-D93yXTE2.js",
+    "file": "assets/memory-DBnrnhPQ.js",
     "name": "memory",
     "src": "frontend/src/features/memory.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_runtime-bridge-COlYjPLR.js",
-      "_application-DSzE-Pzt.js",
-      "_package-installer-BAdBFHx-.js",
+      "_runtime-bridge-E7zWW6oS.js",
+      "_application-DfIM4d4B.js",
+      "_package-installer-DN2BD6hQ.js",
       "frontend/src/main.ts",
-      "_index-Bc9yozqS.js",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_index-Bwl4DMxe.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -1137,17 +1137,17 @@
     ]
   },
   "frontend/src/features/misc.ts": {
-    "file": "assets/misc-CiXdJdsp.js",
+    "file": "assets/misc-fNy6ZCo-.js",
     "name": "misc",
     "src": "frontend/src/features/misc.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_runtime-bridge-COlYjPLR.js",
-      "_application-DSzE-Pzt.js",
+      "_runtime-bridge-E7zWW6oS.js",
+      "_application-DfIM4d4B.js",
       "frontend/src/main.ts",
-      "_index-Bc9yozqS.js",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_index-Bwl4DMxe.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -1173,21 +1173,21 @@
     ]
   },
   "frontend/src/features/model-catalog/panel.ts": {
-    "file": "assets/panel-BAmtWYAv.js",
+    "file": "assets/panel-FS1bIKIX.js",
     "name": "panel",
     "src": "frontend/src/features/model-catalog/panel.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js",
-      "_settings-CXPdThwb.js",
-      "_transport-CIrfFgnv.js",
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js",
+      "_settings-9ryGL4hV.js",
+      "_transport-CPEQqSHl.js",
       "frontend/src/main.ts",
-      "_marked.esm-C-4ZzW0P.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js",
-      "_runtime-bridge-COlYjPLR.js",
-      "_model-BSOl1KgB.js",
-      "_dom-CwKA1Nmo.js"
+      "_runtime-bridge-E7zWW6oS.js",
+      "_model-Dd4kFiNG.js",
+      "_dom-yihQ6x-H.js"
     ],
     "css": [
       "assets/panel-D5f70xYy.css",
@@ -1213,17 +1213,17 @@
     ]
   },
   "frontend/src/features/myday.ts": {
-    "file": "assets/myday-DT7229Zf.js",
+    "file": "assets/myday-UIXZjgIN.js",
     "name": "myday",
     "src": "frontend/src/features/myday.ts",
     "isDynamicEntry": true,
     "imports": [
       "frontend/src/main.ts",
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js",
-      "_runtime-bridge-COlYjPLR.js",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js",
+      "_runtime-bridge-E7zWW6oS.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "dynamicImports": [
@@ -1253,18 +1253,18 @@
     ]
   },
   "frontend/src/features/orchestration.ts": {
-    "file": "assets/orchestration-OBLKRuXS.js",
+    "file": "assets/orchestration-DY2_iH2v.js",
     "name": "orchestration",
     "src": "frontend/src/features/orchestration.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_runtime-bridge-COlYjPLR.js",
-      "_task-request-D1Vs3yVh.js",
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js",
+      "_runtime-bridge-E7zWW6oS.js",
+      "_task-request-BwSdpi83.js",
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js",
       "frontend/src/main.ts",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -1290,29 +1290,29 @@
     ]
   },
   "frontend/src/features/paper-preview.ts": {
-    "file": "assets/paper-preview-Dw6usLR1.js",
+    "file": "assets/paper-preview-BmUwiX3g.js",
     "name": "paper-preview",
     "src": "frontend/src/features/paper-preview.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_runtime-bridge-COlYjPLR.js",
-      "_application-DSzE-Pzt.js",
-      "_transport-CIrfFgnv.js",
-      "_index-Bc9yozqS.js",
-      "_pdf-reader-Cb1ddCvT.js",
+      "_runtime-bridge-E7zWW6oS.js",
+      "_application-DfIM4d4B.js",
+      "_transport-CPEQqSHl.js",
+      "_index-Bwl4DMxe.js",
+      "_pdf-reader-BWa0gST_.js",
       "frontend/src/main.ts",
-      "_marked.esm-C-4ZzW0P.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "dynamicImports": [
-      "../../../node_modules/@codemirror/state/dist/index.js",
+      "../../../../../../node_modules/@codemirror/state/dist/index.js",
       "_index-D0E_tUjN.js",
       "_index-DwFhY3XE.js",
-      "../../../node_modules/@codemirror/commands/dist/index.js",
-      "../../../node_modules/@codemirror/search/dist/index.js",
-      "../../../node_modules/@codemirror/autocomplete/dist/index.js",
-      "../../../node_modules/@codemirror/legacy-modes/mode/stex.js",
-      "_application-DSzE-Pzt.js"
+      "../../../../../../node_modules/@codemirror/commands/dist/index.js",
+      "../../../../../../node_modules/@codemirror/search/dist/index.js",
+      "../../../../../../node_modules/@codemirror/autocomplete/dist/index.js",
+      "../../../../../../node_modules/@codemirror/legacy-modes/mode/stex.js",
+      "_application-DfIM4d4B.js"
     ],
     "css": [
       "assets/paper-preview-CwRJDnxR.css",
@@ -1338,20 +1338,20 @@
     ]
   },
   "frontend/src/features/paper/panel-owners.ts": {
-    "file": "assets/panel-owners-DNlx-R5O.js",
+    "file": "assets/panel-owners-DbXKvHkQ.js",
     "name": "panel-owners",
     "src": "frontend/src/features/paper/panel-owners.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
+      "_application-DfIM4d4B.js",
       "_action-registry-BG2lWHJ2.js",
-      "_transport-CIrfFgnv.js",
-      "_index-Bc9yozqS.js",
-      "_paper-MGKNn4i2.js",
+      "_transport-CPEQqSHl.js",
+      "_index-Bwl4DMxe.js",
+      "_paper-S5KR_gra.js",
       "frontend/src/main.ts",
-      "_pdf-reader-Cb1ddCvT.js",
-      "_marked.esm-C-4ZzW0P.js",
-      "_runtime-bridge-COlYjPLR.js"
+      "_pdf-reader-BWa0gST_.js",
+      "_marked.esm-C6b9RCoO.js",
+      "_runtime-bridge-E7zWW6oS.js"
     ],
     "css": [
       "assets/fonts-DCADp7Ph.css"
@@ -1376,17 +1376,17 @@
     ]
   },
   "frontend/src/features/project-brain.ts": {
-    "file": "assets/project-brain-D9f8jQoy.js",
+    "file": "assets/project-brain-DS1dfv0L.js",
     "name": "project-brain",
     "src": "frontend/src/features/project-brain.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js",
-      "_runtime-bridge-COlYjPLR.js",
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js",
+      "_runtime-bridge-E7zWW6oS.js",
       "frontend/src/main.ts",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -1412,16 +1412,16 @@
     ]
   },
   "frontend/src/features/project-coordination.ts": {
-    "file": "assets/project-coordination-BBJZp7Zt.js",
+    "file": "assets/project-coordination-DGCSQYWn.js",
     "name": "project-coordination",
     "src": "frontend/src/features/project-coordination.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js",
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js",
       "frontend/src/main.ts",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -1447,18 +1447,18 @@
     ]
   },
   "frontend/src/features/project.ts": {
-    "file": "assets/project-CK6i85_6.js",
+    "file": "assets/project-CP5ClGjX.js",
     "name": "project",
     "src": "frontend/src/features/project.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js",
-      "_workspace-rail-6aN8_gxT.js",
-      "_runtime-bridge-COlYjPLR.js",
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js",
+      "_workspace-rail-j6JGhdj8.js",
+      "_runtime-bridge-E7zWW6oS.js",
       "frontend/src/main.ts",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -1484,18 +1484,18 @@
     ]
   },
   "frontend/src/features/skills.ts": {
-    "file": "assets/skills-BfgT_05o.js",
+    "file": "assets/skills-DiwsiOjj.js",
     "name": "skills",
     "src": "frontend/src/features/skills.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_runtime-bridge-COlYjPLR.js",
-      "_application-DSzE-Pzt.js",
-      "_package-installer-BAdBFHx-.js",
+      "_runtime-bridge-E7zWW6oS.js",
+      "_application-DfIM4d4B.js",
+      "_package-installer-DN2BD6hQ.js",
       "frontend/src/main.ts",
-      "_index-Bc9yozqS.js",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_index-Bwl4DMxe.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -1521,17 +1521,17 @@
     ]
   },
   "frontend/src/features/slides.ts": {
-    "file": "assets/slides-DqFRypPx.js",
+    "file": "assets/slides-jhEPGbbx.js",
     "name": "slides",
     "src": "frontend/src/features/slides.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_runtime-bridge-COlYjPLR.js",
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js",
+      "_runtime-bridge-E7zWW6oS.js",
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js",
       "frontend/src/main.ts",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -1558,16 +1558,16 @@
     ]
   },
   "frontend/src/features/turn-review/dialog.ts": {
-    "file": "assets/dialog-BEBaMD21.js",
+    "file": "assets/dialog-Iqar2W2K.js",
     "name": "dialog",
     "src": "frontend/src/features/turn-review/dialog.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
+      "_application-DfIM4d4B.js",
       "frontend/src/main.ts",
-      "_index-Bc9yozqS.js",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_index-Bwl4DMxe.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -1593,17 +1593,17 @@
     ]
   },
   "frontend/src/features/utility-panels.ts": {
-    "file": "assets/utility-panels-BQhrLILw.js",
+    "file": "assets/utility-panels-A6wbdrpI.js",
     "name": "utility-panels",
     "src": "frontend/src/features/utility-panels.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js",
-      "_runtime-bridge-COlYjPLR.js",
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js",
+      "_runtime-bridge-E7zWW6oS.js",
       "frontend/src/main.ts",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -1635,16 +1635,16 @@
     "isDynamicEntry": true
   },
   "frontend/src/features/working-facts/dialog.ts": {
-    "file": "assets/dialog-i1QoKz2k.js",
+    "file": "assets/dialog-KV-Pl9kR.js",
     "name": "dialog",
     "src": "frontend/src/features/working-facts/dialog.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
+      "_application-DfIM4d4B.js",
       "frontend/src/main.ts",
-      "_index-Bc9yozqS.js",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_index-Bwl4DMxe.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [
@@ -1671,17 +1671,17 @@
     ]
   },
   "frontend/src/features/world.ts": {
-    "file": "assets/world-DnFg4yWt.js",
+    "file": "assets/world-DxmaSyvk.js",
     "name": "world",
     "src": "frontend/src/features/world.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_runtime-bridge-COlYjPLR.js",
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js",
+      "_runtime-bridge-E7zWW6oS.js",
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js",
       "_model-Ba9BtY-C.js",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "frontend/src/features/lead-deliverables/open.ts",
       "frontend/src/main.ts",
       "_action-registry-BG2lWHJ2.js"
@@ -1996,43 +1996,43 @@
     "isDynamicEntry": true
   },
   "frontend/src/i18n/generated/de.generated.json": {
-    "file": "assets/de.generated-BV2zUF_W.json",
+    "file": "assets/de.generated-TYbGmumQ.json",
     "src": "frontend/src/i18n/generated/de.generated.json"
   },
   "frontend/src/i18n/generated/en.generated.json": {
-    "file": "assets/en.generated-CS3t3ZKd.json",
+    "file": "assets/en.generated-1TLHqjIF.json",
     "src": "frontend/src/i18n/generated/en.generated.json"
   },
   "frontend/src/i18n/generated/fr.generated.json": {
-    "file": "assets/fr.generated-CnhF-6d7.json",
+    "file": "assets/fr.generated-ozO7lX0_.json",
     "src": "frontend/src/i18n/generated/fr.generated.json"
   },
   "frontend/src/i18n/generated/ja.generated.json": {
-    "file": "assets/ja.generated-lLFJNY74.json",
+    "file": "assets/ja.generated-DMoDWnT8.json",
     "src": "frontend/src/i18n/generated/ja.generated.json"
   },
   "frontend/src/i18n/generated/ko.generated.json": {
-    "file": "assets/ko.generated-KfYbjms2.json",
+    "file": "assets/ko.generated-BWfyC3am.json",
     "src": "frontend/src/i18n/generated/ko.generated.json"
   },
   "frontend/src/i18n/generated/ru.generated.json": {
-    "file": "assets/ru.generated-DlGc4bYm.json",
+    "file": "assets/ru.generated-BZUCtJyb.json",
     "src": "frontend/src/i18n/generated/ru.generated.json"
   },
   "frontend/src/i18n/generated/zh.generated.json": {
-    "file": "assets/zh.generated-5PbfQpbN.json",
+    "file": "assets/zh.generated-LG-vNMhM.json",
     "src": "frontend/src/i18n/generated/zh.generated.json"
   },
   "frontend/src/main.ts": {
-    "file": "assets/main-Lrl0Plpg.js",
+    "file": "assets/main-BIXjTs9_.js",
     "name": "main",
     "src": "frontend/src/main.ts",
     "isEntry": true,
     "imports": [
-      "_index-Bc9yozqS.js"
+      "_index-Bwl4DMxe.js"
     ],
     "dynamicImports": [
-      "_application-DSzE-Pzt.js"
+      "_application-DfIM4d4B.js"
     ],
     "css": [
       "assets/fonts-DCADp7Ph.css"
@@ -2055,17 +2055,17 @@
       "assets/LDIbaomQNQcsA88c7O9yZ4KMCoOg4IA6-91aHEjcWuA_d0nNSg-Burzeo0R.woff2",
       "assets/LDIbaomQNQcsA88c7O9yZ4KMCoOg4IA6-91aHEjcWuA_TknNSg-Cndjl-RQ.woff2"
     ],
-    "tofuI18nCatalogSha256": "1e5445eb988575835e6cca333144092cf17e82cd38d0d2a62d8821471ae964a5",
-    "tofuAuthoringSha256": "b7a89a35d2fafe469c55def772b6699935baefc6437a0b6569c8a105585f375e"
+    "tofuI18nCatalogSha256": "0f2cd2a1245f494acbe1241e3d3ca91d6fa6fbe9c0fb7ec1060d6d6718ec7980",
+    "tofuAuthoringSha256": "5c0872d26851ba42e070805af37a6859b69666a59d62bac9e8785dbb3c90ffd3"
   },
   "frontend/src/plugin.ts": {
-    "file": "assets/plugin-56ueqKLq.js",
+    "file": "assets/plugin-BaEn3N5z.js",
     "name": "plugin",
     "src": "frontend/src/plugin.ts",
     "isEntry": true,
     "imports": [
-      "_marked.esm-C-4ZzW0P.js",
-      "_transport-CIrfFgnv.js"
+      "_marked.esm-C6b9RCoO.js",
+      "_transport-CPEQqSHl.js"
     ],
     "css": [
       "assets/fonts-DCADp7Ph.css"
@@ -2090,16 +2090,16 @@
     ]
   },
   "frontend/src/runtime/knowledge-presenters.generated.js": {
-    "file": "assets/knowledge-presenters.generated-Dh4wBz5B.js",
+    "file": "assets/knowledge-presenters.generated-CL3A5QUE.js",
     "name": "knowledge-presenters.generated",
     "src": "frontend/src/runtime/knowledge-presenters.generated.js",
     "isDynamicEntry": true,
     "imports": [
-      "_application-DSzE-Pzt.js",
-      "_index-Bc9yozqS.js",
+      "_application-DfIM4d4B.js",
+      "_index-Bwl4DMxe.js",
       "frontend/src/main.ts",
-      "_transport-CIrfFgnv.js",
-      "_marked.esm-C-4ZzW0P.js",
+      "_transport-CPEQqSHl.js",
+      "_marked.esm-C6b9RCoO.js",
       "_action-registry-BG2lWHJ2.js"
     ],
     "css": [

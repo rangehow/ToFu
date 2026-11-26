@@ -6,9 +6,10 @@ request state, so they live in lib; the send translator delegates bounded
 work to the process-wide attended-translation lane.
 
 ``_TRANSLATE_SEND_TIMEOUT`` bounds one attended send translation. The turn
-command translates the authored input as it is accepted, so the persisted
-input Turn is final before any model request reads it; the synchronous steer
-path uses the same budget.
+command persists the authored input and returns before any translator runs;
+the accepted attempt translates it at worker entry, before its first model
+request, and a steer translates at the running turn's injection boundary.
+Both use the same attended lane and budget.
 """
 
 import threading
@@ -306,6 +307,24 @@ def _stamp_input_translation(user_msg, translated_text, original_text,
         user_msg['_translateFailed'] = translate_fail
 
 
+def translate_input_projection(projection, config, *, user_id, conv_id=None):
+    """Synchronously translate an input delivered into an already running lane.
+
+    A steer has no attempt start of its own that could translate it before the
+    model reads it. The running turn calls this at its injection boundary, off
+    the HTTP request path, so the send command never waits on the translator.
+    """
+    text = projection.get('content')
+    if (not isinstance(text, str) or projection.get('_translateDone')
+            or projection.get('originalContent')
+            or projection.get('_translateFailed')):
+        return projection
+    updated = dict(projection)
+    _stamp_input_translation(updated, *auto_translate_user(
+        text, config, user_id=user_id, conv_id=conv_id))
+    return updated
+
+
 def build_user_msg_from_payload(payload, config, *, user_id, conv_id=None,
                                 translate_input=True):
     """Build a user message dict from frontend payload + optional auto-translate.
@@ -316,8 +335,11 @@ def build_user_msg_from_payload(payload, config, *, user_id, conv_id=None,
         config: task config dict (reads autoTranslate)
         user_id: authenticated owner used for referenced-conversation reads.
         conv_id: optional correlation id for translation lane jobs and logs.
-        translate_input: ``True`` translates an owed input before it is
-            persisted, so the stored text is final.
+        translate_input: ``True`` keeps the legacy synchronous behavior for
+            direct callers that need a finished message immediately. The turn
+            command passes ``False``: it persists the authored text at once
+            and the accepted attempt translates it before its first model
+            request (``lib.tasks_pkg.input_translation``).
 
     Returns:
         user_msg dict ready to append to conv.messages

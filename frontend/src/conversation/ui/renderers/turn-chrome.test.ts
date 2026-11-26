@@ -92,18 +92,32 @@ describe('translation failure footer tag', () => {
       else expect(node.querySelector('.translation-pending')?.textContent).toBe('Translating…');
     });
 
-  it('shows nothing once translated, while a command is pending, or on a human input', () => {
+  it('shows nothing once translated or while a command is pending', () => {
     const cases = [
       footerTurn({ ...FAILED, translatedContent: '答案',
         translation: { status: 'completed', sendFailure: FAILED.translation?.sendFailure } }),
       footerTurn(FAILED, { commandPending: 'resume' }),
-      footerTurn(FAILED, { actor: 'human' }),
     ];
     for (const turn of cases) {
       for (const classicFooter of [undefined, CLASSIC_FOOTER]) {
         expect(render(turn, ports('en', classicFooter)).querySelector('.translation-failed')).toBeNull();
       }
     }
-    expect(render(cases[2], ports('en', CLASSIC_FOOTER)).hidden).toBe(true);
+  });
+
+  it('shows an input translation failure without the reply finish bar', () => {
+    for (const classicFooter of [undefined, CLASSIC_FOOTER]) {
+      const node = render(footerTurn(FAILED, { actor: 'human' }),
+        ports('en', classicFooter));
+      const tag = node.querySelector<HTMLElement>('.finish-tag.translation-failed');
+      expect(tag?.textContent).toBe('Translation failed');
+      expect(tag?.title).toBe(CAUSE);
+      expect(node.hidden).toBe(false);
+      expect(node.querySelector('.finish-tag.preset')).toBeNull();
+    }
+  });
+
+  it('keeps a human input footer hidden without a translation verdict', () => {
+    expect(render(footerTurn({}, { actor: 'human' }), ports('en')).hidden).toBe(true);
   });
 });

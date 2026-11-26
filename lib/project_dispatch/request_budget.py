@@ -132,11 +132,13 @@ def account_identity(binding_revision, source) -> str:
     return hashlib.sha256(json.dumps([binding_revision, source], sort_keys=True).encode()).hexdigest()
 
 
-def bind_source_account(task, *, repository=None):
+def bind_source_account(task, *, repository=None, expected_input=None):
     """App composition, after accepted Turn/task binding and before provider work.
 
     Call it once the accepted input is final: the account pins the human
-    source Turn's projection revision.
+    source Turn's projection revision. ``expected_input`` is the
+    ``(turnId, projectionRevision)`` the accepted attempt's worker settled for
+    its model view; a source that changed since then refuses.
     """
     from lib.identity import PrincipalContext
     from lib.tasks_pkg.coordinator_policy import coordinator_scope
@@ -169,6 +171,9 @@ def bind_source_account(task, *, repository=None):
         # model call, which that Turn made before the message arrived: such a
         # request opens none.
         return None
+    if (expected_input is not None and expected_input[1] is not None
+            and (source['turnId'], source['projectionRevision']) != tuple(expected_input)):
+        raise PermissionError('Original request source changed before its account was bound')
     if task.get('_coordinatorRequestBudget') is not None:
         return source_policy(repository, task)
     from lib.agent_core.execution_budget import _ensure_execution_budget

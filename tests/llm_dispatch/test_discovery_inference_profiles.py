@@ -95,6 +95,35 @@ def test_listing_preserves_context_evidence_and_marks_absence(transport):
     assert 'context_window' in rows['invalid-context']['inherited_model_fields']
 
 
+def test_supported_endpoints_separate_chat_from_decision_rows(transport):
+    """A vendor's endpoint list is a face declaration, not a chat roster."""
+    from lib.model_info.catalog_supply import (
+        declares_chat_supply, row_is_chat_supply)
+
+    _, pages = transport
+    pages.append({'data': [
+        {'id': 'chat-model',
+         'supported_endpoints': ['/chat/completions', '/responses']},
+        {'id': 'messages-model', 'supported_endpoints': ['/v1/messages']},
+        {'id': 'decision-model', 'supported_endpoints': ['/v1/systemone']},
+        {'id': 'future-endpoint', 'supported_endpoints': ['/v1/vendor-rpc']},
+    ]})
+    rows = {r['model_id']: r
+            for r in discover_models('https://catalog.example/v1', 'test-key')}
+
+    assert rows['chat-model']['api_faces'] == ['chat-completions', 'responses']
+    assert rows['messages-model']['api_faces'] == ['messages']
+    assert rows['decision-model']['api_faces'] == ['systemone']
+    assert rows['future-endpoint']['api_faces'] == ['vendor-rpc']
+    assert row_is_chat_supply(rows['chat-model'])
+    assert row_is_chat_supply(rows['messages-model'])
+    assert declares_chat_supply(rows['chat-model'])
+    assert not row_is_chat_supply(rows['decision-model'])
+    assert not declares_chat_supply(rows['decision-model'])
+    # An unknown future path stays eligible rather than inventing a refusal.
+    assert row_is_chat_supply(rows['future-endpoint'])
+
+
 def test_native_anthropic_metadata_and_pagination(transport):
     calls, pages = transport
     pages.extend([

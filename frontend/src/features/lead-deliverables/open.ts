@@ -14,6 +14,7 @@ import { createDialog, createButton } from '../../ui';
 import { readLiveRuntimeBinding } from '../../feature-registry';
 import { createToolCardPresentation } from '../../conversation/ui/tool-cards';
 import { deliverableCopy, deliverableTarget, type LeadDeliverable, type LeadDeliverableTurn } from './model';
+import '../../styles/application/36-lead-deliverables.css';
 
 export interface DeliverableOpenPorts {
   openArtifact(artifactId: string): void;
@@ -114,15 +115,18 @@ function reportCard(item: LeadDeliverable, ports: DeliverableOpenPorts): HTMLEle
 /** The files a report attached, each opening the file itself. */
 function reportFiles(item: LeadDeliverable, open: (artifactId: string) => void): HTMLElement | null {
   if (!item.files?.length) return null;
-  const group = document.createElement('div');
+  const group = document.createElement('ul');
   group.className = 'lead-deliverable-report__files';
   group.setAttribute('role', 'list');
   group.setAttribute('aria-label', t('leadDeliverables.files'));
   for (const file of item.files) {
-    const chip = createButton({ label: file.filename, variant: 'secondary', size: 'sm', onClick: () => open(file.artifactId) });
-    chip.setAttribute('role', 'listitem');
-    chip.title = file.path || file.filename;
-    group.append(chip);
+    const entry = document.createElement('li');
+    const chip = createButton({
+      label: file.filename, title: file.path || file.filename, variant: 'secondary', size: 'sm', wrap: true,
+      onClick: () => open(file.artifactId),
+    });
+    entry.append(chip);
+    group.append(entry);
   }
   return group;
 }
@@ -142,10 +146,10 @@ export function createDeliverableOpener(ports: DeliverableOpenPorts): Deliverabl
     });
     if (files) body.append(files);
     const dialog = createDialog({
-      title: deliverableCopy(item).title, body,
+      title: deliverableCopy(item).title, body, appearance: 'reading',
       actions: [
-        ...(item.source ? [{ id: 'source', label: t('leadDeliverables.source') }] : []),
-        { id: 'close', label: t('leadDeliverables.close'), variant: 'primary' as const },
+        ...(item.source ? [{ id: 'source', label: t('leadDeliverables.source'), variant: 'ghost' as const }] : []),
+        { id: 'close', label: t('leadDeliverables.close') },
       ],
     });
     dialog.el.classList.add('lead-deliverable-dialog');

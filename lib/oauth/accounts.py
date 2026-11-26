@@ -16,7 +16,7 @@ from lib.model_routing.domain import ModelRoutingError
 from lib.model_routing.subscription_accounts import ACCOUNT_FIELD, normalize_accounts
 from lib.oauth.subscriptions import (
     account_provider_for_subscription, oauth_subscription, plan_subscription,
-    subscription_specs)
+    subscription_spec, subscription_specs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,11 +115,16 @@ class SubscriptionAccounts:
                 continue
             if row['is_default']:
                 selected = row['account_id']
+            local_cli = row.get('method') == 'local_cli'
             summaries.append({
                 'account_id': row['account_id'],
                 'alias': row['alias'],
-                'status': 'authorized' if row['expires_at'] > now else 'needs_reauth',
-                'method': 'oauth',
+                # A local-cli row's expires_at is its last possession proof,
+                # not a bearer expiry: any positive proof is authorized.
+                'status': ('authorized' if row['expires_at'] > 0 else 'needs_reauth')
+                if local_cli else
+                ('authorized' if row['expires_at'] > now else 'needs_reauth'),
+                'method': 'local_cli' if local_cli else 'oauth',
                 'credential_id': '',
                 'is_default': bool(row['is_default']),
                 'key_hint': '',
@@ -141,7 +146,16 @@ class SubscriptionAccounts:
             namespace = account_provider_for_subscription(spec.provider_id)
             provider_accounts = [
                 row for row in accounts if row.get('provider') == namespace]
-            if spec.is_plan_key:
+            if spec.is_local_cli:
+                projected = []
+                connected = bool(provider_accounts)
+                ready = sum(1 for row in provider_accounts
+                            if row['expires_at'] > 0)
+                default = next(
+                    (row['account_id'] for row in provider_accounts
+                     if row['is_default']), None)
+                model_count = 0
+            elif spec.is_plan_key:
                 from lib.oauth.plan_accounts import plan_account_rows, plan_credentials
 
                 credentials = plan_credentials(current.document, spec.provider_id)
@@ -176,8 +190,9 @@ class SubscriptionAccounts:
                 'method': spec.method,
                 'multi_account': spec.multi_account,
                 'connected': connected,
-                'account_count': len(projected) if spec.is_plan_key else (
-                    len(provider_accounts) or (1 if connected else 0)),
+                'account_count': (len(provider_accounts) if spec.is_local_cli
+                                  else len(projected) if spec.is_plan_key else (
+                                      len(provider_accounts) or (1 if connected else 0))),
                 'ready_account_count': ready,
                 'default_account_id': default,
                 'model_count': model_count,
@@ -233,6 +248,55 @@ class SubscriptionAccounts:
         self._commit(current, rows,
                      namespace=account_provider_for_subscription(intent.provider))
         return intent.account_id
+
+    # ── Local CLI accounts ───────────────────────────────────────────
+
+    def bind_local_cli(self, boundary, provider, *, verified_subject, verified_at):
+        """Record one verified vendor-CLI profile without copying its secret."""
+        spec = subscription_spec(provider)
+        if (spec is None or not spec.is_local_cli
+                or not isinstance(verified_subject, str) or not verified_subject
+                or type(verified_at) not in (int, float) or verified_at <= 0):
+            raise _missing()
+        current, rows = self._read(boundary, provider)
+        namespace = account_provider_for_subscription(provider)
+        subject = hashlib.sha256(verified_subject.encode()).hexdigest()
+        row = next((item for item in rows
+                    if item['provider'] == namespace
+                    and item.get('method') == 'local_cli'), None)
+        if row is None:
+            row = {
+                'provider': namespace,
+                'account_id': 'oa_' + secrets.token_hex(16),
+                'subject_fingerprint': subject,
+                'secret_reference': '',
+                'alias': '',
+                'is_default': True,
+                'expires_at': verified_at,
+                'method': 'local_cli',
+                'credential_id': '',
+            }
+            rows.append(row)
+        else:
+            row['subject_fingerprint'] = subject
+            row['expires_at'] = verified_at
+            row['is_default'] = True
+        self._commit(current, rows, namespace=namespace)
+        return row['account_id']
+
+    def clear_local_cli(self, boundary, provider):
+        """Forget the verified local profile after CLI sign-out."""
+        spec = subscription_spec(provider)
+        if spec is None or not spec.is_local_cli:
+            raise _missing()
+        current, rows = self._read(boundary, provider)
+        namespace = account_provider_for_subscription(provider)
+        remaining = [item for item in rows
+                     if item['provider'] != namespace
+                     or item.get('method') != 'local_cli']
+        if len(remaining) == len(rows):
+            return current.revision
+        return self._commit(current, remaining, namespace=namespace).revision
 
     # ── Plan-key accounts ──────────────────────────────────────────────
 
@@ -541,7 +605,7 @@ class SubscriptionAccounts:
                                if row['provider'] == account_provider_for_subscription(provider)
                                and row['is_default'] and row.get('method') != 'api_key'), None)
         row = self._find(rows, provider, account_id)
-        if row.get('method') == 'api_key':
+        if row.get('method') in {'api_key', 'local_cli'}:
             raise _missing()
         return AccountBinding(boundary, provider, account_id, row['secret_reference'])
 

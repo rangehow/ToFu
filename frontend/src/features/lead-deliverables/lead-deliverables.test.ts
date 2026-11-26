@@ -128,8 +128,9 @@ it('the report dialog shows the report kind and opens attached files', () => {
   createDeliverableOpener(open).open(item(4, { reportKind: 'progress',
     files: [{ artifactId: 'md', filename: 'notes.md', kind: 'document' }] }));
   const dialog = document.querySelector<HTMLDialogElement>('dialog.lead-deliverable-dialog')!;
-  const chip = dialog.querySelector<HTMLButtonElement>('.lead-deliverable-report__files button')!;
+  const chip = dialog.querySelector<HTMLButtonElement>('ul[aria-label="leadDeliverables.files"] > li > button')!;
   expect(chip.textContent).toBe('notes.md');
+  expect(chip.hasAttribute('role')).toBe(false);
   chip.click();
   expect(calls.artifact).toEqual(['md']);
   expect(dialog.hasAttribute('open')).toBe(false);

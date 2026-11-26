@@ -166,6 +166,77 @@ class TestPoolRescue:
             'fallbackReason': task['_fallback_reason'],
         }
 
+    def test_pool_rescue_discards_failed_fallback_prefix_not_accepted_work(self, monkeypatch):
+        from lib.llm import PermissionError_
+        from lib.tasks_pkg.llm_fallback._call import _llm_call_with_fallback
+        calls = []
+
+        def stream(task, body, **kwargs):
+            calls.append((body.get('model'), kwargs.get('pool_wide', False)))
+            if len(calls) == 1:
+                raise PermissionError_('primary unavailable')
+            if len(calls) == 2:
+                task['content'] += 'unverified fallback prefix'
+                raise PermissionError_('fallback unavailable')
+            assert task['content'] == 'accepted prior work'
+            return ({'role': 'assistant', 'content': 'rescued'}, 'stop',
+                    {'prompt_tokens': 5, 'completion_tokens': 3,
+                     '_dispatch': {'model': 'rescue-model', 'key': 'fixture'}})
+
+        _patch_common(monkeypatch, stream, fallback='fallback-model', rescue='rescue-model')
+        _set_gate(monkeypatch, has=True)
+        task = _base_task()
+        task['content'] = task['_round_base_content'] = 'accepted prior work'
+        result = _llm_call_with_fallback(
+            task, {'model': 'primary-model'}, 'primary-model', 2, 512,
+            True, None, [{'role': 'user', 'content': 'task'}], 'low', False, {}, [])
+        assert result['assistant_msg']['content'] == 'rescued'
+        assert calls[:2] == [('primary-model', False), ('fallback-model', False)]
+        assert len(calls) == 3 and calls[-1][1] is True
+        assert task['content'] == 'accepted prior work'
+
+    @pytest.mark.parametrize('rejection_kind', ['input-policy', 'model-refusal'])
+    @pytest.mark.parametrize('logical_attributed', [False, True])
+    def test_pool_input_policy_rejection_is_not_hidden_by_primary_failure(self, monkeypatch, rejection_kind, logical_attributed):
+        from lib.llm import PermissionError_
+        from lib.llm.llm_errors import ModelRefusalError, _classify_http_error
+        from lib.tasks_pkg.llm_fallback._call import _llm_call_with_fallback
+        from lib.turn_verdict import CONTENT_FILTER_SETTLEMENT_KEY
+
+        raw = ('{"error":{"code":"invalid_prompt","type":"invalid_request_error",'
+               '"message":"your prompt was flagged as potentially violating our usage policy"}}')
+        try:
+            _classify_http_error(400, raw, 'rescue-model', '[test]')
+        except Exception as error:
+            rejection = error
+        else:
+            raise AssertionError('provider rejection was not classified')
+        if rejection_kind == 'model-refusal':
+            rejection = ModelRefusalError('wire-rescue-alias')
+        if logical_attributed:
+            rejection.logical_model = 'rescue-model'
+        calls = []
+
+        def stream(_task, body, **kwargs):
+            calls.append((body.get('model'), kwargs.get('pool_wide', False)))
+            if len(calls) < 3:
+                raise PermissionError_('model unavailable')
+            raise rejection
+
+        _patch_common(monkeypatch, stream, fallback='fallback-model', rescue='rescue-model')
+        _set_gate(monkeypatch, has=True)
+        task = _base_task()
+        result = _llm_call_with_fallback(
+            task, {'model': 'primary-model'}, 'primary-model', 2, 512,
+            True, None, [{'role': 'user', 'content': 'task'}], 'low', False, {}, [])
+        assert len(calls) == 3 and calls[-1][1] is True
+        assert result['finish_reason'] == 'content_filter'
+        assert result['model'] == ('rescue-model' if logical_attributed else '')
+        assert task[CONTENT_FILTER_SETTLEMENT_KEY]['error']['model'] == result['model']
+        assert task[CONTENT_FILTER_SETTLEMENT_KEY]['error']['context'] == (
+            'provider-input-policy' if rejection_kind == 'input-policy' else 'model-refusal')
+        assert '_fallback_model' not in task
+
     def test_pool_empty_falls_through_to_envelope(self, monkeypatch):
         """No healthy slot beyond the failed models → original give-up."""
         from lib.llm import PermissionError_

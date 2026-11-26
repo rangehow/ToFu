@@ -11,6 +11,36 @@ This domain compiles owner-authorized v2 routes, emits canonical requests, and n
 
 ## Ownership
 
+`llm_errors` owns evidence-backed classification of structured provider
+input-policy rejections across HTTP, stream, WebSocket and non-streaming. The
+round fallback owner applies one terminal decision at the primary, configured
+fallback and pool-rescue boundaries; it does not confuse a provider verdict with
+availability or drop accepted tool history. Exact matching, alternatives,
+checkpoint semantics and executable specifications are in the
+[turn-settlement contract](../contracts/TURN_SETTLEMENT.md#content-filter-outcomes).
+
+**Model route unavailable is not a malformed prompt.** Problem: an explicit
+`ModelRouteMissingError` inherits `BadRequestError` for existing wire/envelope
+compatibility, so the turn-level payload guard previously stopped a configured
+fallback even after dispatch proved the selected model had no route. Decision:
+only this typed route verdict enters the existing authorized model-fallback and
+pool-rescue policies; ordinary 400s and ambiguous `invalid_prompt` errors remain
+request-scoped. Bare `does not exist` is not model-route evidence: an explicit
+model subject or route marker is required, and provider probes reuse the same
+classifier so missing conversations or tool results cannot demote a model.
+Each attempt captures the accepted text/reasoning base *before* credential
+preparation or provider dispatch, so an immediate failure cannot restore a
+stale prior-round base. A failed attempt's unverified text and speculative tool
+reads are retired through the common round owner, while completed tool history,
+continuity conversion, fallback opt-out, billing and route admission remain in
+their existing owners. The switch is reported as `upstream_error`, with the
+actual route detail; if no model answers the existing error envelope remains
+unchanged. Alternatives rejected: changing every `BadRequestError`, assuming
+all `invalid_prompt` codes mean route absence, or replaying completed tool
+calls. Specifications: `tests/tasks_pkg/test_model_permission_recovery.py`,
+`tests/swarm/test_swarm_invocation.py`, and
+`tests/tasks_pkg/test_fallback_continuity_attribution.py`.
+
 Explicit aggregate model-routing PUT owns revocation-history capture. Problem:
 client replacement and automatic writes cannot be trusted as evidence of owner
 revocation. Decision: after checking the current revision, compare the old and

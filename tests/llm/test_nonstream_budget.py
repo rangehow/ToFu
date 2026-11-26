@@ -67,6 +67,22 @@ def test_unbounded_failed_attempt_retries_without_hiding_unknown_usage(transport
     assert owner['_executionBudget'].consumption_snapshot()==(7,0,False)
     assert owner['_executionBudget'].continuity_snapshot()['pending_model_requests']==0
 
+def test_input_policy_error_frame_without_usage_preserves_unknown_spend(transport, monkeypatch):
+    from lib.llm.llm_errors import ProviderInputPolicyError
+    owner = task()
+    calls = []
+    data = {'error': {'code': 'invalid_prompt',
+        'message': 'your prompt was flagged as potentially violating our usage policy'}}
+    def send(*args, **kwargs):
+        calls.append(True)
+        return SimpleNamespace(status_code=200, headers={}, text=json.dumps(data), json=lambda: data)
+    monkeypatch.setattr(transport, 'http_post', send)
+    with pytest.raises(ProviderInputPolicyError):
+        invoke(transport, model_budget_admission(owner), max_retries=1)
+    assert len(calls) == 1
+    assert owner['_executionBudget'].consumption_snapshot() == (0, 0, False)
+
+
 def test_missing_success_usage_is_unknown(transport,monkeypatch):
     owner=task();monkeypatch.setattr(transport,'http_post',lambda *a,**k:response({}))
     invoke(transport,model_budget_admission(owner),max_retries=0)

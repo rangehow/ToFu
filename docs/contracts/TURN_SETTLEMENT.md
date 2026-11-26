@@ -87,12 +87,46 @@ returns to the accepted model.
 
 Without a distinct fallback (none configured, `disableModelFallback`, or
 already on it), or when the fallback refuses too, it settles without a
-same-model resend or pool rescue. An HTTP 450 gateway block never switches
-models.
+same-model resend or pool rescue. Model refusals conveyed in a provider error
+frame follow the same primary/fallback/pool decision as verified refusal
+finishes; an already-retired attempt is not retired twice, and missing provider
+usage is not fabricated. An HTTP 450 gateway block never switches models.
 
-Both settle `truncated`, cause `model_refusal` (model) or `content_filter`
-(gateway), evidence `provider_limit`, and `settlement.error` carries the typed
-`content_filter` envelope (`context` `model-refusal` / `gateway-content-filter`,
+**Provider input-policy verdicts.** A structured provider error with code
+`invalid_prompt` *and* an explicit message saying the assembled request was
+flagged as potentially violating its usage policy is a request-level provider
+verdict, not proof that the user message, a particular attachment, or a
+particular model caused it. `ProviderInputPolicyError` carries that distinction
+through HTTP, sync/async SSE, Responses WebSocket and non-streaming error
+classification. `invalid_prompt` alone remains ambiguous (it is also used for
+configuration and wire-state errors); do not reinterpret other instances as
+policy refusals or transient failures. An application error carried in an
+HTTP 200 response is still a provider error; the internal status normalization
+is not evidence of the actual HTTP status or of zero provider usage.
+
+Such a verdict and HTTP 450 use the same non-rotatable settlement on the
+primary, configured fallback, or pool-rescue attempt. Unverified attempt-local
+text and speculative tool work are retired, without fabricating usage; earlier
+accepted tool results and checkpoint evidence are retained. A pool rejection
+wins over the earlier availability error, and an unknown pool model is left
+unknown. The system must not automatically resend a flagged request through a
+different model to sidestep that verdict. The user can inspect the saved work,
+review the provider's policy or seek provider review of a possible false
+positive; unrelated branches may continue. Existing checkpoint options remain
+subject to their normal effect and authorization fences and are not a claim
+that the provider will accept an unchanged request. Alternatives rejected:
+replaying arbitrary 400s, treating every `invalid_prompt` as a policy verdict,
+and discarding the entire turn. Coverage includes
+`tests/llm/test_stream_protocol_tolerance.py`,
+`tests/tasks_pkg/test_model_refusal_fallback.py`,
+`tests/tasks_pkg/test_pool_rescue_fallback.py`,
+`tests/swarm/test_swarm_invocation.py` and
+`tests/turn_lifecycle/test_checkpoint_resume_after_402.py`.
+
+These settle `truncated`, cause `model_refusal` (model) or `content_filter`
+(provider input/gateway), evidence `provider_limit`, and `settlement.error` carries the typed
+`content_filter` envelope (`context` `model-refusal` / `gateway-content-filter` /
+`provider-input-policy`,
 refusal-specific `titleKey`/`hintKey`; automatic turns get a hint that does
 not ask the user to rephrase). The producer stamps the envelope under
 `task._contentFilterSettlement`, never `task.error`, so the verdict stays

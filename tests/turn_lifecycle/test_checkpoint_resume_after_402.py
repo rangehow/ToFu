@@ -152,3 +152,46 @@ def test_checkpoint_resume_after_402_preserves_completed_tool_results(chat_sidec
     assert not projection.get('rolledBack')
     # A fresh attempt runs its own tool rounds; nothing was re-executed here.
     assert resumed['attempt'].get('toolRounds') in (None, [])
+
+
+def test_input_policy_rejection_preserves_a_checkpoint_without_reexecuting_tools(chat_sidecar):
+    """A request verdict never erases completed work or executes it at settlement."""
+    from lib.llm.llm_errors import ProviderInputPolicyError
+    from lib.tasks_pkg.llm_fallback._refusal import gateway_block_envelope
+    from lib.turn_lifecycle import bind_task, create_attempt, create_turn_pair, get_turn, record_task_event
+    from lib.turn_verdict import CONTENT_FILTER_SETTLEMENT_KEY
+
+    conversation_id = _conversation_id()
+    created = create_turn_pair(
+        conversation_id, command_id='create-' + conversation_id,
+        input_projection={'content': 'Complete the task'},
+        config={'model': 'fixture-model'}, user_id=1,
+        conversation_defaults={'allowCreate': True, 'title': 'Policy checkpoint',
+                               'settings': {'model': 'fixture-model'}},
+    )
+    attempt_id, turn_id = created['attempt']['attemptId'], created['turn']['turnId']
+    bind_task(attempt_id, 'policy-checkpoint-task', user_id=1)
+    task = _long_running_task(attempt_id, 'policy-checkpoint-task')
+    task.pop('error')
+    task['toolRounds'] = task['toolRounds'][:2]
+    task['finishReason'] = 'content_filter'
+    task[CONTENT_FILTER_SETTLEMENT_KEY] = {
+        'cause': 'content_filter', 'error': gateway_block_envelope(
+            ProviderInputPolicyError('synthetic policy rejection', model='fixture-model'),
+            model='fixture-model'),
+    }
+    assert record_task_event(task, {'type': 'done', 'finishReason': 'content_filter'}) is True
+    settled = get_turn(conversation_id, turn_id, user_id=1)
+    assert settled['settlement']['outcome'] == 'truncated'
+    assert settled['settlement']['error']['context'] == 'provider-input-policy'
+    assert 'checkpoint_resume' in [item['operation'] for item in settled['settlement']['resumeOptions']]
+    resumed = create_attempt(
+        conversation_id, turn_id, command_id='resume-' + conversation_id,
+        operation='checkpoint_resume', expected_projection_revision=settled['projectionRevision'],
+        user_id=1,
+    )
+    rounds = resumed['turn']['projection']['toolRounds']
+    assert [row['toolCallId'] for row in rounds] == ['call-0', 'call-1']
+    assert [row['toolContent'] for row in rounds] == [
+        'round-0 completed result', 'round-1 completed result']
+    assert resumed['attempt'].get('toolRounds') in (None, [])

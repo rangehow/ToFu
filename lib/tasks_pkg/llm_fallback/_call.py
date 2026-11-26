@@ -178,8 +178,10 @@ def _llm_call_with_fallback(
     request_model_decision = _switch.decide_request_model(
         task, model, round_num, messages, request_model_decision)
     model = request_model_decision.model
-    if body.get('model') != model:
-        body = dict(body, model=model)
+    # The dispatch hooks below are invocation-local. Never attach closures to
+    # the caller-owned body: it may be retained for fallback or checkpoint
+    # evidence and must remain reusable after this invocation settles.
+    body = dict(body, model=model)
 
     decision_prepared = False
     decision_committed = False
@@ -317,6 +319,7 @@ def _llm_call_with_fallback(
             round_num=round_num,
             preset=preset,
             thinking_enabled=thinking_enabled,
+            on_tool_call_ready=on_tool_call_ready,
         )
         if settled is not None:
             return settled
@@ -324,6 +327,7 @@ def _llm_call_with_fallback(
         original_model = model
         err_str = str(e)[:_ERR_BODY_LIMIT]
         if isinstance(e, ModelRefusalError):
+            e.model = model  # selected logical model, not a provider wire alias
             logger.warning(
                 '[%s] conv=%s 🚫 MODEL REFUSAL at round %d (model=%s category=%s): %s',
                 tid,
@@ -356,6 +360,16 @@ def _llm_call_with_fallback(
         )
         if settled is not None:
             return settled
+
+        if not (isinstance(e, ModelRefusalError)
+                and getattr(e, '_round_attempt_retired', False)):
+            # Any failed provider attempt can have emitted provisional text or
+            # speculative tool reads. Retire only that attempt before fallback;
+            # accepted prior tool results remain in messages and checkpoints.
+            # A verified model refusal already retired by its owner is skipped.
+            from lib.tasks_pkg.round_retry import retire_round_attempt
+            retire_round_attempt(task, round_num, on_tool_call_ready,
+                                 reason='provider attempt failed')
 
         # A refusal is a content decision, not unavailability: without a
         # distinct configured fallback it settles typed, never pool-rescued

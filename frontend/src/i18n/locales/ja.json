@@ -5582,7 +5582,7 @@
   "stream.phase.waitingForProviderResponse": "リクエストを送信しました（{elapsed}秒経過）。{model}のモデルサービスからまだ応答がありません…",
   "stream.phase.waitingForResponse": "{model}の応答を待っています（{elapsed}秒経過）…",
   "stream.phase.waitingModel": "モデルの応答開始を待っています…",
-  "stream.phase.waitingQuotaReset": "⛔ {model}のサブスクリプションのクォータを使い切りました — クォータのリセットを待っています（{elapsed}秒経過）。自動では回復しないため、モデルを切り替えてください…",
+  "stream.phase.waitingQuotaReset": "⏳ {model} が上流の利用上限に達しました — {until} にクォータ枠がリセットされるまで待機中（{elapsed}秒経過）。タスクは自動的に継続します。操作は不要です。",
   "stream.phase.waitingWorkerStatus": "実行状態の更新を待っています…",
   "stream.phase.workerStarting": "サーバーの実行スロットを確保しました。タスクを開始しています…",
   "stream.phase.workspacePreparing": "タスクのワークスペースを準備しています：プロジェクト入力のスナップショットを保存し、分離されたチェックアウトを作成しています…",
@@ -7040,5 +7040,6 @@
   "settings.oauthQuotaReasonAccountCredential": "このプランの割当はアカウント単位の資格情報（Aliyun AccessKey またはコンソールログイン）でのみ読み取れます。プランのキーでは読み取れません",
   "settings.oauthQuotaReasonNetwork": "ネットワークに到達できず、割当を読み取れませんでした",
   "settings.oauthQuotaReasonNotIntegrated": "このプロバイダーの割当読み取りはまだ接続されていません",
-  "settings.oauthQuotaReasonOther": "割当の読み取りに失敗しました（{reason}）"
+  "settings.oauthQuotaReasonOther": "割当の読み取りに失敗しました（{reason}）",
+  "stream.phase.waitingQuotaResetAction": "⏳ {model} が上流の利用上限に達しました — {until} にクォータ枠がリセットされるまで待機中（{elapsed}秒経過）。早く再開するにはチャージまたはプランアップグレードを行ってください。タスクは待機を続け、リセット時に自動で再開します。"
 }

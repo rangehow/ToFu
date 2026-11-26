@@ -356,6 +356,7 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
                     first_byte_timeout=None,
                     prefer_fast: bool = False,
                     probe_quota_reset: bool = False,
+                    provider_wait_scope=None,
                     ) -> ProviderStreamResult:
     """Stream through the provider pool and return ``ProviderStreamResult``.
 
@@ -373,7 +374,9 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
     to ``max_retries`` rotation and keep a silent slot from consuming a
     bounded caller's entire budget. ``prefer_fast`` prefers Artificial
     Analysis fast Models without narrowing eligibility (see
-    ``LLMDispatcher.pick_slot``).
+    ``LLMDispatcher.pick_slot``). ``provider_wait_scope`` is an optional
+    task-owned publisher for a provider-named hold (see
+    ``tasks_pkg.provider_wait``); it changes no wait or retry policy.
     """
     from lib.llm import (
         stream_chat,
@@ -396,7 +399,8 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
         dispatcher=dispatcher, owner_user_id=owner_user_id,
         state_bound_pairs=responses_state_bound_pairs(
             dispatcher, body_or_messages, prefer_model=prefer_model,
-            log_prefix=log_prefix))
+            log_prefix=log_prefix),
+        provider_wait_scope=provider_wait_scope)
     # Fruit 2 (E2): at most ONE forced OAuth token refresh-retry per
     # request (see dispatch_chat).
     failure_policy = DispatchFailurePolicy(
@@ -713,6 +717,7 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
                                 owner_user_id: int | None = None,
                                 model_budget_admit=None,
                                 probe_quota_reset: bool = False,
+                                provider_wait_scope=None,
                                 ) -> ProviderStreamResult:
     """Native-async streaming dispatch — non-blocking on the event loop.
 
@@ -758,7 +763,8 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
         dispatcher=dispatcher, owner_user_id=owner_user_id,
         state_bound_pairs=responses_state_bound_pairs(
             dispatcher, body_or_messages, prefer_model=prefer_model,
-            log_prefix=log_prefix))
+            log_prefix=log_prefix),
+        provider_wait_scope=provider_wait_scope)
 
     def _wait_tick(cause: str) -> None:
         """Async twin of the sync pre-transport liveness beat."""

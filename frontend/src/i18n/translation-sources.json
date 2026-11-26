@@ -4489,7 +4489,7 @@
     "stream.phase.waitingForModel": "5f722ae2c7ffb19e",
     "stream.phase.waitingForResponse": "8ca4d92b6f311692",
     "stream.phase.waitingForProviderResponse": "6eb5774b18720be7",
-    "stream.phase.waitingQuotaReset": "7346c310e9c61bdb",
+    "stream.phase.waitingQuotaReset": "c8dce836c5653a72",
     "stream.goal.latestTool": "807fdb90907f7629",
     "stream.goal.toolError": "adbaa46cc0269110",
     "stream.goal.activeRoot": "7f1aba55a717dc35",
@@ -7042,6 +7042,7 @@
     "devicesPage.topology.elsewhere": "3eb246a0813bc2d6",
     "origin.forwardedAnswer": "232c6f6308fbc510",
     "origin.forwardedLabel": "989a0d72de301d8c",
-    "origin.forwardedOpen": "cac7b452f1a4f7a2"
+    "origin.forwardedOpen": "cac7b452f1a4f7a2",
+    "stream.phase.waitingQuotaResetAction": "3162fce875b88b18"
   }
 }

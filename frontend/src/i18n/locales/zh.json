@@ -4493,7 +4493,7 @@
   "stream.phase.waitingForModel": "等待 {model} 开始回复…",
   "stream.phase.waitingForResponse": "已等待 {elapsed}s，正在等 {model} 开始回复…",
   "stream.phase.waitingForProviderResponse": "请求已发出 {elapsed}s，{model} 模型服务尚未响应…",
-  "stream.phase.waitingQuotaReset": "⛔ {model} 订阅额度已用尽，正在等待额度周期重置（已等待 {elapsed}s）— 不会自动恢复，请切换模型…",
+  "stream.phase.waitingQuotaReset": "⏳ {model} 已达到上游用量上限，正在等待额度窗口重置（预计 {until} 恢复，已等待 {elapsed}s）。任务会自动继续，无需操作。",
   "stream.goal.latestTool": "最近工具：{tool}",
   "stream.goal.toolError": "最近工具错误：{error}",
   "stream.goal.activeRoot": "运行持续进行中 · 第 {iteration} 轮 · {role}",
@@ -7040,5 +7040,6 @@
   "settings.oauthQuotaReasonAccountCredential": "此套餐的额度只对账号级凭据开放（阿里云 AccessKey 或控制台登录），套餐 Key 读不到",
   "settings.oauthQuotaReasonNetwork": "网络不可达，未读取到额度",
   "settings.oauthQuotaReasonNotIntegrated": "此供应商的额度读取尚未接入",
-  "settings.oauthQuotaReasonOther": "额度读取失败（{reason}）"
+  "settings.oauthQuotaReasonOther": "额度读取失败（{reason}）",
+  "stream.phase.waitingQuotaResetAction": "⏳ {model} 已达到上游用量上限，正在等待额度窗口重置（预计 {until} 恢复，已等待 {elapsed}s）。如需提前恢复，可充值或升级套餐；任务会继续等待，并在重置时自动继续。"
 }

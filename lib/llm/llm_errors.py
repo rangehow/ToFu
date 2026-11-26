@@ -1461,6 +1461,22 @@ _NATURAL_RESET_UNIT_S = {
 # far-future ``resets_at`` must not park a slot forever.
 _SUBSCRIPTION_COOLDOWN_CAP_S = 86400.0
 
+# A provider body may name the action that would restore service before its
+# own reset (top up, extra usage, upgrade). This is a UI hint only: the wait
+# and its provider deadline are unchanged either way.
+_BILLING_ACTION_PATTERNS = (
+    'extra usage', 'upgrade', 'top up', 'top-up', 'recharge',
+    'add credit', 'add funds', 'billing', '充值', '升级',
+)
+
+
+def billing_action_required(err_msg: str) -> bool:
+    """True when the provider names a top-up/upgrade as an earlier recovery."""
+    if not err_msg:
+        return False
+    lower = str(err_msg).lower()
+    return any(pattern in lower for pattern in _BILLING_ACTION_PATTERNS)
+
 
 def _natural_reset_seconds(err_msg: str) -> float | None:
     """Parse a prose reset duration such as ``resets in 3h 9m``."""

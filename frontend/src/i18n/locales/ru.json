@@ -5582,7 +5582,7 @@
   "stream.phase.waitingForProviderResponse": "Запрос отправлен {elapsed} с назад; служба модели {model} пока не ответила…",
   "stream.phase.waitingForResponse": "Ожидание ответа от {model}: {elapsed} с…",
   "stream.phase.waitingModel": "Ожидание начала ответа модели…",
-  "stream.phase.waitingQuotaReset": "⛔ Квота подписки {model} исчерпана — ожидание сброса квоты (прошло {elapsed} с); автоматически НЕ восстановится, смените модель…",
+  "stream.phase.waitingQuotaReset": "⏳ {model} достигла лимита использования у провайдера — ожидание сброса квоты в {until} (прошло {elapsed} с). Задача продолжится автоматически; действий не требуется.",
   "stream.phase.waitingWorkerStatus": "Ожидание обновления состояния выполнения…",
   "stream.phase.workerStarting": "Получен слот выполнения на сервере; запуск задачи…",
   "stream.phase.workspacePreparing": "Подготовка рабочей области задачи: создание снимка входных данных проекта и изолированной рабочей копии…",
@@ -7040,5 +7040,6 @@
   "settings.oauthQuotaReasonAccountCredential": "Квота этого тарифа читается только с учётными данными уровня аккаунта (Aliyun AccessKey или вход в консоль); ключ тарифа её не читает",
   "settings.oauthQuotaReasonNetwork": "Сеть недоступна; квота не прочитана",
   "settings.oauthQuotaReasonNotIntegrated": "Чтение квоты для этого поставщика ещё не подключено",
-  "settings.oauthQuotaReasonOther": "Не удалось прочитать квоту ({reason})"
+  "settings.oauthQuotaReasonOther": "Не удалось прочитать квоту ({reason})",
+  "stream.phase.waitingQuotaResetAction": "⏳ {model} достигла лимита использования у провайдера — ожидание сброса квоты в {until} (прошло {elapsed} с). Чтобы продолжить раньше, пополните баланс или обновите тариф; задача продолжит ждать и автоматически возобновится при сбросе."
 }

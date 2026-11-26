@@ -5582,7 +5582,7 @@
   "stream.phase.waitingForProviderResponse": "Anfrage vor {elapsed} s gesendet; der Modelldienst von {model} hat noch nicht geantwortet…",
   "stream.phase.waitingForResponse": "Warten auf Antwort von {model} (seit {elapsed} s)…",
   "stream.phase.waitingModel": "Warten, bis das Modell zu antworten beginnt…",
-  "stream.phase.waitingQuotaReset": "⛔ Abonnementkontingent für {model} aufgebraucht — Warten auf Zurücksetzen des Kontingents (bisher {elapsed} s); keine automatische Wiederherstellung, wechseln Sie das Modell…",
+  "stream.phase.waitingQuotaReset": "⏳ {model} hat das Nutzungslimit des Anbieters erreicht — das Kontingentfenster wird um {until} zurückgesetzt (bisher {elapsed} s). Die Aufgabe läuft automatisch weiter; keine Aktion nötig.",
   "stream.phase.waitingWorkerStatus": "Warten auf Aktualisierung des Ausführungsstatus…",
   "stream.phase.workerStarting": "Server-Ausführungsslot erhalten; Aufgabe wird gestartet…",
   "stream.phase.workspacePreparing": "Aufgaben-Arbeitsbereich wird vorbereitet: Projekteingaben werden gesichert und eine isolierte Arbeitskopie wird erstellt…",
@@ -7040,5 +7040,6 @@
   "settings.oauthQuotaReasonAccountCredential": "Das Kontingent dieses Abonnements ist nur mit einem kontobezogenen Nachweis lesbar (Aliyun-AccessKey oder Konsolen-Anmeldung); der Abonnement-Schlüssel kann es nicht lesen",
   "settings.oauthQuotaReasonNetwork": "Netzwerk nicht erreichbar; es wurde kein Kontingent gelesen",
   "settings.oauthQuotaReasonNotIntegrated": "Der Kontingentabruf für diesen Anbieter ist noch nicht angebunden",
-  "settings.oauthQuotaReasonOther": "Kontingentabruf fehlgeschlagen ({reason})"
+  "settings.oauthQuotaReasonOther": "Kontingentabruf fehlgeschlagen ({reason})",
+  "stream.phase.waitingQuotaResetAction": "⏳ {model} hat das Nutzungslimit des Anbieters erreicht — das Kontingentfenster wird um {until} zurückgesetzt (bisher {elapsed} s). Zum schnelleren Fortsetzen Guthaben aufladen oder Tarif upgraden; die Aufgabe wartet sonst weiter und läuft beim Reset automatisch weiter."
 }

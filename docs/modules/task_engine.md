@@ -244,13 +244,18 @@ the marker carries the provider/model, the wait cause and whether the user can
 shorten the wait (recharge/upgrade), and never a locally chosen threshold.
 `explained_wait` owns it as a new reason (`'provider'`), so the reaper stamps
 the wait instead of reaping it, exactly like storage or writer-admission waits.
-The wait site clears the marker when the hold opens and ordinary dispatch
-resumes; a provider window that passes without activity is judged again after
-one silence threshold, so a genuinely wedged worker is still reaped. The wait
-blocks on the provider's gate signal (one abortable wait), not a poll: no model
-call, no token, no periodic wakeup. `stream.phase.waitingQuotaReset` renders the
-wait with the reset clock and the optional recharge/upgrade hint; the task
-keeps waiting in either case.
+The wait site (`tasks_pkg.provider_wait`, bound by `manager._stream`) clears
+the marker when the hold opens and ordinary dispatch resumes; a provider
+window that passes without activity is judged again after one silence
+threshold, so a genuinely wedged worker is still reaped. The wait blocks on the
+provider's gate/lane signal rather than polling the provider; the existing
+abort poll shared by every cancellable wait remains the only periodic wakeup,
+and each dispatch slice also refreshes the ordinary heartbeat as a second
+witness. No model call, token or extra process is spent. The marker also feeds
+`list_running_tasks().waitingFor`, so the sidebar/restart surfaces name what is
+waited on. `stream.phase.waitingQuotaReset` / `…Action` renders the wait with
+the reset clock and the optional recharge/upgrade hint; the task keeps waiting
+in either case.
 
 A quiet wait with no provider deadline keeps the existing retry cadence and
 dispatch heartbeats; only a provider-named hold gets the timed exemption. The

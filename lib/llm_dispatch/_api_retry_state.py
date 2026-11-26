@@ -174,6 +174,10 @@ class DispatchRetryState:
         self.provider_wait_cause: dict | None = None
         # Wall-clock end of the provider-named hold, when one was stated.
         self.provider_retry_at = 0.0
+        # Wall-clock deadline currently published by the task's provider-wait
+        # marker; the per-slice HUD tick reads the SAME deadline instead of
+        # overwriting it with a generic "waiting" frame.
+        self.provider_wait_until = 0.0
 
     def record_queue_wait(self, started_monotonic: float) -> None:
         """Accumulate only explicit dispatcher backpressure waits."""
@@ -201,7 +205,8 @@ class DispatchRetryState:
             transport_idle_s=elapsed,
             semantic_idle_s=elapsed,
             cooldown_cause=cooldown_cause,
-            cooldown_until=float(self.provider_retry_at or 0.0),
+            cooldown_until=float(
+                self.provider_wait_until or self.provider_retry_at or 0.0),
             requires_user_action=bool(
                 (self.provider_wait_cause or {}).get('action')),
         )

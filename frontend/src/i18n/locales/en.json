@@ -4493,7 +4493,7 @@
   "stream.phase.waitingForModel": "Waiting for {model} to start replying…",
   "stream.phase.waitingForResponse": "Waiting {elapsed}s for {model} to respond…",
   "stream.phase.waitingForProviderResponse": "Request sent {elapsed}s ago; the {model} model service has not responded yet…",
-  "stream.phase.waitingQuotaReset": "⛔ {model} subscription quota exhausted — waiting for the usage window to reset ({elapsed}s so far); will NOT auto-recover, switch model…",
+  "stream.phase.waitingQuotaReset": "⏳ {model} reached its upstream usage limit — waiting for the quota window to reset at {until} ({elapsed}s so far). The task continues automatically; no action is needed.",
   "stream.goal.latestTool": "Latest tool: {tool}",
   "stream.goal.toolError": "Latest tool error: {error}",
   "stream.goal.activeRoot": "Run ongoing · Iteration {iteration} · {role}",
@@ -7040,5 +7040,6 @@
   "settings.oauthQuotaReasonAccountCredential": "This plan's quota is readable only with an account-level credential (an Aliyun AccessKey or the console sign-in); the plan key cannot read it",
   "settings.oauthQuotaReasonNetwork": "Network unreachable; no quota was read",
   "settings.oauthQuotaReasonNotIntegrated": "Quota reading for this provider isn't integrated yet",
-  "settings.oauthQuotaReasonOther": "Quota read failed ({reason})"
+  "settings.oauthQuotaReasonOther": "Quota read failed ({reason})",
+  "stream.phase.waitingQuotaResetAction": "⏳ {model} reached its upstream usage limit — waiting for the quota window to reset at {until} ({elapsed}s so far). To resume sooner, recharge or upgrade your plan; the task keeps waiting either way and continues at the reset."
 }

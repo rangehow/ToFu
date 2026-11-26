@@ -116,7 +116,7 @@ def _should_announce(seconds: float) -> bool:
 @contextmanager
 def provider_wait(task, seconds, *, reason: str = '', model: str = '',
                   provider: str = '', action: str = '',
-                  action_hint: str = ''):
+                  action_hint: str = '', announce: bool = True):
     """Publish ``task`` as waiting on a provider-named hold for ``seconds``.
 
     ``seconds`` is the provider's reset/hold duration. The marker is removed
@@ -149,7 +149,7 @@ def provider_wait(task, seconds, *, reason: str = '', model: str = '',
     # Positive liveness evidence at entry, without a periodic beat: the
     # reaper reads the marker itself while the hold is live.
     task['_dispatch_heartbeat'] = now
-    if _should_announce(seconds):
+    if announce and _should_announce(seconds):
         _append_wait_phase(task, marker)
     try:
         yield marker

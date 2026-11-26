@@ -276,6 +276,43 @@ dialog.ui-dialog[open]{animation:ui-dialog-in var(--motion-base) var(--ease-stan
   padding:0 var(--space-5) var(--space-4);
 }
 
+/* Long-form reader: one scrolling document, with the actions on a separate
+   edge. The title can wrap and scroll as needed in a short viewport. */
+dialog.ui-dialog--reading{
+  --reading-dialog-inset:clamp(var(--space-4),4vw,var(--space-6));
+  --reading-dialog-gutter:clamp(var(--space-2),3vw,var(--space-6));
+  width:min(var(--conversation-reading-measure),calc(100% - 2 * var(--reading-dialog-gutter)));
+  max-width:none;
+  max-height:calc(100dvh - 2 * var(--reading-dialog-gutter));
+  background:var(--bg-primary);
+  overflow:hidden;
+}
+dialog.ui-dialog--reading[open]{display:flex;flex-direction:column}
+.ui-dialog__reading-pane{
+  min-height:0;overflow:auto;overscroll-behavior:contain;
+}
+.ui-dialog__reading-pane:focus-visible{
+  outline:calc(2 * var(--control-edge-inset)) solid var(--accent);
+  outline-offset:calc(-2 * var(--control-edge-inset));
+}
+.ui-dialog--reading .ui-dialog__header{
+  padding:var(--space-5) var(--reading-dialog-inset) 0;
+}
+.ui-dialog--reading .ui-dialog__title{
+  min-width:0;
+  font-size:var(--font-size-3xl);font-weight:var(--weight-semibold);
+  line-height:var(--leading-tight);overflow-wrap:anywhere;
+}
+.ui-dialog--reading .ui-dialog__body{
+  padding:var(--space-3) var(--reading-dialog-inset) var(--space-5);
+  color:var(--text-primary);overflow:visible;
+}
+.ui-dialog--reading .ui-dialog__footer{
+  flex-shrink:0;flex-wrap:wrap;
+  padding:var(--space-2) var(--reading-dialog-inset);
+  background:var(--bg-secondary);border-block-start:var(--control-edge-inset) solid var(--border);
+}
+
 /* Project workbench variant. Shared chrome stays in the kit rather than
    feature overrides; native modal/focus/dismissal behavior is unchanged. */
 dialog.ui-dialog--project{

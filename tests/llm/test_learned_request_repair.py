@@ -118,6 +118,13 @@ UNSUPPORTED_POSITIVE = [
     ('anthropic-tagged-thinking-display', _anthropic_error(
         'thinking.adaptive.display: Extra inputs are not permitted'),
      'thinking.display', 'invalid_request_error'),
+    # A gateway that serves an Anthropic-messages backend behind an OpenAI
+    # front names the one optional control it cannot represent. Its own text
+    # says to scope that control elsewhere; omitting it is the repair.
+    ('gateway-protocol-effort', 'API HTTP 400: ' + _anthropic_error(
+        'effort: cannot be represented by anthropic-messages; use scoped '
+        'provider_options when the destination has an equivalent option'),
+     'reasoning_effort', 'invalid_request_error'),
     ('plain-text-body', 'temperature: Extra inputs are not permitted',
      'temperature', ''),
 ]
@@ -255,6 +262,31 @@ def test_vocabulary_is_closed_and_excludes_required_fields():
 
 
 # ── Body transforms ──────────────────────────────────────────────────────
+
+def test_effort_repair_drops_both_wire_spellings():
+    """A Messages-shaped route spells the canonical effort ``effort``."""
+    body = {'model': 'm', 'messages': [], 'effort': 'low',
+            'reasoning_effort': 'low', 'temperature': 0}
+    assert request_repair.omit_request_parameter(body, 'reasoning_effort')
+    assert body == {'model': 'm', 'messages': [], 'temperature': 0}
+    assert not request_repair.omit_request_parameter(body, 'reasoning_effort')
+
+
+def test_gateway_protocol_effort_400_is_repaired_in_place():
+    """The real opencode 400 retries the same body without ``effort``."""
+    with pytest.raises(UnsupportedRequestParameterError) as raised:
+        _classify_http_error(400, _anthropic_error(
+            'effort: cannot be represented by anthropic-messages; use scoped '
+            'provider_options when the destination has an equivalent option'),
+            'claude-haiku-5-5', '[t]')
+    state = request_repair.RequestRepairState()
+    body = {'model': 'claude-haiku-5-5', 'effort': 'low'}
+    reason = request_repair.repair_rejected_request(
+        body, raised.value, state, now=NOW)
+    assert reason == 'request repair: omit unsupported parameter reasoning_effort'
+    assert body == {'model': 'claude-haiku-5-5'}
+    assert state.omitted_parameters == {'reasoning_effort'}
+
 
 def test_omission_removes_only_the_named_optional_state():
     thinking = {'type': 'adaptive', 'display': 'summarized'}

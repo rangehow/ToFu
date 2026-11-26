@@ -290,7 +290,14 @@ when the complete required projection cannot fit.
 Current-input callers refresh resolution after every changed measured
 projection (L1, retention, summary and recomposition), not only at entry. A
 failed-summary physical-fit check must use the same resolved output/window
-and must not bypass mandatory safety pressure. Receipts distinguish the output
+and must not bypass mandatory safety pressure. When the summary fails and the
+prompt no longer physically fits, the local refusal is the retryable
+`context_compaction` envelope (warning, `providerReached: false`, bounded
+reason) rather than a fatal internal error; the existing whole-turn retry
+re-attempts it under its finite budget and backoff, and live history is never
+truncated to manufacture a fit. A same-dispatch request repair (an optional
+control the summary route cannot represent) usually succeeds before any
+retry is needed. Receipts distinguish the output
 policy, requested and capped output, resolved output, resolution input and their
 sources; the archive preserves those fields, including an absent explicit cap
 as null. Aggregate reserved headroom includes safety and must not be labelled

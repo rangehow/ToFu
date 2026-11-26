@@ -74,18 +74,36 @@ class TestInternalErrorClassification:
         assert 'Keys / Providers' not in env['hint']
         assert '429' not in env['hint']
 
-    def test_context_compaction_error_is_internal_not_prompt_too_long(self):
+    def test_context_compaction_error_is_retryable_not_internal(self):
+        """A failed summary is recoverable; it must not settle a fatal turn.
+
+        Regression 2026-11-27 (conv coordinator-3f091eb9): the summary
+        dispatch 400'd on an unrepresentable ``effort``, the only auxiliary
+        route was excluded, and the local refusal settled the owner's Turn as
+        ``internal`` + ``retryable: false``. The provider was never contacted,
+        history was intact, and the next attempt can succeed after request
+        repair, so the correct envelope is the retryable compaction kind.
+        """
         from lib.error_envelope import from_exception
         from lib.error_envelope._classify import _classify_exception
         from lib.llm.llm_errors import ContextCompactionError
 
         exc = ContextCompactionError(
-            'Automatic context compaction failed locally.')
-        assert _classify_exception(exc) == 'internal'
+            'Automatic context compaction failed locally before provider '
+            'dispatch (summary_dispatch_failed); the prompt remains '
+            '1,557,691 tokens. No main-provider request was sent.',
+            reason='summary_dispatch_failed')
+        assert _classify_exception(exc) == 'context_compaction'
         env = from_exception(exc, model='kimi-k3', source='orchestrator')
-        assert env['kind'] == 'internal'
-        assert 'logs/error.log' in env['hint']
+        assert env['kind'] == 'context_compaction'
+        assert env['retryable'] is True
+        assert env['severity'] == 'warning'
+        assert env['failureStage'] == 'context_compaction'
+        assert env['reason'] == 'summary_dispatch_failed'
+        assert env['providerReached'] is False
+        assert 'summary_dispatch_failed' in env['detail']
         assert '上下文已超过模型上限' not in env['message']
+        assert 'logs/error.log' not in env['hint']
 
     def test_neuter_dispatch_string_errors_still_classify(self):
         """NEUTER: the new branch must NOT swallow dispatch-layer errors that

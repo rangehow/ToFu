@@ -198,6 +198,21 @@ def pricing_refresh():
 # ══════════════════════════════════════════════════════
 
 
+def _request_owned_slots(slots: list[dict]) -> list[dict]:
+    """One owner's live slots for Settings telemetry.
+
+    The dispatcher pool is process-wide; every row names the owner that
+    published it. Aggregating before this filter exposed other owners' models,
+    endpoints and last-error diagnostics to any authenticated reader.
+    """
+    from lib.identity import require_user_id
+
+    owner = require_user_id(
+        request_user_id(), context="dispatch telemetry owner")
+    return [row for row in slots
+            if int(row.get("owner_user_id") or 0) == owner]
+
+
 @api_v1_common_bp.route("/api/v1/dispatch/quota", methods=["GET"])
 def dispatch_quota():
     """Return 5-hour rolling request stats aggregated by model.
@@ -216,7 +231,7 @@ def dispatch_quota():
         from lib.llm_dispatch import get_dispatcher
 
         d = get_dispatcher()
-        slots = d.get_slots_info()
+        slots = _request_owned_slots(d.get_slots_info())
     except Exception as e:
         logger.warning("[dispatch/quota] Failed to get dispatcher info: %s", e)
         return api_ok({"models": {}, "total_requests_5h": 0, "total_requests_all": 0})
@@ -268,7 +283,7 @@ def dispatch_endpoint_metrics():
         from lib.llm_dispatch import get_dispatcher
 
         d = get_dispatcher()
-        slots = d.get_slots_info()
+        slots = _request_owned_slots(d.get_slots_info())
     except Exception as e:
         logger.warning("[dispatch/endpoint-metrics] Failed: %s", e, exc_info=True)
         return api_ok({"endpoints": {}, "ts": time.time()})
@@ -292,7 +307,7 @@ def dispatch_model_health():
         from lib.llm_dispatch import get_dispatcher
 
         d = get_dispatcher()
-        slots = d.get_slots_info()
+        slots = _request_owned_slots(d.get_slots_info())
     except Exception as e:
         logger.warning("[dispatch/model-health] Failed: %s", e, exc_info=True)
         return api_ok({"providers": {}, "ts": time.time()})

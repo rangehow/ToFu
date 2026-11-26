@@ -133,6 +133,68 @@ def test_key_override_rejects_an_unnamespaced_provider(monkeypatch):
     _run(exercise())
 
 
+def _slot(owner: int, *, model: str, base_url: str, diagnostic: str) -> dict:
+    return {
+        'owner_user_id': owner,
+        'key': f'credential-{owner}',
+        'model': model,
+        'provider_id': f'owner:{owner}:provider',
+        'capabilities': ['text'],
+        'base_url': base_url,
+        'requests_5h': 1,
+        'total_requests': 1,
+        'total_errors': 0,
+        'consecutive_errors': 0,
+        'rpm_current': 0,
+        'rpm_limit': 0,
+        'latency_ema_ms': 10.0,
+        'ttft_ema_ms': 5.0,
+        'throughput_ema_tps': 100.0,
+        'inflight': 0,
+        'available': True,
+        'last_error_time': 0.0,
+        'last_error_msg': diagnostic,
+    }
+
+
+def test_dispatch_telemetry_only_aggregates_the_request_owners_slots(monkeypatch):
+    """Quota, endpoint metrics and model health are owner-scoped, not fleet-wide."""
+    from routes import common
+
+    slots = [
+        _slot(1, model='owner-one-model', base_url='https://one.example',
+              diagnostic='owner one private diagnostic'),
+        _slot(2, model='owner-two-model', base_url='https://two.example',
+              diagnostic='owner two diagnostic'),
+    ]
+
+    class _StubDispatcher:
+        def get_slots_info(self):
+            return slots
+
+    monkeypatch.setattr('lib.llm_dispatch.get_dispatcher',
+                        lambda: _StubDispatcher())
+    app = Quart(__name__)
+
+    async def exercise():
+        import json
+
+        async with app.test_request_context('/api/v4/dispatch/quota'):
+            g.principal_context = _principal(2)
+            for operation in (common.dispatch_quota,
+                              common.dispatch_endpoint_metrics,
+                              common.dispatch_model_health):
+                response, status = operation()
+                assert status == 200
+                encoded = json.dumps(await response.get_json())
+                assert 'owner-one-model' not in encoded, operation.__name__
+                assert 'one.example' not in encoded, operation.__name__
+                assert 'owner one private diagnostic' not in encoded, operation.__name__
+                assert 'owner-two-model' in encoded, operation.__name__
+
+    _run(exercise())
+
+
 def test_key_stats_http_surface_uses_the_request_owner(flask_client, monkeypatch):
     """The mounted v4 route derives the namespace from the request principal."""
     from lib import key_stats

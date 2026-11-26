@@ -306,16 +306,20 @@ Problem: aggregate request failure rate attributed harness/transport faults to c
 
 #### HTTP owner boundary
 
-Problem: the key-health store is process-wide and `POST /api/v1/dispatch/key-override`
-trusted a caller-supplied `provider_id`; any authenticated principal could
-toggle another owner's credential, and `GET .../key-stats` labelled every
-process-wide row with the personal owner's namespace. Decision: both routes
-derive one namespace from `request_user_id()` (`owner:<owner>:`) at the HTTP
-boundary. The read filters the snapshot to that namespace before grouping; an
-override must name a provider inside it and is otherwise refused with 403, so
-a foreign or unnamespaced provider id never reaches the store. The store keeps
-its process-wide shape and full provider id; a direct in-process caller must
-pass the slot's `key_stats_provider_id()` (`lib/llm_dispatch/slot.py`).
+Problem: the key-health store and the dispatcher slot pool are process-wide.
+`POST /api/v1/dispatch/key-override` trusted a caller-supplied `provider_id`,
+so any authenticated principal could toggle another owner's credential;
+`GET .../key-stats` labelled every process-wide row with the personal owner's
+namespace; and the quota, endpoint-metrics and model-health routes aggregated
+every owner's slots, exposing their models, base URLs and last-error
+diagnostics. Decision: all four routes derive the owner from
+`request_user_id()` at the HTTP boundary. The key-health read filters its
+snapshot to that owner's `owner:<owner>:` namespace before grouping; an
+override must name a provider inside it and is otherwise refused with 403.
+Slot telemetry filters `get_slots_info()` rows by their explicit
+`owner_user_id` before aggregation. The stores keep their process-wide shape
+and full provider id; a direct in-process caller must pass the slot's
+`key_stats_provider_id()` (`lib/llm_dispatch/slot.py`).
 Alternatives rejected: adding an owner parameter to the JSON store (a second
 authority beside the already owner-prefixed pair key), and accepting a bare
 provider id by prefixing the caller's owner (it would keep an ambiguous write

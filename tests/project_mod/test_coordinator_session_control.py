@@ -6,7 +6,9 @@ import pytest
 
 from lib.identity import PrincipalContext
 from lib.conversation_sync.execution_identity import capture_execution_identity
-from tests.project_mod.test_coordinator_workers import runtime as worker_runtime, base_runtime, context
+from tests.project_mod.test_coordinator_workers import (
+    runtime as worker_runtime, base_runtime, context, revoke_standing_delegation,
+)
 
 __all__ = ('worker_runtime', 'base_runtime', 'context')
 
@@ -394,11 +396,14 @@ def test_follow_up_refuses_another_coordinators_worker(worker_runtime, monkeypat
 
 
 def test_a_nonhuman_wake_follows_up_its_workers_once_the_owner_message_reaches_it(
-        worker_runtime, monkeypatch):
+        worker_runtime, monkeypatch, tmp_path):
     """INCIDENT 2026-11-12 21:53: a commitment-due wake of the tofu Project Router received
     the owner's instruction (a Global Router forward steered into it at 21:42) and
     followed up ten Workers; each was refused 'Synthetic authorization origin denied'
-    with retry advice. The steered owner message is that wake's request."""
+    with retry advice. The steered owner message is that wake's request. Owner decision
+    2026-11-25: the wake acts under the standing delegation, so this refusal is
+    specified with that delegation explicitly revoked."""
+    revoke_standing_delegation(monkeypatch, tmp_path)
     from lib.conversation_sync import runtime
     r = worker_runtime
     worker, row = _ended_worker(r, monkeypatch)

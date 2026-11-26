@@ -30,7 +30,7 @@ from tests.project_mod.test_coordinator_continuation import (
 )
 from tests.project_mod.test_coordinator_dependency_links import completed
 from tests.project_mod.test_coordinator_worker_handoff import next_human_attempt
-from tests.project_mod.test_coordinator_workers import _commitment_wake
+from tests.project_mod.test_coordinator_workers import _commitment_wake, revoke_standing_delegation
 
 pytestmark = pytest.mark.unit
 
@@ -204,7 +204,7 @@ def test_a_continuation_publishes_its_review_of_another_requests_worker(run, mon
 @pytest.mark.parametrize('refusal', [
     'nonhuman_request', 'revoked_grant', 'other_decision', 'owner_review',
     'changed_note', 'unregistered_checkpoint', 'earlier_result'])
-def test_publishing_an_accepted_review_keeps_every_authority_refusal(run, monkeypatch, refusal):
+def test_publishing_an_accepted_review_keeps_every_authority_refusal(run, monkeypatch, tmp_path, refusal):
     from lib import integration_control
 
     default_releases = []
@@ -231,6 +231,9 @@ def test_publishing_an_accepted_review_keeps_every_authority_refusal(run, monkey
     arguments = {'assignment_id': worker['id'], 'result_revision': 3, 'decision': 'accept', 'note': NOTE,
                  'checkpoint_sha': checkpoint}
     if refusal == 'nonhuman_request':
+        # The standing delegation covers a wake (owner decision 2026-11-25); its
+        # revocation is what refuses the publish as a nonhuman request.
+        revoke_standing_delegation(monkeypatch, tmp_path)
         _commitment_wake(r)
     elif refusal == 'revoked_grant':
         r.c.repo.revoke(worker['id'], expected_revision=worker['grant']['revision'])

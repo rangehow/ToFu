@@ -178,13 +178,14 @@ def test_project_history_lists_worker_without_delegation_and_exact_lookup_keeps_
     {'initiator': 'human', 'sourceConversationId': 'worker-a'},  # a project report relay
     {'initiator': 'human', 'brain': True},                       # a Watchdog notice
 ])
-def test_a_router_wake_reads_its_project_workers_but_authorizes_none(runtime, origin):
+def test_a_router_wake_reads_its_project_workers_and_acts_under_the_standing_delegation(runtime, origin):
     """RESTART-FORENSICS-1 (2026-11-11 16:40-17:13Z): after the restart, every
     get_project_workers of a Global Router wake (report relay 8759f368, Watchdog notice
     b37ee899) failed with 'Synthetic authorization origin denied': the read resolved the
     wake's nonhuman input as its request's authorization source. A wake has no request
-    of its own, so it reads the Coordinator's project Workers with no current request;
-    delegation still refuses."""
+    of its own, so it reads the Coordinator's project Workers with no current request.
+    It may still act on Workers on the lead's own judgment (owner decision 2026-11-25,
+    docs/ROUTER.md R9); the new Worker names the wake's own reply as its source."""
     r = runtime
     delegated = r.call('delegate_project_work', **r.args)
     assert delegated.get('dispatch') == 'accepted', delegated
@@ -202,11 +203,15 @@ def test_a_router_wake_reads_its_project_workers_but_authorizes_none(runtime, or
     assert [worker['current_request'] for worker in listed['workers']] == [False]
     assert 'request_usage' not in listed
     assert r.call('get_project_workers', scope='project')['workers'] == listed['workers']
-    # The wake still authorizes nothing: no new Worker, and no request to finish.
-    refused = r.call('delegate_project_work', **{**r.args, 'idempotency_key': 'part-two'})
-    assert 'error' in refused and len(r.calls) == 1
+    # The wake acts under the standing delegation: the new Worker names its own reply.
+    second = r.call('delegate_project_work', **{**r.args, 'idempotency_key': 'part-two'})
+    assert second.get('dispatch') == 'accepted', second
+    source = r.c.repo.read(second['assignment_id'])['request']['authorizationSource']
+    assert source['turnId'] == 'coordinator-turn' and source['ownerDelegation'], source
+    assert len(r.calls) == 2
+    # Finish passes the authority gate; without a durable report it still refuses.
     finished = r.call('finish_project_request', report_turn_id='report-turn', outcome='complete')
-    assert 'Synthetic' in str(finished.get('error')), finished
+    assert 'durable report' in str(finished.get('error')), finished
     # Default deny is unchanged: only the nonhuman-source verdict falls back, after the
     # project, binding and attempt fences passed. A wake whose binding moved reads nothing.
     r.task['_coordinatorDispatchScope'] = {'user_id': 7, 'project_path': '/project',
@@ -238,11 +243,30 @@ def _commitment_wake(r):
     r.turns['coordinator-turn']['parentTurnId'] = 'notice-turn'
 
 
-def test_a_nonhuman_wake_refuses_worker_actions_with_its_cause_and_recovery(runtime):
+def revoke_standing_delegation(monkeypatch, tmp_path, owner=7):
+    """The owner's explicit revocation, in an isolated store.
+
+    The delegation is standing (owner decision 2026-11-25, docs/ROUTER.md R9): a
+    wake, relay or notice Turn acts on Workers without an owner message. A stored
+    revocation is the one state that stops it, so specs that need an authority
+    refusal first revoke it here instead of relying on the old grant switch.
+    """
+    from lib import lifecycle_approval as gate
+    monkeypatch.setattr(gate, '_APPROVALS_FILE', str(tmp_path / 'lifecycle_approvals.json'))
+    monkeypatch.setattr(gate, '_STATE_FILE', str(tmp_path / 'lifecycle_state.json'))
+    gate.set_delegation(owner, False, grantee=None, provenance={
+        'kind': 'authenticated-request', 'ownerUserId': owner, 'credential': 'header'})
+
+
+def test_a_revoked_delegation_refuses_a_nonhuman_wake_with_its_cause_and_recovery(
+        runtime, monkeypatch, tmp_path):
     """INCIDENT 2026-11-12 21:53 (coordinator-1a390889, attempt a328c186): a commitment-due
     wake refused ten follow_ups, a delegation and a cancel with a bare 'Synthetic
-    authorization origin denied' whose recovery said to retry, so the lead retried."""
+    authorization origin denied' whose recovery said to retry, so the lead retried.
+    Owner decision 2026-11-25: the wake acts under the standing delegation; its
+    revocation still produces a typed refusal with the same cause and recovery."""
     r = runtime
+    revoke_standing_delegation(monkeypatch, tmp_path)
     _commitment_wake(r)
     refused = r.call('delegate_project_work', **r.args)
     assert refused['code'] == 'nonhuman_request' and refused['execution_started'] is False, refused
@@ -252,9 +276,12 @@ def test_a_nonhuman_wake_refuses_worker_actions_with_its_cause_and_recovery(runt
     assert not r.calls and not r.c.repo.list()
 
 
+# With the standing delegation revoked, the owner's own message is again the only source.
 @pytest.mark.parametrize('case', ['not-yet-delivered', 'nonhuman-steer', 'queued', 'relayed-author'])
-def test_only_an_owner_message_the_model_received_authorizes_a_nonhuman_wake(runtime, case):
+def test_with_the_delegation_revoked_only_a_received_owner_message_authorizes_a_wake(
+        runtime, monkeypatch, tmp_path, case):
     r = runtime
+    revoke_standing_delegation(monkeypatch, tmp_path)
     _commitment_wake(r)
     text = r.c.turn['projection']['content']
     stored, local = _owner_steer(text, state='pending'), _owner_steer(text)
@@ -357,8 +384,10 @@ def test_the_owners_answer_to_a_wakes_question_is_its_request(runtime, delivery)
 
 
 @pytest.mark.parametrize('case', ['unanswered', 'not-delivered', 'another-question', 'not-ask-human'])
-def test_only_a_received_owner_answer_on_the_card_authorizes_a_wake(runtime, case):
+def test_with_the_delegation_revoked_only_a_received_owner_answer_authorizes_a_wake(
+        runtime, monkeypatch, tmp_path, case):
     r = runtime
+    revoke_standing_delegation(monkeypatch, tmp_path)
     _commitment_wake(r)
     text = r.c.turn['projection']['content']
     _answered_question(r, text, answered=case != 'unanswered')
@@ -392,12 +421,14 @@ def test_coordinator_source_reads_carry_turn_metadata_and_keep_the_human_body_fe
         assert ('coordinator-turn', True) not in observed
 
 
-@pytest.mark.parametrize('violation', ['synthetic', 'unattended', 'source', 'attempt', 'parent', 'plan', 'readonly', 'binding', 'no-policy', 'model-argument'])
+# A virtual-user parent is no longer an invalid source for a lead: source_for_task falls
+# back to the standing delegation (docs/ROUTER.md R9), specified by
+# tests/router/test_lead_delegation.py. The remaining violations still refuse.
+@pytest.mark.parametrize('violation', ['synthetic', 'unattended', 'attempt', 'parent', 'plan', 'readonly', 'binding', 'no-policy', 'model-argument'])
 def test_invalid_source_never_creates_conversation_or_grant(runtime, violation):
     r = runtime
     if violation == 'synthetic': r.task['_principalContext']['kind'] = 'system'
     if violation == 'unattended': r.task['_attended'] = False
-    if violation == 'source': r.c.turn['actor'] = 'virtual_user'
     if violation == 'attempt': r.attempts['coordinator-attempt']['taskId'] = 'another-task'
     if violation == 'parent': r.turns['coordinator-turn']['parentTurnId'] = 'missing'
     if violation == 'plan': r.task['config']['planMode'] = True
@@ -1845,7 +1876,9 @@ def test_a_delivered_result_keeps_its_review(runtime, monkeypatch):
     assert r.c.repo.read(row['id'])['review']['decision'] == 'accept'
 
 
-@pytest.mark.parametrize('violation', ['readonly', 'synthetic', 'unattended', 'source'])
+# A virtual-user parent is not a request-authority gate for a lead's own act: the
+# standing delegation covers it (docs/ROUTER.md R9). The other gates stay.
+@pytest.mark.parametrize('violation', ['readonly', 'synthetic', 'unattended'])
 def test_role_visible_delegation_keeps_request_authority_gates(runtime, violation):
     from tests.tasks_pkg.test_coordinator_tool_surface import assemble, names, wire
 
@@ -1854,10 +1887,8 @@ def test_role_visible_delegation_keeps_request_authority_gates(runtime, violatio
         r.task['config']['readOnlyPaths'] = ['/project']
     elif violation == 'synthetic':
         r.task['_principalContext']['kind'] = 'system'
-    elif violation == 'unattended':
-        r.task['_attended'] = False
     else:
-        r.c.turn['actor'] = 'virtual_user'
+        r.task['_attended'] = False
     tools = assemble(r.task)
     assert 'delegate_project_work' in names(wire(r.task, tools)['tools'])
     result = r.call('delegate_project_work', **r.args)

@@ -83,9 +83,12 @@ def test_every_number_kind_is_checked_and_layout_is_not_content():
 
 # ── pipeline ────────────────────────────────────────────────────────────────
 
-def _ctx(tmp_path: Path) -> dict:
+def _ctx(tmp_path: Path, bib_extra: str = '') -> dict:
     paper = tmp_path / 'paper'
     shutil.copytree(FIXTURES / 'sample_paper', paper)
+    if bib_extra:
+        (paper / 'references.bib').write_text(
+            (paper / 'references.bib').read_text() + bib_extra, encoding='utf-8')
     brief = json.loads((paper / pl.BRIEF_FILE).read_text())
     ctx = {'paper_dir': str(paper), 'workdir': str(tmp_path / 'work'), 'brief': brief,
            'doc_type': document_type(brief['type']), 'run_started': 100.0, 'artifacts': {}}
@@ -117,6 +120,66 @@ def test_section_and_edit_gate_use_the_same_provenance(tmp_path):
     assert any('no-invented-numbers' in e and "'37'" in e for e in errors)
     assert not any('no-invented-numbers' in e for e in
                    pl._section_check(ctx, 'experiments', 'Loss reaches 3.12.'))
+
+
+def test_bibliography_supplies_citation_keys_not_numbers(tmp_path):
+    """A bib entry's volume/pages/number are metadata, not numeric sources:
+    volume = {37} must not make a prose "37" look sourced."""
+    ctx = _ctx(tmp_path, '\n@article{vol37, title={T}, volume={37}, '
+                         'pages={370--379}, number={37}, year={2024}}\n')
+    assert 'bibliography' not in pl._provenance_sources(ctx)
+    assert not any('unknown keys' in error for error in
+                   pl._section_check(ctx, 'experiments', r'See \citep{vol37}.'))
+    errors = pl._section_check(ctx, 'experiments', 'We train on 37 tasks.')
+    assert any('no-invented-numbers' in error and "'37'" in error
+               for error in errors), errors
+
+
+@pytest.mark.parametrize('volume', ['37', '38'])
+def test_changing_a_bib_volume_does_not_change_number_provenance(tmp_path, volume):
+    ctx = _ctx(tmp_path, f'\n@article{{vol{volume}, title={{T}}, '
+                         f'volume={{{volume}}}, pages={{1--2}}, number={{1}}, '
+                         'year={2024}}\n')
+    cited = pl._section_check(ctx, 'experiments', f'See \\citep{{vol{volume}}}.')
+    assert not any('unknown keys' in error for error in cited), cited
+    errors = pl._section_check(ctx, 'experiments', f'We train on {volume} tasks.')
+    assert any('no-invented-numbers' in error and f"'{volume}'" in error
+               for error in errors), errors
+
+
+def test_deliver_refuses_a_number_that_only_the_bibliography_states(tmp_path):
+    ctx = _ctx(tmp_path, '\n@article{vol37, title={T}, volume={37}, '
+                         'pages={370--379}, number={37}, year={2024}}\n')
+    ctx['artifacts']['render'] = {'sections': {
+        'experiments': 'We train on 37 tasks.'}}
+    art = pl._run_deliver(ctx)
+    assert art.get('refused') is True
+    assert any("unsourced number '37'" in error
+               for error in pl._gate_deliver(ctx, art))
+
+
+def test_a_draft_bibliography_file_or_environment_is_not_a_numeric_source(tmp_path):
+    """An existing draft's .bib file and manual thebibliography block are
+    bibliography metadata too; only the prose is a numeric source."""
+    manual = (r'\begin{thebibliography}{9}\bibitem{x}Vol. 37, pp. 370--379.'
+              r'\end{thebibliography}')
+    ctx = {
+        'paper_dir': str(tmp_path), 'workdir': str(tmp_path),
+        'brief': {'draft': {'main': 'main.tex'}, 'type': 'paper'},
+        'doc_type': document_type('paper'),
+        'artifacts': {
+            'dossier': {'facts': [], 'figures': [], 'bib': '',
+                        'bib_keys': ['x']},
+            'draft': {'files': {'references.bib': '@article{x, volume={37}}',
+                                'refs.tex': manual}},
+        },
+        '_draft_text': manual,
+    }
+    assert set(pl._provenance_sources(ctx)) == {'draft:refs.tex', 'draft (expanded)'}
+    assert '37' not in '\n'.join(pl._provenance_sources(ctx).values())
+    errors = pl._section_check(ctx, 'experiments', 'We train on 37 tasks.')
+    assert any('no-invented-numbers' in error and "'37'" in error
+               for error in errors), errors
 
 
 def test_existing_draft_delivers_only_its_changed_files_for_checking(tmp_path):

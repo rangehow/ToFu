@@ -17,7 +17,7 @@ from lib.model_routing import repository as repository_module
 from lib.model_routing.domain import ModelRoutingError, normalize_document
 from lib.model_routing.repository import (
     InMemoryModelRoutingRepository, ModelRoutingRepository, OwnerBoundary)
-from lib.storage.errors import StorageError
+from lib.storage.errors import COMMAND_ID_REUSED_MESSAGE, StorageError
 
 BOUNDARY = OwnerBoundary.create(1)
 
@@ -131,6 +131,26 @@ def test_an_in_place_change_still_commits(notifications):
     assert authority.document["models"][0]["display_name"] == "Renamed"
 
 
+class _RacingAuthority(_Authority):
+    """Another writer wins the CAS after this caller's read, N times."""
+
+    def __init__(self, document: dict, races: int):
+        super().__init__(document)
+        self.races = races
+
+    def command(self, operation, payload, command_id):
+        if self.races:
+            self.races -= 1
+            # The winner committed between our read and our CAS.
+            self.revision += 1
+            self.document['revision'] = self.revision
+            raise StorageError(
+                'database_conflict',
+                f'Model-routing revision changed from {payload["expected_revision"]} '
+                f'to {self.revision}')
+        return super().command(operation, payload, command_id)
+
+
 def test_a_concurrent_commit_is_rebased_not_ignored(notifications):
     authority = _Authority(_document())
     repository = _repository(authority)
@@ -151,6 +171,56 @@ def test_a_concurrent_commit_is_rebased_not_ignored(notifications):
     assert authority.commits == 1
     assert result.revision == 5
     assert authority.document["models"][0]["display_name"] == "Rename 2"
+
+
+def test_every_observed_cas_race_is_replayed_not_capped(notifications):
+    """The retry is conflict-driven: four races in a row still converge."""
+    authority = _RacingAuthority(_document(), races=4)
+    repository = _repository(authority)
+    attempts = {"n": 0}
+
+    def mutation(working: dict) -> None:
+        attempts["n"] += 1
+        working["models"][0]["display_name"] = f"Race {attempts['n']}"
+
+    result = repository.mutate(BOUNDARY, mutation)
+
+    assert attempts["n"] == 5
+    assert authority.races == 0
+    assert authority.commits == 1
+    assert result.revision == 8
+    assert authority.document["models"][0]["display_name"] == "Race 5"
+
+
+def test_a_non_revision_storage_conflict_is_never_replayed(notifications):
+    """Only the aggregate's revision CAS miss is a replayable race."""
+
+    class _ReusedCommand(_Authority):
+        def command(self, operation, payload, command_id):
+            raise StorageError('database_conflict', COMMAND_ID_REUSED_MESSAGE)
+
+    repository = _repository(_ReusedCommand(_document()))
+
+    with pytest.raises(StorageError) as refused:
+        repository.mutate(
+            BOUNDARY,
+            lambda working: working['models'][0].update(display_name='Changed'))
+
+    assert refused.value.code == 'database_conflict'
+    assert refused.value.message == COMMAND_ID_REUSED_MESSAGE
+
+
+def test_storage_cas_conflict_is_a_domain_revision_conflict(notifications):
+    """A storage CAS failure is translated where the caller can replay it."""
+    authority = _RacingAuthority(_document(), races=1)
+    repository = _repository(authority)
+
+    with pytest.raises(ModelRoutingError) as refused:
+        repository.compare_and_swap(
+            BOUNDARY, copy.deepcopy(authority.document), expected_revision=3)
+
+    assert refused.value.kind == "model_routing_revision_conflict"
+    assert authority.commits == 0
 
 
 def test_the_in_memory_mirror_also_skips_a_no_op_mutation(notifications):

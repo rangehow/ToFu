@@ -114,11 +114,12 @@ def test_one_changed_table_cell_fails_against_the_declared_data_file(tmp_path):
 
 def test_table_values_may_round_to_the_written_precision(tmp_path):
     paper = _paper(tmp_path)
-    (paper / 'results' / 'cells.csv').write_text('loss\n0.8734\n', encoding='utf-8')
+    (paper / 'results' / 'cells.csv').write_text('run,loss\nours,0.8734\n', encoding='utf-8')
     source = (r'\section{Introduction}See Appendix~\ref{app:cells}.' '\n'
               r'\appendix' '\n'
               r'\section{Results}' '\n' r'\label{app:cells}' '\n'
-              r'\begin{table}\begin{tabular}{lr}loss & 0.873 \\ '
+              r'\begin{table}\begin{tabular}{lr}run & loss \\ '
+              r'ours & 0.873 \\ '
               r'\end{tabular}\end{table}' '\n')
     plan = {'schema': ap.SCHEMA, 'sections': [
         {'id': 'app:cells', 'title': 'Results',
@@ -127,6 +128,111 @@ def test_table_values_may_round_to_the_written_precision(tmp_path):
     # The table has no tab: label, so label the float and re-run.
     source = source.replace(r'\end{table}', r'\label{tab:cells}\end{table}')
     assert ap.audit(source, plan, paper)['failures'] == []
+
+
+def test_a_value_from_the_wrong_column_is_refused_even_though_it_is_in_the_file(tmp_path):
+    """Paper C's defect: swap two cells of one row. Both values occur in the
+    data file, so traceability alone passes; positional comparison reads each
+    cell's own column and names both wrong cells."""
+    plan = json.loads(json.dumps(PLAN))
+    plan['sections'][0]['evidence'][0].update(
+        columns=['arm', 'loss', 'accuracy'], key='arm')
+    broken = SOURCE.replace('bf16 & 3.205 & 39.2', 'bf16 & 39.2 & 3.205')
+    report = ap.audit(broken, plan, _paper(tmp_path))
+    details = '\n'.join(report['failures'])
+    assert "row 'bf16' column 2 ('loss') states '39.2'" in details
+    assert "row 'bf16' column 3 ('accuracy') states '3.205'" in details
+
+
+def test_a_36_cell_table_filled_from_the_wrong_column_is_refused(tmp_path):
+    """Six rows by six metrics: the sibling's 36-cell table. One cell is set
+    to the correct value of the next metric (it exists in the file), which the
+    old traceability check accepted."""
+    paper = _paper(tmp_path)
+    metrics = [f'm{index}' for index in range(1, 7)]
+    values = {f'r{row}': [f'{row}.{column}' for column in range(1, 7)]
+              for row in range(1, 7)}
+    csv_text = ('model,' + ','.join(metrics) + '\n'
+                + '\n'.join(key + ',' + ','.join(cells)
+                            for key, cells in values.items()) + '\n')
+    assert sum(len(cells) for cells in values.values()) == 36
+    (paper / 'results' / 'cells.csv').write_text(csv_text, encoding='utf-8')
+    table_rows = ['model & ' + ' & '.join(metrics) + r' \\']
+    for key, cells in values.items():
+        row = list(cells)
+        if key == 'r3':
+            row[3] = cells[4]  # m4 states m5's value; m5 itself stays correct
+        table_rows.append(f'{key} & ' + ' & '.join(row) + r' \\')
+    source = (r'\section{Introduction}See Appendix~\ref{app:cells}.' '\n'
+              r'\appendix' '\n'
+              r'\section{Full per-cell results}' '\n'
+              r'\label{app:cells}' '\n'
+              r'\begin{table}[t]' '\n'
+              r'\begin{tabular}{lrrrrrr}' '\n'
+              r'\toprule' '\n'
+              + table_rows[0] + '\n'
+              r'\midrule' '\n'
+              + '\n'.join(table_rows[1:]) + '\n'
+              r'\bottomrule' '\n'
+              r'\end{tabular}' '\n'
+              r'\caption{Every cell.}' '\n'
+              r'\label{tab:cells}' '\n'
+              r'\end{table}' '\n')
+    plan = {'schema': ap.SCHEMA, 'sections': [
+        {'id': 'app:cells', 'title': 'Full per-cell results',
+         'evidence': [{'kind': 'table', 'label': 'tab:cells',
+                       'path': 'results/cells.csv',
+                       'columns': ['model'] + metrics, 'key': 'model'}]}]}
+    report = ap.audit(source, plan, paper)
+    assert any("row 'r3' column 5 ('m4') states '3.5'" in failure
+               for failure in report['failures']), report['failures']
+
+
+def test_explicit_columns_accept_a_header_that_does_not_name_the_data_columns(tmp_path):
+    plan = json.loads(json.dumps(PLAN))
+    plan['sections'][0]['evidence'][0].update(
+        columns=['arm', 'loss', 'accuracy'], key='arm')
+    source = SOURCE.replace('Arm & Loss & Accuracy', 'Model & Val loss & Acc.')
+    assert ap.audit(source, plan, _paper(tmp_path))['failures'] == []
+
+
+def test_a_table_without_columns_or_a_matching_header_is_refused(tmp_path):
+    source = SOURCE.replace('Arm & Loss & Accuracy', 'Model & Val loss & Acc.')
+    report = ap.audit(source, PLAN, _paper(tmp_path))
+    assert any('does not declare its data columns' in failure
+               and 'columns' in failure for failure in report['failures'])
+
+
+def test_a_table_with_only_a_numeric_header_has_no_value_to_check(tmp_path):
+    source = SOURCE.replace('Arm & Loss & Accuracy', 'Model & Top-1')
+    source = source.replace('fp32 & 3.112 & 41.8 \\\\', '')
+    source = source.replace('bf16 & 3.205 & 39.2 \\\\', '')
+    plan = json.loads(json.dumps(PLAN))
+    plan['sections'][0]['evidence'][0].update(
+        columns=['arm', 'loss'], key='arm')
+    report = ap.audit(source, plan, _paper(tmp_path))
+    assert any('has no numeric cell to trace' in failure
+               for failure in report['failures']), report['failures']
+
+
+def test_columns_schema_requires_an_ordered_mapping_and_a_key_in_it(tmp_path):
+    paper = _paper(tmp_path)
+    entry = {'kind': 'table', 'label': 'tab:cells', 'path': 'results/cells.csv',
+             'columns': ['arm', 'loss'], 'key': 'accuracy'}
+    plan = {'schema': ap.SCHEMA, 'sections': [
+        {'id': 'app:cells', 'title': 'Cells', 'evidence': [entry]}]}
+    errors = ap.plan_errors(plan, paper)
+    assert any("'accuracy' is not one of the declared columns" in error
+               for error in errors), errors
+    entry['columns'] = ['arm']
+    errors = ap.plan_errors(plan, paper)
+    assert any('row-key column and at least one value column' in error
+               for error in errors), errors
+    entry.pop('key')
+    entry['kind'] = 'data'
+    entry['columns'] = ['arm', 'loss']
+    errors = ap.plan_errors(plan, paper)
+    assert any('columns only apply to table evidence' in error for error in errors)
 
 
 def test_an_unreferenced_appendix_section_is_refused(tmp_path):

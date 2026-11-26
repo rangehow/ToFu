@@ -447,9 +447,17 @@ visitor's OS and architecture; an empty `downloads` list keeps the release
 link. Remote node builds no longer exist. Stable registry/install-directory,
 bundle IDs and protocol/config keys preserve upgrades.
 `lib/desktop_dist/store.py` serves only exact manifest keys; mirrors/builders
-publish atomically and keep a last-known-good on refresh failure. Publication
+publish atomically and keep a last-known-good on refresh failure. A
+server-built artifact is recorded with `source='built'` and the commit it came
+from (`git_sha`), so it outranks the same platform's older mirrored release;
+the mirror never replaces a built file. VERSION alone cannot distinguish a
+rebuilt installer from an earlier one with the same number, so `tofu.spec`
+freezes `BUILD_REVISION` into the bundle
+(`lib/runtime/build_identity.py`) and the
+copyable desktop diagnostics print `build revision:`. Publication
 requires the changelog, complete platform/component assets and size floors;
-each native build runs a frozen-runtime smoke before packaging. The two macOS
+each native build runs a frozen-runtime smoke before packaging and the smoke
+line names the same revision. The two macOS
 DMGs also require Developer ID signing, notarization, stapling and native
 verification of the final image and its mounted app before promotion (see the
 [desktop release runbook](../../desktop/README.md#macos-release-trust)). The full-app

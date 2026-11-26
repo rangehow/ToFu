@@ -12,8 +12,15 @@ structural, never length-based:
     a prompt, a proof, a captured command output or a checklist -- or an
     explicit ``NOT-MEASURED`` reason;
   * a results table's every numeric cell traces to the declared data file
-    (rounding allowed, same rules as ``provenance``); the declared file may not
-    be the ``.tex`` that renders the table, which would make the check circular.
+    (rounding allowed, same rules as ``provenance``); an ordered ``columns``
+    mapping names the data column behind each table column, so a value that
+    exists in the file but comes from another column is refused; the declared
+    file may not be the ``.tex`` that renders the table, which would make the
+    check circular.
+
+A ``columns`` mapping proves the cell-to-column position, never the column's
+meaning: a plan that names a loss column "accuracy" still passes. That
+judgment stays with the evidence audit and is stated in the documentation.
 
 Entry points: ``load_plan``, ``plan_errors``, ``appendix_sections``, ``audit``.
 Dependencies: ``lib.paper.latex_layout`` (heading scanner) and
@@ -21,8 +28,11 @@ Dependencies: ``lib.paper.latex_layout`` (heading scanner) and
 """
 from __future__ import annotations
 
+import csv
+import io
 import json
 import re
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from lib.paper.latex_layout import iter_section_headings
@@ -44,7 +54,8 @@ EVIDENCE_KINDS = ('table', 'figure', 'data', 'prompt', 'proof', 'command',
                   'checklist')
 
 _SECTION_KEYS = {'id', 'title', 'kind', 'evidence', 'not_measured', 'note'}
-_EVIDENCE_KEYS = {'kind', 'path', 'label', 'command', 'locator', 'note'}
+_EVIDENCE_KEYS = {'kind', 'path', 'label', 'command', 'locator', 'note',
+                  'columns', 'key'}
 _DATA_SUFFIXES = ('.csv', '.tsv', '.json', '.jsonl', '.yaml', '.yml', '.txt',
                   '.log', '.md')
 _ID_RE = re.compile(r'^app:[A-Za-z0-9][A-Za-z0-9:._-]*$')
@@ -142,6 +153,41 @@ def _evidence_errors(entry, root: Path, where: str) -> list[str]:
         errors.append(f'{where}: figure label {label!r} must start with fig:')
     if kind == 'command' and not str(entry.get('command') or '').strip():
         errors.append(f'{where}: command evidence records the command it ran')
+    errors += _columns_errors(entry, kind, where)
+    return errors
+
+
+def _columns_errors(entry: dict, kind, where: str) -> list[str]:
+    """Schema for an ordered table-to-data column mapping.
+
+    ``columns`` lists one data-file column per table column, in table order;
+    the first (or ``key``) identifies the row. It is optional only for plans
+    written before the mapping existed: the audit infers it from a matching
+    table header where it can, and refuses the table where it cannot.
+    """
+    columns, key = entry.get('columns'), entry.get('key')
+    errors = []
+    if columns is None and key is not None:
+        return [f'{where}: key {key!r} needs the ordered columns it names']
+    if columns is None:
+        return errors
+    if kind != 'table':
+        return [f'{where}: columns only apply to table evidence']
+    if (not isinstance(columns, list) or len(columns) < 2
+            or not all(isinstance(column, str) and column.strip()
+                       for column in columns)):
+        return [f'{where}: columns must list the row-key column and at least one '
+                'value column of the data file, in table order']
+    names = [column.strip() for column in columns]
+    if len(set(names)) != len(names):
+        errors.append(f'{where}: columns repeats a data column; each table column '
+                      'maps once')
+    if key is not None:
+        if not isinstance(key, str) or not key.strip():
+            errors.append(f'{where}: key must name one of the declared columns')
+        elif key.strip() not in names:
+            errors.append(f'{where}: key {key!r} is not one of the declared '
+                          f'columns {names}')
     return errors
 
 
@@ -282,28 +328,396 @@ def _tabular_body(block: str) -> str:
     return block[pos:stop]
 
 
+#: An ordered table-to-data mapping: ``columns`` names the data-file column
+#: behind each table column, ``key`` (default ``columns[0]``) names the column
+#: whose value identifies the row. The gate compares each cell with that row's
+#: value in that column; a value from another column of the same row fails.
+_COLUMNS_HINT = ('add "columns": [...] in table order (one data-file column per '
+                 'table column) and name the row identifier with "key"')
+_COMMENT_RE = re.compile(r'(?<!\\)%.*$', re.MULTILINE)
+_COMMAND_RE = re.compile(r'\\([A-Za-z@]+)\*?')
+_ROW_PADDING_RE = re.compile(r'^\s*\[[^\]]*\]')
+_HEADER_RULE_RE = re.compile(
+    r'\\(?:midrule|cmidrule(?:\[[^\]]*\])?(?:\([^)]*\))?\{[^}]*\}'
+    r'|cline\{[^}]*\})')
+_TABLE_RULES = (
+    re.compile(r'\\(?:toprule|midrule|bottomrule|hline|addlinespace|'
+               r'endhead|endfirsthead|endfoot|endlastfoot|noalign)\b(?:\[[^\]]*\])?'),
+    re.compile(r'\\cmidrule(?:\[[^\]]*\])?(?:\([^)]*\))?\{[^}]*\}'),
+    re.compile(r'\\cline\{[^}]*\}'),
+    re.compile(r'\\specialrule\{[^}]*\}\{[^}]*\}\{[^}]*\}'),
+    re.compile(r'\\rowcolor(?:\[[^\]]*\])?\{[^{}]*\}'),
+    re.compile(r'\\cellcolor(?:\[[^\]]*\])?\{[^{}]*\}'),
+    re.compile(r'\\arrayrulecolor\{[^{}]*\}'),
+)
+_WRAPPER_COMMANDS = frozenset((
+    'multicolumn', 'multirow', 'makecell', 'shortstack', 'thead', 'text',
+    'textbf', 'textit', 'emph', 'underline', 'mathrm', 'mathbf', 'mathit',
+    'textsc', 'texttt', 'textrm', 'textsf', 'num', 'textsuperscript',
+    'textsubscript'))
+
+
+class _DataFileError(ValueError):
+    """The declared data file has no columns a table can be checked against."""
+
+
+def _split_top_level(text: str, separator: str) -> list[str]:
+    """Split on ``separator`` outside braces and escaped characters."""
+    parts, start, depth, index = [], 0, 0, 0
+    while index < len(text):
+        if depth == 0 and text.startswith(separator, index):
+            parts.append(text[start:index])
+            index += len(separator)
+            start = index
+            continue
+        char = text[index]
+        if char == '\\':
+            index += 2
+            continue
+        if char == '{':
+            depth += 1
+        elif char == '}':
+            depth = max(0, depth - 1)
+        index += 1
+    parts.append(text[start:])
+    return parts
+
+
+def _balanced_end(text: str, start: int, opening: str, closing: str) -> int:
+    """Index after the balanced group opening at ``start``, or -1."""
+    depth = 0
+    index = start
+    while index < len(text):
+        char = text[index]
+        if char == '\\':
+            index += 2
+            continue
+        if char == opening:
+            depth += 1
+        elif char == closing:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return -1
+
+
+def _skip_blank(text: str, index: int) -> int:
+    while index < len(text) and text[index].isspace():
+        index += 1
+    return index
+
+
+def _rewrite_wrappers(text: str) -> str:
+    """Replace layout wrappers with their content (``\\textbf{x}`` -> ``x``).
+
+    ``\\multicolumn``/``\\multirow`` keep their last argument; a wrapper used
+    through several nesting levels is unwrapped over repeated passes."""
+    for _ in range(4):
+        out, index, changed = [], 0, False
+        while index < len(text):
+            match = _COMMAND_RE.match(text, index)
+            if not match or match.group(1) not in _WRAPPER_COMMANDS:
+                out.append(text[index])
+                index += 1
+                continue
+            cursor, args = match.end(), []
+            while True:
+                cursor = _skip_blank(text, cursor)
+                if cursor < len(text) and text[cursor] == '[':
+                    end = _balanced_end(text, cursor, '[', ']')
+                    if end < 0:
+                        break
+                    cursor = end
+                elif cursor < len(text) and text[cursor] == '{':
+                    end = _balanced_end(text, cursor, '{', '}')
+                    if end < 0:
+                        break
+                    args.append(text[cursor + 1:end - 1])
+                    cursor = end
+                else:
+                    break
+            if not args:
+                out.append(text[index:match.end()])
+                index = match.end()
+                continue
+            out.append(args[-1])
+            index, changed = cursor, True
+        text = ''.join(out)
+        if not changed:
+            break
+    return text
+
+
+def _cell_text(cell: str) -> str:
+    """A table cell as a reader sees it: wrappers and commands removed."""
+    text = _rewrite_wrappers(cell or '')
+    text = re.sub(r'\\(?:quad|qquad|enspace|thinspace|,|;|:|!)', ' ', text)
+    text = _COMMAND_RE.sub(' ', text)
+    text = text.replace('\\\\', ' ').replace('$', ' ')
+    text = text.replace('{', ' ').replace('}', ' ')
+    return ' '.join(text.split())
+
+
+def _as_decimal(text: str) -> Decimal | None:
+    try:
+        return Decimal(str(text).replace('{,}', '').replace(',', '').strip())
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _key_matches(cell: str, value: str) -> bool:
+    """A row key matches by text (normalized) or by exact numeric value."""
+    left, right = _cell_text(cell), str(value).strip()
+    if _normal(left) == _normal(right):
+        return True
+    left_value, right_value = _as_decimal(left), _as_decimal(right)
+    return (left_value is not None and right_value is not None
+            and left_value == right_value)
+
+
+def _table_rows(body: str) -> list[list[str]]:
+    """Rows of a tabular body, with rule commands removed and cells stripped."""
+    text = _COMMENT_RE.sub('', body or '')
+    rows = []
+    for raw in _split_top_level(text, '\\\\'):
+        raw = _ROW_PADDING_RE.sub(' ', raw)
+        for pattern in _TABLE_RULES:
+            raw = pattern.sub(' ', raw)
+        if not raw.strip():
+            continue
+        cells = []
+        for cell in _split_top_level(raw, '&'):
+            for pattern in _TABLE_RULES:
+                cell = pattern.sub(' ', cell)
+            cells.append(cell.strip())
+        while cells and not cells[-1]:
+            cells.pop()
+        if any(cells):
+            rows.append(cells)
+    return rows
+
+
+def _header_row_count(body: str) -> int:
+    """Rows before the first booktabs header rule; 0 when there is no rule."""
+    text = _COMMENT_RE.sub('', body or '')
+    for match in _HEADER_RULE_RE.finditer(text):
+        count = len(_split_top_level(text[:match.start()], '\\\\')) - 1
+        if count:
+            return count
+    return 0
+
+
+def _text_cell(value) -> str:
+    if value is None:
+        return ''
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    return str(value)
+
+
+def _records_from_value(value, path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    if isinstance(value, list) and value and all(isinstance(row, dict) for row in value):
+        header = [str(key) for key in value[0]]
+        rows = [{key: _text_cell(row.get(key)) for key in header} for row in value]
+        return header, rows
+    if isinstance(value, list) and value and all(isinstance(row, list) for row in value):
+        header = [_text_cell(cell).strip() for cell in value[0]]
+        rows = [{key: (_text_cell(row[index]).strip() if index < len(row) else '')
+                 for index, key in enumerate(header)} for row in value[1:]]
+        return header, rows
+    if isinstance(value, dict) and all(not isinstance(item, (dict, list))
+                                       for item in value.values()):
+        return list(value), [{str(key): _text_cell(item) for key, item in value.items()}]
+    raise _DataFileError(
+        f'{path.name} is not a columnar data file: use a list of objects, a list '
+        'of rows with a header row, or an object of scalar fields')
+
+
+def _delimited_rows(text: str, delimiter: str | None) -> list[list[str]]:
+    if delimiter is None:
+        return [[line.strip()] for line in text.splitlines() if line.strip()]
+    rows = [[cell.strip() for cell in row]
+            for row in csv.reader(io.StringIO(text), delimiter=delimiter)
+            if any(cell.strip() for cell in row)]
+    if delimiter == '|':
+        rows = [row[1:-1] if row and row[0] == '' and row[-1] == '' else row
+                for row in rows]
+    return [row for row in rows
+            if not all(re.fullmatch(r':?-{3,}:?', cell) for cell in row if cell)]
+
+
+def _read_data_rows(path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    """The data file's header and rows, or :class:`_DataFileError`."""
+    try:
+        text = path.read_text(encoding='utf-8-sig', errors='replace')
+    except OSError as exc:
+        raise _DataFileError(f'cannot read {path.name}: {exc}') from exc
+    suffix = path.suffix.lower()
+    if suffix == '.json':
+        try:
+            value = json.loads(text)
+        except ValueError as exc:
+            raise _DataFileError(f'{path.name} is not valid JSON: {exc}') from exc
+        return _records_from_value(value, path)
+    if suffix == '.jsonl':
+        records = []
+        for number, line in enumerate(text.splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError as exc:
+                raise _DataFileError(f'{path.name}:{number} is not valid JSON: {exc}') from exc
+            if not isinstance(record, dict):
+                raise _DataFileError(f'{path.name}:{number} is not a JSON object')
+            records.append(record)
+        if not records:
+            raise _DataFileError(f'{path.name} has no records')
+        return _records_from_value(records, path)
+    if suffix in ('.yaml', '.yml'):
+        try:
+            import yaml
+        except ImportError as exc:
+            raise _DataFileError(f'{path.name}: PyYAML is not installed') from exc
+        try:
+            value = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise _DataFileError(f'{path.name} is not valid YAML: {exc}') from exc
+        return _records_from_value(value, path)
+    delimiter = {'.csv': ',', '.tsv': '\t'}.get(suffix)
+    if delimiter is None:
+        sample = '\n'.join(text.splitlines()[:20])
+        try:
+            delimiter = csv.Sniffer().sniff(sample, delimiters=',\t;|').delimiter
+        except csv.Error:
+            delimiter = None
+    rows = _delimited_rows(text, delimiter)
+    if not rows:
+        raise _DataFileError(f'{path.name} has no rows')
+    header = [cell.strip() for cell in rows[0]]
+    if not all(header) or len(set(header)) != len(header):
+        raise _DataFileError(f'{path.name} needs a header row with distinct, non-empty '
+                             'column names')
+    data = [{key: (row[index] if index < len(row) else '')
+             for index, key in enumerate(header)} for row in rows[1:]]
+    return header, data
+
+
+def _table_columns(entry: dict, rows: list[list[str]], header: list[str], path: str,
+                   where: str, label: str) -> tuple[list[str] | None, str | None, str | None]:
+    """The declared mapping, or an inferred one that a matching header proves."""
+    declared = entry.get('columns')
+    if declared is None:
+        first = rows[0]
+        if (len(first) != len(header)
+                or [_normal(_cell_text(cell)) for cell in first]
+                != [_normal(name) for name in header]):
+            return None, None, (
+                f'{where}: table {label!r} does not declare its data columns and its '
+                f'first row {first} does not name the columns of {path} ({header}); '
+                + _COLUMNS_HINT)
+        return list(header), header[0], None
+    columns = [str(column).strip() for column in declared]
+    key = str(entry.get('key') or columns[0]).strip()
+    if len(columns) < 2:
+        return None, None, (f'{where}: table {label!r} needs a row-key column and at '
+                            'least one value column in "columns"')
+    missing = [column for column in columns if column not in header]
+    if missing:
+        return None, None, (f'{where}: table {label!r} maps to data columns {missing}, '
+                            f'which {path} does not have (columns: {header})')
+    if key not in columns:
+        return None, None, (f'{where}: table {label!r} key {key!r} is not one of its '
+                            f'columns {columns}')
+    return columns, key, None
+
+
+def _is_header(row: list[str], index: int, columns: list[str], header: list[str],
+               key_index: int, key: str, data_rows: list[dict[str, str]],
+               header_limit: int) -> bool:
+    norms = [_normal(_cell_text(cell)) for cell in row]
+    if norms == [_normal(column) for column in columns]:
+        return True
+    if norms == [_normal(name) for name in header]:
+        return True
+    return (index < header_limit
+            and not any(_key_matches(row[key_index], record.get(key, ''))
+                        for record in data_rows))
+
+
 def _table_errors(section: dict, entry: dict, root: Path) -> list[str]:
     from .provenance import SourcePool, check
     label = str(entry.get('label') or '')
+    where = f'appendix section {section["label"]}'
     block = _table_block(section['text'], label)
     if block is None:
-        return [f'appendix section {section["label"] or section["title"]!r}: table '
-                f'{label!r} is not in that section']
+        return [f'{where}: table {label!r} is not in that section']
     body = _tabular_body(block)
     if not body.strip():
-        return [f'appendix section {section["label"]}: table {label!r} has no tabular '
-                'source; declare the artifact as a figure or provide the table source']
+        return [f'{where}: table {label!r} has no tabular source; declare the '
+                'artifact as a figure or provide the table source']
     path = str(entry.get('path') or '')
-    data = (root / path).read_text(encoding='utf-8', errors='replace')
-    report = check({f'table {label}': body}, SourcePool({'data': data}, ()))
-    unsourced = [row for row in report['unsourced'] if row['kind'] == 'number']
-    if unsourced:
-        values = ', '.join(f'{row["value"]!r} ({row["location"]})' for row in unsourced)
-        return [f'appendix section {section["label"]}: table {label!r} states {values}, '
-                f'which {path} does not contain']
-    if report['checked']['numbers'] == 0:
-        return [f'appendix section {section["label"]}: table {label!r} has no numeric '
-                'cell to trace; declare a prompt/hyperparameter/data artifact instead']
+    rows = _table_rows(body)
+    if not rows:
+        return [f'{where}: table {label!r} has no rows to check']
+    try:
+        header, data_rows = _read_data_rows(root / path)
+    except _DataFileError as exc:
+        return [f'{where}: table {label!r}: {exc}']
+    columns, key, error = _table_columns(entry, rows, header, path, where, label)
+    if error:
+        return [error]
+    key_index = columns.index(key)
+    header_limit = _header_row_count(body)
+    errors, checked = [], 0
+    for index, row in enumerate(rows):
+        if _is_header(row, index, columns, header, key_index, key, data_rows,
+                      header_limit):
+            continue
+        if len(row) != len(columns):
+            errors.append(f'{where}: table {label!r} row {_cell_text(row[0])!r} has '
+                          f'{len(row)} cells but columns declares {len(columns)}')
+            continue
+        checked += sum(check({'cell': cell}, SourcePool({}, ()))['checked']['numbers']
+                       for column_index, cell in enumerate(row)
+                       if column_index != key_index)
+        key_cell = row[key_index]
+        key_text = _cell_text(key_cell)
+        candidates = [record for record in data_rows
+                      if _key_matches(key_cell, record.get(key, ''))]
+        if not candidates:
+            errors.append(f'{where}: table {label!r} row {key_text!r} is not in '
+                          f'{path}: column {key!r} has no such value')
+            continue
+        row_errors: list[str] = []
+        for record in candidates:
+            candidate_errors = []
+            for column_index, cell in enumerate(row):
+                if column_index == key_index:
+                    continue
+                mapped = record.get(columns[column_index], '')
+                report = check({f'cell {column_index + 1}': cell},
+                               SourcePool({'data': mapped}, ()))
+                unsourced = [item for item in report['unsourced']
+                             if item['kind'] == 'number']
+                if unsourced:
+                    values = ', '.join(f'{item["value"]!r}' for item in unsourced)
+                    candidate_errors.append(
+                        f'{where}: table {label!r} row {key_text!r} column '
+                        f'{column_index + 1} ({columns[column_index]!r}) states '
+                        f'{values}, but {path} row {key_text!r} has {mapped!r} in '
+                        f'column {columns[column_index]!r}')
+            if not candidate_errors:
+                row_errors = []
+                break
+            row_errors = candidate_errors
+        errors += row_errors
+    if errors:
+        return errors
+    if checked == 0:
+        return [f'{where}: table {label!r} has no numeric cell to trace; declare a '
+                'prompt/hyperparameter/data artifact instead']
     return []
 
 
@@ -399,8 +813,8 @@ def audit(source: str, plan, paper_dir: Path) -> dict:
                     row('paper.appendix-table-source', False, error, where)
                 if not errors:
                     row('paper.appendix-table-source', True,
-                        f'{where}: table {evidence_entry["label"]} traces to '
-                        f'{evidence_entry["path"]}', where)
+                        f'{where}: table {evidence_entry["label"]} matches '
+                        f'{evidence_entry["path"]} column by column', where)
             else:
                 row('paper.appendix-evidence', True,
                     f'{where}: {evidence_entry.get("kind")} '

@@ -237,8 +237,14 @@ def test_model_routing_cas_commits_emit_the_wake_hint(captured_push):
     repository = InMemoryModelRoutingRepository()
     boundary = OwnerBoundary.create(7)
     repository.compare_and_swap(boundary, empty_document(), expected_revision=0)
+    # A no-op mutation writes no change stamp and must not wake anyone.
     repository.mutate(boundary, lambda doc: doc)
+    assert [sent['payload']['rev'] for sent in captured_push] == [1]
 
+    def add_creator(doc):
+        doc['creators'].append({'creator_id': 'wake', 'name': 'Wake'})
+
+    repository.mutate(boundary, add_creator)
     assert [sent['payload']['rev'] for sent in captured_push] == [1, 2]
     for sent in captured_push:
         assert sent['payload']['type'] == 'model_routing.changed'

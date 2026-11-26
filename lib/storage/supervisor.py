@@ -1935,6 +1935,7 @@ class StorageSupervisor:
         from lib.storage_authority_sql.native_launch import (
             _bootstrap_fresh_authority,
             _durability_args,
+            _refuse_unimported_sqlite,
         )
         from lib.storage_authority_sql.preflight import ProjectLease
 
@@ -1953,6 +1954,7 @@ class StorageSupervisor:
 
             data_dir = Path(data_root()).resolve()
         authority = data_dir / 'tofudb-authority'
+        _refuse_unimported_sqlite(authority)
         if not authority.is_dir():
             _bootstrap_fresh_authority(binary, authority)
         from lib.storage_authority_sql.projection_paths import (

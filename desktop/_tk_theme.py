@@ -821,6 +821,31 @@ def component_msg(msg, lang=None) -> str:
 #  tk application — LAZY imports (headless CI must import this file)
 # ═══════════════════════════════════════════════════════════════
 
+# Windows DPI constants (WinUser.h / ShellScalingApi.h). These are external
+# API values, not tuning knobs.
+_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE = -3
+_DPI_AWARENESS_CONTEXT_SYSTEM_AWARE = -2
+_DPI_AWARENESS_CONTEXT_UNAWARE = -1
+_PROCESS_PER_MONITOR_DPI_AWARE = 2
+_LOGPIXELSX = 88
+
+
+def _windows_api():
+    """The Windows DLL surface used by the DPI helpers, or None.
+
+    One seam so headless tests can drive the fallback ladder on any host.
+    Never raises.
+    """
+    if not sys.platform.startswith('win'):
+        return None
+    try:
+        import ctypes
+        return ctypes.windll
+    except Exception:
+        return None
+
+
 def ensure_dpi_awareness(log=lambda msg: None) -> None:
     """Mark the process per-monitor DPI-aware so HiDPI rendering is crisp.
 
@@ -828,30 +853,197 @@ def ensure_dpi_awareness(log=lambda msg: None) -> None:
     from launcher.py / post_install.py whose two private copies had already
     diverged (the post_install one lacked the v2 level). Must run before any
     window is created. No-op off Windows. Never raises.
+
+    The packaged executable also declares PerMonitorV2 in its manifest
+    (desktop/windows.manifest via tofu.spec): the manifest wins before Python
+    starts, and this call is the source-run / older-build fallback. Every
+    level's return value is checked — the old unconditional ``return`` after
+    ``SetProcessDpiAwareness`` skipped ``SetProcessDPIAware`` even when that
+    call failed, leaving the process DPI-unaware and Windows bitmap-stretching
+    every window at 125%/150%/200%.
     """
     if not sys.platform.startswith('win'):
         return
-    try:
-        import ctypes
-    except Exception as e:  # pragma: no cover
-        log('DPI awareness unavailable: %s' % e)
+    api = _windows_api()
+    if api is None:
+        log('DPI awareness unavailable: no Windows API')
         return
     try:
-        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4 (Win 10 1703+)
-        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+        import ctypes
+        context = ctypes.c_void_p(
+            _DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+        if api.user32.SetProcessDpiAwarenessContext(context):
             return
     except Exception:
         pass
     try:
-        # PROCESS_PER_MONITOR_DPI_AWARE = 2 (Win 8.1+)
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-        return
+        # PROCESS_PER_MONITOR_DPI_AWARE = 2 (Win 8.1+). S_OK is 0; a
+        # failure (commonly E_ACCESSDENIED when awareness is already set)
+        # must fall through to the last resort, not silently return.
+        if api.shcore.SetProcessDpiAwareness(_PROCESS_PER_MONITOR_DPI_AWARE) == 0:
+            return
     except Exception:
         pass
     try:
-        ctypes.windll.user32.SetProcessDPIAware()
+        api.user32.SetProcessDPIAware()
     except Exception as e:
         log('Could not set DPI awareness: %s' % e)
+
+
+def process_dpi_awareness() -> str:
+    """Effective DPI awareness of this process, for the ``dpi:`` log record.
+
+    The owner cannot attach a debugger to a Windows desktop: one line in
+    desktop.log must prove whether the manifest took effect. ``per-monitor-v2``
+    is the crisp path; ``unaware`` means Windows is stretching the window.
+    Never raises.
+    """
+    api = _windows_api()
+    if api is None:
+        return 'n/a'
+    try:
+        import ctypes
+        user32 = api.user32
+        try:
+            user32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+            context = user32.GetThreadDpiAwarenessContext()
+            if context:
+                try:
+                    user32.AreDpiAwarenessContextsEqual.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p]
+                    user32.AreDpiAwarenessContextsEqual.restype = ctypes.c_bool
+                    for value, name in (
+                            (_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                             'per-monitor-v2'),
+                            (_DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+                             'per-monitor'),
+                            (_DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, 'system'),
+                            (_DPI_AWARENESS_CONTEXT_UNAWARE, 'unaware')):
+                        if user32.AreDpiAwarenessContextsEqual(
+                                context, ctypes.c_void_p(value)):
+                            return name
+                except Exception:
+                    pass
+                raw = (context if isinstance(context, int)
+                       else ctypes.cast(context, ctypes.c_void_p).value)
+                if raw is not None:
+                    bits = ctypes.sizeof(ctypes.c_void_p) * 8
+                    if raw >= 1 << (bits - 1):
+                        raw -= 1 << bits
+                    named = {
+                        _DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2:
+                            'per-monitor-v2',
+                        _DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE:
+                            'per-monitor',
+                        _DPI_AWARENESS_CONTEXT_SYSTEM_AWARE: 'system',
+                        _DPI_AWARENESS_CONTEXT_UNAWARE: 'unaware',
+                    }
+                    if raw in named:
+                        return named[raw]
+        except Exception:
+            pass
+        try:
+            level = ctypes.c_int()
+            if api.shcore.GetProcessDpiAwareness(
+                    None, ctypes.byref(level)) == 0:
+                return {0: 'unaware', 1: 'system',
+                        2: 'per-monitor'}.get(level.value, 'unknown')
+        except Exception:
+            pass
+        try:
+            return 'system' if user32.GetProcessDPIAware() else 'unaware'
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return 'unknown'
+
+
+def _win_dpi_for_window(root) -> int:
+    """Actual DPI of the monitor hosting ``root`` (0 when unknown)."""
+    api = _windows_api()
+    if api is None:
+        return 0
+    try:
+        import ctypes
+        user32 = api.user32
+        hwnd = 0
+        try:
+            hwnd = int(root.winfo_id())
+        except Exception:
+            pass
+        if hwnd:
+            try:
+                user32.GetDpiForWindow.argtypes = [ctypes.c_void_p]
+                user32.GetDpiForWindow.restype = ctypes.c_uint
+                dpi = int(user32.GetDpiForWindow(ctypes.c_void_p(hwnd)))
+                if dpi > 0:
+                    return dpi
+            except Exception:
+                pass
+        try:
+            user32.GetDpiForSystem.restype = ctypes.c_uint
+            dpi = int(user32.GetDpiForSystem())
+            if dpi > 0:
+                return dpi
+        except Exception:
+            pass
+        try:
+            user32.GetDC.restype = ctypes.c_void_p
+            hdc = user32.GetDC(None)
+            if hdc:
+                try:
+                    api.gdi32.GetDeviceCaps.restype = ctypes.c_int
+                    dpi = int(api.gdi32.GetDeviceCaps(
+                        ctypes.c_void_p(hdc), _LOGPIXELSX))
+                finally:
+                    user32.ReleaseDC(None, ctypes.c_void_p(hdc))
+                if dpi > 0:
+                    return dpi
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return 0
+
+
+def apply_dpi_scale(root, log=lambda msg: None) -> float:
+    """Make tk's point→pixel scale follow the window's real monitor DPI.
+
+    Windows only; off Windows this returns the existing scale without
+    touching a single widget setting, so other platforms render exactly as
+    before. Tk 8.6 freezes ``tk scaling`` when its interpreter starts, from
+    the system DPI rather than the monitor the window opens on. After a
+    PerMonitorV2 manifest, Windows no longer bitmap-stretches the window, so
+    a stale scale would render the whole surface at the wrong device scale.
+    Re-anchor it from ``GetDpiForWindow`` BEFORE widgets are built; fonts and
+    every ``px()``/image size then use the monitor's real scale.
+
+    Tk 8.6 has no WM_DPICHANGED handler, so a live window dragged between
+    monitors with different scaling keeps this launch scale (crisp, but
+    sized for the old monitor); reopening the window adopts the new one.
+    """
+    if not sys.platform.startswith('win'):
+        return ui_scale(root)
+    before = 0
+    try:
+        before = round(float(root.winfo_fpixels('1i')))
+    except Exception:
+        pass
+    dpi = _win_dpi_for_window(root)
+    if dpi > 0:
+        try:
+            root.tk.call('tk', 'scaling', dpi / 72.0)
+        except Exception as e:
+            log('Could not set tk scaling from %d dpi: %s' % (dpi, e))
+    try:
+        log('dpi: awareness=%s monitor_dpi=%d tk_dpi_before=%d tk_dpi=%d '
+            'scale=%.2f' % (
+                process_dpi_awareness(), dpi, before,
+                round(float(root.winfo_fpixels('1i'))), ui_scale(root)))
+    except Exception as e:
+        log('dpi: could not read window scale: %s' % e)
+    return ui_scale(root)
 
 
 def apply_theme(root, palette=None) -> dict:
@@ -1109,6 +1301,11 @@ class Switch:
 def load_logo_photo(root, size=56):
     """Load the brand logo as a tk PhotoImage resized to ``size`` px.
 
+    ``size`` is a LOGICAL size. On Windows it is multiplied by the monitor
+    scale, so a 1.5x/2x surface gets a 1.5x/2x bitmap instead of a 1x asset
+    sitting inside device-scaled text. Other platforms keep their existing
+    size exactly (their Tk image behavior is not part of this fix).
+
     Returns None (never raises) when PIL or the asset is unavailable — a
     dialog without a logo is still a dialog. The image is anchored on the
     root so the garbage collector cannot reclaim it mid-display (the classic
@@ -1124,6 +1321,8 @@ def load_logo_photo(root, size=56):
         path = os.path.join(base, 'static', 'icons', 'logo.png')
         if not os.path.isfile(path):
             return None
+        if sys.platform.startswith('win'):
+            size = max(1, round(size * ui_scale(root)))
         img = Image.open(path).convert('RGBA').resize((size, size),
                                                       Image.LANCZOS)
         photo = ImageTk.PhotoImage(img, master=root)

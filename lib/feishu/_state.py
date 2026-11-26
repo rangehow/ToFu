@@ -22,8 +22,6 @@ __all__ = [
     'APP_SECRET',
     'ENABLED',
     'ALLOWED_USERS',
-    'DEFAULT_PROJECT_PATH',
-    'WORKSPACE_ROOT',
     'MAX_HISTORY',
     'FEISHU_MSG_LIMIT',
     'apply_config',
@@ -42,14 +40,9 @@ ENABLED = bool(APP_ID and APP_SECRET)
 _allowed_raw = os.getenv('FEISHU_ALLOWED_USERS', '')
 ALLOWED_USERS = set(filter(None, _allowed_raw.split(',')))
 
-DEFAULT_PROJECT_PATH = os.getenv(
-    'FEISHU_DEFAULT_PROJECT',
-    os.path.expanduser('~/Projects/tofu'),
-)
-WORKSPACE_ROOT = os.getenv(
-    'FEISHU_WORKSPACE_ROOT',
-    os.path.expanduser('~/Projects'),
-)
+# The bridge belongs to the owner, not to a project: there is deliberately no
+# configured default project path or workspace root. `/project` selects one of
+# the owner's registered projects per Feishu user (lib/feishu/authority.py).
 MAX_HISTORY = MAX_FEISHU_HISTORY_MESSAGES
 
 # Feishu Lark client singleton
@@ -68,10 +61,11 @@ def apply_config(feishu: dict) -> bool:
     still holds the old app. An explicitly empty ``app_secret`` clears it
     (the settings UI omits the key when the user leaves the field blank).
     ``ALLOWED_USERS`` is mutated in place so modules that imported the set
-    by reference observe the update.
+    by reference observe the update. Retired project/workspace settings are
+    ignored rather than applied.
     """
     global APP_ID, APP_SECRET, ENABLED
-    global DEFAULT_PROJECT_PATH, WORKSPACE_ROOT, _lark_client
+    global _lark_client
     creds_changed = False
     if 'app_id' in feishu:
         new_id = feishu.get('app_id') or ''
@@ -85,10 +79,9 @@ def apply_config(feishu: dict) -> bool:
     if isinstance(feishu.get('allowed_users'), list):
         ALLOWED_USERS.clear()
         ALLOWED_USERS.update(feishu['allowed_users'])
-    if feishu.get('default_project'):
-        DEFAULT_PROJECT_PATH = feishu['default_project']
-    if feishu.get('workspace_root'):
-        WORKSPACE_ROOT = feishu['workspace_root']
+    # Retired project/workspace keys (default_project, workspace_root) are
+    # ignored: the bridge has no project binding. Ignoring them lets a block
+    # saved by an older release still apply its credentials and admission.
     if creds_changed:
         # The messaging singleton was built against the old app; force a
         # rebuild on next send so new credentials actually take effect.

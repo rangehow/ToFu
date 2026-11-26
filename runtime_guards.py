@@ -45,6 +45,7 @@ __all__ = [
     'probe_system_resources',
     'resolve_deployment_mode',
     'resource_budget_manifest',
+    'sqlite_authority_bytes',
     'storage_data_directory',
     'tofudb_authority_has_data',
     'resolve_resource_budget',
@@ -876,17 +877,30 @@ def tofudb_authority_has_data(path: Path) -> bool:
                for store in ('blocks', 'payload-segments'))
 
 
-def _sqlite_authority_has_data(data_dir: Path) -> bool:
-    """True when the canonical SQLite authority or its WAL holds any bytes."""
+def sqlite_authority_bytes(data_dir: Path) -> int | None:
+    """Bytes held by an installed SQLite authority, or None when it is empty.
+
+    A nonempty ``tofu.db`` or its WAL is an installed authority: the implicit
+    selector serves it as SQLite, and startup must never initialize an empty
+    native authority beside it. ``-1`` means the authority exists but cannot
+    be inspected; absence of evidence is not evidence of absence, so callers
+    treat it as data. A zero-byte database with no WAL is not an authority.
+    """
     data_dir = Path(data_dir)
     try:
+        total = 0
         for name in ('tofu.db', 'tofu.db-wal'):
             path = data_dir / name
-            if path.is_file() and path.stat().st_size > 0:
-                return True
-        return False
+            if path.is_file():
+                total += path.stat().st_size
+        return total or None
     except OSError:
-        return True  # unreadable → treat as real data, never migrate over it
+        return -1
+
+
+def _sqlite_authority_has_data(data_dir: Path) -> bool:
+    """True when the canonical SQLite authority or its WAL holds any bytes."""
+    return sqlite_authority_bytes(data_dir) is not None
 
 
 def storage_data_directory(environment: Mapping[str, str] | None = None) -> Path:

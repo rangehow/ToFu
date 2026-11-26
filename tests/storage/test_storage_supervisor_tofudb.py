@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import subprocess
 
 import pytest
@@ -284,6 +285,41 @@ def test_fresh_install_bootstraps_native_authority(project_root):
     finally:
         supervisor.stop(timeout=20.0)
     assert not supervisor.ready
+
+
+def test_explicit_native_selection_refuses_populated_sqlite_authority(
+        project_root, monkeypatch):
+    """Only changing the backend key must never start an empty native store.
+
+    An operator who selects ``tofudb`` while the SQLite authority still holds
+    data has not run the import. Boot must refuse with the import instruction;
+    it must not initialize an empty authority beside the source.
+    """
+    _tofudb_binary()
+    database = project_root / 'data' / 'tofu.db'
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute(
+            'CREATE TABLE storage_conversations (id INTEGER PRIMARY KEY)')
+        connection.execute('INSERT INTO storage_conversations (id) VALUES (1)')
+        connection.commit()
+    finally:
+        connection.close()
+    before = database.read_bytes()
+    monkeypatch.setenv('TOFU_PERSONAL_STORAGE_BACKEND', 'tofudb')
+    supervisor = StorageSupervisor(
+        project_root=str(project_root), startup_timeout=10.0)
+    try:
+        with pytest.raises(StorageError) as failure:
+            supervisor.start()
+        assert failure.value.code == 'database_unavailable'
+        assert failure.value.retryable is False
+        assert 'existing SQLite authority holds' in str(failure.value)
+        assert 'Import it first' in str(failure.value)
+        assert not (project_root / 'data' / 'tofudb-authority').exists()
+        assert database.read_bytes() == before
+    finally:
+        supervisor.stop()
 
 
 def test_partial_native_authority_never_recovers_or_falls_back(project_root):

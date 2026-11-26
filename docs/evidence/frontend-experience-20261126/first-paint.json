@@ -1,11 +1,11 @@
 {
-  "appReady": 924.6000000238419,
-  "fcp": 476,
-  "domContentLoaded": 477.10000002384186,
-  "load": 561.5,
-  "resources": 55,
-  "transferBytes": 1326836,
-  "appReadyWallSeconds": 0.934,
-  "firstTranscriptWallSeconds": 1.896,
+  "appReady": 1088.6000000238419,
+  "fcp": 656,
+  "domContentLoaded": 658.2000000476837,
+  "load": 736,
+  "resources": 57,
+  "transferBytes": 1328983,
+  "appReadyWallSeconds": 1.102,
+  "firstTranscriptWallSeconds": 1.889,
   "pageErrors": []
 }

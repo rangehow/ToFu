@@ -1,209 +1,107 @@
 {
   "count": 64,
-  "initialMs": 92.80000001192093,
+  "initialMs": 91.5,
   "samples": [
     {
-      "domMs": 19.19999998807907,
+      "domMs": 19.30000001192093,
+      "dispatchMs": 0.19999998807907104,
+      "renderMs": 3.300000011920929,
+      "commits": 1
+    },
+    {
+      "domMs": 19,
       "dispatchMs": 0.5,
-      "renderMs": 3.399999976158142,
+      "renderMs": 3.400000035762787,
+      "commits": 1
+    },
+    {
+      "domMs": 19.30000001192093,
+      "dispatchMs": 0.6000000238418579,
+      "renderMs": 3.5,
       "commits": 1
     },
     {
       "domMs": 19.399999976158142,
       "dispatchMs": 0.5,
-      "renderMs": 3.699999988079071,
-      "commits": 1
-    },
-    {
-      "domMs": 19.5,
-      "dispatchMs": 0.699999988079071,
-      "renderMs": 3.899999976158142,
-      "commits": 1
-    },
-    {
-      "domMs": 19.69999998807907,
-      "dispatchMs": 0.3999999761581421,
-      "renderMs": 3.799999952316284,
-      "commits": 1
-    },
-    {
-      "domMs": 19.19999998807907,
-      "dispatchMs": 0.6000000238418579,
       "renderMs": 3.599999964237213,
       "commits": 1
     },
     {
       "domMs": 18.900000035762787,
       "dispatchMs": 0.5,
-      "renderMs": 3.100000023841858,
-      "commits": 1
-    },
-    {
-      "domMs": 18.900000035762787,
-      "dispatchMs": 0.40000003576278687,
-      "renderMs": 3.100000023841858,
-      "commits": 1
-    },
-    {
-      "domMs": 19,
-      "dispatchMs": 0.5,
-      "renderMs": 3.200000047683716,
-      "commits": 1
-    },
-    {
-      "domMs": 18.80000001192093,
-      "dispatchMs": 0.30000001192092896,
-      "renderMs": 3.100000023841858,
-      "commits": 1
-    },
-    {
-      "domMs": 18.80000001192093,
-      "dispatchMs": 0.30000001192092896,
-      "renderMs": 3.100000023841858,
-      "commits": 1
-    },
-    {
-      "domMs": 18.899999976158142,
-      "dispatchMs": 0.2999999523162842,
-      "renderMs": 3.100000023841858,
-      "commits": 1
-    },
-    {
-      "domMs": 18.80000001192093,
-      "dispatchMs": 0.30000001192092896,
-      "renderMs": 3.199999988079071,
-      "commits": 1
-    },
-    {
-      "domMs": 18.69999998807907,
-      "dispatchMs": 0.30000001192092896,
-      "renderMs": 3,
-      "commits": 1
-    },
-    {
-      "domMs": 18.69999998807907,
-      "dispatchMs": 0.2999999523162842,
-      "renderMs": 3,
-      "commits": 1
-    },
-    {
-      "domMs": 18.69999998807907,
-      "dispatchMs": 0.30000001192092896,
-      "renderMs": 3.099999964237213,
-      "commits": 1
-    },
-    {
-      "domMs": 19,
-      "dispatchMs": 0.30000001192092896,
-      "renderMs": 3.199999988079071,
-      "commits": 1
-    },
-    {
-      "domMs": 19.100000023841858,
-      "dispatchMs": 0.40000003576278687,
-      "renderMs": 3.200000047683716,
-      "commits": 1
-    },
-    {
-      "domMs": 19.100000023841858,
-      "dispatchMs": 0.30000001192092896,
-      "renderMs": 3.399999976158142,
-      "commits": 1
-    },
-    {
-      "domMs": 19,
-      "dispatchMs": 0.40000003576278687,
-      "renderMs": 3.399999976158142,
-      "commits": 1
-    },
-    {
-      "domMs": 18.80000001192093,
-      "dispatchMs": 0.30000001192092896,
-      "renderMs": 3.199999988079071,
-      "commits": 1
-    },
-    {
-      "domMs": 21.69999998807907,
-      "dispatchMs": 2.899999976158142,
-      "renderMs": 9.5,
-      "commits": 1
-    },
-    {
-      "domMs": 19,
-      "dispatchMs": 0.5,
-      "renderMs": 3.899999976158142,
-      "commits": 1
-    },
-    {
-      "domMs": 19.30000001192093,
-      "dispatchMs": 0.5,
-      "renderMs": 3.699999988079071,
-      "commits": 1
-    },
-    {
-      "domMs": 18.899999976158142,
-      "dispatchMs": 0.5,
-      "renderMs": 3.199999988079071,
-      "commits": 1
-    },
-    {
-      "domMs": 19.19999998807907,
-      "dispatchMs": 0.40000003576278687,
       "renderMs": 3.300000011920929,
       "commits": 1
     },
     {
-      "domMs": 19.100000023841858,
-      "dispatchMs": 0.40000003576278687,
-      "renderMs": 3.600000023841858,
+      "domMs": 18.399999976158142,
+      "dispatchMs": 0.3999999761581421,
+      "renderMs": 2.199999988079071,
       "commits": 1
     },
     {
       "domMs": 18.80000001192093,
-      "dispatchMs": 0.30000001192092896,
-      "renderMs": 3.099999964237213,
-      "commits": 1
-    },
-    {
-      "domMs": 18.80000001192093,
-      "dispatchMs": 0.30000001192092896,
-      "renderMs": 3.100000023841858,
-      "commits": 1
-    },
-    {
-      "domMs": 19,
-      "dispatchMs": 0.30000001192092896,
-      "renderMs": 3.099999964237213,
-      "commits": 1
-    },
-    {
-      "domMs": 19,
-      "dispatchMs": 0.30000001192092896,
-      "renderMs": 3.299999952316284,
-      "commits": 1
-    },
-    {
-      "domMs": 18.80000001192093,
-      "dispatchMs": 0.30000001192092896,
+      "dispatchMs": 0.19999998807907104,
       "renderMs": 3.200000047683716,
       "commits": 1
     },
     {
-      "domMs": 19,
-      "dispatchMs": 0.3999999761581421,
-      "renderMs": 3.099999964237213,
+      "domMs": 18.899999976158142,
+      "dispatchMs": 0.2999999523162842,
+      "renderMs": 3.100000023841858,
       "commits": 1
     },
     {
-      "domMs": 19,
-      "dispatchMs": 0.30000001192092896,
-      "renderMs": 3.299999952316284,
+      "domMs": 18.69999998807907,
+      "dispatchMs": 0.3999999761581421,
+      "renderMs": 3.199999988079071,
       "commits": 1
     },
     {
       "domMs": 18.69999998807907,
       "dispatchMs": 0.30000001192092896,
+      "renderMs": 2.899999976158142,
+      "commits": 1
+    },
+    {
+      "domMs": 18.5,
+      "dispatchMs": 0.30000001192092896,
       "renderMs": 2.699999988079071,
+      "commits": 1
+    },
+    {
+      "domMs": 18.80000001192093,
+      "dispatchMs": 0.5,
+      "renderMs": 3,
+      "commits": 1
+    },
+    {
+      "domMs": 18.400000035762787,
+      "dispatchMs": 0.30000001192092896,
+      "renderMs": 2.600000023841858,
+      "commits": 1
+    },
+    {
+      "domMs": 17.600000023841858,
+      "dispatchMs": 0.30000001192092896,
+      "renderMs": 1.800000011920929,
+      "commits": 1
+    },
+    {
+      "domMs": 18.5,
+      "dispatchMs": 0.19999998807907104,
+      "renderMs": 2.599999964237213,
+      "commits": 1
+    },
+    {
+      "domMs": 18.5,
+      "dispatchMs": 0.19999998807907104,
+      "renderMs": 2.699999988079071,
+      "commits": 1
+    },
+    {
+      "domMs": 18.69999998807907,
+      "dispatchMs": 0.3999999761581421,
+      "renderMs": 3,
       "commits": 1
     },
     {
@@ -215,115 +113,199 @@
     {
       "domMs": 18.5,
       "dispatchMs": 0.30000001192092896,
-      "renderMs": 2.799999952316284,
+      "renderMs": 2.899999976158142,
       "commits": 1
     },
     {
-      "domMs": 19.30000001192093,
-      "dispatchMs": 0.3999999761581421,
-      "renderMs": 3.700000047683716,
-      "commits": 1
-    },
-    {
-      "domMs": 18.899999976158142,
-      "dispatchMs": 0.3999999761581421,
-      "renderMs": 3.199999988079071,
+      "domMs": 18.399999976158142,
+      "dispatchMs": 0.2999999523162842,
+      "renderMs": 2.699999988079071,
       "commits": 1
     },
     {
       "domMs": 18.599999964237213,
-      "dispatchMs": 0.3999999761581421,
-      "renderMs": 2.799999952316284,
-      "commits": 1
-    },
-    {
-      "domMs": 19.100000023841858,
       "dispatchMs": 0.30000001192092896,
-      "renderMs": 3.300000011920929,
+      "renderMs": 2.699999988079071,
       "commits": 1
     },
     {
-      "domMs": 18.900000035762787,
+      "domMs": 18.400000035762787,
+      "dispatchMs": 0.30000001192092896,
+      "renderMs": 2.600000023841858,
+      "commits": 1
+    },
+    {
+      "domMs": 18.69999998807907,
+      "dispatchMs": 0.30000001192092896,
+      "renderMs": 2.899999976158142,
+      "commits": 1
+    },
+    {
+      "domMs": 17.900000035762787,
       "dispatchMs": 0.40000003576278687,
-      "renderMs": 3.5,
+      "renderMs": 2.199999988079071,
+      "commits": 1
+    },
+    {
+      "domMs": 17.399999976158142,
+      "dispatchMs": 0.3999999761581421,
+      "renderMs": 2.5,
+      "commits": 1
+    },
+    {
+      "domMs": 28.600000023841858,
+      "dispatchMs": 0.40000003576278687,
+      "renderMs": 12.900000035762787,
+      "commits": 1
+    },
+    {
+      "domMs": 14.700000047683716,
+      "dispatchMs": 1.2000000476837158,
+      "renderMs": 3.900000035762787,
+      "commits": 1
+    },
+    {
+      "domMs": 18.5,
+      "dispatchMs": 0.19999998807907104,
+      "renderMs": 2.699999988079071,
+      "commits": 1
+    },
+    {
+      "domMs": 18.599999964237213,
+      "dispatchMs": 0.2999999523162842,
+      "renderMs": 2.700000047683716,
+      "commits": 1
+    },
+    {
+      "domMs": 18.5,
+      "dispatchMs": 0.3999999761581421,
+      "renderMs": 2.699999988079071,
       "commits": 1
     },
     {
       "domMs": 18.600000023841858,
-      "dispatchMs": 0.5,
-      "renderMs": 3.400000035762787,
+      "dispatchMs": 0.19999998807907104,
+      "renderMs": 2.600000023841858,
       "commits": 1
     },
     {
       "domMs": 19,
       "dispatchMs": 0.3999999761581421,
-      "renderMs": 3.199999988079071,
+      "renderMs": 3.099999964237213,
       "commits": 1
     },
     {
-      "domMs": 18.900000035762787,
-      "dispatchMs": 0.5,
-      "renderMs": 3.200000047683716,
-      "commits": 1
-    },
-    {
-      "domMs": 18.80000001192093,
-      "dispatchMs": 0.3999999761581421,
-      "renderMs": 3.199999988079071,
-      "commits": 1
-    },
-    {
-      "domMs": 18.80000001192093,
-      "dispatchMs": 0.40000003576278687,
-      "renderMs": 3.199999988079071,
-      "commits": 1
-    },
-    {
-      "domMs": 18.600000023841858,
-      "dispatchMs": 0.3999999761581421,
-      "renderMs": 3.300000011920929,
-      "commits": 1
-    },
-    {
-      "domMs": 18.899999976158142,
+      "domMs": 18.69999998807907,
       "dispatchMs": 0.30000001192092896,
-      "renderMs": 3.299999952316284,
+      "renderMs": 2.899999976158142,
       "commits": 1
     },
     {
       "domMs": 18.599999964237213,
       "dispatchMs": 0.3999999761581421,
-      "renderMs": 3.300000011920929,
+      "renderMs": 2.800000011920929,
+      "commits": 1
+    },
+    {
+      "domMs": 18.600000023841858,
+      "dispatchMs": 0.30000001192092896,
+      "renderMs": 2.800000011920929,
+      "commits": 1
+    },
+    {
+      "domMs": 18.399999976158142,
+      "dispatchMs": 0.30000001192092896,
+      "renderMs": 2.799999952316284,
+      "commits": 1
+    },
+    {
+      "domMs": 18.599999964237213,
+      "dispatchMs": 0.2999999523162842,
+      "renderMs": 2.699999988079071,
+      "commits": 1
+    },
+    {
+      "domMs": 18.5,
+      "dispatchMs": 0.2999999523162842,
+      "renderMs": 2.800000011920929,
+      "commits": 1
+    },
+    {
+      "domMs": 18.69999998807907,
+      "dispatchMs": 0.2999999523162842,
+      "renderMs": 2.599999964237213,
+      "commits": 1
+    },
+    {
+      "domMs": 18.69999998807907,
+      "dispatchMs": 0.30000001192092896,
+      "renderMs": 3,
+      "commits": 1
+    },
+    {
+      "domMs": 18.5,
+      "dispatchMs": 0.3999999761581421,
+      "renderMs": 2.800000011920929,
       "commits": 1
     },
     {
       "domMs": 18.400000035762787,
       "dispatchMs": 0.40000003576278687,
-      "renderMs": 2.800000011920929,
+      "renderMs": 2.699999988079071,
       "commits": 1
     },
     {
-      "domMs": 22.099999964237213,
+      "domMs": 18.299999952316284,
       "dispatchMs": 0.3999999761581421,
-      "renderMs": 6.5,
+      "renderMs": 2.5,
       "commits": 1
     },
     {
-      "domMs": 19.19999998807907,
-      "dispatchMs": 0.5,
-      "renderMs": 3.5,
-      "commits": 1
-    },
-    {
-      "domMs": 18.599999964237213,
-      "dispatchMs": 0.3999999761581421,
-      "renderMs": 3.099999964237213,
+      "domMs": 18.19999998807907,
+      "dispatchMs": 0.30000001192092896,
+      "renderMs": 2.399999976158142,
       "commits": 1
     },
     {
       "domMs": 18.399999976158142,
-      "dispatchMs": 0.3999999761581421,
+      "dispatchMs": 0.19999998807907104,
       "renderMs": 2.599999964237213,
+      "commits": 1
+    },
+    {
+      "domMs": 18.400000035762787,
+      "dispatchMs": 0.19999998807907104,
+      "renderMs": 2.600000023841858,
+      "commits": 1
+    },
+    {
+      "domMs": 17.399999976158142,
+      "dispatchMs": 0.30000001192092896,
+      "renderMs": 1.699999988079071,
+      "commits": 1
+    },
+    {
+      "domMs": 18.600000023841858,
+      "dispatchMs": 0.19999998807907104,
+      "renderMs": 2.5,
+      "commits": 1
+    },
+    {
+      "domMs": 18.19999998807907,
+      "dispatchMs": 0.19999998807907104,
+      "renderMs": 2.5,
+      "commits": 1
+    },
+    {
+      "domMs": 18.19999998807907,
+      "dispatchMs": 0.19999998807907104,
+      "renderMs": 2.5,
+      "commits": 1
+    },
+    {
+      "domMs": 18.400000035762787,
+      "dispatchMs": 0.30000001192092896,
+      "renderMs": 2.5,
       "commits": 1
     },
     {
@@ -333,46 +315,64 @@
       "commits": 1
     },
     {
-      "domMs": 18.600000023841858,
+      "domMs": 18.399999976158142,
+      "dispatchMs": 0.30000001192092896,
+      "renderMs": 2.599999964237213,
+      "commits": 1
+    },
+    {
+      "domMs": 18.400000035762787,
+      "dispatchMs": 0.30000001192092896,
+      "renderMs": 2.5,
+      "commits": 1
+    },
+    {
+      "domMs": 18.399999976158142,
+      "dispatchMs": 0.19999998807907104,
+      "renderMs": 2.600000023841858,
+      "commits": 1
+    },
+    {
+      "domMs": 18.30000001192093,
+      "dispatchMs": 0.30000001192092896,
+      "renderMs": 2.399999976158142,
+      "commits": 1
+    },
+    {
+      "domMs": 18.400000035762787,
+      "dispatchMs": 0.40000003576278687,
+      "renderMs": 2.5,
+      "commits": 1
+    },
+    {
+      "domMs": 18.400000035762787,
+      "dispatchMs": 0.40000003576278687,
+      "renderMs": 2.700000047683716,
+      "commits": 1
+    },
+    {
+      "domMs": 18.400000035762787,
+      "dispatchMs": 0.30000001192092896,
+      "renderMs": 2.5,
+      "commits": 1
+    },
+    {
+      "domMs": 18.399999976158142,
       "dispatchMs": 0.30000001192092896,
       "renderMs": 2.699999988079071,
-      "commits": 1
-    },
-    {
-      "domMs": 18.5,
-      "dispatchMs": 0.30000001192092896,
-      "renderMs": 2.699999988079071,
-      "commits": 1
-    },
-    {
-      "domMs": 18.69999998807907,
-      "dispatchMs": 0.5,
-      "renderMs": 3,
-      "commits": 1
-    },
-    {
-      "domMs": 18.69999998807907,
-      "dispatchMs": 0.30000001192092896,
-      "renderMs": 3,
-      "commits": 1
-    },
-    {
-      "domMs": 18.69999998807907,
-      "dispatchMs": 0.3999999761581421,
-      "renderMs": 3.199999988079071,
       "commits": 1
     }
   ],
   "burst": {
-    "domMs": 18.30000001192093,
-    "dispatchMs": 2.899999976158142,
-    "renderMs": 3.599999964237213,
+    "domMs": 19.19999998807907,
+    "dispatchMs": 2.599999964237213,
+    "renderMs": 3.399999976158142,
     "commits": 1
   },
   "terminal": {
-    "domMs": 21.80000001192093,
-    "dispatchMs": 1.699999988079071,
-    "renderMs": 6.199999988079071,
+    "domMs": 20.69999998807907,
+    "dispatchMs": 1.5,
+    "renderMs": 5,
     "commits": 1
   },
   "readerPreserved": true,
@@ -382,8 +382,8 @@
   "htmlDigest": "5161bddd9494865223e4fe025aa0813ce89fb4d5c295b9467108e31e717534dc",
   "browser": "159.0.8154.6",
   "scope": "Client stream ingress through real runtime, controller, rich renderers and DOM.\n\nUses local HTTP and synthetic network input. Timings are diagnostics: no flaky\nhost thresholds, server/network claims or proof of pixels actually displayed.\n",
-  "bundleSha256": "9503a8bd73b50e71fef1fe486fe418489be29a975cb90a9072e48da95cb513e7",
-  "cssSha256": "580760f1a8bd8f168a155d9014829d8058ab8341a88965bbf6a28b42155e4b7c",
+  "bundleSha256": "4136289599f79d551221ef498305c18bcbada10853f04db8f124a17f8a0ce077",
+  "cssSha256": "4feaa85d2d65ed145704cf055baa03d81c10edbf967822c5bad9982980b2e8f5",
   "rendererCssSha256": [
     "ab4f79085ef4303bf33ddf8fd3c5b51689d651c812b5d6c972b4946b4506f9ca"
   ]

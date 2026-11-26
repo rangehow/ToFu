@@ -1,9 +1,9 @@
 {
-  "clickToFirstNoticeMs": 49.1,
-  "clickToVisibleReasonMs": 49.1,
+  "clickToFirstNoticeMs": 50.7,
+  "clickToVisibleReasonMs": 50.8,
   "visibleReason": "无法打开此会话：Synthetic storage outage — 正在自动重试。",
   "syncRequestsBeforeRecovery": 3,
-  "onlineToRenderedMs": 66.4,
-  "wallSecondsAfterUnblock": 0.294,
+  "onlineToRenderedMs": 146.7,
+  "wallSecondsAfterUnblock": 0.416,
   "pageErrors": []
 }

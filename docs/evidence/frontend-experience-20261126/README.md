@@ -28,21 +28,21 @@ export TOFU_LOAD_RECOVERY_OUTPUT=$PWD/.tmp-measure/load-recovery
 
 | metric | value |
 |---|---:|
-| first contentful paint | 476 ms |
-| DOM content loaded | 477 ms |
-| app-ready event | 925 ms |
-| first synthetic transcript visible (wall) | 1.896 s |
-| resources / transfer | 55 / 1.33 MB |
+| first contentful paint | 656 ms |
+| DOM content loaded | 658 ms |
+| app-ready event | 1,089 ms |
+| first synthetic transcript visible (wall) | 1.889 s |
+| resources / transfer | 57 / 1.33 MB |
 
-The main entry is 627.5 KiB gzip against its 630 KiB ceiling
+The main entry is 627.8 KiB gzip against its 630 KiB ceiling
 (`scripts/build_frontend.mjs`), so this is not a bundle-budget regression.
 
 ## Conversation switch click → transcript paint (`switch-paint.json`, n=18)
 
 | phase | surface p50 / p95 | DOM p50 / p95 | paint p50 / p95 | element paint p50 / p95 |
 |---|---:|---:|---:|---:|
-| cold | 25.2 / 44.1 ms | 195.5 / 265.6 ms | 215.2 / 293.4 ms | 253.0 / 303.2 ms |
-| warm | 42.1 / 50.9 ms | 42.1 / 50.9 ms | 57.3 / 66.7 ms | 69.9 / 77.9 ms |
+| cold | 22.6 / 31.7 ms | 214.9 / 235.8 ms | 228.6 / 259.7 ms | 239.9 / 280.1 ms |
+| warm | 42.3 / 53.0 ms | 42.3 / 53.0 ms | 57.8 / 73.3 ms | 68.4 / 90.2 ms |
 
 Cold `GET /sync` responses in the same samples: 44–116 ms to first byte,
 46–128 ms to end, 25–103 KB encoded / 345 KB–1.15 MB decoded. The remaining
@@ -56,9 +56,9 @@ with synthetic wire events.
 
 | loaded Turns | hydration → first DOM | event → DOM p50 / p95 | 20-event burst |
 |---:|---:|---:|---|
-| 64 | 92.8 ms | 18.9 / 19.5 ms | 18.3 ms, 1 commit |
-| 512 | 121.3 ms | 18.7 / 19.5 ms | 18.6 ms, 1 commit |
-| 4,096 | 187.3 ms | 18.9 / 20.4 ms | 17.9 ms, 1 commit |
+| 64 | 91.5 ms | 18.5 / 19.3 ms | 19.2 ms, 1 commit |
+| 512 | 116.4 ms | 18.5 / 19.5 ms | 18.2 ms, 1 commit |
+| 4,096 | 167.7 ms | 18.6 / 19.1 ms | 18.4 ms, 1 commit |
 
 A long task's streamed content therefore reaches the DOM per event batch in
 about 18–20 ms; a 20-event burst coalesces into one commit. The slower
@@ -88,10 +88,10 @@ the only reason was a transient toast that had disappeared.
 After (`load-recovery-after.json`):
 
 ```json
-{"clickToFirstNoticeMs": 49.1, "clickToVisibleReasonMs": 49.1,
+{"clickToFirstNoticeMs": 50.7, "clickToVisibleReasonMs": 50.8,
  "visibleReason": "无法打开此会话：Synthetic storage outage — 正在自动重试。",
- "syncRequestsBeforeRecovery": 3, "onlineToRenderedMs": 66.4,
- "wallSecondsAfterUnblock": 0.294, "pageErrors": []}
+ "syncRequestsBeforeRecovery": 3, "onlineToRenderedMs": 146.7,
+ "wallSecondsAfterUnblock": 0.416, "pageErrors": []}
 ```
 
 The fix is in `frontend/src/core/conversation-sync.ts:840`
@@ -107,12 +107,12 @@ The banner carries the server's own reason through
 
 - A silently dead converse stream is not declared degraded until the
   contract's 37.5 s heartbeat grace (`contracts/conversation_sync_v3.yaml:28`);
-  a clean close or browser `online` recovers in 66–89 ms, a silent stall does
-  not. The user can read stale content as live for that window.
-- Cold conversation open is still 215 ms p50 / 293 ms p95 to paint; the
+  a clean close or browser `online` recovers in 50–147 ms, a silent stall
+  does not. The user can read stale content as live for that window.
+- Cold conversation open is still 229 ms p50 / 260 ms p95 to paint; the
   authoritative snapshot is 46–128 ms and the rest is client ingestion/commit.
-- Startup is 925 ms to `app-ready` / 1.896 s to first transcript on loopback,
-  with the main entry at 627.5 of 630 KiB gzip.
+- Startup is 1,089 ms to `app-ready` / 1.889 s to first transcript on
+  loopback, with the main entry at 627.8 of 630 KiB gzip.
 - Background activity and Swarm status poll at ~3/10 s and 20 s; they are not
   streamed like foreground content.
 - `frontend/src/features/coordinator-task-deliverables.ts:202` renders a

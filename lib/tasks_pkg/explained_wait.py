@@ -47,6 +47,12 @@ owns the wait:
   once and no stop can interrupt it; a verdict could only take effect when the
   I/O returns, i.e. exactly when the agent could continue (2026-11-02).
 
+- provider quota/limit — a dispatcher wait on a provider-named hold
+  (``Retry-After``, a reset header, ``resets_at``/``resets_in_seconds``, or a
+  pacing-lane provider hold), published by ``provider_wait.provider_wait`` for
+  the hold's duration. ``until`` is the provider's own deadline; once it
+  passes the wait explains nothing and the reaper's normal verdict applies.
+
 A Coordinator waiting on live Workers publishes no marker here. That silence is
 owned by the observation itself: ``conversations.coordinator_workers`` refreshes
 the waiter's existing dispatch heartbeat after every COMPLETED status poll, and
@@ -65,6 +71,8 @@ execution deadline, and the operator bound
 
 from contextlib import contextmanager
 import time
+
+from lib.tasks_pkg.provider_wait import PROVIDER_WAIT_KEY, live_provider_wait
 
 STORAGE_WAIT_KEY = '_storageWaits'
 CHILD_INVOCATION_WAIT_KEY = '_childInvocationWaits'
@@ -124,6 +132,11 @@ def explained_wait(task, now=None):
     if not isinstance(task, dict):
         return ''
     now = time.time() if now is None else now
+    if task.get(PROVIDER_WAIT_KEY) and live_provider_wait(task, now):
+        # A provider-named quota/limit window: the dispatcher is blocked on the
+        # provider's own reset signal, not on this process. The marker expires
+        # at the provider's deadline, where ordinary silence judging resumes.
+        return 'provider'
     if task.get(STORAGE_WAIT_KEY):
         return 'storage'
     # Deferred: the task manager imports this module at server boot, and the

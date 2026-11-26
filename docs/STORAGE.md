@@ -2471,7 +2471,8 @@ bounded by the 64 MiB RPC ceiling. Unsupported, truncated, corrupt, trailing,
 or length-mismatched envelopes fail as `database_integrity`; existing plain
 JSON rows remain readable without migration.
 
-`tool_result_artifacts` 存放有界工具证据（正文及 canonical manifest），不是永久用户状态或 transcript authority；网页长文本按 UTF-8 边界分为 4 MiB part，由 manifest 跨 part 签名续读；配额拒绝时显式 `retentionCoverage=unavailable`。
+`tool_result_artifacts` 存放有界工具证据（正文及 canonical manifest），不是永久用户状态或 transcript authority；网页长文本按 UTF-8 边界分为 4 MiB part，由 manifest 跨 part 签名续读。
+容量满了不会拒绝新证据：超过 owner/global 字节或行上限时，先在配额锁内回收过期行，再按声明的 TTL 顺序淘汰最早到期的已保留行，直到新产物可以容纳；只有单个产物大于整个（可能被 launch 收紧的）字节预算时才拒绝，并在 envelope 上显式 `retentionCoverage=unavailable`。淘汰只发生在该表，会话/消息/审批等用户状态不在回收范围。
 应用仅经 repository / `tool_result_artifact.put/read/search/prune` 访问，显式传 `user_id`；
 `contracts/tool_result_query_v1.json` 统一声明 typed manifest、read/search/JSON Pointer、签名游标及资源上限。
 引用暴露 CAS 摘要而非磁盘路径；每次 child 访问重验 owner/expiry，未获取/未保留的范围不得宣称完整零命中。

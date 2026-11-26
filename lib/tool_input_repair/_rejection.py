@@ -12,6 +12,8 @@ follow-up tasks (separate task ids, same conversation).
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 
 from lib.log import audit_log, get_logger
@@ -79,6 +81,96 @@ def clear_rejection(conv_id: str, tool_name: str) -> None:
     if not tool_name:
         return
     _REJECT_COUNTS.pop((conv_id or '', tool_name), None)
+
+
+# ══════════════════════════════════════════
+#  Repeated argument-contract refusals
+# ══════════════════════════════════════════
+#
+# A contract refusal is pre-execution: nothing ran and nothing changed, so the
+# same (tool, code, arguments) cannot produce a different outcome. Counting
+# that identity per conversation is how "the model re-sent the call it was
+# refused" becomes visible without a tuned threshold — the second occurrence
+# IS the repetition. Unlike the exact-round digest in the orchestrator loop
+# breaker, this survives interleaving: a rejected call followed by other work
+# and then re-sent unchanged is still the same identity.
+
+# In-memory: {(conv_id, tool, code, args_digest): occurrences}. Best-effort
+# and never persisted, exactly like the hallucination streak above; a process
+# restart merely starts the count fresh. Bounded by the same soft cap.
+_CONTRACT_REJECTIONS: dict[tuple[str, str, str, str], int] = {}
+
+
+def _arguments_digest(tool_name: str, arguments: Any) -> str:
+    """Canonical identity of the arguments the model actually sent.
+
+    Local to this comparison: it is never matched against another subsystem's
+    digest, so it carries no cross-process contract.
+    """
+    payload = json.dumps(
+        {'name': str(tool_name or ''), 'arguments': arguments},
+        ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str)
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def record_contract_rejection(conv_id: str, tool_name: str, code: str,
+                              arguments: Any) -> tuple[int, str]:
+    """Count one identical contract refusal; return ``(occurrences, digest)``.
+
+    Keyed ``(conv_id, tool, code, args_digest)`` so the count spans autopilot
+    follow-up tasks of one conversation. Total / never raises.
+    """
+    digest = _arguments_digest(tool_name, arguments)
+    key = (conv_id or '', str(tool_name or ''), str(code or ''), digest)
+    n = _CONTRACT_REJECTIONS.get(key, 0) + 1
+    _CONTRACT_REJECTIONS[key] = n
+    if len(_CONTRACT_REJECTIONS) > _REJECT_COUNTS_MAX:
+        try:
+            for _k in list(_CONTRACT_REJECTIONS.keys())[:_REJECT_COUNTS_MAX // 2]:
+                _CONTRACT_REJECTIONS.pop(_k, None)
+        except Exception as e:
+            logger.debug('[ToolRepair] contract-reject eviction skipped: %s', e)
+    return n, digest
+
+
+def build_repeat_notice(tool_name: str, code: str, *, next_action: str = '') -> str:
+    """One sentence naming a proven repeat of an identical refused call.
+
+    The text is constant for every occurrence after the first: the round
+    breaker's exact-repetition digest hashes the model-visible content, so a
+    per-occurrence count here would make each round look new and silently
+    retire that stop.
+    """
+    notice = (
+        f' This exact `{tool_name}` call was already refused for the same '
+        f'reason ([{code}]) earlier in this conversation; re-sending it '
+        'unchanged cannot succeed.')
+    if next_action:
+        notice += f' Change the call first: {next_action}'
+    return notice
+
+
+def report_repeated_rejection(tool_name: str, code: str, *, path: str = '',
+                              digest: str = '', has_correction: bool = True,
+                              model: str = '', conv_id: str = '') -> None:
+    """Emit one ``tool_rejection_repeated`` event, the periodic input.
+
+    ``diagnosis`` separates the two dispositions from evidence alone: a
+    refusal that names a correction the model ignored is a model problem;
+    one that names none is a contract/tool-design gap (there is nothing the
+    model could have done differently). No model judgment is involved.
+    """
+    audit_log(
+        'tool_rejection_repeated',
+        tool=tool_name,
+        code=code,
+        path=path,
+        args_sha256=digest,
+        diagnosis=('model_ignored_correction' if has_correction
+                   else 'contract_gap'),
+        model=model,
+        conv_id=conv_id,
+    )
 
 
 def build_rejection_message(descriptor: dict[str, Any], *,

@@ -75,6 +75,9 @@ class _FakeSlot:
     def record_success(self, latency, **kw):
         self.success_calls.append((latency, kw))
 
+    def subscription_attribution(self):
+        return {}
+
 
 class _FakeDispatcher:
     def __init__(self, slot):

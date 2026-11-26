@@ -574,14 +574,41 @@ def _waiting_phase_fields(status, status_kind, *, label, secs, idle_secs):
                 f'No new model progress for {idle_secs}s '
                 f'({secs}s total) — {label} is still connected…',
                 {'model': label, 'elapsed': secs, 'idle': idle_secs})
-    if str(getattr(status, 'cooldown_cause', '') or '') == 'quota':
-        # Subscription/billing quota hold — the slot is parked for a
-        #   KNOWN reset (often hours/days). A bare "waiting for the
-        #   model" would mislabel it as an imminent-recovery stall.
-        return (Phase.WAITING_MODEL, 'stream.phase.waitingQuotaReset',
-                f'{label} subscription quota exhausted — retrying '
-                f'automatically while waiting for the usage window to reset '
-                f'(already {secs}s)…',
+    _cooldown_cause = str(getattr(status, 'cooldown_cause', '') or '')
+    _hold_until = float(getattr(status, 'cooldown_until', 0.0) or 0.0)
+    if _cooldown_cause == 'quota' or (
+            _cooldown_cause and _hold_until > time.time()):
+        # Provider-named quota/usage window — the slot is parked for a
+        #   KNOWN reset (often hours). The frame names the reset clock and
+        #   whether the user can shorten the wait; the task keeps waiting and
+        #   continues automatically either way.
+        until = _hold_until
+        if until > time.time():
+            from lib.tasks_pkg.provider_wait import format_reset_clock
+            clock = format_reset_clock(until)
+            needs_action = bool(getattr(status, 'requires_user_action', False))
+            if needs_action:
+                detail = (
+                    f'{label} reached its upstream usage limit — waiting for '
+                    f'the quota window to reset at {clock} ({secs}s so far). '
+                    f'To resume sooner, recharge or upgrade; the task keeps '
+                    f'waiting either way and continues at the reset.'
+                )
+            else:
+                detail = (
+                    f'{label} reached its upstream usage limit — waiting for '
+                    f'the quota window to reset at {clock} ({secs}s so far). '
+                    f'The task continues automatically; no action is needed.'
+                )
+            return (Phase.WAITING_MODEL,
+                    'stream.phase.waitingQuotaResetAction' if needs_action
+                    else 'stream.phase.waitingQuotaReset',
+                    detail,
+                    {'model': label, 'elapsed': secs, 'until': clock})
+        return (Phase.WAITING_MODEL, 'stream.phase.waitingForResponse',
+                f'{label} is waiting for its upstream quota window '
+                f'({secs}s so far); the task keeps waiting and will continue '
+                f'automatically.',
                 {'model': label, 'elapsed': secs})
     if status_kind == 'waiting_headers':
         # No HTTP response yet: the provider has not answered the request.
@@ -691,6 +718,18 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
     _model_request_span = f'model:{_attempt_token}:{_model_request_ordinal}'
     _tag_digits = ''.join(character for character in str(tag) if character.isdigit())
     _activity_round_num = int(_tag_digits) if _tag_digits else None
+    # A fresh owner message/Retry is fresh evidence that a subscription quota
+    # may have been topped up since the last 429. Probe once at the turn's
+    # first round; background wakes and internal rounds keep their hold.
+    _probe_quota_reset = False
+    if _activity_round_num == 1 and task.get('_attended'):
+        try:
+            from lib.tasks_pkg.llm_fallback._refusal import turn_input_is_automatic
+            _probe_quota_reset = not turn_input_is_automatic(
+                body.get('messages') if isinstance(body, dict) else None)
+        except Exception as _probe_err:
+            logger.debug('[Task %s] quota-probe attribution failed: %s',
+                         task_log_tag(task.get('id')), _probe_err)
     from lib.tasks_pkg.round_evidence import round_evidence_turn
     _activity_turn = round_evidence_turn(task, _activity_round_num)
     _model_request_started_ms = int(time.monotonic() * 1000)
@@ -1010,6 +1049,25 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
             status, _status_kind, label=_label, secs=_secs, idle_secs=_idle_secs),
             model=_attempt_model or model)
 
+    def _begin_provider_wait(seconds, *, reason='', cause=None, announce=True):
+        """Publish a provider-named hold as this task's waiting state.
+
+        Dispatch owns the blocking wait; this factory only binds it to the
+        task so the reaper can tell a multi-hour quota window from a wedge and
+        the user sees what is being waited on (and until when).
+        """
+        from lib.tasks_pkg.provider_wait import provider_wait
+        cause = cause if isinstance(cause, dict) else {}
+        return provider_wait(
+            task, seconds,
+            reason=cause.get('reason') or reason,
+            model=cause.get('model') or model,
+            provider=cause.get('provider') or '',
+            action=cause.get('action') or '',
+            action_hint=cause.get('action_hint') or '',
+            announce=announce,
+        )
+
     # ── Consume unusable-stream force-rotate signal ──
     # If the previous round returned an empty/truncated stream,
     # ``analyse_stream_result`` set
@@ -1179,6 +1237,8 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
                 on_attempt_restart=_text_deltas.wrap_boundary(
                     _on_attempt_restart),
                 on_waiting=_text_deltas.wrap_boundary(_on_waiting),
+                probe_quota_reset=_probe_quota_reset,
+                provider_wait_scope=_begin_provider_wait,
             ))
         msg, finish_reason, usage = stream_result
         # Final flush shares the request failure/span-cleanup path.
@@ -1209,6 +1269,7 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
             abort_check=_abort_check,
             on_retry=_on_retry, avoid_pairs=_avoid_pairs,
             on_waiting=_on_waiting,
+            provider_wait_scope=_begin_provider_wait,
             round_base_content=_round_base_content,
             round_base_thinking=_round_base_thinking,
             stream_result=stream_result,

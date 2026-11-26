@@ -109,6 +109,24 @@
 .peer-msg-banner.peer-msg-banner-operator .peer-msg-icon,
 .peer-msg-banner.peer-msg-banner-operator .peer-msg-from{color:#7ee787}
 
+/* ── Global Router forward attribution ── */
+/* The owner's own words delivered by the Global Router. Always names the
+   source and, when the message answers a question, restates that question, so
+   a forwarded answer cannot be read as a new instruction. Amber keeps it
+   distinct from the peer banner's blue. */
+.forwarded-msg-banner{
+  display:flex;flex-direction:column;gap:var(--space-1);
+  margin:0 0 var(--space-2) 0;padding:var(--space-1) 10px;
+  border:1px solid rgba(217,164,65,.4);
+  background:rgba(217,164,65,.08);
+  border-radius:8px;font-size:var(--font-size-sm);line-height:1.4;
+  color:var(--text-secondary, #9aa4b2);
+}
+.forwarded-msg-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.forwarded-msg-label{color:#d9a441;font-weight:650}
+.forwarded-msg-answer{font-weight:600}
+.forwarded-msg-question{font-style:italic}
+
 /* ── Brain-dispatch provenance card (chat_render.js _renderBrainDispatchCard)
    A Project-Brain kickoff turn: the card carries WHICH epic / WHO posted it /
    HOW+WHY it was routed here, so the raw English instruction wall can stay

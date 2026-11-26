@@ -181,15 +181,15 @@ class WeChatTransport:
                                           'base_info': protocol.base_info()})
         except admission.RefusedBeforeWire as error:
             return error.receipt
+        detail = str(answer.get('errmsg') or answer.get('message') or '').strip()
         if status in (401, 403):
-            return failure('auth_failed', '微信 refused the bot token')
+            return failure('auth_failed', f'HTTP {status}' + (f': {detail}' if detail else ''))
         if status != 200:
-            return failure('unknown', f'HTTP {status}')
-        code = answer.get('ret') or answer.get('errcode') or 0
-        if code == WECHAT['sessionExpiredCode']:
-            return failure('auth_failed', '微信 ended the bot session')
-        if code:
-            return failure('invalid_input', f'iLink sendmessage returned {code}')
+            return failure('unknown', f'HTTP {status}' + (f': {detail}' if detail else ''))
+        refusal = protocol.send_refusal(answer.get('ret') or answer.get('errcode') or 0, detail)
+        if refusal is not None:
+            code, text = refusal
+            return failure(code, text)
         if item['type'] == 4 and answer.get('ret') != 0 and not answer.get('message_id'):
             return failure('unknown', '微信 did not explicitly acknowledge the file message')
         # SendMessageResp.message_id: the server ID a quote of this message names (ref_msg.svr_id).

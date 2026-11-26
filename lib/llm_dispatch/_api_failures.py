@@ -25,6 +25,7 @@ from lib.llm.llm_errors import (
     RequestScopedError,
     RequestTransportError,
     StreamOnlyError,
+    billing_action_required,
     is_subscription_quota_error,
     parse_subscription_retry_after,
 )
@@ -332,6 +333,32 @@ class DispatchFailurePolicy:
             error.billing_stop = self._billing_stop_evidence(
                 error, slot, account_quota=_is_account_quota)
         _err_str = str(error)[:200]
+        # Preserve the provider's own recovery facts for the wait publisher and
+        # HUD. The blocking wait is still the dispatcher's; this only records
+        # what the provider said (reset clock + whether a top-up resumes it).
+        _provider_hold_s = getattr(error, 'retry_after_s', None)
+        if not _provider_hold_s:
+            _signals = getattr(error, 'provider_rate_signals', None)
+            _hold = getattr(_signals, 'retry_after_s', None)
+            if _hold is None and getattr(_signals, 'remaining', None) == 0:
+                _hold = getattr(_signals, 'reset_s', None)
+            _provider_hold_s = _hold
+        try:
+            _provider_hold_s = float(_provider_hold_s or 0.0)
+        except (TypeError, ValueError):
+            _provider_hold_s = 0.0
+        self.state.provider_retry_at = (
+            time.time() + _provider_hold_s if _provider_hold_s > 0 else 0.0)
+        self.state.provider_wait_cause = {
+            'reason': 'quota' if (_is_quota or _is_subscription) else 'rate_limit',
+            'model': str(slot.model or ''),
+            'provider': str(getattr(slot, 'routing_provider_id', '')
+                            or slot.provider_id or ''),
+            'action': ('recharge' if (_is_quota or _is_subscription
+                                      or billing_action_required(str(error)))
+                       else ''),
+            'action_hint': str(getattr(error, 'reason', '') or '')[:200],
+        }
         slot.record_error(
             is_rate_limit=True,
             is_quota_exhausted=_is_quota,

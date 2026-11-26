@@ -892,6 +892,7 @@ def list_running_tasks(
     # Keyed by dedup identity so one conversation counts once. Keep the
     # earliest-created live task as the representative (stable, oldest work).
     from lib.durable_worker.activity import list_active_conversation_tasks
+    from lib.tasks_pkg.provider_wait import provider_wait_snapshot
     by_key: dict[tuple, tuple[float, dict]] = {}
     for row in list_active_conversation_tasks(user_id=user_id):
         conv = row['conversationId']
@@ -935,9 +936,17 @@ def list_running_tasks(
             'convId': conv,
             'elapsed': round(now - created, 1),
         }
+        # A provider quota/limit hold is a first-class wait, not a failed or
+        # wedged turn: the sidebar/restart surfaces name what is waited on and
+        # until when, while the task keeps its place.
+        waiting = provider_wait_snapshot(t, now)
+        if waiting:
+            entry['waitingFor'] = waiting
         prior = by_key.get(key)
         if prior is None or created < prior[0]:
             by_key[key] = (created, entry)
+        elif waiting:
+            prior[1]['waitingFor'] = waiting
     if user_id is None:
         # Landings and exports of the served checkout run outside any
         # conversation (terminal, background command, another agent); a

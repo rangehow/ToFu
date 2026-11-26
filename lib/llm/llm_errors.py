@@ -1421,6 +1421,10 @@ _SUBSCRIPTION_QUOTA_PATTERNS = [
     'reached your 5-hour usage limit',
     'reached your weekly (7-day) usage limit',
     'reached your monthly usage limit',
+    # Coding-plan providers state the same subscription window as prose:
+    # OpenCode Go answers 429 "OpenCode Go usage limit reached (5-hour,
+    # resets in 3h 9m)". The reset is in the body, not resets_at.
+    'usage limit reached',
 ]
 
 # Tolerate both JSON ("resets_at": 123) and Python-repr ('resets_at': 123)
@@ -1430,9 +1434,61 @@ _RESETS_IN_SECONDS_RE = re.compile(
 _RESETS_AT_RE = re.compile(
     r'["\']resets_at["\']\s*:\s*(\d+(?:\.\d+)?)')
 
+# Providers also state the reset in prose instead of a structured field:
+# "resets in 3h 9m", "resets in 3d 16h", "try again in 5 hours". Read only
+# the duration after a reset phrase; the subscription-quota gate decides
+# whether the message is eligible at all.
+_NATURAL_RESET_RE = re.compile(
+    r'(?:\bresets?\s+(?:in|after)|try\s+again\s+in)\s+'
+    r'((?:\d+(?:\.\d+)?\s*(?:d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)\s*)+)',
+    re.IGNORECASE,
+)
+_NATURAL_RESET_PART_RE = re.compile(
+    r'(\d+(?:\.\d+)?)\s*(d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)',
+    re.IGNORECASE,
+)
+_NATURAL_RESET_UNIT_S = {
+    'd': 86400.0, 'day': 86400.0, 'days': 86400.0,
+    'h': 3600.0, 'hr': 3600.0, 'hrs': 3600.0,
+    'hour': 3600.0, 'hours': 3600.0,
+    'm': 60.0, 'min': 60.0, 'mins': 60.0,
+    'minute': 60.0, 'minutes': 60.0,
+    's': 1.0, 'sec': 1.0, 'secs': 1.0,
+    'second': 1.0, 'seconds': 1.0,
+}
+
 # Upper bound on a parsed subscription-quota cooldown (24h) — a corrupt or
 # far-future ``resets_at`` must not park a slot forever.
 _SUBSCRIPTION_COOLDOWN_CAP_S = 86400.0
+
+# A provider body may name the action that would restore service before its
+# own reset (top up, extra usage, upgrade). This is a UI hint only: the wait
+# and its provider deadline are unchanged either way.
+_BILLING_ACTION_PATTERNS = (
+    'extra usage', 'upgrade', 'top up', 'top-up', 'recharge',
+    'add credit', 'add funds', 'billing', '充值', '升级',
+)
+
+
+def billing_action_required(err_msg: str) -> bool:
+    """True when the provider names a top-up/upgrade as an earlier recovery."""
+    if not err_msg:
+        return False
+    lower = str(err_msg).lower()
+    return any(pattern in lower for pattern in _BILLING_ACTION_PATTERNS)
+
+
+def _natural_reset_seconds(err_msg: str) -> float | None:
+    """Parse a prose reset duration such as ``resets in 3h 9m``."""
+    match = _NATURAL_RESET_RE.search(err_msg or '')
+    if match is None:
+        return None
+    total = 0.0
+    for number, unit in _NATURAL_RESET_PART_RE.findall(match.group(1)):
+        total += float(number) * _NATURAL_RESET_UNIT_S[unit.lower()]
+    if total <= 0:
+        return None
+    return min(_SUBSCRIPTION_COOLDOWN_CAP_S, max(1.0, total))
 
 
 def is_subscription_quota_error(err_msg: str) -> bool:
@@ -1447,7 +1503,8 @@ def parse_subscription_retry_after(err_msg: str, *, now: float = None):
     """Parse the subscription-quota reset duration (seconds) from a body.
 
     Prefers ``resets_in_seconds`` (relative, clock-skew-immune); falls back
-    to ``resets_at`` (unix timestamp). Returns None when neither is present
+    to ``resets_at`` (unix timestamp), then to prose such as ``resets in
+    3h 9m`` / ``try again in 5 hours``. Returns None when nothing is present
     or ``resets_at`` lies in the past — the caller then applies the generic
     429 policy. Clamped to [1, 86400] seconds.
     """
@@ -1461,7 +1518,7 @@ def parse_subscription_retry_after(err_msg: str, *, now: float = None):
         delta = float(m.group(1)) - (time.time() if now is None else now)
         if delta > 0:
             return min(_SUBSCRIPTION_COOLDOWN_CAP_S, max(1.0, delta))
-    return None
+    return _natural_reset_seconds(err_msg)
 
 
 # Phrase groups naming a PROJECT/APP-level model limit shared with other

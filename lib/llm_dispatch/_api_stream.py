@@ -355,6 +355,8 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
                     attempt_timeout=None,
                     first_byte_timeout=None,
                     prefer_fast: bool = False,
+                    probe_quota_reset: bool = False,
+                    provider_wait_scope=None,
                     ) -> ProviderStreamResult:
     """Stream through the provider pool and return ``ProviderStreamResult``.
 
@@ -372,7 +374,9 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
     to ``max_retries`` rotation and keep a silent slot from consuming a
     bounded caller's entire budget. ``prefer_fast`` prefers Artificial
     Analysis fast Models without narrowing eligibility (see
-    ``LLMDispatcher.pick_slot``).
+    ``LLMDispatcher.pick_slot``). ``provider_wait_scope`` is an optional
+    task-owned publisher for a provider-named hold (see
+    ``tasks_pkg.provider_wait``); it changes no wait or retry policy.
     """
     from lib.llm import (
         stream_chat,
@@ -385,12 +389,18 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
     attempt_observer = AttemptObserver(on_provider_attempt)
     max_429_attempts = _validate_429_attempt_budget(max_429_attempts)
     dispatcher = timed_call('route_resolution', get_dispatcher)
+    if probe_quota_reset:
+        try:
+            dispatcher.probe_quota_holds(owner_user_id=owner_user_id)
+        except Exception as exc:
+            logger.debug('%s quota-hold probe failed: %s', log_prefix, exc)
     state = _StreamRetryState(
         exclude_models=exclude_models, avoid_pairs=avoid_pairs,
         dispatcher=dispatcher, owner_user_id=owner_user_id,
         state_bound_pairs=responses_state_bound_pairs(
             dispatcher, body_or_messages, prefer_model=prefer_model,
-            log_prefix=log_prefix))
+            log_prefix=log_prefix),
+        provider_wait_scope=provider_wait_scope)
     # Fruit 2 (E2): at most ONE forced OAuth token refresh-retry per
     # request (see dispatch_chat).
     failure_policy = DispatchFailurePolicy(
@@ -401,6 +411,23 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
         keep_model_on_app_minute_limit=(keep_model_on_app_minute_limit
                                         and callable(abort_check)
                                         and not defer_on_shared_contention))
+
+    def _wait_tick(cause: str) -> None:
+        """Keep a long pre-transport hold live and visible.
+
+        Provider pacing and family gates can hold a send for the reset the
+        provider itself named. Without this beat both task liveness clocks
+        went stale and the stuck-task reaper force-failed a turn that was
+        legitimately waiting for quota.
+        """
+        if on_waiting is None:
+            return
+        try:
+            on_waiting(status=state.wait_status(
+                cooldown_cause=cause or 'rate_limit'), slot=None)
+        except Exception as exc:
+            logger.debug('%s wait tick callback raised: %s',
+                         log_prefix, exc)
 
     # Detect if it's a pre-built body or raw messages
     is_body = isinstance(body_or_messages, dict) and 'messages' in body_or_messages
@@ -531,6 +558,7 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
                 defer=defer_on_shared_contention,
                 state=state,
                 abort_check=abort_check,
+                wait_tick=_wait_tick,
             )
         except BaseException:
             slot.release()
@@ -688,6 +716,8 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
                                 defer_on_shared_contention: bool = False,
                                 owner_user_id: int | None = None,
                                 model_budget_admit=None,
+                                probe_quota_reset: bool = False,
+                                provider_wait_scope=None,
                                 ) -> ProviderStreamResult:
     """Native-async streaming dispatch — non-blocking on the event loop.
 
@@ -723,12 +753,30 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
     attempt_observer = AttemptObserver(on_provider_attempt)
     max_429_attempts = _validate_429_attempt_budget(max_429_attempts)
     dispatcher = timed_call('route_resolution', get_dispatcher)
+    if probe_quota_reset:
+        try:
+            dispatcher.probe_quota_holds(owner_user_id=owner_user_id)
+        except Exception as exc:
+            logger.debug('%s quota-hold probe failed: %s', log_prefix, exc)
     state = _StreamRetryState(
         exclude_models=exclude_models, avoid_pairs=avoid_pairs,
         dispatcher=dispatcher, owner_user_id=owner_user_id,
         state_bound_pairs=responses_state_bound_pairs(
             dispatcher, body_or_messages, prefer_model=prefer_model,
-            log_prefix=log_prefix))
+            log_prefix=log_prefix),
+        provider_wait_scope=provider_wait_scope)
+
+    def _wait_tick(cause: str) -> None:
+        """Async twin of the sync pre-transport liveness beat."""
+        if on_waiting is None:
+            return
+        try:
+            on_waiting(status=state.wait_status(
+                cooldown_cause=cause or 'rate_limit'), slot=None)
+        except Exception as exc:
+            logger.debug('%s wait tick callback raised: %s',
+                         log_prefix, exc)
+
     # Fruit 2 (E2): at most ONE forced OAuth token refresh-retry per
     # request (see dispatch_chat).
     failure_policy = DispatchFailurePolicy(
@@ -942,6 +990,7 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
                 async_sleep_fn=async_abortable_sleep,
                 log_prefix=tag,
                 defer=defer_on_shared_contention,
+                wait_tick=_wait_tick,
             )
         except BaseException:
             slot.release()

@@ -81,6 +81,11 @@ class CommandControls:
             return None
         return call(self._endpoint(), 'channel_outbox_wake', '', user_id=user_id, params={})
 
+    def execution_channel_outbox_state(self, *, user_id):
+        if self._service is None:
+            return None
+        return call(self._endpoint(), 'channel_outbox_state', '', user_id=user_id, params={})
+
 
 def call_primary_manual_detect(project, task_id, *, user_id, caller_shutdown=None, **params):
     """Address the verified resident primary only, never an executor shard."""
@@ -106,6 +111,18 @@ def configure(app, *, process_role, environ):
             raise RuntimeError('A separate API needs its explicit execution project')
         service = ExecutionService(project, sys.executable)
     app.extensions[_CLIENT_KEY] = CommandControls(service=service)
+
+
+def resident_channel_state(project, owner):
+    """Read which channels the verified resident executor hosts; None when unavailable."""
+    from serverctl_pkg.execution_service import ExecutionService
+    controls = CommandControls(service=ExecutionService(project, sys.executable))
+    try:
+        return controls.execution_channel_outbox_state(user_id=int(owner))
+    except (OSError, ValueError, CommandControlUnavailable) as error:
+        logger.warning('[Channels] resident channel executor state unavailable owner=%s: %s',
+                       owner, error)
+        return None
 
 
 def wake_resident_channel_outbox(project, owner):

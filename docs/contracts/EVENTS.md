@@ -707,8 +707,11 @@ transient 429: the dispatcher tags its retry with reason `Subscription quota
 reached`, which maps to `detailKey=stream.phase.subscriptionQuotaReached`
 (regardless of the 429 status), and an all-slots-cooling wait whose dominant
 slot `cooldown_reason` is `'quota'` surfaces as `Phase.WAITING_MODEL` +
-`detailKey=stream.phase.waitingQuotaReset`. Billing exhaustion (`Key balance
-exhausted`) stays a separate reason. A gateway no-channel verdict (reason
+`detailKey=stream.phase.waitingQuotaReset` (or `…waitingQuotaResetAction` when
+the provider body names a top-up/upgrade that would resume sooner), with
+`detailArgs={model, elapsed, until}`. `until` is the provider's own reset
+clock; the task keeps waiting and resumes automatically either way. Billing
+exhaustion (`Key balance exhausted`) stays a separate reason. A gateway no-channel verdict (reason
 `Model route unavailable: <gateway message>`) maps to
 `detailKey=stream.phase.retryRouteUnavailable` with `model`, `attempt` and the
 verbatim gateway `message`; it is a 5xx route hold, never a rate limit. The sidebar "rate-limited" chip excludes

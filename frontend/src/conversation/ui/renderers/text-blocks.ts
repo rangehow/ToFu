@@ -362,6 +362,7 @@ function waitTickEligible(block: Extract<ConversationBlockViewModel, { kind: 'li
     && (value.detailKey === 'stream.phase.waitingForResponse'
       || value.detailKey === 'stream.phase.waitingForProviderResponse'
       || value.detailKey === 'stream.phase.waitingQuotaReset'
+      || value.detailKey === 'stream.phase.waitingQuotaResetAction'
       || value.detailKey === 'stream.phase.streamStalled');
   const toolCallGeneration = value.phase === 'llm_thinking'
     && value.detailKey === 'stream.phase.preparingToolCall';

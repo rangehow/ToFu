@@ -4,6 +4,8 @@ A draft for a QQ chat is announced in the owner's QQ command chat and goes out
 through the QQ session; a review of a QQ batch may tell the owner there, and
 nowhere outside what it reviews.
 """
+import json
+
 import pytest
 
 from lib.channels import outbox, service, tools
@@ -28,7 +30,10 @@ def owner_on_qq(bot, store, monkeypatch):  # noqa: F811
     transport = FakeTransport()
     session = bot('qq', paired=True, transport=transport)
     assert store.account('dx') is None
-    return session, transport
+    # These journeys execute the outbox by hand; the session still hosts the channel.
+    outbox.register_executor(OWNER, session.tick, channel='qq')
+    yield session, transport
+    outbox.register_executor(OWNER, None, channel='qq')
 
 
 def _notices(store, thread):
@@ -47,6 +52,60 @@ def test_a_qq_draft_is_announced_in_the_qq_command_chat_and_sent_by_the_qq_sessi
     [sent] = [item for item in transport.sent if item['peer'] == OWNER_ID]
     assert sent['kind'] == 'uid' and sent['text'] == notice.text
     assert all(item['peer'] != 'GROUPOPENID01' for item in transport.sent)  # the draft itself waits
+
+
+def test_a_bot_send_is_refused_with_an_executable_reason_when_no_bridge_is_hosted(owner_on_qq, store, turns):
+    """A connected account is not sendable without a live executor (C12)."""
+    from tests.channels.test_assistant_authority import owner_turn
+    outbox.register_executor(OWNER, None, channel='qq')
+    task = owner_turn(turns, 'Tell me on QQ')
+    refused = json.loads(tools.execute_json(
+        'channel_send', {'thread': COMMAND, 'text': 'hello', 'idempotency_key': 'no-bridge'}, task))
+    assert refused['code'] == 'channel_bridge_not_hosted' and refused['executed'] is False
+    assert '设置 → 消息平台' in refused['error'] and 'QQ' in refused['error']
+    assert outbox.bridge_state(OWNER, 'qq') == 'not_hosted'
+    assert store.active_outbox(channel='qq') == []
+
+
+def test_the_health_snapshot_channel_entry_uses_the_owner_wide_bridge(store, records, monkeypatch):
+    from lib.router.watchdog import snapshot
+    store.update_account('wechat', lambda account: {
+        **account, 'enabled': True, 'appId': 'fixture-bot',
+        'identity': {'uid': 'fixture-owner', 'name': ''},
+        'status': {'state': 'connected', 'detail': '', 'updatedAtMs': 1}})
+    monkeypatch.setattr('lib.channels.outbox.bridge_state', lambda owner, channel: 'not_hosted')
+    [entry], _ = snapshot._channels(OWNER, records)
+    assert entry['state'] == 'connected' and entry['bridge'] == 'not_hosted'
+    assert entry['can_send'] is False
+    assert entry['send_refusal']['code'] == 'channel_bridge_not_hosted'
+
+
+def test_a_draft_is_still_recorded_when_no_bridge_is_hosted(owner_on_qq, store, turns):
+    """Only a queued send needs a live bridge; a draft waits for the owner's decision."""
+    from tests.channels.test_assistant_authority import owner_turn
+    outbox.register_executor(OWNER, None, channel='qq')
+    service.configure_thread(OWNER, GROUP, reply_policy='draft', store=store)
+    item = tools.execute('channel_send', {'thread': GROUP, 'text': '周报今晚发。',
+                                          'idempotency_key': 'draft-no-bridge'},
+                         owner_turn(turns, 'Draft a reply'))['item']
+    assert item['state'] == 'draft'
+    assert outbox.bridge_state(OWNER, 'qq') == 'not_hosted'
+
+
+def test_a_bot_send_goes_out_when_the_bridge_is_hosted(owner_on_qq, store, turns):
+    from tests.channels.test_assistant_authority import owner_turn
+    session, transport = owner_on_qq
+    outbox.register_executor(OWNER, session.tick, channel='qq')
+    try:
+        assert outbox.bridge_state(OWNER, 'qq') == 'running'
+        task = owner_turn(turns, 'Tell me on QQ')
+        item = tools.execute('channel_send', {'thread': COMMAND, 'text': 'hello',
+                                              'idempotency_key': 'with-bridge'}, task)['item']
+        assert item['state'] == 'queued'
+        session.execute_outbox()
+        assert [sent['text'] for sent in transport.sent] == ['hello']
+    finally:
+        outbox.register_executor(OWNER, None, channel='qq')
 
 
 def test_a_review_of_a_qq_batch_may_tell_the_owner_in_the_qq_command_chat(owner_on_qq, store, dispatch, turns):

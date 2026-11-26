@@ -409,3 +409,34 @@ def test_a_refused_chunk_fails_the_item_and_the_rest_is_never_sent(channel, monk
     assert channel.outbox_item(later.id)[0].state == 'sent'  # a refusal does not hold its thread
     outbox.execute(OWNER, sender, channel='dx', store=channel)
     assert sender.markers(item) == [f'{item.id}/t0', f'{item.id}/t1']
+
+
+def test_bridge_state_is_owner_wide_not_process_local(monkeypatch):
+    """A reader with an empty local registry asks the resident owner instead of lying."""
+    monkeypatch.setattr(outbox, '_EXECUTORS', {})
+    monkeypatch.setattr(outbox, '_hosts_channel_executors', lambda: False)
+    calls = []
+    monkeypatch.setattr(outbox, '_resident_channels',
+                        lambda owner: calls.append(owner) or {'wechat'})
+    assert outbox.bridge_state(OWNER, 'wechat') == 'running'
+    assert calls == [OWNER]
+    monkeypatch.setattr(outbox, '_resident_channels', lambda owner: set())
+    assert outbox.bridge_state(OWNER, 'wechat') == 'not_hosted'
+    monkeypatch.setattr(outbox, '_resident_channels', lambda owner: None)
+    assert outbox.bridge_state(OWNER, 'wechat') == 'unknown'
+    with pytest.raises(ChannelError) as unverified:
+        outbox.require_bridge(OWNER, 'wechat')
+    assert unverified.value.code == 'channel_bridge_unverified'
+    monkeypatch.setattr(outbox, '_resident_channels', lambda owner: set())
+    with pytest.raises(ChannelError) as refused:
+        outbox.require_bridge(OWNER, 'wechat')
+    assert refused.value.code == 'channel_bridge_not_hosted'
+    assert '设置 → 消息平台' in str(refused.value)
+
+
+def test_a_scheduled_jobs_host_with_no_executor_is_authoritative(monkeypatch):
+    monkeypatch.setattr(outbox, '_EXECUTORS', {})
+    monkeypatch.setattr(outbox, '_hosts_channel_executors', lambda: True)
+    monkeypatch.setattr(outbox, '_resident_channels',
+                        lambda owner: pytest.fail('a hosting process must not ask itself'))
+    assert outbox.bridge_state(OWNER, 'wechat') == 'not_hosted'

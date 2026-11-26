@@ -346,6 +346,82 @@ def test_task_waiting_for_storage_ack_not_reaped(reaper_env, put_task):
 
 
 # ─────────────────────────────────────────────────────────────────────────
+# (v-b) PROVIDER QUOTA WAIT — 2026-11-26. Round 179 received
+#       "OpenCode Go usage limit reached (5-hour, resets in 3h 21m)"; the
+#       dispatcher correctly blocked on the provider's reset, published no
+#       event between the 429 and the reset, and the reaper killed it at
+#       1821s. A provider-named hold is waiting, not wedging: the marker's
+#       `until` is the provider's own deadline. Once it passes, normal
+#       silence judging (and the true-wedge kill) resumes.
+# ─────────────────────────────────────────────────────────────────────────
+def _provider_wait_field(*, until, action=''):
+    from lib.tasks_pkg.provider_wait import PROVIDER_WAIT_KEY
+    return {PROVIDER_WAIT_KEY: {
+        'reason': 'quota',
+        'model': 'deepseek-v4.1-flash-1017',
+        'provider': 'opencode_go',
+        'since': time.time() - 400,
+        'until': until,
+        'action': action,
+        'action_hint': ('turn on Extra Usage or upgrade' if action else ''),
+    }}
+
+
+def test_provider_quota_wait_is_explained_not_reaped(reaper_env, put_task):
+    now = time.time()
+    stale = now - 400
+    task = _mk_task(
+        'provider-wait-1', content='', events=[],
+        _t_last_event=stale, _dispatch_heartbeat=stale, created_at=stale,
+        **_provider_wait_field(until=now + 3 * 3600, action='recharge'))
+    put_task(task)
+
+    assert _reap() == 0, 'a provider quota hold is a wait, not a wedge'
+    stored = _get('provider-wait-1')
+    assert stored['status'] == 'running'
+    assert stored['aborted'] is False
+    # The sweep stamped the silence origin so the threshold restarts at the
+    # provider's deadline rather than at the 429.
+    assert stored['_livenessExplainedAt'] >= stale
+
+    from lib.tasks_pkg.provider_wait import provider_wait_snapshot
+    snapshot = provider_wait_snapshot(stored)
+    assert snapshot['model'] == 'deepseek-v4.1-flash-1017'
+    assert snapshot['reason'] == 'quota'
+    assert snapshot['requiresUserAction'] is True
+    assert snapshot['secondsRemaining'] > 3000
+
+
+def test_expired_provider_wait_is_reaped_after_the_window(reaper_env, put_task):
+    """The marker cannot hide a worker that never resumed after its reset."""
+    now = time.time()
+    stale = now - 400
+    put_task(_mk_task(
+        'provider-wait-expired-1', content='ok',
+        events=[{'type': 'delta', 'seq': 0}],
+        _t_last_event=stale, _dispatch_heartbeat=stale, created_at=stale,
+        **_provider_wait_field(until=now - 1)))
+
+    assert _reap() == 1
+    stored = _get('provider-wait-expired-1')
+    assert stored['status'] == 'error'
+    assert stored['_abort_reason'] == 'stuck_no_progress'
+    assert 'terminated as wedged' in stored['error']['detail']
+
+
+def test_true_wedge_without_a_provider_wait_is_still_reaped(reaper_env, put_task):
+    """The provider-wait exemption must never become a general immunity."""
+    now = time.time()
+    stale = now - 400
+    put_task(_mk_task(
+        'true-wedge-1', content='ok', events=[{'type': 'delta', 'seq': 0}],
+        _t_last_event=stale, _dispatch_heartbeat=stale, created_at=stale))
+
+    assert _reap() == 1
+    assert _get('true-wedge-1')['_abort_reason'] == 'stuck_no_progress'
+
+
+# ─────────────────────────────────────────────────────────────────────────
 # (vi) FLOW PARENT BLOCKED ON A CHILD — the 2026-11-01 incident
 #      (conv mvxv0vfzaimb4j). The child sat in one silent 31-minute command;
 #      child events are the only thing that advance the parent's clocks, so

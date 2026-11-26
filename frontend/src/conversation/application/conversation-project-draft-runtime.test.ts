@@ -270,8 +270,6 @@ describe('composer delivery into a live reply', () => {
       createProjectCoordinationSurface, createSameTaskReadJoin, createGlobalRouterEntry, createRouterWatchdogEntry, createCoordinatorConversationGroups,
       // The prelude's host resolver for a lead conversation's reports and files (none mount here: no rail).
       backgroundAgentContextHost,
-      // The main coordinator header's owner-delegation disclosure is not under test here.
-      createRouterOwnerDelegation: () => ({ settings: document.createElement('details'), destroy() {} }),
       openProjectCoordinationWorkspace: vi.fn(), getFolders: () => folders,
       // Retained conversation-list owners the Coordinator groups paint rows and status with.
       _convStatusFlags: () => ({}), mergeConversationCatalogRows: vi.fn(),
@@ -293,6 +291,9 @@ describe('composer delivery into a live reply', () => {
       expect(document.querySelector('.global-router-header .router-worker-model')).not.toBeNull();
       expect(document.querySelector<HTMLElement>('.global-router-header .router-watchdog summary')?.dataset.i18n)
         .toBe('routerWatchdog.summaryFaultsOnly');
+      // The owner removed the "Act for me" entry entirely (decision 2026-11-26).
+      expect(document.querySelector('.router-owner-delegation')).toBeNull();
+      expect(document.querySelector('[data-i18n^="routerDelegation."]')).toBeNull();
     });
     return {
       ...h, showChoice,

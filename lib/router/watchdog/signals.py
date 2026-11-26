@@ -473,10 +473,14 @@ def report_outbox_fault(owner: int, item, *, client=None, dispatch=None) -> dict
 
     def build(owner, watchdog):
         # Unknown sends are reconciled and retried; one item is one signal per state.
+        # The provider's own words travel beside the typed code, so `invalid_input`
+        # names what the platform refused instead of sending readers to the payload.
+        detail = str(getattr(item, 'extra', {}).get('errorDetail') or '')
+        reason = f'{item.error}: {detail}' if detail else item.error
         return [item.id, item.state], {
             'role': 'outbox', 'outboxItemId': item.id, 'thread': item.thread,
             'channel': item.thread.split(':', 1)[0]}, {
-            'kind': 'outbox_' + item.state, 'detail': _bounded('detail', item.error)}
+            'kind': 'outbox_' + item.state, 'detail': _bounded('detail', reason)}
     return _report(owner, 'outbox', build, client=client, dispatch=dispatch)
 
 

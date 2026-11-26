@@ -1571,6 +1571,51 @@ using them get restricted or banned.
     A durable claim token fences submission and results, and a deferral clears
     the token and requeues the part in one CAS. Text-only items
     retain their existing retry behavior.
+  - **Account state and bridge hosting are different facts** (`outbox.bridge_state`,
+    `outbox.require_bridge`; C14 "the status says the real reason").
+    `status.state` is durable, written by the hosted session: `connected` means
+    its platform connection came up, not that a bridge is hosted now, and a
+    crashed host leaves it stale. The owner-wide bridge is live executor
+    registration: `running` when this process or the resident scheduled-jobs
+    owner holds the channel's executor, `not_hosted` when a scheduled-jobs
+    host answers that it holds none, and `unknown` when no hosting process
+    could be asked. A reader process never publishes its own empty registry
+    as the owner's state: on 2026-11-26 the Router process read `connected`
+    beside `not_hosted` while the resident `wechat-outbox` session was sending
+    successfully. `channel_send` refuses a bot-channel send before enqueue
+    unless the bridge is `running`: `channel_bridge_not_hosted` (or
+    `channel_bridge_unverified`) names 设置 → 消息平台 → the channel and asks
+    the owner to reconnect, so no work is recorded that no process can carry.
+    The Router's status view reports `bridge`, `bridge_scope`, `can_send` and
+    `send_refusal`; `connected` alone is never `can_send`. An overlay adapter
+    whose bridge state is only its own process's view publishes
+    `bridge_scope: process`, so it is not read as the owner's.
+  - **A refusal keeps the provider's own words.** The item's `error` is the
+    typed code; `errorDetail` holds the sender's own text (for example iLink's
+    `sendmessage returned -2: prepare failed`). `invalid_input` therefore
+    always means the provider refused this message, never that no bridge
+    could carry it; a Watchdog outbox signal carries the same text.
+  - **微信 refusals are read from the provider's answer and the account's own
+    facts, not guessed from one code.** iLink's protocol reference publishes
+    no error table; the reason is the provider's own answer. iLink uses `-2`
+    for more than one refusal, so only `-2` with `errmsg=prepare failed` is
+    `context_expired`:
+    the chat's stored `context_token` is stale because the chat has not
+    written for a long time (iLink does not document the lifetime; observed
+    after about 20 hours without an inbound message). The login session is
+    still valid (`status.state` stays
+    `connected`; `-14` or HTTP 401/403 is `auth_failed` and does mean a new QR
+    login). Recovery for `context_expired` is the peer's next message to the
+    bot, which stores a fresh token (`BotSession.deliver` → `remember_reply`),
+    then a new send; a QR re-login does not help. Other `-2` reasons stay
+    `invalid_input` with their provider text. A refusal of only one item while
+    a minimal text send succeeds after a fresh inbound is a content or type
+    limit; an attachment that fails before `sendmessage` is
+    `attachment_rejected`/`not_connected`, not a chat-context refusal. A
+    refused bridge or network path is refused before enqueue or reported
+    `not_connected`/`unknown`; a provider `-2` with `errmsg` proves the request
+    reached iLink. `getupdates` working with the same headers rules out a
+    version/header refusal.
   - The shared outbox view separates personal 微信 send evidence from queue
     state. A queued item has no positive acceptance evidence. A `sent` item
     reports `deliveryEvidence: acceptance_unverified`: recorded as sent,

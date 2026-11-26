@@ -786,6 +786,27 @@ def _run_tray(port: int, proc: subprocess.Popen):
 
 
 def main():
+    # The bundle has no standalone python.exe, so an internal child launched
+    # as `sys.executable --multiprocessing-fork ...` is THIS executable.
+    # Let the stdlib consume its own bootstrap arguments before any mode
+    # branch sees them.
+    import multiprocessing
+    multiprocessing.freeze_support()
+
+    # ── Frozen `-m <module>` dispatch (internal children) ──
+    # The storage supervisor launches its sidecar as
+    # `[sys.executable, '-m', 'lib.storage_authority_sql']` (and the native
+    # launcher the same way). In a PyInstaller onedir bundle sys.executable is
+    # THIS launcher, so without this branch the child falls into server mode
+    # and server.py rejects '-m' as an unsupported server option.
+    if (getattr(sys, 'frozen', False) and len(sys.argv) >= 3
+            and sys.argv[1] == '-m'):
+        import runpy
+        module = sys.argv[2]
+        sys.argv = [module, *sys.argv[3:]]
+        runpy.run_module(module, run_name='__main__')
+        return
+
     # ── Server mode (frozen self-relaunch) ──
     # When this executable is started with TOFU_RUN_SERVER=1 it IS the server:
     # execute server.py under __main__ so we reuse its full Hypercorn startup.

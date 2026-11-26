@@ -469,12 +469,23 @@ with the plan's exhaustion/reset instant, but the console gateway rejects the
 key with `BailianGateway.Login.NotLogined`, the OpenAPI gateway with
 `InvalidAccessKeyId.NotFound`, and every non-chat path on the token-plan host
 is 404 or the chat handler's 400. OpenCode Go is the readable counterpart
-(`GET /inference/go/v1/usage` with the plan key). The probe log, the
-per-provider audit and the minimal account-credential plan are in
+(`GET /inference/go/v1/usage` with the plan key). Command Code is the other
+readable plan: the same Bearer key reads `GET /alpha/whoami?limits=1` and then
+`GET /alpha/billing/credits?orgId=…`, whose `credits.windowLimits` states the
+rolling 5-hour (`fiveHour`) and `weekly` meters as used/cap credit values with
+an epoch-millisecond `resetAt`; `lib/provider/command_code_usage.py` publishes
+exactly those two windows and never a monthly percentage, because the payload
+states remaining credits rather than the plan's monthly pool. OpenDesign is
+the second `account_credential_required` case: its plan key authenticates the
+`amr-link.open-design.ai` inference/models host only (`/v1/usage` is 404),
+while `GET amr-api.open-design.ai/api/v1/wallet/balance` requires the
+signed-in console control key. The probe log, the per-provider audit and the
+minimal account-credential plan are in
 `docs/evidence/subscription-quota-20261125/`.
 
 Verify with `tests/providers/test_plan_quota.py`,
 `tests/providers/test_opencode_go_usage.py`,
+`tests/providers/test_command_code_usage.py`,
 `tests/api/test_oauth_usage_api.py`,
 `frontend/src/features/settings/quota-reason.test.ts` and the plan-account
 browser journey.
@@ -843,7 +854,8 @@ The existing bounded catalog worker doubles stable-poll intervals up to one hour
 
 Settings → 订阅登录 also connects coding plans. Mechanisms and terms were
 checked against each vendor's official documentation on 2026-11-06; the
-OpenCode Go facts were checked on 2026-11-24.
+OpenCode Go facts were checked on 2026-11-24, and Open Design and Command Code
+on 2026-11-26.
 
 **Kimi Code membership sign-in.** `lib/oauth/kimi.py` runs the RFC 8628 device
 grant of the open-source Kimi Code CLI (MIT, design note KLIP-14) against
@@ -881,6 +893,8 @@ ids, so the two views cannot disagree (OpenCode Go previously read 37 vs 27).
 | Volcengine Ark Coding Plan | `ark_coding_plan` | personal development; plan quota applies only inside AI coding tools, not to API calls |
 | MiniMax M Plan | `minimax_mplan` | any OpenAI- or Anthropic-compatible tool; interactive personal use |
 | OpenCode Go | `opencode_go` | coding-agent traffic; identify the client and send a stable `x-opencode-session`; traffic is monitored for abuse that degrades other users |
+| Open Design | `opendesign` | external agents (Claude Code, Codex, OpenCode, Hermes and others) are supported; API and the OpenDesign app share the plan's Coding Plan credits and windows |
+| Command Code | `command_code` | Provider API for external clients; GOAT and above meter API calls against plan credits, while the Go allowance never pays an API request; subscriptions are sold only through commandcode.ai |
 
 Never make Bailian, Tencent or Ark models the default for background jobs such
 as titles, translation or evaluations. Plan Offerings carry no price tier, so
@@ -903,6 +917,32 @@ Global, and Muse Spark contributor models need the workspace's
 training-permission setting. All 27 roster models now have official Model
 facts; Qwen4-Max, Muse Spark 1.2, MiniMax M3.1 Flash, Hy3 and Hy4 Preview were
 registered on 2026-11-24, so every plan Deployment admits as `ready`.
+
+**Open Design.** `opendesign` is OpenDesign Cloud's OpenAI-compatible link
+endpoint `https://amr-link.open-design.ai/v1`; the key is created at
+`https://open-design.ai/cloud/api-keys`, and API calls share the workspace's
+Coding Plan credits with the app. The cold-start roster is the Coding Plan
+models a paid workspace lists; the authenticated `/v1/models` listing settles
+membership, and Top Models stay out because a Go workspace cannot use them.
+DeepSeek V4.1 Flash Eco is the same model's slower serving tier and rides the
+V4.1 Flash recipe's `request_ids`. The plan key cannot read the wallet
+percentage: `/v1/usage` on the link host answers 404, while
+`GET https://amr-api.open-design.ai/api/v1/wallet/balance` requires the
+signed-in console control key. The account row therefore states
+`account_credential_required`.
+
+**Command Code.** `command_code` is Command Code's Provider API at
+`https://api.commandcode.ai/provider/v1` (OpenAI Chat Completions, OpenAI
+Responses and Anthropic Messages). The same key authenticates the CLI and the
+API. Its `/provider/v1/models` listing is public and states each model's
+`supported_endpoints`; discovery projects those into `api_faces`, so a
+decision-only `/v1/systemone` row is not chat supply. Because a public listing
+proves reachability rather than key possession, plan Connect also calls
+`GET /alpha/whoami?limits=1` with the pasted key before staging a credential.
+The static fallback seeds the public listing's models whose exact identity has
+maintained Model facts; the authenticated listing supplies the rest. GOAT and
+above meter API calls against included credits; the $1 Go plan's allowance
+never pays an API request.
 
 **Subscription value comparison.** Settings → 订阅登录 leads with a
 subscription-level ranking. Effective unit cost = monthly price (per connected
@@ -946,7 +986,8 @@ Owner steps:
 - Kimi Code (membership Plus or above): Settings → 订阅登录 → Kimi Code →
   设备码登录; open the page shown on any device, sign in and confirm the code;
   the card then shows the connected model count.
-- Bailian, Tencent, Ark, MiniMax, OpenCode Go, or a Kimi Code console key:
+- Bailian Token Plan or Coding Plan, Tencent, Ark, MiniMax, OpenCode Go,
+  Open Design, Command Code, or a Kimi Code console key:
   open the card's 获取 Key link and create the plan key; paste it into the card
   and press 连接; pick a plan model in the composer for interactive work.
 

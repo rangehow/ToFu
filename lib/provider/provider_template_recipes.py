@@ -479,6 +479,18 @@ def compile_provider_template_bundle(
         raise ProviderTemplateRecipeError('; '.join(
             issue.message for issue in plan.blocking_issues))
     document = plan.document
+    if template.get('category') == 'subscription':
+        # A plan with no per-token price admits no price tier, including tiers
+        # inherited from an official Model's capabilities through the
+        # directory join; otherwise a plan model would join the 'cheap'
+        # background pools its terms exclude.
+        for offering in document['offerings']:
+            capabilities = [cap for cap in offering.get('capabilities') or []
+                            if cap not in MANAGED_TIER_TAGS]
+            if capabilities:
+                offering['capabilities'] = capabilities
+            else:
+                offering.pop('capabilities', None)
 
     # Legacy imports can preserve a previously used route; a fresh template
     # cannot. Identity recognition is not evidence of account entitlement or

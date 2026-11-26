@@ -136,6 +136,44 @@ def _catalog_profile(row: dict) -> dict:
     return profile_from_metadata(metadata, source='provider_catalog')
 
 
+def _supported_endpoint_faces(value) -> list[str]:
+    """Provider-declared ``supported_endpoints`` as catalog face names.
+
+    Vendors spell the same face as ``/chat/completions``, ``chat-completions``
+    or ``/v1/messages``.  Normalizing to the vocabulary in
+    ``model_info.catalog_supply`` lets a decision-only ``/v1/systemone`` row
+    stay out of chat supply while an unknown future path still fails open.
+    """
+    if not isinstance(value, list):
+        return []
+    faces: set[str] = set()
+    for raw in value:
+        if not isinstance(raw, str):
+            continue
+        segments = [segment for segment in raw.strip().lower().split('/') if segment]
+        if not segments:
+            continue
+        if 'systemone' in segments:
+            faces.add('systemone')
+        elif 'messages' in segments:
+            faces.add('messages')
+        elif 'responses' in segments:
+            faces.add('responses')
+        elif 'completions' in segments or 'chat' in segments:
+            faces.add('chat-completions')
+        elif any(segment in {'images', 'image', 'image-generation', 'image-generations'}
+                 for segment in segments):
+            faces.add('images')
+        elif any(segment in {'audio', 'speech', 'transcriptions', 'transcription', 'tts'}
+                 for segment in segments):
+            faces.add('audio')
+        elif any(segment in {'embeddings', 'embedding'} for segment in segments):
+            faces.add('embeddings')
+        else:
+            faces.add(segments[-1][:64])
+    return sorted(faces)
+
+
 def discover_models(base_url: str, api_key: str,
                     timeout: int = _DISCOVER_TIMEOUT,
                     models_path: str = '',
@@ -318,6 +356,11 @@ def discover_models(base_url: str, api_key: str,
         if isinstance(declared_faces, dict):
             entry['api_faces'] = sorted(
                 str(face)[:64] for face in declared_faces if isinstance(face, str))
+        else:
+            endpoint_faces = _supported_endpoint_faces(
+                model_data.get('supported_endpoints'))
+            if endpoint_faces:
+                entry['api_faces'] = endpoint_faces
         plan = model_data.get('go')
         if isinstance(plan, dict):
             usage = plan.get('monthly_usage')

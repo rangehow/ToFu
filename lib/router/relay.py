@@ -208,7 +208,9 @@ def render_question_notice(question: dict, command_chat: str | None = None, *, p
         'When the owner answers, forward their own message verbatim with route_to_project('
         f'project_path="{question["projectPath"]}", source_turn_id=<the Turn of their message>, or '
         f'source_steer_id=<id> for a message sent while you were replying, note="Answers question '
-        f'{guidance_id}"). Never answer for the owner.',
+        f'{guidance_id}", answers_question_id="{guidance_id}"). answers_question_id makes the forwarded '
+        'request name this question and restate it, so the Project Router cannot read the answer as a new '
+        'instruction. Never answer for the owner.',
     ])
 
 

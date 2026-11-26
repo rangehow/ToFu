@@ -495,6 +495,8 @@ class InMemoryModelRoutingRepository:
         working = copy.deepcopy(authority.document)
         replacement = mutation(working)
         candidate = working if replacement is None else replacement
+        if candidate == authority.document:
+            return authority
         return self.compare_and_swap(
             boundary, candidate, expected_revision=authority.revision)
 

@@ -15,7 +15,8 @@ pytestmark = pytest.mark.unit
 
 from lib.model_routing import repository as repository_module
 from lib.model_routing.domain import ModelRoutingError, normalize_document
-from lib.model_routing.repository import ModelRoutingRepository, OwnerBoundary
+from lib.model_routing.repository import (
+    InMemoryModelRoutingRepository, ModelRoutingRepository, OwnerBoundary)
 from lib.storage.errors import StorageError
 
 BOUNDARY = OwnerBoundary.create(1)
@@ -150,6 +151,19 @@ def test_a_concurrent_commit_is_rebased_not_ignored(notifications):
     assert authority.commits == 1
     assert result.revision == 5
     assert authority.document["models"][0]["display_name"] == "Rename 2"
+
+
+def test_the_in_memory_mirror_also_skips_a_no_op_mutation(notifications):
+    mirror = InMemoryModelRoutingRepository()
+    mirror.compare_and_swap(
+        BOUNDARY, copy.deepcopy(_document()), expected_revision=0)
+    before = mirror.get(BOUNDARY)
+
+    unchanged = mirror.mutate(BOUNDARY, lambda working: None)
+
+    assert unchanged.revision == before.revision
+    assert mirror.get(BOUNDARY).revision == before.revision
+    assert mirror.get(BOUNDARY).document == before.document
 
 
 def test_compare_and_swap_still_refuses_a_stale_revision(notifications):

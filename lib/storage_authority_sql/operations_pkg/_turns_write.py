@@ -15,6 +15,9 @@ from lib.storage_authority_sql.operations_pkg._common import (
     _required_text,
 )
 from lib.storage_authority_sql.turn_projection_head import projection_from_turn_row
+from lib.storage_authority_sql.migration.generated_tofudb_migration import (
+    MAX_TURN_PRESENTATION_ID_CHARACTERS,
+)
 from lib.storage_authority_sql.turn_projection_write import (
     advance_unchanged_projection_revision,
     delete_turn_projection_checkpoint,
@@ -315,7 +318,8 @@ def _turn_create_pair(session: Session, payload: Mapping[str, Any]) -> Any:
         raise StorageError("database_integrity", "Turn ordinal is unavailable")
     if row is None:
         row = {"ordinal": -1}
-    if len(input_presentation_id) > 512 or len(output_presentation_id) > 512:
+    if (len(input_presentation_id) > MAX_TURN_PRESENTATION_ID_CHARACTERS
+            or len(output_presentation_id) > MAX_TURN_PRESENTATION_ID_CHARACTERS):
         raise StorageError("database_protocol_error", "Invalid presentation identity")
     submitted_settlement = {
         "outcome": "completed",

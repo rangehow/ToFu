@@ -82,6 +82,17 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
             elif body.get('action') == 'clear_tier':
                 selected_tier = None
             return success(route, {'revision': 8 if selected_tier else 7})
+        if parsed.path == '/api/v4/oauth/usage/quotas':
+            return success(route, {
+                'status': 'ok', 'readAt': 1_764_000_000,
+                'planQuotas': {'opencode_go': {
+                    'source': 'provider_api', 'status': 'ok', 'captured_at': 1_764_000_000,
+                    'accounts': {
+                        'oa_' + 'a' * 32: {'source': 'provider_api', 'status': 'ok', 'captured_at': 1_764_000_000,
+                            'windows': [{'name': 'monthly', 'used_percent': 62, 'remaining_percent': 38}]},
+                        'oa_' + 'b' * 32: {'source': 'provider_api', 'status': 'ok', 'captured_at': 1_764_000_000,
+                            'windows': [{'name': 'monthly', 'used_percent': 40, 'remaining_percent': 60}]},
+                    }}}})
         if parsed.path == '/api/v4/oauth/usage':
             day = {'requests': 3, 'tokens': 1_234_567, 'costUsd': 12.34}
             login = {'requests': 3, 'tokens': 1_234_567, 'costUsd': 12.34, 'pricedRequests': 3,
@@ -91,14 +102,6 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
                                    'providers': {'claude': login, 'codex': login},
                                    'plans': {'bailian_coding_plan': login,
                                              'opencode_go': login},
-                                   'planQuotas': {'opencode_go': {
-                                       'source': 'provider_api', 'status': 'ok', 'captured_at': 1_764_000_000,
-                                       'accounts': {
-                                           'oa_' + 'a' * 32: {'source': 'provider_api', 'status': 'ok', 'captured_at': 1_764_000_000,
-                                               'windows': [{'name': 'monthly', 'used_percent': 62, 'remaining_percent': 38}]},
-                                           'oa_' + 'b' * 32: {'source': 'provider_api', 'status': 'ok', 'captured_at': 1_764_000_000,
-                                               'windows': [{'name': 'monthly', 'used_percent': 40, 'remaining_percent': 60}]},
-                                       }}},
                                    'subscriptionPricing': {
                                        'exchangeRate': {'usdToCny': 7.0, 'source': 'api', 'updatedAt': 1_764_000_000_000},
                                        'revision': 8 if selected_tier else 7,

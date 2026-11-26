@@ -145,6 +145,11 @@ def probe_plan_catalog(provider: str, api_key: str) -> dict:
     spec = plan_subscription(provider)
     if spec is None:
         raise ModelRoutingError('Unknown subscription', kind='subscription_account_unavailable')
+    # A public /models listing proves reachability, not key possession. The
+    # provider registry runs its own authenticated identity read first.
+    from lib.provider.plan_key_verification import verify_plan_key_possession
+
+    verify_plan_key_possession(provider, api_key)
     models, effective = discover_models(
         _base_url(provider), api_key, quiet_not_found=True, return_effective=True)
     rows = eligible_catalog_rows(

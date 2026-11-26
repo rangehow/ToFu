@@ -431,21 +431,6 @@ Legacy operator tool (do not use):
    live `system.backup` snapshot; that snapshot can contain running attempts,
    so a mid-Turn switch fails with the settle refusal. Use the maintenance
    window above when any Turn is active.
-7. The live-shape import (2026-11-26) failed at the turns domain with
-   `turn snapshot is invalid`: seven `storage_conversation_turns` rows in the
-   14:05 snapshot carry a 129-character `presentation_id` (nine by 18:12)
-   (`steer-requeue:injection:user-steer:router-watchdog-review:<sha>:output`).
-   The SQL authority and live native Turn creation accept up to 512 characters
-   (`lib/storage_authority_sql/operations_pkg/_turns_write.py:318`,
-   `packages/tofu-db/src/semantic_executor.rs:2542`), but the native migration
-   restore caps `presentation_id` at 128
-   (`packages/tofu-db/src/turn/migration.rs:108`) and the importer mirrors that
-   cap (`lib/storage_authority_sql/migration/tofudb_migration_import.py:2344`).
-   Widen the migration restore contract to 512 (matching live writes) or
-   repair the source rows; never truncate user data silently. Until one of
-   those lands, the live cutover cannot pass the turns domain. The scratch
-   measurement truncated only the seven copy rows and recorded their original
-   values; production was not modified.
 
 Fixed during the 2026-11-26 live-shape measurement:
 
@@ -457,6 +442,16 @@ Fixed during the 2026-11-26 live-shape measurement:
    `lib/storage_authority_sql/task_event_codec.py`; the native target receives
    the exact decoded JSON bytes. Covered by
    `tests/tofudb/test_tofudb_migration_import.py::test_import_storage_events_decodes_compressed_task_payload`.
+
+9. The turns-domain refusal (`turn snapshot is invalid`, former blocker 7) is
+   fixed by one contract bound: `conversation_turns.maximumPresentationIdCharacters`
+   in `contracts/tofudb_ir_v1.json` (512 characters, the existing live-create
+   limit). Live native creation, the SQL write path, the offline importer and
+   the native restore all consume the generated constant; restore accepts the
+   129-character production identity and preserves it byte-for-byte, while a
+   513-character value is still refused rather than truncated. The full
+   7.66 GiB import was not re-run in this change; the turns-domain validation
+   that produced the refusal no longer rejects these rows.
 
 ---
 
@@ -504,8 +499,8 @@ during the 51-second snapshot window, confirming active writes.
   `scripts/tofudb_settle_source.py` refuses while `data/.server.lock` exists.
 - First import pass: 4,515.79 s (75.3 min), 2.9 GB target, five complete
   domains (752,388 attempt events, 1,041 attempts, 268 conversations). It then
-  failed `turn snapshot is invalid` on the 129-character presentation IDs in
-  blocker 7. This is a measured lower bound for the import phase, not the full
+  failed `turn snapshot is invalid` on the 129-character presentation IDs
+  (since fixed; see item 9). This is a measured lower bound for the import phase, not the full
   window.
 - A scratch-only normalization of the seven IDs (integrity still `ok`, counts
   unchanged; the live source held nine by 18:12) completed the turns domain

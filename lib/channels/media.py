@@ -46,8 +46,10 @@ class MediaPort(Protocol):
     def download_media(self, item: ChannelMedia, path: str) -> dict[str, Any]:
         """Write ``item``'s original to ``path``.
 
-        Returns ``{'ok': True, 'contentType': …}`` or ``{'ok': False, 'detail': …}``
-        (a reason safe to show) for this item. Raises only when the transport
+        Returns ``{'ok': True, 'contentType': …, 'name': …}`` (``name`` when
+        the bytes decide a better original name) or ``{'ok': False, 'detail':
+        …, 'retryable': True}`` (a reason safe to show; ``retryable`` for a
+        failure a later replay may overcome). Raises only when the transport
         itself is gone, which halts ingest before the watermark moves (C1).
         """
 
@@ -58,7 +60,7 @@ def resolve_event_media(store, event: ChannelEvent, recorded: dict[str, Any] | N
     if not event.media:
         return event
     previous = tuple(ChannelMedia.from_record(item) for item in (recorded or {}).get('media') or ())
-    if previous and all(item.status != 'pending' for item in previous):
+    if previous and all(item.status != 'pending' and not item.retryable for item in previous):
         return replace(event, media=previous)
     with tempfile.TemporaryDirectory(prefix='tofu-channel-media-') as scratch:
         media = tuple(_resolve(store.owner, event, item, port, os.path.join(scratch, str(index)))
@@ -69,10 +71,13 @@ def resolve_event_media(store, event: ChannelEvent, recorded: dict[str, Any] | N
 
 def _resolve(owner: int, event: ChannelEvent, item: ChannelMedia, port: MediaPort | None,
              scratch: str) -> ChannelMedia:
-    if item.status != 'pending':
+    if item.status == 'attached' or (item.status == 'failed' and not item.retryable):
+        return item
+    if item.status == 'failed' and not item.source:
         return item
     if port is None:
-        return replace(item, status='failed', detail='this channel cannot download media')
+        return replace(item, status='failed', detail='this channel cannot download media',
+                       retryable=item.retryable)
     os.makedirs(scratch)
     path = os.path.join(scratch, 'original')
     fetched = port.download_media(item, path)
@@ -80,16 +85,18 @@ def _resolve(owner: int, event: ChannelEvent, item: ChannelMedia, port: MediaPor
         detail = str(fetched.get('detail') or 'download failed')
         logger.info('[Channels] media not downloaded event=%s kind=%s: %s',
                     event.event_id, item.kind, detail)
-        return replace(item, status='failed', detail=detail)
+        return replace(item, status='failed', detail=detail,
+                       retryable=bool(fetched.get('retryable')))
     from lib.knowledge.ingest import KnowledgeIngestError
     from lib.media_attachments import ingest_received_file
+    name = safe_media_name(fetched.get('name') or item.name, 'attachment')
     try:
         attachment = ingest_received_file(
-            path, item.name, item.mime_type or str(fetched.get('contentType') or ''), user_id=owner,
+            path, name, item.mime_type or str(fetched.get('contentType') or ''), user_id=owner,
             origin={'channel': event.channel, 'eventId': event.event_id})
     except KnowledgeIngestError as error:
         return replace(item, status='failed', detail=f'could not be stored: {error}')
-    resolved = replace(item, status='attached', detail='', attachment=attachment,
+    resolved = replace(item, name=name, status='attached', detail='', retryable=False, attachment=attachment,
                        mime_type=str(attachment.get('mimeType') or item.mime_type),
                        size_bytes=int(attachment.get('sizeBytes') or item.size_bytes))
     if item.kind != 'voice':

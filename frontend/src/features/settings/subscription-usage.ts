@@ -1,11 +1,14 @@
-/** Settings → 订阅登录 local usage record. One read per opening paints an
- * overview summary on each tile and a per-login stats block (public-price
- * token equivalent plus a recent-day chart) on the detail cards. It reads
- * only the local-record projection, never credentials or provider billing.
+/** Settings → 订阅登录 local usage record. One local read per opening paints
+ * an overview summary on each tile and a per-login stats block (public-price
+ * token equivalent plus a recent-day chart) on the detail cards. Provider
+ * meters are a second, independent read: the last reading stays visible while
+ * the background refresh runs, and a failed read names its reason without
+ * blocking the local record. It never reads credentials or provider billing.
  * Entry: subscriptionUsage.refresh(), called by the retained OAuth panel load.
  */
 import {t} from '../../i18n';
-import {request} from '../../api/transport';
+import {ApiError, request} from '../../api/transport';
+import {createButton} from '../../ui';
 import {brandIconHtml} from '../../core/model-brand-icons';
 import {createOAuthAccountClient, type OAuthAccountCommand} from '../../api/oauth-accounts.generated';
 import {createOAuthUsageClient, type OAuthLoginUsage, type OAuthPlanQuota,
@@ -21,6 +24,27 @@ let summary: OAuthUsageSummary | null = null;
 let generation = 0;
 let teardown: (() => void) | undefined;
 const busy = new Set<string>();
+
+export type SubscriptionQuotaPhase = 'idle' | 'loading' | 'ready' | 'failed';
+
+export interface SubscriptionQuotaReading {
+  phase: SubscriptionQuotaPhase;
+  quota: OAuthPlanQuota | null;
+  planQuotas: Record<string, OAuthPlanQuota>;
+  readAt: number | null;
+  reason: string;
+}
+
+interface QuotaState {
+  phase: SubscriptionQuotaPhase;
+  planQuotas: Record<string, OAuthPlanQuota>;
+  readAt: number | null;
+  reason: string;
+}
+
+let quotaState: QuotaState = {phase: 'idle', planQuotas: {}, readAt: null, reason: ''};
+let quotaInFlight: Promise<void> | null = null;
+const quotaListeners = new Set<() => void>();
 
 function usd(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return '$0';
@@ -87,6 +111,7 @@ export interface SubscriptionValueRow {
   usageWindow: {fromMs: number; toMs: number} | null;
   lastUsedAtMs: number | null;
   rank: number | null;
+  isPlan: boolean;
 }
 
 export interface SubscriptionValueProjection {
@@ -144,11 +169,12 @@ export function computeSubscriptionValues(
   usage: OAuthUsageSummary,
   meta: (provider: string) => SubscriptionValueMeta,
   nowMs = Date.now(),
+  planQuotas: Record<string, OAuthPlanQuota> = {},
 ): SubscriptionValueProjection {
   const prices = usage.subscriptionPricing?.providers ?? {};
   const providers = new Set<string>([
     ...Object.keys(usage.providers ?? {}), ...Object.keys(usage.plans ?? {}),
-    ...Object.keys(usage.planQuotas ?? {}), ...Object.keys(prices),
+    ...Object.keys(planQuotas), ...Object.keys(prices),
   ]);
   const ranked: SubscriptionValueRow[] = [], zero: SubscriptionValueRow[] = [], unranked: SubscriptionValueRow[] = [];
   for (const provider of providers) {
@@ -159,7 +185,7 @@ export function computeSubscriptionValues(
     if (!accountCount && (login?.requests ?? 0) <= 0) continue;
     const info = meta(provider);
     const tokens = periodTokenCount(login, nowMs);
-    const quota = aggregateQuota(usage.planQuotas?.[provider]);
+    const quota = aggregateQuota(planQuotas[provider]);
     const selected = pricing.selected ?? null;
     const price = typeof pricing.monthlyPriceUsd === 'number' && pricing.monthlyPriceUsd > 0
       ? pricing.monthlyPriceUsd : null;
@@ -169,6 +195,7 @@ export function computeSubscriptionValues(
       periodTokens: tokens, quota, unitCostUsd: unit, monthlyPriceUsd: price,
       selected, usageWindow: usage.window ?? null,
       lastUsedAtMs: login?.lastUsedAtMs ?? null, rank: null,
+      isPlan: !!usage.plans?.[provider],
     };
     if (unit !== null) ranked.push(row);
     else if (price !== null && tokens === 0) zero.push(row);
@@ -203,7 +230,7 @@ function missingText(pricing: OAuthSubscriptionPricing): string {
 function billingText(row: SubscriptionValueRow): string {
   const selected = row.selected!;
   const amount = selected.currency === 'USD' ? '$' + selected.amount : '¥' + selected.amount;
-  const price = amount + '/月';
+  const price = t('settings.subscriptionValueMonthlyPrice', {amount});
   return row.accountCount > 1
     ? t('settings.subscriptionValueBilling', {price, accounts: row.accountCount, usd: usd(row.monthlyPriceUsd ?? 0)})
     : t('settings.subscriptionValueBillingSingle', {price, usd: usd(row.monthlyPriceUsd ?? 0)});
@@ -305,12 +332,19 @@ function sourceText(row: SubscriptionValueRow): string {
   return parts.join(' · ');
 }
 
-function valueMetric(value: string, label: string): HTMLElement {
+function valueMetric(value: string, label: string, unit = '', hero = false): HTMLElement {
   const cell = document.createElement('div');
-  cell.className = 'oauth-value-metric';
+  cell.className = 'oauth-value-metric' + (hero ? ' oauth-value-metric-hero' : '');
   const strong = document.createElement('span');
   strong.className = 'oauth-value-number';
-  strong.textContent = value;
+  if (unit && value) {
+    const suffix = document.createElement('span');
+    suffix.className = 'oauth-value-unit';
+    suffix.textContent = unit;
+    strong.append(document.createTextNode(value), suffix);
+  } else {
+    strong.textContent = value;
+  }
   const caption = document.createElement('span');
   caption.className = 'oauth-value-label';
   caption.textContent = label;
@@ -320,7 +354,8 @@ function valueMetric(value: string, label: string): HTMLElement {
 
 function valueRow(row: SubscriptionValueRow, firstUnit: number | null): HTMLElement {
   const item = document.createElement('li');
-  item.className = 'oauth-value-row' + (row.rank === null ? ' oauth-value-row-unranked' : '');
+  item.className = 'oauth-value-row' + (row.rank === null ? ' oauth-value-row-unranked' : '')
+    + (row.rank === 1 ? ' oauth-value-row-first' : '');
   item.dataset.provider = row.provider;
   const main = document.createElement('div');
   main.className = 'oauth-value-main';
@@ -342,18 +377,29 @@ function valueRow(row: SubscriptionValueRow, firstUnit: number | null): HTMLElem
     main.append(accounts);
   }
   item.append(main);
+  const detail = document.createElement('div');
+  detail.className = 'oauth-value-detail';
   if (row.rank !== null || row.quota !== null || row.periodTokens > 0) {
     const metrics = document.createElement('div');
     metrics.className = 'oauth-value-metrics';
+    const cost = row.unitCostUsd !== null ? usd(row.unitCostUsd) : '';
+    const costWhole = cost
+      ? t('settings.subscriptionValueUnitCostValue', {cost}) : '';
+    const costUnit = cost && costWhole.startsWith(cost) ? costWhole.slice(cost.length) : '';
+    let quotaValue = t('settings.subscriptionValueUnknown');
+    let quotaUnit = '';
+    if (row.quota) {
+      const used = Math.round(row.quota.used * 10) / 10;
+      const left = Math.round((100 - row.quota.used) * 10) / 10;
+      quotaValue = `${used}%`;
+      quotaUnit = `/ ${left}%`;
+    } else if (row.isPlan && quotaState.phase === 'loading') {
+      quotaValue = t('settings.subscriptionValueQuotaReadingShort');
+    }
     metrics.append(
-      valueMetric(row.unitCostUsd !== null
-        ? t('settings.subscriptionValueUnitCostValue', {cost: usd(row.unitCostUsd)})
-        : t('settings.subscriptionValueUnknown'),
-      t('settings.subscriptionValueUnitCostLabel')),
-      valueMetric(row.quota
-        ? `${Math.round(row.quota.used * 10) / 10}% / ${Math.round((100 - row.quota.used) * 10) / 10}%`
-        : t('settings.subscriptionValueUnknown'),
-      t('settings.subscriptionValueQuotaUsedLeft')),
+      valueMetric(cost || t('settings.subscriptionValueUnknown'),
+        t('settings.subscriptionValueUnitCostLabel'), costUnit, true),
+      valueMetric(quotaValue, t('settings.subscriptionValueQuotaUsedLeft'), quotaUnit),
       valueMetric(tokens(row.periodTokens), t('settings.subscriptionValueTokensLabel')),
     );
     item.append(metrics);
@@ -371,14 +417,14 @@ function valueRow(row: SubscriptionValueRow, firstUnit: number | null): HTMLElem
       const line = document.createElement('p');
       line.className = 'oauth-value-formula';
       line.textContent = formula;
-      item.append(line);
+      detail.append(line);
     }
     const basis = selectionBasisText(row);
     if (basis) {
       const line = document.createElement('p');
       line.className = 'oauth-value-basis';
       line.textContent = basis;
-      item.append(line);
+      detail.append(line);
     }
   } else {
     const missing = document.createElement('p');
@@ -390,7 +436,7 @@ function valueRow(row: SubscriptionValueRow, firstUnit: number | null): HTMLElem
       const line = document.createElement('p');
       line.className = 'oauth-value-detection';
       line.textContent = note;
-      item.append(line);
+      detail.append(line);
     }
     if (row.pricing.tiers.length) {
       const tiers = document.createElement('p');
@@ -410,10 +456,11 @@ function valueRow(row: SubscriptionValueRow, firstUnit: number | null): HTMLElem
         line.className = 'oauth-value-why';
         line.textContent = t('settings.subscriptionValueTierCost',
           {tier: tierPrice(tier), cost: usd(cost)});
-        item.append(line);
+        detail.append(line);
       }
     }
   }
+  if (detail.childElementCount) item.append(detail);
   const tier = tierControl(row);
   if (tier) item.append(tier);
   const source = document.createElement('p');
@@ -430,7 +477,8 @@ function paintValue(): void {
     section.hidden = true;
     return;
   }
-  const projection = computeSubscriptionValues(summary, metaForProvider);
+  const projection = computeSubscriptionValues(
+    summary, metaForProvider, Date.now(), quotaState.planQuotas);
   const ranked = document.getElementById('oauthSubscriptionValueRanked');
   const zeroList = document.getElementById('oauthSubscriptionValueZeroList');
   const zeroGroup = document.getElementById('oauthSubscriptionValueZero');
@@ -451,6 +499,47 @@ function paintValue(): void {
   }
   section.hidden = projection.ranked.length === 0
     && projection.zero.length === 0 && projection.unranked.length === 0;
+  paintQuotaStatus();
+}
+
+function quotaFailureText(reason: string): string {
+  if (reason === 'timeout') return t('settings.subscriptionValueQuotaTimeout');
+  if (reason === 'network') return t('settings.subscriptionValueQuotaNetwork');
+  const match = /^http_(\d{3})$/.exec(reason);
+  if (match) return t('settings.subscriptionValueQuotaHttp', {status: match[1]});
+  return t('settings.subscriptionValueQuotaUnavailable');
+}
+
+/** The quota read's own state; every other value stays visible around it. */
+function paintQuotaStatus(): void {
+  const host = document.getElementById('oauthSubscriptionValueStatus');
+  if (!host) return;
+  host.replaceChildren();
+  if (quotaState.phase !== 'loading' && quotaState.phase !== 'failed') {
+    host.hidden = true;
+    host.dataset.state = quotaState.phase;
+    return;
+  }
+  host.hidden = false;
+  host.dataset.state = quotaState.phase;
+  const text = document.createElement('span');
+  text.className = 'oauth-value-status-text';
+  if (quotaState.phase === 'loading') {
+    const readAt = moment(quotaState.readAt ? quotaState.readAt * 1000 : null);
+    text.textContent = readAt
+      ? t('settings.subscriptionValueQuotaReadingLast', {time: readAt})
+      : t('settings.subscriptionValueQuotaReading');
+  } else {
+    text.textContent = t('settings.subscriptionValueQuotaFailed',
+      {reason: quotaFailureText(quotaState.reason)});
+  }
+  host.append(text);
+  if (quotaState.phase === 'failed') {
+    const retry = createButton({label: t('settings.subscriptionValueQuotaRetry'),
+      size: 'sm', onClick: () => void ensureQuotas(true)}, document);
+    retry.classList.add('oauth-value-retry');
+    host.append(retry);
+  }
 }
 
 function paintTiles(): void {
@@ -649,6 +738,10 @@ function mount(): void {
     document.getElementById('oauthSubscriptionValueZeroList')?.replaceChildren();
     document.getElementById('oauthSubscriptionValueUnrankedList')?.replaceChildren();
     busy.clear();
+    // Local usage is re-read on every opening; only the provider reading is
+    // retained across openings so a slow vendor never hides other content.
+    summary = null;
+    generation++;
     const value = document.getElementById('oauthSubscriptionValue');
     if (value) value.hidden = true;
     const rate = document.getElementById('oauthSubscriptionValueRate');
@@ -698,6 +791,78 @@ async function loadUsage(): Promise<{ok: boolean; data: OAuthUsageSummary | null
   }
 }
 
+function quotaFailureReason(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.code === 'timeout') return 'timeout';
+    if (error.status > 0) return `http_${error.status}`;
+    return 'network';
+  }
+  return 'network';
+}
+
+async function loadQuotas(session: NonNullable<ReturnType<typeof currentSettingsReadSession>>):
+    Promise<{ok: boolean; planQuotas: Record<string, OAuthPlanQuota>;
+             readAt: number | null; reason: string}> {
+  const client = createOAuthUsageClient({get: path => request(path, {signal: session.scope.signal})});
+  try {
+    const data = await client.quotas();
+    if (!session.isCurrent()) return {ok: false, planQuotas: {}, readAt: null, reason: 'stale'};
+    if (!data || data.status === 'unavailable') {
+      return {ok: false, planQuotas: {}, readAt: data?.readAt ?? null,
+              reason: data?.reason || 'unavailable'};
+    }
+    return {ok: true, planQuotas: data.planQuotas ?? {}, readAt: data.readAt ?? null, reason: ''};
+  } catch (error) {
+    if (!session.isCurrent()) return {ok: false, planQuotas: {}, readAt: null, reason: 'stale'};
+    return {ok: false, planQuotas: {}, readAt: null, reason: quotaFailureReason(error)};
+  }
+}
+
+/** One provider-meter read per opening, shared by every row and account list.
+ *  A retained reading stays painted while the refresh runs; a force starts a
+ *  new read after an explicit retry, never on every item open. */
+function ensureQuotas(force = false): Promise<void> {
+  if (quotaInFlight) return quotaInFlight;
+  const session = currentSettingsReadSession();
+  if (!session?.isCurrent()) return Promise.resolve();
+  if (!force && quotaState.phase !== 'idle') return Promise.resolve();
+  const retained = quotaState.planQuotas;
+  quotaInFlight = (async () => {
+    quotaState = {...quotaState, phase: 'loading', reason: ''};
+    notifyQuota();
+    paint();
+    const result = await loadQuotas(session);
+    if (!session.isCurrent()) return;
+    if (result.ok) {
+      quotaState = {phase: 'ready', planQuotas: result.planQuotas,
+                    readAt: result.readAt ?? Math.floor(Date.now() / 1000), reason: ''};
+    } else {
+      quotaState = {phase: 'failed', planQuotas: retained,
+                    readAt: quotaState.readAt, reason: result.reason};
+    }
+    notifyQuota();
+    paint();
+  })().finally(() => { quotaInFlight = null; });
+  return quotaInFlight;
+}
+
+function notifyQuota(): void {
+  for (const listener of [...quotaListeners]) {
+    try { listener(); } catch { /* one presenter never blocks its siblings */ }
+  }
+}
+
+function quotaReading(provider: string): SubscriptionQuotaReading {
+  return {phase: quotaState.phase, quota: quotaState.planQuotas[provider] ?? null,
+          planQuotas: quotaState.planQuotas, readAt: quotaState.readAt,
+          reason: quotaState.reason};
+}
+
+function onQuotaChange(listener: () => void): () => void {
+  quotaListeners.add(listener);
+  return () => quotaListeners.delete(listener);
+}
+
 async function reloadValue(): Promise<void> {
   const read = await loadUsage();
   if (!read.ok) return;
@@ -707,11 +872,15 @@ async function reloadValue(): Promise<void> {
 }
 
 async function refresh(): Promise<void> {
+  mount();
+  void ensureQuotas(true);
   const read = await loadUsage();
   if (!read.ok) return;
   summary = read.data;
   generation++;
-  mount();
+  paint();
 }
 
-export const subscriptionUsage = {refresh};
+export const subscriptionUsage = {
+  refresh, ensureQuotas, quotaReading, onQuotaChange,
+};

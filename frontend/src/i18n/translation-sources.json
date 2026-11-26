@@ -7040,6 +7040,19 @@
     "origin.forwardedAnswer": "232c6f6308fbc510",
     "origin.forwardedLabel": "989a0d72de301d8c",
     "origin.forwardedOpen": "cac7b452f1a4f7a2",
-    "stream.phase.waitingQuotaResetAction": "3162fce875b88b18"
+    "stream.phase.waitingQuotaResetAction": "3162fce875b88b18",
+    "settings.subscriptionValueQuotaReading": "16e2bc65c8dc364c",
+    "settings.subscriptionValueQuotaReadingLast": "b5e7344b3fa3b15f",
+    "settings.subscriptionValueQuotaFailed": "c210929dc30c5773",
+    "settings.subscriptionValueQuotaRetry": "f5e13f19a240c1ff",
+    "settings.subscriptionValueQuotaTimeout": "f891fd80e1ce1726",
+    "settings.subscriptionValueQuotaNetwork": "1771e89980fd5baa",
+    "settings.subscriptionValueQuotaHttp": "55f4d8f37b5a0878",
+    "settings.subscriptionValueQuotaUnavailable": "39bdfb010e6ddfba",
+    "settings.subscriptionValueQuotaReadingShort": "28ffd77720416723",
+    "settings.subscriptionAccountDetailsReading": "d830b78ca402f591",
+    "settings.oauthQuotaReasonTimeout": "b844aef224527892",
+    "settings.oauthQuotaReasonReadFailed": "f8d2621a26b6738b",
+    "settings.subscriptionValueMonthlyPrice": "369414fca8796325"
   }
 }

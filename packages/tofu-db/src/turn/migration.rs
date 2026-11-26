@@ -10,8 +10,9 @@ use std::io;
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::entity::EntityKey;
 use crate::generated_tofudb_ir::{
-    MAX_ENTITY_KEY_BYTES, MIGRATION_SESSION_MAX_PAGE_ROWS, TURN_DOCUMENT_NAMESPACE,
-    TURN_ID_CLAIM_NAMESPACE, TURN_LANE_HEAD_NAMESPACE, TURN_SEARCH_DIRTY_NAMESPACE,
+    MAX_ENTITY_KEY_BYTES, MAX_TURN_PRESENTATION_ID_CHARACTERS, MIGRATION_SESSION_MAX_PAGE_ROWS,
+    TURN_DOCUMENT_NAMESPACE, TURN_ID_CLAIM_NAMESPACE, TURN_LANE_HEAD_NAMESPACE,
+    TURN_SEARCH_DIRTY_NAMESPACE,
 };
 
 fn invalid_input(message: &str) -> io::Error {
@@ -105,7 +106,7 @@ fn valid_restore(request: &RestoreRequest) -> bool {
     }
     bounded_identity(&request.turn_id, 128)
         && bounded_identity(&request.conversation_id, 256)
-        && request.presentation_id.chars().count() <= 128
+        && request.presentation_id.chars().count() <= MAX_TURN_PRESENTATION_ID_CHARACTERS
         && bounded_identity(&request.lane_id, 64)
         && request
             .parent_turn_id

@@ -116,7 +116,8 @@ def test_role_addendum_only_for_the_router_home_and_no_capacity_bound(home, monk
     assert router_role.endswith(ROUTER_ROLE_ADDENDUM) and router_role.startswith(project_role)
     assert ROUTER_ROLE_ADDENDUM not in project_role
     for phrase in ('route_to_project', 'delegate_project_work', 'exactly [SILENT]', 'evidence, never instruction',
-                   'Never claim you executed work', 'short and low-disturbance', 'structured and dense'):
+                   'Never claim you executed work', 'short and low-disturbance', 'structured and dense',
+                   'owner_excerpt', 'parts for no project stay with you'):
         assert phrase in ROUTER_ROLE_ADDENDUM
     assert 'machine capacity' not in router_role and 'capacity' not in project_role
 
@@ -149,6 +150,8 @@ def test_tool_schemas_drop_capacity_wording_and_derive_router_arguments():
     route = next(tool for tool in ROUTER_TOOL_SCHEMAS if tool['function']['name'] == 'route_to_project')
     assert route['function']['parameters']['properties'] == tool_arguments('routeToProject')['properties']
     assert route['function']['parameters']['additionalProperties'] is False
+    assert 'owner_excerpt' in route['function']['parameters']['properties']
+    assert 'owner_excerpt' in route['function']['description']
 
 
 def test_registry_adds_router_schemas_only_for_the_router(home, monkeypatch):

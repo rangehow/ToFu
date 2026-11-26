@@ -108,13 +108,16 @@ def test_wechat_binds_by_qr_login_without_a_secret_field(page, live_server, scre
     page.wait_for_function("() => document.querySelectorAll('#settingsTab_wechat .channel-card').length === 5")
     titles = panel.locator('.channel-card-title').all_inner_texts()
     assert titles == ['状态', '微信登录', '设置步骤', '会话', '发件箱'], titles
+    panel_text = panel.inner_text()
+    assert '不需要重新扫码' in panel_text
+    assert '定时提醒/告警请用企业微信' in panel_text
     assert panel.locator('input[type="password"]').count() == 0
     # Starting a login would ask 微信 for a QR code; the button is checked, never pressed.
     assert panel.get_by_role('button', name='开始扫码登录', exact=True).is_enabled()
     page.screenshot(path=str(Path(screenshot_dir) / 'messaging-settings-wechat-desktop.png'))
 
 
-def test_wechat_outbox_distinguishes_recorded_sent_queued_and_uncertain_delivery(page, live_server):
+def test_wechat_outbox_distinguishes_recorded_sent_queued_uncertain_and_failed_delivery(page, live_server):
     def item(state, **extra):
         return {'id': f'ob-{state}', 'thread': 'wechat:uid:mfrgg', 'threadTitle': 'Fixture chat',
                 'text': state, 'replyTo': None, 'state': state,
@@ -127,14 +130,20 @@ def test_wechat_outbox_distinguishes_recorded_sent_queued_and_uncertain_delivery
     page.route('**/api/v4/channels/outbox?channel=wechat', lambda route: route.fulfill(json={'items': [
         item('queued'), item('unknown', deliveryEvidence='delivery_unconfirmed'),
         item('sent', deliveryEvidence='acceptance_unverified'),
+        item('failed', error='context_expired',
+             errorDetail='iLink sendmessage returned -2: prepare failed'),
     ]}))
     _open_app_in_chinese(page, live_server)
     _open_messaging_tab(page)
     page.locator('#msgPlatform_wechat > summary').click()
     chips = page.locator('#settingsTab_wechat .channel-outbox-item .channel-chip')
     from playwright.sync_api import expect
-    expect(chips).to_have_text(['排队中', '送达情况未确认', '已记录发送 · 平台接收未确认'])
+    expect(chips).to_have_text(['排队中', '送达情况未确认', '已记录发送 · 平台接收未确认', '失败'])
     expect(chips.nth(2)).to_have_attribute('data-tone', 'idle')
+    failure = page.locator('#settingsTab_wechat .channel-outbox-error')
+    expect(failure).to_contain_text('这条回复没有发出')
+    expect(failure).to_contain_text('不需要重新扫码')
+    expect(failure).to_contain_text('iLink sendmessage returned -2: prepare failed')
     expect(page.locator('#settingsTab_wechat .channel-outbox')).not_to_contain_text('iLink 已接收')
     page.set_viewport_size({'width': 390, 'height': 844})
     assert _no_horizontal_overflow(page.locator('#settingsTab_wechat'))

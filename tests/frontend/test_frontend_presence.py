@@ -46,7 +46,6 @@ const emptyEntry = () => ({
 });
 global.createGlobalRouterEntry = emptyEntry;
 global.createRouterWatchdogEntry = emptyEntry;
-global.createRouterOwnerDelegation = emptyEntry;
 const groupPorts = [];
 global.createCoordinatorConversationGroups = ports => {
   groupPorts.push(ports);

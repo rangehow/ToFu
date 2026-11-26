@@ -518,7 +518,11 @@ it('paints the coordinator row synchronously on a folder switch and reuses the c
   void f.surface.refresh();
   /* Returning to a known project restores the identity before the read lands,
    * so the conversation list filters the same chat on the first render. */
-  expect(f.sidebar.querySelector('[data-coordinator-id="leader"]')?.getAttribute('aria-busy')).toBe('true');
+  const cached = f.sidebar.querySelector<HTMLElement>('[data-coordinator-id="leader"]')!;
+  expect(cached.getAttribute('aria-busy')).toBe('true');
+  expect(cached.getAttribute('role')).toBe('button');
+  cached.click();
+  expect(f.ports.navigate).toHaveBeenCalledWith('leader');
   f.surface.destroy();
 });
 

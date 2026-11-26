@@ -1460,6 +1460,49 @@ class LLMDispatcher:
                      and matcher(s) and s.cooldown_until > now]
         return {'admissible': False, 'holds': holds}
 
+    def probe_quota_holds(self, *, owner_user_id: int | None = None) -> int:
+        """Re-open subscription-quota holds for one fresh owner request.
+
+        A provider reset time is a prediction, not a reservation: the owner
+        may top the account up earlier, and the next human message or Retry
+        is fresh evidence that the window may have changed. Clearing the
+        process-local quota cooldown makes that request probe once; a still
+        exhausted window simply parks again. Background wakes and internal
+        rounds never call this.
+        """
+        self.initialize()
+        now = time.time()
+        cleared = []
+        with self._lock:
+            for slot in self._selection_scope(None):
+                if slot.cooldown_reason != 'quota' or slot.cooldown_until <= now:
+                    continue
+                if (owner_user_id is not None
+                        and slot.routing_owner_user_id not in (0, owner_user_id)):
+                    continue
+                with slot._lock:
+                    slot.cooldown_until = 0.0
+                    slot.provider_retry_at = 0.0
+                    slot.cooldown_reason = ''
+                cleared.append(slot)
+        if not cleared:
+            return 0
+        from ._credential_outage import _bound_account_id
+        from lib.model_routing.health import HealthTarget, owner_health_registry
+        for slot in cleared:
+            account_id = _bound_account_id(slot)
+            if not account_id or not slot.routing_owner_user_id:
+                continue
+            owner_health_registry(
+                slot.routing_owner_user_id, slot.routing_tenant_id
+            ).clear_failure(
+                HealthTarget('subscription_account', account_id, slot.oauth),
+                reason_prefix='subscription_quota_exhausted:')
+        logger.info(
+            '[Dispatch] fresh owner request re-opened %d subscription-quota '
+            'hold(s) for one probe', len(cleared))
+        return len(cleared)
+
     def responses_state_binding(self, origin_deployments, *,
                                 prefer_model=None) -> frozenset:
         """``(key_name, model)`` pairs that cannot replay this request's state.

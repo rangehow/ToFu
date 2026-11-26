@@ -102,13 +102,25 @@ def _shared_contention_immediate_admission(
         return None
 
 
+def _notify_wait_tick(wait_tick, cause: str, log_prefix: str) -> None:
+    """Report one slice of a long pre-transport wait; never break dispatch."""
+    if wait_tick is None:
+        return
+    try:
+        wait_tick(cause)
+    except Exception as exc:
+        logger.debug('%s wait tick raised: %s', log_prefix, exc)
+
+
 def _admit_or_defer_shared_contention(
         dispatcher, slot, sleep_fn, log_prefix, *, defer: bool,
-        state, abort_check) -> float:
+        state, abort_check, wait_tick=None) -> float:
     """Use ordinary wait admission or yield optional work before transport.
 
     Returns the monotonic instant the request was cleared to send; its
-    success opens only gates that last rejected before then.
+    success opens only gates that last rejected before then. ``wait_tick``
+    receives the wait cause on every slice so a long provider hold stays a
+    live, visible wait instead of a silent one the reaper must kill.
     """
     if defer:
         delay_s = _shared_contention_immediate_admission(
@@ -124,11 +136,11 @@ def _admit_or_defer_shared_contention(
             return time.monotonic()
     _wait_for_shared_contention_admission(
         dispatcher, slot, sleep_fn, log_prefix,
-        state=state, abort_check=abort_check)
+        state=state, abort_check=abort_check, wait_tick=wait_tick)
     ticket = _join_paced_send(dispatcher, slot, state)
     if ticket is not None:
         _wait_for_paced_send(ticket, state=state, abort_check=abort_check,
-                             log_prefix=log_prefix)
+                             log_prefix=log_prefix, wait_tick=wait_tick)
     return time.monotonic()
 
 
@@ -145,11 +157,14 @@ def _log_admission_wait(log_prefix, started, gates, opened, *, state) -> None:
 
 
 @timed_stage('dispatcher_wait')
-def _await_gate_openings(openings, seconds, *, state, abort_check) -> bool:
+def _await_gate_openings(openings, seconds, *, state, abort_check,
+                         wait_tick=None, wait_cause='') -> bool:
     """Wait until every gate in *openings* opens (True) or *seconds* pass.
 
     Abortable like ``abortable_sleep``; the whole wait is dispatcher
-    backpressure in ``state``'s queue-wait accounting.
+    backpressure in ``state``'s queue-wait accounting. Each poll slice
+    reports ``wait_tick(wait_cause)`` so a provider-named multi-hour hold
+    stays live and visible instead of silently starving the task.
     """
     from lib.llm import AbortedError
     from lib.llm._transport import ABORT_POLL_INTERVAL_S
@@ -164,6 +179,7 @@ def _await_gate_openings(openings, seconds, *, state, abort_check) -> bool:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
+                _notify_wait_tick(wait_tick, wait_cause, '[Dispatch]')
                 opening.wait(remaining if abort_check is None
                              else min(remaining, ABORT_POLL_INTERVAL_S))
         return True
@@ -172,7 +188,8 @@ def _await_gate_openings(openings, seconds, *, state, abort_check) -> bool:
 
 
 async def _await_gate_openings_async(openings, seconds, *, state,
-                                     abort_check) -> bool:
+                                     abort_check, wait_tick=None,
+                                     wait_cause='') -> bool:
     """Async :func:`_await_gate_openings`: an opening wakes this loop."""
     from lib.llm import AbortedError
     from lib.llm._transport import ABORT_POLL_INTERVAL_S
@@ -189,6 +206,7 @@ async def _await_gate_openings_async(openings, seconds, *, state,
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return False
+                    _notify_wait_tick(wait_tick, wait_cause, '[Dispatch]')
                     await asyncio.wait(
                         (subscription.future,),
                         timeout=(remaining if abort_check is None
@@ -202,7 +220,7 @@ async def _await_gate_openings_async(openings, seconds, *, state,
 
 def _wait_for_shared_contention_admission(
         dispatcher, slot, sleep_fn, log_prefix, *, state,
-        abort_check) -> None:
+        abort_check, wait_tick=None) -> None:
     """Synchronously wait for one pre-request family probe reservation.
 
     An armed gate is awaited through its openings, so the gate opening
@@ -229,8 +247,10 @@ def _wait_for_shared_contention_admission(
         if delay_s > 0:
             if openings:
                 opened = _await_gate_openings(
-                    openings, delay_s, state=state, abort_check=abort_check)
+                    openings, delay_s, state=state, abort_check=abort_check,
+                    wait_tick=wait_tick, wait_cause='quota')
             else:
+                _notify_wait_tick(wait_tick, 'quota', log_prefix)
                 sleep_fn(delay_s)
         if opened or admitted:
             break
@@ -239,7 +259,7 @@ def _wait_for_shared_contention_admission(
 
 async def _wait_for_shared_contention_admission_async(
         dispatcher, slot, *, state, abort_check, async_sleep_fn,
-        log_prefix) -> None:
+        log_prefix, wait_tick=None) -> None:
     """Asynchronously wait for one pre-request family probe reservation."""
     started = time.monotonic()
     gates = []
@@ -261,8 +281,10 @@ async def _wait_for_shared_contention_admission_async(
         if delay_s > 0:
             if openings:
                 opened = await _await_gate_openings_async(
-                    openings, delay_s, state=state, abort_check=abort_check)
+                    openings, delay_s, state=state, abort_check=abort_check,
+                    wait_tick=wait_tick, wait_cause='quota')
             else:
+                _notify_wait_tick(wait_tick, 'quota', log_prefix)
                 wait_started = time.monotonic()
                 await async_sleep_fn(delay_s, abort_check)
                 state.record_queue_wait(wait_started)
@@ -273,7 +295,7 @@ async def _wait_for_shared_contention_admission_async(
 
 async def _admit_or_defer_shared_contention_async(
         dispatcher, slot, *, state, abort_check, async_sleep_fn,
-        log_prefix, defer: bool) -> float:
+        log_prefix, defer: bool, wait_tick=None) -> float:
     """Async counterpart of :func:`_admit_or_defer_shared_contention`."""
     if defer:
         delay_s = _shared_contention_immediate_admission(
@@ -294,12 +316,13 @@ async def _admit_or_defer_shared_contention_async(
         abort_check=abort_check,
         async_sleep_fn=async_sleep_fn,
         log_prefix=log_prefix,
+        wait_tick=wait_tick,
     )
     ticket = _join_paced_send(dispatcher, slot, state)
     if ticket is not None:
         await _wait_for_paced_send_async(
             ticket, state=state, abort_check=abort_check,
-            log_prefix=log_prefix)
+            log_prefix=log_prefix, wait_tick=wait_tick)
     return time.monotonic()
 
 
@@ -348,7 +371,8 @@ def _log_paced_wait(log_prefix, ticket, started, *, state) -> None:
                 provider, credential, model)
 
 
-def _wait_for_paced_send(ticket, *, state, abort_check, log_prefix) -> None:
+def _wait_for_paced_send(ticket, *, state, abort_check, log_prefix,
+                         wait_tick=None) -> None:
     """Wait, abortably and metered as queue wait, until the lane grants it."""
     started = time.monotonic()
     waited = False
@@ -358,8 +382,9 @@ def _wait_for_paced_send(ticket, *, state, abort_check, log_prefix) -> None:
             if delay_s <= 0:
                 break
             waited = True
-            _await_gate_openings((changed,), delay_s, state=state,
-                                 abort_check=abort_check)
+            _await_gate_openings(
+                (changed,), delay_s, state=state, abort_check=abort_check,
+                wait_tick=wait_tick, wait_cause=ticket.wait_cause())
     except BaseException:
         ticket.cancel()
         raise
@@ -368,7 +393,7 @@ def _wait_for_paced_send(ticket, *, state, abort_check, log_prefix) -> None:
 
 
 async def _wait_for_paced_send_async(ticket, *, state, abort_check,
-                                     log_prefix) -> None:
+                                     log_prefix, wait_tick=None) -> None:
     """Async :func:`_wait_for_paced_send`: a lane change wakes this loop."""
     started = time.monotonic()
     waited = False
@@ -379,7 +404,8 @@ async def _wait_for_paced_send_async(ticket, *, state, abort_check,
                 break
             waited = True
             await _await_gate_openings_async(
-                (changed,), delay_s, state=state, abort_check=abort_check)
+                (changed,), delay_s, state=state, abort_check=abort_check,
+                wait_tick=wait_tick, wait_cause=ticket.wait_cause())
     except BaseException:
         ticket.cancel()
         raise
@@ -411,13 +437,26 @@ def _note_paced_send_refused(state, error) -> None:
     A gateway per-minute request-limit body names a request-count limit over
     the lane's window; ``provider_rate_signals`` carries the response's
     ``Retry-After`` and rate-limit headers.
+
+    A subscription-quota reset is an ACCOUNT hold, not this lane's send
+    admission. Applying its multi-hour ``Retry-After`` here parked every
+    later attempt behind a silent pacer wait even after the owner topped the
+    account up; the slot/account cooldown already owns that wait, so keep
+    only the lane's request-limit evidence.
     """
     ticket = getattr(state, 'pacing_ticket', None)
     if ticket is None:
         return
+    from dataclasses import replace
+    from lib.llm.llm_errors import is_subscription_quota_error
     from lib.llm_dispatch.quota_watch import minute_limit
     state.pacing_ticket = None
-    ticket.rejected(getattr(error, 'provider_rate_signals', None),
+    signals = getattr(error, 'provider_rate_signals', None)
+    if (getattr(error, 'is_subscription_quota', False)
+            or is_subscription_quota_error(str(error))):
+        signals = (replace(signals, retry_after_s=None, remaining=None, reset_s=None)
+                   if signals is not None else None)
+    ticket.rejected(signals,
                     request_limit=minute_limit(str(error)) == 'rpm')
 
 

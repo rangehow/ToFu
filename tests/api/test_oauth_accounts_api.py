@@ -69,6 +69,13 @@ def test_codex_account_management_wire(monkeypatch):
             return result, state
 
         assert (await client.get(base + '?provider=codex', headers={'X-Fixture-Anonymous': '1'})).status_code == 401
+        reject = await client.post(base + '/commands', json={
+            'provider': 'codex', 'action': 'add', 'expected_revision': 0,
+            'method': 'api_key', 'api_key': 'sk-not-an-api-key'})
+        assert reject.status_code == 400
+        reject_body = await reject.get_json()
+        assert 'account sign-in' in reject_body['detail']
+        assert 'not an API key' in reject_body['detail']
         for invalid in ('0', True, 0.0):
             await command('add', 400, expected_revision=invalid, method='browser')
         one, state = await flow('add', 0)

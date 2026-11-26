@@ -679,25 +679,50 @@ def _record_event(session: Session, payload: Mapping[str, Any]) -> Any:
     return {'ok': True}
 
 
+# The rows ``integration.status`` returns. One definition serves the live
+# session and the read-only diagnostic connection (offline_integration), so a
+# proof read from the persisted authority sees exactly the live projection.
+STATUS_ROWS_SQL = (
+    'SELECT w.id, w.user_id, w.project_root, w.task_id, w.title, '
+    'w.workspace_path, '
+    'w.managed, w.state, w.base_sha, w.checkpoint_sha, w.candidate_sha, '
+    'w.error, w.created_at, w.updated_at, m.origin_json '
+    'FROM integration_workspaces w '
+    'LEFT JOIN integration_workspace_meta m '
+    'ON m.user_id = w.user_id AND m.project_root = w.project_root '
+    'AND m.task_id = w.task_id '
+    'WHERE w.user_id = ? AND w.project_root = ? '
+    'ORDER BY w.updated_at DESC')
+STATUS_EVENTS_SQL = (
+    'SELECT id, user_id, project_root, task_id, kind, message, detail, '
+    'created_at FROM integration_events '
+    'WHERE user_id = ? AND project_root = ? '
+    'ORDER BY id DESC LIMIT 30')
+
+
+def status_documents(connection, *, user_id: int, project_root: str) -> dict[str, Any]:
+    """``integration.status`` documents from a read-only DB-API connection.
+
+    Used only by ``offline_integration`` for the persisted evidence read: the
+    same SQL and projection as the live operation, so a proof from the durable
+    rows is the same proof. The caller owns authority discovery and must pass
+    a query-only connection.
+    """
+    rows = [dict(row) for row in connection.execute(
+        STATUS_ROWS_SQL, (int(user_id), str(project_root)))]
+    events = [dict(row) for row in connection.execute(
+        STATUS_EVENTS_SQL, (int(user_id), str(project_root)))]
+    return {
+        'rows': [_row_document(row) for row in rows],
+        'events': [_event_document(row) for row in events],
+    }
+
+
 def _status(session: Session, payload: Mapping[str, Any]) -> Any:
     user_id = _integer(payload, 'user_id', minimum=1)
     project_root = _text(payload, 'project_root')
-    rows = session.fetch_all(
-        'SELECT w.id, w.user_id, w.project_root, w.task_id, w.title, '
-        'w.workspace_path, '
-        'w.managed, w.state, w.base_sha, w.checkpoint_sha, w.candidate_sha, '
-        'w.error, w.created_at, w.updated_at, m.origin_json '
-        'FROM integration_workspaces w '
-        'LEFT JOIN integration_workspace_meta m '
-        'ON m.user_id = w.user_id AND m.project_root = w.project_root '
-        'AND m.task_id = w.task_id '
-        'WHERE w.user_id = ? AND w.project_root = ? '
-        'ORDER BY w.updated_at DESC', (user_id, project_root))
-    events = session.fetch_all(
-        'SELECT id, user_id, project_root, task_id, kind, message, detail, '
-        'created_at FROM integration_events '
-        'WHERE user_id = ? AND project_root = ? '
-        'ORDER BY id DESC LIMIT 30', (user_id, project_root))
+    rows = session.fetch_all(STATUS_ROWS_SQL, (user_id, project_root))
+    events = session.fetch_all(STATUS_EVENTS_SQL, (user_id, project_root))
     return {
         'rows': [_row_document(row) for row in rows],
         'events': [_event_document(row) for row in events],

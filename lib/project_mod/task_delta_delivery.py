@@ -582,19 +582,25 @@ def _residue_adjudicator(root, owner):
     """The proof a landing may use to dispose uncommitted bytes (stale_residue).
 
     Built only when a landing actually refuses a path: reading this project's
-    unpublished deliveries is not on the normal landing path, and a storage
-    failure leaves the refusal standing instead of widening it.
+    unpublished deliveries is not on the normal landing path. A transient
+    storage-client outage falls back to the persisted authority's committed
+    rows (``disposable_checkpoints_or_persisted``); if neither is readable the
+    refusal stands instead of widening it.
     """
 
     def residue(top, head, candidates):
         from lib.project_mod import stale_residue
-        from lib.project_mod.delivery import disposable_checkpoints
+        from lib.project_mod.delivery import disposable_checkpoints_or_persisted
         try:
-            discarded = disposable_checkpoints(str(root), user_id=owner)
-        except Exception:
+            discarded = disposable_checkpoints_or_persisted(str(root), user_id=owner)
+        except stale_residue.EvidenceUnavailable:
             logger.warning('[Delivery] abandoned-delivery evidence unreadable for %s', root,
                            exc_info=True)
-            return {}
+            raise
+        except Exception as error:
+            logger.warning('[Delivery] abandoned-delivery evidence unreadable for %s', root,
+                           exc_info=True)
+            raise stale_residue.EvidenceUnavailable(str(error)) from error
         return stale_residue.prove(top, head, candidates, discarded=discarded)
 
     return residue
@@ -659,7 +665,7 @@ def _commit_reviewed_delta(row, root, baseline, checkpoint, changed, claims, adm
     hold without merging again, and nothing is written meanwhile.
     """
     from lib import integration_control as ic
-    from lib.project_mod import checkout_landing
+    from lib.project_mod import checkout_landing, stale_residue
 
     owner, task_id = int(row['user_id']), row['task_id']
     with workspace_claims_lease(claims, timeout=5.0), ic._repo_lock(str(root)):
@@ -751,6 +757,13 @@ def _commit_reviewed_delta(row, root, baseline, checkpoint, changed, claims, adm
                 return save(locked=True, state='delivered', reason='', headSha=tip,
                             targetSha=commit, publicationMode='committed',
                             residueDisposed=disposed or None)
+        except stale_residue.EvidenceUnavailable as unavailable:
+            # No source could prove or refuse these bytes. Keep the delivery
+            # waiting on the evidence source (retry=None re-plans next pass);
+            # never turn silence into a permanent conflict hold.
+            return save(state='blocked', phase='commit_adoption',
+                        reason=('task_delta_entangled: abandoned-delivery evidence unavailable: '
+                                f'{unavailable}')[:900], retry=None)
         except checkout_landing.Replan:
             head = ic._rev(root, branch)
             fingerprint = _landing_fingerprint(root, branch, head, baseline, checkpoint, changed)

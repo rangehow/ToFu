@@ -19,6 +19,7 @@ from lib import integration_control as ic, integration_state_repository as state
 from lib.project_dispatch import publication
 from lib.project_dispatch.admission import KEY
 from lib.project_mod import checkout_landing, delivery, task_delta_delivery
+from lib.storage.errors import StorageError
 from tests.project_mod.test_coordinator_workers import (
     base_runtime as base_runtime, context as context, runtime as runtime)
 from tests.storage.test_integration_delivery import automatic_workspace, git, repo as repo
@@ -201,6 +202,94 @@ def test_a_cancelled_deliverys_own_residue_does_not_block_a_reviewed_landing(rep
     disposed = landed['residueDisposed']
     assert len(disposed) == 1 and 'discarded_delivery:' in disposed[0]
     assert 'work abandoned' in disposed[0]
+
+
+def test_a_cancelled_deliverys_residue_is_proved_from_the_persisted_receipt(repo, monkeypatch):
+    """The landing still proves when its own storage client is unavailable.
+
+    The durable rows are the same rows another process reads through the
+    Sidecar; the proof read falls back to the persisted authority instead of
+    recording a permanent hold it would never re-examine.
+    """
+    root, _work, owner = repo
+    commit_file(root, 'shared.txt', LINES, 'shared history')
+    work = reviewed_project_task(repo, monkeypatch)
+    (work / 'shared.txt').write_text(LINES.replace('line 2\n', 'line 2 (task)\n'))
+    abandoned = automatic_workspace(repo, monkeypatch, task_id='abandoned')
+    (abandoned / 'shared.txt').write_text(LINES.replace('line 2\n', 'line 2 (abandoned)\n'))
+    ic.checkpoint_workspace(str(root), 'abandoned', user_id=owner)
+    ic.discard_workspace(str(root), 'abandoned', user_id=owner)
+    (root / 'shared.txt').write_text(LINES.replace('line 2\n', 'line 2 (abandoned)\n'))
+    evidence = delivery.disposable_checkpoints(str(root), user_id=owner)
+    assert evidence
+
+    def unavailable(*_args, **_kwargs):
+        raise StorageError('database_unavailable', 'Storage sidecar is unavailable',
+                           retryable=True)
+
+    monkeypatch.setattr(delivery, 'disposable_checkpoints', unavailable)
+    monkeypatch.setattr(delivery, 'persisted_disposable_checkpoints',
+                        lambda *_args, **_kwargs: evidence)
+
+    origin = settle(repo)
+
+    landed = origin['delivery']
+    assert landed['state'] == 'delivered' and landed['reason'] == '', landed
+    assert delivery.canonical_delivery(origin)
+    assert (root / 'shared.txt').read_text() == LINES.replace('line 2\n', 'line 2 (task)\n')
+    assert git(root, 'status', '--porcelain') == ''
+    disposed = landed['residueDisposed']
+    assert len(disposed) == 1 and 'discarded_delivery:' in disposed[0]
+
+
+def test_unreadable_evidence_waits_recoverably_and_lands_when_it_returns(repo, monkeypatch):
+    """No evidence source is a wait, not a permanent conflict verdict.
+
+    A transient storage failure used to record a ``conflict_inputs_changed``
+    fingerprint, so the unchanged bytes kept the hold even after the store
+    returned. The wait now carries no fingerprint and re-plans on the next
+    pass; nothing is disposed while the evidence is unreadable.
+    """
+    root, _work, owner = repo
+    commit_file(root, 'shared.txt', LINES, 'shared history')
+    work = reviewed_project_task(repo, monkeypatch)
+    (work / 'shared.txt').write_text(LINES.replace('line 2\n', 'line 2 (task)\n'))
+    abandoned = automatic_workspace(repo, monkeypatch, task_id='abandoned')
+    (abandoned / 'shared.txt').write_text(LINES.replace('line 2\n', 'line 2 (abandoned)\n'))
+    ic.checkpoint_workspace(str(root), 'abandoned', user_id=owner)
+    ic.discard_workspace(str(root), 'abandoned', user_id=owner)
+    residue = LINES.replace('line 2\n', 'line 2 (abandoned)\n')
+    (root / 'shared.txt').write_text(residue)
+
+    live, persisted = delivery.disposable_checkpoints, delivery.persisted_disposable_checkpoints
+
+    def unavailable(*_args, **_kwargs):
+        raise StorageError('database_unavailable', 'Storage sidecar is unavailable',
+                           retryable=True)
+
+    monkeypatch.setattr(delivery, 'disposable_checkpoints', unavailable)
+    monkeypatch.setattr(delivery, 'persisted_disposable_checkpoints', unavailable)
+
+    held = settle(repo)['delivery']
+
+    assert held['state'] == 'blocked', held
+    assert held['reason'].startswith(
+        'task_delta_entangled: abandoned-delivery evidence unavailable:'), held['reason']
+    assert held.get('retry') is None, held
+    assert (root / 'shared.txt').read_text() == residue
+    assert git(root, 'status', '--porcelain') == 'M shared.txt'
+
+    monkeypatch.setattr(delivery, 'disposable_checkpoints', live)
+    monkeypatch.setattr(delivery, 'persisted_disposable_checkpoints', persisted)
+    delivery.resume_pending_workspace_deliveries()
+
+    origin = origin_of(repo)
+    landed = origin['delivery']
+    assert landed['state'] == 'delivered' and landed['reason'] == '', landed
+    assert delivery.canonical_delivery(origin)
+    assert (root / 'shared.txt').read_text() == LINES.replace('line 2\n', 'line 2 (task)\n')
+    assert git(root, 'status', '--porcelain') == ''
+    assert landed['residueDisposed']
 
 
 def test_a_disjoint_uncommitted_edit_is_carried_forward_and_never_blocks(repo, monkeypatch):

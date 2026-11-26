@@ -14,6 +14,12 @@ were proved, and every discard appends an audit entry. Nothing here proves a
 staged change, a live writer's edit, a directory or a pattern, and an unproven
 path is reported refused with its bytes untouched.
 
+The receipt evidence is read from the live delivery store, or read-only from
+the persisted authority when this process holds no Sidecar attachment (a
+standalone tool cannot use the running Sidecar's process-private token and
+port). If neither is readable, nothing is disposed: the refusal is a wait for
+the evidence source, never a verdict about the bytes.
+
     python3 scripts/drop_stale_residue.py --path lib/project_mod/AGENTS.md
     python3 scripts/drop_stale_residue.py --into /path/to/checkout --path a --path b
 
@@ -51,15 +57,19 @@ def main(argv=None) -> int:
     arguments = parser.parse_args(argv)
 
     from lib.project_mod import stale_residue
-    from lib.project_mod.delivery import disposable_checkpoints
+    from lib.project_mod.delivery import disposable_checkpoints_or_persisted
 
     root = _root(arguments.into)
     paths = list(dict.fromkeys(path.strip() for path in arguments.path if path.strip()))
     try:
-        discarded = disposable_checkpoints(str(root), user_id=arguments.user_id)
+        # The live store, or the persisted authority when this process holds no
+        # Sidecar attachment; a proof still needs the exact recorded bytes.
+        discarded = disposable_checkpoints_or_persisted(
+            str(root), user_id=arguments.user_id)
     except Exception as error:  # noqa: BLE001 - reported, never guessed around
         print(f'warning: could not read unpublished deliveries ({error}); '
-              'only history-held content can be proved', file=sys.stderr)
+              'only history-held content can be proved; nothing was disposed for lack of '
+              'evidence: retry when the delivery store is readable', file=sys.stderr)
         discarded = []
     results = stale_residue.discard(root, paths, discarded=discarded)
     print(json.dumps({'projectRoot': str(root), 'results': results}, indent=2, ensure_ascii=False))

@@ -8,7 +8,9 @@ test paths (``tests/...`` and the tofu-search suite under
 classification manifest, which files back the gate and how many are black-box
 (retargetable at a server URL) or white-box (must be ported). The script's
 table must not drift from the document, a declared path that is missing must
-stay visible, and ``--check`` must fail while a gate cannot be measured.
+stay visible, and ``--check`` must fail while a gate cannot be measured. The
+same report counts the existing Rust crates and the pending Python-side cases,
+and states the inventory's generated, gitignored policy.
 """
 
 from __future__ import annotations
@@ -156,6 +158,8 @@ def test_phase_counts_conserve_the_selected_manifest_rows(report):
         assert row['blackBox']['files'] + row['whiteBox']['files'] == row['files']
         assert row['blackBox']['tests'] + row['whiteBox']['tests'] == row['tests']
         assert len(row['blackBoxFiles']) == row['blackBox']['files']
+        assert row['pythonWhiteBox']['files'] <= row['whiteBox']['files']
+        assert row['pythonWhiteBox']['tests'] <= row['whiteBox']['tests']
         for totals in row['bySurface'].values():
             assert totals['files'] <= row['files']
             assert totals['tests'] <= row['tests']
@@ -176,6 +180,7 @@ def test_selection_uses_declared_directories_and_exact_files(gate, tmp_path):
     assert directory['tests'] == 5
     assert directory['blackBox'] == {'files': 1, 'tests': 3}
     assert directory['whiteBox'] == {'files': 1, 'tests': 2}
+    assert directory['pythonWhiteBox'] == {'files': 1, 'tests': 2}
     assert directory['bySurface']['http'] == {'files': 1, 'tests': 3}
     assert directory['bySurface']['sse'] == {'files': 1, 'tests': 3}
     assert directory['bySurface']['process'] == {'files': 0, 'tests': 0}
@@ -195,6 +200,9 @@ def test_selection_uses_declared_directories_and_exact_files(gate, tmp_path):
         'whiteBox': {'files': 2, 'tests': 6},
         'outsideManifestScope': {'files': 0, 'tests': 0},
     }
+    assert synthetic['pending']['pythonWhiteBox'] == {'files': 2, 'tests': 6}
+    assert synthetic['summary']['pendingPythonFiles'] == 2
+    assert synthetic['summary']['pendingPythonTests'] == 6
 
 
 def test_check_names_absent_paths_and_phases_without_black_box(gate, tmp_path):
@@ -271,3 +279,68 @@ def test_list_renders_every_phase_and_its_missing_paths(gate, report):
         assert check.startswith('Check: FAIL')
         for failure in report['check']['failures']:
             assert failure in check
+
+
+def test_crates_are_measured_from_manifests(gate, tmp_path):
+    """A crate exists by its Cargo.toml; workspace membership and path deps are read."""
+    (tmp_path / 'packages/a').mkdir(parents=True)
+    (tmp_path / 'packages/a/Cargo.toml').write_text(
+        '[package]\nname = "crate-a"\nversion = "0.1.0"\n', encoding='utf-8')
+    (tmp_path / 'packages/b').mkdir()
+    (tmp_path / 'packages/b/Cargo.toml').write_text(
+        '[package]\nname = "crate-b"\nversion = "0.1.0"\n'
+        '[dependencies]\ncrate-a = { path = "../a" }\n', encoding='utf-8')
+    (tmp_path / 'Cargo.toml').write_text(
+        '[workspace]\nmembers = ["packages/b"]\n', encoding='utf-8')
+    synthetic = gate.build_report(_synthetic_manifest(), tmp_path, ())
+    crates = {crate['name']: crate for crate in synthetic['crates']}
+    assert set(crates) == {'crate-a', 'crate-b'}
+    assert crates['crate-a']['workspaceMember'] is False
+    assert crates['crate-b']['workspaceMember'] is True
+    assert crates['crate-b']['pathDependencies'] == ['packages/a']
+    assert crates['crate-b']['referencedCrates'] == ['packages/a']
+    assert crates['crate-a']['referenced'] is False
+    assert synthetic['summary']['crates'] == 2
+    assert synthetic['summary']['cratesWorkspaceMembers'] == 1
+    assert synthetic['summary']['cratesReferenced'] == 0
+
+
+def test_a_malformed_crate_manifest_fails_the_check(gate, tmp_path):
+    (tmp_path / 'packages/bad').mkdir(parents=True)
+    (tmp_path / 'packages/bad/Cargo.toml').write_text('not toml [', encoding='utf-8')
+    synthetic = gate.build_report(_synthetic_manifest(), tmp_path, ())
+    assert synthetic['check']['ok'] is False
+    assert any('crate manifest packages/bad/Cargo.toml' in failure
+               for failure in synthetic['check']['failures'])
+
+
+def test_inventory_policy_is_reported(gate, tmp_path):
+    synthetic = gate.build_report(_synthetic_manifest(), tmp_path, ())
+    inventory = synthetic['inventory']
+    assert inventory['path'] == 'output/rust_rewrite/inventory.json'
+    assert inventory['generator'] == 'output/rust_rewrite/measure_inventory.py'
+    assert inventory['present'] is False
+    assert inventory['tracked'] is False
+    assert inventory['refresh'] == 'python3 output/rust_rewrite/measure_inventory.py'
+    assert 'gitignored' in inventory['policy']
+
+
+def test_pending_python_excludes_frontend_js(gate, tmp_path):
+    synthetic_manifest = {'files': [
+        _entry('tests/sse/test_http.py', 'black-box', 3),
+        _entry('tests/sse/test_internal.py', 'white-box', 2),
+        {'path': 'frontend/test/x.test.ts', 'language': 'js', 'owner': 'tests',
+         'testCount': 7, 'regexTestCount': 7, 'kind': 'white-box',
+         'surfaces': [], 'signals': []},
+    ]}
+    synthetic = gate.build_report(synthetic_manifest, tmp_path, ())
+    assert synthetic['pending']['pythonWhiteBox'] == {'files': 1, 'tests': 2}
+    assert synthetic['summary']['pendingPythonFiles'] == 1
+    assert synthetic['summary']['pendingPythonTests'] == 2
+
+
+def test_render_names_the_progress_sections(gate, tmp_path):
+    text = gate.render(gate.build_report(_synthetic_manifest(), tmp_path, ()))
+    assert 'Pending Python-side gate cases' in text
+    assert 'Rust crates' in text
+    assert 'Inventory output/rust_rewrite/inventory.json' in text

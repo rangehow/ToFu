@@ -70,9 +70,37 @@ def test_referenced_parity_tests_exist(generated):
     for case in generated['parityCases']:
         for reference in case['tests']:
             path = ROOT / reference['path']
+            if reference.get('external') and not path.exists():
+                continue
             assert path.is_dir() if reference['path'].endswith('/') else path.is_file(), reference
             for name in reference.get('functions', ()):
                 assert name.split('::')[-1] in path.read_text('utf-8'), (reference['path'], name)
+
+
+def test_an_absent_reference_needs_an_external_declaration(generator, tmp_path):
+    """A private keeper may be absent; a plain missing test still fails generation."""
+    rows = [{'area': 'A', 'behaviour': 'B', 'source': ''}]
+    authored = {'cases': [{'area': 'A', 'behaviour': 'B',
+                           'tests': [{'path': 'tests/private/test_x.py'}]}]}
+    with pytest.raises(generator.GenerationError, match='not a classified test file'):
+        generator.build_parity_cases(tmp_path, rows, authored, set())
+
+    authored['cases'][0]['tests'][0]['external'] = 'private keeper'
+    cases = generator.build_parity_cases(tmp_path, rows, authored, set())
+    assert cases[0]['tests'] == [
+        {'path': 'tests/private/test_x.py', 'external': 'private keeper'}]
+
+    # The marker cannot excuse a file that is present but is not a classified test.
+    (tmp_path / 'tests/private').mkdir(parents=True)
+    (tmp_path / 'tests/private/test_x.py').write_text('', encoding='utf-8')
+    with pytest.raises(generator.GenerationError, match='not a classified test file'):
+        generator.build_parity_cases(tmp_path, rows, authored, set())
+
+
+def test_private_parity_references_are_reported(generated):
+    external = {(item['path'], item['reason']) for item in generated['parityExternal']}
+    assert any(path == 'tests/compute_patrol/test_probe.py' and 'private keeper' in reason
+               for path, reason in external)
 
 
 def test_every_test_file_is_classified_exactly_once(generator, generated):

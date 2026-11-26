@@ -31,6 +31,13 @@ The plan's "**0. Contracts first**" row precedes the rewrite; its gate is the
 set of generator ``--check`` runs in ``make contracts-check``, so this gate
 measures the seven rewrite phases (1-7).
 
+The report also counts the migration's structural inputs from tracked sources:
+every ``packages/*/Cargo.toml`` crate (existence, workspace membership, path
+dependencies, tracked references) and the pending Python-side gate cases
+(white-box Python tests that must be rewritten as Rust tests). It never reads
+``output/rust_rewrite/inventory.json``: that file is a generated, gitignored
+artifact, reported as present/absent but not required for a measurement.
+
 Usage: ``python3 scripts/rust_phase_gate.py`` prints the human tables (``--list``
 is the same); ``--json`` prints the machine-readable report; ``--phase N``
 (repeatable) limits the report; ``--check`` exits 1 and prints why when a
@@ -43,12 +50,22 @@ from dataclasses import dataclass
 import importlib.util
 import json
 from pathlib import Path
+import posixpath
+import re
+import subprocess
 import sys
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 EVIDENCE_DOC = 'docs/RUST_REWRITE_EVIDENCE.md'
 PHASE_SECTION = '### Phased plan'
 CONTRACT = 'tofu.rust-phase-gate/v1'
+PACKAGES = 'packages'
+INVENTORY_PATH = 'output/rust_rewrite/inventory.json'
+INVENTORY_GENERATOR = 'output/rust_rewrite/measure_inventory.py'
+# The product's own name; matching it as a crate reference would count every
+# product mention as a reference to tofu-node's `tofu` binary.
+PRODUCT_NAME = 'tofu'
 
 _spec = importlib.util.spec_from_file_location(
     '_tofu_test_classification', Path(__file__).with_name('gen_test_classification.py'))
@@ -170,6 +187,129 @@ def _surface_totals(entries, surface: str) -> dict:
     return _totals([entry for entry in entries if surface in entry['surfaces']])
 
 
+def _crate_manifests(root: Path) -> list[str]:
+    """Tracked or new, unignored ``packages/*/Cargo.toml`` files."""
+    if not (root / '.git').exists():
+        return sorted(path.relative_to(root).as_posix()
+                      for path in (root / PACKAGES).glob('*/Cargo.toml'))
+    return [path for path in _classification._git_ls_files(root, PACKAGES)
+            if re.fullmatch(rf'{PACKAGES}/[^/]+/Cargo\.toml', path)]
+
+
+def _workspace_members(root: Path) -> set[str]:
+    manifest = root / 'Cargo.toml'
+    if not manifest.is_file():
+        return set()
+    data = tomllib.loads(manifest.read_text('utf-8'))
+    return {member.rstrip('/') for member in data.get('workspace', {}).get('members', ())}
+
+
+def _path_dependencies(data: dict, crate_dir: str) -> list[str]:
+    """Every ``path =`` dependency of one crate, normalised to a repository path."""
+    tables = [data.get(name) or {} for name in
+              ('dependencies', 'dev-dependencies', 'build-dependencies')]
+    tables += [target.get(name) or {} for target in (data.get('target') or {}).values()
+               for name in ('dependencies', 'dev-dependencies', 'build-dependencies')]
+    tables.append((data.get('workspace') or {}).get('dependencies') or {})
+    found = []
+    for table in tables:
+        for spec in table.values():
+            if isinstance(spec, dict) and spec.get('path'):
+                found.append(posixpath.normpath(posixpath.join(crate_dir, spec['path'])))
+    return sorted(set(found))
+
+
+def _crate_tokens(root: Path, data: dict, crate_dir: str) -> list[str]:
+    """Names a tracked file can use to reference this crate."""
+    package = data.get('package') or {}
+    tokens = {crate_dir}
+    name = package.get('name')
+    if name:
+        tokens.add(name)
+        if (root / crate_dir / 'src/lib.rs').is_file():
+            tokens.add(name.replace('-', '_'))
+    library = data.get('lib') or {}
+    if library.get('name'):
+        tokens.add(library['name'])
+    for binary in data.get('bin') or ():
+        if isinstance(binary, dict) and binary.get('name'):
+            tokens.add(binary['name'])
+    tokens.discard(PRODUCT_NAME)
+    return sorted(tokens)
+
+
+def _grep_references(root: Path, crate_dir: str, tokens: list[str]) -> dict:
+    """Tracked files outside the crate that name one of its tokens."""
+    if not (root / '.git').exists():
+        return {'code': [], 'docs': []}
+    arguments = ['git', 'grep', '-l', '-I', '-F']
+    for token in tokens:
+        arguments += ['-e', token]
+    arguments += ['--', '.', f':(exclude){crate_dir}/', ':(exclude)Cargo.lock']
+    completed = subprocess.run(arguments, cwd=root, capture_output=True, text=True,
+                               check=False)
+    if completed.returncode not in (0, 1):
+        raise RuntimeError(completed.stderr.strip()
+                           or f'git grep exited {completed.returncode}')
+    found = {line for line in completed.stdout.splitlines() if line}
+    return {'code': sorted(path for path in found if not path.startswith('docs/')),
+            'docs': sorted(path for path in found if path.startswith('docs/'))}
+
+
+def crate_report(root: Path) -> tuple[list[dict], list[str]]:
+    """Which Rust crates exist, how they depend on each other and who references them."""
+    manifests = _crate_manifests(root)
+    members = _workspace_members(root)
+    parsed: dict[str, dict] = {}
+    errors = []
+    for path in manifests:
+        crate_dir = posixpath.dirname(path)
+        try:
+            parsed[crate_dir] = tomllib.loads((root / path).read_text('utf-8'))
+        except tomllib.TOMLDecodeError as error:
+            errors.append(f'crate manifest {path} is not valid TOML: {error}')
+    rows = []
+    for crate_dir in sorted(parsed):
+        data = parsed[crate_dir]
+        package = data.get('package') or {}
+        dependencies = _path_dependencies(data, crate_dir)
+        references = _grep_references(root, crate_dir, _crate_tokens(root, data, crate_dir))
+        rows.append({
+            'name': package.get('name') or crate_dir.rsplit('/', 1)[-1],
+            'path': crate_dir,
+            'manifest': f'{crate_dir}/Cargo.toml',
+            'workspaceMember': crate_dir in members,
+            'pathDependencies': dependencies,
+            'referencedCrates': [item for item in dependencies if item in parsed],
+            'referenced': bool(references['code']),
+            'codeReferences': references['code'],
+            'docReferences': references['docs'],
+        })
+    return rows, errors
+
+
+def _committed(root: Path, path: str) -> bool:
+    if not (root / '.git').exists():
+        return False
+    completed = subprocess.run(['git', 'ls-files', '--cached', '-z', '--', path],
+                               cwd=root, capture_output=True, check=False)
+    return completed.returncode == 0 and bool(completed.stdout)
+
+
+def inventory_report(root: Path) -> dict:
+    return {
+        'path': INVENTORY_PATH,
+        'generator': INVENTORY_GENERATOR,
+        'tracked': _committed(root, INVENTORY_PATH),
+        'present': (root / INVENTORY_PATH).is_file(),
+        'refresh': f'python3 {INVENTORY_GENERATOR}',
+        'policy': ('generated artifact under the gitignored /output/ workspace; never committed. '
+                   'Whoever changes the inventory tables runs the refresh command from the '
+                   'repository root. This gate measures progress from tracked sources and never '
+                   'reads it.'),
+    }
+
+
 def check_failures(rows) -> list[str]:
     """Why a phase gate cannot be measured today, in phase order."""
     failures = []
@@ -218,10 +358,30 @@ def build_report(manifest, root=ROOT, phases=PHASE_GATES) -> dict:
             'tests': sum(entry['testCount'] for entry in selected),
             'blackBox': _kind_totals(selected, 'black-box'),
             'whiteBox': _kind_totals(selected, 'white-box'),
+            'pythonWhiteBox': _kind_totals(
+                [entry for entry in selected if entry['language'] == 'python'], 'white-box'),
             'bySurface': {surface: _surface_totals(selected, surface) for surface in SURFACES},
             'blackBoxFiles': [entry['path'] for entry in selected if entry['kind'] == 'black-box'],
         })
-    failures = check_failures(rows)
+    crates, crate_errors = crate_report(root)
+    inventory = inventory_report(root)
+    python_white_box = _kind_totals(
+        [entry for entry in entries if entry['language'] == 'python'], 'white-box')
+    failures = check_failures(rows) + crate_errors
+    summary = {
+        'phases': len(rows),
+        'measurablePhases': sum(1 for row in rows
+                                if not row['missing'] and row['blackBox']['files'] > 0),
+        'crates': len(crates),
+        'cratesWorkspaceMembers': sum(1 for crate in crates if crate['workspaceMember']),
+        'cratesReferenced': sum(1 for crate in crates if crate['referenced']),
+        'classifiedFiles': len(manifest['files']),
+        'classifiedTests': sum(entry['testCount'] for entry in manifest['files']),
+        'pendingPythonFiles': python_white_box['files'],
+        'pendingPythonTests': python_white_box['tests'],
+        'parityExternal': len(manifest.get('parityExternal', ())),
+        'inventoryPresent': inventory['present'],
+    }
     return {
         'contract': CONTRACT,
         'authority': {'doc': EVIDENCE_DOC, 'section': PHASE_SECTION},
@@ -235,6 +395,16 @@ def build_report(manifest, root=ROOT, phases=PHASE_GATES) -> dict:
                 'tests': sum(entry['testCount'] for entry in extras),
             },
         },
+        'summary': summary,
+        'pending': {
+            'pythonWhiteBox': python_white_box,
+            'note': ('white-box Python tests across tests/ and the declared package suites are the '
+                     'cases that must be rewritten as Rust tests when their phase owner moves; '
+                     'frontend JS tests stay white-box but do not move'),
+        },
+        'parityExternal': manifest.get('parityExternal', []),
+        'crates': crates,
+        'inventory': inventory,
         'phases': rows,
         'check': {'ok': not failures, 'failures': failures},
     }
@@ -253,6 +423,14 @@ def render(report: dict) -> str:
         (f'Classification (scripts/gen_test_classification.py): {classification["files"]} test files / '
          f'{classification["tests"]} tests; black-box {_counts(classification["blackBox"])}, '
          f'white-box {_counts(classification["whiteBox"])}'),
+        (f'Pending Python-side gate cases: {_counts(report["pending"]["pythonWhiteBox"])} white-box '
+         'tests still to rewrite as Rust (frontend JS excluded)'),
+        (f'Rust crates: {report["summary"]["crates"]} present, '
+         f'{report["summary"]["cratesWorkspaceMembers"]} workspace members, '
+         f'{report["summary"]["cratesReferenced"]} referenced by tracked code'),
+        (f'Inventory {report["inventory"]["path"]}: '
+         f'{"present" if report["inventory"]["present"] else "absent"} '
+         f'({"committed" if report["inventory"]["tracked"] else "not committed"}; generated, not read here)'),
         '',
         'Phase coverage',
         f"{'Phase':<6}{'Plan row':<34}{'Files':>6}{'Tests':>7}{'Black-box':>16}{'White-box':>16}",
@@ -278,6 +456,12 @@ def render(report: dict) -> str:
     missing = [(row['phase'], path) for row in report['phases'] for path in row['missing']]
     lines += ['', f'Missing declared paths: {len(missing)}']
     lines += [f'  phase {phase}: {path}' for phase, path in missing]
+    lines += ['', 'Rust crates (packages/*/Cargo.toml)',
+              f"{'Crate':<28}{'Workspace':>10}{'Referenced':>11}{'Code refs':>10}{'Path deps':>10}"]
+    for crate in report['crates']:
+        lines.append(f"{crate['name']:<28}{'yes' if crate['workspaceMember'] else 'no':>10}"
+                     f"{'yes' if crate['referenced'] else 'no':>11}"
+                     f"{len(crate['codeReferences']):>10}{len(crate['pathDependencies']):>10}")
     return '\n'.join(lines)
 
 
@@ -316,10 +500,10 @@ def main(argv=None) -> int:
     args = _parser().parse_args(argv)
     try:
         manifest = build_manifest(ROOT)
-    except GenerationError as error:
+        report = build_report(manifest, ROOT, selected_phases(args.phase))
+    except (GenerationError, RuntimeError) as error:
         print(f'rust_phase_gate: {error}', file=sys.stderr)
         return 2
-    report = build_report(manifest, ROOT, selected_phases(args.phase))
     if args.json:
         print(json.dumps(report, indent=2))
     else:

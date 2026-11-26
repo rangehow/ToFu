@@ -132,8 +132,12 @@ COORDINATOR_TOOLS = [
 from lib.conversations.coordinator_reports import CONTRACT as _REPORT_CONTRACT
 _report = _REPORT_CONTRACT['$defs']['reportRequest']
 COORDINATOR_TOOLS.append(_tool('report_to_user',
-    'Proactively send a concise message to the human in this Coordinator conversation. '
-    'Persists an assistant message and an unread sidebar reminder, including while the user is elsewhere. '
+    'Proactively post a report for the human in this Coordinator conversation (Tofu). '
+    'It persists an assistant message and an unread sidebar reminder here and never sends to the owner\'s '
+    'messaging platforms (微信, QQ, 企业微信, 大象) by itself. '
+    'A project report is also relayed once to the owner\'s Global Router as a notice, and that Router alone '
+    'decides whether and where to tell the owner, so put the owner-facing outcome, evidence and next action '
+    'in title/message. '
     'Use kind=delivery for verified delivery and kind=progress for a meaningful milestone; do not report routine '
     'status changes (keep the task board current with update_task_progress instead). Never ask in a report: ask '
     'the human with ask_human (blocking=false keeps you working, blocking=true only when nothing can continue). '

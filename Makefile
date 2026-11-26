@@ -316,7 +316,7 @@ healthcheck: ## Run project health diagnostics
 
 # ── CI Pipeline ────────────────────────────────────────────────
 
-ci: lint architecture-check contracts-check monorepo-check typing-check test-unit test-api suite-health healthcheck ## Full CI pipeline
+ci: lint architecture-check contracts-check monorepo-check typing-check rust-gate test-unit test-api suite-health healthcheck ## Full CI pipeline
 	@echo ""
 	@echo "  ✅ CI pipeline passed"
 	@echo ""

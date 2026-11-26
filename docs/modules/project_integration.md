@@ -732,6 +732,32 @@ whole-checkout capture holds every writer's dirty file).
 Specifications: `tests/project_mod/test_stale_residue.py` and the superseded, cancelled-delivery,
 disjoint and still-refused cases in `tests/project_mod/test_delivery_integrity.py`.
 
+**The receipt read does not require a Sidecar attachment.** Problem (2026-11-26): a standalone
+tool process holds no Sidecar token or port, so `get_storage_client()` fences its read
+(`Storage sidecar is unavailable`) even while the configured authority is healthy and its
+committed rows are readable; `scripts/drop_stale_residue.py` then refused a cancelled delivery's
+own residue exactly when an operator needed it to dispose, and the held deliveries could not
+land. Decision: `delivery.disposable_checkpoints_or_persisted` asks the live store first; only a
+transient storage classification (`database_unavailable`, `database_timeout`, `database_busy`)
+falls back to `lib/storage_authority_sql/offline_integration.readonly_status`, which reads the
+same `integration.status` SQL/documents from the proven active SQLite authority through the
+existing `query_only` diagnostic boundary (`offline.resolve_readonly_sqlite_authority`; WAL
+answers a committed snapshot). The receipt filter and the blob/own-delta proof are unchanged and
+nothing is written. An authority the reader cannot prove — another backend, an ambiguous
+fastpath shadow, no database — raises instead of guessing, and the landing records that as a
+recoverable wait (`task_delta_entangled: abandoned-delivery evidence unavailable`, `retry=None`)
+that re-plans on the next pass; the tool disposes nothing and says to retry. Silence is never a
+conflict hold and never a negative proof. A native TofuDB deployment has no SQLite file to read;
+its live client remains the only evidence source. Alternatives rejected: treating an unreadable
+evidence source as a negative proof (it may dispose live work); recording the old
+`conflict_inputs_changed` fingerprint for an evidence outage (unchanged bytes then keep the hold
+after the store returns); starting a Sidecar from the tool (another process holds the project
+lease, and a proof read must not spawn an authority); a second receipt store (the durable row is
+already the authority). Specifications: `tests/project_mod/test_stale_residue_persisted.py`,
+`tests/project_mod/test_drop_stale_residue.py`,
+`tests/storage_authority_sql/test_offline_integration.py`, and the persisted-fallback and
+recoverable-wait cases in `tests/project_mod/test_delivery_integrity.py`.
+
 **Borrowed dirty inputs.** Problem: Worker input snapshots borrow other writers' uncommitted
 edits (340-370 paths on 2026-11-07); a delta built on them cannot be committed alone, which
 is what entangled deliveries. Decision: since 2026-11-12 a repository that commits its

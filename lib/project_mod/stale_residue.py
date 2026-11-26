@@ -17,9 +17,10 @@ clock, a size, an age or a count, and nothing here is a switch. A path no proof
 disposes stays refused: without positive evidence the concurrent-work
 protection is unchanged, which is the property this module exists to keep.
 
-Entry points: ``prove`` (the adjudicator ``checkout_landing.plan`` accepts) and
+Entry points: ``prove`` (the adjudicator ``checkout_landing.plan`` accepts),
 ``discard`` (the explicit, audited disposal behind
-``scripts/drop_stale_residue.py``). Contract:
+``scripts/drop_stale_residue.py``) and ``EvidenceUnavailable`` (no proof source
+could be read, so a landing waits instead of holding or disposing). Contract:
 docs/modules/project_integration.md, "Stale residue never blocks a landing".
 """
 from __future__ import annotations
@@ -34,6 +35,16 @@ from lib.project_mod.checkout_landing import git
 
 SUPERSEDED = 'superseded'
 DISCARDED_DELIVERY = 'discarded_delivery'
+
+
+class EvidenceUnavailable(RuntimeError):
+    """No proof source could be read, so no path may be disposed or refused on it.
+
+    Raised by the evidence readers (``delivery.disposable_checkpoints_or_
+    persisted``) when neither the live delivery store nor its persisted rows
+    answer. A landing records this as a recoverable wait, never as a conflict
+    hold: an unreadable store is not evidence about the bytes.
+    """
 
 _REGULAR_MODES = frozenset({'100644', '100755'})
 

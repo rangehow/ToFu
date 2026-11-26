@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BotAccountView, ChannelThreadPage, OutboxPage } from '../../api/channels.generated';
+import zh from '../../i18n/locales/zh.json';
 
 const runtime = vi.hoisted(() => ({ Api: undefined as unknown }));
 const { WECHAT_HINT } = vi.hoisted(() => ({
@@ -100,6 +101,15 @@ describe('bot platform settings panels', () => {
   });
   afterEach(() => {
     for (const channel of ['wecom', 'qq', 'wechat'] as const) destroyBotTab(channel);
+  });
+
+  it('ships a WeChat hint that names the reply-only limit and the WeCom alternative', () => {
+    const copy = zh['settings.bots.wechat.replyOnlyHint'];
+    expect(copy).toContain('不能先开口');
+    expect(copy).toContain('只能回复');
+    expect(copy).toContain('主动发送会失败');
+    expect(copy).toContain('不需要重新扫码');
+    expect(copy).toContain('企业微信');
   });
 
   it('renders status, bot, owner, credential hint, setup steps, chats and only its own outbox', async () => {

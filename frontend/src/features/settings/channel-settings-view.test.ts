@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi } from 'vitest';
 import type { OutboxItemView } from '../../api/channels.generated';
+import zh from '../../i18n/locales/zh.json';
 
 const { RECOVERY } = vi.hoisted(() => ({
   RECOVERY: 'Send ClawBot any message in WeChat, then ask Tofu to send again — no QR re-scan is needed.',
@@ -34,6 +35,13 @@ function item(overrides: Partial<OutboxItemView> = {}): OutboxItemView {
 }
 
 describe('channel outbox failure text', () => {
+  it('ships recovery copy that tells the owner how to restore the chat without a re-scan', () => {
+    const copy = zh['settings.channels.outbox.contextExpired'];
+    expect(copy).toContain('给 ClawBot 发任意一条消息');
+    expect(copy).toContain('重新发送');
+    expect(copy).toContain('不需要重新扫码');
+  });
+
   it('translates a stale 微信 reply context into the recovery action and keeps the provider reason', () => {
     const card = outboxCard([item()], copy, view, decide);
     expect(card.querySelector('.channel-outbox-error')?.textContent)

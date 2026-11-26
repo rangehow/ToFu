@@ -64,12 +64,13 @@ _ROUTED_SETTING_KEYS = ('searchMode', 'fetchEnabled', 'codeExecEnabled', 'browse
                         'memoryEnabled', 'imageGenEnabled', 'autoApply', 'autoTranslate')
 _FORWARDED_FIELDS = frozenset({'conversationId', 'turnId', 'steerId', 'instructionId',
                               'questionId', 'question', 'excerpt'})
-# The Router's own documented note form for an owner answer (lib/router/relay.py
-# tells it to write `note="Answers question <hg_id>"`). Recognizing it is what
-# makes the existing prompt produce a visible answer attribution.
-_ANSWERED_QUESTION = re.compile(
-    r'^\s*(?:answers?|answered)\s+(?:to\s+)?(?:the\s+)?question\s+([A-Za-z0-9][\w.:-]*)',
-    re.IGNORECASE)
+# A question id in the Router's own note. The documented form is
+# `note="Answers question <hg_id>"` (lib/router/relay.py), but production also
+# wrote "Owner's answer to question <hg_id> (...)" (2026-11-26) and models vary
+# their phrasing. The id is the stable fact; a candidate labels a forward only
+# after the durable owner-question index resolves it (see
+# _note_question_attribution).
+_QUESTION_ID_IN_NOTE = re.compile(r'(?<![0-9A-Za-z_])(hg_[0-9a-f]{6,64})(?![0-9A-Za-z_])')
 _FORWARDED_IMAGE_FIELDS = ('name', 'mediaType', 'mimeType', 'caption', 'sizeKB',
                            'pdfPage', 'pdfTotal', 'pdfName', 'pdfImageSource',
                            'sourceTool', 'toolCallId', 'attachmentId')
@@ -266,12 +267,11 @@ def _evidence_text(router_id: str, forwarded: dict, note: str | None, trigger: d
     return '\n'.join(lines)
 
 
-def _answered_question_in_note(note: str | None) -> str | None:
-    """The one question id a Router note names as this message's answer, or None."""
+def _answered_questions_in_note(note: str | None) -> list[str]:
+    """Question ids a Router note names, in stable order (candidates, not authority)."""
     if not isinstance(note, str):
-        return None
-    ids = {match.group(1) for match in _ANSWERED_QUESTION.finditer(note)}
-    return ids.pop() if len(ids) == 1 else None
+        return []
+    return sorted({match.group(1) for match in _QUESTION_ID_IN_NOTE.finditer(note)})
 
 
 def _question_restatement(record: Mapping) -> str:
@@ -303,6 +303,24 @@ def _question_attribution(owner: int, project: str, router_id: str, target_id: s
         logger.warning('[Router] forward note names unknown question %s; attribution omitted', question_id)
         return None
     return {'questionId': question_id, 'question': question}
+
+
+def _note_question_attribution(owner: int, project: str, router_id: str, target_id: str,
+                               note: str | None) -> dict | None:
+    """The one recorded owner question a free-text Router note names, or None.
+
+    The note is model-authored, so naming an id is only a candidate: each id is
+    resolved against the durable owner-question index for this router and target.
+    Exactly one resolved question labels the forward; none or several leave it
+    unlabelled rather than guess.
+    """
+    resolved = []
+    for question_id in _answered_questions_in_note(note):
+        attribution = _question_attribution(owner, project, router_id, target_id, question_id,
+                                            required=False)
+        if attribution:
+            resolved.append(attribution)
+    return resolved[0] if len(resolved) == 1 else None
 
 
 def _forwarded_image(image: Mapping) -> dict | None:
@@ -452,14 +470,17 @@ def deliver_forward(owner: int, project: str, text: str, forwarded: dict, *, com
     target, created = _ensure_project_router(owner, project, config)
     if instruction_id is None:
         # Visible attribution, not authority: name and restate the owner question this
-        # message answers (the explicit argument first, then the documented note form).
-        question_id = answers_question_id or _answered_question_in_note(note)
-        if question_id:
+        # message answers (the explicit argument first, then any recorded question
+        # the Router's free-text note names, whatever its phrasing).
+        if answers_question_id is not None:
             attribution = _question_attribution(
-                owner, project, router_id, target['conversationId'], question_id,
-                required=answers_question_id is not None)
-            if attribution:
-                forwarded = {**forwarded, **attribution}
+                owner, project, router_id, target['conversationId'], answers_question_id,
+                required=True)
+        else:
+            attribution = _note_question_attribution(
+                owner, project, router_id, target['conversationId'], note)
+        if attribution:
+            forwarded = {**forwarded, **attribution}
     if command_id is None:
         # R2 identity: (router, source Turn or excerpt or instruction trigger, project).
         # forwardedFrom carries conversationId and (optionally) instructionId,

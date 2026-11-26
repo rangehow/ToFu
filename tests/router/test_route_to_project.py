@@ -265,7 +265,7 @@ def test_note_is_nonhuman_context_of_the_same_request_never_the_owner_text(r, fo
 
 QUESTION_ID = 'hg_9c30b4894d4c'
 QUESTION = '是否给百炼 Token Plan 一个只读 RAM AccessKey？'
-PROJECT_QUESTION_ID = 'hg_project_question'
+PROJECT_QUESTION_ID = 'hg_0123456789ab'
 
 
 @pytest.fixture
@@ -313,6 +313,33 @@ def test_the_documented_answer_note_attaches_the_same_attribution(r, questions):
     forwarded = call['message']['origin']['forwardedFrom']
     assert forwarded['questionId'] == QUESTION_ID and forwarded['question'] == QUESTION
     assert 'Router note (reference only, not a task):' in call['message']['content']
+
+
+def test_a_note_names_the_recorded_question_in_any_phrasing(r, questions):
+    """2026-11-26 production: "Owner's answer to question hg_…", with no explicit argument."""
+    r.route(project_path=r.project, source_turn_id='human-1',
+            note=f"Owner's answer to question {QUESTION_ID} (百炼 Token Plan 只读 RAM AccessKey): "
+                 'the owner says to use the API key already entered in login.')
+    [call] = r.calls
+    forwarded = call['message']['origin']['forwardedFrom']
+    assert forwarded['questionId'] == QUESTION_ID and forwarded['question'] == QUESTION
+    assert call['message']['originalContent'] == TEXT
+    assert QUESTION_ID in call['message']['content'] and QUESTION in call['message']['content']
+
+
+def test_a_note_naming_two_recorded_questions_attributes_neither(r, questions):
+    r.route(project_path=r.project, source_turn_id='human-1',
+            note=f'Answers question {QUESTION_ID}; also see {PROJECT_QUESTION_ID}.')
+    [call] = r.calls
+    assert 'questionId' not in call['message']['origin']['forwardedFrom']
+    assert 'forwarded from Global Router conversation router' in call['message']['content']
+
+
+def test_a_note_resolves_one_recorded_question_among_unknown_ids(r, questions):
+    r.route(project_path=r.project, source_turn_id='human-1',
+            note=f'Answers question {QUESTION_ID}; hg_ffffffffffff is unrelated.')
+    [call] = r.calls
+    assert call['message']['origin']['forwardedFrom']['questionId'] == QUESTION_ID
 
 
 def test_an_unknown_or_foreign_question_never_labels_the_forward(r, questions):

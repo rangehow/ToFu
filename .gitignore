@@ -155,6 +155,8 @@ __pycache__/
 !/benchmarks/tool_result_projection.py
 !/benchmarks/search_relevance.py
 !/benchmarks/search_html_reference.py
+# Retained local-reranker holdout: frozen manifest, harness and decision evidence.
+!/benchmarks/reranker_holdout/
 !/benchmarks/desktop_runtime.py
 !/benchmarks/conversation_concurrency.py
 !/benchmarks/conversation_concurrency_contract.json

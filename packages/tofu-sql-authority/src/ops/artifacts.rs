@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{register as add, OperationSpec, Registry};
 use crate::codec;
-use crate::error::{fail, OpResult, StorageError};
+use crate::error::{fail, internal, OpResult, StorageError};
 use crate::params;
 use crate::payload::{char_len, integer, required_text, Payload};
 use crate::session::{Row, Session, SqlValue};
@@ -123,6 +123,90 @@ fn random_cursor_key() -> String {
     hex::encode(bytes)
 }
 
+fn tool_result_usage(session: &Session<'_>, predicate: &str, values: &[SqlValue]) -> OpResult<(i64, i64)> {
+    let row = session.fetch_one(
+        &format!("SELECT COUNT(*) AS n, COALESCE(SUM(size_bytes),0) AS bytes FROM tool_result_artifacts {predicate}"),
+        values,
+    )?;
+    let Some(row) = row else { return internal("aggregate returned no row") };
+    Ok((row.int("n")?, row.int("bytes")?))
+}
+
+/// `_evict_earliest_expiring`: drop the rows a TTL sweep would remove first.
+fn evict_earliest_expiring(
+    session: &Session<'_>,
+    predicate: &str,
+    values: &[SqlValue],
+    rows_needed: i64,
+    bytes_needed: i64,
+) -> OpResult<bool> {
+    let mut ordered = values.to_vec();
+    ordered.push(limit("globalRows").into());
+    let candidates = session.fetch_all(
+        &format!(
+            "SELECT user_id, content_sha256, size_bytes FROM tool_result_artifacts {predicate} ORDER BY expires_at_ms ASC, content_sha256 ASC LIMIT ?"
+        ),
+        &ordered,
+    )?;
+    let mut freed_rows = 0i64;
+    let mut freed_bytes = 0i64;
+    let mut victims: Vec<(SqlValue, SqlValue)> = Vec::new();
+    for row in &candidates {
+        if freed_rows >= rows_needed && freed_bytes >= bytes_needed {
+            break;
+        }
+        victims.push((row.get("user_id").clone(), row.get("content_sha256").clone()));
+        freed_rows += 1;
+        freed_bytes += row.int("size_bytes")?;
+    }
+    let progressed = !victims.is_empty();
+    for (owner, digest) in victims {
+        session.execute(
+            "DELETE FROM tool_result_artifacts WHERE user_id = ? AND content_sha256 = ?",
+            &params![owner, digest],
+        )?;
+    }
+    Ok(progressed)
+}
+
+/// `_admit_tool_result`: reclaim capacity instead of refusing the observation.
+fn admit(session: &Session<'_>, user_id: i64, incoming: i64, now: i64) -> OpResult<()> {
+    let (owner_bytes, global_bytes) = retention_limits();
+    let caps: [(&str, Vec<SqlValue>, i64, i64); 2] = [
+        ("WHERE user_id=?", vec![user_id.into()], owner_bytes, limit("ownerRows")),
+        ("", vec![], global_bytes, limit("globalRows")),
+    ];
+    for (_predicate, _values, byte_cap, _row_cap) in &caps {
+        if incoming > *byte_cap {
+            return fail("storage_payload_too_large", "Tool result persistence quota exceeded");
+        }
+    }
+    loop {
+        let mut deficits: Vec<(&str, &Vec<SqlValue>, i64, i64)> = Vec::new();
+        for (predicate, values, byte_cap, row_cap) in &caps {
+            let (rows, used) = tool_result_usage(session, *predicate, values)?;
+            let rows_needed = (rows - row_cap + 1).max(0);
+            let bytes_needed = (used + incoming - byte_cap).max(0);
+            if rows_needed > 0 || bytes_needed > 0 {
+                deficits.push((*predicate, values, rows_needed, bytes_needed));
+            }
+        }
+        if deficits.is_empty() {
+            return Ok(());
+        }
+        if prune(session, now, limit("globalRows"))?["deleted"].as_i64().unwrap_or(0) > 0 {
+            continue;
+        }
+        let mut progressed = false;
+        for (predicate, values, rows_needed, bytes_needed) in deficits {
+            progressed |= evict_earliest_expiring(session, predicate, values, rows_needed, bytes_needed)?;
+        }
+        if !progressed {
+            return fail("storage_payload_too_large", "Tool result persistence quota exceeded");
+        }
+    }
+}
+
 /// `_tool_result_artifact_put`.
 fn tool_result_artifact_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
@@ -163,23 +247,7 @@ fn tool_result_artifact_put(session: &Session<'_>, payload: &Payload) -> OpResul
         }
     }
     if existing.is_none() {
-        let (owner_bytes, global_bytes) = retention_limits();
-        let caps: [(&str, Vec<SqlValue>, i64, i64); 2] = [
-            ("WHERE user_id=?", vec![user_id.into()], owner_bytes, limit("ownerRows")),
-            ("", vec![], global_bytes, limit("globalRows")),
-        ];
-        for (predicate, values, byte_cap, row_cap) in caps {
-            let usage = session.fetch_one(
-                &format!(
-                    "SELECT COUNT(*) AS n, COALESCE(SUM(size_bytes),0) AS bytes FROM tool_result_artifacts {predicate}"
-                ),
-                &values,
-            )?;
-            let Some(usage) = usage else { return crate::error::internal("aggregate returned no row") };
-            if usage.int("n")? >= row_cap || usage.int("bytes")? + size > byte_cap {
-                return fail("storage_payload_too_large", "Tool result persistence quota exceeded");
-            }
-        }
+        admit(session, user_id, size, created)?;
     }
     session.execute(
         "INSERT INTO tool_result_artifacts(\

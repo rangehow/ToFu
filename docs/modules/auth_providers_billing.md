@@ -120,6 +120,16 @@ candidate; the copying entry point retains its detached result and sorted unique
 cleanup references. Alternatives rejected: duplicated cascade implementations
 or one generic transaction wrapper that changes HTTP conflicts and OAuth retries.
 
+`ModelRoutingRepository.mutate` commits only when the mutation changed the
+aggregate: a candidate equal to the stored document returns the current
+revision without a `model_routing.commit`. The revision is the change stamp
+that every concurrent writer CASes against and that settings/dispatch read as
+"model routing changed", so a write carrying no content makes other owners
+lose their CAS (and rebuild live slots) for nothing. Mutations may edit the
+working document in place and return `None`; equality decides. Periodicity
+never justifies a commit — a catalog or health pass that finds nothing new
+writes nothing.
+
 The same domain owner selects unreferenced secret cleanup candidates from the
 committed aggregate. Provider deletion, bundle replacement and credential rotation
 retain any reference still used by another credential. HTTP cleanup must explicitly
@@ -445,15 +455,23 @@ The reason vocabulary is the contract's: `not_connected`, `unauthorized` /
 rendered as `0%` and never borrows the local record when the vendor did not
 answer.
 
-Alibaba Model Studio is the measured `account_credential_required` case: the
-console percentage comes from `GET /tokenplan/subscription/stats` (and
-`/seat-detail`) on `modelstudio.cn-beijing.aliyuncs.com`, which answers only to
-an Aliyun AccessKey signature or a console session. A Token Plan key
-(`sk-sp-…`) authenticates inference only — every path under
-`/compatible-mode/v1/` is the chat handler, and `/v1/usage` answers 404. OpenCode
-Go is the readable counterpart (`GET /inference/go/v1/usage` with the plan
-key). The probe log, the per-provider audit and the minimal AccessKey plan are
-in `docs/evidence/subscription-quota-20261125/`.
+Alibaba Model Studio is the measured `account_credential_required` case. The
+personal Token Plan percentage is the console action
+`zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage`, which the official
+`bl usage token-plan` command calls through the
+`bailian-cs.console.aliyun.com` gateway; both the command and the gateway
+require a console access token (or an Aliyun AccessKey exchange). The team
+OpenAPI `GET /tokenplan/subscription/stats` and `/seat-detail` on
+`modelstudio.cn-beijing.aliyuncs.com` require a Date header and an ACS-signed
+AccessKey. A Token Plan key (`sk-sp-…`) authenticates inference only:
+`GET /compatible-mode/v1/models` answers 200 and a chat request answers 429
+with the plan's exhaustion/reset instant, but the console gateway rejects the
+key with `BailianGateway.Login.NotLogined`, the OpenAPI gateway with
+`InvalidAccessKeyId.NotFound`, and every non-chat path on the token-plan host
+is 404 or the chat handler's 400. OpenCode Go is the readable counterpart
+(`GET /inference/go/v1/usage` with the plan key). The probe log, the
+per-provider audit and the minimal account-credential plan are in
+`docs/evidence/subscription-quota-20261125/`.
 
 Verify with `tests/providers/test_plan_quota.py`,
 `tests/providers/test_opencode_go_usage.py`,

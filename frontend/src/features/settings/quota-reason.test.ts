@@ -7,6 +7,10 @@ describe('quotaReasonCopy', () => {
       .toBe('quotaReasonAccountCredential');
   });
 
+  it('names the vendor CLI as the only quota surface', () => {
+    expect(quotaReasonCopy('cli_usage_only')).toBe('quotaReasonCliUsageOnly');
+  });
+
   it('separates absence, refusal, transport and no-reader states', () => {
     expect(quotaReasonCopy('not_connected')).toBe('quotaReasonNotConnected');
     expect(quotaReasonCopy('usage_not_integrated'))

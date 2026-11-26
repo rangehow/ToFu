@@ -68,10 +68,12 @@ const LEAD_DESK_H = 32;
  * tall and a lead's TAG_LEAD_PILL; lines of tags step by a lead's pill and a hair; neighbours on a line keep
  * TAG_GAP CSS pixels apart. */
 export const TAG_FONT = 8.5;
-export const TAG_MIN_PX = 10;
+export const TAG_MIN_PX = 11;
 export const TAG_PILL = 12;
 export const TAG_LEAD_PILL = 14;
 export const TAG_GAP = 4;
+/** Clearance from the right wall to the left edge of the clock and its shadow. */
+export const ROOM_CLOCK = { fromRight: 26, fromTop: 18, radius: 9 } as const;
 /** Scene units per tag text unit at `pixel` scene units per CSS pixel. */
 export const tagUnit = (pixel: number) => Math.max(TAG_FONT, TAG_MIN_PX * pixel) / TAG_FONT;
 /** The step between two lines of tags. */
@@ -286,7 +288,7 @@ function buildZone(key: string, x: number, y: number, row: number, shape: ZoneSh
     desk: leadDesk, screen: { x: leadX + 14, y: leadDesk.y + 2, w: 20, h: 10 },
   };
   return {
-    key, x, y, w, h, row, banner: { x: x + ZONE_PAD, y: y + 12 }, lead, pods,
+    key, x, y, w, h, row, banner: { x: x + ZONE_PAD, y: y + ROOM_CLOCK.fromTop + 2 }, lead, pods,
     seats: pods.flatMap(podSeats), routine: { x: x + w - ZONE_PAD, y: y + 16 },
   };
 }

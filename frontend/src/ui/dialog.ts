@@ -25,8 +25,8 @@ export interface DialogOptions {
   title: string;
   body: Node | string; // string is inserted as text, never as HTML
 
-  /** Project workbench chrome; default dialogs remain unchanged. */
-  appearance?: 'default' | 'project';
+  /** Opt-in chrome for the project workbench or long-form reading. */
+  appearance?: 'default' | 'project' | 'reading';
   actions?: DialogAction[]; // empty/omitted → single "OK"-less informational modal
   onClose?: (actionId: string | null) => void;
 }
@@ -44,6 +44,18 @@ export function createDialog(options: DialogOptions): DialogHandle {
   el.className = 'ui-dialog';
 
   if (options.appearance === 'project') el.classList.add('ui-dialog--project');
+  const reading = options.appearance === 'reading';
+  const readingPane = reading ? document.createElement('section') : null;
+  if (readingPane) {
+    el.classList.add('ui-dialog--reading');
+    readingPane.className = 'ui-dialog__reading-pane';
+    // The heading scrolls with the document, not the actions. Keyboard users
+    // can focus this named pane and read without tabbing through the report.
+    readingPane.setAttribute('aria-label', options.title);
+    readingPane.tabIndex = 0;
+    el.appendChild(readingPane);
+  }
+  const content = readingPane ?? el;
 
   const header = document.createElement('div');
   header.className = 'ui-dialog__header';
@@ -52,7 +64,7 @@ export function createDialog(options: DialogOptions): DialogHandle {
   title.textContent = options.title;
   el.setAttribute('aria-label', options.title);
   header.appendChild(title);
-  el.appendChild(header);
+  content.appendChild(header);
 
   const body = document.createElement('div');
   body.className = 'ui-dialog__body';
@@ -61,7 +73,7 @@ export function createDialog(options: DialogOptions): DialogHandle {
   } else {
     body.appendChild(options.body);
   }
-  el.appendChild(body);
+  content.appendChild(body);
 
   let resolveOpen: ((result: string | null) => void) | null = null;
   let settled = true;
@@ -84,6 +96,7 @@ export function createDialog(options: DialogOptions): DialogHandle {
       footer.appendChild(createButton({
         label: action.label,
         variant: action.variant ?? 'secondary',
+        wrap: reading,
         onClick: () => {
           settle(action.id);
           el.close(action.id);

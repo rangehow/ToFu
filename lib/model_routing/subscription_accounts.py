@@ -8,8 +8,12 @@ subscription's connection method:
 * ``api_key`` accounts name the routing credential that carries the plan key
   (``credential_id``); the credential owns the encrypted secret, so the row's
   ``secret_reference`` is empty.
+* ``local_cli`` accounts record a verified vendor-CLI profile: the vendor's
+  own keyring owns the credential, so both ``secret_reference`` and
+  ``credential_id`` are empty and ``expires_at`` is the last successful
+  possession proof (not a bearer expiry).
 
-Both kinds share alias, default selection and the owner/tenant-scoped
+Every kind shares alias, default selection and the owner/tenant-scoped
 ``subscription_accounts`` inventory, so Settings and the account API expose one
 vocabulary for every subscription.
 """
@@ -23,7 +27,7 @@ SECRET_PREFIX = 'oauth_'
 PROVIDER_PATTERN = r'[a-z0-9][a-z0-9_.-]{0,63}'
 _FIELDS = frozenset({'provider', 'account_id', 'subject_fingerprint', 'secret_reference',
                      'alias', 'is_default', 'expires_at', 'method', 'credential_id'})
-_METHODS = frozenset({'browser', 'device', 'api_key'})
+_METHODS = frozenset({'browser', 'device', 'api_key', 'local_cli'})
 _ACCOUNT_RE = re.compile(r'oa_[0-9a-f]{32}')
 _SUBJECT_RE = re.compile(r'[0-9a-f]{64}')
 _SECRET_RE = re.compile(r'oauth_[0-9a-f]{32}')
@@ -66,6 +70,10 @@ def normalize_accounts(rows):
             # A plan-key account is the routing credential; its secret lives
             # there and must not be duplicated on the private row.
             if reference or not credential:
+                raise invalid()
+        elif method == 'local_cli':
+            # The vendor CLI owns the secret; Tofu must never stage a copy.
+            if reference or credential:
                 raise invalid()
         elif reference and not _SECRET_RE.fullmatch(reference):
             raise invalid()

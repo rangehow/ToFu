@@ -7053,5 +7053,15 @@
   "settings.oauthQuotaReasonOther": "Не удалось прочитать квоту ({reason})",
   "settings.oauthQuotaReasonTimeout": "Чтение квоты превысило время ожидания до ответа провайдера",
   "settings.oauthQuotaReasonReadFailed": "Сервис квот не смог прочитать показатели провайдера",
-  "stream.phase.waitingQuotaResetAction": "⏳ {model} достигла лимита использования у провайдера — ожидание сброса квоты в {until} (прошло {elapsed} с). Чтобы продолжить раньше, пополните баланс или обновите тариф; задача продолжит ждать и автоматически возобновится при сбросе."
+  "stream.phase.waitingQuotaResetAction": "⏳ {model} достигла лимита использования у провайдера — ожидание сброса квоты в {until} (прошло {elapsed} с). Чтобы продолжить раньше, пополните баланс или обновите тариф; задача продолжит ждать и автоматически возобновится при сбросе.",
+  "settings.oauthAntigravityAccountDesc": "Подключает Google Antigravity CLI, выполнившую вход на этом хосте. Учётные данные хранят Google и CLI; Tofu записывает только проверенную привязку локальной учётной записи.",
+  "settings.oauthAntigravityAccountReady": "Локальный аккаунт Google · проверен · доступно моделей: {count}",
+  "settings.oauthAntigravityAccountUnconnected": "Аккаунт Google не подключён",
+  "settings.oauthAntigravityConnect": "Подключить аккаунт Google",
+  "settings.oauthAntigravityDisconnect": "Отключить",
+  "settings.oauthAntigravityDisconnecting": "Отключение…",
+  "settings.oauthAntigravityPromptAccountHint": "Привязка аккаунта и сведения о квоте управляются в разделе «Вход по подписке → Antigravity»; эта карточка отправляет только один запрос.",
+  "settings.oauthAntigravityQuotaCliOnly": "Квота: Antigravity показывает её только на панели /usage официального CLI; Tofu не читает и не оценивает её.",
+  "settings.subscriptionAccountMethodCli": "Локальный CLI",
+  "settings.oauthQuotaReasonCliUsageOnly": "Antigravity показывает квоту только на панели /usage официального CLI"
 }

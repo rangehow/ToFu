@@ -105,6 +105,9 @@ _PENDING_HELP = (
     'say what it waits for with exactly one typed blocker: ' + '; '.join(
         kind + ' (' + hint + ')' for kind, hint in _BLOCKER_PAYLOAD_HINTS.items())
     + '. A free-text note (reason) is supplemental prose and never states the wait by itself')
+# A dependency wait ends when the named assignment leaves these live phases; the
+# board's own evidence read uses the work-evidence spellings.
+_DEAD_DEPENDENCY_PHASES = frozenset({'awaiting_review', 'awaiting_delivery', 'delivered', 'held', 'ended'})
 # An action made only of these words names no action: nothing a Worker can start now.
 _NON_ACTION_WORDS = frozenset(
     'a an and as before continue follow handle it keep later monitor more need needs on ongoing proceed '
@@ -168,7 +171,9 @@ def check_blockers(tasks, previous, assignment_problem, *, require_pending=True)
     flags it idle instead of refusing the board that still shows it. Every row
     this write introduces or changes must validate a blocker it carries; a
     pending row's ``active_dispatch`` must name an assignment ``assignment_problem``
-    finds running (it returns why it is not, or None).
+    finds running (it returns why it is not, or None). A ``blocked_by_dependency``
+    row passes the same check with its pinned grant revision, so a fictional,
+    foreign, re-granted or already settled assignment cannot be a wait.
 
     ``require_pending`` asks a new or changed pending row for a blocker. The
     checklist projection cannot name one (todo_write has no blocker field), so a
@@ -194,6 +199,12 @@ def check_blockers(tasks, previous, assignment_problem, *, require_pending=True)
             if why:
                 raise ValueError(f"task {task['title']!r}: active_dispatch assignment "
                                  f"{blocker['assignmentId']!r} {why}")
+        elif blocker['kind'] == 'blocked_by_dependency':
+            why = assignment_problem(blocker['assignmentId'], revision=blocker['revision'])
+            if why:
+                raise ValueError(f"task {task['title']!r}: blocked_by_dependency assignment "
+                                 f"{blocker['assignmentId']!r} {why}; its wait is over — advance "
+                                 'the task or name what still blocks it')
 
 
 def _generic_action(action):
@@ -212,14 +223,17 @@ def task_is_limit(task):
     return blocker.get('kind') == 'needs_external_resource' and blocker.get('unavailable') is True
 
 
-def task_is_idle(task, running_assignment_ids=()):
+def task_is_idle(task, running_assignment_ids=(), dependency_phases=None):
     """Whether a pending row is parked: nothing acts on it and nothing concrete would start.
 
-    It names no active dispatch, no dependency and no next action a Worker
-    could start now (an absent or generic one). A typed external resource or
-    owner question is a specific, checkable wait and is never idle; an
-    unavailable resource is a terminal limit, also never idle. Only the
-    projection reads this; rows and statuses are never changed for it.
+    It names no active dispatch, no live dependency and no next action a Worker
+    could start now (an absent or generic one). A dependency whose assignment
+    already settled is not a live wait: ``dependency_phases`` is the evidence
+    read's ``assignmentId -> phase`` map, and a missing entry (unread evidence)
+    never flags a row. A typed external resource or owner question is a
+    specific, checkable wait and is never idle; an unavailable resource is a
+    terminal limit, also never idle. Only the projection reads this; rows and
+    statuses are never changed for it.
     """
     if task.get('status') != 'pending':
         return False
@@ -229,15 +243,17 @@ def task_is_idle(task, running_assignment_ids=()):
     kind = blocker.get('kind')
     if kind == 'active_dispatch':
         return blocker.get('assignmentId') not in running_assignment_ids
+    if kind == 'blocked_by_dependency':
+        return (dependency_phases or {}).get(blocker.get('assignmentId')) in _DEAD_DEPENDENCY_PHASES
     if kind == 'next_action':
         return _generic_action(blocker.get('action') or '')
     return False
 
 
-def idle_task_keys(head, running_assignment_ids=()):
+def idle_task_keys(head, running_assignment_ids=(), dependency_phases=None):
     """Keys of the pending rows ``task_is_idle`` flags, in board order."""
     return [key for task, key in zip(head['board']['tasks'], board_task_keys(head))
-            if task_is_idle(task, running_assignment_ids)]
+            if task_is_idle(task, running_assignment_ids, dependency_phases)]
 
 
 def validate_board_call(arguments):
@@ -479,7 +495,8 @@ class CoordinatorTaskProgress:
         """The board this write publishes, refusing a pending wait it cannot verify."""
         board = board_from_update(previous, request)
         check_blockers(board['tasks'], (previous or {}).get('tasks', ()),
-                       lambda assignment_id: self._assignment_problem(scope, assignment_id))
+                       lambda assignment_id, revision=None: self._assignment_problem(
+                           scope, assignment_id, revision=revision))
         return board
 
     def _read_assignment(self, assignment_id):
@@ -495,16 +512,21 @@ class CoordinatorTaskProgress:
             raise StorageError('database_integrity', str(error)) from error
         return {**row, 'execution': {**(row.get('execution') or {}), 'status': status}}
 
-    def _assignment_problem(self, scope, assignment_id):
+    def _assignment_problem(self, scope, assignment_id, *, revision=None):
         """Why ``assignment_id`` cannot be what this board waits on, or None when it is running.
 
         Only this board's own Coordinator, project and binding revision count, so
         an id from another lead's work never reads as an active dispatch here.
+        ``revision`` pins a dependency to its grant revision; the stored grant is
+        the authority for it. A starting birth has no stored grant yet, so the
+        only revision it can be is a new grant's 1.
         """
         from lib.project_dispatch.continuation import ACTIVE_ASSIGNMENT_STATUSES
         from lib.project_dispatch.repository import DispatchContention, ProjectDispatchError
         if assignment_id in self.starting_assignments:
-            return None
+            if revision is None or revision == 1:
+                return None
+            return 'is starting with revision 1, not the pinned revision ' + str(revision)
         try:
             assignment = self.dispatch(assignment_id)
         except DispatchContention as error:
@@ -522,6 +544,9 @@ class CoordinatorTaskProgress:
             return 'belongs to another Coordinator, project or binding revision'
         if grant.get('revoked'):
             return 'is revoked'
+        if revision is not None and grant.get('revision') != revision:
+            return ('is at revision ' + str(grant.get('revision')) + ', not the pinned revision '
+                    + str(revision))
         status = (assignment.get('execution') or {}).get('status')
         if status not in ACTIVE_ASSIGNMENT_STATUSES:
             return 'is not running (status ' + str(status or 'not started') + ')'
@@ -558,7 +583,8 @@ class CoordinatorTaskProgress:
         board = board_from_plan(previous, todos, explanation)
         if board is not None:
             check_blockers(board['tasks'], (previous or {}).get('tasks', ()),
-                           lambda assignment_id: self._assignment_problem(scope, assignment_id),
+                           lambda assignment_id, revision=None: self._assignment_problem(
+                               scope, assignment_id, revision=revision),
                            require_pending=False)
         return board
 
@@ -792,7 +818,9 @@ class CoordinatorTaskProgress:
                         # Unknown evidence never reads as "nothing runs": omit the flag instead.
                         running = {item['assignmentId'] for item in result['workEvidence']['rows']
                                    if item['phase'] in ('active', 'queued')}
-                        result['idleTaskKeys'] = idle_task_keys(row['value'], running)
+                        phases = {item['assignmentId']: item['phase']
+                                  for item in result['workEvidence']['rows']}
+                        result['idleTaskKeys'] = idle_task_keys(row['value'], running, phases)
         return validate_progress(result, 'progressState')
 
     def _hint(self):

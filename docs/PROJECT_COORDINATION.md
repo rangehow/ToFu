@@ -2678,7 +2678,14 @@ Decision: a pending row states its wait as one typed claim, `progressTask`
   the same Attempt/Turn owner Worker summaries use. A missing assignment,
   another Coordinator's/project's/binding revision's row, a revoked grant, or a
   settled/held status is refused, naming the assignment and why.
-- `blocked_by_dependency` — `assignmentId` and the `revision` that must settle.
+- `blocked_by_dependency` — `assignmentId` and the `grantRevision` that must
+  settle. The write reads the stored assignment through the same live owner as
+  `active_dispatch`: it must belong to this board's Coordinator, project and
+  binding revision, be unrevoked, be at exactly that grant revision, and still
+  be starting, queued, pending or running. A fictional, foreign, re-granted or
+  already settled assignment is refused, naming the fact, so a pending row can
+  no longer wait on an assignment that can never settle it. A starting birth
+  has no stored grant yet and can only be revision 1.
 - `needs_external_resource` — the exact `resource` and the `check` that proves
   it is present, plus exactly one of: `ownerAction` (one concrete thing the
   owner does elsewhere to obtain it, e.g. confirming receipt on a phone), or
@@ -2709,11 +2716,17 @@ and the scoped starting-birth cases in the same file.
 
 Legacy rows are never refused on read: a row carried through byte-identical is
 accepted as before, and the projection flags it instead. `task_is_idle` marks a
-pending row that names no active dispatch, no dependency and no concrete
+pending row that names no active dispatch, no live dependency and no concrete
 next action (absent, empty or generic); `progressState.idleTaskKeys` exposes it
 to the board, and the continuation brief marks the row `idle: dispatch or cancel`
 beside that row's dispatch facts ("Continuation context is anchored on the task
-board"). The brief distinguishes three states: a real wait (`Waiting for:`, an
+board"). A `blocked_by_dependency` row is live only while the dispatch record
+shows its assignment running at the pinned revision. Once that assignment is
+missing from the binding, re-granted, awaiting review or delivery, delivered,
+held or ended, the row is idle: the brief states the dispatch fact (`dependency
+assignment X is ended; its wait ended`) instead of `Waiting for:`, and the read
+projection's `idleTaskKeys` flags the same rows from its work evidence. Unknown
+evidence (an unread or unlisted assignment) never becomes a dead dependency. The brief distinguishes three states: a real wait (`Waiting for:`, an
 owner action or a dispatch), a limit (`- [pending, limit]` with what stays
 unverified), and idle. Only a wait is owner-actionable; a limit is terminal. Nothing is deleted or restatused automatically. `todo_write` has no
 blocker field, so `publish_plan` accepts its pending items and relies on the
@@ -2729,10 +2742,12 @@ board's four statuses are what the owner reads, and a pending row plus a typed
 wait already says this).
 
 Verification: `tests/project_mod/test_coordinator_progress.py` (prose-only
-refusal, each kind with its payload, a non-running or missing assignment, an
-idle legacy row flagged and preserved, the read projection's
-`idleTaskKeys`), `test_coordinator_continuation_context.py` for the rendered
-board line, and `test_coordinator_task_history.py` for the carried blocker.
+refusal, each kind with its payload, a non-running, missing or re-granted
+`active_dispatch`/`blocked_by_dependency` assignment, an idle legacy row flagged
+and preserved, the read projection's `idleTaskKeys`),
+`test_coordinator_continuation_context.py` for the rendered board line
+(`test_a_board_row_waiting_on_a_dependency_that_ended_is_reported_idle`), and
+`test_coordinator_task_history.py` for the carried blocker.
 
 ### Commitments on the task board (owner request 2026-11-08)
 

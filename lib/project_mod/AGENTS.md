@@ -290,11 +290,20 @@ verify `test_delivery_merged_branch.py`).
 `stale_residue.py` owns the one decision that uncommitted bytes are disposable residue: a blob
 already committed at that path in a revision the branch reaches, or the exact blob a delivery
 that can never publish recorded as its own (`delivery.disposable_checkpoints`). Never extend it
-to a size, age, count or identifier nobody proved. `checkout_landing.plan(residue=...)` replaces
-only refused paths it proves and reports the proof on the step; `scripts/drop_stale_residue.py`
-is the explicit, audited disposal for named paths; both write `checkout_residue_disposed` to the
-audit log. Verify `test_stale_residue.py` and the residue cases in `test_delivery_integrity.py`;
-decision "Stale residue never blocks a landing" in `docs/modules/project_integration.md`.
+to a size, age, count or identifier nobody proved. `disposable_checkpoints_or_persisted` is the
+evidence read: the live store, or the same `integration.status` rows read-only from the proven
+active SQLite authority when a standalone process holds no Sidecar client
+(`lib/storage_authority_sql/offline_integration.py`); it returns evidence only, never widens the
+proof, and fails closed on a backend or authority it cannot prove. When neither source answers,
+`stale_residue.EvidenceUnavailable` makes the landing record a fingerprint-free wait (`retry=None`)
+that re-plans on the next pass; never turn an unreadable evidence source into a conflict hold or
+a disposal. `checkout_landing.plan(residue=...)`
+replaces only refused paths it proves and reports the proof on the step;
+`scripts/drop_stale_residue.py` is the explicit, audited disposal for named paths; both write
+`checkout_residue_disposed` to the audit log. Verify `test_stale_residue.py`,
+`test_stale_residue_persisted.py`, `test_drop_stale_residue.py` and the residue cases in
+`test_delivery_integrity.py`; decision "Stale residue never blocks a landing" in
+`docs/modules/project_integration.md`.
 After that merge, `insertion_conflicts.py` (shared with `scripts/git_land.py`) stages both sides
 of every hunk in which both landings only inserted lines at one place, the branch's first; an
 append-only file (`JOURNAL.md`, or the `tofu-append-only` Git attribute) merges by bytes when

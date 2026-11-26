@@ -10,6 +10,7 @@ External processes not using workspace_write_lease remain an explicit limit.
 from __future__ import annotations
 
 from contextlib import nullcontext
+import os
 from pathlib import Path
 import sys
 import threading
@@ -17,8 +18,8 @@ import time
 from typing import Any
 
 from lib import integration_state_repository as state
-
 from lib.log import get_logger
+from lib.storage.errors import StorageError, TRANSIENT_STORAGE_CODES
 
 logger = get_logger(__name__)
 
@@ -141,6 +142,69 @@ def disposable_checkpoints(project_root: str, *, user_id: int) -> list[dict]:
     are, so this list grants nothing by itself.
     """
     rows, _events = state.status_rows(str(project_root), user_id=int(user_id))
+    return _disposable_evidence(rows)
+
+
+def persisted_disposable_checkpoints(
+    project_root: str, *, user_id: int, data_dir=None,
+) -> list[dict]:
+    """The same evidence from the persisted authority when no client is attached.
+
+    A standalone tool holds no Sidecar token or port, so the live client can be
+    unavailable while the configured authority is healthy and its committed
+    rows stay readable. This reads them read-only through the proven active
+    SQLite file (``offline_integration``) and applies the same receipt filter;
+    it grants no new proof and fails closed when the authority cannot be proven.
+    """
+    from lib.storage_authority_sql.offline_integration import readonly_status
+
+    # A migrated installation can retain a readable stale SQLite file; its
+    # existence is not authority when the deployment selects another backend.
+    # Match the debug inspector's fail-closed rule (inspect_conversation).
+    from runtime_guards import load_deployment_configuration
+    try:
+        backend = load_deployment_configuration(os.environ).storage_backend
+    except (OSError, RuntimeError, ValueError) as error:
+        raise RuntimeError(f'cannot validate storage configuration: {error}') from error
+    if backend != 'sqlite':
+        raise RuntimeError(
+            f'configuration selects {backend}, not SQLite; refusing to read a leftover '
+            'SQLite file as the live delivery store')
+    if data_dir is None:
+        from lib.runtime.runtime_paths import data_root
+        data_dir = data_root()
+    return _disposable_evidence(readonly_status(
+        str(project_root), user_id=int(user_id), data_dir=data_dir)['rows'])
+
+
+def disposable_checkpoints_or_persisted(
+    project_root: str, *, user_id: int, data_dir=None,
+) -> list[dict]:
+    """The live delivery store, or its persisted rows when only it is unreachable.
+
+    Only a transient storage classification falls back: the read is the one the
+    client says may be retried identically, and the persisted read answers the
+    same committed rows. A proof is still made solely by ``stale_residue`` from
+    the returned evidence; when neither source answers, ``EvidenceUnavailable``
+    says so instead of letting a caller read the silence as a negative proof.
+    """
+    try:
+        return disposable_checkpoints(project_root, user_id=user_id)
+    except StorageError as live_error:
+        if live_error.code not in TRANSIENT_STORAGE_CODES:
+            raise
+        try:
+            return persisted_disposable_checkpoints(
+                project_root, user_id=user_id, data_dir=data_dir)
+        except Exception as persisted_error:
+            from lib.project_mod.stale_residue import EvidenceUnavailable
+            raise EvidenceUnavailable(
+                f'could not read the delivery store ({live_error}) or its persisted '
+                f'rows ({persisted_error})') from persisted_error
+
+
+def _disposable_evidence(rows) -> list[dict]:
+    """Receipts that can never publish, from one project's status rows."""
     found, seen = [], set()
     for row in rows:
         receipt = _receipt(row)

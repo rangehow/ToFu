@@ -213,7 +213,19 @@ export function renderTurnFooter(
   node.className = 'conversation-turn-footer message-finish';
   const terminal = ['completed', 'interrupted', 'truncated', 'failed']
     .includes(turn.status);
-  if (turn.actor === 'human' || !terminal) {
+  if (turn.actor === 'human') {
+    node.replaceChildren();
+    resetManagedHtml(node);
+    /* A human Turn has no reply footer, but its send translation is a real
+     * verdict: when it failed, the authored text went to the model and the
+     * owner must see why instead of a silently untranslated bubble. */
+    const failedTag = terminal
+      ? translationFailedTag(node.ownerDocument, turn, ports) : null;
+    if (failedTag) node.appendChild(failedTag);
+    node.hidden = !failedTag;
+    return;
+  }
+  if (!terminal) {
     node.replaceChildren();
     resetManagedHtml(node);
     node.hidden = true;

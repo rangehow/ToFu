@@ -1879,8 +1879,8 @@ introduced. These are diagnostic facts, never task/Turn settlement authority.
 
 | Phase / field | Actual observation |
 |---|---|
-| `turn_command_total` | command application, including the synchronous send translation of a new input |
-| `input_translation`, `language_detection` | send translation gate/work inside the command (`send` operation), or a synchronous steer |
+| `turn_command_total` | command application; it persists authored input and never waits on translation |
+| `input_translation`, `language_detection` | send translation gate/work at worker entry (or at the running Turn's steer injection boundary), in the `send` operation scope |
 | `lane_queue`, `lane_worker` | submission → worker entry, and worker entry → return |
 | `route_resolution`, `route_selection`, `dispatcher_wait` | dispatcher preparation, slot selection, and actual backpressure sleep; every pick on any thread (agent rounds included) also records `tofu_llm_route_selection_seconds{scope=pinned\|shared,outcome=selected\|none}`, dispatcher-lock wait included; chat dispatch reports its summed pick time as described below |
 | `cache_lookup`, `identity_check`, `machine_translation`, `cache_store` | explicit fast paths and cache writes |

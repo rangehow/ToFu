@@ -27,6 +27,7 @@ from lib.error_envelope import BadRequest, make_envelope, task_start_failure_cau
 from lib.conversation_sync.dispatch_contract import (
     ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
     CONVERSATION_EXECUTOR_DISPATCH_MODE,
+    DEFERRED_INPUT_TRANSLATION_CONFIG_KEY,
 )
 from lib.conversation_sync.dispatch_contract import (
     RESUME_MODEL_SWITCH_FROM_CONFIG_KEY,
@@ -106,6 +107,20 @@ def _bind_accepted_dispatch(result, user_id, *, trusted_dispatch=None, recovered
             fail_start(attempt['attemptId'], attempt_start_error_envelope(error),
                        user_id=user_id, only_if_unbound=True)
         raise
+
+
+def _owes_input_translation(
+    projection: Any, config: Mapping[str, Any],
+) -> bool:
+    """Whether an authored input built by this command still needs translation."""
+    if not isinstance(projection, Mapping) or projection.get("_translateDone"):
+        return False
+    content = projection.get("content")
+    if not isinstance(content, str) or not content.strip():
+        return False
+    from lib.conv_config import resolve_auto_translate
+
+    return bool(resolve_auto_translate(config))
 
 
 def _durable_dispatch_config(
@@ -643,16 +658,21 @@ class ConversationTurnCommandService:
             '_goalRecoveryAbortAfterTs',
         ):
             config.pop(internal_goal_key, None)
+        # Server-authored: only an input built by this command can owe it.
+        config.pop(DEFERRED_INPUT_TRANSLATION_CONFIG_KEY, None)
         input_projection = data.get("inputTurn")
         raw_message = data.get("message")
         command_identity = {'conversation_id': conversation_id, 'user_id': user_id}
         if input_projection is None and isinstance(raw_message, Mapping):
-            # The input Turn is persisted final: an owed send translation
-            # runs here, before it exists, and nothing rewrites it later.
+            # Persist authored text; the accepted attempt translates it at
+            # worker entry, before its first model request. Nothing on the
+            # HTTP path waits for the translator.
             with measure_task_startup('input_build', identity=command_identity):
                 input_projection = self._build_user_message(
                     raw_message, config, conversation_id, user_id
                 )
+            if _owes_input_translation(input_projection, config):
+                config[DEFERRED_INPUT_TRANSLATION_CONFIG_KEY] = True
         if input_projection is None:
             input_projection = data.get("input", raw_message or "")
         if isinstance(input_projection, Mapping):
@@ -1214,6 +1234,14 @@ class ConversationTurnCommandService:
         config.pop(
             ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY, None,
         )
+        # A Continue/checkpoint-resume can be the first attempt to reach the
+        # worker (the prior one stopped before entry), leaving the input Turn
+        # authored. Let the worker settle any owed translation before its
+        # first model request; an already-settled input is a no-op there.
+        config.pop(DEFERRED_INPUT_TRANSLATION_CONFIG_KEY, None)
+        from lib.conv_config import resolve_auto_translate
+        if resolve_auto_translate(config):
+            config[DEFERRED_INPUT_TRANSLATION_CONFIG_KEY] = True
         input_update = data.get("inputUpdate")
         if operation in _RESUME_MODEL_SWITCH_OPERATIONS:
             switch_from = _resume_model_switch_from(

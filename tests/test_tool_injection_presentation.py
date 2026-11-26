@@ -36,6 +36,7 @@ const messages = {
   'peer.injectRowMany': 'peer-many-local',
   'peer.injectRowBadge': 'badge-local',
   'peer.jumpToConv': 'jump-local',
+  'finishInfo.translationFailed': 'translation-failed-local',
   'steer.injectRowLabel': 'steer-label-local',
   'steer.injectRowOne': 'steer-one-local',
   'steer.injectRowMany': 'steer-many-local',
@@ -255,7 +256,20 @@ check('operator_steer_has_a_distinct_lane_and_bounded_markdown_port',
   && steerHtml.includes('steer-label-local')
   && steerHtml.includes('steer-one-local')
   && steerHtml.includes('<md>&lt;operator words&gt;</md>')
-  && !steerHtml.includes('sw-peer-row'));
+  && !steerHtml.includes('sw-peer-row')
+  && !steerHtml.includes('translation-failed-local'));
+const failedSteerHtml = presentation.renderInjectionHtml({
+  _userSteerInject: true,
+  steerCount: 1,
+  steerPreviews: [{
+    text: '<operator words>',
+    sendFailure: { reason: 'timed_out' },
+  }],
+});
+check('steer_translation_failure_is_visible_with_its_cause',
+  failedSteerHtml.includes('translation-failed-local')
+  && failedSteerHtml.includes('title="timed_out"')
+  && failedSteerHtml.includes('sw-steer-row'));
 const emptySteerHtml = presentation.renderInjectionHtml({
   _userSteerInject: true,
   steerPreviews: 'malformed',
@@ -464,6 +478,6 @@ def test_tool_injection_owner_contract():
     run_harness(
         target_js=str(OWNER_JS),
         body_js=_OWNER_HARNESS,
-        expect_pass=32,
+        expect_pass=33,
         label='tool injection presentation owner',
     )

@@ -533,7 +533,16 @@ export function createToolInjectionPresentation(
       const markdownHtml = text.value.trim()
         ? `<div class="sw-card-preview md-content">${trustedMarkdown(text.value)}</div>${text.truncated ? contentLimitHtml(MARKDOWN_UNITS) : ''}`
         : '';
-      bodyHtml += `<div class="sw-card sw-steer-card-item">${previewImagesHtml(previewValue)}${markdownHtml}</div>`;
+      const failure = field(previewValue, 'sendFailure');
+      const failureDetail = typeof failure === 'string'
+        ? failure
+        : safeText(field(failure, 'reason')) || safeText(field(failure, 'error'));
+      const failureHtml = failure
+        ? `<span class="finish-tag warn translation-failed" role="status"${
+          failureDetail ? ` title="${escapeHtmlText(failureDetail)}"` : ''
+        }>${translatedHtml('finishInfo.translationFailed')}</span>`
+        : '';
+      bodyHtml += `<div class="sw-card sw-steer-card-item">${previewImagesHtml(previewValue)}${markdownHtml}${failureHtml}</div>`;
     }
     if (previews.length === 0) {
       bodyHtml = `<div class="sw-inbox-row-empty">${translatedHtml(

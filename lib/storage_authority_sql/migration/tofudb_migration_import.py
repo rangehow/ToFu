@@ -5792,10 +5792,16 @@ def _import_command_receipts_v2(source, session, checkpoint, *, batch_rows, afte
 
 
 def _storage_event_document(session, row: dict[str, Any]) -> dict[str, Any]:
-    payload = row['event_json']
-    if not isinstance(payload, (bytes, bytearray, memoryview)):
-        raise MigrationImportError('storage event payload is not stored bytes')
-    payload = bytes(payload)
+    from lib.storage.errors import StorageError
+    from lib.storage_authority_sql.task_event_codec import decode_task_event_payload
+
+    try:
+        # Large task events are stored in the SQL authority's private zlib
+        # envelope; the native restore indexes decoded JSON bytes.
+        payload = decode_task_event_payload(row['event_json'])
+    except StorageError as exc:
+        raise MigrationImportError(
+            'storage event payload is not decodable') from exc
     if len(payload) > MAX_SOURCE_ROW_BYTES:
         raise MigrationImportError('storage event exceeds the native document bound')
     return {

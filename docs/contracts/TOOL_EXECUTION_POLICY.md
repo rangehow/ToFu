@@ -1532,7 +1532,7 @@ existing periodic evidence owner:
   of refusal. `record_contract_rejection` counts that triple per
   conversation (spanning follow-up tasks), and the second occurrence appends
   one constant sentence naming the repeat to the same refusal
-  (`build_repeat_notice`). The first occurrence of a pattern emits one
+  (`build_repeat_notice`). The first repetition of a pattern emits one
   `tool_rejection_repeated` audit event carrying the tool, code, argument
   digest and a `diagnosis`: `model_ignored_correction` when the contract
   named a correction the model ignored, `contract_gap` when it named none

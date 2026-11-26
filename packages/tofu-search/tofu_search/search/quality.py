@@ -142,10 +142,12 @@ def unrelated_serp_evidence(query, results):
     """Evidence that a whole engine batch shares no distinctive query token.
 
     Returns ``None`` unless the query names at least one identifier and not a
-    single row's title/snippet contains any of them. That is the shape of an
-    engine's locale/anti-bot fallback page (trending or regional content served
-    under the requested query), never a judgement that the subject does not
-    exist. URLs are not subject evidence; the check is lexical only.
+    single row's title, snippet, destination URL or received provider body
+    contains any of them. That is the shape of an engine's locale/anti-bot
+    fallback page (trending or regional content served under the requested
+    query), never a judgement that the subject does not exist. This is
+    lexical engine-health evidence only; per-row relevance still does not
+    treat URLs as subject evidence.
     """
     rows = [row for row in (results or ()) if isinstance(row, dict)]
     identifiers = query_identifiers(query)

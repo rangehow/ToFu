@@ -1228,6 +1228,44 @@ def _borrow_index_stat_cache(workspace: Path, index_path: str, *, cancel=None,
     os.utime(index_path, ns=(version.st_atime_ns, version.st_mtime_ns))
 
 
+def _restore_parent_vite_graph(git, env: dict[str, str], parent: str) -> None:
+    """Keep a captured tree's Vite serving graph at its checkpoint parent.
+
+    ``static/vite`` is rebuilt output: a task worktree's build records its own
+    ``node_modules`` depth and moves content hashes on every source change.
+    Staging that graph would put checkout-local bytes in the task delta, where
+    they can only conflict with the receiving checkout's build. The landing
+    rebuilds the graph from the merged sources (``frontend_refresh``), so the
+    delta carries the parent's graph and never a workspace build.
+    """
+    from lib.project_mod.generated_integration import VITE_GRAPH_ROOT
+    current = [path for path in git(
+        ['ls-files', '-z', '--', VITE_GRAPH_ROOT], env=env).stdout.split('\0') if path]
+    entries = {}
+    if parent:
+        for record in git(['ls-tree', '-r', '-z', parent, '--',
+                           VITE_GRAPH_ROOT]).stdout.split('\0'):
+            if not record:
+                continue
+            meta, path = record.split('\t', 1)
+            mode, kind, oid = meta.split()
+            if kind != 'blob' or mode not in ('100644', '100755', '120000'):
+                raise IntegrationError(
+                    f'Checkpoint Vite graph has an unsupported entry: {path}')
+            entries[path] = (mode, oid)
+    if not current and not entries:
+        return
+    if not parent:
+        git(['update-index', '--force-remove', '-z', '--stdin'], env=env,
+            input_text=''.join(path + '\0' for path in current))
+        return
+    zero = '0' * len(parent)
+    records = [f'{entries[path][0]} {entries[path][1]}\t{path}\0' if path in entries
+               else f'0 {zero}\t{path}\0'
+               for path in sorted(set(current) | set(entries))]
+    git(['update-index', '-z', '--index-info'], env=env, input_text=''.join(records))
+
+
 def _alternate_index_tree(workspace: Path, parent: str, index_path: str, *,
                           cancel=None, progress=None,
                           withheld: list[str] | None = None,
@@ -1282,6 +1320,7 @@ def _alternate_index_tree(workspace: Path, parent: str, index_path: str, *,
                               stall_seconds=GIT_STALL_SECONDS).stdout)
         with excludes_file(unversioned, patterns) as excludes:
             git(['add', '-A', '--', '.'], env=env, excludes_file=excludes)
+        _restore_parent_vite_graph(git, env, parent)
     if unversioned:
         logger.info('[Integration] staging %s withheld %d untracked path(s) its content '
                     'policy never versions: %s', workspace, len(unversioned),

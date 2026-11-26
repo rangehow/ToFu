@@ -1097,8 +1097,12 @@ output never becomes a modify/delete merge. Alternatives rejected: hand-merging 
 rebuilding the graph on every landing (waits for a browser build under the merge lock);
 removing `static/vite` from version control (install.sh and `prepare-frontend` still define
 the prebuilt-graph contract, and a deletion conflicts with the canonical checkout's
-uncommitted graph instead of settling the delivery that owns it). Specification:
-the portability test and `tests/vite_asset_manifest.test.cjs`.
+uncommitted graph instead of settling the delivery that owns it). A task checkpoint never
+carries its own build: `integration_control._alternate_index_tree` restores `static/vite`
+from the checkpoint parent after staging, so a task delta contains the parent's graph and not
+the worktree's, and the landed source change rebuilds the receiving checkout's graph through
+`frontend_refresh`. Only a `git_land` branch that committed a graph needs the conflict-only
+rebuild above. Specification: the portability test and `tests/vite_asset_manifest.test.cjs`.
 
 Problem: branch-conflict recovery alone left uncommitted generated catalogs on the ordinary
 line-merge path. Compact JSON blocked independent source edits; an unchanged catalog could

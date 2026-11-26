@@ -23,6 +23,7 @@ I18N_OUTPUTS = (
 )
 RUNTIME_OUTPUT = 'frontend/src/runtime/app-runtime.js'
 STYLE_OUTPUTS = ('static/styles.css', 'static/settings.css')
+VITE_GRAPH_ROOT = 'static/vite'
 
 # One registry serves branch landing and task-delta conflict recovery. Inputs
 # include the generator's validation reads, not just concatenated sections.
@@ -103,6 +104,11 @@ def _match_family(path, registry):
 def output_family(path):
     """Identify a reproducible output; previews have no source reconstruction."""
     return _match_family(path, OUTPUT_PATTERNS)
+
+
+def vite_graph_path(path):
+    """The Vite serving graph is rebuilt by the checkout that receives a landing."""
+    return path == VITE_GRAPH_ROOT or path.startswith(VITE_GRAPH_ROOT + '/')
 
 
 def conflict_output_family(path):

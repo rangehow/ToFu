@@ -64,7 +64,11 @@ lose old-tab resources; accepting unchecked prior manifests hides corruption.
 The manifest's module ids are repository-relative: `portableViteManifest` rewrites
 `../…/node_modules/…` ids (which depend on the build checkout's depth) to
 `node_modules/…` before publication, so a task worktree build cannot carry a
-location-specific graph into a delivery.
+location-specific graph into a delivery. Task capture also restores
+`static/vite` from its checkpoint parent after staging
+(`integration_control._alternate_index_tree`), so a worktree build cannot
+enter a task delta at all; the receiving checkout rebuilds the graph after the
+source change lands.
 
 ## Background agent dock
 

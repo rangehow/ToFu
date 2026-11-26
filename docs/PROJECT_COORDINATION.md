@@ -4120,7 +4120,10 @@ held the GIL inside the API process. Decision: the projection reads per-Turn
 facts (`lead_deliverables.turn_facts`: the report a Turn is, its
 `report_to_user` receipts, its `artifactId`s, its relay notice references),
 kept by `lib/conversations/lead_turn_facts.py`. The first read of a
-conversation in the API process walks the lane as before; every later read
+conversation in the API process walks the lane as before, but one
+`turn.sync.page` now carries the authority's own default page bound (64
+Turns, halved on a resource-bound refusal) instead of one storage round trip
+per Turn; every later read
 sends the projection revision of each Turn it holds to `turn.list_delta`
 (`turn_lifecycle.turns_changed_since`), which returns only the Turns updated
 since the previous read's watermark whose revision advanced, plus the Turns

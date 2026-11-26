@@ -1513,6 +1513,111 @@ another server, the progressive wrapper and a steer. Further specs:
 parity), `tests/turn_lifecycle/test_abort_cause_table.py` and
 `tests/project_mod/test_coordinator_workers.py::test_poll_hands_the_coordinator_a_worker_awaiting_user_action_as_a_typed_result`.
 
+## Repeated rejected calls: tool design or model fallback
+
+Problem (2026-11-26, owner request): a model that re-sends a call its tool
+refused keeps spending requests on a decision that cannot change. The guards
+above cover invented tool names, user-action scopes and identical *whole
+rounds*; none covers the interleaved shape — a real tool, the same arguments,
+the same refusal, with other work between the attempts. Nothing recorded that
+the same refusal had already happened, so no periodic review could tell a
+contract defect from a model ignoring a correction it was already given.
+
+Decision — detection belongs at the dispatch seam, adjudication at the
+existing periodic evidence owner:
+
+- **Dispatch seam (implemented).** `lib/tool_input_repair` already owns every
+  pre-execution refusal and the model-facing text it returns; it is the only
+  layer that sees the `(tool, refusal code, arguments)` triple at the moment
+  of refusal. `record_contract_rejection` counts that triple per
+  conversation (spanning follow-up tasks), and the second occurrence appends
+  one constant sentence naming the repeat to the same refusal
+  (`build_repeat_notice`). The first occurrence of a pattern emits one
+  `tool_rejection_repeated` audit event carrying the tool, code, argument
+  digest and a `diagnosis`: `model_ignored_correction` when the contract
+  named a correction the model ignored, `contract_gap` when it named none
+  (there was nothing the model could have done differently).
+- **Periodic adjudication (not implemented; consumer exists).**
+  `lib/optimizer/analyzer/_audit.py` already clusters `tool_error` audit
+  events by fingerprint into `recurring_issues`, and the Daily Optimizer is
+  the existing periodic reviewer. Extending that projection with
+  `tool_rejection_repeated` is the natural home for “is the tool’s design
+  wrong?”. It is deliberately not wired yet: its prompt/action whitelist is
+  budgeted, its proposals are suggest-only for tools, and the event stream
+  must first show which patterns actually recur before changing what the
+  optimizer reads.
+- **Fault patrol is not the executor.** The Router Watchdog monitors
+  infrastructure faults at Turn granularity (`docs/ROUTER.md` R7): failed
+  Turns, dispatch recovery, outbox/channel health, storage fences, quota
+  lanes. It never executes or delegates work, so it can neither see a tool
+  refusal nor change a model-visible result. It remains the escalation path
+  for an operator-visible defect, not the repair path.
+- **The tool layer cannot own this.** A handler sees one call and owns one
+  capability; letting it observe a conversation, or rewrite the caller’s
+  request, would create a second behavior authority behind a stateless
+  boundary.
+
+Detection is structural, not thresholded. The identity is exactly
+`(conversation, tool, refusal code, canonical argument digest)`. A call is a
+repetition when that identity has already been refused: the second occurrence
+is the definition of “repeated”, not a tunable cut-off. It is distinguished
+from legitimate activity by construction:
+
+- only **pre-execution refusals** are counted — nothing ran and nothing
+  changed, so the identity cannot succeed on resend;
+- a **corrected retry** changes the arguments (hence the digest) or the code,
+  and is never counted as the same identity;
+- **successful idempotent replays** (`poll`, unchanged `read_files`, effect
+  receipts) are results, not refusals, and never enter this count;
+- **interleaving does not hide it** because the count is per identity, not per
+  consecutive round. The whole-round digest in
+  `lib/tasks_pkg/orchestrator/_tool_loop_breaker.py` still owns the stricter
+  “identical rounds” case, and the model-visible repeat sentence is constant
+  so that digest keeps matching after the first repeat.
+
+Two dispositions, with different owners and different authority:
+
+- **Fix the design** when the refusal names no correction (`contract_gap`), or
+  when the same `(tool, code, path)` recurs across independent conversations
+  and models. The fix belongs to the tool’s owning module (schema, handler
+  validation, description, or `schema_hint`) and is made by an engineer/agent
+  in a normal change — never by the running process and never mid-task. The
+  audit event is the evidence that justifies it.
+- **Give the model a fallback** when the contract already names the
+  correction and the model resends anyway. The fallback is the existing
+  refusal plus one sentence naming the repeat and the correction; it changes
+  no status, retryability or result value.
+
+Explicitly forbidden, by construction of the implementation: no automatic
+replay of a refused call (and therefore none of a side-effecting operation);
+no change to `retryable`, approval, or user-action gates; no suppression of
+the typed code, path, message or `nextAction`; no new setting, environment
+value, tuning constant or time window.
+
+Alternatives rejected:
+
+- A count/window/similarity threshold before acting (AGENTS.md principle 5).
+  The repetition identity already is the evidence; a window would only decide
+  how long to keep spending failing calls.
+- Warning the model in a user-lane injection instead of in the refusal. The
+  refusal is the only message that arrives attached to the call the model is
+  about to resend; a separate reminder competes with the result it explains.
+- Having the Watchdog inspect tool calls. It has no per-call stream and no
+  execution authority; adding one would make a monitor a second dispatcher.
+- Auto-retrying the refused call with repaired arguments. Repair already runs
+  before validation; a refusal that survives repair is a semantic decision
+  the harness must not guess.
+
+Verification (implemented part): `tests/tools/test_tool_rejection_repeat.py`
+covers the named repeat, byte-stable text across occurrences, different
+arguments and reordered keys, the single diagnosis event and its two
+`diagnosis` values, and a successful call that carries nothing. Neighboring
+suites: `tests/tools/test_tool_input_repair.py`, `tests/tool_input_repair/`,
+`tests/tools/test_tool_hallucination.py`,
+`tests/tools/test_tool_loop_breaker.py`. The periodic adjudication has no
+verification because it is not implemented; it would need optimizer evidence
+and its own spec.
+
 ## Unified result surfaces and format policy
 
 **Problem:** canonical capture, model delivery and frontend metadata existed, but debugging required separate source searches. Reports were often JSON strings containing escaped newlines; a field mismatch in async completion cards could hide the report while the model received it. **Decision:** `contracts/tool_result_surfaces_v1.json` owns result source precedence, model/frontend format policy, notification report tags, and bounded audit limits. `scripts/gen_tool_result_surfaces.py` derives the Python and TypeScript policy; `npm run check:tool-result-surfaces` gates drift. Unknown built-in, custom and MCP tools retain their producer output by default. `lib/tools/result_surfaces.py` exposes `inspect_tool_round`, `inspect_swarm_notification`, and `inspect_result_document` over existing Turn projections. No parallel result log, result table, transport, or replay owner is introduced. Frontend source resolution uses the same generated contract and honors explicit empty/null results; secondary `results` metadata never becomes proof of model delivery. The observer reports renderer inputs, not mounted HTML or proof of provider consumption. Repeated call IDs retain their Turn indices; unread history, missing evidence, deferred previews and diagnostic truncation remain explicit. Artifact reads use existing owner-scoped continuation APIs.

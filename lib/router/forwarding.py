@@ -42,6 +42,7 @@ from collections.abc import Mapping
 import hashlib
 import json
 import os
+import re
 import time
 
 from lib.conversations.project_identity import normalize_project_path
@@ -57,7 +58,14 @@ PROJECT_ROUTER_TITLE = 'Project coordinator'
 # router request that created it; Workers' capabilities derive from these.
 _ROUTED_SETTING_KEYS = ('searchMode', 'fetchEnabled', 'codeExecEnabled', 'browserEnabled',
                         'memoryEnabled', 'imageGenEnabled', 'autoApply', 'autoTranslate')
-_FORWARDED_FIELDS = frozenset({'conversationId', 'turnId', 'steerId', 'instructionId'})
+_FORWARDED_FIELDS = frozenset({'conversationId', 'turnId', 'steerId', 'instructionId',
+                              'questionId', 'question'})
+# The Router's own documented note form for an owner answer (lib/router/relay.py
+# tells it to write `note="Answers question <hg_id>"`). Recognizing it is what
+# makes the existing prompt produce a visible answer attribution.
+_ANSWERED_QUESTION = re.compile(
+    r'\b(?:answers?|answered)\s+(?:to\s+)?(?:the\s+)?question\s+([A-Za-z0-9][\w.:-]*)',
+    re.IGNORECASE)
 _FORWARDED_IMAGE_FIELDS = ('name', 'mediaType', 'mimeType', 'caption', 'sizeKB',
                            'pdfPage', 'pdfTotal', 'pdfName', 'pdfImageSource',
                            'sourceTool', 'toolCallId', 'attachmentId')
@@ -220,9 +228,13 @@ def _ensure_project_router(owner: int, project: str, config: Mapping, *,
                               command_id='route-to-project'), True
 
 
-def _evidence_text(router_id: str, forwarded: dict, note: str | None, trigger: dict) -> str | None:
-    if not forwarded.get('instructionId') and not note:
-        return None
+def _evidence_text(router_id: str, forwarded: dict, note: str | None, trigger: dict) -> str:
+    """Nonhuman provenance carried inside the one forwarded request.
+
+    Every owner forward names its source, so the recipient can never read the
+    owner's message as a new instruction. An answer additionally names and
+    restates the question it answers.
+    """
     lines = [ROUTER_EVIDENCE_HEADER]
     if forwarded.get('instructionId'):
         lines.append(f'The owner request above applies standing instruction {forwarded["instructionId"]} '
@@ -238,9 +250,51 @@ def _evidence_text(router_id: str, forwarded: dict, note: str | None, trigger: d
     else:
         lines.append(f'The owner request above was forwarded from Global Router conversation '
                      f'{router_id}, Turn {forwarded["turnId"]}.')
+    if forwarded.get('questionId'):
+        lines.append(f'The owner request above answers question {forwarded["questionId"]}: '
+                     f'{forwarded.get("question") or ""}')
     if note:
         lines.append('Router note (evidence):\n' + note)
     return '\n'.join(lines)
+
+
+def _answered_question_in_note(note: str | None) -> str | None:
+    """The one question id a Router note names as this message's answer, or None."""
+    if not isinstance(note, str):
+        return None
+    ids = {match.group(1) for match in _ANSWERED_QUESTION.finditer(note)}
+    return ids.pop() if len(ids) == 1 else None
+
+
+def _question_restatement(record: Mapping) -> str:
+    """The question as one readable line; batch forms join their questions."""
+    text = record.get('question')
+    if not isinstance(text, str) or not text.strip():
+        text = ' / '.join(str(item.get('question') or '') for item in record.get('questions') or ()
+                          if isinstance(item, Mapping))
+    return ' '.join(str(text).split())
+
+
+def _question_attribution(owner: int, project: str, router_id: str, target_id: str,
+                          question_id: str, *, required: bool) -> dict | None:
+    """``{questionId, question}`` for an owner question this forward answers, or None.
+
+    Only a question this Global Router or the target Project Router asked may
+    label a forward; an id from another project never does. The restatement is
+    read from the durable question index, never from the model's note.
+    """
+    from .proactive.questions import read_question
+    record = read_question(owner, question_id, coordinator_ids=(router_id, target_id))
+    question = _question_restatement(record) if isinstance(record, Mapping) else ''
+    if not question:
+        if required:
+            raise ValueError(
+                f'Question {question_id} is not an owner question asked by this Global Router or the '
+                f'Project Router of {project}; omit answers_question_id unless the owner\u2019s message '
+                'answers one of their questions')
+        logger.warning('[Router] forward note names unknown question %s; attribution omitted', question_id)
+        return None
+    return {'questionId': question_id, 'question': question}
 
 
 def _forwarded_image(image: Mapping) -> dict | None:
@@ -378,7 +432,8 @@ def standing_instruction_source(owner: int, router_id: str, instruction_id: str,
 def deliver_forward(owner: int, project: str, text: str, forwarded: dict, *, command_id: str | None = None,
                     note: str | None,
                     trigger: dict, router_id: str, instruction_id: str | None, config: Mapping,
-                    dispatch=None, inject_mode: str = 'steer') -> dict:
+                    dispatch=None, inject_mode: str = 'steer',
+                    answers_question_id: str | None = None) -> dict:
     """Deliver one verified owner text and its nonhuman evidence to a Project Router.
 
     ``inject_mode='steer'`` hands a busy Project Router the request at its next
@@ -389,6 +444,16 @@ def deliver_forward(owner: int, project: str, text: str, forwarded: dict, *, com
     send_project_message: the repeat delivered nothing, its note included.
     """
     target, created = _ensure_project_router(owner, project, config)
+    if instruction_id is None:
+        # Visible attribution, not authority: name and restate the owner question this
+        # message answers (the explicit argument first, then the documented note form).
+        question_id = answers_question_id or _answered_question_in_note(note)
+        if question_id:
+            attribution = _question_attribution(
+                owner, project, router_id, target['conversationId'], question_id,
+                required=answers_question_id is not None)
+            if attribution:
+                forwarded = {**forwarded, **attribution}
     if command_id is None:
         # R2 identity: (router, source Turn or instruction trigger, project).
         # forwardedFrom carries conversationId and (optionally) instructionId,
@@ -456,6 +521,10 @@ def route_to_project(task: dict, scope: dict, arguments: dict, *, dispatch=None)
     project = _target_project(scope, arguments['project_path'])
     instruction_id = arguments.get('instruction_id')
     steer_id = arguments.get('source_steer_id')
+    answers_question_id = arguments.get('answers_question_id')
+    if instruction_id is not None and answers_question_id is not None:
+        raise ValueError('answers_question_id names the question an owner message answers; '
+                         'a standing instruction has none')
     trigger = {key: arguments[key] for key in ('event_id', 'source_turn_id') if arguments.get(key)}
     if instruction_id is None and steer_id is not None:
         if trigger:
@@ -484,7 +553,8 @@ def route_to_project(task: dict, scope: dict, arguments: dict, *, dispatch=None)
                                           arguments.get('note'), dispatch=dispatch)
     return deliver_forward(owner, project, text, forwarded, note=arguments.get('note'), trigger=trigger,
                            router_id=router_id, instruction_id=instruction_id,
-                           config=task.get('config') or {}, dispatch=dispatch)
+                           config=task.get('config') or {}, dispatch=dispatch,
+                           answers_question_id=answers_question_id)
 
 
 def _owner_source(resolve):
@@ -513,7 +583,10 @@ def verify_forwarded_turn(turn: Mapping, *, user_id: int) -> None:
             or not all(isinstance(forwarded.get(key), str) and forwarded.get(key)
                        for key in ('conversationId', 'turnId'))
             or 'steerId' in forwarded and (not isinstance(forwarded['steerId'], str)
-                                           or not forwarded['steerId'] or 'instructionId' in forwarded)):
+                                           or not forwarded['steerId'] or 'instructionId' in forwarded)
+            or ('questionId' in forwarded) != ('question' in forwarded)
+            or not all(isinstance(forwarded.get(key), str) and forwarded.get(key)
+                       for key in ('questionId', 'question') if key in forwarded)):
         raise ValueError('Malformed forwarded authorization origin')
     from lib.router.binding import global_router
     from lib.turn_initiation import require_human_turn, steered_input_turn

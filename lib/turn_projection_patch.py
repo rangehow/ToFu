@@ -93,7 +93,8 @@ _ORIGIN_FIELDS = frozenset({
     'blockId', 'initiator', 'sourceConversationId', 'peerHuman', 'brain',
     'autopilotRunId', 'boardTaskId', 'scheduledTaskId', 'channel', 'forwardedFrom',
 })
-_FORWARDED_FROM_FIELDS = frozenset({'conversationId', 'turnId', 'steerId', 'instructionId'})
+_FORWARDED_FROM_FIELDS = frozenset({'conversationId', 'turnId', 'steerId', 'instructionId',
+                                    'questionId', 'question'})
 _COMPACTION_FIELDS = frozenset({
     'blockId', 'archiveId', 'conversationId', 'trigger', 'timestamp',
     'tokensBefore', 'tokensAfter', 'messagesBefore', 'messagesAfter',

@@ -235,6 +235,28 @@ def _answerable_by_human_turn(value, conversation_id, lane_id, ordinal):
             and type(value.get('ordinal')) is int and value['ordinal'] < ordinal)
 
 
+def read_question(owner, guidance_id, *, coordinator_ids, client=None):
+    """One recorded owner question ``guidance_id`` asked by ``coordinator_ids``, or None.
+
+    The lookup is exact per (owner, coordinator, guidance id) record and only
+    those coordinators: a caller attributing an answer never reaches another
+    project's or another owner's question.
+    """
+    owner = require_user_id(owner, context='owner questions')
+    if not isinstance(guidance_id, str) or not guidance_id:
+        return None
+    client = _client(client)
+    for coordinator_id in coordinator_ids:
+        if not isinstance(coordinator_id, str) or not coordinator_id:
+            continue
+        current = client().query('record.get', {
+            'namespace': NAMESPACE, 'key': _key(owner, coordinator_id, guidance_id)})
+        value = current.get('value') if isinstance(current, Mapping) else None
+        if isinstance(value, Mapping) and value.get('guidanceId') == guidance_id:
+            return dict(value)
+    return None
+
+
 def answer_lane_questions(owner, conversation_id, *, lane_id, ordinal, client=None):
     """Record the human Turn at ``ordinal`` of this lane as the answer of every open
     non-blocking question before it there; the guidance ids it answered.
@@ -641,4 +663,5 @@ def _project_hint(owner, value):
 
 
 __all__ = ['NAMESPACE', 'LANE_SCANS', 'LaneScan', 'LaneScans', 'QuestionNotConfirmable', 'QuestionNotWithdrawable',
-           'answer_lane_questions', 'confirm_default', 'open_questions', 'record_question', 'withdraw_question']
+           'answer_lane_questions', 'confirm_default', 'open_questions', 'read_question', 'record_question',
+           'withdraw_question']

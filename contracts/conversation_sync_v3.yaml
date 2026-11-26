@@ -1730,6 +1730,11 @@ components:
         # of its user-steer record, whose TurnSteerAuthor is the authority.
         steerId: {type: string}
         instructionId: {type: string}
+        # The owner question this forwarded message answers, and its one-line
+        # restatement read from the durable question index. Display provenance
+        # only: it never adds authority (docs/ROUTER.md R2).
+        questionId: {type: string, maxLength: 256}
+        question: {type: string, maxLength: 8192}
     TurnContextSnapshot:
       type: object
       additionalProperties: false

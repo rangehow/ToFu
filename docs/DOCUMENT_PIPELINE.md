@@ -791,6 +791,39 @@ history and content, not to the prompt. The stage then fails with that reason
 and the instruction to name a writer from another model family. Rerunning
 with `--writer-model` resumes from the failed stage.
 
+## CLI
+
+`scripts/document_pipeline.py` is the only command-line entry point; it is a
+thin wrapper over `lib/longform/documents/` and holds no stage or gate logic.
+`run` also uses the shared `lib/production/deliverable_launch.py` preflight and
+outcome taxonomy; `tex-check` uses `lib/paper/checks.py`. Run it from the Tofu
+checkout with `.venv/bin/python3`; the script puts the checkout first on
+`sys.path`.
+
+| Command | What it does | Exit |
+|---|---|---|
+| `run <paper_dir> [--draft main.tex] [--writer-model M] [--workdir DIR] [--owner-user-id N] [--endpoint URL] [--portfolio-policy NAME]` | Runs the eleven-stage pipeline through the shared deliverable-launcher preflight. The default workdir is `<paper_dir>/.pipeline`; model calls go to the running Tofu server endpoint; the outcome is also written to `<workdir>/launch_result.json` | 0 delivered, 2 stage gate refused or measured `timeout`/`harness_error`, 1 setup/preflight or an unreachable network route/model endpoint |
+| `status <workdir>` | Lists `artifacts/NN-<stage>.json` and the model behind every call in `artifacts/models.json` | 0; 1 when the workdir does not exist |
+| `rules <doc-type>` | Prints every rule for `paper`, `resume` or `longform`, with its kind, stage and origin | 0 |
+| `venues` | Prints every registry edition: status, page limits, anonymity rule, archive and page-limit source | 0 |
+| `check-venue <edition\|venue> [--workdir DIR]` | Fetches the pinned official kit and compiles its official sample with the edition's engine. An edition id is canonical (`icml-2027`); a bare venue name is accepted only when it names exactly one pinned edition | 0 clean, 2 the sample did not compile or the edition was refused |
+| `provenance <workdir>` | Read-only provenance gate over a past run's applied edits and revised/rendered text. The workdir must sit under its paper directory (the default `<paper_dir>/.pipeline` does), because dossier result files resolve from there | 0 sourced, 2 unsourced |
+| `tex-check <main.tex> --log <build/main.log>` | The built-paper layout gate for papers built outside the build service: source length rows plus one row per overfull box and TeX error | 0 clean, 2 any error or warning row |
+| `conformance <paper_dir> --venue V [--year Y] [--track T] [--paper-type P] [--stage S] [--main main.tex] [--identities "Name One,Name Two"] [--portfolio-policy NAME] [--json]` | Runs the template conformance gate on a scratch copy and prints every row | 0 every row passes and the paper is submission-ready, 2 otherwise |
+| `venue-freshness [edition …]` | Re-fetches each edition's archive and quoted rules; no arguments checks every catalogue edition | 0 only when every checked edition is `current`, 2 otherwise |
+| `venue-pin <archive URL> --sample <sample.tex> [--kit-dir D] [--suffix .sty] [--workdir DIR]` | Measures a new pin: archive sha256, kit file hashes, the sample's measured layout and anonymous sample lines. It does not edit `venue_templates.json` | 0 |
+
+`venues` is a registry listing, not a buildability guarantee: `check-venue`
+and `run` refuse a non-pinned edition. `venue-freshness` with no arguments
+checks unpinned and unverified editions too, so it is expected to exit 2 while
+the catalogue contains them; name the editions you need for a green check.
+`provenance` is read-only and never writes the paper. `check-venue` and
+`venue-pin` download official archives; `conformance` and `run` re-check
+freshness. None of these commands edits the paper's sources. A download or
+network failure is exit 1 for `run`, `check-venue` and `venue-pin`;
+`conformance` reports the freshness row as `unverifiable` and exits 2, and
+`venue-freshness` reports `unverifiable` and exits 2.
+
 ## Runbook for a project lead
 
 From your paper directory (the one holding `main.tex`), with the running Tofu
@@ -842,7 +875,7 @@ server, TeX Live (`latexmk`) and poppler (`pdftotext`, `pdffonts`) on `PATH`:
    | 0 | Delivered to `<paper_dir>/<output_dir>/`: PDF, `source/`, `revision.patch`, `manifest.json`, the evidence/novelty/review/blind/render reports, `models.json` | Review `revision.patch`, apply it to your draft if you agree, and send `experiment_requests.json` to whoever runs experiments |
    | 2 | A stage gate refused. The stage, its errors and `<paper_dir>/.pipeline/artifacts/` are printed | `evidence`: answer the experiment requests. `novelty`: sharpen the delta. `render`: fix the cited overfull box, page overrun or unreferenced figure. `blind`: the judge preferred your draft, or had no preference (one win each, often position bias); read `10-blind.md` for both orders' scores. Writer `content_filter`: rerun with `--writer-model` from another family. Then rerun; unchanged stages resume |
    | 2 | `timeout` or `harness_error` (printed with the outcome record) | A harness error is a defect: report it with `<workdir>/launch_result.json` |
-   | 1 | `setup_error` or `infra_error`, before any model call when the preflight catches it: missing brief, dossier/draft or a file the brief names, unwritable workdir or `<paper_dir>/<output_dir>`, no `latexmk`; or a storage or model-endpoint failure during the run | Read the failed `preflight` rows in the printed record (also `<workdir>/launch_result.json`); fix and rerun |
+   | 1 | `setup_error` or `infra_error`, before any model call when the preflight catches it: missing brief, dossier/draft or a file the brief names, unwritable workdir or `<paper_dir>/<output_dir>`, no `latexmk`; or an unreachable network route or model endpoint during the run | The CLI prints `setup error:` lines (a deliverable launch also records failed `preflight` rows in `<workdir>/launch_result.json`); fix and rerun |
 6. `scripts/document_pipeline.py status <paper_dir>/.pipeline` lists the stage
    artifacts and the model behind every call.
 
@@ -872,7 +905,10 @@ needs read/write access to that directory only. Load the
 4. `scripts/document_pipeline.py status <workdir>` lists the stage artifacts.
 
 The sample paper `tests/longform/fixtures/sample_paper/` is a complete,
-synthetic example of both files.
+synthetic example of both input files. Its figure and blind-A/B baseline PDF
+are compiled, not committed: materialize a runnable copy with
+`.venv/bin/python3 tests/longform/fixtures/build_sample_paper.py <target_dir>`
+(add `--draft` for the existing-draft variant).
 
 ## Alternatives considered
 

@@ -7,14 +7,20 @@ with an explicit ``unavailable`` reason; nothing here estimates a quota from
 local records.
 
 A connected plan whose vendor publishes quota only to an *account-level*
-credential still has to say so. Alibaba Model Studio is that case: the console
-percentage comes from ``GET /tokenplan/subscription/stats`` (and
-``/seat-detail``) on ``modelstudio.cn-beijing.aliyuncs.com``, which answers
-``SeatCredits`` / ``SeatRemainingCredits`` / ``SeatRefreshTime`` only to an
-Aliyun AccessKey signed request or to a logged-in console session. A Token Plan
-key (``sk-sp-…``) authenticates inference alone — every path under
-``/compatible-mode/v1/`` is the chat handler and ``/v1/usage`` answers 404 — so
-the plan states ``account_credential_required`` instead of an empty slot.
+credential still has to say so. Alibaba Model Studio is that case: the personal
+Token Plan percentage is served by the console BFF action
+``zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage`` (the action the
+official ``bl usage token-plan`` command calls) through the
+``bailian-cs.console.aliyun.com`` gateway, which requires a console access
+token or an Aliyun AccessKey exchange. The team APIs
+``GET /tokenplan/subscription/stats`` and ``/seat-detail`` on
+``modelstudio.cn-beijing.aliyuncs.com`` require a Date header and an
+ACS-signed AccessKey. A Token Plan key (``sk-sp-…``) authenticates inference
+alone: ``GET /compatible-mode/v1/models`` answers 200 and a chat request
+answers 429 with the plan's exhaustion/reset instant, but the key is rejected
+as ``BailianGateway.Login.NotLogined`` by the console gateway and as
+``InvalidAccessKeyId.NotFound`` by the OpenAPI gateway. The plan therefore
+states ``account_credential_required`` instead of an empty slot.
 """
 
 from __future__ import annotations
@@ -33,7 +39,9 @@ PLAN_READERS = {OPENCODE_GO_KEY: read_opencode_go_usage}
 
 #: Plans whose vendor exposes quota only to an account-level credential. The
 #: value is the reason the Settings card shows; it names what is missing, not a
-#: failure of the plan key itself.
+#: failure of the plan key itself. Bailian's personal Token Plan percentage is a
+#: console-account meter (``zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage``);
+#: its inference key (``sk-sp-…``) cannot read it.
 PLAN_QUOTA_ACCOUNT_CREDENTIAL = {
     'bailian_token_plan': 'account_credential_required',
     'bailian_coding_plan': 'account_credential_required',

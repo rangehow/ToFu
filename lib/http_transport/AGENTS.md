@@ -19,6 +19,10 @@ signals and stamps paced requests as the managed transports write them
 `lib/proxy.py` and `lib/network_routes.py` own the shared route policy
 (`docs/NETWORK.md`). Keep raw transport/probe I/O at this boundary; preserve
 explicit proxy and bypass policy, prepared bodies and connect-only failover.
+`proxy_rotation.py` repairs the upstream node behind the configured proxy
+(loopback mihomo external-controller): dry-run probe/select/apply/verify with
+rollback, never a second route selector (`docs/NETWORK.md` "Upstream proxy
+node rotation"); verify `tests/proxy/test_proxy_node_rotation.py`.
 
 `plugin_frontend.py` registers the public async `tofu_plugin_assets()` template
 helper. It offloads manifest reads to the existing `lib/vite_assets.py` owner;

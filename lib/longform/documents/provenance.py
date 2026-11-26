@@ -25,7 +25,7 @@ import bisect
 import re
 from decimal import Decimal, InvalidOperation
 
-__all__ = ['SourcePool', 'check', 'check_texts']
+__all__ = ['SourcePool', 'check', 'check_texts', 'cite_keys']
 
 #: A leading-dot decimal (.05) only where a value can start; "row 6).1" is a
 #: sentence end and a footnote mark.
@@ -144,6 +144,13 @@ def _decimal(token: str) -> Decimal | None:
 
 def _places(token: str) -> int:
     return len(token.split('.', 1)[1]) if '.' in token else 0
+
+
+def cite_keys(text: str) -> list[tuple[str, int]]:
+    """``(key, offset)`` of every ``\\cite*`` key, ignoring comments."""
+    text = _COMMENT_RE.sub(lambda match: ' ' * len(match.group(0)), text or '')
+    return [(key.strip(), match.start()) for match in _CITE_KEYS_RE.finditer(text)
+            for key in match.group(1).split(',') if key.strip()]
 
 
 def _citation_keys(text: str) -> list[tuple[str, int]]:

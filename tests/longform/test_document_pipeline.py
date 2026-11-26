@@ -18,6 +18,7 @@ import pytest
 from lib.longform.documents import pipeline as pl
 from lib.longform.documents.rules import lint_text, reported_numbers, rules_for
 from lib.longform.documents.types import document_type
+from lib.paper import citations
 from lib.production.critic import blind_pairwise, critic_prompt, parse_critic_choice
 from lib.production.stages import StageFailed
 
@@ -36,6 +37,14 @@ def _template_seams(monkeypatch):
                 'submission_ready': True, 'draft_label': '', 'rows': [], 'failures': [],
                 'pdf_sha256': hashlib.sha256(pdf.read_bytes()).hexdigest() if pdf.is_file() else ''}
     monkeypatch.setattr(pl, '_conformance', conformance)
+    def verified(entries, **_kwargs):
+        return [{'key': entry['key'], 'status': 'verified',
+                 'evidence': {'matched_title': entry.get('title', ''),
+                              'matched_year': entry.get('year', ''),
+                              'matched_authors': list(entry.get('authors') or []),
+                              'similarity': 1.0}}
+                for entry in entries]
+    monkeypatch.setattr(citations, 'verify_entries', verified)
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 
@@ -391,7 +400,8 @@ def test_render_repairs_while_badness_falls_and_keeps_the_best(tmp_path, monkeyp
     art = pl._run_render(ctx)
     assert art['pdf'] == str(checked) and art['pdf_sha256'] == digest
     ctx['artifacts']['render'] = art
-    assert pl._gate_deliver(ctx, {'pdf': str(checked), 'provenance': {'unsourced': []}}) == []
+    assert pl._gate_deliver(ctx, {'pdf': str(checked), 'provenance': {'unsourced': []},
+                                  'references': {'failures': [], 'rows': []}}) == []
     assert repairs == ['render-repair', 'render-repair']
     assert compiled == [3, 1, 2, 1]
     assert art['sections']['method'] == 'v1 method' and art['overfull'] == ['1pt']
@@ -409,11 +419,13 @@ def test_delivery_refuses_pdf_not_inspected_by_conformance(tmp_path, portfolio_p
         'conformance': {'passed': True,
                         'pdf_sha256': hashlib.sha256(inspected.read_bytes()).hexdigest()}}}}
     errors = pl._gate_deliver(ctx, {'pdf': str(delivered),
-                                   'provenance': {'unsourced': []}})
+                                   'provenance': {'unsourced': []},
+                                   'references': {'failures': [], 'rows': []}})
     assert errors == ['delivered PDF differs from the template-conformance PDF']
     render = ctx['artifacts']['render']
     render['conformance']['pdf_sha256'] = render['pdf_sha256']
-    artifact = {'pdf': str(delivered), 'provenance': {'unsourced': []}}
+    artifact = {'pdf': str(delivered), 'provenance': {'unsourced': []},
+                'references': {'failures': [], 'rows': []}}
     assert pl._gate_deliver(ctx, artifact) == []
     delivered.write_bytes(b'%PDF changed after render and conformance')
     assert pl._gate_deliver(ctx, artifact) == [
@@ -522,6 +534,10 @@ def test_full_pipeline_delivers_and_resumes(tmp_path, monkeypatch):
     assert hashlib.sha256(delivered_bytes).hexdigest() == artifacts['render'][
         'conformance']['pdf_sha256'] == artifacts['render']['pdf_sha256']
     assert manifest['provenance']['unsourced'] == [] and manifest['provenance']['checked']['numbers']
+    assert manifest['references']['checked']['citations'] >= 4
+    assert {row['status'] for row in manifest['references']['rows']} == {'verified'}
+    assert all(row['bib']['title'] and row['bib']['authors'] and row['bib']['year']
+               for row in manifest['references']['rows'])
     assert (paper / 'delivered' / 'experiment_requests.json').is_file()
     for index, name in enumerate(pl.STAGE_NAMES, 1):
         assert (tmp_path / 'work' / 'artifacts' / f'{index:02d}-{name}.json').is_file()
@@ -1175,7 +1191,8 @@ def test_paper_delivery_requires_an_inspected_pdf_hash(tmp_path, proof):
     ctx = {'doc_type': SimpleNamespace(needs_venue=True), 'artifacts': {'render': {
         'pdf': str(pdf), 'pdf_sha256': hashlib.sha256(pdf.read_bytes()).hexdigest(),
         'conformance': proof}}}
-    assert pl._gate_deliver(ctx, {'pdf': str(pdf), 'provenance': {'unsourced': []}}) == [
+    assert pl._gate_deliver(ctx, {'pdf': str(pdf), 'provenance': {'unsourced': []},
+                                  'references': {'failures': [], 'rows': []}}) == [
         'template-conformance PDF hash is missing']
 
 

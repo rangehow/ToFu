@@ -92,8 +92,9 @@ CONTRACT = {'version': 1,
             'globalBytes': 268435456,
             'ownerRows': 1024,
             'globalRows': 4096},
- 'quotaAuthority': 'lib.tool_results.tool_result_query_contract reads these hard ceilings; '
-                   'launch TOFU_BROWSER_STAGING_MAX_MIB may tighten byte admission',
+ 'quotaAuthority': 'lib.tool_results.tool_result_query_contract reads these ceilings; launch '
+                   'TOFU_BROWSER_STAGING_MAX_MIB tightens the reclamation target, never a '
+                   "valid artifact's admission (artifactBytes is the only size refusal)",
  'response': {'tokens': 7000,
               'budgetSurface': 'declared model projection from '
                                'contracts/tool_result_surfaces_v1.json; canonical and decoded '
@@ -103,9 +104,9 @@ CONTRACT = {'version': 1,
  'lifecycle': {'ttlDefaultHours': 24,
                'ttlMaxDays': 7,
                'quotaPolicy': 'reclaim to admit: drain rows past their TTL, then evict the '
-                              'earliest-expiring retained rows of the scope that is over '
-                              'budget; only one artifact larger than the whole byte budget is '
-                              'refused',
+                              'earliest-expiring retained rows of every over-target scope; a '
+                              'contract-sized artifact is always admitted, even when it alone '
+                              'exceeds a launch-tightened target',
                'missing': 'unavailable; never reexecute',
                'ownerCheck': 'every referenced child access'},
  'failures': {'invalid_cursor': {'storageCode': 'tool_result_invalid_cursor',

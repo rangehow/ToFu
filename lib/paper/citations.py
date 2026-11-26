@@ -491,7 +491,7 @@ def _field_value(body: str, match: re.Match) -> str:
 
 
 def collect_entries(bib_text: str, *, source_file: str = '') -> list[dict]:
-    """Per-entry dicts {key, entry_type, line, doi, title, author, year}.
+    """Per-entry dicts {key, entry_type, line, doi, title, author, authors, year}.
 
     The key/line index comes from ``lib.paper.bib.parse_entries``; field
     values are extracted from each entry's brace-balanced body. Scanning is
@@ -530,6 +530,7 @@ def collect_entries(bib_text: str, *, source_file: str = '') -> list[dict]:
             'doi': fields.get('doi', '').strip(),
             'title': fields.get('title', '').strip(),
             'author': authors[0] if authors else '',
+            'authors': authors,
             'year': fields.get('year', '').strip(),
         }
         if len(found) >= len(wanted):
@@ -541,8 +542,8 @@ def collect_entries(bib_text: str, *, source_file: str = '') -> list[dict]:
 
 def _classify(entry: dict, work: dict | None, similarity: float) -> dict:
     evidence = {'matched_title': '', 'matched_year': '', 'matched_venue': '',
-                'doi': entry.get('doi') or '', 'openalex_id': '',
-                'similarity': round(similarity, 3)}
+                'matched_authors': [], 'doi': entry.get('doi') or '',
+                'openalex_id': '', 'similarity': round(similarity, 3)}
     if work is None:
         return {'key': entry.get('key') or '', 'status': 'not_found',
                 'evidence': evidence}
@@ -551,6 +552,7 @@ def _classify(entry: dict, work: dict | None, similarity: float) -> dict:
         'matched_title': normalized['title'][:300],
         'matched_year': normalized['year'],
         'matched_venue': normalized['venue'][:200],
+        'matched_authors': normalized['authors'],
         'doi': normalized['doi'] or (entry.get('doi') or ''),
         'openalex_id': normalized['openalex_id'],
         'similarity': round(similarity, 3)})

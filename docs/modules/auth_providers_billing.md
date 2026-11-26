@@ -128,7 +128,12 @@ that every concurrent writer CASes against and that settings/dispatch read as
 lose their CAS (and rebuild live slots) for nothing. Mutations may edit the
 working document in place and return `None`; equality decides. Periodicity
 never justifies a commit — a catalog or health pass that finds nothing new
-writes nothing.
+writes nothing. A CAS conflict is the aggregate's normal concurrent-change
+signal: the repository translates the storage verdict into
+`ModelRoutingError(kind=model_routing_revision_conflict)`, and `mutate`
+re-reads the winner's document and replays the same pure mutation until it
+commits. There is no retry allowance to exhaust; a conflict-aware sweep
+(`template_supply`, `provider_catalog_sync`) keeps that same contract.
 
 The same domain owner selects unreferenced secret cleanup candidates from the
 committed aggregate. Provider deletion, bundle replacement and credential rotation

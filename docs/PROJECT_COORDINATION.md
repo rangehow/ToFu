@@ -4148,8 +4148,13 @@ One item model and one opener serve both modes
 deliverable itself: an artifact in the artifact panel (file preview, deck
 viewer), a report as the conversation's own `report_to_user` card in a dialog,
 a merge at its Worker's result Turn. The secondary action ("Go to message")
-opens the lead's message at that exact Turn. In the classic view the items
-live on the lead's task board ("Each task expands to its reports and files"
+opens the lead's message at that exact Turn. In the report dialog, the title names
+the document once, the common card's disclosure and publication status read as
+a compact receipt, and the Markdown uses the conversation reading typography.
+The title and prose scroll together on short screens while the footer actions
+stay visible. The dialog keeps the common report card rather than forking
+its renderer or applying the compact transcript evidence style to long prose.
+In the classic view the items live on the lead's task board ("Each task expands to its reports and files"
 below); neither the sidebar nor the conversation's right-hand panel holds a
 deliverables list. Each row shows a type glyph (report kind, deck, PDF,
 document, sheet, image, file, merge), the whole title wrapped at word

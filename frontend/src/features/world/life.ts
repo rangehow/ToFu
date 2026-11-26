@@ -10,6 +10,7 @@
  * thinking, alarmRing, steam, createParticles. */
 import { POD_COLUMNS, SEAT_PITCH, TAG_FONT, TAG_GAP, TAG_LEAD_PILL, TAG_MIN_PX, TAG_PILL } from './layout';
 import { rr, type Ctx } from './paint';
+import { fitLabel } from './label-fit';
 
 export type Status = 'working' | 'waiting' | 'idle' | 'decision' | 'exception' | 'delivering';
 /** Status lights. Decision amber, exception red and deliverable gold are the art's reserved signal hues. */
@@ -76,13 +77,7 @@ function measured(font: string, text: string): number {
 function fitted(font: string, text: string, max: number): string {
   const known = cache(font).fitted.get(text);
   if (known?.max === max) return known.text;
-  let value = text;
-  if (measured(font, text) > max) {
-    while (value.length > 1 && measured(font, `${value}…`) > max) value = value.slice(0, -1);
-    const word = value.lastIndexOf(' ');
-    if (word > 0 && text[value.length] !== ' ') value = value.slice(0, word);
-    value = `${value.replace(/[\s:;,.·—–-]+$/u, '')}…`;
-  }
+  const value = fitLabel(text, max, candidate => measured(font, candidate));
   cache(font).fitted.set(text, { max, text: value });
   return value;
 }
@@ -108,7 +103,9 @@ export function tagLabels(names: ReadonlyArray<string>): string[] {
 /** The tag's text size in CSS pixels: the art's TAG_FONT units at the camera's scale, never below the UI's
  * smallest legible size, so a zoomed-out floor keeps readable names (layout.ts keeps the floor for them). */
 export const tagPixels = (pixel: number) => Math.max(TAG_MIN_PX, TAG_FONT / pixel);
-const tagFont = (family: string, lead: boolean, size: number) => `700 ${(lead ? size * 1.1 : size).toFixed(1)}px ${family}`;
+const tagFont = (family: string, lead: boolean, size: number) => `${lead ? 750 : 600} ${(lead ? size * 1.1 : size).toFixed(1)}px ${family}`;
+const tagInset = (lead: boolean) => lead ? 13 : 10;
+const TAG_END_PAD = 5;
 
 /** The tag of `name` centred on (x, y) in scene units at `pixel` units per CSS pixel: its box in scene units
  * (what the scene adds to the person's hit box) and its text. A Worker's tag is at most two desks wide, so the tags
@@ -119,8 +116,12 @@ export function tagBox(family: string, name: string, lead: boolean, x: number, y
   const font = tagFont(family, lead, size);
   // Two tags two desks apart on one line keep TAG_GAP between them; one pixel more absorbs rounding.
   const room = lead ? (SEAT_PITCH * POD_COLUMNS) / pixel : (SEAT_PITCH * 2) / pixel - TAG_GAP - 1;
-  const text = fitted(font, name, room - 15 * k);
-  const w = (measured(font, text) + 14 * k) * pixel, h = (lead ? TAG_LEAD_PILL : TAG_PILL) * k * pixel;
+  const padding = (tagInset(lead) + TAG_END_PAD) * k;
+  const fittedName = fitted(font, name, room - padding);
+  // An ellipsis on its own conveys nothing on a distant desk; keep just its status light.
+  const text = fittedName === '…' ? '' : fittedName;
+  const w = (text ? measured(font, text) + padding : Math.min(room, tagInset(lead) * k)) * pixel;
+  const h = (lead ? TAG_LEAD_PILL : TAG_PILL) * k * pixel;
   return { x: x - w / 2, y: y - h / 2, w, h, text, font };
 }
 
@@ -140,7 +141,7 @@ export function packLines(spans: ReadonlyArray<{ left: number; right: number }>,
 }
 
 /** A name tag in screen pixels (call under the screen transform; (x, y) is the projected centre): a pill with a
- * status light and the name, edged in the team colour for a lead. In the light theme the pill is cream with ink
+ * status light and the name; a lead has a team-colour rail. In the light theme the tag is cream with ink
  * text, so a busy floor is not peppered with dark labels; in the dark theme it is walnut with cream text. `pulse`
  * (0..1) breathes the light of someone asking the owner, the one state that waits on them. */
 export function nameTag(ctx: Ctx, family: string, name: string, status: Status, lead: boolean, team: string,
@@ -149,17 +150,25 @@ export function nameTag(ctx: Ctx, family: string, name: string, status: Status, 
   const world = tagBox(family, name, lead, 0, 0, pixel);
   const w = world.w / pixel, h = world.h / pixel;
   const box = { x: Math.round(x - w / 2), y: Math.round(y - h / 2), w, h };
-  ctx.fillStyle = light ? 'rgba(74, 46, 24, 0.16)' : 'rgba(8, 5, 3, 0.3)'; rr(ctx, box.x, box.y + 1, box.w, box.h, box.h / 2); ctx.fill();
-  ctx.fillStyle = light ? 'rgba(255, 252, 245, 0.95)' : 'rgba(34, 24, 17, 0.9)'; rr(ctx, box.x, box.y, box.w, box.h, box.h / 2); ctx.fill();
-  if (lead) { ctx.strokeStyle = team; ctx.lineWidth = 1.4; ctx.stroke(); }
-  else { ctx.strokeStyle = light ? 'rgba(90, 62, 40, 0.2)' : 'rgba(255, 236, 206, 0.1)'; ctx.lineWidth = 1; ctx.stroke(); }
+  const radius = (lead ? 4 : 3) * k;
+  if (lead) {
+    ctx.fillStyle = light ? 'rgba(74, 46, 24, 0.16)' : 'rgba(8, 5, 3, 0.3)';
+    rr(ctx, box.x, box.y + 1, box.w, box.h, radius); ctx.fill();
+  }
+  ctx.fillStyle = light ? (lead ? '#fffbf1' : '#f5efe2') : (lead ? '#302219' : '#261b15');
+  rr(ctx, box.x, box.y, box.w, box.h, radius); ctx.fill();
+  ctx.strokeStyle = light ? 'rgba(90, 62, 40, 0.25)' : 'rgba(255, 236, 206, 0.22)'; ctx.lineWidth = 1; ctx.stroke();
+  if (lead && world.text) {
+    ctx.fillStyle = team;
+    rr(ctx, box.x + 2 * k, box.y + 3 * k, 1.7 * k, box.h - 6 * k, k); ctx.fill();
+  }
   const color = STATUS_COLOR[status];
-  const dot = { x: box.x + 6 * k, y: box.y + box.h / 2 };
+  const dot = { x: box.x + (world.text ? (lead ? 8.5 : 5.5) * k : box.w / 2), y: box.y + box.h / 2 };
   if (pulse > 0) { ctx.fillStyle = color; ctx.globalAlpha *= 0.35 * pulse; ctx.beginPath(); ctx.arc(dot.x, dot.y, 3.8 * k, 0, Math.PI * 2); ctx.fill(); ctx.globalAlpha /= 0.35 * pulse; }
   ctx.fillStyle = color; ctx.beginPath(); ctx.arc(dot.x, dot.y, 2.2 * k, 0, Math.PI * 2); ctx.fill();
   if (light) { ctx.strokeStyle = 'rgba(42, 29, 20, 0.28)'; ctx.lineWidth = 0.8; ctx.stroke(); }
   ctx.fillStyle = light ? INK : CREAM; ctx.font = world.font; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-  ctx.fillText(world.text, box.x + 10 * k, box.y + box.h / 2 + 0.5);
+  if (world.text) ctx.fillText(world.text, box.x + tagInset(lead) * k, box.y + box.h / 2 + 0.5);
 }
 
 /** A thought bubble with three dots that light up in turn (assigned work waiting), its tail at (x, y). */

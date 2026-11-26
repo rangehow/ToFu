@@ -49,7 +49,17 @@ def agy(tmp_path):
         methods = [{'id': 'oauth-personal', 'name': 'Personal Google account'}] if browser else []
         if scenario == 'login_terminal':
             methods[0]['type'] = 'terminal'
-        response(init, protocolVersion=2 if scenario == 'version' else 1, authMethods=methods)
+        extra = ({'agentCapabilities': {'auth': {'logout': {}}}}
+                 if scenario == 'logout' else {})
+        response(init, protocolVersion=2 if scenario == 'version' else 1,
+                 authMethods=methods, **extra)
+        if scenario in ('logout', 'logout_unsupported'):
+            if scenario == 'logout':
+                end = receive()
+                assert end['method'] == 'logout' and end['params'] == {}
+                response(end)
+            sys.stdin.readline()
+            sys.exit(0)
         new = receive()
         assert new['method'] == 'session/new'
         assert new['params'] == {'cwd': os.getcwd(), 'mcpServers': []}
@@ -79,8 +89,11 @@ def agy(tmp_path):
                 sys.stdin.readline()
                 sys.exit(0)
             new = again
-        response(new, sessionId='this-turn')
-        if scenario == 'status' or browser:
+        extra_session = ({'models': {'availableModels': [
+            {'modelId': 'm1', 'name': 'Model One'}]}}
+            if scenario == 'status_models' else {})
+        response(new, sessionId='this-turn', **extra_session)
+        if scenario in ('status', 'status_models') or browser:
             if sys.stdin.readline():
                 Path(__file__).with_name('unexpected-prompt').touch()
             sys.exit(0)
@@ -303,6 +316,98 @@ def test_settings_signin_disconnect_reaps_process(settings_api, agy):
                     await asyncio.sleep(0.01)
             await conn.disconnect()
         _assert_retired(agy)
+
+    asyncio.run(exercise())
+
+
+@pytest.fixture
+def account_service(monkeypatch):
+    from lib.model_routing.repository import InMemoryModelRoutingRepository, OwnerBoundary
+    from lib.oauth.accounts import SubscriptionAccounts
+    import routes.api_v1.oauth as oauth_routes
+
+    service = SubscriptionAccounts(InMemoryModelRoutingRepository())
+    owner = OwnerBoundary.create(1)
+    monkeypatch.setattr(
+        oauth_routes, '_antigravity_account_service',
+        lambda: (service, owner, 'antigravity-cli:test:1000'))
+    return service, owner
+
+
+def test_settings_verify_binds_and_clears_the_local_cli_account(settings_api, agy, account_service):
+    service, owner = account_service
+
+    async def exercise():
+        ui = {'Sec-Fetch-Site': 'same-origin'}
+        agy.with_name('scenario').write_text('status_models')
+        response = await settings_api.post('/api/v4/oauth/antigravity/verify', headers=ui)
+        assert response.status_code == 200
+        data = (await response.get_json())['data']
+        assert data['state'] == 'ready'
+        assert data['models'] == [{'id': 'm1', 'name': 'Model One'}]
+        assert data['account']['account_id'].startswith('oa_')
+        assert data['quota'] == {'source': 'provider_api', 'status': 'unavailable',
+                                 'reason': 'cli_usage_only'}
+        directory = service.directory(owner)['subscriptions']
+        antigravity = next(row for row in directory if row['provider'] == 'antigravity')
+        assert antigravity['method'] == 'local_cli'
+        assert antigravity['connected'] is True
+        assert antigravity['account_count'] == 1
+        _assert_retired(agy)
+
+        agy.with_name('scenario').write_text('auth')
+        response = await settings_api.post('/api/v4/oauth/antigravity/verify', headers=ui)
+        assert (await response.get_json())['data'] == {'state': 'login_required'}
+        directory = service.directory(owner)['subscriptions']
+        antigravity = next(row for row in directory if row['provider'] == 'antigravity')
+        assert antigravity['connected'] is False
+        _assert_retired(agy)
+
+    asyncio.run(exercise())
+
+
+def test_settings_logout_uses_acp_and_clears_only_on_success(settings_api, agy, account_service):
+    service, owner = account_service
+
+    def bind():
+        return service.bind_local_cli(
+            owner, 'antigravity', verified_subject='antigravity-cli:test:1000',
+            verified_at=1_800_000_000)
+
+    async def exercise():
+        ui = {'Sec-Fetch-Site': 'same-origin'}
+        bind()
+        agy.with_name('scenario').write_text('logout')
+        response = await settings_api.post('/api/v4/oauth/antigravity/logout', headers=ui)
+        assert (await response.get_json())['data'] == {'state': 'login_required'}
+        directory = service.directory(owner)['subscriptions']
+        assert next(row for row in directory if row['provider'] == 'antigravity')['connected'] is False
+        _assert_retired(agy)
+
+        bind()
+        agy.with_name('scenario').write_text('logout_unsupported')
+        response = await settings_api.post('/api/v4/oauth/antigravity/logout', headers=ui)
+        assert (await response.get_json())['data'] == {'state': 'unavailable'}
+        directory = service.directory(owner)['subscriptions']
+        assert next(row for row in directory if row['provider'] == 'antigravity')['connected'] is True
+        _assert_retired(agy)
+
+    asyncio.run(exercise())
+
+
+def test_antigravity_verify_and_logout_require_same_origin_owner(settings_api, agy, account_service):
+    async def exercise():
+        ui = {'Sec-Fetch-Site': 'same-origin'}
+        for path in ('/api/v4/oauth/antigravity/verify', '/api/v4/oauth/antigravity/logout'):
+            for headers in ({}, {'Sec-Fetch-Site': 'cross-site'},
+                            {**ui, 'Authorization': 'Bearer synthetic'}):
+                assert (await settings_api.post(path, headers=headers)).status_code == 403
+            assert (await settings_api.post(path, headers=ui, json={'x': 1})).status_code == 400
+        agy.with_name('scenario').write_text('status')
+        for path in ('/api/v4/oauth/antigravity/verify', '/api/v4/oauth/antigravity/logout'):
+            response = await settings_api.post(path, headers={**ui, 'X-Test-Owner': '2'})
+            assert (await response.get_json())['data'] == {'state': 'unsupported'}
+        assert not agy.with_name('pid').exists()
 
     asyncio.run(exercise())
 

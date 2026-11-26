@@ -432,8 +432,8 @@ Legacy operator tool (do not use):
    so a mid-Turn switch fails with the settle refusal. Use the maintenance
    window above when any Turn is active.
 7. The live-shape import (2026-11-26) failed at the turns domain with
-   `turn snapshot is invalid`: seven `storage_conversation_turns` rows carry a
-   129-character `presentation_id`
+   `turn snapshot is invalid`: seven `storage_conversation_turns` rows in the
+   14:05 snapshot carry a 129-character `presentation_id` (nine by 18:12)
    (`steer-requeue:injection:user-steer:router-watchdog-review:<sha>:output`).
    The SQL authority and live native Turn creation accept up to 512 characters
    (`lib/storage_authority_sql/operations_pkg/_turns_write.py:318`,
@@ -442,8 +442,10 @@ Legacy operator tool (do not use):
    (`packages/tofu-db/src/turn/migration.rs:108`) and the importer mirrors that
    cap (`lib/storage_authority_sql/migration/tofudb_migration_import.py:2344`).
    Widen the migration restore contract to 512 (matching live writes) or
-   repair the seven source rows; never truncate user data silently. Until one
-   of those lands, the live cutover cannot pass the turns domain.
+   repair the source rows; never truncate user data silently. Until one of
+   those lands, the live cutover cannot pass the turns domain. The scratch
+   measurement truncated only the seven copy rows and recorded their original
+   values; production was not modified.
 
 Fixed during the 2026-11-26 live-shape measurement:
 
@@ -506,9 +508,19 @@ during the 51-second snapshot window, confirming active writes.
   blocker 7. This is a measured lower bound for the import phase, not the full
   window.
 - A scratch-only normalization of the seven IDs (integrity still `ok`, counts
-  unchanged) completed the turns domain (1,236) and then exposed blocker 8;
-  the decode fix is in this tree. A further resume was still running when this
-  evidence was recorded, so no full-import wall-clock total is claimed here.
+  unchanged; the live source held nine by 18:12) completed the turns domain
+  (1,236) and then exposed blocker 8;
+  the decode fix is in this tree. A further resume imported 403,968 of
+  1,017,139 `storage_events` rows before it was stopped to verify the partial
+  target; no full-import wall-clock total is claimed here.
+- Partial-target verification: `--rollback` in 104.25 s returned
+  `rollbackSafe=true`, `sourceUntouched=true`,
+  `incompleteDomains=["storage_events"]`, six complete domains and 65 unchanged
+  domains. `tofu-db verify` in 33.72 s returned `verdict=ok missing_blocks=0`
+  on the 6.3 GB target at that point; `conversation_headers` was 268 and one
+  coordinator conversation matched the source exactly at 168 turns / 85
+  attempts. The importer never printed `ok/planId`, because the source blockers
+  above prevent a complete pass.
 - The production server restarted at 15:42 (manager log) while this measurement
   ran; this task did not issue it. The production selection stayed SQLite,
   `data/tofudb-authority` stayed absent, and `.env` kept its 2026-11-24 mtime

@@ -46,6 +46,54 @@ boundary, with request-scoped policy and typed failures. Alternatives rejected:
 per-channel retries; changing timeout numbers; probing with business requests;
 global monkeypatching of requests/httpx; treating every timeout as replay-safe.
 
+## Upstream proxy node rotation
+
+A configured proxy can be healthy while the node it selected is not.
+`lib/http_transport/proxy_rotation.py` is an action on the proxy layer, not
+another route selector: it repairs the node *behind* the configured proxy, so
+every existing route heals without a per-destination decision.
+
+It discovers the running local mihomo (process arguments plus the read-only
+`external-controller`/`secret` fields), probes every leaf member of the
+Selector that the target's rule uses through `GET /proxies/{name}/delay` (a
+real HTTP request through that node, not a TCP ping), selects the first node
+whose probe passed, verifies the target once through the same shared route
+construction (`lib.proxy.network_route_specs` +
+`lib.network_routes.probe_route`), and rolls back before trying the next
+probed candidate when that verification fails. The current selection is probed
+first, so a working node is never moved. Only runtime selection changes go
+through the controller; the mihomo configuration file is never modified, and
+the controller is restricted to loopback so a secret cannot be sent elsewhere.
+Dry-run is the default (`--apply` changes a selection), and every run writes a
+`proxy_node_rotation` audit record with the current-node verdict, each
+candidate's probe result, the chosen node, the end-to-end result and rollback
+state. All candidates failing returns a report naming each one and its
+failure; a successful switch is not escalated.
+
+Problem: the shared route layer could only choose among configured proxy
+routes, so a dead upstream node made every request on that route fail —
+`chatgpt.com` failed with `SSL_ERROR_SYSCALL` while another destination worked
+through the same local proxy. Decision: repair the upstream node at the proxy
+layer, using the provider's runtime API, and keep route admission unchanged.
+Alternatives rejected: a second domain-local route selector; replaying the
+business request against each node; writing `config.yaml`; treating a TCP
+connect as proof that a node works; switching to a node whose probe failed.
+
+```sh
+# Dry-run (default): probe the current node and its siblings, report only.
+python3 -m lib.http_transport.proxy_rotation --target https://chatgpt.com/
+# Apply the first node that passes the probe, then verify end to end.
+python3 -m lib.http_transport.proxy_rotation --target https://chatgpt.com/ --apply
+```
+
+The delay endpoint's `timeout` field is the provider's probe budget (named
+`MIHOMO_DELAY_TIMEOUT_MS`, not a product knob); the controller client's read
+bound is derived from it. Verification:
+`tests/proxy/test_proxy_node_rotation.py` covers probe, choice, apply,
+post-switch verification, rollback, all-candidates-failed, dry-run, rule-based
+group discovery, loopback/secret constraints, and a real loopback HTTP
+controller exercising the actual PUT/DELAY client.
+
 ## Provider pacing
 
 A provider that limits requests per window states the limit only in its

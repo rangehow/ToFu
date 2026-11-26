@@ -23,6 +23,9 @@ def test_record_storage_rpc_bounds_labels_and_buckets():
             'query', 'conversation.get', 0.012, 'success')
         observability.record_storage_rpc(
             'command', 'x' * 500, 0.2, 'explosion')
+        observability.record_storage_rpc(
+            'command', 'turn.create_pair', 0.02, 'error',
+            code='turn_in_progress')
         keys = list(store.histograms)
         assert keys, 'storage RPC histogram was not recorded'
         name, labels = keys[0][0], dict(keys[0][1])
@@ -32,6 +35,16 @@ def test_record_storage_rpc_bounds_labels_and_buckets():
             assert label_map['outcome'] in ('success', 'error')
             assert len(label_map['operation']) <= 96
         assert labels['operation'] == 'conversation.get'
+        assert 'code' not in labels  # success carries no extra axis
+        error_labels = next(
+            dict(raw) for _, raw in keys
+            if dict(raw)['operation'] == 'turn.create_pair')
+        assert error_labels['code'] == 'turn_in_progress'
+        unknown_code = next(
+            dict(raw) for _, raw in keys
+            if dict(raw)['outcome'] == 'error'
+            and dict(raw)['operation'] != 'turn.create_pair')
+        assert unknown_code['code'] == 'database_internal'
     finally:
         with store.lock:
             store.histograms.clear()
@@ -44,8 +57,8 @@ def test_client_call_records_success_and_failure(monkeypatch):
     recorded = []
     monkeypatch.setattr(
         storage_client, '_record_rpc',
-        lambda kind, operation, started, outcome: recorded.append(
-            (kind, operation, outcome)))
+        lambda kind, operation, started, outcome, code='': recorded.append(
+            (kind, operation, outcome, code)))
 
     instance = storage_client.StorageClient.__new__(
         storage_client.StorageClient)
@@ -67,7 +80,8 @@ def test_client_call_records_success_and_failure(monkeypatch):
     with pytest.raises(StorageError):
         instance._call('query', 'conversation.get', None, deadline=1.0)
 
-    assert [entry[2] for entry in recorded] == ['success', 'error']
+    assert [entry[2:] for entry in recorded] == [
+        ('success', ''), ('error', 'database_internal')]
     assert all(entry[0] == 'query' for entry in recorded)
 
 
@@ -93,7 +107,12 @@ def test_metrics_export_the_execution_hosts_histogram_beside_the_api_family(monk
 
     row = {'labels': {'kind': 'query', 'operation': 'turn.get', 'outcome': 'success'},
            'buckets': [0.001, 0.01], 'counts': [1, 3], 'sum': 0.02, 'count': 4}
-    answers = [{'histograms': [row]}, CommandControlUnavailable('not confirmed'), None]
+    error_row = {
+        'labels': {'kind': 'command', 'operation': 'turn.create_pair',
+                   'outcome': 'error', 'code': 'turn_in_progress'},
+        'buckets': [0.001, 0.01], 'counts': [0, 2], 'sum': 0.03, 'count': 2}
+    answers = [{'histograms': [row, error_row]},
+               CommandControlUnavailable('not confirmed'), None]
     owners = []
 
     def remote(app, *, user_id):
@@ -118,6 +137,10 @@ def test_metrics_export_the_execution_hosts_histogram_beside_the_api_family(monk
     assert f'tofu_execution_storage_rpc_seconds_bucket{{{series},le="+Inf"}} 4' in text
     assert f'tofu_execution_storage_rpc_seconds_sum{{{series}}} 0.02' in text
     assert f'tofu_execution_storage_rpc_seconds_count{{{series}}} 4' in text
+    error_series = ('code="turn_in_progress",kind="command",'
+                    'operation="turn.create_pair",outcome="error"')
+    assert (f'tofu_execution_storage_rpc_seconds_count{{{error_series}}} 2'
+            in text)
     assert 'tofu_execution_metrics_available 1' in text
     # An unconfirmed read is unavailable, never an empty histogram.
     unavailable = asyncio.run(scrape())

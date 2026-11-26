@@ -2564,12 +2564,21 @@ owner re-reads and replays it; any other StorageError answered below 500 is
 an INFO `refused a domain request`; everything else stays WARNING.
 Classification is never derived from message text (the sole exception is the
 canonical command-id-reuse sentinel, a caller bug rather than a concurrency
-signal), and no code is silenced.
+signal), and no code is silenced: every client-side `tofu_storage_rpc_seconds`
+series with `outcome=error` carries the classified `code` label, so a verdict
+kept out of the INFO log stays attributable per operation and code at
+`/metrics` (the resident execution host's `tofu_execution_storage_rpc_seconds`
+mirror includes the same label). The metric is recorded at the one client
+boundary that defines the outcome, so this covers transport timeouts and
+local refusals the writer never sees, not only writer-classified jobs.
 Alternatives rejected: message matching (fragile), logging every refusal at
 WARNING (the defect), keeping a handled concurrency signal in the INFO
-failure stream, or suppressing conflicts (they are the caller's CAS retry
-signal). Verify
-`tests/storage_authority_sql/test_turn_lane_witness.py::test_writer_classifies_domain_verdicts_out_of_the_failure_stream`.
+failure stream, a first-occurrence INFO line (stateful, lost on restart, and
+still noisy across operations), or suppressing conflicts (they are the
+caller's CAS retry signal). Verify
+`tests/storage_authority_sql/test_turn_lane_witness.py::test_writer_classifies_domain_verdicts_out_of_the_failure_stream`
+and
+`tests/storage/test_storage_application_contract.py::test_storage_rpc_error_metric_names_the_concurrency_verdict`.
 
 **A model-routing CAS conflict is replayed, not thrown at the caller (decision
 2026-11-26).** Problem: `model_routing.commit` compared the caller's
@@ -2893,6 +2902,10 @@ backend.
 progress, sustaining a timeout storm; one uninterrupted ~37 s scan restored millisecond reads.
 **Decision.** `lib/storage/warmup.py` runs representative replay-safe reads of conversation, record,
 task-results, timer and credential families in a **post-ready**, lifecycle-owned keeper thread.
+Owner-scoped conversation and timer probes carry the same explicit `user_id` the authority
+admits (minimum 1); those operations take no `tenant_id` because their SQL predicates are
+owner-only. Without it the authority rejected three probes per pass and the keeper reported
+three false WARNINGs at every boot and maintenance round.
 `TOFU_STORAGE_KEEP_WARM_INTERVAL_SECONDS` defaults to 300 s; zero disables periodic warming, not
 that initial pass. `TOFU_STORAGE_WARMUP_DEADLINE_SECONDS` (180 s) and
 `TOFU_STORAGE_WARMUP_BOOT_BUDGET_SECONDS` (600 s) retain per-op and initial-pass bounds.

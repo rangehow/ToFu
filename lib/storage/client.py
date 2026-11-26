@@ -88,12 +88,17 @@ def _process_response_frame_admission() -> FrameByteAdmission:
 
 
 def _record_rpc(kind: str, operation: str, started_at: float,
-                outcome: str) -> None:
-    """Best-effort latency record; metrics must never break the RPC path."""
+                outcome: str, code: str = '') -> None:
+    """Best-effort latency record; metrics must never break the RPC path.
+
+    An error always passes its classified code so the histogram can attribute
+    a failure the writer only logs at DEBUG (concurrency verdicts).
+    """
     try:
         from lib.observability import record_storage_rpc
         record_storage_rpc(
-            kind, operation, time.monotonic() - started_at, outcome)
+            kind, operation, time.monotonic() - started_at, outcome,
+            code=code)
     except Exception as e:
         # Metrics must never break the RPC path; trace and continue.
         logger.debug('[StorageClient] rpc metrics record dropped: %s', e)
@@ -311,14 +316,14 @@ class StorageClient:
                     if command_replay_safe and retry_classified and exhausted:
                         with self._transport_metrics_lock:
                             self._pre_dispatch_command_retry_exhaustions += 1
-                    _record_rpc(kind, operation, started_at, 'error')
+                    _record_rpc(kind, operation, started_at, 'error', exc.code)
                     raise
                 remaining = stop_at - time.monotonic()
                 if remaining <= 0.05:
                     if command_replay_safe:
                         with self._transport_metrics_lock:
                             self._pre_dispatch_command_retry_exhaustions += 1
-                    _record_rpc(kind, operation, started_at, 'error')
+                    _record_rpc(kind, operation, started_at, 'error', exc.code)
                     raise
                 if command_replay_safe:
                     with self._transport_metrics_lock:
@@ -331,7 +336,7 @@ class StorageClient:
                         kind, operation, attempt + 2, attempts, delay,
                         exc.code, str(exc)[:160])
                 time.sleep(delay + random.uniform(0.0, min(0.025, delay)))
-        _record_rpc(kind, operation, started_at, 'error')
+        _record_rpc(kind, operation, started_at, 'error', 'database_internal')
         raise StorageError(  # unreachable: loop either returns or raises
             'database_internal', 'Storage retry loop exited unexpectedly')
 
@@ -502,7 +507,8 @@ class StorageClient:
                 if isinstance(answer, StorageError):
                     if answer.retryable and answer.code in _RETRYABLE_CODES:
                         continue
-                    _record_rpc('query', operation, started_at, 'error')
+                    _record_rpc('query', operation, started_at, 'error',
+                                answer.code)
                 else:
                     _record_rpc('query', operation, started_at, 'success')
                     observe_storage_service('query', operation, time.monotonic() - started_at)

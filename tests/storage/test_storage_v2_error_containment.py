@@ -71,8 +71,8 @@ def _recorded_metrics(monkeypatch: pytest.MonkeyPatch):
     records = []
     monkeypatch.setattr(
         v2_module, '_record_rpc',
-        lambda kind, operation, started_at, outcome: records.append(
-            (kind, operation, outcome)))
+        lambda kind, operation, started_at, outcome, code='': records.append(
+            (kind, operation, outcome, code)))
     return records
 
 
@@ -106,9 +106,10 @@ def test_native_codec_exceptions_become_typed_protocol_errors(
     error = excinfo.value
     assert error.code == 'database_protocol_error'
     assert type(native).__name__ in error.message
-    # Metrics ran for the failure exactly like every other RPC failure.
+    # Metrics ran for the failure exactly like every other RPC failure, and
+    # the classified code is retrievable without a log line.
     assert _recorded_metrics == [
-        ('query', 'conversation.count', 'error')]
+        ('query', 'conversation.count', 'error', 'database_protocol_error')]
     client.close()
 
 
@@ -128,7 +129,7 @@ def test_request_oversize_maps_to_the_payload_cap(message, _recorded_metrics):
     assert error.retryable is False
     assert message in error.message
     assert _recorded_metrics == [
-        ('query', 'conversation.count', 'error')]
+        ('query', 'conversation.count', 'error', 'storage_payload_too_large')]
     # Close deterministically: an inline ``_client().query(...)`` drops the
     # client, and its GC-time ``__del__`` closes the retained pool session at
     # an arbitrary later point — which can land inside a later test that
@@ -182,7 +183,7 @@ def test_embedded_payload_bound_maps_to_the_payload_cap(_recorded_metrics):
     # Deterministic: no retry storm re-issuing an undeliverable request.
     assert _Runtime.calls == 1
     assert _recorded_metrics == [
-        ('query', 'conversation.count', 'error')]
+        ('query', 'conversation.count', 'error', 'storage_payload_too_large')]
     client.close()
 
 
@@ -218,7 +219,7 @@ def test_embedded_codec_failure_is_contained_identically(
         client.query('conversation.count', {}, deadline=1.0)
     assert excinfo.value.code == 'database_protocol_error'
     assert _recorded_metrics == [
-        ('query', 'conversation.count', 'error')]
+        ('query', 'conversation.count', 'error', 'database_protocol_error')]
     client.close()
 
 

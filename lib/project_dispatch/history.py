@@ -170,22 +170,32 @@ class RecipientOrigins:
                 raise StorageError('database_integrity', 'Invalid dispatch page')
             if not rows:
                 raise StorageError('database_integrity', 'Dispatch history index is incomplete')
+            page = []
             for row in rows:
                 index = row.get('value') if isinstance(row, dict) else None
                 if (not isinstance(index, dict) or not isinstance(row.get('key'), str)
                         or row['key'] <= after or not isinstance(index.get('id'), str)
                         or type(index.get('sequence')) is not int or index['sequence'] < 1):
                     raise StorageError('database_integrity', 'Invalid dispatch page cursor')
-                found = store.query('get', collection='assignments', id=key(index['id']))
+                page.append((row['key'], index['id'], index['sequence']))
+            # One pipelined exchange per page, not one round trip per admission:
+            # the cold first read of one project is on the office's page-load
+            # path, where N sequential reads across several projects exhausted
+            # the browser's 12 s coordination deadline (2026-11-26).
+            documents = store.get_many([('assignments', ident) for _, ident, _ in page])
+            for row_key, ident, sequence in page:
+                found = documents[('assignments', ident)]
+                if isinstance(found, StorageError):
+                    raise found
                 envelope = found.get('value') if isinstance(found, dict) else None
                 record = envelope.get('record') if isinstance(envelope, dict) else None
-                if (not isinstance(record, dict) or record.get('id') != index['id']
-                        or envelope.get('sequence') != index['sequence']):
+                if (not isinstance(record, dict) or record.get('id') != ident
+                        or envelope.get('sequence') != sequence):
                     raise StorageError('database_integrity', 'History index lost assignment evidence')
                 pair = _provenance(record.get('request'))
                 if pair and pair[0] not in consumed.origins:
                     added.setdefault(*pair)
-                after, count = row['key'], count + 1
+                after, count = row_key, count + 1
         if consumed is stored and count == consumed.count:
             return consumed.origins
         fresh = _Consumed(weakref.ref(client), after, count,

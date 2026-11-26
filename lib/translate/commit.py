@@ -297,6 +297,36 @@ def content_guard_refusal_recorded(projection: Mapping[str, Any]) -> bool:
     return False
 
 
+#: Provider/route availability verdicts. A turn that reached one waited out a
+#: full translation deadline without a provider; re-spawning it on every boot
+#: or conversation open only repeats that wait. The 2026-11-26 outage left 30
+#: translation, 104 provider and 75 sync carriers active while ordinary reads
+#: timed out behind them.
+TRANSLATION_UNAVAILABLE_REASONS = frozenset({'timeout', 'no_slot'})
+
+
+def translation_unavailable_recorded(projection: Mapping[str, Any]) -> bool:
+    """Whether this turn's last terminal verdict was provider unavailability.
+
+    Unlike a content refusal, this says nothing about the text; it says the
+    provider could not answer that attempt. The marker stays visible and a
+    later attempt (a new Turn or an operator retry) may still succeed, but the
+    boot/open sweep must not fan the same unavailable provider out again.
+    """
+    from lib.turn_projection_patch import normalize_projection_document
+
+    normalized = normalize_projection_document(projection)
+    translation = normalized.get('translation')
+    markers = [normalized.get('_translateFailed')]
+    if isinstance(translation, Mapping):
+        markers.extend((translation.get('sendFailure'), translation.get('failure')))
+    return any(
+        isinstance(marker, Mapping)
+        and marker.get('reason') in TRANSLATION_UNAVAILABLE_REASONS
+        for marker in markers
+    )
+
+
 def mark_turn_translation_failed(
     conversation_id: str,
     turn_id: str,

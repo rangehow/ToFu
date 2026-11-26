@@ -288,9 +288,9 @@ def get_server_config():
         'enabled': mt_provider_cfg.get('enabled', False),
     }
 
-    # Upload-shrink policy — single source of truth for image re-encode rules.
-    # Frontend compressImage() reads this to mirror the backend exactly, so
-    # the browser doesn't double-shrink what the server would have kept.
+    # Upload policy — single source of truth for the image downscale boundary.
+    # Frontend compressImage() applies the same cap; the server then keeps the
+    # browser's output bytes unchanged, so an upload is encoded at most once.
     try:
         from routes.upload import get_upload_policy
         upload_policy = get_upload_policy()

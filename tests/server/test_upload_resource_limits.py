@@ -50,9 +50,12 @@ def test_preview_decode_uses_seekable_source_without_whole_source_read(monkeypat
             return super().read(size)
     source=BoundedReads(_png()+b'x'*(33*1024*1024))
     assert upload._upload_image_dimension_error(source) is None
+    # Within the long-side cap: the source is not decoded or re-encoded, and
+    # the padded tail is never read into memory.
     preview,extension,info=upload._shrink_upload_image(source,'png')
-    assert info['shrunk'] is True and isinstance(preview,bytes)
-    assert len(preview)<33*1024*1024
+    assert preview is source
+    assert info['shrunk'] is False
+    assert info['reason'].startswith('within_max_dimension')
 
 
 def test_invalid_base64_and_svg_still_fail_closed(flask_client):

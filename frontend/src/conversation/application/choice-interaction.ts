@@ -25,6 +25,9 @@ export interface ChoiceInteractionDependencies {
   /** The question in the reading language when the conversation translates (null: show it as written).
    * Display only: answers and quotes keep the original question and option labels. */
   displayTranslation?(request: GuidanceDisplayRequest, signal: AbortSignal): Promise<GuidanceDisplayText | null>;
+  /** The office person panel renders the question before its reading-language copy, then applies it through
+   * `display`. Every other surface keeps the copy in `load`, as before. */
+  deferDisplayTranslation?: boolean;
 }
 export interface GuidanceDisplayRequest { conversationId: string; guidanceId: string; question: string; options: string[]; descriptions: string[] }
 export interface GuidanceDisplayText { question: string; options?: string[]; descriptions?: string[] }
@@ -59,6 +62,9 @@ export function createChoiceInteractionPorts(dependencies: ChoiceInteractionDepe
   const displays = new Map<string, GuidanceDisplayText>();
   // What this mount already read, so the slow display copy does not read the Turn again.
   const loaded = new Map<string, ChoiceInteraction>();
+  const toDisplay = (display: GuidanceDisplayText) => ({
+    displayQuestion: display.question, ...(display.options ? { displayOptions: display.options } : {}),
+    ...(display.descriptions ? { displayDescriptions: display.descriptions } : {}) });
   const withDisplay = (value: ChoiceInteraction): ChoiceInteraction => {
     const display = displays.get(value.interactionId);
     if (!display) return value;
@@ -135,10 +141,24 @@ export function createChoiceInteractionPorts(dependencies: ChoiceInteractionDepe
     load: async (interactionId, signal) => {
       const value = project(await read(interactionId, signal), interactionId);
       loaded.set(interactionId, value);
-      // The question as written is answerable now; the reading-language copy arrives through display().
+      if (!dependencies.deferDisplayTranslation && dependencies.displayTranslation
+          && value.mode !== 'batch' && value.question.trim()) {
+        // Classic surfaces keep the reading-language copy in the first projection.
+        let display: GuidanceDisplayText | null = null;
+        try {
+          display = await dependencies.displayTranslation({ conversationId, guidanceId: interactionId, question: value.question,
+            options: value.options, descriptions: value.descriptions ?? [] }, signal);
+        } catch {
+          display = null; // The question as written is still answerable.
+        }
+        if (signal.aborted) throw new Error('Disposed interaction');
+        if (display?.question) displays.set(interactionId, display);
+      }
       return withDisplay(value);
     },
     display: async (interactionId, signal) => {
+      const cached = displays.get(interactionId);
+      if (cached) return toDisplay(cached);
       if (!dependencies.displayTranslation) return null;
       const value = loaded.get(interactionId) ?? project(await read(interactionId, signal), interactionId);
       if (value.mode === 'batch' || !value.question.trim()) return null;
@@ -152,8 +172,7 @@ export function createChoiceInteractionPorts(dependencies: ChoiceInteractionDepe
       if (signal.aborted) throw new Error('Disposed interaction');
       if (!display?.question) return null;
       displays.set(interactionId, display);
-      return { displayQuestion: display.question, ...(display.options ? { displayOptions: display.options } : {}),
-        ...(display.descriptions ? { displayDescriptions: display.descriptions } : {}) };
+      return toDisplay(display);
     },
     submit: async (interactionId, response, commandId, signal) => {
       const turn = await read(interactionId, signal);

@@ -151,7 +151,7 @@ describe('non-blocking questions answer through the chat', () => {
     const replyInChat = vi.fn(async () => 'sent' as const);
     const ports = createChoiceInteractionPorts({ conversationId: 'owned', turnId: 'turn',
       readTurn: async () => asked({ guidanceDefault: 'Under 500' }), createAttempt: vi.fn(), commandId: () => 'cmd',
-      replyInChat, displayTranslation });
+      replyInChat, displayTranslation, deferDisplayTranslation: true });
     const loaded = await ports.load('hg_chat', signal());
     // The card renders the question as written; the reading-language copy is a later, separate read.
     expect(loaded).toMatchObject({ defaultAnswer: 'Under 500', question: 'Which nightly budget?',
@@ -179,10 +179,22 @@ describe('non-blocking questions answer through the chat', () => {
 
   it('renders the question without waiting for a slow reading-language copy', async () => {
     const ports = createChoiceInteractionPorts({ conversationId: 'owned', turnId: 'turn', readTurn: async () => asked(),
-      createAttempt: vi.fn(), commandId: () => 'cmd', displayTranslation: () => new Promise(() => {}) });
+      createAttempt: vi.fn(), commandId: () => 'cmd', displayTranslation: () => new Promise(() => {}),
+      deferDisplayTranslation: true });
     const loaded = await ports.load('hg_chat', signal());
     expect(loaded.question).toBe('Which nightly budget?');
     expect(loaded.state).toBe('pending');
+  });
+
+  it('keeps the reading-language copy in a classic load', async () => {
+    const ports = createChoiceInteractionPorts({ conversationId: 'owned', turnId: 'turn', readTurn: async () => asked(),
+      createAttempt: vi.fn(), commandId: () => 'cmd',
+      displayTranslation: async () => ({ question: '每晚预算是多少？', options: ['500 以下', '500 到 1000'] }) });
+    const loaded = await ports.load('hg_chat', signal());
+    expect(loaded).toMatchObject({ displayQuestion: '每晚预算是多少？',
+      displayOptions: ['500 以下', '500 到 1000'] });
+    // The later display call reuses the copy already in the projection.
+    await expect(ports.display!('hg_chat', signal())).resolves.toMatchObject({ displayQuestion: '每晚预算是多少？' });
   });
 
   it('refuses without a chat reply port rather than inventing a guidance command', async () => {

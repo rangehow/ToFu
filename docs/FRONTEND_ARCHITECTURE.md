@@ -3359,9 +3359,10 @@ left the section saying "unreadable" for work that was still progressing. A fail
 `lead_deliverable` hint arrives; rendering never re-reads it. When the office facts carry the complete
 decision index, owner questions come from those facts alone and the office starts no per-lead Turn snapshot;
 a server without that coverage falls back to the tail read, and each question's card reads its own Turn when
-the owner opens it. The answer control paints the question as written as soon as that Turn answers, then
-applies the conversation's reading-language copy through the shared choice port's non-blocking `display`
-read; a slow or failing translation no longer holds the question at "loading". "Full conversation", "answer in the
+the owner opens it. In the office panel the answer control paints the question as written as soon as that
+Turn answers, then applies the conversation's reading-language copy through the shared choice port's
+non-blocking `display` read; a slow or failing translation no longer holds the question at "loading".
+Classic cards keep the copy in their first projection, as before. "Full conversation", "answer in the
 conversation" and a merged result's Turn leave the office for the classic view at that place
 (`WorldShell.openConversation` / `openQuestion`; the office stays the landing view). The brief follows the
 application theme through the `--office-*` tokens (walnut paper in dark, warm paper in light/tofu).

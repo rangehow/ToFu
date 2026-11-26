@@ -15133,20 +15133,21 @@ function _conversationReadState(conversationOrId) {
 /* Ports of the one ask_human answer control (rich-response/guidance-answer.ts) for one question's Turn:
  * the classic card answers in the open conversation; a card outside it (the studio person panel) first
  * opens that conversation so the quoted chat reply leaves through the same composer and send pipeline. */
-function _guidanceAnswerPorts(conversationId, turnId, replyInChat) {
+function _guidanceAnswerPorts(conversationId, turnId, replyInChat, options = {}) {
   return createAuthenticatedChoiceInteractionPorts({
     conversationId, turnId,
     commandId: createTurnCommandId,
     text: (key, fallback) => { const value = typeof t === 'function' ? t(key) : ''; return value && value !== key ? value : fallback; },
     replyInChat,
     displayTranslation: (request) => _guidanceDisplayTranslation(request),
+    deferDisplayTranslation: Boolean(options.deferDisplayTranslation),
   });
 }
-runtimeScope.guidanceAnswerPorts = (conversationId, turnId) => _guidanceAnswerPorts(
+runtimeScope.guidanceAnswerPorts = (conversationId, turnId, options) => _guidanceAnswerPorts(
   conversationId, turnId, async (request) => {
     if (getActiveConv()?.id !== request.conversationId) await loadConversation(request.conversationId);
     return replyToGuidanceInChat(request);
-  });
+  }, options);
 
 /* A question card reads in the conversation's language: when the conversation translates, the question
  * and its options are shown translated (EN->CN, the same browser translation the retained question

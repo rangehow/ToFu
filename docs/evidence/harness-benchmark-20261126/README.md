@@ -53,6 +53,16 @@ agentic 编码 CLI（Claude Code、Codex CLI/Cloud）、托管 agent 产品（De
 
 > 每行三列：他们怎么做 / ToFu 今天怎么做（file:line）/ 差距。差距为“ToFu 领先”时也明确写，不为了凑差距而造差距。
 
+| 轴 | 他们怎么做（代表） | ToFu 今天（file:line） | 差距 |
+|---|---|---|---|
+| 子任务编排 | Claude Code subagents/agent teams；Devin 并行 sessions；Codex Cloud 并行任务 | `delegate_project_work` 立即返回、独立 birth、review loop、poll phases（`docs/PROJECT_COORDINATION.md:6573-6650`、`:721-790`；`lib/conversations/review_loops.py:39`） | ToFu 是 Coordinator 驱动，没有共享可领取任务列表；board↔assignment 覆盖事实为 0（G1） |
+| 任务/所有权语义 | Claude Code lead-assign/self-claim + file lock（文件所有权仅建议）；Devin pause/takeover；Temporal workflow/run identity | immutable grant/binding/association/workspace；cancel revokes；proof-only residue（`lib/project_dispatch/repository.py:1428-1449`、`:1637-1651`、`lib/project_mod/stale_residue.py:36-79`） | authority 更强；board 不显示 owner；无跨 binding handoff；路径所有权仅事后 radar（G1/G4/G5） |
+| 进度/可观测性 | Claude Code agent view（15s row summary）；Devin unified Progress；Codex Cloud 实时进度+日志引用 | 看板 one source、typed blocker、due commitment、双时钟 liveness、provider wait（`lib/conversations/coordinator_progress.py:1-52`、`lib/tasks_pkg/liveness.py:99-124`、`lib/tasks_pkg/provider_wait.py:1-31`） | `progress` 是 prose；`in_progress` 可无 live dispatch；无 `lastEvidenceAt` 投影；`workEvidence` coverage=unknown（G2） |
+| 中断恢复 | Claude Code checkpoint//rewind/resume（背景 subagent 不恢复）；LangGraph super-step checkpoint/pending writes；Temporal event-history replay | restart-paused Turn 自动续、interrupted tool round 不重跑、swarm 子 agent 恢复（`docs/RUN_CONTINUITY.md:32-239`、`:1358-1425`、`:1428-1485`） | ToFu 在 agent-specific 恢复上领先；没有 Claude Code 式一键 code+conversation rewind（整轮回退被明确拒绝） |
+| 权限/边界 | Claude Code allow/ask/deny；Codex sandbox+approval+managed network；Copilot cloud sandbox/Actions | default deny、workspace 隔离、approval delegate 不放宽（`lib/project_dispatch/scope.py:437-438`、`docs/contracts/TOOL_EXECUTION_POLICY.md:458-475`、`:777-806`） | 执行边界同级或更强；缺用户可编辑的规则/解释视图（需 owner 决定，不改默认值） |
+| 错误诚实度 | Claude Code 明确写 status lag/checkpoint 限制；Codex Cloud 日志/测试引用；Copilot 明说 logs 不替代 review | typed error envelope、结构化 intent stall、board 明说非 evidence（`lib/error_envelope/__init__.py:1-30`、`lib/tasks_pkg/stream_handler/_intent_stall.py:239-256`、`lib/conversations/coordinator_progress.py:1-15`） | 错误消息强；completed 无证据（0/133）、in_progress 可无 live dispatch（G2/G3） |
+| 延迟/流式 | Codex SSE+prompt cache+compaction；Claude Code agent view；Devin 实时 shell/IDE | warm TTFR 102ms、settle 14.3ms、0 prefix breaks、SSE replay；20-session 125–221ms；cold start 7.4s（`docs/HARNESS_PERFORMANCE.md:76-110`、`:381-386`、`:1628-1637`） | warm 流式领先；cold start 7.4s vs ≤2s；单 session steady 45.8ms vs codex 38.3ms（G6） |
+
 ### 3.1 子任务编排
 
 **他们怎么做**

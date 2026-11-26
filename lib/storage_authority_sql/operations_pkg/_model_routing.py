@@ -152,10 +152,14 @@ def _model_routing_commit(session: Session, payload: Mapping[str, Any]) -> Any:
     accounts = document.get('subscription_accounts', [])
     if not isinstance(accounts, list):
         raise StorageError('database_protocol_error', 'Invalid subscription accounts')
+    # The aggregate is opaque at this persistence boundary: an unreadable
+    # ``credentials`` shape is retained for the owner to repair, not rejected
+    # here. Only the plan-key account check below needs the readable ids.
+    credentials = document.get('credentials', [])
     credential_ids = {
-        row.get('credential_id') for row in document.get('credentials', [])
+        row.get('credential_id') for row in credentials
         if isinstance(row, dict) and row.get('credential_id')
-    }
+    } if isinstance(credentials, list) else set()
     for account in accounts:
         if not isinstance(account, dict):
             raise StorageError('database_protocol_error', 'Invalid subscription account')

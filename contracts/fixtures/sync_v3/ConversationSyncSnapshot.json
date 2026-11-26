@@ -135,7 +135,10 @@
                 },
                 "forwardedFrom": {
                   "conversationId": "s",
+                  "excerpt": "s",
                   "instructionId": "s",
+                  "question": "s",
+                  "questionId": "s",
                   "steerId": "s",
                   "turnId": "s"
                 },
@@ -231,7 +234,10 @@
                 },
                 "forwardedFrom": {
                   "conversationId": "s",
+                  "excerpt": "s",
                   "instructionId": "s",
+                  "question": "s",
+                  "questionId": "s",
                   "steerId": "s",
                   "turnId": "s"
                 },
@@ -306,7 +312,10 @@
                 },
                 "forwardedFrom": {
                   "conversationId": "s",
+                  "excerpt": "s",
                   "instructionId": "s",
+                  "question": "s",
+                  "questionId": "s",
                   "steerId": "s",
                   "turnId": "s"
                 },
@@ -401,7 +410,10 @@
                 },
                 "forwardedFrom": {
                   "conversationId": "s",
+                  "excerpt": "s",
                   "instructionId": "s",
+                  "question": "s",
+                  "questionId": "s",
                   "steerId": "s",
                   "turnId": "s"
                 },
@@ -736,7 +748,10 @@
           },
           "forwardedFrom": {
             "conversationId": "s",
+            "excerpt": "s",
             "instructionId": "s",
+            "question": "s",
+            "questionId": "s",
             "steerId": "s",
             "turnId": "s"
           },

@@ -140,12 +140,52 @@ def _backfill_legacy_observation_attempt_ids(turn: Any) -> Any:
     }
 
 
+_LEGACY_LAST_ROUND_USAGE_ATTRIBUTION_FIELDS = (
+    "subscriptionProvider",
+    "accountId",
+)
+
+
+def _drop_legacy_last_round_usage_attribution(turn: Any) -> Any:
+    """Drop dispatch attribution leaked into ``lastRoundUsage`` by 0.19.3.
+
+    ``subscriptionProvider`` and ``accountId`` are per-request ledger markers
+    (``apiRounds``), not serving-route or prompt-size facts. A pre-fix build
+    spread them into the closed ``TurnLastRoundUsage`` schema, so one such
+    Turn failed the whole snapshot decode. New writes keep them on the
+    ledger; this lift repairs only these two known legacy keys. Any other
+    undeclared field still fails closed at decode. Copy-on-write.
+    """
+    if not isinstance(turn, dict):
+        return turn
+    projection = turn.get("projection")
+    if not isinstance(projection, dict):
+        return turn
+    last_round = projection.get("lastRoundUsage")
+    if not isinstance(last_round, dict) or not any(
+        key in last_round for key in _LEGACY_LAST_ROUND_USAGE_ATTRIBUTION_FIELDS
+    ):
+        return turn
+    return {
+        **turn,
+        "projection": {
+            **projection,
+            "lastRoundUsage": {
+                key: value
+                for key, value in last_round.items()
+                if key not in _LEGACY_LAST_ROUND_USAGE_ATTRIBUTION_FIELDS
+            },
+        },
+    }
+
+
 # Persisted-read adapter registry: every legacy-shape lift applied at the
 # snapshot/turn-page read boundary, in registration order. Each adapter is
 # copy-on-write and must be pinned by a legacy fixture under
 # contracts/fixtures/sync_v3/ (tests/conversation_sync/test_wire_fixtures.py).
 TURN_READ_ADAPTERS: tuple[Callable[[Any], Any], ...] = (
     _backfill_legacy_observation_attempt_ids,
+    _drop_legacy_last_round_usage_attribution,
 )
 
 

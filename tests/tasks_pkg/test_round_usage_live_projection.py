@@ -146,8 +146,9 @@ def test_emit_stashes_openai_convention_prompt_includes_cache(monkeypatch):
 
 def test_emit_stashes_credential_free_response_route(monkeypatch):
     """The finish footer gets an explicit serving route without retaining the
-    API key or unrelated dispatcher timing diagnostics."""
+    API key, dispatcher diagnostics, or subscription ledger attribution."""
     import lib.tasks_pkg.llm_fallback._usage as usage_mod
+    from lib.conversation_sync.validation import decode
 
     monkeypatch.setattr(usage_mod, 'append_event', lambda task, ev: None)
     task = _task()
@@ -159,12 +160,15 @@ def test_emit_stashes_credential_free_response_route(monkeypatch):
             'provider_id': 'oauth_codex',
             'key': 'codex_slot_0',
             'key_tail': '9abc',
+            'account_id': 'oa_' + 'b' * 32,
+            'subscription_provider': 'codex',
             'api_key': 'must-not-project',
             'latency_ms': 1234,
         },
     }, tag='R2')
 
-    assert task['_lastRoundUsage'] == {
+    usage = task['_lastRoundUsage']
+    assert usage == {
         'round': 2,
         'model': 'sol',
         'resolvedModel': 'gpt-5.6-sol',
@@ -175,6 +179,54 @@ def test_emit_stashes_credential_free_response_route(monkeypatch):
         'tokensIn': 1200,
         'tokensOut': 50,
     }
+    # The producer-side executable spec: the closed generated schema must
+    # accept the projection at construction, before any durable write.
+    assert decode('TurnLastRoundUsage', usage) is usage
+
+
+def test_round_ledger_keeps_subscription_attribution(monkeypatch):
+    """Attribution is evidence on the per-request ledger, not a route field."""
+    import lib.tasks_pkg.llm_fallback._usage as usage_mod
+    from lib.conversation_sync.validation import decode
+
+    monkeypatch.setattr(usage_mod, 'append_event', lambda task, ev: None)
+    task = _task()
+    rounds = []
+    usage_mod.record_attempt_usage(
+        task,
+        {
+            'prompt_tokens': 1200,
+            'completion_tokens': 50,
+            '_dispatch': {
+                'model': 'gpt-6.2-sol',
+                'provider_id': 'oauth_codex',
+                'account_id': 'oa_' + 'b' * 32,
+                'subscription_provider': 'codex',
+            },
+        },
+        'gpt-6.2-sol',
+        1,
+        {},
+        rounds,
+        tag='R1',
+    )
+
+    assert rounds[0]['subscriptionProvider'] == 'codex'
+    assert rounds[0]['accountId'] == 'oa_' + 'b' * 32
+    assert 'subscriptionProvider' not in task['_lastRoundUsage']
+    assert 'accountId' not in task['_lastRoundUsage']
+    assert decode('TurnLastRoundUsage', task['_lastRoundUsage'])
+
+
+def test_turn_last_round_usage_stays_closed_to_attribution_fields():
+    from lib.conversation_sync.validation import ContractViolation, decode
+
+    for leaked in (
+        {'subscriptionProvider': 'codex'},
+        {'accountId': 'oa_' + 'b' * 32},
+    ):
+        with pytest.raises(ContractViolation):
+            decode('TurnLastRoundUsage', {'model': 'm', **leaked})
 
 
 def test_billed_discarded_round_emits_but_does_not_replace_response(monkeypatch):

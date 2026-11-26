@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Subscription accounts and directory API",
-  "description": "One vocabulary for every subscription login: OAuth account generations and plan-key accounts share inventory, aliasing, default selection and removal. Methods differ only in how an account is authorized.",
+  "description": "One vocabulary for every subscription login: OAuth account generations, plan-key accounts, and verified local-CLI profiles share inventory, aliasing, default selection and removal. Methods differ only in how an account is authorized; a local_cli row names a vendor-CLI-owned credential and stores no secret.",
   "$defs": {
     "provider": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"},
     "method": {"enum": ["browser", "device", "api_key"]},
-    "accountMethod": {"enum": ["oauth", "api_key"]},
+    "accountMethod": {"enum": ["oauth", "api_key", "local_cli"]},
     "revision": {"type": "integer", "minimum": 0},
     "accountId": {"type": "string", "pattern": "^oa_[a-f0-9]{32}$"},
     "flowId": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
@@ -84,7 +84,7 @@
         "provider": {"$ref": "#/$defs/provider"},
         "name": {"type": "string"},
         "brand": {"type": "string"},
-        "method": {"enum": ["oauth", "plan_key"]},
+        "method": {"enum": ["oauth", "plan_key", "local_cli"]},
         "multi_account": {"type": "boolean"},
         "connected": {"type": "boolean"},
         "account_count": {"type": "integer", "minimum": 0},

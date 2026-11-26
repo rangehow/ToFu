@@ -1,0 +1,110 @@
+/** The office's painted wall signage. Anchors follow the floor, while the type and padding have CSS-pixel
+ * minimums. A room sign spends its width on the name first and loses decorative detail before shrinking type. */
+import { fitLabel } from './label-fit';
+import { rr, type Ctx } from './paint';
+import type { Team } from './model';
+
+const PADDING = 8;
+const GAP = 8;
+const CHIP = 8;
+const BAR = 24;
+const BAR_GAP = 5;
+const CREAM = '#fbf1da';
+const MUTED = '#deccb1';
+const NAME_RAIL = 2;
+const roomTitleSize = (scale: number) => Math.max(13, Math.round(14 * scale));
+export const roomSignHeight = (scale: number) => roomTitleSize(scale) + PADDING;
+
+export function layoutRoomSign(name: string, tally: string, routine: string, maxWidth: number,
+  measureName: (text: string) => number, measureMeta: (text: string) => number) {
+  const titleWidth = measureName(name);
+  const hasChip = PADDING + CHIP + GAP + titleWidth + PADDING <= maxWidth;
+  // Reclaim the chip's slot for glyphs in a tight room; the colour still marks the edge of the sign.
+  const textStart = hasChip ? PADDING + CHIP + GAP : PADDING + NAME_RAIL;
+  const endPad = hasChip ? PADDING : PADDING / 2;
+  const title = fitLabel(name, maxWidth - textStart - endPad, measureName);
+  if (!title || title === '…') return null;
+  let width = textStart + measureName(title) + endPad;
+  const tallyWidth = tally ? GAP + measureMeta(tally) : 0;
+  const showTally = Boolean(tallyWidth && width + tallyWidth <= maxWidth);
+  if (showTally) width += tallyWidth;
+  const routineWidth = routine ? GAP + measureMeta(routine) : 0;
+  const showRoutine = Boolean(routineWidth && (!tally || showTally) && width + routineWidth <= maxWidth);
+  if (showRoutine) width += routineWidth;
+  const showBar = showTally && width + BAR + BAR_GAP <= maxWidth;
+  if (showBar) width += BAR + BAR_GAP;
+  return { title, textStart, width, hasChip, showTally, showRoutine, showBar };
+}
+
+function plaque(ctx: Ctx, x: number, y: number, width: number, height: number) {
+  ctx.fillStyle = 'rgba(40, 24, 12, 0.24)'; rr(ctx, x, y + 1, width, height, 5); ctx.fill();
+  ctx.fillStyle = '#332419'; rr(ctx, x, y, width, height, 5); ctx.fill();
+  ctx.strokeStyle = 'rgba(251, 241, 218, 0.20)'; ctx.lineWidth = 1;
+  rr(ctx, x + 0.5, y + 0.5, width - 1, height - 1, 4.5); ctx.stroke();
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+}
+
+export function paintPlaceSign(ctx: Ctx, family: string, label: string, x: number, y: number, scale: number, maxWidth: number) {
+  const size = Math.max(11, 11 * scale), height = size + PADDING;
+  ctx.font = `650 ${size}px ${family}`;
+  const name = fitLabel(label, maxWidth - PADDING * 2, value => ctx.measureText(value).width);
+  if (!name) return;
+  plaque(ctx, x, y - height / 2, ctx.measureText(name).width + PADDING * 2, height);
+  ctx.fillStyle = CREAM; ctx.fillText(name, x + PADDING, y + 0.5);
+}
+
+export function createRoomSigns(family: string) {
+  // Same as the painted floor: retain only the current form of each room's sign. Pan does not change its key.
+  const signs = new Map<string, { key: string; layer: HTMLCanvasElement | null }>();
+  return {
+    draw(ctx: Ctx, team: Team, routine: string, x: number, y: number, scale: number, maxWidth: number, density: number) {
+      const name = team.kind === 'router' ? team.lead.name : team.name;
+      const board = team.board?.total ? team.board : null;
+      const tally = board ? `${board.done}/${board.total}` : '';
+      const titleSize = roomTitleSize(scale);
+      const metaSize = Math.max(11, Math.round(11 * scale));
+      const height = roomSignHeight(scale);
+      const space = Math.floor(maxWidth);
+      const key = JSON.stringify([name, team.color, tally, routine, team.failed, titleSize, metaSize, space, density]);
+      let sign = signs.get(team.key);
+      if (sign?.key !== key) {
+        const layer = document.createElement('canvas');
+        const g = layer.getContext('2d');
+        if (!g) return;
+        const titleFont = `750 ${titleSize}px ${family}`, metaFont = `600 ${metaSize}px ${family}`;
+        const measure = (font: string, value: string) => { g.font = font; return g.measureText(value).width; };
+        const layout = layoutRoomSign(name, tally, routine, space, text => measure(titleFont, text), text => measure(metaFont, text));
+        sign = { key, layer: layout ? layer : null };
+        signs.set(team.key, sign);
+        if (layout) {
+          layer.width = Math.ceil(layout.width * density); layer.height = Math.ceil((height + 2) * density);
+          g.scale(density, density);
+          plaque(g, 0, 0, layout.width, height);
+          const mid = height / 2;
+          if (layout.hasChip) rr(g, PADDING, mid - CHIP / 2, CHIP, CHIP, 2);
+          else rr(g, 3, 4, NAME_RAIL, height - 8, 1);
+          if (team.failed) {
+            g.strokeStyle = team.color; g.setLineDash([2, 2]); g.stroke(); g.setLineDash([]);
+          } else { g.fillStyle = team.color; g.fill(); }
+          g.font = titleFont; g.fillStyle = CREAM; g.fillText(layout.title, layout.textStart, mid + 0.5);
+          let left = layout.textStart + g.measureText(layout.title).width + GAP;
+          g.font = metaFont;
+          if (board && layout.showTally) {
+            if (layout.showBar) {
+              rr(g, left, mid - 1.5, BAR, 3, 1.5); g.fillStyle = 'rgba(251, 241, 218, 0.23)'; g.fill();
+              if (board.done) { rr(g, left, mid - 1.5, BAR * board.done / board.total, 3, 1.5); g.fillStyle = '#95ce8c'; g.fill(); }
+              left += BAR + BAR_GAP;
+            }
+            g.fillStyle = CREAM; g.fillText(tally, left, mid + 0.5);
+            left += g.measureText(tally).width + GAP;
+          }
+          if (layout.showRoutine) { g.fillStyle = MUTED; g.fillText(routine, left, mid + 0.5); }
+        }
+      }
+      if (sign.layer) {
+        ctx.drawImage(sign.layer, Math.round(x), Math.round(y - height / 2), sign.layer.width / density, sign.layer.height / density);
+      }
+    },
+    clear() { signs.clear(); },
+  };
+}

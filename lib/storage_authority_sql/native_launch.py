@@ -53,7 +53,7 @@ def _refuse_unimported_sqlite(authority: Path) -> None:
     held = ('could not be inspected' if sqlite_bytes < 0
             else f'holds {sqlite_bytes} bytes')
     raise FreshAuthorityRefused(
-        'refusing to initialize an empty native authority: an existing '
+        'refusing to start an empty native authority: an existing '
         f'SQLite authority {held}. Import it first '
         '(docs/runbooks/TOFUDB_CUTOVER.md) and restart, or select '
         'TOFU_PERSONAL_STORAGE_BACKEND=sqlite. Startup never creates an '

@@ -978,7 +978,7 @@ def test_real_summary_producer_compactor_and_root_admission_preserve_failure_ide
                 assert receipt['summary']['failure']['authIssue'] == 'codex_home_unavailable'
             else:
                 assert raised.value.__cause__ is None
-                assert envelope['kind'] == 'internal' and 'authIssue' not in envelope
+                assert envelope['kind'] == 'context_compaction' and 'authIssue' not in envelope
                 assert receipt['summary']['failure'] == {'code': 'summary_dispatch_failed'}
         assert get_pinned_provider() == _PARENT_PIN
     body_builder.assert_not_called()

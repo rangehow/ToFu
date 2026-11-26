@@ -14824,6 +14824,16 @@ const _conversationSurfaceController = createConversationSurfaceController({
       degraded: 'sync.transportDegraded',
       offline: 'sync.transportOffline',
     };
+    if (state === 'recovering') {
+      const failure = getActiveConv()?._conversationSyncFailure;
+      if (failure) {
+        // Keep the banner on one readable line: the typed envelope lives in
+        // the toast/log, the first line carries the human reason.
+        return t('sync.transportLoadFailed', {
+          reason: String(failure).split('\n')[0],
+        });
+      }
+    }
     return t(keys[state] || 'sync.transportRecovering');
   },
   onIntent(intent) {
@@ -15133,20 +15143,21 @@ function _conversationReadState(conversationOrId) {
 /* Ports of the one ask_human answer control (rich-response/guidance-answer.ts) for one question's Turn:
  * the classic card answers in the open conversation; a card outside it (the studio person panel) first
  * opens that conversation so the quoted chat reply leaves through the same composer and send pipeline. */
-function _guidanceAnswerPorts(conversationId, turnId, replyInChat) {
+function _guidanceAnswerPorts(conversationId, turnId, replyInChat, options = {}) {
   return createAuthenticatedChoiceInteractionPorts({
     conversationId, turnId,
     commandId: createTurnCommandId,
     text: (key, fallback) => { const value = typeof t === 'function' ? t(key) : ''; return value && value !== key ? value : fallback; },
     replyInChat,
     displayTranslation: (request) => _guidanceDisplayTranslation(request),
+    deferDisplayTranslation: Boolean(options.deferDisplayTranslation),
   });
 }
-runtimeScope.guidanceAnswerPorts = (conversationId, turnId) => _guidanceAnswerPorts(
+runtimeScope.guidanceAnswerPorts = (conversationId, turnId, options) => _guidanceAnswerPorts(
   conversationId, turnId, async (request) => {
     if (getActiveConv()?.id !== request.conversationId) await loadConversation(request.conversationId);
     return replyToGuidanceInChat(request);
-  });
+  }, options);
 
 /* A question card reads in the conversation's language: when the conversation translates, the question
  * and its options are shown translated (EN->CN, the same browser translation the retained question
@@ -15163,6 +15174,13 @@ async function _guidanceDisplayTranslation({ conversationId, guidanceId, questio
   const known = project(humanGuidancePresentation.read(conversationId, guidanceId));
   if (known) return known;
   const parts = [question, ...options.flatMap((option, index) => [option, descriptions[index] || ''])];
+  // A question already written in the target language is its own display copy; translating it would
+  // spend a model call and hold the card's first paint for a result identical to the original.
+  try {
+    if (await _isAlreadyInTarget(parts.filter(Boolean).join(' '), 'Chinese')) return null;
+  } catch {
+    // Detection is an optimization; a failed probe falls through to the translator.
+  }
   const translated = String(await _callTranslateAPI(parts.join(_GUIDANCE_TRANSLATION_SEPARATOR), 'Chinese', 'English') || '')
     .split(/\n?‖‖‖\n?/);
   if (!translated[0]) return null;
@@ -15360,6 +15378,9 @@ runtimeScope.requestAuthoritativeConversationRender = function (
       }
     },
     applySnapshotMetadata(conv, snapshot) {
+      // A successful snapshot is the one fact that clears a prior open
+      // failure; health alone cannot prove the projection was replaced.
+      conv._conversationSyncFailure = '';
       void runtimeScope.Artifacts?.hydrateConversation?.(
         conv,
         typeof snapshot?.hasArtifacts === 'boolean'
@@ -15697,6 +15718,7 @@ function loadConversation(id) {
       try {
         // One snapshot hydrates turns, attempts, revision, and settings.
         await hydrateConversationRuntime(c.id);
+        c._conversationSyncFailure = '';
         if (activeConvId === id) {
           runtimeScope.requestAuthoritativeConversationRender(c.id);
           if (typeof restoreConversationSettingsToComposer === 'function') restoreConversationSettingsToComposer(c, modelRestoreEligible);
@@ -15705,6 +15727,9 @@ function loadConversation(id) {
         _resumePendingTranslations(id);
       } catch (error) {
         c._turnSnapshotRequired = true;
+        // The Surface's recovery banner reads the same typed failure so the
+        // owner sees the server's own reason, not a generic spinner.
+        c._conversationSyncFailure = _conversationLoadFailureText(error);
         console.error('[loadConversation] authoritative hydration failed:',
                       error?.message || error);
         if (activeConvId === id) {

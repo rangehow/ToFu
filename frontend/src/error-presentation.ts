@@ -42,6 +42,7 @@ export const ERROR_KIND_LABELS: Readonly<Record<string, string>> = Object.freeze
   dispatch_grant_revoked: 'Grant revoked',
   dispatch_authority_lost: 'Authority lost',
   task_start_failed: 'Generation did not start',
+  context_compaction: 'Compaction pending',
   internal: 'Internal error',
   generic: 'Error',
   bad_request: 'Bad request',

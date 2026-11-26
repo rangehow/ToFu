@@ -274,6 +274,19 @@ def from_exception(exc: BaseException, *, model: str = '',
                        if field.endswith('Tokens'))
         source = 'prompt-admission'
         retryable = False
+    from lib.llm.llm_errors import ContextCompactionError
+    if isinstance(exc, ContextCompactionError):
+        # The main provider was never contacted: the local summary did not
+        # complete, so the prompt could not be bounded. A later attempt can
+        # succeed (same-dispatch request repair, a recovered summary route or
+        # new context); the title/hint are the kind's own, and the bounded
+        # reason travels for diagnostics without prompt text.
+        extensions = {
+            'origin': 'local', 'providerReached': False,
+            'failureStage': 'context_compaction',
+            **({'reason': exc.reason} if getattr(exc, 'reason', '') else {}),
+        }
+        source = source or 'prompt-admission'
     from lib.agent_core.context_errors import MessageInputScopeError, TurnRequirementsDeadlineError
     if isinstance(exc, MessageInputScopeError):
         source, model = 'context-admission', ''

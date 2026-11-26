@@ -87,6 +87,22 @@ def test_repeated_undispatched_wakes_do_not_grow_the_model_request(replay, failu
     assert [m['content'] for m in replay(rows)] == [current]
 
 
+@pytest.mark.parametrize('stage', ['prompt_admission', 'context_compaction'])
+def test_typed_undispatched_wake_failure_is_not_replayed(replay, stage):
+    """Both typed local-refusal stages prove the wake never reached a model."""
+    rows = []
+    for _ in range(3):
+        wake(rows, failure='summary_dispatch_failed')
+        rows[-1]['settlement']['error'] = {
+            'origin': 'local', 'providerReached': False,
+            'failureStage': stage, 'reason': 'summary_dispatch_failed',
+            'failureAttribution': {'roundNum': 1},
+        }
+        rows[-1]['projection'].pop('activityTimeline')
+    current = wake(rows, failure=None)
+    assert [m['content'] for m in replay(rows)] == [current]
+
+
 def test_changed_worker_evidence_and_a_due_promise_survive_cross_request_replay(replay):
     rows = []
     wake(rows, source='owner-a', subject=PROMISE, workers=REVIEW)

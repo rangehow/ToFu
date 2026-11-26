@@ -112,6 +112,15 @@ describe('transportNotice', () => {
     },
   );
 
+  it('shows a recovering state immediately once a retry is scheduled', () => {
+    const viewModel = selectConversationViewModel(
+      stateWith(failedTurn({ kind: 'generic', message: 'x' })),
+      {},
+      { syncHealth: { state: 'recovering', retryCount: 1 } },
+    );
+    expect(viewModel.transportNotice).toBe('recovering');
+  });
+
   it.each(['live', 'idle', 'connecting', 'closed'])(
     'stays silent while the sync channel is %s',
     (healthState) => {

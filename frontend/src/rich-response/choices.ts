@@ -28,10 +28,15 @@ export interface ChoiceRenderOptions {
   /** Choosing a declared option answers at once (the compact studio card); otherwise Submit does. */
   submitOnChoose?: boolean;
 }
+/** A later reading-language copy of the question already on screen; never the text an answer carries. */
+export type ChoiceDisplay = Pick<ChoiceInteraction, 'displayQuestion' | 'displayOptions' | 'displayDescriptions'>;
 export interface ChoicePorts {
 
   reportError?(error: unknown): void;
   load(interactionId: string, signal: AbortSignal): Promise<ChoiceInteraction>;
+  /** Optional slow copy, applied after `load` has already rendered the question as written. The control
+   * stays usable while it runs; a failure leaves the original text in place. */
+  display?(interactionId: string, signal: AbortSignal): Promise<ChoiceDisplay | null>;
   /** Resolves only after the existing conversation command durably accepts. */
   submit(interactionId: string, response: string, commandId: string, signal: AbortSignal): Promise<ChoiceInteraction>;
   commandId(): string;
@@ -73,6 +78,8 @@ export function renderChoices(block: ChoiceBlock, ports: ChoicePorts | undefined
   let selected = '';
   let command: { response: string; id: string } | null = null;
   const inputs: HTMLInputElement[] = [];
+  const optionTexts: HTMLElement[] = [];
+  const optionDescriptions: Array<HTMLElement | undefined> = [];
   // Declared options never bound the owner: the last card always takes an own answer.
   const own = createChoice({ type: 'radio', name: 'choice', label: text('rich.ownAnswer', 'None of these? Write your own answer') }, doc);
   own.el.classList.add('rich-choice-option', 'rich-choice-own');
@@ -89,6 +96,7 @@ export function renderChoices(block: ChoiceBlock, ports: ChoicePorts | undefined
   const response = () => own.input.checked ? ownText.value.trim() : inputs.find(input => input.checked)?.value ?? '';
 
   let descriptionsIdentity = '';
+  let displayFlight: AbortController | null = null;
   const setDisabled = () => {
     group.disabled = Boolean(flight) || interaction?.state !== 'pending';
     submit.disabled = group.disabled || !selected;
@@ -118,11 +126,14 @@ export function renderChoices(block: ChoiceBlock, ports: ChoicePorts | undefined
     if (descriptions !== descriptionsIdentity || inputs.length !== value.options.length || inputs.some((input, index) => input.value !== value.options[index])) {
       descriptionsIdentity = descriptions;
       group.replaceChildren(legend); inputs.length = 0;
+      optionTexts.length = 0; optionDescriptions.length = 0;
       ownCard.remove();
       value.options.forEach((option, index) => {
         const { el, input } = createChoice({ type: 'radio', name: 'choice', label: value.displayOptions?.[index] || option, value: option }, doc);
         el.classList.add('rich-choice-option');
         input.dataset.richControl = `choice:${index}`;
+        const labelText = el.querySelector('span') as HTMLElement | null;
+        if (labelText) optionTexts.push(labelText);
         group.append(el); inputs.push(input);
         // The explanation belongs to its option: one card, one click target.
         const body = doc.createElement('span'); body.className = 'rich-choice-option__text';
@@ -134,6 +145,7 @@ export function renderChoices(block: ChoiceBlock, ports: ChoicePorts | undefined
           explanation.id = `rich-choice-description-${doc.defaultView?.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2)}`;
           explanation.textContent = description; input.setAttribute('aria-describedby', explanation.id);
           body.append(explanation);
+          optionDescriptions[index] = explanation;
         }
       });
       group.append(ownCard);
@@ -152,6 +164,32 @@ export function renderChoices(block: ChoiceBlock, ports: ChoicePorts | undefined
       ? `${value.note ?? text('rich.answerSaved', 'Answer saved')}: ${value.response}`
       : value.state === 'stale' ? text('rich.answerStale', 'This question is no longer answerable. Reload to check its current state.') : value.note ?? '';
   };
+  /** Swap in the reading-language copy without touching the native controls or a draft. */
+  const applyDisplay = (display: ChoiceDisplay) => {
+    if (disposed || !interaction) return;
+    if (display.displayQuestion) {
+      setGuidanceQuestion(question, display.displayQuestion, renderMarkdown);
+      interaction = { ...interaction, displayQuestion: display.displayQuestion };
+    }
+    if (display.displayOptions && display.displayOptions.length === optionTexts.length) {
+      display.displayOptions.forEach((text, index) => { optionTexts[index].textContent = text; });
+      interaction = { ...interaction, displayOptions: display.displayOptions };
+    }
+    if (display.displayDescriptions && display.displayDescriptions.length === interaction.options.length) {
+      display.displayDescriptions.forEach((text, index) => {
+        const target = optionDescriptions[index];
+        if (target) target.textContent = text;
+      });
+      interaction = { ...interaction, displayDescriptions: display.displayDescriptions };
+    }
+  };
+  const loadDisplay = () => {
+    if (!ports?.display || displayFlight) return;
+    const controller = new AbortController(); displayFlight = controller;
+    void ports.display(block.interactionId, controller.signal).then(display => {
+      if (!disposed && !controller.signal.aborted && display) applyDisplay(display);
+    }, () => undefined).finally(() => { if (displayFlight === controller) displayFlight = null; });
+  };
   const run = async (kind: 'load' | 'submit') => {
     if (disposed || flight || !ports || (kind === 'submit' && (interaction?.state !== 'pending' || !selected))) return;
     const controller = new AbortController(); flight = controller;
@@ -163,6 +201,7 @@ export function renderChoices(block: ChoiceBlock, ports: ChoicePorts | undefined
         : await ports.submit(block.interactionId, selected, command!.id, controller.signal);
       if (disposed || controller.signal.aborted) return;
       apply(value);
+      if (kind === 'load') loadDisplay();
       if (kind === 'submit' && value.state !== 'answered' && !value.note) {
         status.textContent = text('rich.answerUnconfirmed', 'Answer not confirmed. Reload before retrying.');
         interaction = { ...value, state: 'stale' };
@@ -196,7 +235,7 @@ export function renderChoices(block: ChoiceBlock, ports: ChoicePorts | undefined
   else { status.textContent = text('rich.choicesUnavailable', 'This question is unavailable in this context.'); setDisabled(); }
   return { node, dispose() {
     if (disposed) return;
-    disposed = true; flight?.abort(); flight = null;
+    disposed = true; flight?.abort(); flight = null; displayFlight?.abort(); displayFlight = null;
     group.disabled = true; submit.disabled = true; reload.disabled = true;
     group.removeEventListener('change', change); node.removeEventListener('submit', send); reload.removeEventListener('click', refresh);
     ownText.removeEventListener('input', typeOwn); ownText.removeEventListener('keydown', ownKey);

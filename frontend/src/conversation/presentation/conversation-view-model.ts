@@ -669,6 +669,13 @@ function selectTransportNotice(
     transportNoticeDebounce = null;
     return null;
   }
+  // Retry evidence is stronger than a timed guess: the owner has already
+  // failed a read and scheduled another. Show it on this commit instead of
+  // waiting for a repaint that may never come on a blank cold conversation.
+  if (healthState === 'recovering' && Number(syncHealth?.retryCount) > 0) {
+    transportNoticeDebounce = null;
+    return 'recovering';
+  }
   const now = Date.now();
   if (transportNoticeDebounce?.state !== healthState) {
     transportNoticeDebounce = { state: healthState, shownAt: now + TRANSPORT_NOTICE_DEBOUNCE_MS };

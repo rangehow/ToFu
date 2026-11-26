@@ -1,0 +1,1132 @@
+{
+  "browser": "159.0.8154.6",
+  "scope": "Sidebar conversation switch: trusted click to first transcript paint.\n\nReal local app and Chromium. By default the conversations are synthetic\nowner-scoped history seeded through the public API. When\n``TOFU_SWITCH_PAINT_CAPTURED`` names a local directory of captured\n``snap_<id>.json``/``hist_<id>.json`` documents, their Turns replace the\nseeded Turns in the real /sync and history responses (route interception);\ncursor, revision and owner scope still come from the isolated server.\nTimings are diagnostics written to ``TOFU_SWITCH_PAINT_OUTPUT``; there are no\nhost-dependent thresholds. ``TOFU_SWITCH_PAINT_PROFILE=1`` adds CDP CPU\nprofiles of every switch.\n",
+  "samples": [
+    {
+      "conversationId": "switch-paint-33e7548648-c0",
+      "label": "i0-cold-c0",
+      "clickAt": 2987.899999976158,
+      "surfaceMs": 26.899999976158142,
+      "domMs": 234.19999998807907,
+      "paintMs": 259.69999998807907,
+      "elementPaintMs": 280.10000002384186,
+      "surfaceCommits": 2,
+      "mountedTurns": 1,
+      "mountedBlocks": 21,
+      "commitsAfterPaint": 2,
+      "turnCountsAfterPaint": [
+        1,
+        2
+      ],
+      "sync": [
+        {
+          "start": 3002,
+          "responseStart": 3102.599999964237,
+          "responseEnd": 3113.399999976158,
+          "encoded": 103089,
+          "decoded": 1147636
+        }
+      ],
+      "longTasksToPaint": [
+        {
+          "start": 3156.099999964237,
+          "duration": 86
+        }
+      ],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 3132.699999988079,
+          "duration": 108.30000001192093,
+          "renderStart": 3156.099999964237,
+          "styleAndLayoutStart": 3227.5,
+          "blockingDuration": 58.2,
+          "scripts": [
+            {
+              "start": 3133,
+              "duration": 22.899999976158142,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 4.6
+            },
+            {
+              "start": 3157.699999988079,
+              "duration": 64.80000001192093,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 660150,
+              "forcedStyleAndLayoutDuration": 26.3
+            },
+            {
+              "start": 3231.099999964237,
+              "duration": 6.699999988079071,
+              "invoker": "ResizeObserverCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "l",
+              "sourceCharPosition": 119560,
+              "forcedStyleAndLayoutDuration": 6.6
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-33e7548648-c0/compactions",
+        "PATCH v4/conversations/switch-paint-33e7548648-start/settings/resolve",
+        "GET v4/conversations/switch-paint-33e7548648-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c0/attempts/62f94cfe-c24b-461b-b3de-98f08721d85a/presentations",
+        "GET v4/conversations?meta=1",
+        "GET v4/conversations/switch-paint-33e7548648-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50"
+      ],
+      "iteration": 0,
+      "phase": "cold",
+      "target": 0,
+      "source": "synthetic-long"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c1",
+      "label": "i0-cold-c1",
+      "clickAt": 5500.299999952316,
+      "surfaceMs": 22.600000023841858,
+      "domMs": 107.20000004768372,
+      "paintMs": 120.30000001192093,
+      "elementPaintMs": 139.70000004768372,
+      "surfaceCommits": 2,
+      "mountedTurns": 2,
+      "mountedBlocks": 8,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [
+        {
+          "start": 5511.599999964237,
+          "responseStart": 5563.199999988079,
+          "responseEnd": 5564.599999964237,
+          "encoded": 20726,
+          "decoded": 302743
+        }
+      ],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 5563.699999988079,
+          "duration": 52.5,
+          "renderStart": 5581.899999976158,
+          "styleAndLayoutStart": 5612,
+          "blockingDuration": 0,
+          "scripts": [
+            {
+              "start": 5570.299999952316,
+              "duration": 11.400000035762787,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 0.7
+            },
+            {
+              "start": 5584.599999964237,
+              "duration": 23.100000023841858,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 660150,
+              "forcedStyleAndLayoutDuration": 8.9
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-33e7548648-c1/compactions",
+        "PATCH v4/conversations/switch-paint-33e7548648-c0/settings/resolve",
+        "GET v4/conversations/switch-paint-33e7548648-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c1/attempts/413e53aa-036d-4911-bbde-bc4867ef2416/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=a00fefad-d081-4d04-94c7-fc37e43b318d",
+        "GET v4/conversations?meta=1"
+      ],
+      "iteration": 0,
+      "phase": "cold",
+      "target": 1,
+      "source": "synthetic-mid"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c2",
+      "label": "i0-cold-c2",
+      "clickAt": 7884.399999976158,
+      "surfaceMs": 20.69999998807907,
+      "domMs": 235.80000001192093,
+      "paintMs": 249.5,
+      "elementPaintMs": 271.60000002384186,
+      "surfaceCommits": 2,
+      "mountedTurns": 8,
+      "mountedBlocks": 24,
+      "commitsAfterPaint": 1,
+      "turnCountsAfterPaint": [
+        1
+      ],
+      "sync": [
+        {
+          "start": 7895.099999964237,
+          "responseStart": 7948.099999964237,
+          "responseEnd": 7950.5,
+          "encoded": 24195,
+          "decoded": 344829
+        }
+      ],
+      "longTasksToPaint": [
+        {
+          "start": 7969.199999988079,
+          "duration": 163
+        }
+      ],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 7946.799999952316,
+          "duration": 181.60000002384186,
+          "renderStart": 7969.399999976158,
+          "styleAndLayoutStart": 8123.799999952316,
+          "blockingDuration": 122.1,
+          "scripts": [
+            {
+              "start": 7956.199999988079,
+              "duration": 13,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 0.7
+            },
+            {
+              "start": 7971.399999976158,
+              "duration": 149,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 660150,
+              "forcedStyleAndLayoutDuration": 46.8
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-33e7548648-c2/compactions",
+        "PATCH v4/conversations/switch-paint-33e7548648-c1/settings/resolve",
+        "GET v4/conversations/switch-paint-33e7548648-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c2/attempts/c934b1dc-2cf3-4478-89b6-c195dda7c99a/presentations",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c2/attempts/327d44b1-ff35-4a45-bcba-0ee5679e8501/presentations",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c2/attempts/e030c6f4-5f7c-4d89-b92a-0450eef0c91d/presentations",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c2/attempts/890e8af8-516d-4fed-b4b6-444fc529310a/presentations",
+        "GET v4/conversations?meta=1",
+        "GET v4/conversations/switch-paint-33e7548648-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50&anchorTurnId=c6361daa-b47a-4536-b117-f9530d1108bf"
+      ],
+      "iteration": 0,
+      "phase": "cold",
+      "target": 2,
+      "source": "synthetic-many"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c0",
+      "label": "i0-warm-c0",
+      "clickAt": 11017.799999952316,
+      "surfaceMs": 53,
+      "domMs": 53,
+      "paintMs": 73.30000001192093,
+      "elementPaintMs": 90.20000004768372,
+      "surfaceCommits": 1,
+      "mountedTurns": 2,
+      "mountedBlocks": 22,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [
+        {
+          "start": 11033.699999988079,
+          "duration": 53
+        }
+      ],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 11018,
+          "duration": 65.39999997615814,
+          "renderStart": 11033.699999988079,
+          "styleAndLayoutStart": 11081.799999952316,
+          "blockingDuration": 12.6,
+          "scripts": [
+            {
+              "start": 11021.299999952316,
+              "duration": 9.400000035762787,
+              "invoker": "DIV#sidebarBody.onpointerdown",
+              "invokerType": "event-listener",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 115372,
+              "forcedStyleAndLayoutDuration": 1.4
+            },
+            {
+              "start": 11033.899999976158,
+              "duration": 37.5,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 660150,
+              "forcedStyleAndLayoutDuration": 18.2
+            },
+            {
+              "start": 11071.699999988079,
+              "duration": 6.5,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 1775130,
+              "forcedStyleAndLayoutDuration": 6.3
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-33e7548648-c0/attempts/62f94cfe-c24b-461b-b3de-98f08721d85a/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=4621c925-ce89-42e5-b598-5788d849fc8e",
+        "PATCH v4/conversations/switch-paint-33e7548648-c2/settings/resolve",
+        "GET v4/conversations?meta=1"
+      ],
+      "iteration": 0,
+      "phase": "warm",
+      "target": 0,
+      "source": "synthetic-long"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c1",
+      "label": "i0-warm-c1",
+      "clickAt": 13366.799999952316,
+      "surfaceMs": 32.80000001192093,
+      "domMs": 32.80000001192093,
+      "paintMs": 50.200000047683716,
+      "elementPaintMs": 61.200000047683716,
+      "surfaceCommits": 1,
+      "mountedTurns": 2,
+      "mountedBlocks": 8,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-33e7548648-c1/attempts/413e53aa-036d-4911-bbde-bc4867ef2416/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=a00fefad-d081-4d04-94c7-fc37e43b318d"
+      ],
+      "iteration": 0,
+      "phase": "warm",
+      "target": 1,
+      "source": "synthetic-mid"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c2",
+      "label": "i0-warm-c2",
+      "clickAt": 15683.599999964237,
+      "surfaceMs": 41.30000001192093,
+      "domMs": 41.30000001192093,
+      "paintMs": 57.80000001192093,
+      "elementPaintMs": 68.40000003576279,
+      "surfaceCommits": 1,
+      "mountedTurns": 1,
+      "mountedBlocks": 5,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 15683.699999988079,
+          "duration": 52.30000001192093,
+          "renderStart": 15697.199999988079,
+          "styleAndLayoutStart": 15734.799999952316,
+          "blockingDuration": 0,
+          "scripts": [
+            {
+              "start": 15686.899999976158,
+              "duration": 7.600000023841858,
+              "invoker": "DIV#sidebarBody.onpointerdown",
+              "invokerType": "event-listener",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 115372,
+              "forcedStyleAndLayoutDuration": 1.3
+            },
+            {
+              "start": 15697.299999952316,
+              "duration": 28.200000047683716,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 660150,
+              "forcedStyleAndLayoutDuration": 18.2
+            },
+            {
+              "start": 15725.699999988079,
+              "duration": 6.599999964237213,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 1775130,
+              "forcedStyleAndLayoutDuration": 6.2
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-33e7548648-c2/attempts/890e8af8-516d-4fed-b4b6-444fc529310a/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50&anchorTurnId=c6361daa-b47a-4536-b117-f9530d1108bf",
+        "POST v4/logs/client"
+      ],
+      "iteration": 0,
+      "phase": "warm",
+      "target": 2,
+      "source": "synthetic-many"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c0",
+      "label": "i1-cold-c0",
+      "clickAt": 3013.400000035763,
+      "surfaceMs": 31.69999998807907,
+      "domMs": 198,
+      "paintMs": 220,
+      "elementPaintMs": 238.5999999642372,
+      "surfaceCommits": 2,
+      "mountedTurns": 1,
+      "mountedBlocks": 21,
+      "commitsAfterPaint": 2,
+      "turnCountsAfterPaint": [
+        1,
+        2
+      ],
+      "sync": [
+        {
+          "start": 3030.600000023842,
+          "responseStart": 3106.5,
+          "responseEnd": 3117,
+          "encoded": 102955,
+          "decoded": 1148321
+        }
+      ],
+      "longTasksToPaint": [
+        {
+          "start": 3161.7000000476837,
+          "duration": 70
+        }
+      ],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 3128.600000023842,
+          "duration": 102.19999998807907,
+          "renderStart": 3161.7000000476837,
+          "styleAndLayoutStart": 3216.400000035763,
+          "blockingDuration": 39.5,
+          "scripts": [
+            {
+              "start": 3141.300000011921,
+              "duration": 20.30000001192093,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 0.8
+            },
+            {
+              "start": 3164.100000023842,
+              "duration": 47.69999998807907,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 660150,
+              "forcedStyleAndLayoutDuration": 16.5
+            },
+            {
+              "start": 3219.900000035763,
+              "duration": 7.5,
+              "invoker": "ResizeObserverCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "l",
+              "sourceCharPosition": 119560,
+              "forcedStyleAndLayoutDuration": 7.4
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-33e7548648-c0/compactions",
+        "GET v4/conversations/switch-paint-33e7548648-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c0/attempts/62f94cfe-c24b-461b-b3de-98f08721d85a/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50"
+      ],
+      "iteration": 1,
+      "phase": "cold",
+      "target": 0,
+      "source": "synthetic-long"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c1",
+      "label": "i1-cold-c1",
+      "clickAt": 5494.700000047684,
+      "surfaceMs": 22.19999998807907,
+      "domMs": 83.19999998807907,
+      "paintMs": 94.09999996423721,
+      "elementPaintMs": 105.29999995231628,
+      "surfaceCommits": 2,
+      "mountedTurns": 2,
+      "mountedBlocks": 8,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [
+        {
+          "start": 5505.800000011921,
+          "responseStart": 5548.300000011921,
+          "responseEnd": 5550.800000011921,
+          "encoded": 21539,
+          "decoded": 303428
+        }
+      ],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-33e7548648-c1/compactions",
+        "GET v4/conversations/switch-paint-33e7548648-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c1/attempts/413e53aa-036d-4911-bbde-bc4867ef2416/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=a00fefad-d081-4d04-94c7-fc37e43b318d"
+      ],
+      "iteration": 1,
+      "phase": "cold",
+      "target": 1,
+      "source": "synthetic-mid"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c2",
+      "label": "i1-cold-c2",
+      "clickAt": 7844.100000023842,
+      "surfaceMs": 21.30000001192093,
+      "domMs": 214.89999997615814,
+      "paintMs": 228.60000002384186,
+      "elementPaintMs": 239.89999997615814,
+      "surfaceCommits": 2,
+      "mountedTurns": 8,
+      "mountedBlocks": 24,
+      "commitsAfterPaint": 1,
+      "turnCountsAfterPaint": [
+        1
+      ],
+      "sync": [
+        {
+          "start": 7855.400000035763,
+          "responseStart": 7907.100000023842,
+          "responseEnd": 7909.700000047684,
+          "encoded": 24959,
+          "decoded": 345514
+        }
+      ],
+      "longTasksToPaint": [
+        {
+          "start": 7927.800000011921,
+          "duration": 142
+        }
+      ],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 7908,
+          "duration": 158.80000001192093,
+          "renderStart": 7927.800000011921,
+          "styleAndLayoutStart": 8062.200000047684,
+          "blockingDuration": 101.8,
+          "scripts": [
+            {
+              "start": 7914.900000035763,
+              "duration": 12.599999964237213,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 0.7
+            },
+            {
+              "start": 7930.400000035763,
+              "duration": 128.69999998807907,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 660150,
+              "forcedStyleAndLayoutDuration": 34.6
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-33e7548648-c2/compactions",
+        "GET v4/conversations/switch-paint-33e7548648-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c2/attempts/c934b1dc-2cf3-4478-89b6-c195dda7c99a/presentations",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c2/attempts/327d44b1-ff35-4a45-bcba-0ee5679e8501/presentations",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c2/attempts/e030c6f4-5f7c-4d89-b92a-0450eef0c91d/presentations",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c2/attempts/890e8af8-516d-4fed-b4b6-444fc529310a/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50&anchorTurnId=c6361daa-b47a-4536-b117-f9530d1108bf"
+      ],
+      "iteration": 1,
+      "phase": "cold",
+      "target": 2,
+      "source": "synthetic-many"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c0",
+      "label": "i1-warm-c0",
+      "clickAt": 10911.200000047684,
+      "surfaceMs": 51.299999952316284,
+      "domMs": 51.299999952316284,
+      "paintMs": 67.39999997615814,
+      "elementPaintMs": 88.79999995231628,
+      "surfaceCommits": 1,
+      "mountedTurns": 2,
+      "mountedBlocks": 22,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 10911.300000011921,
+          "duration": 61.40000003576279,
+          "renderStart": 10927.5,
+          "styleAndLayoutStart": 10971.600000023842,
+          "blockingDuration": 8.6,
+          "scripts": [
+            {
+              "start": 10914.5,
+              "duration": 9.800000011920929,
+              "invoker": "DIV#sidebarBody.onpointerdown",
+              "invokerType": "event-listener",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 115372,
+              "forcedStyleAndLayoutDuration": 1.2
+            },
+            {
+              "start": 10927.600000023842,
+              "duration": 35.5,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 660150,
+              "forcedStyleAndLayoutDuration": 17.8
+            },
+            {
+              "start": 10963.300000011921,
+              "duration": 5.900000035762787,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 1775130,
+              "forcedStyleAndLayoutDuration": 5.7
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-33e7548648-c0/attempts/62f94cfe-c24b-461b-b3de-98f08721d85a/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=4621c925-ce89-42e5-b598-5788d849fc8e"
+      ],
+      "iteration": 1,
+      "phase": "warm",
+      "target": 0,
+      "source": "synthetic-long"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c1",
+      "label": "i1-warm-c1",
+      "clickAt": 13243.800000011921,
+      "surfaceMs": 33.40000003576279,
+      "domMs": 33.40000003576279,
+      "paintMs": 48.80000001192093,
+      "elementPaintMs": 60.19999998807907,
+      "surfaceCommits": 1,
+      "mountedTurns": 2,
+      "mountedBlocks": 8,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-33e7548648-c1/attempts/413e53aa-036d-4911-bbde-bc4867ef2416/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=a00fefad-d081-4d04-94c7-fc37e43b318d"
+      ],
+      "iteration": 1,
+      "phase": "warm",
+      "target": 1,
+      "source": "synthetic-mid"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c2",
+      "label": "i1-warm-c2",
+      "clickAt": 15560.600000023842,
+      "surfaceMs": 44.39999997615814,
+      "domMs": 44.39999997615814,
+      "paintMs": 59.60000002384186,
+      "elementPaintMs": 71.39999997615814,
+      "surfaceCommits": 1,
+      "mountedTurns": 1,
+      "mountedBlocks": 5,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 15560.700000047684,
+          "duration": 53.5,
+          "renderStart": 15575.300000011921,
+          "styleAndLayoutStart": 15613,
+          "blockingDuration": 0.7,
+          "scripts": [
+            {
+              "start": 15563.900000035763,
+              "duration": 8.300000011920929,
+              "invoker": "DIV#sidebarBody.onpointerdown",
+              "invokerType": "event-listener",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 115372,
+              "forcedStyleAndLayoutDuration": 1.3
+            },
+            {
+              "start": 15575.400000035763,
+              "duration": 30.30000001192093,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 660150,
+              "forcedStyleAndLayoutDuration": 19.4
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-33e7548648-c2/attempts/890e8af8-516d-4fed-b4b6-444fc529310a/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50&anchorTurnId=c6361daa-b47a-4536-b117-f9530d1108bf",
+        "POST v4/logs/client"
+      ],
+      "iteration": 1,
+      "phase": "warm",
+      "target": 2,
+      "source": "synthetic-many"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c0",
+      "label": "i2-cold-c0",
+      "clickAt": 3017.900000035763,
+      "surfaceMs": 27.5,
+      "domMs": 222.5999999642372,
+      "paintMs": 244.39999997615814,
+      "elementPaintMs": 266.0999999642372,
+      "surfaceCommits": 2,
+      "mountedTurns": 1,
+      "mountedBlocks": 21,
+      "commitsAfterPaint": 2,
+      "turnCountsAfterPaint": [
+        1,
+        2
+      ],
+      "sync": [
+        {
+          "start": 3032.100000023842,
+          "responseStart": 3126,
+          "responseEnd": 3136.5,
+          "encoded": 102955,
+          "decoded": 1148321
+        }
+      ],
+      "longTasksToPaint": [
+        {
+          "start": 3180,
+          "duration": 81
+        }
+      ],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 3158.600000023842,
+          "duration": 101.30000001192093,
+          "renderStart": 3180.100000023842,
+          "styleAndLayoutStart": 3245.2000000476837,
+          "blockingDuration": 50.1,
+          "scripts": [
+            {
+              "start": 3159,
+              "duration": 20.100000023841858,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 0.6
+            },
+            {
+              "start": 3181.800000011921,
+              "duration": 59,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 660150,
+              "forcedStyleAndLayoutDuration": 18.9
+            },
+            {
+              "start": 3248.400000035763,
+              "duration": 7.800000011920929,
+              "invoker": "ResizeObserverCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "l",
+              "sourceCharPosition": 119560,
+              "forcedStyleAndLayoutDuration": 7.7
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-33e7548648-c0/compactions",
+        "GET v4/conversations/switch-paint-33e7548648-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c0/attempts/62f94cfe-c24b-461b-b3de-98f08721d85a/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50"
+      ],
+      "iteration": 2,
+      "phase": "cold",
+      "target": 0,
+      "source": "synthetic-long"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c1",
+      "label": "i2-cold-c1",
+      "clickAt": 5515.200000047684,
+      "surfaceMs": 23.099999964237213,
+      "domMs": 101.39999997615814,
+      "paintMs": 116.29999995231628,
+      "elementPaintMs": 128.79999995231628,
+      "surfaceCommits": 2,
+      "mountedTurns": 2,
+      "mountedBlocks": 8,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [
+        {
+          "start": 5527.200000047684,
+          "responseStart": 5570.100000023842,
+          "responseEnd": 5572.600000023842,
+          "encoded": 21539,
+          "decoded": 303428
+        }
+      ],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 5564.700000047684,
+          "duration": 60.59999996423721,
+          "renderStart": 5590.200000047684,
+          "styleAndLayoutStart": 5621.400000035763,
+          "blockingDuration": 0,
+          "scripts": [
+            {
+              "start": 5578.300000011921,
+              "duration": 11.600000023841858,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 0.7
+            },
+            {
+              "start": 5593.5,
+              "duration": 23.30000001192093,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 660150,
+              "forcedStyleAndLayoutDuration": 9.8
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-33e7548648-c1/compactions",
+        "GET v4/conversations/switch-paint-33e7548648-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c1/attempts/413e53aa-036d-4911-bbde-bc4867ef2416/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=a00fefad-d081-4d04-94c7-fc37e43b318d"
+      ],
+      "iteration": 2,
+      "phase": "cold",
+      "target": 1,
+      "source": "synthetic-mid"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c2",
+      "label": "i2-cold-c2",
+      "clickAt": 7882.300000011921,
+      "surfaceMs": 20,
+      "domMs": 230.10000002384186,
+      "paintMs": 245.60000002384186,
+      "elementPaintMs": 257.69999998807907,
+      "surfaceCommits": 2,
+      "mountedTurns": 8,
+      "mountedBlocks": 24,
+      "commitsAfterPaint": 1,
+      "turnCountsAfterPaint": [
+        1
+      ],
+      "sync": [
+        {
+          "start": 7890.300000011921,
+          "responseStart": 7974.600000023842,
+          "responseEnd": 7977.200000047684,
+          "encoded": 24959,
+          "decoded": 345514
+        }
+      ],
+      "longTasksToPaint": [
+        {
+          "start": 8014.900000035763,
+          "duration": 111
+        }
+      ],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 7989.5,
+          "duration": 133.4000000357628,
+          "renderStart": 8015,
+          "styleAndLayoutStart": 8117,
+          "blockingDuration": 82.9,
+          "scripts": [
+            {
+              "start": 7989.600000023842,
+              "duration": 24.80000001192093,
+              "invoker": "Response.text.then",
+              "invokerType": "resolve-promise",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/transport-CPEQqSHl.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 15813,
+              "forcedStyleAndLayoutDuration": 0.9
+            },
+            {
+              "start": 8017.800000011921,
+              "duration": 95,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 660150,
+              "forcedStyleAndLayoutDuration": 31.8
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/conversations/switch-paint-33e7548648-c2/compactions",
+        "GET v4/conversations/switch-paint-33e7548648-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c2/attempts/c934b1dc-2cf3-4478-89b6-c195dda7c99a/presentations",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c2/attempts/327d44b1-ff35-4a45-bcba-0ee5679e8501/presentations",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c2/attempts/e030c6f4-5f7c-4d89-b92a-0450eef0c91d/presentations",
+        "GET v4/automations/conversations/switch-paint-33e7548648-c2/attempts/890e8af8-516d-4fed-b4b6-444fc529310a/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50&anchorTurnId=c6361daa-b47a-4536-b117-f9530d1108bf"
+      ],
+      "iteration": 2,
+      "phase": "cold",
+      "target": 2,
+      "source": "synthetic-many"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c0",
+      "label": "i2-warm-c0",
+      "clickAt": 10965.300000011921,
+      "surfaceMs": 49.40000003576279,
+      "domMs": 49.40000003576279,
+      "paintMs": 63.60000002384186,
+      "elementPaintMs": 74.69999998807907,
+      "surfaceCommits": 1,
+      "mountedTurns": 2,
+      "mountedBlocks": 22,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 10965.400000035763,
+          "duration": 57.5,
+          "renderStart": 10981.700000047684,
+          "styleAndLayoutStart": 11022,
+          "blockingDuration": 4.9,
+          "scripts": [
+            {
+              "start": 10968.600000023842,
+              "duration": 9.899999976158142,
+              "invoker": "DIV#sidebarBody.onpointerdown",
+              "invokerType": "event-listener",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 115372,
+              "forcedStyleAndLayoutDuration": 1.6
+            },
+            {
+              "start": 10981.900000035763,
+              "duration": 33.19999998807907,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 660150,
+              "forcedStyleAndLayoutDuration": 16.5
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-33e7548648-c0/attempts/62f94cfe-c24b-461b-b3de-98f08721d85a/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c0/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=4621c925-ce89-42e5-b598-5788d849fc8e"
+      ],
+      "iteration": 2,
+      "phase": "warm",
+      "target": 0,
+      "source": "synthetic-long"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c1",
+      "label": "i2-warm-c1",
+      "clickAt": 13298.900000035763,
+      "surfaceMs": 31.599999964237213,
+      "domMs": 31.69999998807907,
+      "paintMs": 48.19999998807907,
+      "elementPaintMs": 61.09999996423721,
+      "surfaceCommits": 1,
+      "mountedTurns": 2,
+      "mountedBlocks": 8,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-33e7548648-c1/attempts/413e53aa-036d-4911-bbde-bc4867ef2416/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c1/turns/rounds?laneId=main&syncSeq=2&offset=0&limit=50&anchorTurnId=a00fefad-d081-4d04-94c7-fc37e43b318d",
+        "POST v4/logs/client"
+      ],
+      "iteration": 2,
+      "phase": "warm",
+      "target": 1,
+      "source": "synthetic-mid"
+    },
+    {
+      "conversationId": "switch-paint-33e7548648-c2",
+      "label": "i2-warm-c2",
+      "clickAt": 15616.400000035763,
+      "surfaceMs": 42.30000001192093,
+      "domMs": 42.30000001192093,
+      "paintMs": 56.19999998807907,
+      "elementPaintMs": 67.59999996423721,
+      "surfaceCommits": 1,
+      "mountedTurns": 1,
+      "mountedBlocks": 5,
+      "commitsAfterPaint": 0,
+      "turnCountsAfterPaint": [],
+      "sync": [],
+      "longTasksToPaint": [],
+      "longTasksAfterPaint": [],
+      "framesToPaint": [
+        {
+          "start": 15616.600000023842,
+          "duration": 50.30000001192093,
+          "renderStart": 15630.700000047684,
+          "styleAndLayoutStart": 15665.800000011921,
+          "blockingDuration": 0,
+          "scripts": [
+            {
+              "start": 15620,
+              "duration": 7.900000035762787,
+              "invoker": "DIV#sidebarBody.onpointerdown",
+              "invokerType": "event-listener",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "",
+              "sourceCharPosition": 115372,
+              "forcedStyleAndLayoutDuration": 1.3
+            },
+            {
+              "start": 15630.800000011921,
+              "duration": 28.600000023841858,
+              "invoker": "FrameRequestCallback",
+              "invokerType": "user-callback",
+              "sourceURL": "http://127.0.0.1:36031/static/vite/assets/application-CttcFiRo.js",
+              "sourceFunctionName": "s",
+              "sourceCharPosition": 660150,
+              "forcedStyleAndLayoutDuration": 18.3
+            }
+          ]
+        }
+      ],
+      "framesAfterPaint": [],
+      "writes": [
+        "GET v4/automations/conversations/switch-paint-33e7548648-c2/attempts/890e8af8-516d-4fed-b4b6-444fc529310a/presentations",
+        "GET v4/conversations/switch-paint-33e7548648-c2/turns/rounds?laneId=main&syncSeq=24&offset=0&limit=50&anchorTurnId=c6361daa-b47a-4536-b117-f9530d1108bf"
+      ],
+      "iteration": 2,
+      "phase": "warm",
+      "target": 2,
+      "source": "synthetic-many"
+    }
+  ]
+}

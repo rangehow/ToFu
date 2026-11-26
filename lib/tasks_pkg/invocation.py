@@ -298,9 +298,10 @@ def _execute_invocation(task: dict[str, Any], *, policy: InvocationPolicy) -> No
         _STRICT_BILLING_STOP_ADMISSION.set(False)
         from lib.llm_sanitize.context_sections import text_memo_scope
         from lib.runtime.loopback_relay import relay_session
+        from lib.tasks_pkg.task_scope import task_scope
         from lib.tool_results.credential_redaction import credential_redaction_scope
         with text_memo_scope(), relay_session(), credential_redaction_scope(
-                task=task, owner_user_id=task['_userId']):
+                task=task, owner_user_id=task['_userId']), task_scope(task):
             return _run_in_token_scope()
 
     def _run_in_token_scope():

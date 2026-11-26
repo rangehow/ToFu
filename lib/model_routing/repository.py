@@ -268,13 +268,24 @@ class ModelRoutingRepository:
         *,
         max_conflicts: int = 2,
     ) -> StoredAuthority:
-        """Apply one aggregate mutation with a small, explicit CAS retry cap."""
+        """Apply one aggregate mutation with a small, explicit CAS retry cap.
+
+        A mutation that leaves the aggregate equal to the stored one returns
+        the current authority WITHOUT a commit. The revision is the change
+        stamp every other writer CASes against and every reader treats as
+        "model routing changed" (settings reload, dispatch rebuild), so a
+        write that only advances it makes concurrent owners lose their CAS for
+        nothing. ``mutation`` may mutate ``working`` in place and return None;
+        equality — not the return value — decides whether there is a change.
+        """
         last_error: Exception | None = None
         for _attempt in range(max_conflicts + 1):
             authority = self.get(boundary)
             working = copy.deepcopy(authority.document)
             replacement = mutation(working)
             candidate = working if replacement is None else replacement
+            if candidate == authority.document:
+                return authority
             try:
                 return self.compare_and_swap(
                     boundary, candidate, expected_revision=authority.revision)

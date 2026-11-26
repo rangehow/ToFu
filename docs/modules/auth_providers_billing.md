@@ -120,6 +120,16 @@ candidate; the copying entry point retains its detached result and sorted unique
 cleanup references. Alternatives rejected: duplicated cascade implementations
 or one generic transaction wrapper that changes HTTP conflicts and OAuth retries.
 
+`ModelRoutingRepository.mutate` commits only when the mutation changed the
+aggregate: a candidate equal to the stored document returns the current
+revision without a `model_routing.commit`. The revision is the change stamp
+that every concurrent writer CASes against and that settings/dispatch read as
+"model routing changed", so a write carrying no content makes other owners
+lose their CAS (and rebuild live slots) for nothing. Mutations may edit the
+working document in place and return `None`; equality decides. Periodicity
+never justifies a commit — a catalog or health pass that finds nothing new
+writes nothing.
+
 The same domain owner selects unreferenced secret cleanup candidates from the
 committed aggregate. Provider deletion, bundle replacement and credential rotation
 retain any reference still used by another credential. HTTP cleanup must explicitly

@@ -37,6 +37,11 @@ _AUTO_RETRY_KINDS = frozenset({
     'server_offline',   # transient server-side unavailability
     'upstream_error',   # typed 5xx / gateway outage after inner recovery exits
     'tool_timeout',     # repeated tool-execution timeouts — often transient
+    # A local summary did not complete, so an over-window prompt could not be
+    # bounded. Nothing was sent to the main provider and history is intact; a
+    # later attempt can succeed after request repair or route recovery. The
+    # same bounded budget and backoff apply, so this cannot spin forever.
+    'context_compaction',
 })
 
 # Max WHOLE-TURN re-runs before giving up and surfacing the error for manual

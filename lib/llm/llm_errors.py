@@ -329,13 +329,19 @@ class PromptTooLongError(Exception):
 
 
 class ContextCompactionError(Exception):
-    """The local final-admission compaction pipeline failed to execute or converge.
+    """The local final-admission compaction pipeline failed to converge.
 
-    This is an orchestrator defect or local extraction failure, not evidence
-    that the provider rejected an oversized prompt. The main provider has not
-    been dispatched when this exception is raised.
+    Not evidence that the provider rejected an oversized prompt: the main
+    provider has not been dispatched when this exception is raised. A summary
+    can succeed on a later attempt (a repair inside the same dispatch, a
+    recovered route, or new context), so the failure is retryable and must not
+    settle the Turn as a fatal internal defect. ``reason`` carries the bounded
+    summary failure code for the error envelope and receipts.
     """
-    pass
+
+    def __init__(self, *args, reason=''):
+        super().__init__(*args)
+        self.reason = str(reason or '')[:64]
 
 
 class InvalidImageError(Exception):
@@ -1156,6 +1162,7 @@ REPAIRABLE_PARAMETER_WIRE_NAMES = {
     'seed': 'seed',
     'parallel_tool_calls': 'parallel_tool_calls',
     'logprobs': 'logprobs',
+    'effort': 'reasoning_effort',
     'reasoning_effort': 'reasoning_effort',
     'thinking.display': 'thinking.display',
     # Anthropic reports tagged-union fields with the variant in the path.
@@ -1174,6 +1181,13 @@ _UNSUPPORTED_PARAMETER_PHRASES = (
                + r'):\s*Extra inputs are not permitted'),
     re.compile(r'[\'"`](?P<name>' + _PARAMETER_PATH
                + r')[\'"`]\s+is not supported with this model'),
+    # A gateway that maps an OpenAI-front request onto a fixed native protocol
+    # names one optional field it cannot represent (opencode 2026-11-27:
+    # ``effort: cannot be represented by anthropic-messages``). Its own advice
+    # is to scope the option elsewhere, so omitting this field is the repair —
+    # never a reason to exclude the only route and kill the request.
+    re.compile(r'(?<![A-Za-z0-9_.\[\]])(?P<name>' + _PARAMETER_PATH
+               + r')\s*:\s*cannot be represented by\b', re.IGNORECASE),
 )
 _UNSUPPORTED_PARAMETER_CODES = frozenset({
     'unsupported_parameter', 'unknown_parameter'})

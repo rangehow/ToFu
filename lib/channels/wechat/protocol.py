@@ -58,6 +58,32 @@ def trusted_base(url: str, configured: str) -> str | None:
     return None
 
 
+def send_refusal(code: Any, detail: Any = '') -> tuple[str, str] | None:
+    """``(receipt code, provider text)`` for a non-zero ``sendmessage`` answer.
+
+    iLink publishes no error table. ``-14`` is the login session Tencent's own
+    client pauses on. ``-2`` covers several refusals, so only its
+    ``prepare failed`` reason is the stale chat context token (the peer must
+    write again); any other reason stays the provider's refusal without a
+    stronger claim. The caller keeps ``provider text`` as the error detail.
+    """
+    try:
+        number = int(code or 0)
+    except (TypeError, ValueError):
+        number = 0
+    if not number:
+        return None
+    text = str(detail or '').strip()
+    raw = f'iLink sendmessage returned {number}' + (f': {text}' if text else '')
+    if number == int(WECHAT['sessionExpiredCode']):
+        return 'auth_failed', raw
+    expected = str(WECHAT.get('contextExpiredReason') or '').strip().casefold()
+    if (expected and number == int(WECHAT.get('contextExpiredCode') or 0)
+            and text.casefold().startswith(expected)):
+        return 'context_expired', raw
+    return 'invalid_input', raw
+
+
 def message_text(items: Any) -> str:
     pieces = []
     for item in items or []:
@@ -77,4 +103,5 @@ def message_text(items: Any) -> str:
     return ' '.join(piece for piece in pieces if piece)
 
 
-__all__ = ['app_headers', 'base_info', 'bot_headers', 'client_version', 'message_text', 'trusted_base']
+__all__ = ['app_headers', 'base_info', 'bot_headers', 'client_version', 'message_text', 'send_refusal',
+           'trusted_base']

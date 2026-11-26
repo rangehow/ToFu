@@ -289,6 +289,17 @@ def execute(name: str, args: dict[str, Any], task: dict[str, Any]) -> dict[str, 
 
 def _wechat_status_note(item: dict[str, Any]) -> str:
     lookup = json.dumps({'item_id': item['id']})
+    detail = str(item.get('errorDetail') or '').strip()
+    code = str(item.get('error') or '')
+    provider = f' Provider reason: {detail}.' if detail else ''
+    recovery = ''
+    if code == 'context_expired' or (code == 'invalid_input' and 'sendmessage returned -2' in detail
+                                     and 'prepare failed' in detail.casefold()):
+        recovery = (' The chat\'s 微信 reply context expired: the owner must send ClawBot a new message in '
+                    'this chat (a QR re-login is not needed), then send again.')
+    elif code == 'auth_failed':
+        recovery = (' The 微信 login session is not usable; check the account status and scan a new login '
+                    'code only when it says needs_login.')
     return (f'Read channel_outbox({lookup}) for this record in any state, including after it leaves '
             'the active queue. The default channel_outbox list contains active items only; an empty '
             'list is not delivery evidence. queued/draft is not proof of acceptance; failed means the '
@@ -296,7 +307,8 @@ def _wechat_status_note(item: dict[str, Any]) -> str:
             'sent/acceptance_unverified is recorded sent, not complete-message acceptance proof; '
             'text/caption acceptance is unverified. An attachment confirmation=provider_ack means '
             'iLink accepted that file message only, not its caption and not handset delivery. '
-            'Handset delivery is unknown; check the chat before requesting a new send.')
+            'Handset delivery is unknown; check the chat before requesting a new send.'
+            + provider + recovery)
 
 
 def _execute(name: str, args: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:

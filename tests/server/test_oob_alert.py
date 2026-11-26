@@ -1097,8 +1097,18 @@ def test_wechat_sender_replies_into_the_command_chat_with_the_mirrored_context(t
 def test_wechat_sender_refusals_are_definite_and_a_lost_answer_is_unknown(tmp_path, monkeypatch):
     import urllib.error
     config = _wechat_config(tmp_path, monkeypatch)
-    expired = oob_alert.WeChatSender(config, transport=_FakeILink([(200, b'{"ret": -2}')])).send('x')
-    assert expired[0] == 'not_sent' and 'context token expired' in expired[1]
+    expired = oob_alert.WeChatSender(
+        config, transport=_FakeILink([(200, b'{"ret": -2, "errmsg": "prepare failed"}')])).send('x')
+    assert expired[0] == 'not_sent'
+    assert 'iLink sendmessage returned -2: prepare failed' in expired[1]
+    assert 'message ClawBot' in expired[1] and 'no QR re-login' in expired[1]
+    rate = oob_alert.WeChatSender(
+        config, transport=_FakeILink([(200, b'{"ret": -2, "errmsg": "rate limited"}')])).send('x')
+    assert 'context expired' not in rate[1] and 'rate limited' in rate[1]
+    session = oob_alert.WeChatSender(
+        config, transport=_FakeILink([(200, b'{"ret": -14, "errmsg": "session timeout"}')])).send('x')
+    assert 'iLink sendmessage returned -14: session timeout' in session[1]
+    assert 'scan a new login code' in session[1]
     refused = oob_alert.WeChatSender(config, transport=_FakeILink([urllib.error.URLError(ConnectionRefusedError())]))
     assert refused.send('x')[0] == 'not_sent'
     lost = oob_alert.WeChatSender(config, transport=_FakeILink([TimeoutError('read timed out')]))

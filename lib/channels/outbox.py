@@ -52,7 +52,7 @@ logger = get_logger(__name__)
 # Provider results that prove nothing was sent; every other failure is unknown.
 # GitHub (C8) adds refused credentials and permission or lock refusals.
 DEFINITE_SEND_FAILURES = frozenset({
-    'invalid_input', 'unsupported_target', 'reply_target_not_found',
+    'invalid_input', 'context_expired', 'unsupported_target', 'reply_target_not_found',
     'reply_target_lookup_failed', 'sdk_not_found', 'auth_failed', 'forbidden',
     'attachment_rejected',
 })

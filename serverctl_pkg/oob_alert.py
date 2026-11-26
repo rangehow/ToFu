@@ -804,8 +804,10 @@ class WeChatSender:
 
     The bot token and the command chat's reply context (mirrored by the bot
     session into ``channel.u<owner>.wechat.reply``) are read in place from
-    the vault. iLink refuses a send whose context token expired (``ret=-2``,
-    hours after the owner's last message to ClawBot): a definite refusal.
+    the vault. iLink refuses a send whose chat context token is stale
+    (``ret=-2`` with ``errmsg=prepare failed``, after hours without an inbound
+    message to ClawBot): a definite refusal that only a new inbound message
+    renews, not a QR login. Other ``-2`` reasons are not that cause.
     """
 
     name = 'wechat'
@@ -854,12 +856,17 @@ class WeChatSender:
         if not isinstance(answer, dict):
             answer = {}
         code = answer.get('ret') or answer.get('errcode') or 0
+        detail = str(answer.get('errmsg') or answer.get('message') or '').strip()
         if status != 200:
-            return 'not_sent', f'iLink sendmessage answered HTTP {status}'
-        if code:
-            hint = ('; the context token expired: the owner must message ClawBot to renew it'
-                    if code == -2 else '; the bot session expired' if code == facts['sessionExpiredCode'] else '')
-            return 'not_sent', f'iLink sendmessage returned {code}{hint}'
+            return 'not_sent', f'iLink sendmessage answered HTTP {status}' + (f': {detail}' if detail else '')
+        refusal = protocol.send_refusal(code, detail)
+        if refusal is not None:
+            receipt, raw = refusal
+            hint = ('; the chat context expired: the owner must message ClawBot to renew it (no QR re-login)'
+                    if receipt == 'context_expired'
+                    else '; the bot session expired: the owner must scan a new login code'
+                    if receipt == 'auth_failed' else '')
+            return 'not_sent', raw + hint
         return 'sent', f'微信 message {answer.get("message_id") or "(no id)"}'
 
     def preflight(self) -> tuple[bool, str]:

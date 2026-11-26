@@ -5834,7 +5834,7 @@ def _import_storage_events(source, session, checkpoint, *, batch_rows, after_ver
         get_identity=lambda document: {key: document[key] for key in (
             'tenant_id', 'owner_user_id', 'task_id', 'sequence')},
         scan_operation='migration.storage.event.scan',
-        cursor_label='storage_events:',
+        cursor_label='storage-events:',
         identity_of_row=lambda row: row,
         point_key=lambda row: (_text(row['task_id']), _nonneg_int(row['sequence'])),
         chain_seed='tofu-db.storage-event-chain.v1',

@@ -285,3 +285,17 @@ copied into the repository):
 ```sh
 rm -rf /mnt/rangehow/github-recovery-2026-11/tofudb-cutover-scratch-ab1f5368
 ```
+
+## 8. Verification runs (final tree)
+
+| Command | Result |
+|---|---|
+| `PYTHONPATH=$PWD .venv/bin/python3 -m pytest -q tests/storage/test_native_launch_fresh_install_guard.py tests/storage/test_native_fastpath_launch.py tests/storage/test_storage_supervisor_tofudb.py::test_explicit_native_selection_refuses_populated_sqlite_authority tests/deploy/test_storage_authority_selection.py tests/deploy/test_deployment_configuration.py` (with `TOFUDB_BIN` pointing at the engine) | **118 passed** in 3.27 s |
+| `TOFUDB_BIN=<engine> PYTHONPATH=$PWD .venv/bin/python3 -m pytest -q tests/storage/test_storage_supervisor_tofudb.py` | **41 passed** in 8.69 s |
+| `PYTHONPATH=$PWD .venv/bin/python3 -m pytest -q tests/tofudb/test_tofudb_migration_import.py` | **150 passed, 1 skipped** in 813.65 s |
+| `... -k 'presentation or 129 or 513'` | **2 passed** (merged 512 bound) |
+| `python3 scripts/gen_tofudb_ir_contract.py --check` | exit 0 |
+| `python3 scripts/check_architecture.py` | exit 1 on two pre-existing findings: `_archives.py:12` imports `lib.agent_core`, and `lib/` top-level modules 110 -> 111. Neither is in this diff; `lib/*.py` is 111 at the base commit `1511c15b` and `_archives.py` is unchanged. The touched-module suites above pass. |
+
+Raw logs: `artifacts/tests-supervisor-final.log`,
+`artifacts/tests-import-final.log`, `artifacts/tests-guard.log`.

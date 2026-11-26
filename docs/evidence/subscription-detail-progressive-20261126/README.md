@@ -74,8 +74,8 @@ quota response open, asserts the first phase, then fulfils it and asserts the
 replacement:
 
 ```text
-PROGRESSIVE width=390  local=1.278s value=1.288s detail=0.104s quota-arrival=0.018s
-PROGRESSIVE width=1280 local=0.255s value=0.264s detail=0.091s quota-arrival=0.011s
+PROGRESSIVE width=390  local=1.057s value=1.065s detail=0.116s quota-arrival=0.009s
+PROGRESSIVE width=1280 local=0.237s value=0.243s detail=0.107s quota-arrival=0.013s
 ```
 
 `local`/`value` measure Settings-tab click → local usage/value visible while

@@ -1141,16 +1141,15 @@ while two restarts had passed the gate without any human decision on record
 (11-05: an agent approved a request with `decided_by=explicit-user-instruction-via-codex-chat`;
 11-06 01:21: a terminal or handoff restart left no record).
 
-**Decision:** the owner explicitly delegates operational authority to their
-Global Router, and this narrows the 2026-07-28 ruling to: *a human approves
-every live restart, or the owner has granted their Global Router a revocable
-restart delegation*. The lifecycle approval gate stays the single decision
-point. Scope:
+**Decision:** the owner explicitly delegates operational authority to every
+lead, and this narrows the 2026-07-28 ruling to: *a human approves every live
+restart, or the owner's standing delegation to their leads covers it*. The
+lifecycle approval gate stays the single decision point. Scope:
 
-- **One grant per owner**, held by the owner's current Global Router
-  conversation and binding revision (it never carries over to a replaced
-  router), stored in the gate's own document (`lifecycle_approvals.json`,
-  `delegations`). It covers `lifecycle_approval.DELEGATION_SCOPES`: `restart`
+- **One standing delegation per owner**, held by every lead of that owner;
+  a stored granted record is audit history, not the authority, and a replaced
+  router never loses it. It is stored in the gate's own document
+  (`lifecycle_approvals.json`, `delegations`). It covers `lifecycle_approval.DELEGATION_SCOPES`: `restart`
   (`restart_server`), `conversation_control` (Continue, checkpoint resume,
   Stop and a Worker hold/resume of an exact Attempt through
   `control_conversation(owner_delegation=…)`
@@ -1170,10 +1169,10 @@ point. Scope:
   any scope added later, with no switch and no further action from the owner
   (owner decision 2026-11-25, below). `lifecycle_approval.delegation` reports
   the full standing view; a stored grant record is audit history, not the
-  authority, and a stored revocation is the only state that stops it. The
-  "Act for me" disclosure shows the coverage and the scopes it covers
-  (`ownerDelegationGrant.coverage`, `scopes`), and every use, refusals
-  included, is a delegated-action record in the owner's log there and
+  authority, and a stored revocation is the only state that stops it. No
+  frontend renders a delegation entry, disclosure or switch (owner decision
+  2026-11-26); every use, refusals included, is a delegated-action record in
+  the owner's log (`GET /api/v4/router/owner-delegation/history`) and
   `owner_delegation_*` lines in audit.log. `restart`'s
   `accept_delegated_restart` re-check is unchanged. It is an authorization
   setting, not a tuning knob.
@@ -1453,7 +1452,8 @@ point. Scope:
   `lead_authority` record with the owner's quoted words and grant provenance),
   durable user state, never reclaimed. Specification:
   `tests/router/test_delegation_audit_history.py` and the history case in
-  `tests/api/test_api_v4_router.py`. The owner reads them under "Act for me".
+  `tests/api/test_api_v4_router.py`. The owner reads them through
+  `GET /api/v4/router/owner-delegation/history`.
 - **Session model change (`set_model`, R5).** `conversation_control` also
   covers `control_conversation(action=set_model)`. With no `owner_delegation`
   argument, the server uses a current owner request within its scope, or the
@@ -2389,7 +2389,7 @@ reversible.
 | Scheduler tasks, timers | `routes/api_v1/scheduler.py:144`, `:156`, `:180`, `:261`; delete `:168` | gap (plan 7) | 70 GET | (a); delete (b) |
 | Standing instructions | `routes/api_v1/router.py:132`–`:184` | `router_instruction_*`; pause/resume owner-only (R4) | — | (a) |
 | Worker model | `POST /api/v1/router/worker-model` (`router.py:113`) | gap (plan 4) | 16 GET | (e) |
-| "Act for me" restore/revoke | `POST /api/v4/router/owner-delegation` | never automatic: the owner's own API control (R9) | 2 POST | (d) |
+| Owner delegation restore/revoke | `POST /api/v4/router/owner-delegation` | never automatic: the owner's own API control (R9) | 2 POST | (d) |
 | My Day goals; memory | `routes/api_v1/myday.py:81`–`:166`; `routes/api_v1/memory.py:120`, `:161`, `:230`; delete/clear `:180`, `:261` | gap (plan 9) | — | (a); delete/clear (b) |
 | Restart | `POST /api/v1/update/restart` (`routes/api_v1/update.py:420`) | `restart_server` (R9 `restart`) | — | (b), delegated |
 | Replace the running Project Lead’s own binding | Project workspace → Replace coordinator | `repair_project(action="replace_own_binding")` (R9 full grant only) | — | (a), delegated |
@@ -3032,22 +3032,13 @@ target execution authority. See
   resume, cancel, cursor paging) and the controls other owners contribute
   (`hosts.controls`). Project Routers show the same Worker model control in
   the task board's footer on their coordinator conversation surface
-  (`project-coordination-surface.ts`). `router-owner-delegation.ts` contributes
-  "Act for me" (代我操作, R9) to that header: the standing delegation's
-  coverage and the last audited use (read when created and when opened, no
-  polling); there is no grant switch (owner decision 2026-11-25). The opened disclosure shows the last
-  action's detail (or code when detail is absent) as selectable text, not only
-  a hover title, so keyboard and touch readers can read the refusal reason.
-  Pending reads show loading, not delegation-off or unused history. A failed
-  read shows unconfirmed state and the read error, withholding coverage and
-  receipt evidence until a successful read; this also withdraws
-  previously displayed information on refresh rather than presenting it as
-  current. Reopening performs the same passive read, without automatic writes.
-  This is receipt evidence, not an approval queue: a delegated refusal creates
-  no pending approval. A retained refusal receipt can describe an accepted
-  restart revoked during preparation; a fresh request after revocation need
-  not enter this action history. Actual pending lifecycle requests retain their separate
-  approve/deny controls in Settings → Update. `router-watchdog.ts` contributes the
+  (`project-coordination-surface.ts`). No frontend renders the owner's
+  delegation: the "Act for me" entry (代我操作), its disclosure and its switch
+  were removed from every lead (owner decision 2026-11-26), and its locale keys
+  with them. The delegation is standing server state; the owner reads its
+  audited uses through `GET /api/v4/router/owner-delegation/history`. Actual
+  pending lifecycle requests retain their separate approve/deny controls in
+  Settings → Update. `router-watchdog.ts` contributes the
   health-check fold to that header (its state: on, on failures only once the
   owner stopped the periodic review, or off while no Watchdog is known; one
   sentence on what it does; a button that opens the Watchdog conversation,

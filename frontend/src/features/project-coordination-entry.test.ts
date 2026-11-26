@@ -16,9 +16,7 @@ Object.assign(globalThis, { backgroundAgentContextHost });
 const passiveReads = { coordinatorReports: async () => undefined, coordinatorBudget: async () => null, coordinatorProgress: async () => null,
   workerConversations: async () => ({ conversations: [], nextCursor: null, coverage: 'complete' }) };
 // presence.js also bridges the Global Router, its owner delegation and the Watchdog entries; these coordination specs stub them.
-const routerSettingsStub = 'const createRouterOwnerDelegation = () => ({ settings: document.createElement(\'details\'), destroy() {} });\n';
-const ownerDelegationStub = routerSettingsStub;
-const routerStub = ownerDelegationStub + 'const createGlobalRouterEntry = () => ({ refresh() {}, destroy() {}, home() { return \'\'; }, conversationId() { return \'\'; } });\n'
+const routerStub = 'const createGlobalRouterEntry = () => ({ refresh() {}, destroy() {}, home() { return \'\'; }, conversationId() { return \'\'; } });\n'
   + 'const createRouterWatchdogEntry = () => ({ refresh() {}, destroy() {}, location() { return \'\'; }, conversationId() { return \'\'; } });\n';
 
 it('mounts the leader above date groups using explicit binding without promoting a chat', async () => {
@@ -192,7 +190,7 @@ it('bridges the main coordinator card and health checks to their typed owners an
   const ensureRouterWatchdog = vi.fn(async () => watchdog);
   new Function('runtimeScope', 'pushSubscribe', 'pushUnsubscribe', 'createProjectCoordinationSurface', 'createSameTaskReadJoin',
     'openProjectCoordinationWorkspace', 'getActiveConv', 'Api', 'getFolders', 'getActiveFolderId', 'loadConversation',
-    '_projectConversationNavigation', 'createGlobalRouterEntry', 'createRouterWatchdogEntry', 'createCoordinatorConversationGroups', 'const conversations = [];\n' + ownerDelegationStub + 'const mergeConversationCatalogRows = () => 0; const renderConversationList = () => {};\n' + source)(
+    '_projectConversationNavigation', 'createGlobalRouterEntry', 'createRouterWatchdogEntry', 'createCoordinatorConversationGroups', 'const conversations = [];\n' + 'const mergeConversationCatalogRows = () => 0; const renderConversationList = () => {};\n' + source)(
     runtime, vi.fn(), vi.fn(), createProjectCoordinationSurface, createSameTaskReadJoin, vi.fn(), () => active,
     { project: { ...passiveReads, coordination: async () => ({ conversationId: '', availability: 'unbound', revision: 0 }),
       board: async () => null, coordinationAssignments: async () => ({ assignments: [] }),
@@ -381,8 +379,7 @@ it.each([
   const routerWorkerModel = vi.fn(async () => ({ ...facts.coordination, workerModel: 'strong-model' }));
   const subscribe = vi.fn();
   const stub = `const createGlobalRouterEntry = () => ({ refresh() {}, destroy() {}, home() { return ${JSON.stringify(home)}; }, conversationId() { return ${JSON.stringify(home ? 'leader' : '')}; } });\n`
-    + `const createRouterWatchdogEntry = () => ({ refresh() {}, destroy() {}, location() { return ${JSON.stringify(watchdog)}; }, conversationId() { return ${JSON.stringify(watchdog ? 'leader' : '')}; } });\n`
-    + ownerDelegationStub;
+    + `const createRouterWatchdogEntry = () => ({ refresh() {}, destroy() {}, location() { return ${JSON.stringify(watchdog)}; }, conversationId() { return ${JSON.stringify(watchdog ? 'leader' : '')}; } });\n`;
   new Function('runtimeScope', 'pushSubscribe', 'pushUnsubscribe', 'createProjectCoordinationSurface', 'createSameTaskReadJoin',
     'openProjectCoordinationWorkspace', 'getActiveConv', 'Api', 'getFolders', 'getActiveFolderId',
     'loadConversation', '_projectConversationNavigation', 'createCoordinatorConversationGroups', 'const conversations = [];\n' + stub + 'const mergeConversationCatalogRows = () => 0; const renderConversationList = () => {};\n' + source)(
@@ -439,8 +436,7 @@ it.each([
   reads.coordination.mockResolvedValue({ ...facts.coordination, projectPath: path, conversationId: id });
   reads.coordinatorProgress.mockResolvedValue({ ...facts.coordinatorProgress, projectPath: path, conversationId: id });
   const stub = 'const createGlobalRouterEntry = () => ({ refresh() {}, destroy() {}, home() { return "/data/router/1"; }, conversationId() { return "coordinator-router"; } });\n'
-    + 'const createRouterWatchdogEntry = () => ({ refresh() {}, destroy() {}, location() { return "/data/router/1/.tofu-watchdog"; }, conversationId() { return "coordinator-watchdog"; } });\n'
-    + ownerDelegationStub;
+    + 'const createRouterWatchdogEntry = () => ({ refresh() {}, destroy() {}, location() { return "/data/router/1/.tofu-watchdog"; }, conversationId() { return "coordinator-watchdog"; } });\n';
   new Function('runtimeScope', 'pushSubscribe', 'pushUnsubscribe', 'createProjectCoordinationSurface', 'createSameTaskReadJoin',
     'openProjectCoordinationWorkspace', 'getActiveConv', 'Api', 'getFolders', 'getActiveFolderId',
     'loadConversation', '_projectConversationNavigation', 'createCoordinatorConversationGroups', 'const conversations = [];\n' + stub + 'const mergeConversationCatalogRows = () => 0; const renderConversationList = () => {};\n' + source)(
@@ -466,7 +462,7 @@ function mountFolderView(folders: { id: string; name: string; projectPaths: stri
   const runtime: Record<string, any> = {}, settings = vi.fn();
   const stub = 'const createGlobalRouterEntry = () => ({ refresh() {}, destroy() {}, home() { return "/data/router/1"; }, conversationId() { return "coordinator-router"; } });\n'
     + 'const createRouterWatchdogEntry = () => ({ refresh() {}, destroy() {}, location() { return ""; }, conversationId() { return ""; } });\n'
-    + 'const _convStatusFlags = () => ({});\n' + routerSettingsStub;
+    + 'const _convStatusFlags = () => ({});\n';
   new Function('runtimeScope', 'pushSubscribe', 'pushUnsubscribe', 'createProjectCoordinationSurface', 'createSameTaskReadJoin',
     'openProjectCoordinationWorkspace', 'getActiveConv', 'Api', 'getFolders', 'getActiveFolderId',
     'loadConversation', '_projectConversationNavigation', 'createCoordinatorConversationGroups', '_promptRenameFolder', 'conversations',

@@ -322,6 +322,18 @@ def test_a_kicked_account_reconnects_only_on_the_owners_own_message(channel):
     assert result['execution_started'] is True
 
 
+def test_bot_channel_preconditions_report_the_live_bridge(monkeypatch):
+    """`connected` alone is not a running session; the owner-wide bridge answers that."""
+    monkeypatch.setattr(owner_settings, '_channel_view', lambda owner, name: {
+        'enabled': True, 'status': {'state': 'connected', 'detail': ''}})
+    monkeypatch.setattr('lib.channels.outbox.bridge_state', lambda owner, channel: 'not_hosted')
+    refused = owner_settings.channel_preconditions(OWNER, 'wechat')
+    assert refused['bridge'] == 'not_hosted' and refused['running_session'] is False
+    monkeypatch.setattr('lib.channels.outbox.bridge_state', lambda owner, channel: 'running')
+    live = owner_settings.channel_preconditions(OWNER, 'wechat')
+    assert live['bridge'] == 'running' and live['running_session'] is True
+
+
 def test_a_synthetic_turn_cannot_toggle_a_channel(channel):
     channel.preconditions = _preconditions(enabled=True, running_session=True,
                                            status={'state': 'connected', 'detail': ''})

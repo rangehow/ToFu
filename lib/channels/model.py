@@ -501,6 +501,7 @@ class OutboxItem:
                        'turnId': self.origin.get('turnId', '')},
             'createdAtMs': self.created_at_ms, 'updatedAtMs': self.updated_at_ms,
             'externalId': self.external_id, 'error': self.error,
+            'errorDetail': self.extra.get('errorDetail'),
             'attachments': [
                 {'index': index, 'name': record['name'], 'type': record['type'], 'size': int(record['size']),
                  'sha256': record['sha256'], 'kind': record['kind'], 'renditionOf': record.get('renditionOf'),

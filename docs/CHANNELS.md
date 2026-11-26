@@ -1571,6 +1571,33 @@ using them get restricted or banned.
     A durable claim token fences submission and results, and a deferral clears
     the token and requeues the part in one CAS. Text-only items
     retain their existing retry behavior.
+  - **Account state and bridge hosting are different facts** (`outbox.bridge_state`,
+    `outbox.require_bridge`; C14 "the status says the real reason").
+    `status.state` is durable, written by the hosted session: `connected` means
+    its platform connection came up, not that a bridge is hosted now, and a
+    crashed host leaves it stale. The owner-wide bridge is live executor
+    registration: `running` when this process or the resident scheduled-jobs
+    owner holds the channel's executor, `not_hosted` when a scheduled-jobs
+    host answers that it holds none, and `unknown` when no hosting process
+    could be asked. A reader process never publishes its own empty registry
+    as the owner's state: on 2026-11-26 the Router process read `connected`
+    beside `not_hosted` while the resident `wechat-outbox` session was sending
+    successfully. `channel_send` refuses a bot-channel send before enqueue
+    unless the bridge is `running`: `channel_bridge_not_hosted` (or
+    `channel_bridge_unverified`) names 设置 → 消息平台 → the channel and asks
+    the owner to reconnect, so no work is recorded that no process can carry.
+    The Router's status view reports `bridge`, `bridge_scope`, `can_send` and
+    `send_refusal`; `connected` alone is never `can_send`. An overlay adapter
+    whose bridge state is only its own process's view publishes
+    `bridge_scope: process`, so it is not read as the owner's.
+  - **A refusal keeps the provider's own words.** The item's `error` is the
+    typed code; `errorDetail` holds the sender's message (for example iLink's
+    `sendmessage returned -2: context token expired`). `invalid_input` therefore
+    always means the provider refused
+    this message, never that no bridge could carry it; a Watchdog outbox
+    signal carries the same text. On 2026-11-26 four 微信 sends failed as bare
+    `invalid_input`, which read as a payload bug while the provider's code was
+    being discarded.
   - The shared outbox view separates personal 微信 send evidence from queue
     state. A queued item has no positive acceptance evidence. A `sent` item
     reports `deliveryEvidence: acceptance_unverified`: recorded as sent,

@@ -129,9 +129,10 @@ p-values, table cells, figure labels such as "Figure 1") and every
 `\cite`/`\bibitem` key to the sources: the draft (draft mode), each usable
 dossier fact's text, the whole text of the result files it cites, and the
 figure captions. The bibliography supplies citation keys only; it is not a
-numeric source. Its `volume`, `pages`, `number`, `year` and title fields are
-citation metadata, so `volume = {37}` no longer makes a prose "37" look
-sourced: a number written in prose must trace to the draft, a usable fact, its
+numeric source, whether it is a `.bib` file or a manual `thebibliography`
+block in an existing draft. Its `volume`, `pages`, `number`, `year` and title
+fields are citation metadata, so `volume = {37}` no longer makes a prose "37"
+look sourced: a number written in prose must trace to the draft, a usable fact, its
 result file or a figure caption. A value that rounds a source value at the
 precision written (0.8734 → 0.873), or restates
 a source fraction as a percentage where the output writes a % sign (and a
@@ -220,6 +221,10 @@ file, because Paper 3 changed after the study. Unsourced:
 
 Neither is in the shipped configuration's 52 revisions. 11 values traced by
 rounding, all "§6" written for a source "§6.1" (`rule_ab`, unit C6b934f47).
+This audit predates 2026-11-26, when the bibliography stopped being a numeric
+source; a number those runs sourced only from a bib field would now be
+unsourced. Re-run `scripts/document_pipeline.py provenance <workdir>` before
+relying on these counts.
 
 **The A/B judge is style-blind; the reviewer reads the registry.** The
 writer, the lints and the critique reviewer read every rule from
@@ -779,7 +784,8 @@ checks what a section can prove, not how long it is.
 {"schema": "tofu.appendix-plan/v1",
  "sections": [
    {"id": "app:cells", "title": "Full per-cell results", "kind": "per-cell-results",
-    "evidence": [{"kind": "table", "label": "tab:cells", "path": "results/cells.csv"}]},
+    "evidence": [{"kind": "table", "label": "tab:cells", "path": "results/cells.csv",
+                  "columns": ["arm", "loss", "accuracy"], "key": "arm"}]},
    {"id": "app:missing", "title": "Unfinished arm", "kind": "ablations",
     "not_measured": "the 910C arm did not finish"}]}
 ```
@@ -792,22 +798,35 @@ then audits the final expanded source:
 - the body references it (`\ref{app:...}` or a `\cref` list) at least once;
 - it names a checkable artifact, or prints `NOT-MEASURED` with the plan's
   reason;
-- a `table` artifact's every numeric cell traces to its declared data file
-  (CSV/TSV/JSON/JSONL/YAML/TXT/log/MD; rounding follows `provenance`), and the
-  declared file may not be the `.tex` that renders the table, which would
-  check the table against itself.
+- a `table` artifact's numeric cells are compared cell by cell with its
+  declared data file (CSV/TSV/JSON/JSONL/YAML/TXT/log/MD; rounding follows
+  `provenance`). `columns` lists, in table order, the data-file column behind
+  each table column; `key` (default the first column) names the data column
+  whose value identifies the row. Every numeric cell must match that row's
+  value in that column: a value that exists in the file but comes from another
+  column fails. The declared file may not be the `.tex` that renders the
+  table, which would check the table against itself.
+
+`columns` is optional only for plans written before it existed: without it the
+gate infers the mapping from a table header that names the data columns in
+order, and otherwise refuses the table and asks for `columns`. A header row is
+recognized by such a matching name row or by the first
+`\midrule`/`\cmidrule`/`\cline`; a header that does neither is read as a data
+row and refused. New plans declare `columns` explicitly.
 
 A paper without an appendix needs no plan; `{"sections": [],
 "absent_reason": "..."}` records the deliberate choice. Fresh mode (no draft)
 writes only the fixed body sections, so a plan with sections is refused at
 dossier there; the existing-draft path is enforced now.
 
-**What this does not prove.** A cell that appears in the declared data file
-but from the wrong column still passes: the gate checks traceability, not the
-author's column mapping. The sibling projects found exactly this defect (a
-column-index bug filled a 36-cell table with values from the wrong column). A
-future evidence entry can add an ordered `columns`/`key` mapping to make each
-cell positional; until then the limitation is stated here rather than hidden.
+**What this does not prove.** Positional comparison proves that a numeric
+cell comes from the declared row and column; it cannot prove that the column
+means what its heading says. A plan that maps a loss column to a table headed "Accuracy"
+still passes, and a wrong heading remains a judgment for the evidence audit.
+The check does catch the sibling projects' defect (a column-index bug filled a
+36-cell table with values from another column): each of the 36 cells is read
+from its own row and column, so a value copied from the wrong column fails
+even though it exists in the data file.
 
 A heading with no label, no float/theorem and no prose is a cover page and is
 not a section. The appendix boundary is read from `\appendix` in the source,
@@ -1002,7 +1021,8 @@ are compiled, not committed: materialize a runnable copy with
 - The provenance gate matches values, not meaning: a sourced number reused
   for another quantity passes (the evidence audit judges claims), small
   integers are present in almost every source, and numbers written as words
-  are not checked.
+  are not checked. The bibliography is not a numeric source (its keys are
+  checked separately), so bibliographic metadata cannot source prose numbers.
 - The resume type's rules and gates are implemented and specified by tests;
   an end-to-end resume run is not part of this change.
 - The calibrated reviewer predicts decisions from text the judge may have seen
@@ -1115,10 +1135,12 @@ metadata; that requires a separately verified edition-specific field contract.
 (missing year, unreleased year, unpinned, superseded) and the labelled draft.
 `tests/longform/test_document_provenance.py` specifies the provenance gate
 (the style-study case, rounding and percent records, layout vs content,
-deliver refusing before it writes); `tests/longform/test_document_appendix.py`
+deliver refusing before it writes, and bibliography metadata never sourcing a
+number); `tests/longform/test_document_appendix.py`
 the appendix contract (schema refusals, source-derived sections, cover pages,
 body references, unplanned sections, the `NOT-MEASURED` marker, the
-mutation-sensitive table-to-data trace, and the render gate refusing a
-mutated cell without a TeX compile); `tests/longform/test_document_judge.py`
+mutation-sensitive table-to-data trace, wrong-column swaps in one row and in
+a 36-cell table, explicit `columns`/`key`, header inference, and the render
+gate refusing a mutated cell without a TeX compile); `tests/longform/test_document_judge.py`
 the single judge entry point and its image pairs. Neighbors: `tests/production/`,
 `tests/slides/` and `tests/motion_video/` critic users, `tests/paper/test_paper_quality.py`.

@@ -232,8 +232,8 @@ def test_exact_link_survives_rename_and_does_not_claim_duplicate_or_finish_board
     assert summary['status'] == 'completed' and summary['delivery']['status'] == 'delivered'
     content = continuation_context(r.c.repo, controls(r)[-1])
     assert '[active_owner]' not in content
-    board = progress.read()['board']['tasks']
-    assert board[0]['status'] == 'in_progress' and board[1]['status'] == 'pending'
+    tasks = progress.read()['board']['tasks']
+    assert tasks[0]['status'] == 'in_progress' and tasks[1]['status'] == 'pending'
 
 
 def test_returning_title_cannot_inherit_the_worker_of_a_renamed_task(wake_inputs):

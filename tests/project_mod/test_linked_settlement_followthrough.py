@@ -91,11 +91,11 @@ def test_linked_delivery_then_queued_successor_wakes_original_request_once(linke
     assert dependency_status() == 'waiting_review'
     assert dependent['execution'] is None and dependent['modelAttempts'] == []
     assert len(r.calls) == 1
-    # A same-title legacy delegation has no coverage evidence to adopt or guess.
+    # A same-title delegation names that open outcome: the key is registered, not guessed.
     legacy = r.call('delegate_project_work', **{**r.args, 'title': 'Consume dummy input',
                                               'idempotency_key': 'legacy'})
     assert legacy['dispatch'] == 'accepted'
-    assert 'boardTaskKeys' not in r.c.repo.read(legacy['assignment_id'])['request']
+    assert r.c.repo.read(legacy['assignment_id'])['request']['boardTaskKeys'] == r.board_keys[1:2]
 
     r.service.publication_lock = lambda project: nullcontext()
     r.service.publication_wake = lambda: None
@@ -167,7 +167,9 @@ def test_linked_delivery_then_queued_successor_wakes_original_request_once(linke
     assert r.c.repo.read(dependent['id'])['execution'] == born['execution']
     linked = [row for row in r.c.repo.list()
               if r.board_keys[1] in row['request'].get('boardTaskKeys', [])]
-    assert [row['id'] for row in linked] == [dependent['id']]
+    assert [row['id'] for row in linked] == [dependent['id'], legacy['assignment_id']]
     assert all(r.board_keys[2] not in row['request'].get('boardTaskKeys', []) for row in r.c.repo.list())
     assert len(r.created) == 3 and len(r.calls) == 4 and r.scheduled == []
-    assert r.progress.read() == board_before, 'settlement and title similarity cannot change the board'
+    after = r.progress.read()
+    assert (after['board'], after['taskKeys']) == (board_before['board'], board_before['taskKeys']), \
+        'settlement and title similarity cannot change the board'

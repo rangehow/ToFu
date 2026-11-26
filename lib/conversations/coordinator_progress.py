@@ -882,7 +882,8 @@ class CoordinatorTaskProgress:
                     try:
                         rows, stalled, unverified = read_progress_evidence(
                             self.owner, self.project, scope, row['value'], client=self.client,
-                            bindings=self.bindings, work_evidence=result['workEvidence'])
+                            bindings=self.bindings, work_evidence=result['workEvidence'],
+                            hydrate=evidence_allowed)
                         result['progressEvidence'] = rows
                         result['stalledTaskKeys'] = stalled
                         result['unverifiedTaskKeys'] = unverified
@@ -1013,21 +1014,41 @@ def delegation_board_task(task, scope, title, *, client=None, bindings=None):
     """
     from lib.tools.todo import adopt_todo_projection, todo_lock
     starting = _starting_assignment_ids(task, scope)
+    progress = CoordinatorTaskProgress(scope['owner'], scope['projectPath'], client=client, bindings=bindings,
+                                       starting_assignments=starting)
     try:
         with todo_lock(task):
-            published = _translate(task, scope, lambda target: CoordinatorTaskProgress(
-                scope['owner'], scope['projectPath'], client=client, bindings=bindings,
-                starting_assignments=starting).ensure_task(scope, title, translation_target=target))
+            published = _translate(task, scope, lambda target: progress.ensure_task(
+                scope, title, translation_target=target))
             if published['board'] is not None and published['changed']:
                 plan = plan_from_board(published['board'])
                 adopt_todo_projection(task, plan['todos'], plan['explanation'],
                                       binding_revision=scope['bindingRevision'],
                                       revision=published['board']['revision'])
             return published['key']
+    except ProgressWriteUnconfirmed:
+        # The CAS may have committed; read the identity back instead of
+        # claiming unknown and leaving the new row unowned by any request.
+        key = _open_task_key(progress, scope, title)
+        logger.warning('[Coordinator] delegation board row %r unconfirmed; read back %s', title, key)
+        return key
     except (PermissionError, ValueError, StorageError) as error:
         logger.warning('[Coordinator] delegation board row %r not registered (%s); '
                        'board coverage is unknown', title, error)
         return None
+
+
+def _open_task_key(progress, scope, title):
+    """The unique open row key named ``title`` on the current board, or None."""
+    try:
+        current, _, head = progress.current()
+    except Exception:
+        return None
+    if current != scope or head is None:
+        return None
+    matches = [key for task, key in zip(head['board']['tasks'], board_task_keys(head))
+               if task['title'] == title and task['status'] in _OPEN_TASK_STATUSES]
+    return matches[0] if len(matches) == 1 else None
 
 
 def assign_delegation_task(task, scope, title, assignment_id, *, client=None, bindings=None, dispatch=None):

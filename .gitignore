@@ -240,6 +240,7 @@ __pycache__/
 # belong beside their owning docs or in the canonical static asset tree.
 /propaganda/
 /scripts/*
+!/scripts/measure_board_wiring.py
 !/scripts/check_agent_wheel_run.py
 !/scripts/document_pipeline.py
 !/scripts/research_loop.py

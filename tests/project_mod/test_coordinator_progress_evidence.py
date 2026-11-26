@@ -22,6 +22,12 @@ def _evidence(state, key):
     return next(row for row in state['progressEvidence'] if row['taskKey'] == key)
 
 
+def _read(r, scopes=frozenset({'chat'})):
+    from lib.identity import PrincipalContext
+    return r.progress.read(principal=PrincipalContext(
+        kind='user', subject_id='7', owner_user_id=7, tenant_id=None, scopes=scopes))
+
+
 def test_running_delegation_projects_live_worker_time(linked, monkeypatch):
     r = linked
     result = r.call('delegate_project_work', **r.args)
@@ -36,7 +42,7 @@ def test_running_delegation_projects_live_worker_time(linked, monkeypatch):
     monkeypatch.setattr('lib.turn_lifecycle.get_attempt', attempt_get)
 
     key = result['board_task_keys'][0]
-    state = r.progress.read()
+    state = _read(r)
     evidence = _evidence(state, key)
     assert evidence['assignmentId'] == row['id']
     assert evidence['conversationId'] == row['request']['recipientId']
@@ -54,7 +60,7 @@ def test_completed_row_keeps_its_worker_from_task_history(linked):
     before = r.progress.read_for_coordinator(r.board_scope)
     assert before['tasks'][before['taskKeys'].index(key)].get('blocker'), before['tasks']
     r.progress.publish(r.board_scope, {'changes': [{'title': r.args['title'], 'status': 'completed'}]})
-    state = r.progress.read()
+    state = _read(r)
     evidence = _evidence(state, key)
     assert evidence['status'] == 'completed'
     assert evidence['phase'] == 'completed'
@@ -73,7 +79,7 @@ def test_stale_in_progress_is_ready_to_dispatch_and_never_restatused(linked):
     r.progress.publish(r.board_scope, {'changes': [{
         'title': 'Outcome A', 'status': 'in_progress',
         'blocker': {'kind': 'next_action', 'action': 'Dispatch a Worker for outcome A'}}]})
-    state = r.progress.read()
+    state = _read(r)
     evidence = _evidence(state, key)
     assert evidence['phase'] == 'ready_to_dispatch'
     assert key in state['stalledTaskKeys']
@@ -88,7 +94,7 @@ def test_unverified_and_limit_rows_are_not_called_running(linked):
         'title': 'Outcome B', 'status': 'pending',
         'blocker': {'kind': 'needs_external_resource', 'resource': 'GPU', 'check': 'nvidia-smi',
                     'unavailable': True, 'limit': 'no GPU is available now'}}]})
-    state = r.progress.read()
+    state = _read(r)
     unlinked, limited = r.keys
     assert _evidence(state, unlinked)['phase'] == 'unverified'
     assert unlinked in state['unverifiedTaskKeys']
@@ -97,3 +103,44 @@ def test_unverified_and_limit_rows_are_not_called_running(linked):
     assert limited not in state['stalledTaskKeys']
     assert limited not in state['unverifiedTaskKeys']
     assert 'assignmentId' not in _evidence(state, unlinked)
+
+
+def test_without_chat_scope_the_link_is_visible_but_dispatch_evidence_is_not(linked):
+    r = linked
+    result = r.call('delegate_project_work', **r.args)
+    _await_birth(r, result['assignment_id'])
+    key = result['board_task_keys'][0]
+    state = _read(r, scopes=frozenset({'conversations'}))
+    evidence = _evidence(state, key)
+    assert evidence['assignmentId'] == result['assignment_id']
+    assert evidence['phase'] == 'unknown'
+    assert 'lastEvidenceAt' not in evidence and 'conversationId' not in evidence
+    assert key not in state['stalledTaskKeys'] and key not in state['unverifiedTaskKeys']
+
+
+def test_every_new_delegation_and_completed_row_is_linked(linked):
+    """The ledger's coverage metric on this code path: 3/3 delegations, 3/3 completed rows."""
+    r = linked
+    made = []
+    for number in range(3):
+        result = r.call('delegate_project_work', **{
+            **r.args, 'title': f'Delegated outcome {number}',
+            'idempotency_key': f'metric-{number}'})
+        _await_birth(r, result['assignment_id'])
+        made.append(result)
+    keys = []
+    for item in made:
+        request = r.c.repo.read(item['assignment_id'])['request']
+        assert len(request['boardTaskKeys']) == 1
+        keys.append(request['boardTaskKeys'][0])
+    assert len(set(keys)) == 3
+    board = r.progress.read_for_coordinator(r.board_scope)
+    for key in keys:
+        title = board['tasks'][board['taskKeys'].index(key)]['title']
+        r.progress.publish(r.board_scope, {'changes': [{'title': title, 'status': 'completed'}]})
+    state = _read(r)
+    completed = [row for row in state['progressEvidence']
+                 if row['taskKey'] in keys]
+    assert len(completed) == 3
+    assert all(row['status'] == 'completed' and row.get('assignmentId') == item['assignment_id']
+               for row, item in zip(completed, made))

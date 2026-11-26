@@ -42,6 +42,11 @@ def _phase_for_unlinked(task):
     if kind in ('blocked_by_dependency', 'needs_owner_decision'):
         return 'waiting'
     if kind == 'next_action':
+        if status == 'pending':
+            # The pending idle flag owns whether the action names real work
+            # (a generic "keep working" is idle there and here alike).
+            from .coordinator_progress import task_is_idle
+            return 'idle' if task_is_idle(task) else 'ready_to_dispatch'
         return 'ready_to_dispatch'
     if status == 'in_progress':
         return 'unverified'
@@ -112,11 +117,16 @@ def _linked_row(repository, owner, project, scope, assignment_id):
     return row
 
 
-def read_progress_evidence(owner, project, scope, head, *, client, bindings, work_evidence=None):
+def read_progress_evidence(owner, project, scope, head, *, client, bindings, work_evidence=None,
+                           hydrate=True):
     """``(rows, stalled_keys, unverified_keys)`` for one committed board head.
 
     ``work_evidence`` is the board read's existing latest/older request
     projection; it only adds links an assignment already carries explicitly.
+    ``hydrate`` gates the dispatch-evidence read (conversation, receipt phase,
+    Attempt/Turn time) the same way ``workEvidence`` is gated: without it, a
+    linked row keeps its board-derived link and reads ``unknown``, never a
+    phase or time the caller may not see.
     """
     from lib.conversations.coordinator_progress import board_task_keys
     from lib.conversations.coordinator_task_history import CoordinatorTaskHistory
@@ -160,7 +170,7 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
             if conversation_id:
                 evidence['conversationId'] = conversation_id
             row = (_linked_row(repository, owner, project, scope, assignment_id)
-                   if task['status'] in _OPEN else None)
+                   if hydrate and task['status'] in _OPEN else None)
             if row is not None:
                 evidence['conversationId'] = row['request']['recipientId']
                 evidence['phase'] = _assignment_phase(service, row)
@@ -168,8 +178,9 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
                 if last is not None:
                     evidence['lastEvidenceAt'] = last
             elif task['status'] in _OPEN:
-                # A blocker may name an assignment this binding no longer owns;
-                # keep the claim visible but never report it as running.
+                # A blocker may name an assignment this binding no longer owns,
+                # or the caller may not read dispatch evidence: keep the link
+                # visible but never report it as running.
                 evidence['phase'] = 'unknown'
         if task['status'] == 'in_progress':
             if evidence['phase'] == 'ready_to_dispatch':

@@ -7,11 +7,14 @@ subscription
     Bailian Token Plan, …  It is identified by the provider id used in model
     routing (``codex``, ``claude``, ``kimi``, ``opencode_go``, …).
 method
-    How one account authenticates: ``oauth`` (browser/device sign-in) or
-    ``plan_key`` (a plan-scoped API key).
+    How one account authenticates: ``oauth`` (browser/device sign-in),
+    ``plan_key`` (a plan-scoped API key), or ``local_cli`` (the vendor's own
+    installed CLI owns the credential and Tofu records the verified account
+    binding only).
 account
     One authorized credential of a subscription. A subscription has at least
-    one account; plan-key subscriptions and Codex OAuth accept many.
+    one account; plan-key subscriptions and Codex OAuth accept many. A
+    local-cli account is a verified host profile, not a copied secret.
 default account
     The preferred account. Routing may rotate to any ready account; changing
     the default never grants or revokes supply.
@@ -26,6 +29,7 @@ from dataclasses import dataclass
 
 OAUTH_METHOD = 'oauth'
 PLAN_KEY_METHOD = 'plan_key'
+LOCAL_CLI_METHOD = 'local_cli'
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +51,10 @@ class SubscriptionSpec:
     def is_plan_key(self) -> bool:
         return self.method == PLAN_KEY_METHOD
 
+    @property
+    def is_local_cli(self) -> bool:
+        return self.method == LOCAL_CLI_METHOD
+
 
 def _oauth_specs() -> list[SubscriptionSpec]:
     return [
@@ -56,6 +64,11 @@ def _oauth_specs() -> list[SubscriptionSpec]:
                          account_provider='claude'),
         SubscriptionSpec('kimi', 'Kimi Code', 'kimi', OAUTH_METHOD, False,
                          account_provider='kimi'),
+        # Google prohibits third-party Antigravity login and publishes no
+        # third-party quota API. The official CLI owns the Google credential;
+        # Tofu records only the verified local account binding.
+        SubscriptionSpec('antigravity', 'Antigravity (Google)', 'antigravity',
+                         LOCAL_CLI_METHOD, False, account_provider='antigravity'),
     ]
 
 
@@ -83,7 +96,7 @@ def _plan_specs() -> list[SubscriptionSpec]:
 
 
 def subscription_specs() -> list[SubscriptionSpec]:
-    """Every subscription, OAuth first, then plan keys by display name."""
+    """Every subscription, account-backed first, then plan keys by display name."""
     return [*_oauth_specs(), *sorted(_plan_specs(), key=lambda row: row.name.casefold())]
 
 
@@ -122,7 +135,7 @@ def account_provider_for_subscription(provider: str) -> str:
     every dispatch-time account binding.
     """
     wanted = str(provider or '').strip()
-    if wanted in {'codex', 'claude', 'kimi'}:
+    if wanted in {'codex', 'claude', 'kimi', 'antigravity'}:
         return wanted
     spec = subscription_spec(wanted)
     if spec is None:
@@ -131,6 +144,7 @@ def account_provider_for_subscription(provider: str) -> str:
 
 
 __all__ = [
+    'LOCAL_CLI_METHOD',
     'OAUTH_METHOD',
     'PLAN_KEY_METHOD',
     'SubscriptionSpec',

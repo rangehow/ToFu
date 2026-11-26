@@ -1,4 +1,7 @@
-"""Exercise the one-off Antigravity card with intercepted v4 responses, never Google."""
+"""Exercise Antigravity's subscription account and its MCP prompt card.
+
+Both surfaces run against intercepted v4 responses, never Google.
+"""
 from urllib.parse import urlparse
 
 import pytest
@@ -7,9 +10,25 @@ pytestmark = pytest.mark.visual
 
 ANTIGRAVITY_PATH = '/api/v4/oauth/antigravity'
 LOGIN_PATH = ANTIGRAVITY_PATH + '/login'
+VERIFY_PATH = ANTIGRAVITY_PATH + '/verify'
+LOGOUT_PATH = ANTIGRAVITY_PATH + '/logout'
+MODELS = [
+    {'id': 'gemini-4-hydrogen-high', 'name': 'Gemini 4 Hydrogen (High)'},
+    {'id': 'claude-sonnet-4-6', 'name': 'Claude Sonnet 4.6 (Thinking)'},
+]
 
 
-def test_antigravity_subscription_login_prompt_and_retirement(browser, live_server):
+def _expect_antigravity_icon(card):
+    from playwright.sync_api import expect
+
+    icon = card.locator('.stg-brand-icon svg')
+    expect(icon).to_have_count(1)
+    expect(icon).to_have_attribute('viewBox', '0 0 24 24')
+    # The registry's real Antigravity path, not the generic smiley.
+    assert icon.locator('path').first.get_attribute('d').startswith('M21.751')
+
+
+def test_antigravity_subscription_account_verify_and_logout(browser, live_server):
     from playwright.sync_api import expect
 
     context = browser.new_context(service_workers='block')
@@ -17,141 +36,103 @@ def test_antigravity_subscription_login_prompt_and_retirement(browser, live_serv
         localStorage.setItem('tofu_onboarding_v1_done','1');""")
     page = context.new_page()
     status = 'missing_cli'
-    reads, prompts, logins = [], [], []
+    reads, verifies, logins, logouts = [], [], [], []
     browser_login_available = False
-    login_outcome = None
-    reply = '<strong>Literal output</strong>\nsecond line'
+
+    def success(route, data):
+        return route.fulfill(json={'data': data, 'meta': {}})
 
     def handle(route):
+        nonlocal status
         request = route.request
         parsed = urlparse(request.url)
         if parsed.netloc != urlparse(live_server).netloc:
             return route.abort()
         if parsed.path == ANTIGRAVITY_PATH + '/install':
-            return route.fulfill(json={'data': {'provider': 'antigravity', 'status': 'failed'}, 'meta': {}})
+            return success(route, {'provider': 'antigravity', 'status': 'failed'})
         if parsed.path == LOGIN_PATH:
             assert request.method == 'POST' and request.post_data is None
-            logins.append(login_outcome)
-            if login_outcome is None:
-                return None
-            return route.fulfill(json={'data': {'state': login_outcome}, 'meta': {}})
+            logins.append(True)
+            return success(route, {'state': 'ready', 'browser_login_available': True})
+        if parsed.path == VERIFY_PATH:
+            assert request.method == 'POST' and request.post_data is None
+            verifies.append(status)
+            if status == 'ready':
+                return success(route, {'state': 'ready', 'models': MODELS,
+                    'account': {'account_id': 'oa_' + 'a' * 32, 'verified_at': 1_800_000_000},
+                    'quota': {'source': 'provider_api', 'status': 'unavailable',
+                              'reason': 'cli_usage_only'}})
+            return success(route, {'state': status,
+                                   'browser_login_available': browser_login_available})
+        if parsed.path == LOGOUT_PATH:
+            assert request.method == 'POST' and request.post_data is None
+            logouts.append(True)
+            status = 'login_required'
+            return success(route, {'state': 'login_required'})
         if parsed.path != ANTIGRAVITY_PATH:
             return route.continue_()
         if request.method == 'GET':
             reads.append(status)
-            if status is None:
-                return None  # Keep the read pending when leaving the tab.
-            return route.fulfill(json={'data': {'state': status,
-                                                'browser_login_available': browser_login_available}, 'meta': {}})
-        assert request.method == 'POST'
-        payload = request.post_data_json
-        prompts.append(payload)
-        if payload == {'prompt': 'invalid'}:
-            return route.fulfill(status=400, json={'error': {'code': 'invalid_prompt',
-                'message': 'SYNTHETIC_PRIVATE_DIAGNOSTIC'}, 'meta': {}})
-        if payload == {'prompt': 'pending prompt'}:
-            return None  # Keep the prompt pending when closing Settings.
-        return route.fulfill(json={'data': {'state': 'ready', 'text': reply}, 'meta': {}})
-
-    def antigravity_request(request):
-        return urlparse(request.url).path == ANTIGRAVITY_PATH
+            return success(route, {'state': status,
+                                   'browser_login_available': browser_login_available})
+        raise AssertionError('The subscription account card never sends a prompt')
 
     context.route('**/*', handle)
     try:
         page.goto(live_server, wait_until='domcontentloaded')
         page.wait_for_function('window.TofuModules && window.TofuModules.version === 3')
-        opening = page.locator('[data-tofu-action="openSettings()"]').first
-        opening.click()
+        page.locator('[data-tofu-action="openSettings()"]').first.click()
         modal = page.locator('#settingsModal')
         expect(modal).to_be_visible(timeout=20000)
-        assert reads == []
         oauth = page.locator('.settings-tab[data-tab="oauth"]')
         oauth.click()
-        modal.get_by_role('button', name='Antigravity', exact=True).click()
+        tile = modal.get_by_role('button', name='Antigravity', exact=True)
+        expect(tile).to_contain_text('CLI not installed')
+        tile.click()
+
         card = modal.get_by_role('region', name='Antigravity')
         badge = card.get_by_role('status')
-        prompt = card.get_by_role('textbox', name='Prompt')
         refresh = card.get_by_role('button', name='Refresh status')
-        send = card.get_by_role('button', name='Send to Google')
-        login = card.get_by_role('button', name='Sign in with Google')
-        cancel = card.get_by_role('button', name='Cancel', exact=True)
+        connect = card.get_by_role('button', name='Connect Google account')
+        disconnect = card.get_by_role('button', name='Disconnect', exact=True)
+        _expect_antigravity_icon(card)
+        # The old defect: a prompt box on the subscription-login card.
+        expect(card.get_by_role('textbox')).to_have_count(0)
+        expect(card).not_to_contain_text('Send to Google')
+
+        # A missing CLI is prepared once; the failed attempt stays retryable.
+        expect(card.get_by_role('button', name='Retry install')).to_be_visible()
         expect(badge).to_have_text('Antigravity CLI not installed')
-        expect(card).to_contain_text('https://antigravity.google/cli/install.sh')
-        expect(card).to_contain_text('same OS user')
-        expect(card).to_contain_text('private Tofu host')
-        expect(card).to_contain_text('Google handles sign-in and consent')
-        expect(prompt).not_to_be_visible()
 
         status = 'login_required'
         refresh.click()
         expect(badge).to_have_text('Not logged in')
-        expect(prompt).not_to_be_visible()
-        expect(login).not_to_be_visible()
+        expect(connect).not_to_be_visible()
         browser_login_available = True
         refresh.click()
-        expect(login).to_be_visible()
-        expect(card).to_contain_text('on the Tofu host')
-        assert not logins  # Opening/refreshing the tab does not start sign-in.
-        with page.expect_request(lambda req: urlparse(req.url).path == LOGIN_PATH):
-            login.click()
-        expect(badge).to_have_text('Waiting for authorization…')
-        expect(prompt).not_to_be_visible()
-        with page.expect_event('requestfailed', predicate=lambda req: urlparse(req.url).path == LOGIN_PATH):
-            cancel.click()
-        expect(badge).to_have_text('Not logged in')
-        expect(login).to_be_visible()
-        login_outcome = 'ready'
-        login.click()
-        expect(badge).to_have_text('Ready')
-        expect(login).not_to_be_visible()
-        assert logins == [None, 'ready']
-        expect(prompt).to_be_visible()
-        expect(send).to_be_disabled()
-        expect(card).to_contain_text('one-off text prompt to Google')
-        expect(card).not_to_contain_text('MCP')
-        assert reads == ['missing_cli', 'login_required', 'login_required']
-
-        prompt.fill('invalid')
-        send.click()
-        expect(card.get_by_role('alert')).to_contain_text('This prompt was rejected')
-        expect(card).not_to_contain_text('SYNTHETIC_PRIVATE_DIAGNOSTIC')
-        prompt.fill('  a single text prompt\nwith another line')
-        send.click()
-        expect(card.get_by_text(reply, exact=True)).to_be_visible()
-        expect(card.locator('strong')).to_have_count(0)
-        assert prompts == [{'prompt': 'invalid'}, {'prompt': '  a single text prompt\nwith another line'}]
-
-        status = None
-        refresh.click()
-        expect(badge).to_have_text('Loading status…')
-        with page.expect_event('requestfailed', predicate=antigravity_request) as cancelled_read:
-            page.locator('.settings-tab[data-tab="general"]').click()
-        assert cancelled_read.value.method == 'GET'
-        assert cancelled_read.value.failure == 'net::ERR_ABORTED'
-        expect(card).to_have_count(0)
+        expect(connect).to_be_visible()
+        assert verifies == ['login_required', 'login_required']
 
         status = 'ready'
-        oauth.click()
-        modal.get_by_role('button', name='Antigravity', exact=True).click()
-        expect(prompt).to_have_value('')
-        expect(card).not_to_contain_text(reply)
-        prompt.fill('pending prompt')
-        with page.expect_request(antigravity_request):
-            send.click()
-        expect(badge).to_have_text('Sending to Google…')
-        with page.expect_event('requestfailed', predicate=antigravity_request) as cancelled_prompt:
-            modal.locator('.settings-close-btn').click()
-        assert cancelled_prompt.value.method == 'POST'
-        assert cancelled_prompt.value.failure == 'net::ERR_ABORTED'
-        expect(modal).not_to_be_visible()
-        expect(card).to_have_count(0)
+        connect.click()
+        expect(badge).to_have_text('Ready')
+        expect(card).to_contain_text('verified · 2 models available')
+        expect(card).to_contain_text('official CLI’s /usage panel')
+        expect(disconnect).to_be_visible()
+        assert logins == [True]
+        assert verifies[-1] == 'ready'
 
-        status = 'unsupported'
-        opening.click()
+        disconnect.click()
+        expect(badge).to_have_text('Not logged in')
+        expect(card).to_contain_text('No Google account connected')
+        assert logouts == [True]
+
+        # Leaving the tab retires the card; returning mounts a fresh one.
+        page.locator('.settings-tab[data-tab="general"]').click()
+        expect(card).to_have_count(0)
         oauth.click()
         modal.get_by_role('button', name='Antigravity', exact=True).click()
-        expect(badge).to_have_text('Unsupported on this host')
-        expect(prompt).not_to_be_visible()
+        expect(modal.get_by_role('region', name='Antigravity')).to_have_count(1)
     finally:
         context.close()
 
@@ -167,6 +148,9 @@ def test_antigravity_auto_install_on_selected_detail(browser, live_server, tmp_p
     held, calls = [], []
     state = {'installed': False}
 
+    def success(route, data):
+        return route.fulfill(json={'data': data, 'meta': {}})
+
     def handle(route):
         parsed = urlparse(route.request.url)
         if parsed.netloc != urlparse(live_server).netloc:
@@ -176,10 +160,12 @@ def test_antigravity_auto_install_on_selected_detail(browser, live_server, tmp_p
             assert route.request.method == 'POST' and not route.request.post_data
             held.append(route)
             return None
+        if parsed.path in {LOGIN_PATH, VERIFY_PATH, LOGOUT_PATH}:
+            raise AssertionError('Installation must not start sign-in, verification or sign-out')
         if parsed.path == ANTIGRAVITY_PATH:
-            assert route.request.method == 'GET', 'Installation must not start sign-in or send a prompt'
-            return route.fulfill(json={'data': {'state': 'login_required' if state['installed'] else 'missing_cli',
-                                                'browser_login_available': state['installed']}, 'meta': {}})
+            assert route.request.method == 'GET', 'The directory read is status-only'
+            return success(route, {'state': 'login_required' if state['installed'] else 'missing_cli',
+                                   'browser_login_available': state['installed']})
         return route.continue_()
 
     context.route('**/*', handle)
@@ -205,8 +191,8 @@ def test_antigravity_auto_install_on_selected_detail(browser, live_server, tmp_p
         if outcome == 'retired':
             page.locator('[data-tofu-action="openSettings()"]').first.click()
             page.locator('.settings-tab[data-tab="oauth"]').click()
-            tile.press('Enter')
-            expect(card.get_by_role('button', name='Sign in with Google')).to_be_visible()
+            page.get_by_role('button', name='Antigravity', exact=True).press('Enter')
+            expect(card.get_by_role('button', name='Connect Google account')).to_be_visible()
             expect(card).not_to_contain_text('Installed the Antigravity CLI')
         elif outcome == 'failure':
             expect(card.get_by_role('button', name='Retry install')).to_be_visible()
@@ -217,10 +203,10 @@ def test_antigravity_auto_install_on_selected_detail(browser, live_server, tmp_p
             state['installed'] = True
             held.pop().fulfill(json={'data': {'provider': 'antigravity', 'status': 'installed',
                 'executable': '/home/demo/.local/bin/agy', 'version': '1.2.3'}, 'meta': {}})
-            expect(card.get_by_role('button', name='Sign in with Google')).to_be_visible()
+            expect(card.get_by_role('button', name='Connect Google account')).to_be_visible()
         else:
             expect(card).to_contain_text('Installed the Antigravity CLI 1.2.3 at /home/demo/.local/bin/agy')
-            expect(card.get_by_role('button', name='Sign in with Google')).to_be_visible()
+            expect(card.get_by_role('button', name='Connect Google account')).to_be_visible()
             page.locator('#settingsModal .settings-panel').screenshot(path=tmp_path / 'antigravity-installed.png')
             page.locator('#oauthSubscriptionBack button').click()
             tile.click()
@@ -228,4 +214,69 @@ def test_antigravity_auto_install_on_selected_detail(browser, live_server, tmp_p
     finally:
         for route in held:
             route.abort()
+        context.close()
+
+
+def test_antigravity_prompt_capability_lives_in_mcp(browser, live_server):
+    from playwright.sync_api import expect
+
+    context = browser.new_context(service_workers='block')
+    context.add_init_script("localStorage.setItem('tofu_ui_lang','en');"
+                            "localStorage.setItem('tofu_onboarding_v1_done','1');")
+    page = context.new_page()
+    prompts = []
+    state = {'value': 'login_required'}
+
+    def success(route, data):
+        return route.fulfill(json={'data': data, 'meta': {}})
+
+    def handle(route):
+        parsed = urlparse(route.request.url)
+        if parsed.netloc != urlparse(live_server).netloc:
+            return route.abort()
+        if parsed.path == ANTIGRAVITY_PATH and route.request.method == 'GET':
+            return success(route, {'state': state['value'], 'browser_login_available': True})
+        if parsed.path == VERIFY_PATH and route.request.method == 'POST':
+            return success(route, {'state': 'ready', 'models': MODELS,
+                'account': {'account_id': 'oa_' + 'a' * 32, 'verified_at': 1_800_000_000},
+                'quota': {'source': 'provider_api', 'status': 'unavailable',
+                          'reason': 'cli_usage_only'}})
+        if parsed.path == ANTIGRAVITY_PATH and route.request.method == 'POST':
+            prompts.append(route.request.post_data_json)
+            return success(route, {'state': 'ready', 'text': '<strong>Literal</strong> reply'})
+        return route.continue_()
+
+    context.route('**/*', handle)
+    try:
+        page.goto(live_server, wait_until='domcontentloaded')
+        page.wait_for_function('window.TofuModules && window.TofuModules.version === 3')
+        page.locator('[data-tofu-action="openSettings()"]').first.click()
+        modal = page.locator('#settingsModal')
+        expect(modal).to_be_visible(timeout=20000)
+        page.locator('.settings-tab[data-tab="mcp"]').click()
+        host = page.locator('#settingsTab_mcp #mcpLocalAppAntigravity')
+        card = host.get_by_role('region', name='Antigravity prompt')
+        expect(card).to_be_visible()
+        _expect_antigravity_icon(card)
+        expect(card).to_contain_text('Subscription Login → Antigravity')
+        expect(card).to_contain_text('agy acp --login')
+        prompt = card.get_by_role('textbox', name='Prompt')
+        expect(prompt).not_to_be_visible()
+        state['value'] = 'ready'
+        card.get_by_role('button', name='Refresh status').click()
+        expect(prompt).to_be_visible()
+        prompt.fill('  one text prompt\nsecond line')
+        card.get_by_role('button', name='Send to Google').click()
+        expect(card.get_by_text('<strong>Literal</strong> reply', exact=True)).to_be_visible()
+        expect(card.locator('strong')).to_have_count(0)
+        assert prompts == [{'prompt': '  one text prompt\nsecond line'}]
+
+        # The subscription-login card must not carry the prompt capability.
+        page.locator('.settings-tab[data-tab="oauth"]').click()
+        modal.get_by_role('button', name='Antigravity', exact=True).click()
+        subscription = modal.get_by_role('region', name='Antigravity')
+        expect(subscription).to_be_visible()
+        expect(subscription.get_by_role('textbox')).to_have_count(0)
+        expect(subscription).not_to_contain_text('Send to Google')
+    finally:
         context.close()

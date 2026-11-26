@@ -6683,6 +6683,42 @@
       "handler": "oauth_antigravity_login"
     },
     {
+      "method": "POST",
+      "path": "/api/v4/oauth/antigravity/logout",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Sign out of the local Antigravity account",
+      "tags": [
+        "subscriptions"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "routes/api_v1/oauth.py",
+      "handler": "oauth_antigravity_logout"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/oauth/antigravity/verify",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Verify and record the Antigravity subscription account",
+      "tags": [
+        "subscriptions"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "routes/api_v1/oauth.py",
+      "handler": "oauth_antigravity_verify"
+    },
+    {
       "method": "GET",
       "path": "/api/v4/oauth/device-login",
       "transport": "http",
@@ -10692,7 +10728,7 @@
       "path": "/api/v4/router/owner-delegation",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "Read the owner's delegation to their main coordinator and its audit log",
+      "summary": "Read the owner's standing delegation to their leads and its audit log",
       "tags": [
         "router"
       ],

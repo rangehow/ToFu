@@ -19,6 +19,7 @@ MAX_SOURCE_WIDE_ROW_BYTES = 16777216
 MAX_MIGRATION_TASK_RESULT_DOCUMENT_BYTES = 12582912
 MAX_MIGRATION_COMPACTION_DECODED_BYTES = 12582912
 MAX_ATTEMPT_EVENT_DOCUMENT_BYTES = 33554432
+MAX_TURN_PRESENTATION_ID_CHARACTERS = 512
 FROZEN_TRANSCRIPTS = {'manifestNamespace': 'frozen_transcript_manifests', 'pageNamespace': 'frozen_transcript_pages', 'maximumPages': 1024, 'maximumMessages': 65536, 'targetPageBytes': 4194304, 'maximumPageBytes': 67043328, 'maximumDecodedBytes': 1073741824, 'lifecycle': 'owner-scoped-immutable-pages;complete-manifest-before-read;turns-take-precedence;recoverable-range-pins;blob-sharing-clone', 'responseBudget': 'message-bearing-conversation-list-shares-page-byte-ceiling;metadata-only-lists-keep-ordinary-8MiB-budget'}
 LEGACY_RECEIPT_IMPORT = {'maximumRows': 1000000, 'maximumStoredBytes': 1073741824, 'scope': 'one-source-authority-per-tenant;reserved-global-owner;exact-request-digest-and-explicit-authenticated-owner-before-replay', 'reservedOwnerId': 18446744073709551614}
 RETIRED_LARGE_ARCHIVE = {'maximumSourceRows': 65536, 'maximumRowBytes': 67108864, 'maximumEncodedBytes': 68719476736, 'maximumTargetRecords': 1048576, 'inlineCellBytes': 1024, 'maximumRootBytes': 1048576, 'publication': 'parts-before-row-manifest;verified-prefix-before-checkpoint;inactive-user-history;no-automatic-expiry'}

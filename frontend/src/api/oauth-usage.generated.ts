@@ -94,10 +94,16 @@ export type OAuthUsageSummary = {
   fromMs: number;
   toMs: number;
 } | null;
-  planQuotas?: Record<string, OAuthPlanQuota>;
   subscriptionPricing?: OAuthSubscriptionPricingProjection;
   conversationsScanned?: number;
   truncated?: boolean;
+};
+
+export type OAuthPlanQuotas = {
+  status: "ok" | "unavailable";
+  reason?: string;
+  readAt?: number;
+  planQuotas: Record<string, OAuthPlanQuota>;
 };
 
 export function createOAuthUsageClient(ports: {
@@ -105,5 +111,6 @@ export function createOAuthUsageClient(ports: {
 }) {
   return {
     usage: () => ports.get<OAuthUsageSummary>("/api/v4/oauth/usage"),
+    quotas: () => ports.get<OAuthPlanQuotas>("/api/v4/oauth/usage/quotas"),
   };
 }

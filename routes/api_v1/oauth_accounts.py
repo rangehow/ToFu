@@ -6,6 +6,7 @@ connection method selects how an account is authorized, never which semantics
 apply.
 """
 import re
+import time
 
 from quart import request
 
@@ -128,17 +129,8 @@ def register_accounts(blueprint):
         except (StorageError, RuntimeError, ModelRoutingError) as error:  # local analytics must not hide account management
             logger.warning('[OAuth] local subscription usage unavailable: %s', error)
             usage = {'source': 'local_record', 'status': 'unavailable'}
-        # A plan that publishes a usage API reports the provider's own meters;
-        # any failure stays an explicit unavailable entry beside the local
-        # record and never hides it.
-        try:
-            from lib.provider.plan_quota import load_plan_quotas
-
-            usage['planQuotas'] = load_plan_quotas(
-                _service().repository, boundary, plan_ids)
-        except Exception as error:
-            logger.warning('[OAuth] plan provider usage unavailable: %s', error)
-            usage['planQuotas'] = {}
+        # Provider meters are read by their own route: a vendor network call
+        # can take seconds and must never delay the local record above.
         # Published plan prices are provider facts, kept separate from the
         # local record. A missing or ambiguous price stays explicit and never
         # removes the usage projection above.
@@ -165,6 +157,27 @@ def register_accounts(blueprint):
                 'revision': 0,
             }
         return api_ok(usage)
+
+    @blueprint.route('/api/v1/oauth/usage/quotas', methods=['GET'])
+    @require_scope('admin')
+    @api_meta(summary='Provider-reported plan quota meters', tags=['capabilities'], scope='admin')
+    def oauth_subscription_plan_quotas():
+        if request.args:
+            return api_bad_request('Unexpected quota parameters')
+        boundary = _identity()
+        try:
+            plan_ids = _plan_provider_ids(boundary)
+            from lib.provider.plan_quota import load_plan_quotas
+
+            quotas = load_plan_quotas(_service().repository, boundary, plan_ids)
+        except (StorageError, RuntimeError, ModelRoutingError) as error:
+            # A whole-read failure is explicit and retryable; an individual
+            # plan's missing reading stays inside its own entry.
+            logger.warning('[OAuth] plan provider usage unavailable: %s', error)
+            return api_ok({'status': 'unavailable', 'reason': 'read_failed',
+                           'readAt': int(time.time()), 'planQuotas': {}})
+        return api_ok({'status': 'ok', 'readAt': int(time.time()),
+                       'planQuotas': quotas})
 
     @blueprint.route('/api/v1/oauth/accounts/commands', methods=['POST'])
     @require_scope('admin')

@@ -72,9 +72,10 @@ def test_usage_reports_unavailable_when_the_record_cannot_be_read(monkeypatch, f
         client = app.test_client()
         resp = await client.get('/api/v4/oauth/usage')
         assert resp.status_code == 200
-        assert (await resp.get_json())['data'] == {
+        data = (await resp.get_json())['data']
+        assert 'planQuotas' not in data
+        assert data == {
             'source': 'local_record', 'status': 'unavailable',
-            'planQuotas': {},
             'subscriptionPricing': {
                 'exchangeRate': {'usdToCny': 7.0, 'source': 'api',
                                  'updatedAt': 123},
@@ -123,7 +124,7 @@ def test_usage_projects_logins_and_configured_plans(monkeypatch):
                                              'pricedRequests': 1, 'firstUsedAtMs': 1, 'lastUsedAtMs': 1,
                                              'days': {}}},
                'window': {'fromMs': 1, 'toMs': 2}, 'conversationsScanned': 1,
-               'truncated': False, 'planQuotas': {}}
+               'truncated': False}
 
     def fake_load(owner_user_id, *, plan_provider_ids=(), **kwargs):
         captured['owner'] = owner_user_id
@@ -138,14 +139,8 @@ def test_usage_projects_logins_and_configured_plans(monkeypatch):
         assert resp.status_code == 200
         data = (await resp.get_json())['data']
         pricing = data.pop('subscriptionPricing')
-        quotas = data.pop('planQuotas')
-        assert data == {key: value for key, value in summary.items()
-                        if key != 'planQuotas'}
-        # This fixture's repository cannot answer, so the plan states that
-        # instead of vanishing from the projection.
-        assert quotas == {'glm-coding-plan': {
-            'source': 'provider_api', 'status': 'unavailable',
-            'reason': 'credential_unavailable'}}
+        assert data == summary
+        assert 'planQuotas' not in data
         assert pricing['exchangeRate'] == {
             'usdToCny': 7.0, 'source': 'api', 'updatedAt': 123}
         assert pricing['providers']['glm-coding-plan'] == {
@@ -289,7 +284,42 @@ def test_an_unknown_tier_is_a_bad_request(monkeypatch):
     asyncio.run(exercise())
 
 
-def test_usage_includes_a_connected_plans_provider_meters(monkeypatch):
+def test_usage_never_reads_provider_meters(monkeypatch):
+    """The local projection must not wait for a vendor network call."""
+    from lib.oauth import account_usage
+    from lib.provider import plan_quota
+
+    app, oauth_accounts = _app(monkeypatch)
+    monkeypatch.setattr(account_usage, 'load_subscription_usage',
+                        lambda *args, **kwargs: {'source': 'local_record'})
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError('the usage projection read provider meters')
+
+    monkeypatch.setattr(plan_quota, 'load_plan_quotas', unexpected)
+
+    async def exercise():
+        client = app.test_client()
+        resp = await client.get('/api/v4/oauth/usage')
+        assert resp.status_code == 200
+        assert 'planQuotas' not in (await resp.get_json())['data']
+
+    asyncio.run(exercise())
+
+
+def test_usage_quotas_requires_admin_and_exact_parameters(monkeypatch):
+    app, _ = _app(monkeypatch)
+
+    async def exercise():
+        client = app.test_client()
+        assert (await client.get('/api/v4/oauth/usage/quotas',
+                                 headers={'X-Fixture-Anonymous': '1'})).status_code == 401
+        assert (await client.get('/api/v4/oauth/usage/quotas?provider=codex')).status_code == 400
+
+    asyncio.run(exercise())
+
+
+def test_usage_quotas_includes_a_connected_plans_provider_meters(monkeypatch):
     from lib.oauth import account_usage
     from lib.provider import plan_quota
 
@@ -311,9 +341,11 @@ def test_usage_includes_a_connected_plans_provider_meters(monkeypatch):
 
     async def exercise():
         client = app.test_client()
-        resp = await client.get('/api/v4/oauth/usage')
+        resp = await client.get('/api/v4/oauth/usage/quotas')
         assert resp.status_code == 200
         data = (await resp.get_json())['data']
+        assert data['status'] == 'ok'
+        assert data['readAt'] > 0
         assert data['planQuotas']['opencode_go']['status'] == 'ok'
         assert data['planQuotas']['opencode_go']['windows'] == [
             {'name': 'rolling', 'used_percent': 0.0,
@@ -322,7 +354,7 @@ def test_usage_includes_a_connected_plans_provider_meters(monkeypatch):
     asyncio.run(exercise())
 
 
-def test_plan_provider_failure_never_hides_the_local_record(monkeypatch):
+def test_plan_provider_failure_is_explicit_and_keeps_the_local_record(monkeypatch):
     from lib.oauth import account_usage
     from lib.provider import plan_quota
 
@@ -349,10 +381,14 @@ def test_plan_provider_failure_never_hides_the_local_record(monkeypatch):
 
     async def exercise():
         client = app.test_client()
-        resp = await client.get('/api/v4/oauth/usage')
+        usage = await client.get('/api/v4/oauth/usage')
+        assert usage.status_code == 200
+        assert (await usage.get_json())['data']['plans'] == local['plans']
+        resp = await client.get('/api/v4/oauth/usage/quotas')
         assert resp.status_code == 200
         data = (await resp.get_json())['data']
-        assert data['plans'] == local['plans']
+        assert data['status'] == 'unavailable'
+        assert data['reason'] == 'read_failed'
         assert data['planQuotas'] == {}
 
     asyncio.run(exercise())
@@ -393,7 +429,7 @@ def test_a_connected_plan_without_a_usage_api_states_its_reason(monkeypatch):
 
     async def exercise():
         client = app.test_client()
-        resp = await client.get('/api/v4/oauth/usage')
+        resp = await client.get('/api/v4/oauth/usage/quotas')
         assert resp.status_code == 200
         data = (await resp.get_json())['data']
         entry = data['planQuotas']['bailian_token_plan']
@@ -402,7 +438,8 @@ def test_a_connected_plan_without_a_usage_api_states_its_reason(monkeypatch):
         assert entry['accounts'][account_id]['reason'] == 'account_credential_required'
         assert entry['accounts'][account_id]['status'] == 'unavailable'
         # The local record is never replaced by, or blended into, this reason.
-        assert data['source'] == 'local_record'
+        usage = await client.get('/api/v4/oauth/usage')
+        assert (await usage.get_json())['data']['source'] == 'local_record'
 
     asyncio.run(exercise())
 

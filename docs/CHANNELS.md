@@ -1107,7 +1107,8 @@ conversation saw neither the content nor what kind of message arrived.
   The outcome is recorded on the event (`media`), so the replay of an unrouted
   event reuses it. A failed download or store is an outcome shown in the turn
   (`failed` with its reason), never a silent drop; a lost bridge raises and
-  replays (C1).
+  replays (C1). An adapter may mark a failure retryable: that item is tried
+  again when an unrouted event is replayed, while other failures are reused.
 - **Download.** Only through the session's own bridge (`download`: no new
   process, login or token mint), only for URLs under the Web SDK's own file
   hosts (`x-dx.fileUrlPrefixes`, `http.common.ts` `DX_FILE_URL.online`), with
@@ -1646,15 +1647,25 @@ using them get restricted or banned.
     read-only lookup, not iLink acceptance, handset receipt, or deployment.
   - Incoming FILE items with a supported encrypted CDN reference and declared
     length retain the original through C9; incomplete references are visibly
-    unavailable. AES-ECB padding and length checks detect malformed transfers
-    but do not authenticate the original bytes. A quote of a file shows only
-    metadata, not an extra download.
-    Quoted text remains separate from the sender's instruction (C13).
+    unavailable. Incoming IMAGE items (type 2) are C9 media too: the pinned
+    protocol's `image_item.aeskey` is a bare 32-hex key and takes precedence
+    over `media.aes_key`, so the adapter converts it to the base64 form the
+    downloader accepts; `mid_size` is the original ciphertext length; an image
+    with neither key is plaintext bytes, as the protocol specifies. Images
+    download through the session's media port and become Turn attachments.
+    A malformed payload, invalid key, unsupported encryption type, untrusted
+    or missing CDN reference, failed transfer, size mismatch or failed
+    decryption is a visible `failed` media with its reason and a retry mark,
+    never an `[image]` placeholder that hides the loss; a later replay of the
+    unrouted event retries it. AES-ECB padding and length checks detect
+    malformed transfers but do not authenticate the original bytes. A quote of
+    a file or image shows only metadata, not an extra download. Quoted text
+    remains separate from the sender's instruction (C13).
   - Native outbound quotes are unsupported on personal 微信. The tool returns
     `reply_to_unsupported`; omit `reply_to` for a separate plain reply. Automatic
     receipts and final answers to bot command chats remain unquoted. Tencent's
     [pinned iLink protocol](https://github.com/Tencent/openclaw-weixin/blob/c6643f6f0ac03574eb126f2d69569ea4267cc3c6/docs/protocol.md)
-    documents FILE and inbound references; its
+    documents FILE, IMAGE and inbound references; its
     [collaborator's clarification](https://github.com/Tencent/openclaw-weixin/issues/24#issuecomment-4618839018)
     explicitly rules out native bot quote sends. Do not serialize a speculative
     outbound `ref_msg` or substitute a filename for a successful file send.
@@ -1733,9 +1744,9 @@ using them get restricted or banned.
   restricted or banned.
 - DingTalk Stream, Telegram and Slack Socket Mode for now: not requested.
   Each can follow the same `bots/` port.
-- Downloading images and files: each platform encrypts media its own way,
-  and some URLs expire within minutes. The owner's instructions arrive as
-  text or voice transcripts.
+- Downloading images and files from QQ and 企业微信: each platform encrypts
+  media its own way, and some URLs expire within minutes. The owner's
+  instructions arrive as text or voice transcripts.
 - A configured owner ID instead of pairing: IDs are per-bot pseudonyms.
 - Own timeouts, retry counts or poll intervals (constraint 5): the
   platforms' documented heartbeat, long-poll hold and reply windows suffice.
@@ -1750,8 +1761,8 @@ using them get restricted or banned.
 - 微信 ClawBot is still rolling out, so it may be missing from 插件. It
   replies only in a private chat that has written to it, and Tencent may
   limit its scale or frequency.
-- None of the three delivers images or files to Tofu, only a description of
-  them.
+- 微信 delivers inbound images and FILE items to Tofu through C9; QQ and
+  企业微信 deliver only a description of their attachments.
 
 **Owner setup** (after a restart):
 - 企业微信:

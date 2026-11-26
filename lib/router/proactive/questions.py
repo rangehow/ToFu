@@ -54,6 +54,7 @@ Dependencies: turn_lifecycle (answer evidence), storage (record CAS).
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import json

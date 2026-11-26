@@ -131,7 +131,8 @@ def test_route_to_project_forwards_a_steered_owner_message_verbatim(steered):
     result = _route(steered, calls, source_steer_id='steer-owner')
     [call] = calls
     pointer = {'conversationId': steered.conversation, 'turnId': steered.reply, 'steerId': 'steer-owner'}
-    assert call['message']['content'] == TEXT
+    assert call['message']['originalContent'] == TEXT
+    assert call['message']['content'].startswith(TEXT + '\n\n')
     assert call['message']['origin'] == {'initiator': 'human', 'forwardedFrom': pointer}
     assert call['conversation'] == steered.target['conversationId'] and call['input_actor'] == 'human'
     assert result['forwarded_from'] == pointer

@@ -64,7 +64,7 @@ _FORWARDED_FIELDS = frozenset({'conversationId', 'turnId', 'steerId', 'instructi
 # tells it to write `note="Answers question <hg_id>"`). Recognizing it is what
 # makes the existing prompt produce a visible answer attribution.
 _ANSWERED_QUESTION = re.compile(
-    r'\b(?:answers?|answered)\s+(?:to\s+)?(?:the\s+)?question\s+([A-Za-z0-9][\w.:-]*)',
+    r'^\s*(?:answers?|answered)\s+(?:to\s+)?(?:the\s+)?question\s+([A-Za-z0-9][\w.:-]*)',
     re.IGNORECASE)
 _FORWARDED_IMAGE_FIELDS = ('name', 'mediaType', 'mimeType', 'caption', 'sizeKB',
                            'pdfPage', 'pdfTotal', 'pdfName', 'pdfImageSource',
@@ -370,18 +370,16 @@ def forwarded_message(text: str, forwarded: dict, *, note: str | None, trigger: 
     uploaded images and durable media refs ride the same input when supplied.
     """
     evidence = _evidence_text(router_id, forwarded, note, trigger)
-    message = {'role': 'user', 'origin': {'initiator': 'human', 'forwardedFrom': forwarded}}
-    if evidence is None:
-        message['content'] = text
-    else:
-        # One Coordinator request, not two: the owner's verbatim words stay the
-        # authored text that require_human_turn/verify_forwarded_turn compare,
-        # while the model reads them together with the nonhuman evidence. A
-        # second input would become its own synthetic Coordinator request
-        # whenever the steer window had closed, re-attempting this work with no
-        # authority (docs/ROUTER.md R2 "Evidence rides the same request").
-        message['content'] = text + '\n\n' + evidence
-        message['originalContent'] = text
+    # One Coordinator request, not two: the owner's verbatim words stay the
+    # authored text that require_human_turn/verify_forwarded_turn compare, while
+    # the model reads them together with the nonhuman evidence. A second input
+    # would become its own synthetic Coordinator request whenever the steer
+    # window had closed, re-attempting this work with no authority
+    # (docs/ROUTER.md R2 "Evidence rides the same request"). Every forward names
+    # its source: a bare owner message is never deliverable.
+    message = {'role': 'user', 'content': text + '\n\n' + evidence,
+               'originalContent': text,
+               'origin': {'initiator': 'human', 'forwardedFrom': forwarded}}
     if images:
         message['images'] = list(images)
     if attachments:

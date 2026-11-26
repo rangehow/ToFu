@@ -1734,7 +1734,7 @@ components:
         # restatement read from the durable question index. Display provenance
         # only: it never adds authority (docs/ROUTER.md R2).
         questionId: {type: string, maxLength: 256}
-        question: {type: string, maxLength: 8192}
+        question: {type: string}
     TurnContextSnapshot:
       type: object
       additionalProperties: false

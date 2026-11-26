@@ -27,7 +27,7 @@ import { CELL, PROPS, STATES, type WorldTheme } from './assets/manifest.generate
 import { actorPose, BEAT_MS, createActor, isMoving, setHome, setRest, settleActor, startErrand, stepActor, type Actor, type Pose, type Rest, type Transition } from './actors';
 import { ART_SCALE, spriteArt, type SpriteName, type WorldArt } from './art';
 import {
-  allocateSlots, BOARD_GRID, deskTagY, fitOffice, SEATED_SHOWN, SEATS_PER_POD, shelfSlots, TAG_GAP, tagStep, TROPHY_H,
+  allocateSlots, BOARD_GRID, deskTagY, fitOffice, ROOM_CLOCK, SEATED_SHOWN, SEATS_PER_POD, shelfSlots, TAG_GAP, tagStep, TROPHY_H,
   TROPHY_W, waitingSpots, type OfficeLayout, type Rect, type Seat, type TeamShape, type ZoneLayout,
 } from './layout';
 import { stableHash } from './hash';
@@ -38,6 +38,8 @@ import {
 } from './paint';
 import { drawCommons, drawGrade, drawRoom, drawRoomDecor, gradeAt, paintRoomTile, roomLights, roomMaterial, wallClock } from './diorama';
 import { alarmRing, createParticles, flicker, glow, nameTag, packLines, steam, tagBox, tagLabels, thinking, type Status } from './life';
+import { fitLabel } from './label-fit';
+import { createRoomSigns, paintPlaceSign, roomSignHeight } from './signs';
 import { LEAD_SLOT, samePlace, seatAt, type Place } from './routes';
 import { FEET, sheetFor } from './sprites';
 import { advanceChange, easeOutBack, settledBlend, showChange, type Blend, type FloorChange } from './tween';
@@ -158,8 +160,7 @@ export function createWorldScene(ports: WorldScenePorts) {
   const floorLayer: CachedLayer = { canvas: null, key: '', pending: '', hits: 0, builds: 0, direct: 0 };
   const lightLayer: CachedLayer = { canvas: null, key: '', pending: '', hits: 0, builds: 0, direct: 0 };
   const roomPatterns = new Map<string, CanvasPattern | null>();
-  /** Each team's sign, painted for its current content and resolution. */
-  const signLayers = new Map<string, { key: string; layer: HTMLCanvasElement }>();
+  const signs = createRoomSigns(ports.fontFamily);
   const particles = createParticles();
 
   const layoutNow = () => shown?.layout ?? null;
@@ -529,66 +530,31 @@ export function createWorldScene(ports: WorldScenePorts) {
     return layer;
   }
 
-  function plate(ctx: CanvasRenderingContext2D, label: string, x: number, y: number) {
-    ctx.font = font(11, 700);
-    const width = ctx.measureText(label).width + 16;
-    rr(ctx, x, y, width, 20, 6); ctx.fillStyle = UI.panel; ctx.fill();
-    ctx.fillStyle = UI.cream; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
-    ctx.fillText(label, x + 8, y + 10.5);
-  }
-
-  /** A team's sign on its back wall: a walnut plaque with the team's colour chip, its name in cream, the board
-   * tally and the idle count. No glow: the sign is read, not lit (owner, 11-17: the neon signs added to the light
-   * pollution). Painted once per content and resolution. */
-  function banner(ctx: CanvasRenderingContext2D, team: Team, x: number, y: number, level: number) {
-    const name = team.kind === 'router' ? team.lead.name : team.name;
-    const board = team.board && team.board.total ? team.board : null;
-    const routine = team.routine ? text.routine(team.routine, team.history) : '';
-    const tally = board ? `${board.done}/${board.total}` : '';
-    const key = `${name}|${team.color}|${tally}|${routine}|${team.failed}|${level}`;
-    const margin = 10, height = 24;
-    let layer = signLayers.get(team.key)?.key === key ? signLayers.get(team.key)!.layer : null;
-    if (!layer) {
-      const measure = document.createElement('canvas').getContext('2d');
-      if (!measure) return;
-      measure.font = font(13, 800);
-      const nameWidth = measure.measureText(name).width;
-      measure.font = font(10, 700);
-      const tallyWidth = board ? 36 + measure.measureText(tally).width : 0;
-      measure.font = font(10, 600);
-      const routineWidth = routine ? measure.measureText(routine).width : 0;
-      const width = 24 + nameWidth + (board ? 12 + tallyWidth : 0) + (routine ? 10 + routineWidth : 0) + 11;
-      layer = document.createElement('canvas');
-      layer.width = Math.ceil((width + margin * 2) * level); layer.height = Math.ceil((height + margin * 2) * level);
-      const g = layer.getContext('2d');
-      if (!g) return;
-      g.scale(level, level);
-      g.translate(margin, margin);
-      g.fillStyle = 'rgba(40, 24, 12, 0.24)'; rr(g, 0.6, 1.6, width, height, 6); g.fill();
-      const fill = g.createLinearGradient(0, 0, 0, height);
-      fill.addColorStop(0, '#4a3524'); fill.addColorStop(1, '#2b1e13');
-      rr(g, 0, 0, width, height, 6); g.fillStyle = fill; g.fill();
-      g.strokeStyle = 'rgba(255, 232, 196, 0.16)'; g.lineWidth = 1; rr(g, 0.5, 0.5, width - 1, height - 1, 5.5); g.stroke();
-      if (team.failed) {
-        g.setLineDash([2, 2]); g.strokeStyle = team.color; g.lineWidth = 1.4; rr(g, 8, height / 2 - 4.5, 9, 9, 2.5); g.stroke(); g.setLineDash([]);
-      } else { rr(g, 8, height / 2 - 4.5, 9, 9, 2.5); g.fillStyle = team.color; g.fill(); }
-      g.textBaseline = 'middle'; g.textAlign = 'left';
-      let left = 24;
-      g.font = font(13, 800); g.fillStyle = UI.cream; g.fillText(name, left, height / 2 + 0.5);
-      left += nameWidth + 12;
-      if (board) {
-        rr(g, left, height / 2 - 2, 32, 4, 2); g.fillStyle = 'rgba(251, 241, 218, 0.18)'; g.fill();
-        if (board.done) { rr(g, left, height / 2 - 2, 32 * board.done / board.total, 4, 2); g.fillStyle = UI.good; g.fill(); }
-        g.font = font(10, 700); g.fillStyle = 'rgba(251, 241, 218, 0.9)'; g.fillText(tally, left + 36, height / 2 + 0.5);
-        left += tallyWidth + 10;
-      }
-      if (routine) { g.font = font(10, 600); g.fillStyle = 'rgba(251, 241, 218, 0.7)'; g.fillText(routine, left, height / 2 + 0.5); }
-      signLayers.set(team.key, { key, layer });
+  /** Text remains in screen pixels, while the plaques move with their rooms. Keep the back-wall clocks clear. */
+  function drawSigns(frame: SceneFrame, layout: OfficeLayout, teams: ReadonlyMap<string, Team>, blend: Blend) {
+    const { ctx, pixel } = frame;
+    const scale = 1 / pixel;
+    const place = (label: string, room: Rect, inset: number, fromBottom: number) => {
+      const at = frame.project({ x: room.x + inset, y: room.y + room.h - fromBottom });
+      paintPlaceSign(ctx, ports.fontFamily, label, at.x, at.y, scale, (room.w - inset * 2) * scale);
+    };
+    frame.screen();
+    ctx.globalAlpha = reveal;
+    place(text.ownerPlate, layout.owner.room, 14, 20);
+    if (layout.watchdog && office?.teams.some(team => team.kind === 'watchdog')) {
+      ctx.globalAlpha = reveal * blend.watchdogAlpha;
+      place(text.watchdogPlate, layout.watchdog.station, 8, 12);
     }
-    const alpha = ctx.globalAlpha;
-    if (team.failed) ctx.globalAlpha = alpha * 0.72;
-    ctx.drawImage(layer, x - margin, y - margin - 4, layer.width / level, layer.height / level);
-    ctx.globalAlpha = alpha;
+    for (const zone of layout.zones) {
+      const team = teams.get(zone.key);
+      if (!team) continue;
+      ctx.globalAlpha = reveal * (blend.zoneAlpha.get(zone.key) ?? 1);
+      const at = frame.project(zone.banner);
+      const edge = zone.x + zone.w - ROOM_CLOCK.fromRight - ROOM_CLOCK.radius;
+      const routine = team.routine ? text.routine(team.routine, team.history) : '';
+      signs.draw(ctx, team, routine, at.x, at.y, scale, (edge - zone.banner.x) * scale - TAG_GAP, window.devicePixelRatio || 1);
+    }
+    frame.world();
   }
 
   function drawDocuments(ctx: CanvasRenderingContext2D, layout: OfficeLayout) {
@@ -662,28 +628,28 @@ export function createWorldScene(ports: WorldScenePorts) {
   }
 
   function tooltip(ctx: CanvasRenderingContext2D, frame: SceneFrame, hit: HitBox, alpha: number) {
+    const { insets, viewWidth } = frame.camera;
+    const edge = 4, pad = 10;
+    const maxWidth = Math.min(300, viewWidth - insets.left - insets.right - 2 * (edge + pad));
+    if (maxWidth <= 0) return;
     const anchor = frame.project({ x: hit.x + hit.w / 2, y: hit.y });
     ctx.save();
     ctx.globalAlpha = alpha;
-    ctx.font = font(12, 700);
-    const name = hit.kind === 'person' ? hit.label.split(' · ')[0] : hit.label.split(' · ')[0];
-    let detail = hit.detail;
-    const maxWidth = 300;
-    ctx.font = font(11, 500);
-    while (detail.length > 1 && ctx.measureText(detail).width > maxWidth) detail = `${detail.slice(0, -2)}…`;
-    const detailWidth = detail ? ctx.measureText(detail).width : 0;
-    ctx.font = font(12, 700);
-    const width = Math.min(maxWidth, Math.max(ctx.measureText(name).width, detailWidth)) + 16;
-    const height = detail ? 38 : 22;
-    const { insets, viewWidth } = frame.camera;
-    const left = Math.min(Math.max(anchor.x - width / 2, insets.left + 4), viewWidth - insets.right - width - 4);
-    const top = Math.max(insets.top + 4, anchor.y - height - 8);
+    ctx.font = font(12, 500);
+    const detail = fitLabel(hit.detail, maxWidth, value => ctx.measureText(value).width);
+    const detailWidth = ctx.measureText(detail).width;
+    ctx.font = font(13, 700);
+    const name = fitLabel(hit.label.split(' · ', 1)[0], maxWidth, value => ctx.measureText(value).width);
+    const width = Math.max(ctx.measureText(name).width, detailWidth) + 2 * pad;
+    const height = detail ? 43 : 26;
+    const left = Math.min(Math.max(anchor.x - width / 2, insets.left + edge), viewWidth - insets.right - width - edge);
+    const top = Math.max(insets.top + edge, anchor.y - height - 8);
     rr(ctx, left + 1, top + 2, width, height, 7); ctx.fillStyle = 'rgba(10, 6, 3, 0.35)'; ctx.fill();
-    rr(ctx, left, top, width, height, 7); ctx.fillStyle = 'rgba(24, 16, 10, 0.94)'; ctx.fill();
-    ctx.strokeStyle = 'rgba(251, 241, 218, 0.16)'; ctx.lineWidth = 1; ctx.stroke();
+    rr(ctx, left, top, width, height, 7); ctx.fillStyle = '#281d15'; ctx.fill();
+    ctx.strokeStyle = 'rgba(251, 241, 218, 0.24)'; ctx.lineWidth = 1; ctx.stroke();
     ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-    ctx.fillStyle = UI.cream; ctx.fillText(name, left + 8, top + 11.5, maxWidth);
-    if (detail) { ctx.font = font(11, 500); ctx.fillStyle = 'rgba(251, 241, 218, 0.7)'; ctx.fillText(detail, left + 8, top + 27.5); }
+    ctx.fillStyle = UI.cream; ctx.fillText(name, left + pad, top + 13.5);
+    if (detail) { ctx.font = font(12, 500); ctx.fillStyle = '#deccb1'; ctx.fillText(detail, left + pad, top + 31); }
     ctx.restore();
   }
 
@@ -757,7 +723,14 @@ export function createWorldScene(ports: WorldScenePorts) {
     if (!seat) return null;
     // A tag stays centred over its person on whichever line it takes, so it needs no leader; the floor plan keeps
     // room for two lines (layout.ts tagBands).
-    return { x: seat.x, y: deskTagY(seat, lines.get(actor.id) ?? 0, pixel), above: seat.facing === 'down' };
+    const y = deskTagY(seat, lines.get(actor.id) ?? 0, pixel);
+    if (actor.home.kind === 'seat' && actor.home.slot === LEAD_SLOT) {
+      const zone = layout.zones.find(each => each.key === actor.person.team);
+      // In the far overview, prefer one room name to two overlapping labels for the room and its lead.
+      const tagTop = y - tagBox(ports.fontFamily, '', true, 0, 0, pixel).h / 2;
+      if (zone && (tagTop - zone.banner.y) / pixel < roomSignHeight(1 / pixel) / 2 + TAG_GAP) return null;
+    }
+    return { x: seat.x, y, above: seat.facing === 'down' };
   }
 
   /** The line each Worker's tag takes, outward from its desk row: the tags of a pod row are placed left to right,
@@ -956,19 +929,7 @@ export function createWorldScene(ports: WorldScenePorts) {
       const bob = emphasis === 'decision' && t ? Math.sin(t / 380 + item.actor.phase) * 1.8 : 0;
       sprite(ctx, name, box.x + box.w / 2 - mark.anchor[0] + item.shake, top - mark.size[1] + bob, mark.size[0], mark.size[1]);
     }
-    ctx.globalAlpha = reveal;
-    // Labels after the light, so they stay legible at night.
-    plate(ctx, text.ownerPlate, layout.owner.room.x + 14, layout.owner.room.y + layout.owner.room.h - 30);
-    if (layout.watchdog && office.teams.some(team => team.kind === 'watchdog')) {
-      ctx.globalAlpha = reveal * blend.watchdogAlpha;
-      plate(ctx, text.watchdogPlate, layout.watchdog.station.x + 8, layout.watchdog.station.y + layout.watchdog.station.h - 22);
-    }
-    for (const zone of layout.zones) {
-      const team = teams.get(zone.key);
-      if (!team) continue;
-      ctx.globalAlpha = reveal * zoneAlpha(zone.key);
-      banner(ctx, team, zone.banner.x, zone.banner.y, level);
-    }
+    drawSigns(frame, layout, teams, blend);
     ctx.globalAlpha = 1;
     const focused = focusId ? hits.find(hit => hit.id === focusId) : undefined;
     if (focused) frame.painter.hotspot(ctx, [focused.x - 3, focused.y - 3, focused.w + 6, focused.h + 6], frame.pixel, frame.now, 'focus');
@@ -1161,7 +1122,7 @@ export function createWorldScene(ports: WorldScenePorts) {
     },
     dispose() {
       disposed = true;
-      actors.clear(); podLayers.clear(); windowLayers.clear(); sheetLayers.clear(); roomPatterns.clear(); signLayers.clear(); particles.clear();
+      actors.clear(); podLayers.clear(); windowLayers.clear(); sheetLayers.clear(); roomPatterns.clear(); signs.clear(); particles.clear();
       patterns = null; hits = []; targetList = [];
       floorLayer.canvas = lightLayer.canvas = null;
     },

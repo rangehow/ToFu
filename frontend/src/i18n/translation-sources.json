@@ -7055,6 +7055,16 @@
     "settings.subscriptionAccountDetailsReading": "d830b78ca402f591",
     "settings.oauthQuotaReasonTimeout": "b844aef224527892",
     "settings.oauthQuotaReasonReadFailed": "f8d2621a26b6738b",
-    "settings.subscriptionValueMonthlyPrice": "369414fca8796325"
+    "settings.subscriptionValueMonthlyPrice": "369414fca8796325",
+    "settings.oauthAntigravityAccountDesc": "48ea7b33f2ce8ed4",
+    "settings.oauthAntigravityAccountReady": "3d88112d19c4bb17",
+    "settings.oauthAntigravityAccountUnconnected": "beea959d8808357d",
+    "settings.oauthAntigravityConnect": "c3192a56bf5c0839",
+    "settings.oauthAntigravityDisconnect": "9de9c07e0d5e8460",
+    "settings.oauthAntigravityDisconnecting": "962c470680e0f6db",
+    "settings.oauthAntigravityPromptAccountHint": "f4c46a91da00d5bb",
+    "settings.oauthAntigravityQuotaCliOnly": "a42b811f38c362c0",
+    "settings.subscriptionAccountMethodCli": "75f187ceeba7adc6",
+    "settings.oauthQuotaReasonCliUsageOnly": "6ccb8828f6908085"
   }
 }

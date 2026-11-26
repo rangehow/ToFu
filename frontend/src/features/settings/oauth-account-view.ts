@@ -37,7 +37,7 @@ export interface SubscriptionAccount {
   id: string;
   alias: string;
   status: 'ready' | 'expired' | 'disabled' | 'unknown';
-  method: 'oauth' | 'api_key';
+  method: 'oauth' | 'api_key' | 'local_cli';
   credentialId: string;
   isDefault: boolean;
   keyHint: string;

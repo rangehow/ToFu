@@ -70,9 +70,19 @@
   plan cards into one grid, mirrors only rendered name/status, and prepares a
   plan's account inventory on first open (`preparePlanDetail`). The directory
   reads rendered badges, never provider credentials or endpoints. Entering
-  Antigravity detail asks `antigravity-card.ts` to prepare a missing CLI;
-  overview status reads never install. Accepted installation settles after close,
-  but its notice only paints the original mount.
+  Antigravity detail asks `antigravity-card.ts` to install a missing CLI or
+  re-verify the ready account; overview status reads never install or bind.
+  Accepted installation settles after close, but its notice only paints the
+  original mount.
+- `antigravity-card.ts` owns the Subscription Login account card: official
+  CLI status/install, ACP connect and possession verification, ACP logout,
+  the CLI model count and the explicit `cli_usage_only` quota statement. It
+  records only a non-secret `local_cli` account binding; the Google token
+  stays in the CLI keyring. `antigravity-prompt-card.ts` owns the one-off
+  prompt card mounted by the MCP tab; it never signs in, installs, binds or
+  persists an account, and points account work at the subscription card.
+  Start with `tests/frontend/test_settings_antigravity_browser.py` and
+  `tests/oauth/test_subscription_account_lifecycle.py`.
 - `oauth-accounts.ts` mounts the revisioned account inventory for any
   subscription: Codex uses the existing browser/device flow; every plan key uses
   Add account → verified key → independent credential. The inventory read is

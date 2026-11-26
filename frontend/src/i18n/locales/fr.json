@@ -7053,5 +7053,15 @@
   "settings.oauthQuotaReasonOther": "Échec de la lecture du quota ({reason})",
   "settings.oauthQuotaReasonTimeout": "La lecture du quota a expiré avant la réponse du fournisseur",
   "settings.oauthQuotaReasonReadFailed": "Le service de quota n'a pas pu lire les compteurs du fournisseur",
-  "stream.phase.waitingQuotaResetAction": "⏳ {model} a atteint sa limite d’utilisation — attente de la réinitialisation du quota à {until} ({elapsed} s écoulées). Pour reprendre plus tôt, rechargez ou améliorez votre offre ; la tâche continue d’attendre et reprendra automatiquement à la réinitialisation."
+  "stream.phase.waitingQuotaResetAction": "⏳ {model} a atteint sa limite d’utilisation — attente de la réinitialisation du quota à {until} ({elapsed} s écoulées). Pour reprendre plus tôt, rechargez ou améliorez votre offre ; la tâche continue d’attendre et reprendra automatiquement à la réinitialisation.",
+  "settings.oauthAntigravityAccountDesc": "Connecte la CLI Google Antigravity connectée sur cet hôte. Google et la CLI gèrent les identifiants ; Tofu n’enregistre que la liaison de compte locale vérifiée.",
+  "settings.oauthAntigravityAccountReady": "Compte Google local · vérifié · {count} modèles disponibles",
+  "settings.oauthAntigravityAccountUnconnected": "Aucun compte Google connecté",
+  "settings.oauthAntigravityConnect": "Connecter un compte Google",
+  "settings.oauthAntigravityDisconnect": "Déconnecter",
+  "settings.oauthAntigravityDisconnecting": "Déconnexion…",
+  "settings.oauthAntigravityPromptAccountHint": "La liaison de compte et les détails du quota sont gérés dans Connexion aux abonnements → Antigravity ; cette carte n’envoie qu’un seul prompt.",
+  "settings.oauthAntigravityQuotaCliOnly": "Quota : Antigravity ne l’affiche que dans le panneau /usage de la CLI officielle ; Tofu ne le lit pas et ne l’estime pas.",
+  "settings.subscriptionAccountMethodCli": "CLI locale",
+  "settings.oauthQuotaReasonCliUsageOnly": "Antigravity n’affiche le quota que dans le panneau /usage de la CLI officielle"
 }

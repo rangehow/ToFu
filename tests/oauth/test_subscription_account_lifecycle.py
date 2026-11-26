@@ -95,3 +95,54 @@ def test_revocation_during_decrypt_does_not_return_bearer(monkeypatch):
     monkeypatch.setattr(repo, 'resolve_secret', read_then_revoke)
     with pytest.raises(ModelRoutingError, match='unavailable'):
         service.resolve(binding)
+
+
+def test_local_cli_account_is_a_verified_profile_without_a_secret():
+    from lib.model_routing.subscription_accounts import normalize_accounts
+
+    repo = InMemoryModelRoutingRepository()
+    service = SubscriptionAccounts(repo)
+    owner = OwnerBoundary.create(1, 'fixture')
+
+    account = service.bind_local_cli(
+        owner, 'antigravity', verified_subject='antigravity-cli:host:1000',
+        verified_at=1_800_000_000)
+    inventory = service.inventory(owner, 'antigravity')
+    assert inventory['default_account_id'] == account
+    assert inventory['accounts'] == [{
+        'account_id': account, 'alias': '', 'status': 'authorized',
+        'method': 'local_cli', 'credential_id': '', 'is_default': True,
+        'key_hint': '', 'expires_at': 1_800_000_000,
+    }]
+    directory = service.directory(owner)['subscriptions']
+    antigravity = next(row for row in directory if row['provider'] == 'antigravity')
+    assert antigravity['method'] == 'local_cli'
+    assert antigravity['connected'] is True
+    assert antigravity['ready_account_count'] == 1
+    assert antigravity['model_count'] == 0
+
+    # One host profile: a later verification updates the same row.
+    assert service.bind_local_cli(
+        owner, 'antigravity', verified_subject='antigravity-cli:host:1000',
+        verified_at=1_800_000_100) == account
+    assert service.inventory(owner, 'antigravity')['accounts'][0]['expires_at'] == 1_800_000_100
+
+    assert service.update(owner, 'antigravity', account, 2, action='rename',
+                          alias='This host') == 3
+    assert service.clear_local_cli(owner, 'antigravity') == 4
+    directory = service.directory(owner)['subscriptions']
+    antigravity = next(row for row in directory if row['provider'] == 'antigravity')
+    assert antigravity['connected'] is False
+    assert not service.inventory(owner, 'antigravity')['accounts']
+
+    base = {
+        'provider': 'antigravity', 'account_id': 'oa_' + 'a' * 32,
+        'subject_fingerprint': 'a' * 64, 'secret_reference': '',
+        'alias': '', 'is_default': True, 'expires_at': 1_800_000_000,
+        'method': 'local_cli', 'credential_id': '',
+    }
+    assert normalize_accounts([base]) == [base]
+    with pytest.raises(ModelRoutingError, match='Invalid subscription account'):
+        normalize_accounts([{**base, 'secret_reference': 'oauth_' + 'b' * 32}])
+    with pytest.raises(ModelRoutingError, match='Invalid subscription account'):
+        normalize_accounts([{**base, 'credential_id': 'credential-1'}])

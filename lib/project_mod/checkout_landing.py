@@ -14,7 +14,10 @@ rebuilt separately for the committed and working source views through
 ``lib.project_mod.generated_integration``. Overlapping lines, a staged change,
 an untracked file in the way, a file-type clash or an operation in progress
 raise ``Refused`` before anything is written; a branch or planned path that
-moved raises ``Replan``; an existing ``index.lock`` raises ``IndexBusy``.
+moved raises ``Replan``; an existing ``index.lock`` raises ``IndexBusy``. A
+caller may pass ``residue`` to let ``lib.project_mod.stale_residue`` dispose
+bytes that are provably not live work, so abandoned residue cannot block a
+landing forever; every unproven path still refuses.
 
 Owners: ``scripts/git_land.py`` lands worktree branches (notices and cleanup
 stay there); ``task_delta_delivery`` lands a reviewed project
@@ -40,7 +43,10 @@ _IN_PROGRESS = ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge',
 _OVERLAP_ADVICE = (
     'Uncommitted edits in the checkout belong to another writer. Rerun after that '
     'work is committed, or bring the checkout\'s current version of each file into '
-    'the worktree branch, resolve, commit there, and rerun.')
+    'the worktree branch, resolve, commit there, and rerun. If those bytes are a '
+    'rejected or cancelled delivery\'s leftover, or content Git already holds at '
+    'that path, scripts/drop_stale_residue.py --path <path> proves it and discards '
+    'them with an audit entry instead of waiting for a person to run git.')
 
 
 class Refused(Exception):
@@ -94,6 +100,9 @@ class _Step:
     data: bytes = b''
     executable: bool = False
     carried: bool = False
+    # Proof that the checkout's bytes here are disposable residue (see
+    # lib/project_mod/stale_residue.py), so this step replaces them.
+    disposed: str = ''
 
 
 class _Plan(list):
@@ -333,25 +342,32 @@ def _merge_file(top: Path, step: _Step) -> tuple[bytes | None, str]:
     return None, 'uncommitted edits in the checkout cannot be merged (binary content?)'
 
 
-def plan(top: Path, head: str, tree: str, file_mode: bool) -> _Plan:
+def plan(top: Path, head: str, tree: str, file_mode: bool, *, residue=None) -> _Plan:
+    """Plan each changed path; ``residue`` proves disposable uncommitted bytes.
+
+    ``residue(top, head, {path: working_blob})`` answers ``{path: proof}`` for
+    paths whose uncommitted bytes are provably not live work; a refused path it
+    proves is replaced instead of refusing the landing, and the step records the
+    proof. Omitted, every uncommitted edit keeps blocking (the default).
+    """
     from lib.project_mod.generated_integration import GeneratedOutputError
 
     try:
-        return _plan_files(top, head, tree, file_mode)
+        return _plan_files(top, head, tree, file_mode, residue)
     except GeneratedOutputError as error:
         raise Refused('generated outputs could not be rebuilt', advice=str(error)) from error
 
 
-def _plan_files(top: Path, head: str, tree: str, file_mode: bool) -> _Plan:
+def _plan_files(top: Path, head: str, tree: str, file_mode: bool, residue=None) -> _Plan:
     from lib.project_mod.generated_integration import output_family
 
-    refusals: list[str] = []
+    refusals: list[tuple[str, str]] = []
     steps = _Plan(tree)
     changes = _changes(top, head, tree)
     before_entries, before, families = _prepare_generated(top, head, tree, changes, steps)
     for path, old, new in _changes(top, head, steps.tree):
         if '\n' in path or any(entry and entry.mode not in _MODES for entry in (old, new)):
-            refusals.append(f'{path}: submodules and newline paths are not supported')
+            refusals.append((path, 'submodules and newline paths are not supported'))
             continue
         steps.append(_Step(path, old, new, steps.observed.get(path) or _current(top, path)))
     files = [step for step in steps if step.current.kind == 'file']
@@ -380,7 +396,7 @@ def _plan_files(top: Path, head: str, tree: str, file_mode: bool) -> _Plan:
     for step in steps:
         kind = step.current.kind
         if kind in ('dir', 'other'):
-            refusals.append(f'{step.path}: a directory or special file is in the way')
+            refusals.append((step.path, 'a directory or special file is in the way'))
             continue
         if kind == 'blocked':
             blocked.append(step)
@@ -389,22 +405,52 @@ def _plan_files(top: Path, head: str, tree: str, file_mode: bool) -> _Plan:
             continue  # Sources determine these bytes in _finish_generated.
         refusal = _classify(top, step, entry_of(step, hashed.get(step.path, '')), file_mode)
         if refusal:
-            refusals.append(f'{step.path}: {refusal}')
+            refusals.append((step.path, refusal))
         elif step.action == 'delete':
             deleted.add(step.path)
     for step in blocked:
         # A non-directory parent is fine only if this landing deletes it first.
         if step.current.blocker not in deleted:
-            refusals.append(f'{step.path}: {step.current.blocker} is in the way')
+            refusals.append((step.path, f'{step.current.blocker} is in the way'))
             continue
         refusal = _classify(top, step, None, file_mode)
         if refusal:
-            refusals.append(f'{step.path}: {refusal}')
+            refusals.append((step.path, refusal))
+    refusals = _dispose_stale_residue(top, head, steps, hashed, refusals, residue)
     if refusals:
         raise Refused('the checkout has uncommitted work this landing would overwrite',
-                      refusals, _OVERLAP_ADVICE)
+                      [f'{path}: {reason}' for path, reason in refusals], _OVERLAP_ADVICE)
     _finish_generated(top, steps, before_entries, before, families)
     return steps
+
+
+def _dispose_stale_residue(top: Path, head: str, steps: list, hashed: dict,
+                           refusals: list[tuple[str, str]], residue) -> list[tuple[str, str]]:
+    """Replace the refused paths whose uncommitted bytes a proof disposes.
+
+    A proven path takes the landed content (or the landing's deletion) exactly
+    as an unmodified path would, and its step records the proof for the caller
+    to audit. Everything unproven keeps its refusal: the concurrent-work
+    protection is only narrowed by positive, content-addressed evidence.
+    """
+    if residue is None:
+        return refusals
+    by_path = {step.path: step for step in steps
+               if step.current.kind == 'file' and step.path in hashed}
+    disputed = {path: hashed[path] for path, _reason in refusals if path in by_path}
+    if not disputed:
+        return refusals
+    proofs = residue(top, head, disputed)
+    for path, proof in proofs.items():
+        step = by_path[path]
+        if step.new is None:
+            step.action = 'delete'
+        else:
+            step.action, step.data = 'write', _smudged(top, step.path, step.new)
+            step.executable = step.new.mode == '100755'
+        step.carried = False
+        step.disposed = f"{proof['kind']}: {proof['evidence']}"
+    return [(path, reason) for path, reason in refusals if path not in proofs]
 
 
 def _classify(top: Path, step: _Step, current: _Entry | None, file_mode: bool) -> str:

@@ -148,8 +148,8 @@ def test_edit_after_generated_planning_replans_from_fresh_sources(generated, mon
     original = land._plan
     edited = []
 
-    def plan_then_edit(*args):
-        steps = original(*args)
+    def plan_then_edit(*args, **kwargs):
+        steps = original(*args, **kwargs)
         if not edited:
             edit(shared, 'key9', 'Second edit')
             generate(shared)
@@ -185,8 +185,8 @@ def test_generator_read_set_revalidates_inputs_outside_the_branch_delta(generate
     path = shared / ('frontend/src/i18n/locales/de.json' if new_file
                      else 'frontend/src/i18n/locales/fr.json')
 
-    def plan_then_edit(*args):
-        steps = original(*args)
+    def plan_then_edit(*args, **kwargs):
+        steps = original(*args, **kwargs)
         planned.append(True)
         if len(planned) == 1:
             data = json.loads((shared / LOCALE).read_text())

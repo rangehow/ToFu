@@ -304,6 +304,7 @@ __pycache__/
 !/scripts/frontend_vendor_assets.mjs
 !/scripts/release_sign.py
 !/scripts/migrate_checkout_path.py
+!/scripts/drop_stale_residue.py
 !/scripts/git_hygiene.py
 !/scripts/git_land.py
 !/scripts/lane.py

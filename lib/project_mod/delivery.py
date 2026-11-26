@@ -124,6 +124,42 @@ def _receipt(row: dict) -> dict:
     return dict((row.get('origin') or {}).get(_DELIVERY_KEY) or {})
 
 
+# Receipt states of a delivery that can never publish: a cancel or a
+# reject/rework review settles ``closed``, and an attempt's own outcome is
+# sticky. Their checkpoints are kept on purpose, so the bytes such a delivery
+# recorded stay identifiable (docs/modules/project_integration.md, "Stale
+# residue never blocks a landing").
+_CLOSED_OUTCOMES = frozenset({'cancelled', 'failed', 'stopped'})
+
+
+def disposable_checkpoints(project_root: str, *, user_id: int) -> list[dict]:
+    """Unpublished deliveries of this project, with what each recorded as its own.
+
+    Passed to ``stale_residue.prove``: a checkout's uncommitted bytes that are
+    exactly such a delivery's own content are abandoned residue, never a
+    concurrent writer's work. Only the content proof decides which paths those
+    are, so this list grants nothing by itself.
+    """
+    rows, _events = state.status_rows(str(project_root), user_id=int(user_id))
+    found, seen = [], set()
+    for row in rows:
+        receipt = _receipt(row)
+        outcome = str(receipt.get('taskOutcome') or '')
+        if not (row.get('state') == 'discarded' or receipt.get('state') == 'closed'
+                or outcome in _CLOSED_OUTCOMES):
+            continue
+        origin = row.get('origin') or {}
+        checkpoint = str(row.get('checkpoint_sha') or receipt.get('checkpointSha') or '')
+        if not checkpoint or checkpoint in seen:
+            continue
+        seen.add(checkpoint)
+        found.append({'label': f"work {row.get('task_id')} ({outcome or row.get('state')})",
+                      'checkpoint': checkpoint,
+                      'source_head': str(origin.get('sourceHead') or ''),
+                      'source_snapshot': str(origin.get('sourceSnapshot') or '')})
+    return found
+
+
 def _generation(receipt: dict) -> str:
     """The physical attempt whose outcome ``receipt`` records (its generation).
 

@@ -26,7 +26,7 @@ import threading
 import time
 
 from lib.git_runtime import GIT_STALL_SECONDS
-from lib.log import get_logger
+from lib.log import audit_log, get_logger
 from lib.project_mod.workspace_lease import WorkspaceBusyError, workspace_claims_lease
 from lib.project_mod.worktree_registry import is_registered
 from lib.project_mod.delivery_retry import input_fingerprint, retry_evidence, conflicted_paths, pin_receipt
@@ -578,6 +578,28 @@ def _hold_observation(root, paths, *, landing):
     return head, tuple(identities), staged
 
 
+def _residue_adjudicator(root, owner):
+    """The proof a landing may use to dispose uncommitted bytes (stale_residue).
+
+    Built only when a landing actually refuses a path: reading this project's
+    unpublished deliveries is not on the normal landing path, and a storage
+    failure leaves the refusal standing instead of widening it.
+    """
+
+    def residue(top, head, candidates):
+        from lib.project_mod import stale_residue
+        from lib.project_mod.delivery import disposable_checkpoints
+        try:
+            discarded = disposable_checkpoints(str(root), user_id=owner)
+        except Exception:
+            logger.warning('[Delivery] abandoned-delivery evidence unreadable for %s', root,
+                           exc_info=True)
+            return {}
+        return stale_residue.prove(top, head, candidates, discarded=discarded)
+
+    return residue
+
+
 def _lands_as_commit(row, root) -> bool:
     """A reviewed project delivery into a repository that opted into automatic commits."""
     from lib.linear_git_checkpoint import is_enabled
@@ -694,7 +716,12 @@ def _commit_reviewed_delta(row, root, baseline, checkpoint, changed, claims, adm
                         checkpointSha=row['checkpoint_sha'], deltaCheckpointSha=checkpoint,
                         headSha=head, targetSha=head, publicationMode='committed')
         try:
-            steps = checkout_landing.plan(root, head, tree, file_mode)
+            steps = checkout_landing.plan(root, head, tree, file_mode,
+                                         residue=_residue_adjudicator(root, owner))
+            disposed = [f'{step.path}: {step.disposed}' for step in steps if step.disposed]
+            if disposed:
+                audit_log('checkout_residue_disposed', project_path=str(root),
+                          task_id=task_id, residue=disposed)
             if steps.tree != tree:
                 commit = _commit(root, steps.tree, head, message, merged_parent)
             step_claims = [('file', str(root / step.path)) for step in steps]
@@ -708,7 +735,7 @@ def _commit_reviewed_delta(row, root, baseline, checkpoint, changed, claims, adm
                 receipt = save(locked=True, state='pending', phase='commit_adoption', reason='',
                                retry=None, sourceSha=head, checkpointSha=row['checkpoint_sha'],
                                deltaCheckpointSha=checkpoint, targetSha=commit, headSha=head,
-                               publicationMode='committed')
+                               publicationMode='committed', residueDisposed=disposed or None)
                 if receipt.get('state') != 'pending':
                     return receipt
                 _, receipt, allowed = admitted()
@@ -722,15 +749,17 @@ def _commit_reviewed_delta(row, root, baseline, checkpoint, changed, claims, adm
                                 reason=f'task_delta_commit_unreachable: {branch} is at {tip}, '
                                        f'which does not contain {commit}; the next pass lands it again')
                 return save(locked=True, state='delivered', reason='', headSha=tip,
-                            targetSha=commit, publicationMode='committed')
+                            targetSha=commit, publicationMode='committed',
+                            residueDisposed=disposed or None)
         except checkout_landing.Replan:
             head = ic._rev(root, branch)
             fingerprint = _landing_fingerprint(root, branch, head, baseline, checkpoint, changed)
         except checkout_landing.Refused as refusal:
             held = [path for path in changed if any(
                 item == path or item.startswith(path + ': ') for item in refusal.paths)]
+            advice = f' | {refusal.advice}' if refusal.advice else ''
             return hold('task_delta_entangled: ' + refusal.reason + ''.join(
-                f'; {item}' for item in refusal.paths[:10]), held)
+                f'; {item}' for item in refusal.paths[:10]) + advice, held)
         except checkout_landing.IndexBusy:
             return save(state='blocked', phase='commit_adoption', reason='workspace_busy')
 
@@ -1065,10 +1094,12 @@ def checkout_reconstructible(root: Path, workspace: Path, captured: str) -> bool
     with tempfile.TemporaryDirectory(prefix='tofu-reclaim-index-') as directory:
         current = ic._alternate_index_tree(workspace, captured, str(Path(directory) / 'index'),
                                            withheld=withheld)
-    # Harness metadata (``.tofu*``) is Tofu's own rebuildable local state, not
-    # the Worker's uncaptured source: staging withholds it from every
-    # repository, and the owner decision retires it with the checkout. Any
-    # other withheld path is the only copy Git holds, so it keeps the checkout.
+    # Tofu's own artifact trees (``.tofu*``) are local undo state, not source:
+    # staging withholds them from every repository, and the owner decision
+    # retires them with the checkout even though staging no longer puts them in
+    # the checkpoint. Any other withheld path is the only copy Git holds, so it
+    # keeps the checkout. ``checkpoint_harness_path`` is the one policy
+    # classifier; the duplicate ``is_artifact_path`` is retired.
     from lib.git_checkpoint_policy import checkpoint_harness_path
     return (not [path for path in withheld if not checkpoint_harness_path(path)]
             and current == ic._rev(root, captured + '^{tree}'))

@@ -63,6 +63,17 @@ from lib.project_mod.checkout_landing import (  # noqa: E402 - after the path se
 from lib.project_mod import worktree_registry  # noqa: E402 - after the path setup above
 
 
+def _stale_residue(top: Path, head: str, candidates: dict) -> dict:
+    """Uncommitted bytes Git already holds never block a landing (stale_residue).
+
+    A lane landing has no delivery receipt to read, so only the history proof
+    applies; a cancelled delivery's own residue still uses
+    ``scripts/drop_stale_residue.py``, which reads the receipts.
+    """
+    from lib.project_mod import stale_residue
+    return stale_residue.prove(top, head, candidates)
+
+
 def _is_ancestor(top: Path, ancestor: str, descendant: str) -> bool:
     result = _git(top, 'merge-base', '--is-ancestor', ancestor, descendant, check=False)
     if result.returncode not in (0, 1):
@@ -341,8 +352,9 @@ def land(branch: str, *, into: str | None = None, keep: bool = False,
             tree = _merge_tree(top, head, source)
         merged_for = head
         try:
-            steps = _plan(top, head, tree, file_mode)
-            result.update(paths=len(steps), carried=[step.path for step in steps if step.carried])
+            steps = _plan(top, head, tree, file_mode, residue=_stale_residue)
+            result.update(paths=len(steps), carried=[step.path for step in steps if step.carried],
+                          disposed=[f'{step.path}: {step.disposed}' for step in steps if step.disposed])
             if check:
                 _revalidate(top, branch_ref, head, steps)
                 result['status'] = 'landable'

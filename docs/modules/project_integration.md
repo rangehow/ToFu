@@ -652,7 +652,8 @@ the next pass lands it again. A delta that needs other writers' uncommitted byte
 built on borrowed input) is held `blocked` as `task_delta_entangled: <paths>`, one that
 conflicts with committed history as `task_delta_conflict`, and one whose landing would
 overwrite overlapping uncommitted lines, staged entries or an operation in progress as
-`task_delta_entangled: <refusal>`. Each hold carries `conflict_inputs_changed` retry
+`task_delta_entangled: <refusal>` — unless a proof shows those bytes are not live work
+("Stale residue never blocks a landing" below). Each hold carries `conflict_inputs_changed` retry
 evidence that fingerprints the branch tip plus the checkout's bytes and index entries at
 the delta's paths; every pass rechecks it without merging again, writes nothing, and lands
 the delivery once an input changes. A busy index holds `workspace_busy` and retries. The
@@ -697,6 +698,39 @@ paths). Decision: an empty delta, like a checkpoint HEAD already contains, settl
 `delivered`/`no_changes`/`publicationMode=committed` with `targetSha=headSha=HEAD` and captures
 nothing. Alternative rejected: keeping the capture as evidence (no receipt may name foreign
 bytes).
+
+**Stale residue never blocks a landing.** Problem: a reviewed, verified delivery was held
+`task_delta_entangled` by uncommitted edits in the shared checkout that belonged to another
+assignment's cancelled delivery, so the Coordinator had to ask the owner to run
+`git checkout --` by hand. The gate could not tell abandoned residue from live work, and the
+only way out of the hold was a person with a shell. Decision: `lib/project_mod/stale_residue.py`
+proves which uncommitted bytes are provably not live work, and only those stop blocking. Two
+content-addressed proofs, no age, size, count or switch:
+(a) *superseded* — the working blob is already committed at that path in a revision the branch
+reaches (`git log --find-object=<blob> <head> -- <path>`), so replacing it loses nothing;
+(b) *discarded delivery* — the working blob is exactly the content a delivery that can never
+publish recorded as its own (a discarded work row, a `cancelled`/`failed`/`stopped` outcome, or
+a receipt settled `closed` by a cancel or reject/rework review,
+`delivery.disposable_checkpoints`), at a path that delivery's own delta changed rather than
+another writer's borrowed input (`sourceHead..sourceSnapshot`). A refused landing path a proof
+covers is replaced with the landed content (or the landed deletion), its plan step names the
+proof, the receipt records `residueDisposed` and `logs/audit.log` gets
+`checkout_residue_disposed`. Uncommitted bytes with no byte overlap already flowed — the plan
+carries them forward by three-way merge and does not refuse them; that behavior is unchanged
+and specified. `scripts/git_land.py` passes the history proof only (it has no receipt to read).
+Who may discard: the landing itself (only for those two proofs, only at its own delta paths),
+and a Coordinator through `scripts/drop_stale_residue.py --path <path>`, which acts on the named
+paths alone, refuses a staged path, a live edit, a directory and anything no proof covers,
+compare-and-swaps against the bytes it proved, and writes the same audit event. Nobody gets a
+blanket `git checkout --`: human approval and the publication fences are untouched.
+Alternatives rejected: dropping the refusal for any uncommitted edit (it is the only protection
+for a writer's live work); an age or "idle for N minutes" rule (a threshold, and the wrong
+signal — abandoned bytes are not old byte-for-byte); letting the Coordinator run
+`git checkout --` (AGENTS.md forbids it while concurrent work exists, it is unauditable, and it
+cannot tell live work from abandoned); trusting a receipt alone without blob equality (a
+whole-checkout capture holds every writer's dirty file).
+Specifications: `tests/project_mod/test_stale_residue.py` and the superseded, cancelled-delivery,
+disjoint and still-refused cases in `tests/project_mod/test_delivery_integrity.py`.
 
 **Borrowed dirty inputs.** Problem: Worker input snapshots borrow other writers' uncommitted
 edits (340-370 paths on 2026-11-07); a delta built on them cannot be committed alone, which

@@ -598,13 +598,24 @@ def _run_dossier(ctx: dict) -> dict:
                          - numbers_in(_source_text(paper_dir, fact)))
         if missing:
             number_gaps[fact.get('id')] = missing
+    from . import appendix as appendix_contract
+    appendix_path = paper_dir / appendix_contract.PLAN_FILE
+    appendix_plan = None
+    if appendix_path.is_file():
+        try:
+            appendix_plan = json.loads(appendix_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            appendix_plan = {'schema': '', 'sections': [],
+                             '_error': f'{appendix_contract.PLAN_FILE} is not JSON: {exc}'}
     artifact = {
         'facts': facts, 'figures': figures, 'bib': bib,
         'bib_keys': sorted(set(re.findall(r'@\w+\s*\{\s*([^,\s]+)\s*,', bib))),
         'number_gaps': number_gaps,
         'awaiting_owner': [fact.get('id') for fact in facts
                            if fact.get('status') == 'unconfirmed'],
+        'appendix': appendix_plan,
         'digest': _digest({'facts': facts, 'figures': figures, 'bib': bib,
+                           'appendix': appendix_plan,
                            'draft_files': (draft or {}).get('files'),
                            'figure_bytes': {
                                f.get('file'): hashlib.sha256((paper_dir / f['file']).read_bytes()).hexdigest()
@@ -618,6 +629,19 @@ def _run_dossier(ctx: dict) -> dict:
     if artifact['awaiting_owner']:
         md += ['', '## Awaiting owner confirmation (not written)', '']
         md += [f'- {fact_id}' for fact_id in artifact['awaiting_owner']]
+    if appendix_plan is not None:
+        md += ['', '## Appendix plan', '']
+        if not isinstance(appendix_plan, dict):
+            md.append(f'- invalid: {appendix_contract.PLAN_FILE} must be a JSON object')
+        elif appendix_plan.get('_error'):
+            md.append(f'- invalid: {appendix_plan["_error"]}')
+        elif not appendix_plan.get('sections'):
+            md.append(f'- no appendix; reason: {appendix_plan.get("absent_reason", "")}')
+        else:
+            md += [f'- {row.get("id")}: {len(row.get("evidence") or [])} artifact(s)'
+                   + (f'; {appendix_contract.NOT_MEASURED}: {row.get("not_measured")}'
+                      if row.get('not_measured') else '')
+                   for row in appendix_plan.get('sections') or []]
     return _persist(ctx, 'dossier', artifact, markdown='\n'.join(md) + '\n')
 
 
@@ -669,6 +693,21 @@ def _gate_dossier(ctx: dict, art: dict) -> list:
                 errors.append(f'resume.accepted-first-author: fact {fact.get("id")} '
                               f'counts {fact.get("value")} first-author papers; only '
                               f'{accepted_first} are accepted')
+    if ctx['brief']['type'] == 'paper' and art.get('appendix') is not None:
+        from . import appendix as appendix_contract
+        plan = art['appendix']
+        if not isinstance(plan, dict):
+            errors.append(f'paper.appendix-evidence: {appendix_contract.PLAN_FILE} '
+                          'must be a JSON object')
+        elif plan.get('_error'):
+            errors.append(f'paper.appendix-evidence: {plan["_error"]}')
+        else:
+            errors += [f'paper.appendix-evidence: {item}'
+                       for item in appendix_contract.plan_errors(plan, paper_dir)]
+            if (plan.get('sections') or []) and not _draft_mode(ctx):
+                errors.append('paper.appendix-evidence: appendix sections need an '
+                              'existing draft (brief.draft); fresh mode writes only '
+                              'the fixed body sections')
     return errors
 
 
@@ -1886,9 +1925,24 @@ def _run_render(ctx: dict) -> dict:
         report = {**report, 'failures': list(report.get('failures') or [])
                   + [f'paper.template-conformance: {item}'
                      for item in conformance['failures']]}
+    appendix_report = None
+    if ctx['doc_type'].name == 'paper':
+        from . import appendix as appendix_contract
+        from .existing_draft import expand
+        plan = (_art(ctx, 'dossier') or {}).get('appendix')
+        try:
+            appendix_report = appendix_contract.audit(expand(build, main_name), plan,
+                                                      Path(ctx['paper_dir']))
+        except OSError as exc:
+            appendix_report = {'present': False, 'sections': [], 'rows': [],
+                               'failures': [f'the appendix audit could not read the '
+                                            f'build: {exc}']}
+        report = {**report, 'failures': list(report.get('failures') or [])
+                  + [f'paper.appendix-evidence: {item}'
+                     for item in appendix_report['failures']]}
     artifact = {**report, 'repaired_sections': repaired, 'build': str(build),
                 'main': main_name, 'baseline_pdf': _baseline_pdf(ctx),
-                'conformance': conformance}
+                'conformance': conformance, 'appendix': appendix_report}
     if existing:
         artifact.update({'files': {rel: text for rel, text in doc.items()
                                    if text != original.get(rel)},
@@ -1903,6 +1957,11 @@ def _run_render(ctx: dict) -> dict:
           f'- undefined refs/cites: {report.get("undefined") or "none"}',
           f'- repaired sections: {repaired or "none"}', '', '## Failures', '']
     md += [f'- {item}' for item in report.get('failures') or []] or ['- none']
+    if appendix_report is not None:
+        md += ['', f'## Appendix evidence ({len(appendix_report["sections"])} planned '
+               f'section(s))', '']
+        md += [f'- {row["check"]}: {"pass" if row["ok"] else "FAIL"} — {row["detail"]}'
+               for row in appendix_report['rows']] or ['- no appendix']
     if existing:
         refused = [row for log in repair_log for row in log['refused']]
         md += ['', f'## Refused repair edits ({len(refused)})', '']
@@ -2203,6 +2262,15 @@ def _dossier_inputs(paper_dir: Path) -> dict:
     except ValueError:
         raw = {}   # the dossier stage reports the malformed file itself
     add(paper_dir / str(raw.get('bib') or 'references.bib'))
+    from . import appendix as appendix_contract
+    add(paper_dir / appendix_contract.PLAN_FILE)
+    try:
+        plan = json.loads((paper_dir / appendix_contract.PLAN_FILE).read_text(
+            encoding='utf-8'))
+    except (OSError, ValueError):
+        plan = {}
+    for rel in appendix_contract.plan_paths(plan):
+        add(paper_dir / rel)
     for fact in raw.get('facts') or []:
         for rel in _source_paths(fact):
             add(paper_dir / rel)

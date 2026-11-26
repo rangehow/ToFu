@@ -50,7 +50,7 @@ reviewer persona and rubric, and which audits apply; it never forks the graph.
 | 6 | draft | `06-draft.json/.md`: LaTeX per section | rule lint (hedges/fences); **no invented numbers** (the provenance check below, per section and per edit); no pipeline internals in the text (dossier, fact ids, project lead); citations resolve; references resolve; no placeholders or stray `\section` |
 | 7 | critique | `07-critique.json/.md`: venue-rubric scores, overall, owner checklist, findings, calibrated verdict | well-formed integer scores; every checklist item marked; findings name real sections |
 | 8 | revise | `08-revise.json/.md`: rewritten sections, lint refusals, blind adoption check, dropped patches with their reason | revised sections pass the draft gate; a rewrite is adopted only if the blind pairwise judge prefers it in both orders; a patch dropped by the reference check is reported as `N edits dropped: reference check (errors)`, never as "not needed" |
-| 9 | render | `09-render.json/.md`, `build/`: compiled PDF and QA report | compile success; 0 overfull boxes; 0 undefined refs/citations; body (a label after the conclusion, read from `.aux`) within the page limit; kit files byte-identical to the fetch; paper quality owner rows for the sources the document actually inputs (figures captioned/labelled/referenced, fonts embedded, raster DPI) clean; no venue-forbidden package; **paper.template-conformance**: every row of the conformance gate on the final build (official style files loaded unmodified per the `.fls`, no layout overrides, layout equal to the official sample, review mode, page limit, anonymity, required sections; see "Venues"). Repairs repeat while each one strictly lowers the failure measure; the best render is kept |
+| 9 | render | `09-render.json/.md`, `build/`: compiled PDF and QA report | compile success; 0 overfull boxes; 0 undefined refs/citations; body (a label after the conclusion, read from `.aux`) within the page limit; kit files byte-identical to the fetch; paper quality owner rows for the sources the document actually inputs (figures captioned/labelled/referenced, fonts embedded, raster DPI) clean; no venue-forbidden package; **paper.template-conformance**: every row of the conformance gate on the final build (official style files loaded unmodified per the `.fls`, no layout overrides, layout equal to the official sample, review mode, page limit, anonymity, required sections; see "Venues"); **paper.appendix-evidence**: every appendix section planned, body-referenced and carrying a checkable artifact or an explicit `NOT-MEASURED` reason (see "Appendix evidence contract"). Repairs repeat while each one strictly lowers the failure measure; the best render is kept |
 | 10 | blind | `10-blind.json/.md`: both presentation orders with scores and reasons, rubric totals over both orders | **paper.blind-ab**: the new version wins in both orders; otherwise nothing is delivered. One win each is reported as **no preference** with both orders' scores, and as position bias when the judge picked the same position twice |
 | 11 | deliver | `<doc_dir>/<output_dir>/`: PDF, `source/`, `manifest.json` (with `provenance`), audit copies; `11-deliver.md` the provenance report | **deliver.provenance**: every number and citation in the delivered text traces to a source, else nothing is written and each unsourced item is named; delivered PDF hash equals the render-QA PDF |
 
@@ -95,6 +95,7 @@ checklists and gates all read the registry, and each rule records its origin.
 | novelty and solid experiments | `paper.novelty`, `paper.solid-experiments`, `paper.claims-supported` | novelty and evidence gates; experiment requests |
 | independent reviewer critique, then targeted revision | `paper.independent-review` | critique gate; revise adopts only on a blind win |
 | no overfull boxes, no broken refs, page limit | `paper.compile-clean` | render gate |
+| appendix detail must be earned with evidence, never padding; a missing measurement says so | `paper.appendix-evidence` | dossier schema + render gate |
 | blind A/B against the previous draft | `paper.blind-ab` | blind gate |
 | resume looked empty because cut experience was missing | `resume.complete-coverage` | outline gate |
 | count only accepted papers as first-author | `resume.accepted-first-author` | dossier gate |
@@ -720,6 +721,58 @@ and is exempt. A report counting it toward the body limit is incorrect.
 Always audit current source/PDF hashes; old pipeline copies are distinct
 from current formal papers.
 
+## Appendix evidence contract
+
+The measured appendix convention of 19 ICML/NeurIPS/ICLR/ACL papers is
+structural, not a page target: 68% carry full per-cell results, 58% proofs,
+53% hyperparameters, 42% dataset construction, 37% ablations, 32% prompts,
+32% compute and 26% a reproducibility checklist; the median is 12 appendix
+pages, but length is an outcome, never a gate (`APPENDIX_CONVENTIONS_TOP_VENUES.md`
+in the knowledge-restored project; 19 PDFs measured with PyMuPDF). ToFu
+checks what a section can prove, not how long it is.
+
+`appendix.json` (optional; required once the expanded source has an
+`\appendix`) declares every top-level appendix section:
+
+```json
+{"schema": "tofu.appendix-plan/v1",
+ "sections": [
+   {"id": "app:cells", "title": "Full per-cell results", "kind": "per-cell-results",
+    "evidence": [{"kind": "table", "label": "tab:cells", "path": "results/cells.csv"}]},
+   {"id": "app:missing", "title": "Unfinished arm", "kind": "ablations",
+    "not_measured": "the 910C arm did not finish"}]}
+```
+
+The dossier gate validates the schema, unique `app:` ids, evidence paths
+(inside the paper directory) and the evidence-or-reason rule. The render gate
+then audits the final expanded source:
+
+- every top-level appendix section is planned and carries `\label{app:...}`;
+- the body references it (`\ref{app:...}` or a `\cref` list) at least once;
+- it names a checkable artifact, or prints `NOT-MEASURED` with the plan's
+  reason;
+- a `table` artifact's every numeric cell traces to its declared data file
+  (CSV/TSV/JSON/JSONL/YAML/TXT/log/MD; rounding follows `provenance`), and the
+  declared file may not be the `.tex` that renders the table, which would
+  check the table against itself.
+
+A paper without an appendix needs no plan; `{"sections": [],
+"absent_reason": "..."}` records the deliberate choice. Fresh mode (no draft)
+writes only the fixed body sections, so a plan with sections is refused at
+dossier there; the existing-draft path is enforced now.
+
+**What this does not prove.** A cell that appears in the declared data file
+but from the wrong column still passes: the gate checks traceability, not the
+author's column mapping. The sibling projects found exactly this defect (a
+column-index bug filled a 36-cell table with values from the wrong column). A
+future evidence entry can add an ordered `columns`/`key` mapping to make each
+cell positional; until then the limitation is stated here rather than hidden.
+
+A heading with no label, no float/theorem and no prose is a cover page and is
+not a section. The appendix boundary is read from `\appendix` in the source,
+never from PDF page heuristics (float pages were once mistaken for
+references in a sibling build).
+
 ## Model choice and provenance
 
 The brief names `writer_model` and `judge_model` per run, and `run
@@ -985,6 +1038,10 @@ metadata; that requires a separately verified edition-specific field contract.
 (missing year, unreleased year, unpinned, superseded) and the labelled draft.
 `tests/longform/test_document_provenance.py` specifies the provenance gate
 (the style-study case, rounding and percent records, layout vs content,
-deliver refusing before it writes); `tests/longform/test_document_judge.py`
+deliver refusing before it writes); `tests/longform/test_document_appendix.py`
+the appendix contract (schema refusals, source-derived sections, cover pages,
+body references, unplanned sections, the `NOT-MEASURED` marker, the
+mutation-sensitive table-to-data trace, and the render gate refusing a
+mutated cell without a TeX compile); `tests/longform/test_document_judge.py`
 the single judge entry point and its image pairs. Neighbors: `tests/production/`,
 `tests/slides/` and `tests/motion_video/` critic users, `tests/paper/test_paper_quality.py`.

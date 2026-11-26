@@ -7053,5 +7053,15 @@
   "settings.oauthQuotaReasonOther": "할당량 읽기 실패({reason})",
   "settings.oauthQuotaReasonTimeout": "공급자가 응답하기 전에 할당량 읽기 시간이 초과되었습니다",
   "settings.oauthQuotaReasonReadFailed": "할당량 서비스가 공급자 측정값을 읽지 못했습니다",
-  "stream.phase.waitingQuotaResetAction": "⏳ {model}이(가) 업스트림 사용 한도에 도달했습니다 — {until}에 할당량 기간이 초기화될 때까지 대기 중({elapsed}초 경과). 더 빨리 재개하려면 충전하거나 요금제를 업그레이드하세요. 작업은 계속 대기하며 초기화 시 자동으로 재개됩니다."
+  "stream.phase.waitingQuotaResetAction": "⏳ {model}이(가) 업스트림 사용 한도에 도달했습니다 — {until}에 할당량 기간이 초기화될 때까지 대기 중({elapsed}초 경과). 더 빨리 재개하려면 충전하거나 요금제를 업그레이드하세요. 작업은 계속 대기하며 초기화 시 자동으로 재개됩니다.",
+  "settings.oauthAntigravityAccountDesc": "이 호스트에서 로그인된 Google Antigravity CLI에 연결합니다. 자격 증명은 Google과 CLI가 관리하며 Tofu는 검증된 로컬 계정 연결만 기록합니다.",
+  "settings.oauthAntigravityAccountReady": "로컬 Google 계정 · 검증됨 · 사용 가능한 모델 {count}개",
+  "settings.oauthAntigravityAccountUnconnected": "Google 계정이 연결되지 않음",
+  "settings.oauthAntigravityConnect": "Google 계정 연결",
+  "settings.oauthAntigravityDisconnect": "연결 해제",
+  "settings.oauthAntigravityDisconnecting": "연결 해제 중…",
+  "settings.oauthAntigravityPromptAccountHint": "계정 연결과 할당량 설명은 '구독 로그인 → Antigravity'에서 관리합니다. 이 카드는 한 번의 프롬프트만 전송합니다.",
+  "settings.oauthAntigravityQuotaCliOnly": "할당량: Antigravity는 공식 CLI의 /usage 패널에서만 표시합니다. Tofu는 읽거나 추정하지 않습니다.",
+  "settings.subscriptionAccountMethodCli": "로컬 CLI",
+  "settings.oauthQuotaReasonCliUsageOnly": "Antigravity는 공식 CLI의 /usage 패널에서만 할당량을 표시합니다"
 }

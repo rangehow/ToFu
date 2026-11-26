@@ -44,6 +44,7 @@ function copy(key: AccountCopyKey, params?: AccountTextParams): string {
   if (key === 'quotaReasonTimeout') return t('settings.oauthQuotaReasonTimeout');
   if (key === 'quotaReasonReadFailed') return t('settings.oauthQuotaReasonReadFailed');
   if (key === 'quotaReasonNotIntegrated') return t('settings.oauthQuotaReasonNotIntegrated');
+  if (key === 'quotaReasonCliUsageOnly') return t('settings.oauthQuotaReasonCliUsageOnly');
   if (key === 'quotaReasonOther') return t('settings.oauthQuotaReasonOther', {reason: params?.reason ?? ''});
   if (key === 'keyShort') return t('settings.subscriptionAccountKeyShort');
   if (key === 'window5h') return t('quota.window5h');

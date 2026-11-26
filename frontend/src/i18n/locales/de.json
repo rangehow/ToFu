@@ -7053,5 +7053,15 @@
   "settings.oauthQuotaReasonOther": "Kontingentabruf fehlgeschlagen ({reason})",
   "settings.oauthQuotaReasonTimeout": "Das Lesen des Kontingents hat das Zeitlimit überschritten, bevor der Anbieter antwortete",
   "settings.oauthQuotaReasonReadFailed": "Der Kontingentdienst konnte die Anbietermesswerte nicht lesen",
-  "stream.phase.waitingQuotaResetAction": "⏳ {model} hat das Nutzungslimit des Anbieters erreicht — das Kontingentfenster wird um {until} zurückgesetzt (bisher {elapsed} s). Zum schnelleren Fortsetzen Guthaben aufladen oder Tarif upgraden; die Aufgabe wartet sonst weiter und läuft beim Reset automatisch weiter."
+  "stream.phase.waitingQuotaResetAction": "⏳ {model} hat das Nutzungslimit des Anbieters erreicht — das Kontingentfenster wird um {until} zurückgesetzt (bisher {elapsed} s). Zum schnelleren Fortsetzen Guthaben aufladen oder Tarif upgraden; die Aufgabe wartet sonst weiter und läuft beim Reset automatisch weiter.",
+  "settings.oauthAntigravityAccountDesc": "Verbindet die auf diesem Host angemeldete Google Antigravity CLI. Anmeldedaten verwalten Google und die CLI; Tofu speichert nur die verifizierte lokale Kontobindung.",
+  "settings.oauthAntigravityAccountReady": "Lokales Google-Konto · verifiziert · {count} Modelle verfügbar",
+  "settings.oauthAntigravityAccountUnconnected": "Kein Google-Konto verbunden",
+  "settings.oauthAntigravityConnect": "Google-Konto verbinden",
+  "settings.oauthAntigravityDisconnect": "Verbindung trennen",
+  "settings.oauthAntigravityDisconnecting": "Verbindung wird getrennt…",
+  "settings.oauthAntigravityPromptAccountHint": "Kontobindung und Kontingentdetails werden unter Abo-Anmeldung → Antigravity verwaltet; diese Karte sendet nur einen Prompt.",
+  "settings.oauthAntigravityQuotaCliOnly": "Kontingent: Antigravity zeigt es nur im /usage-Panel der offiziellen CLI; Tofu liest und schätzt es nicht.",
+  "settings.subscriptionAccountMethodCli": "Lokale CLI",
+  "settings.oauthQuotaReasonCliUsageOnly": "Antigravity zeigt das Kontingent nur im /usage-Panel der offiziellen CLI"
 }

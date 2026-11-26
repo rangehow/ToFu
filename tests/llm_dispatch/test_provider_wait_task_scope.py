@@ -326,8 +326,8 @@ def test_execute_invocation_binds_the_task_scope(monkeypatch):
 
 
 def test_stream_cooling_slot_publishes_the_provider_hold(live_task, monkeypatch):
-    """The real dispatcher's provider_hold read feeds the stream cooldown wait:
-    a slot parked by another request's quota window is our wait too."""
+    """A slot parked by another request's quota window is our wait too:
+    the stream cooldown path publishes the provider's own reset."""
     from lib.llm_dispatch import _api_stream
     from lib.tasks_pkg.provider_wait import live_provider_wait
     from lib.tasks_pkg.task_scope import task_scope

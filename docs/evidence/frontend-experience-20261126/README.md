@@ -88,10 +88,10 @@ the only reason was a transient toast that had disappeared.
 After (`load-recovery-after.json`):
 
 ```json
-{"clickToFirstNoticeMs": 50.7, "clickToVisibleReasonMs": 50.8,
+{"clickToFirstNoticeMs": 47.1, "clickToVisibleReasonMs": 47.1,
  "visibleReason": "无法打开此会话：Synthetic storage outage — 正在自动重试。",
- "syncRequestsBeforeRecovery": 3, "onlineToRenderedMs": 146.7,
- "wallSecondsAfterUnblock": 0.416, "pageErrors": []}
+ "syncRequestsBeforeRecovery": 3, "onlineToRenderedMs": 72.3,
+ "wallSecondsAfterUnblock": 0.337, "pageErrors": []}
 ```
 
 The fix is in `frontend/src/core/conversation-sync.ts:840`
@@ -107,7 +107,7 @@ The banner carries the server's own reason through
 
 - A silently dead converse stream is not declared degraded until the
   contract's 37.5 s heartbeat grace (`contracts/conversation_sync_v3.yaml:28`);
-  a clean close or browser `online` recovers in 50–147 ms, a silent stall
+  a clean close or browser `online` recovers in 47–72 ms, a silent stall
   does not. The user can read stale content as live for that window.
 - Cold conversation open is still 229 ms p50 / 260 ms p95 to paint; the
   authoritative snapshot is 46–128 ms and the rest is client ingestion/commit.

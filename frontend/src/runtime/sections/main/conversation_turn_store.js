@@ -1443,7 +1443,7 @@ const _conversationSurfaceController = createConversationSurfaceController({
         // Keep the banner on one readable line: the typed envelope lives in
         // the toast/log, the first line carries the human reason.
         return t('sync.transportLoadFailed', {
-          reason: String(failure).split('\n')[0].slice(0, 300),
+          reason: String(failure).split('\n')[0],
         });
       }
     }

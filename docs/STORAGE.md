@@ -39,7 +39,11 @@ is the only owner of the personal default and the effective selection (the
 installer, engine gate, storage supervisor, settings panel and CLI all call it):
 
 - `TOFU_PERSONAL_STORAGE_BACKEND=tofudb|sqlite` is an explicit owner override
-  and always wins.
+  and wins the selection. An explicit `tofudb` still cannot disable the
+  authority guard: when `data/tofudb-authority` is absent while `data/tofu.db`
+  holds data, boot refuses before `tofu-db init` and names the offline import.
+  Import first, then select the native backend; changing only the backend key
+  never starts an empty native store.
 - With no override, an installation whose `data/tofudb-authority` already holds
   content selects `tofudb`; an installation with no authority data (a fresh
   install) also selects `tofudb`.

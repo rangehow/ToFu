@@ -310,6 +310,14 @@ lands, the line is mandatory.
 
 Failure: `cp -p "$BK/env.before" .env`, stay on SQLite.
 
+**Startup guard.** A completed import, not the key edit, is what makes the
+native authority servable. If `data/tofudb-authority` is absent or still empty
+while `data/tofu.db` holds bytes, `lib/storage_authority_sql/native_launch.py`
+refuses before `tofu-db init`/`serve` and reports `existing SQLite authority …
+Import it first`. The same guard covers an interrupted step 4 (init done,
+import failed) and a bare `.env` edit. Do not delete or move `data/tofu.db` to
+silence it.
+
 ---
 
 ## 7. Restart on the native authority
@@ -331,6 +339,10 @@ Success:
 
 Failure `UncertifiedEngineRefusedError`: the record does not cover the
 restarted commit/contract; **do not** override. Go to step 9.
+
+Failure `StorageError database_unavailable` naming an existing SQLite
+authority: the import did not complete, or the target is still init-only.
+Return to step 4; never delete either authority to get past the refusal.
 
 ---
 

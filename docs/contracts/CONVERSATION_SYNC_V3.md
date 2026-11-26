@@ -253,6 +253,15 @@ sidebar label; connecting, recovering, idle and missing health display neutral
 “Syncing status” until canonical replay establishes current state. Unknown
 transport health neither completes nor cancels a task.
 
+An explicit hydration that requested no live stream (`hydrate(false)`, a cold
+conversation open) still owns its read. A failed snapshot schedules its bounded
+retry without opening the stream the caller did not request, and every retry
+publishes `recovering` with retry evidence instead of returning to
+`connecting`; the Surface therefore shows the recovery notice and the server's
+recorded reason rather than an empty pane that looks like a slow load. A
+successful snapshot clears that failure. The cold-open probe and its before /
+after numbers live in `docs/evidence/frontend-experience-20261126/`.
+
 Verify `test_conversation_sync_diagnostic_payload.py`,
 `test_conversation_stream_heartbeat.py`, `conversation-sync.test.ts`, and
 `conversation-activity.test.ts`, alongside Inspector wire/detail and stream

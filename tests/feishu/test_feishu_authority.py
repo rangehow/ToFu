@@ -48,7 +48,6 @@ def bridge(monkeypatch, tmp_path):
     monkeypatch.setenv('FEISHU_USER_OWNER_MAP', json.dumps({OWNER: 7}))
     monkeypatch.delenv('FEISHU_DEFAULT_OWNER_USER_ID', raising=False)
     monkeypatch.setattr(feishu_state, 'ALLOWED_USERS', {GUEST})
-    monkeypatch.setattr(feishu_state, 'DEFAULT_PROJECT_PATH', str(tmp_path / 'unregistered-default'))
     monkeypatch.setattr(conversation, 'feishu_user_sessions', FeishuUserSessionStore(capacity=16))
     folders = tmp_path / 'folders.json'
     monkeypatch.setattr('lib.conversations.folders.folder_store_path', lambda: str(folders))
@@ -146,6 +145,16 @@ def test_project_selection_is_limited_to_registered_projects(bridge, tmp_path):
         assert conversation.get_project(OWNER) != requested
     assert '✅' in commands.dispatch_command(owner, '/project proj')
     assert conversation.get_project(OWNER) == str(bridge.project)
+
+
+def test_status_and_tool_mode_start_without_a_project(bridge):
+    """No configured default: the owner selects a registered project explicitly."""
+    owner = _owner()
+    assert conversation.get_project(OWNER) == ''
+    assert '未选择' in commands.dispatch_command(owner, '/status')
+    commands.dispatch_command(owner, '/tool')
+    pipeline.run_task_pipeline(owner, 'run the tests', source_message_id='m-no-project')
+    assert 'projectPath' not in bridge.runs[-1]['config']
 
 
 def test_file_commands_require_a_registered_project(bridge):

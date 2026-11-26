@@ -85,6 +85,11 @@ def send_refusal(code: Any, detail: Any = '') -> tuple[str, str] | None:
 
 
 def message_text(items: Any) -> str:
+    """Readable text of message items; type 2 stays ``[image]`` for a quoted copy.
+
+    A message's own IMAGE and FILE items are downloadable media instead
+    (``files.normalize_media``), so the transport leaves them out of its text.
+    """
     pieces = []
     for item in items or []:
         if not isinstance(item, Mapping):
@@ -100,6 +105,8 @@ def message_text(items: Any) -> str:
             pieces.append(f'[file: {(item.get("file_item") or {}).get("file_name") or "attachment"}]')
         elif kind == 5:
             pieces.append('[video]')
+        elif kind is not None:
+            pieces.append(f'[message type {kind}]')
     return ' '.join(piece for piece in pieces if piece)
 
 

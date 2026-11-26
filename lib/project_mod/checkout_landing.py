@@ -464,6 +464,18 @@ def _classify(top: Path, step: _Step, current: _Entry | None, file_mode: bool) -
             step.action, step.executable = 'write', step.new.mode == '100755'
             step.data = _smudged(top, step.path, step.new)
         return ''
+    from lib.project_mod.generated_integration import vite_graph_path
+    if vite_graph_path(step.path):
+        # The landed graph was rebuilt from merged sources (the conflict-only
+        # ``vite`` family) or committed as a portable build. The checkout's
+        # local graph is reconstructible; replacing it is what
+        # ``frontend_refresh`` does after a landing. Never text-merge it.
+        step.action = 'delete' if step.new is None else 'write'
+        step.data = b'' if step.new is None else _smudged(top, step.path, step.new)
+        step.executable = step.new is not None and step.new.mode == '100755'
+        step.carried = False
+        step.disposed = 'regenerated: Vite serving graph'
+        return ''
     regular = ('100644', '100755')
     if (step.old and step.new and current and step.old.mode in regular
             and step.new.mode in regular and current.mode in regular):

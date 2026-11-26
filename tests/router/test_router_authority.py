@@ -130,6 +130,7 @@ def test_verified_forward_is_human_authority_and_keeps_its_provenance(forwarded)
 
 REFUSALS = {
     'edited-text': 'differs from its human source',
+    'excerpt-not-verbatim': 'excerpt differs from its human source',
     'missing-source': 'does not exist',
     'non-router-source': 'does not come from the owner',
     'synthetic-source': 'Synthetic authorization origin denied',
@@ -149,6 +150,10 @@ def test_every_other_forwarded_origin_is_refused(forwarded, case):
     user, text, conversation = owner, TEXT, None
     if case == 'edited-text':
         text = TEXT.strip()
+    elif case == 'excerpt-not-verbatim':
+        import hashlib
+        text = '请修复 parser。'
+        origin['forwardedFrom']['excerpt'] = hashlib.sha256(text.encode()).hexdigest()
     elif case == 'missing-source':
         origin['forwardedFrom']['turnId'] = 'turn-that-does-not-exist'
     elif case == 'non-router-source':
@@ -175,6 +180,19 @@ def test_every_other_forwarded_origin_is_refused(forwarded, case):
     turn = forward('forward-' + case, text=text, origin=origin, conversation=conversation)
     with pytest.raises(ValueError, match=REFUSALS[case]):
         require_human_turn(turn, user_id=user)
+
+
+def test_a_forwarded_owner_excerpt_is_admitted_only_for_that_verbatim_part(forwarded):
+    import hashlib
+    from lib.turn_initiation import require_human_turn
+    owner, router, source, _target, forward = forwarded
+    part = '请修复 parser 的空指针问题，并补充回归测试。'
+    assert part in TEXT and part != TEXT
+    origin = {'initiator': 'human', 'forwardedFrom': {
+        'conversationId': router['conversationId'], 'turnId': source['turnId'],
+        'excerpt': hashlib.sha256(part.encode()).hexdigest()}}
+    turn = forward('forward-excerpt', text=part, origin=origin)
+    require_human_turn(turn, user_id=owner)
 
 
 def test_dispatch_authority_admits_only_the_verified_forward(forwarded):

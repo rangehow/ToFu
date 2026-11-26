@@ -47,7 +47,10 @@ Run the smallest focused frontend test, then `npm run check:frontend`. Add
 `make test-frontend`, `make test-visual`, or `make test-e2e` only when the
 change crosses serving, layout, or a user-critical browser journey.
 
-The served graph `static/vite/` is built locally and never committed. Boot
+The served graph `static/vite/` is build output. A published checkout may
+carry a verified graph so release installs need no Node, but a task checkout
+never delivers its own build: task capture keeps the parent's graph and the
+landing rebuilds it from merged sources. Boot
 checks only its integrity (`lib/vite_assets.validate_published_vite_artifact`);
 `serverctl start`/`restart` and the in-app restart first run
 `serverctl.prepare_source_frontend_artifact`, which in a source checkout

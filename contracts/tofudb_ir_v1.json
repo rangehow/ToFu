@@ -3223,6 +3223,7 @@
       "ownerKey": "user_id",
       "physicalFamily": "entity+blob",
       "physicalNamespace": "conversation_turns",
+      "maximumPresentationIdCharacters": 512,
       "humanGuidanceAnswer": {
         "operation": "turn.projection.update",
         "payloadField": "human_guidance_answer",

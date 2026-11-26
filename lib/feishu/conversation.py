@@ -9,7 +9,6 @@ carries its sender identity, and only the owner's own input is human.
 
 from __future__ import annotations
 
-from lib.feishu import _state as feishu_state
 from lib.feishu.user_state import feishu_user_sessions
 from lib.log import get_logger
 
@@ -183,10 +182,10 @@ def set_mode(user_id: str, mode: str) -> None:
 
 
 def get_project(user_id: str) -> str:
-    # Runtime config can replace the default without restarting the bot; read
-    # the scalar from its owner rather than retaining an import-time copy.
-    return feishu_user_sessions.project(
-        user_id, feishu_state.DEFAULT_PROJECT_PATH)
+    # No configured default: the bridge belongs to the owner, not to a
+    # project. `/project` selects one of the owner's registered projects and
+    # the empty result means no project tools until that selection.
+    return feishu_user_sessions.project(user_id, '')
 
 
 def set_project(user_id: str, path: str) -> None:

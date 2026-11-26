@@ -22,11 +22,6 @@
       "owner": "",
       "status": "legacy"
     },
-    "BING_DEFAULT_MARKET": {
-      "description": "",
-      "owner": "",
-      "status": "legacy"
-    },
     "CACHE_ACCEPT_MIN_SAMPLES": {
       "description": "",
       "owner": "",
@@ -4568,7 +4563,7 @@
       "description": "External tooling location, not a tuning knob: the eval-matrix tools directory (watch_relay_auth.py, adopt_relay_auth.py) the relay-auth adoption spec exercises; it defaults to the lane's tools directory, and pointing it at another copy (e.g. the pre-fix tools) replays the spec against them. Test-only; the server never reads it."
     }
   },
-  "legacy_count": 579,
+  "legacy_count": 578,
   "taskConfig": {
     "compaction.summaryBudgetSeconds": {
       "description": "Legacy values are ignored, including zero and positive values. Summary completion has no wall-clock deadline; cancellation and provider transport failures still apply. Elapsed duration is telemetry, never permission to adopt incomplete output or discard its source.",

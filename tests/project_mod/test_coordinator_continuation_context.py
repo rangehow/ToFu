@@ -396,6 +396,16 @@ def test_a_failed_turn_with_nothing_actionable_still_retries(wake_inputs):
     assert r.wake() == [] and r.scheduled, 'a failed Coordinator turn backs off and retries'
 
 
+def test_forwarded_excerpts_of_one_source_message_are_distinct_request_identities():
+    from lib.conversations.coordinator_continuation import _source_identity
+
+    first = {'conversationId': 'router', 'turnId': 'human-turn', 'excerpt': 'a' * 64}
+    second = {'conversationId': 'router', 'turnId': 'human-turn', 'excerpt': 'b' * 64}
+    assert _source_identity(first) != _source_identity(second)
+    assert _source_identity({'conversationId': 'router', 'turnId': 'human-turn'}) == (
+        'router', 'human-turn', None, None)
+
+
 def test_temporal_overlap_alone_is_not_routed_provenance():
     from lib.conversations.coordinator_continuation import _routed_keys
 

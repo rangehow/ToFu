@@ -117,6 +117,8 @@ def render_execution(tables, worker, inputs) -> list[str]:
         f'pub const TURN_ACTIVITY_INDEX_NAMESPACE: &str = "{turns["activityIndexNamespace"]}";',
         "pub const MAX_ACTIVITY_TURN_ROWS_PER_QUERY: usize = "
         f"{turns['maximumActivityTurnRowsPerQuery']};",
+        "pub const MAX_TURN_PRESENTATION_ID_CHARACTERS: usize = "
+        f'{turns["maximumPresentationIdCharacters"]};',
         f'pub const TURN_LANE_HEAD_NAMESPACE: &str = "{turns["laneHeadNamespace"]}";',
         "pub const TURN_LANE_LIVE_ATTEMPT_NAMESPACE: &str = "
         f'"{turns["laneLiveAttemptNamespace"]}";',

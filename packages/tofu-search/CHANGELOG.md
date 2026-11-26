@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The native extension is admitted only on CPython 3.12.13-3.12.x, the
+  interpreter whose patched `html.parser`/`urllib.parse` behavior the Rust
+  kernels reproduce. On other interpreters the Python implementation runs
+  even if the abi3 wheel is installed. The corpus golden recorder now binds
+  the Python oracle before recording, so a native defect cannot become the
+  fixture.
 - A whole engine SERP is rejected as unrelated when the query names a
   distinctive identifier and no result title/snippet contains any of them.
   Bing answers automation/no-match requests with a locale-dependent regional

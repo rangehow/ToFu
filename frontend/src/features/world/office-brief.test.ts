@@ -87,7 +87,7 @@ const section = (name: string) => brief().querySelector<HTMLElement>(`[data-sect
 
 it('projects reports, completed tasks and files from the deliverables page, by day, newest first', () => {
   const journal = projectJournal({ status: 'ok', items: page.items, taskTitles: new Map([[TASK, '一次 Hope 登录']]),
-    nextCursor: page.nextCursor, loadingMore: false });
+    nextCursor: page.nextCursor, loadingMore: false, error: '' });
   expect(journal.days.map(day => day.entries.map(entry => entry.item.id))).toEqual([[`report:r1`, `completion:${TASK}`], ['report:r0']]);
   const completion = journal.days[0].entries[1];
   // A completion reads as its board task (as the board displays it) with its final note.

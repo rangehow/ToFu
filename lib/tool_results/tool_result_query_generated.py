@@ -102,7 +102,10 @@ CONTRACT = {'version': 1,
                           'explicitly refuses without self-loop continuation'},
  'lifecycle': {'ttlDefaultHours': 24,
                'ttlMaxDays': 7,
-               'quotaPolicy': 'reject; bounded expired cleanup',
+               'quotaPolicy': 'reclaim to admit: drain rows past their TTL, then evict the '
+                              'earliest-expiring retained rows of the scope that is over '
+                              'budget; only one artifact larger than the whole byte budget is '
+                              'refused',
                'missing': 'unavailable; never reexecute',
                'ownerCheck': 'every referenced child access'},
  'failures': {'invalid_cursor': {'storageCode': 'tool_result_invalid_cursor',

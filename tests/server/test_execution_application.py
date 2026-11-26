@@ -9,7 +9,7 @@ import pytest
 
 from serverctl_pkg.execution_service import ExecutionService
 from serverctl_pkg.native_storage_service import NativeStorageService
-from serverctl_pkg.restart_budget import NATIVE_SERVICE_PREPARATION_SECONDS
+from serverctl_pkg.restart_budget import NATIVE_SERVICE_PREPARATION_SECONDS, NATIVE_SERVICE_STOP_SECONDS
 
 pytestmark = pytest.mark.api
 ROOT = Path(__file__).resolve().parents[2]
@@ -52,7 +52,18 @@ def test_real_application_boot_and_shutdown_preserve_resident_storage(tmp_path):
                  'interrupt', 'absent-task', user_id=1)
         assert not (tmp_path / 'data/server.lock').exists()
         storage_pid = storage.record()['pid']
-        execution.stop()
+        from serverctl_pkg.resident_service import ServiceOwnerDraining
+        deadline = time.monotonic() + NATIVE_SERVICE_STOP_SECONDS
+        while True:
+            try:
+                execution.stop()
+                break
+            except ServiceOwnerDraining:
+                # A host's command line vanishes before its lease descriptor
+                # closes; the manager's documented policy is a typed retry.
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
         assert not execution.state_path.exists()
         assert storage.record()['pid'] == storage_pid
         assert storage.host_matches(storage.record())

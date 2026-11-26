@@ -194,7 +194,7 @@ async def _run_application(args, record, stopped, shutdown_requested, applicatio
         if not process_matches(args.manager_pid, args.manager_start):
             request_stop()
         if stopped.is_set():
-            return
+            return None
         # Imports and app construction may touch the source filesystem. Keep
         # owner-exit notification live; asyncio.run joins this construction.
         try:
@@ -212,6 +212,7 @@ async def _run_application(args, record, stopped, shutdown_requested, applicatio
         write_record(Path(args.state_file), record)
         gate = _claim_gate(args, app, record, request_stop, loop)
         await run_execution_lifespan(app, stopped, ready, before_shutdown=close_controls)
+        return app
     finally:
         loop.remove_reader(owner_fd)
         if gate is not None and not shard:
@@ -258,6 +259,53 @@ class SignalStop:
         os.close(self._read)
 
 
+def _end_host(application, state_path, record, *, exit_fn=None):
+    """Publish this host's terminal record, then end it without interpreter joins.
+
+    Interpreter finalization joins every non-daemon thread, including demand
+    executor carriers whose request was cancelled and whose owner already
+    stopped. A host whose record says ``stopped`` then keeps its pid, lease and
+    exit evidence alive behind that join: on 2026-11-26 a stopped shard stayed
+    alive for nine hours, so recovery could never prove its exit and the job it
+    had entered retried forever. The API host already ends this way
+    (``exit_after_completed_lifespan``); the headless host now uses the same
+    owner after publishing the record its manager joins.
+    """
+    from lib.server.server_shutdown import exit_after_completed_lifespan
+    lifecycle = getattr(application, 'extensions', {}).get('tofu_lifecycle') or {}
+    # A composition without the shared lifecycle (a controlled test host) has
+    # no owner list and reports no shutdown error; only a lifecycle that
+    # exists and did not reach `stopped` is an unclean close.
+    status = lifecycle.get('status')
+    if application is not None and (
+            lifecycle.get('shutdown_errors')
+            or (status is not None and status != 'stopped')):
+        record['state'] = 'failed'
+        record['error'] = 'shutdown did not stop every owner cleanly'
+        write_record(Path(state_path), record)
+        _force_exit(1, exit_fn)
+        return
+    record['state'], record['error'] = 'stopped', ''
+    write_record(Path(state_path), record)
+    if application is not None and exit_after_completed_lifespan(
+            application, exit_fn=exit_fn):
+        return  # The injected exit returned; the real owner exits in-process.
+    _force_exit(0, exit_fn)
+
+
+def _force_exit(status, exit_fn=None):
+    """Flush the inherited console and end a host whose record is authoritative."""
+    if exit_fn is None:
+        import sys
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+        exit_fn = os._exit
+    exit_fn(status)
+
+
 def serve(args, *, application_factory=create_application):
     args.report_fd = getattr(args, 'report_fd', None)
     if getattr(args, 'launch_environment', None) is None:
@@ -282,7 +330,8 @@ def serve(args, *, application_factory=create_application):
         with loop_lock:
             event_loop = asyncio.get_running_loop()
         try:
-            await _run_application(args, record, stopped, shutdown_requested, application_factory)
+            return await _run_application(args, record, stopped, shutdown_requested,
+                                          application_factory)
         finally:
             with loop_lock:
                 event_loop = None
@@ -291,6 +340,7 @@ def serve(args, *, application_factory=create_application):
     previous = {sig: signal.signal(sig, signal_stop.handler)
                 for sig in (signal.SIGTERM, signal.SIGINT)}
     record = {}
+    failed = False
     try:
         os.fstat(args.lease_fd)
         record_format = RECORD_FORMAT
@@ -303,15 +353,15 @@ def serve(args, *, application_factory=create_application):
             return 1
         if not manager_control_matches(record, args.manager_fd, write=False):
             raise RuntimeError('Execution manager control identity does not match its record')
-        asyncio.run(run())
+        application = asyncio.run(run())
         # The drain finished: a deliberate stop, never a crash the next boot
         # must count toward the restart-storm guard.
         from lib.shutdown_marker import mark_drained
         mark_drained()
-        record['state'], record['error'] = 'stopped', ''
-        write_record(Path(args.state_file), record)
+        _end_host(application, args.state_file, record)
         return 0
     except BaseException as error:
+        failed = True
         if record:
             record['state'] = 'failed'
             record['error'] = f'{type(error).__name__}: {str(error)[:300]}'
@@ -326,6 +376,10 @@ def serve(args, *, application_factory=create_application):
         os.close(args.manager_fd)
         if args.report_fd is not None:
             os.close(args.report_fd)
+        if failed:
+            # The failed record is authoritative; do not let interpreter
+            # finalization keep a dead host's pid and lease alive.
+            _force_exit(1)
 
 
 def main(*, application_factory=create_application):

@@ -151,13 +151,52 @@ For this measurement only, the nine values were truncated by one character
 on the scratch copy and the originals were saved in `normalized_ids.json`.
 Counts and integrity were unchanged; all 1,625 Turns then pass
 `_turn_document`. This is a rehearsal deviation, not a cutover procedure:
-production was not modified. The live cutover remains blocked on the 512
-contract fix or a source repair.
+production was not modified.
+
+After the measured run started, main commit `f980c674` ("share the live
+presentation-id bound with offline restore") widened the contract bound to
+512 in `contracts/tofudb_ir_v1.json`, consumed by live creation, the SQL
+write path, the importer and the native restore. The untouched production
+shape now passes that contract. This measurement used the pre-fix engine
+copy (128-character restore bound), so the scratch target retains the nine
+one-character truncations; the production source was never modified and the
+full import was not re-run with the fixed engine.
 
 ## 5. Import measurement
 
-PENDING — the measured import, target size, native `verify`, and `--rollback`
-results are appended when the scratch run completes.
+### Attempt 1 (2026-11-26 18:16–23:00 +08:00)
+
+| Item | Value |
+|---|---:|
+| wall clock (`/usr/bin/time -v`) | 4:43:32 (17,014.6 s) |
+| user / system CPU | 8,184.19 s / 616.58 s (51%) |
+| maximum RSS | 3,877,276 KiB |
+| target bytes | 16,987,593,619 (16 GiB) |
+| conversations | 352 complete |
+| attempts | 1,423 complete |
+| attempt events | 1,095,837 complete |
+| Turns | 1,625 complete |
+| storage events (checkpoint) | 1,839,840 of 1,839,847, incomplete |
+
+Attempt 1 failed after the storage-event row import with
+`MigrationImportError: storage_events catalog cursor did not advance`. The
+checkpoint publishes every 16 rows, so its 1,839,840 was seven rows stale:
+a native catalog walk of the target returned 14,374 pages / 1,839,847
+identities, final page 103 rows, final cursor `null`. The defect was a label
+typo: the importer checked `cursor_label='storage_events:'` while the native
+scan returns `storage-events:`
+(`packages/tofu-db/src/indexed_stream/migration.rs:234`). Fixed in commit
+`4639844c`; `tests/tofudb/test_tofudb_migration_import.py`'s fake scan now
+returns the native prefix, so the existing round-trip/resume test catches the
+regression.
+
+### Resume
+
+A resumed run uses the same checkpoint and target (the checkpoint plan digest
+`bb39eced…` still matches; the source binding is unchanged). It re-imports
+the seven stale rows, runs the catalog scan with the corrected label, then
+imports the remaining domains. Final wall clock, target size, native
+`verify`, and `--rollback` results are appended when it completes.
 
 ## 6. Maintenance-window estimate
 

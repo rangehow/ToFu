@@ -167,6 +167,9 @@ class _FakeSlot:
     def record_success(self, latency, **kw):
         pass
 
+    def subscription_attribution(self):
+        return {}
+
 
 class _RoutingDispatcher:
     """Pick honoring the exclusion kwargs the dispatch loops pass."""

@@ -41,7 +41,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 
 def _base_task(cfg=None):
-    return {'id': 't-rescue01', 'convId': 'conv-rescue',
+    return {'id': 't-rescue01', 'convId': 'conv-rescue', '_userId': 1,
+            '_coordinatorConversationPath': '',
             'config': cfg if cfg is not None else {},
             'content': '', 'thinking': '',
             'content_lock': threading.Lock(),

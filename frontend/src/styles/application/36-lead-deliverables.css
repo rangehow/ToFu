@@ -135,8 +135,83 @@
 .coordinator-task-deliverables .lead-deliverable__source { inset-block-start: 50%; width: 20px; height: 20px; transform: translateY(-50%); }
 .coordinator-task-deliverables__status { padding: var(--control-edge-inset) var(--space-1); }
 
-/* ── The report reader the opener shows ── */
-.lead-deliverable-dialog .ui-dialog__body { max-height: 70vh; overflow-y: auto; }
-.lead-deliverable-report .ptool-coord-card { margin: 0; }
-.lead-deliverable-report__files { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-block-start: var(--space-3); }
-.lead-deliverable-report__label { margin: 0 0 var(--space-2); color: var(--text-tertiary); font-size: var(--font-size-xs); }
+/* ── The report reader ──
+ * Keep the conversation's native report card, but let the dialog heading name
+ * the document once. Its disclosure and publication field read as a receipt. */
+.lead-deliverable-report .ptool-coord-card { margin: 0; overflow: visible; }
+.lead-deliverable-report .ptool-result-header {
+  min-height: var(--control-h-md);
+  padding: var(--space-1) var(--space-3);
+  border: var(--control-edge-inset) solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+}
+.lead-deliverable-report .ptool-result-header:hover { background: var(--bg-hover); }
+.lead-deliverable-report .ptool-result-header:focus-visible { outline: calc(2 * var(--control-edge-inset)) solid var(--accent); }
+.lead-deliverable-report :is(.ptool-icon:empty, .ptool-coord-sep, .ptool-coord-summary) { display: none; }
+.lead-deliverable-report .ptool-coord-header {
+  flex-wrap: wrap;
+  overflow: visible;
+  white-space: normal;
+  font-size: var(--font-size-md);
+  line-height: var(--leading-title);
+}
+.lead-deliverable-report .ptool-coord-title { color: var(--text-secondary); flex-shrink: 1; }
+.lead-deliverable-report .ptool-coord-chip { flex-shrink: 1; white-space: normal; font-size: var(--font-size-sm); }
+.lead-deliverable-report .ptool-result-header .ptool-coord-header::after { flex-shrink: 0; margin-inline-start: auto; }
+.lead-deliverable-report .ptool-coord-body {
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  border: 0;
+  gap: var(--space-3);
+}
+.lead-deliverable-report .ptool-coord-field {
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  font-size: var(--font-size-sm);
+  line-height: var(--leading-title);
+  color: var(--text-secondary);
+}
+.lead-deliverable-report .ptool-coord-label { min-width: 0; color: inherit; font-weight: var(--weight-medium); }
+.lead-deliverable-report__label { margin: 0 0 var(--space-2); color: var(--text-secondary); font-size: var(--font-size-sm); }
+
+/* Reset the compact tool-evidence type only in this reading context. Shared
+ * Markdown still owns rich blocks, code, and horizontally scrollable tables. */
+.lead-deliverable-dialog .lead-deliverable-report .md-content {
+  font-family: var(--font-ui);
+  font-size: var(--conversation-font-size-body);
+  font-weight: var(--weight-regular);
+  line-height: var(--conversation-leading-prose);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+.lead-deliverable-dialog .lead-deliverable-report .md-content :is(p, li, blockquote) { font-size: inherit; line-height: inherit; }
+.lead-deliverable-dialog .lead-deliverable-report .md-content p { margin-block: 0 var(--space-3); }
+.lead-deliverable-dialog .lead-deliverable-report .md-content :is(ol, ul) { margin: var(--space-2) 0 var(--space-3); padding-inline-start: var(--space-6); }
+.lead-deliverable-dialog .lead-deliverable-report .md-content li { margin-block-end: var(--space-1); }
+.lead-deliverable-dialog .lead-deliverable-report .md-content li::marker { color: var(--text-secondary); }
+.lead-deliverable-dialog .lead-deliverable-report .md-content strong { font-weight: var(--weight-bold); }
+.lead-deliverable-dialog .lead-deliverable-report .md-content :is(h1, h2, h3, h4, h5, h6) {
+  margin: var(--space-4) 0 var(--space-2);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+}
+.lead-deliverable-dialog .lead-deliverable-report .md-content h1 { font-size: var(--font-size-2xl); }
+.lead-deliverable-dialog .lead-deliverable-report .md-content :is(h2, h3) { font-size: var(--font-size-xl); }
+.lead-deliverable-dialog .lead-deliverable-report .md-content :is(h4, h5, h6) { font-size: inherit; }
+.lead-deliverable-dialog .lead-deliverable-report .md-content > :first-child { margin-block-start: 0; }
+.lead-deliverable-dialog .lead-deliverable-report .md-content > :last-child { margin-block-end: 0; }
+.lead-deliverable-dialog .lead-deliverable-report .md-content :is(table, th, td) { font-size: var(--conversation-font-size-table); }
+.lead-deliverable-dialog .lead-deliverable-report .md-content a { color: var(--accent-hover); text-decoration: underline; border-block-end: none; }
+
+.lead-deliverable-report__files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-3) 0 0;
+  padding: 0;
+  list-style: none;
+}
+.lead-deliverable-report__files > li { min-width: 0; max-width: 100%; }

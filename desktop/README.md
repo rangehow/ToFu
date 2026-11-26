@@ -79,7 +79,7 @@ window at the monitor's device scale instead of bitmap-stretching a DPI-unaware
 process at 125%/150%/200%. Tk 8.6 freezes `tk scaling` when its interpreter
 starts, so `_tk_theme.apply_dpi_scale()` re-anchors it from `GetDpiForWindow`
 before any widget is built; the result is recorded in `desktop.log` as
-`dpi: awareness=per-monitor-v2 monitor_dpi=… tk_dpi=… scale=…`. The launcher
+`dpi: awareness=per-monitor-v2 monitor_dpi=… tk_dpi_before=… tk_dpi=… scale=…`. The launcher
 opens the system browser for the web UI, so the page's CSS pixels/DPR are the
 browser's responsibility (no WebView device-scale setting exists here). Tk 8.6
 has no live `WM_DPICHANGED` relayout: a window dragged between monitors with

@@ -238,23 +238,27 @@ class ProcessDpiAwarenessLabelTest(unittest.TestCase):
 
 
 class _Tk:
-    def __init__(self):
+    def __init__(self, root=None):
         self.calls = []
+        self.root = root
 
     def call(self, *args):
         self.calls.append(args)
+        if self.root is not None and args[:2] == ('tk', 'scaling'):
+            self.root.fpixels = args[2] * 72
 
 
 class _ScaleRoot:
-    def __init__(self, dpi):
+    def __init__(self, dpi, initial_fpixels=96):
         self.dpi = dpi
-        self.tk = _Tk()
+        self.fpixels = initial_fpixels
+        self.tk = _Tk(self)
 
     def winfo_id(self):
         return 1234
 
     def winfo_fpixels(self, _unit):
-        return self.dpi
+        return self.fpixels
 
 
 class ApplyDpiScaleTest(unittest.TestCase):
@@ -282,8 +286,8 @@ class ApplyDpiScaleTest(unittest.TestCase):
         self.assertEqual(root.tk.calls, [('tk', 'scaling', 2.0)])
         self.assertAlmostEqual(scale, 1.5, places=3)
         self.assertTrue(any(
-            'awareness=per-monitor-v2 monitor_dpi=144 tk_dpi=144 scale=1.50'
-            in line for line in logs), logs)
+            'awareness=per-monitor-v2 monitor_dpi=144 tk_dpi_before=96 '
+            'tk_dpi=144 scale=1.50' in line for line in logs), logs)
 
     def test_200_percent(self):
         root, scale, _ = self._run(192)

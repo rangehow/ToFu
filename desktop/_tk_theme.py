@@ -1025,6 +1025,11 @@ def apply_dpi_scale(root, log=lambda msg: None) -> float:
     """
     if not sys.platform.startswith('win'):
         return ui_scale(root)
+    before = 0
+    try:
+        before = round(float(root.winfo_fpixels('1i')))
+    except Exception:
+        pass
     dpi = _win_dpi_for_window(root)
     if dpi > 0:
         try:
@@ -1032,9 +1037,10 @@ def apply_dpi_scale(root, log=lambda msg: None) -> float:
         except Exception as e:
             log('Could not set tk scaling from %d dpi: %s' % (dpi, e))
     try:
-        log('dpi: awareness=%s monitor_dpi=%d tk_dpi=%d scale=%.2f' % (
-            process_dpi_awareness(), dpi,
-            round(float(root.winfo_fpixels('1i'))), ui_scale(root)))
+        log('dpi: awareness=%s monitor_dpi=%d tk_dpi_before=%d tk_dpi=%d '
+            'scale=%.2f' % (
+                process_dpi_awareness(), dpi, before,
+                round(float(root.winfo_fpixels('1i'))), ui_scale(root)))
     except Exception as e:
         log('dpi: could not read window scale: %s' % e)
     return ui_scale(root)

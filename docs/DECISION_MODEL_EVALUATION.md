@@ -117,7 +117,7 @@ A routing model chooses which model or path should handle a request. RouteLLM tr
 | JSON-schema structured output | `response_format` is forwarded to the provider; Responses maps it to `text.format`; Anthropic-shaped routes accept only `json_schema` (mapped to `output_config.format`) and refuse `json_object` or extra fields; no internal caller sets it and no post-validation | `lib/llm/body/_build.py:178-180`; `lib/llm/responses_outbound/_to_responses.py:214-233`; `lib/llm/anthropic_outbound/_to_anthropic.py:546-557`; `lib/compat/openai.py:67-68` | Partially: protocol-dependent, unverified |
 | logprobs / top_logprobs | Not exposed as a request field; only listed as a repairable parameter to strip when a provider rejects it | `lib/llm/request_repair.py:82-83` is the only `logprob` reference in `lib/` | No |
 | Remote rerank endpoint | The capability taxonomy declares `endpoint: rerank`, but there is no rerank execution service; only embeddings have one (`embedding_execution.py`) | `lib/model_info/capability_taxonomy.py:109-110`; `lib/model_routing/embedding_execution.py:1` | No |
-| Local reranker | Implemented and bound, but no production caller; model artifact not found in the checked locations | `packages/tofu-search/tofu_search/local_rerank.py:55`; `lib/search/search_bridge.py:246-260`; `rg bind_search_reranking` → definition + tests only | Only after explicit artifact install + wiring |
+| Local reranker | Implemented and bound; pinned artifact installed and run offline for the 2026-11-27 pilot; no production caller | `packages/tofu-search/tofu_search/local_rerank.py:55`; `lib/search/search_bridge.py:246-260`; pilot: `benchmarks/reranker_holdout/README.md` | Not wired; p95 152 s > 30 s and quality saturated (§5.9) |
 | Decision `/systemone` | No client, no `decision` capability kind, no execution service; the discovered offering is a non-callable draft | `lib/model_info/catalog_supply.py:40,45`; no `'decision'` in `lib/model_info/capability_taxonomy.py`; authority query below | No |
 | LLM-as-judge | Approval adjudicator is implemented and fail-closed | `lib/tasks_pkg/approval_delegate.py:6-18,226,297` | Yes, advisory only |
 
@@ -148,7 +148,7 @@ This is the strongest single piece of evidence for the “do not adapt yet” an
 | Chat models support `logprobs` | Provider-dependent, documented by some vendors | ToFu does not send or parse them | **Not a ToFu capability** |
 | Chat models support `response_format` / JSON schema | Provider-dependent | ToFu forwards it; no internal caller; no live provider test here | **Plumbed, unverified** |
 | Remote rerank endpoint | Taxonomy declares it | No executor | **Not a ToFu capability** |
-| Local Qwen3-Reranker works | Yes (pinned artifact + local worker) | Artifact not found in the checked locations; host binding has no production caller | **Implemented, not installed/wired** |
+| Local Qwen3-Reranker works | Yes (pinned artifact + local worker) | Artifact hash-verified for the 2026-11-27 pilot; host binding has no production caller; p95 152 s, quality saturated | **Implemented, not wired** |
 | LLM-as-judge approval | Yes (bounded adjudicator) | Yes, but quality/calibration unmeasured | **Advisory only** |
 
 ## 3. Ranked candidate uses in ToFu
@@ -363,9 +363,20 @@ The harness already exists in pieces:
 
 The synthetic `benchmarks/search_relevance.py` is **not** the primary harness: we ran it and it is saturated (25 cases, hit@1 = 1.0, nDCG = 1.0; Appendix B). It is a regression probe, not a discriminator. This is exactly why the pilot needs a fresh judged holdout.
 
+### 5.9 Pilot result (2026-11-27)
+
+The offline pilot is recorded in `benchmarks/reranker_holdout/README.md`; raw per-query evidence is `benchmarks/reranker_holdout/results.json`, and the frozen holdout manifest SHA-256 is `e3cdbdd50360cc66d97b8ad46e94e0609f4bbe020a4ce565afe28ec52c2081fb`. It downloaded and hash-verified the public Apache-2.0 artifact (8 files, 1,207,485,009 bytes), used 64 Chinese MIRACL dev queries with new deep-negative pools frozen before scoring, and ran BM25 versus `rerank_by_scores` through the production functions.
+
+- **Quality arm (62/64 applied):** nDCG@5 0.9914 vs 0.5279 BM25; MRR 1.0000 vs 0.5299; Hit@1 62/62 vs 23/64; FP top-3 0.710 vs 0.984; FN 0.065 vs 0.516; Brier 0.0257 and ECE 0.0384 on 1,310 pairs; paired bootstrap **+0.4620, 95% CI [0.3707, 0.5503]** (10,000 resamples, seed 20261126).
+- **Deployability:** p50 104.2 s, p95 152.3 s, peak child RSS 1.927 GB. Every call exceeded the 30 s scorer allowance, so the production path would fall back to BM25 for 64/64 queries; two calls timed out at the 180 s offline bound. The host is an AVX2-only AMD EPYC 7402 (no BF16/AVX-512) with GPUs unavailable; 48 threads still took 32.8 s for one 20-candidate pool.
+- **Why the quality number is not accepted as independent confirmation:** the model put the human positive at rank 1 in all 62 applied queries, the new pool is easier than the prior hard pool (BM25 0.528 vs 0.417), and Qwen3/MIRACL exposure is likely. The result saturates rather than reproducing the prior 0.788. The dev queries were also exposed in the earlier 393-query comparison; the prior 64-pool manifest was not retained, so exact query-level disjointness cannot be proven.
+- **Verdict: do not wire.** The predeclared p95 condition fails and the quality condition, while numerically met, is not credible as a general gain. No score cutoff, no default change, no production enablement. Rollback (if ever wired) remains removing `bind_search_reranking`; the lexical fallback is `ranking_phase.py:38-43`.
+
 ## 6. The one highest-leverage recommendation
 
-**Wire the pinned local Qwen3-Reranker-0.6B into search ranking as an explicit, caller-owned opt-in — after the §5 pilot confirms the gain on a fresh holdout — and do not add a score cutoff.**
+**Pilot outcome (2026-11-27): do not wire now.** The §5.9 run passed the ranking thresholds but failed the 30 s deployability gate and produced a saturated, likely memorized gain. The recommendation below is the design position for a future hardware/fresh-holdout retry, not an instruction to wire today.
+
+**Wire the pinned local Qwen3-Reranker-0.6B into search ranking as an explicit, caller-owned opt-in — only after a future §5-style pilot confirms both the gain and the deadline on fresh data and capable hardware — and do not add a score cutoff.**
 
 Why this one, and not the vendor endpoint:
 
@@ -377,14 +388,14 @@ Why this one, and not the vendor endpoint:
 
 **Expected gain:** the recorded judged-pool gain is large (+0.37 nDCG@5), but the free-web gain is small (+3.0% utility, 2/28 regressions) and the labels are assistant-grade. Expect a real but modest improvement in source ordering, not a transformation of answer quality.
 
-**Uncertainty (unverified):** the artifact was not found in the checked locations; the CPU cost is material; the fresh holdout may not reproduce the exposed-pool gain; the reranker cannot fix recall. If the fresh holdout fails, do not wire it, and do not substitute the vendor decision model — the correct next step would be a different candidate from §3, not a more expensive classifier.
+**Uncertainty:** the 2026-11-27 pilot installed and ran the artifact; the fresh-pool gain saturated (nDCG 0.991, MRR 1.0) and p95 was 152 s, so it did not confirm a deployable gain. The CPU cost is material and the reranker cannot fix recall. If a future fresh-query holdout fails, do not wire it, and do not substitute the vendor decision model — the correct next step would be a different candidate from §3, not a more expensive classifier.
 
 ## 7. What this evaluation did not verify
 
 - **No live `/systemone` call.** The plan reports its quota exhausted with a reset at 2026-12-24 16:00 UTC, the plan host is `token-plan.cn-beijing.maas.aliyuncs.com` rather than a `{WorkspaceId}` gateway, and `/systemone` was never probed. The endpoint's availability on our credential is **unknown**, not “working.”
 - **No live logprobs test.** ToFu does not expose the field; the claim is code-level.
 - **No live JSON-schema enforcement test.** `response_format` is forwarded, but provider enforcement and post-validation are unverified.
-- **No local reranker run.** The artifact was not found in the checked locations; the recorded numbers are from the repo, not reproduced here.
+- **Local reranker run (2026-11-27).** The pinned artifact was hash-verified and run offline; see §5.9. The quality gain saturated and the 30 s deadline failed, so it is not wired. The earlier repo-recorded 0.788 was not independently reproduced on a harder fresh-query pool.
 - **No human labels / calibration measurement.** The pilot is designed to produce them.
 - **No production impact.** No product code was changed.
 
@@ -471,7 +482,7 @@ lib/llm/request_repair.py:83:    'logprobs': ('logprobs', 'top_logprobs'),
 lib/llm/llm_errors.py:1164:    'logprobs': 'logprobs',
 ```
 
-**B.5 The local reranker artifact was not found in the checked locations.**
+**B.5 The local reranker artifact was not found in the checked locations (pre-pilot state; superseded by §5.9).**
 
 ```text
 $ find "$HOME/.cache" /mnt/rangehow/github-recovery-2026-11/ToFu/data \

@@ -326,6 +326,8 @@ class TrayWiringTest(unittest.TestCase):
         self.assertIn('secret=set (13 chars)', report)
         self.assertNotIn('tok_SECRET123', report)
         self.assertIn('link-ready', report)
+        self.assertIn('build revision: ' + 'a' * 40, report,
+                      'the bundle revision is missing from diagnostics')
         window = _src('desktop/role_window.py')
         self.assertIn('desktop.role.copyDiag', window,
                       'the agent role window lost the copy-diag button')
@@ -355,7 +357,9 @@ class TrayWiringTest(unittest.TestCase):
                     mock.patch('lib.desktop_agent.config.attachments',
                                return_value=[record]), \
                     mock.patch('lib.desktop_agent.config.config_path',
-                               return_value=os.path.join(scratch, 'node.json')):
+                               return_value=os.path.join(scratch, 'node.json')), \
+                    mock.patch('lib.build_identity.build_revision',
+                               return_value='a' * 40):
                 return copy_diag()
 
 

@@ -257,6 +257,16 @@ def _local_version() -> str:
         return ''
 
 
+def _local_revision() -> str:
+    """Return the source revision this build was made from, or ''."""
+    try:
+        from lib.build_identity import build_revision
+        return (build_revision() or '').strip()
+    except Exception as e:
+        _log('Could not read build revision: %s' % e)
+        return ''
+
+
 def _parse_version(v: str):
     """Parse a version string into a comparable tuple of ints.
 
@@ -370,6 +380,7 @@ def _diag_report(state: dict) -> str:
     """
     lines = ['Tofu node diagnostics — %s' % time.strftime('%Y-%m-%d %H:%M:%S'),
              'version: %s' % (_local_version() or '?'),
+             'build revision: %s' % (_local_revision() or '?'),
              'platform: %s' % sys.platform]
     links = {row['id']: row for row in _node_links(state).statuses()}
     try:
@@ -845,8 +856,10 @@ def main():
             n = len(getattr(app, 'blueprints', {}) or {})
             if n == 0:
                 raise RuntimeError('no blueprints registered on the app')
-            sys.stdout.write('TOFU_SMOKE_OK version=%s blueprints=%d\n'
-                             % (_local_version() or 'unknown', n))
+            sys.stdout.write('TOFU_SMOKE_OK version=%s blueprints=%d '
+                             'revision=%s\n'
+                             % (_local_version() or 'unknown', n,
+                                _local_revision() or 'unknown'))
             sys.stdout.flush()
         except BaseException:
             # Print the real traceback to stderr and fail loudly. CI asserts

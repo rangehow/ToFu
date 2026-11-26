@@ -39,6 +39,44 @@ _UPX_EXCLUDE = [
 # (e.g. desktop/launcher.py) during CI builds.
 ROOT = os.path.abspath(SPECPATH)
 
+
+def _write_build_revision() -> str:
+    """Materialize the commit this bundle is built from as a data file.
+
+    The copyable diagnostics bundle prints the same revision, so two
+    installers with the same VERSION but different source trees are
+    distinguishable. Precedence: an explicit builder declaration, the marker
+    a builder wrote into its git-archive snapshot, then this checkout's HEAD.
+    """
+    revision = (os.environ.get('TOFU_BUILD_REVISION') or '').strip()
+    if not revision:
+        marker = os.path.join(ROOT, 'BUILD_REVISION')
+        try:
+            with open(marker, encoding='utf-8') as source:
+                revision = source.read().strip()
+        except OSError:
+            pass
+    if not revision:
+        try:
+            import subprocess
+            revision = subprocess.check_output(
+                ['git', '-C', ROOT, 'rev-parse', 'HEAD'],
+                text=True, stderr=subprocess.DEVNULL, timeout=15).strip()
+        except Exception as error:
+            print('[tofu.spec] build revision unavailable: %s' % error)
+            return ''
+    if not revision:
+        return ''
+    out_dir = os.path.join(ROOT, 'build')
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, 'BUILD_REVISION')
+    with open(path, 'w', encoding='utf-8') as target:
+        target.write(revision + '\n')
+    return path
+
+
+_BUILD_REVISION_FILE = _write_build_revision()
+
 # Frozen packages must never ship a partial or source-only frontend. This runs
 # before Analysis/PyInstaller starts and requires no Node installation.
 sys.path.insert(0, ROOT)
@@ -161,6 +199,9 @@ _candidate_datas = [
     (os.path.join(ROOT, 'lib', 'token_counter', 'vocabularies'),
      os.path.join('lib', 'token_counter', 'vocabularies')),
 ]
+
+if _BUILD_REVISION_FILE:
+    _candidate_datas.append((_BUILD_REVISION_FILE, '.'))
 
 datas = []
 for _src, _dst in _candidate_datas:

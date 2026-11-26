@@ -58,6 +58,7 @@ import subprocess
 import threading
 import time
 
+from lib.runtime.build_identity import write_build_revision
 from lib.log import get_logger, log_context
 from lib.tools.process_environment import inherited_child_environment
 
@@ -244,6 +245,7 @@ def _pipeline(workdir: str, version: str, sha: str, log_fh,
     os.makedirs(src, exist_ok=True)
     _sh(f'git -C {_REPO_ROOT} archive HEAD | tar -x -C {src}', log_fh,
         shell=True)
+    write_build_revision(src, sha)
     from . import builder as _linux_builder
     _linux_builder.build_frontend(src, log_fh)
     _build_tofudb_exe(src, log_fh)

@@ -854,8 +854,7 @@ The existing bounded catalog worker doubles stable-poll intervals up to one hour
 
 Settings → 订阅登录 also connects coding plans. Mechanisms and terms were
 checked against each vendor's official documentation on 2026-11-06; the
-OpenCode Go facts were checked on 2026-11-24, and Open Design and Command Code
-on 2026-11-26.
+OpenCode Go facts were checked on 2026-11-24.
 
 **Kimi Code membership sign-in.** `lib/oauth/kimi.py` runs the RFC 8628 device
 grant of the open-source Kimi Code CLI (MIT, design note KLIP-14) against
@@ -918,7 +917,8 @@ training-permission setting. All 27 roster models now have official Model
 facts; Qwen4-Max, Muse Spark 1.2, MiniMax M3.1 Flash, Hy3 and Hy4 Preview were
 registered on 2026-11-24, so every plan Deployment admits as `ready`.
 
-**Open Design.** `opendesign` is OpenDesign Cloud's OpenAI-compatible link
+**Open Design.** Facts were checked on 2026-11-26. `opendesign` is OpenDesign
+Cloud's OpenAI-compatible link
 endpoint `https://amr-link.open-design.ai/v1`; the key is created at
 `https://open-design.ai/cloud/api-keys`, and API calls share the workspace's
 Coding Plan credits with the app. The cold-start roster is the Coding Plan
@@ -986,10 +986,14 @@ Owner steps:
 - Kimi Code (membership Plus or above): Settings → 订阅登录 → Kimi Code →
   设备码登录; open the page shown on any device, sign in and confirm the code;
   the card then shows the connected model count.
-- Bailian Token Plan or Coding Plan, Tencent, Ark, MiniMax, OpenCode Go,
-  Open Design, Command Code, or a Kimi Code console key:
+- Bailian, Tencent, Ark, MiniMax, OpenCode Go, or a Kimi Code console key:
   open the card's 获取 Key link and create the plan key; paste it into the card
   and press 连接; pick a plan model in the composer for interactive work.
+
+Open Design and Command Code use the same Connect flow: the card's 获取 Key
+link opens the OpenDesign Cloud API-key page or Command Code's API-keys page;
+paste the plan key and press 连接. Command Code's facts were checked on
+2026-11-26.
 
 Specifications: `tests/oauth/test_kimi_oauth.py` (device grant, refresh and
 expiry against a fake `auth.kimi.com`), `tests/oauth/test_kimi_subscription.py`

@@ -4360,6 +4360,62 @@ def test_import_replays_turns_with_exact_snapshots(tmp_path):
     assert binding_again.source_sha256 == binding.source_sha256
 
 
+@pytest.mark.parametrize('native', [False, True])
+def test_import_turns_applies_the_live_presentation_identity_bound(tmp_path, native):
+    production = ('steer-requeue:injection:user-steer:router-watchdog-review:'
+                  + '0123456789abcdef' * 4 + ':output')
+    assert len(production) == 129
+    base = _sample_turns()[0]
+    turns = [
+        {**base, 'turn_id': f'turn-presentation-{length}', 'ordinal': ordinal,
+         'presentation_id': value}
+        for ordinal, (length, value) in enumerate(
+            [(128, 'p' * 128), (129, production), (512, 'p' * 512)])
+    ]
+    source = tmp_path / 'source.db'
+    _seed_source(source, conversations=_sample_conversations(), turns=turns)
+    if native:
+        binary = _resolve_tofudb_binary()
+        target = tmp_path / 'target'
+        authority = _initialize(binary, target)
+        with OfflineMigrationSession(binary, target, authority, owner_id=_OWNER_ID,
+                                     tenant_id=_TENANT_ID) as session:
+            import_sqlite_authority(source, session, tmp_path / 'progress.json', authority)
+            for row in turns:
+                observed = importer._query(session, 'migration.turn.get', {
+                    'id': row['turn_id'], 'conversation_id': row['conversation_id'],
+                })
+                assert observed['presentation_id'] == row['presentation_id']
+            # The engine's own restore validator still refuses one character
+            # past the bound, even when the importer's guard is bypassed.
+            too_long = importer._query(session, 'migration.turn.get', {
+                'id': 'turn-presentation-129', 'conversation_id': 'conv-alpha',
+            })
+            too_long.update(turn_id='turn-presentation-513', ordinal=3,
+                            presentation_id='p' * 513)
+            with pytest.raises(StorageV2Error):
+                importer._command(session, 'migration.turn.restore', too_long)
+            assert importer._query(session, 'migration.turn.get', {
+                'id': 'turn-presentation-513', 'conversation_id': 'conv-alpha',
+            }) is None
+    else:
+        session = FakeSession()
+        import_sqlite_authority(source, session, tmp_path / 'progress.json', str(uuid4()))
+        for row in turns:
+            assert session.turns[row['turn_id']]['presentation_id'] == row['presentation_id']
+        assert len(session.turns) == 3
+
+    rejected_source = tmp_path / 'too-long.db'
+    rejected = {**base, 'turn_id': 'turn-presentation-513', 'ordinal': 0,
+                'presentation_id': 'p' * 513}
+    _seed_source(rejected_source, conversations=_sample_conversations(), turns=[rejected])
+    empty = FakeSession()
+    with pytest.raises(MigrationImportError, match='turn snapshot is invalid'):
+        import_sqlite_authority(rejected_source, empty, tmp_path / 'too-long.json',
+                                str(uuid4()))
+    assert not empty.turns
+
+
 def test_import_turns_resumes_after_verified_prefix_crash(tmp_path):
     source = tmp_path / 'source.db'
     _seed_source(

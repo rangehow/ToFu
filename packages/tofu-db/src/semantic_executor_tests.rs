@@ -1133,6 +1133,55 @@
             SemanticExecutionError::TurnSupersededByHuman
         );
     }
+
+    #[test]
+    fn turn_create_pair_applies_the_shared_presentation_identity_bound() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let bound = crate::generated_tofudb_ir::MAX_TURN_PRESENTATION_ID_CHARACTERS;
+        assert_eq!(bound, 512);
+        let accepted = "p".repeat(bound);
+        let create = |command_id: &str, presentation: &str| {
+            json!({
+                "conversation_id": "presentation-bound-conversation",
+                "user_id": 11,
+                "command_id": command_id,
+                "input_projection": {"content": "hello"},
+                "input_presentation_id": presentation,
+                "output_presentation_id": presentation,
+                "conversation_defaults": {"allowCreate": true, "title": "Bound"},
+                "now": 1_000
+            })
+        };
+        let created = execute(
+            &mut database,
+            &request(
+                "turn.create_pair",
+                11,
+                create("presentation-bound", &accepted),
+                Some("presentation-bound-receipt"),
+            ),
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(created["submittedTurn"]["presentationId"], accepted);
+        assert_eq!(created["turn"]["presentationId"], accepted);
+        assert_eq!(
+            execute(
+                &mut database,
+                &request(
+                    "turn.create_pair",
+                    11,
+                    create("presentation-too-long", &"p".repeat(bound + 1)),
+                    Some("presentation-too-long-receipt"),
+                ),
+                1_001,
+            )
+            .unwrap_err(),
+            SemanticExecutionError::InvalidPayload
+        );
+    }
+
     #[test]
     fn turn_steer_commit_fences_the_live_window_and_replays_once() {
         let directory = tempfile::tempdir().unwrap();

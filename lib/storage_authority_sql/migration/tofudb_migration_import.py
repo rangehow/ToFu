@@ -31,7 +31,7 @@ from lib.storage_authority_sql.migration.generated_tofudb_migration import (
     MAX_MIGRATION_TASK_RESULT_DOCUMENT_BYTES,
     MAX_SOURCE_BATCH_ROWS, MAX_SOURCE_ROW_BYTES, MAX_SOURCE_CHUNK_BYTES,
     MAX_SOURCE_WIDE_ROW_BYTES,
-    MAX_ATTEMPT_EVENT_DOCUMENT_BYTES, OPERATOR_SESSION,
+    MAX_ATTEMPT_EVENT_DOCUMENT_BYTES, MAX_TURN_PRESENTATION_ID_CHARACTERS, OPERATOR_SESSION,
 )
 from lib.storage.generated_worker_job_contract import WORKER_JOB_STATES
 from lib.storage_authority_sql.schema import SCHEMA_VERSION
@@ -2341,7 +2341,7 @@ def _turn_document(row: dict[str, Any]) -> dict[str, Any]:
     user_id = _int(row['user_id'])
     if (not turn_id or len(turn_id) > 128
             or not conversation_id or len(conversation_id) > 256
-            or len(presentation_id) > 128
+            or len(presentation_id) > MAX_TURN_PRESENTATION_ID_CHARACTERS
             or not lane_id or len(lane_id) > 64
             or (parent is not None and len(parent) > 128)
             or not actor or len(actor) > 64

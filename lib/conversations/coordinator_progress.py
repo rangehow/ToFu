@@ -519,15 +519,15 @@ class CoordinatorTaskProgress:
         Only this board's own Coordinator, project and binding revision count, so
         an id from another lead's work never reads as an active dispatch here.
         ``revision`` pins a dependency to its grant revision; the stored grant is
-        the authority for it. A starting birth has no stored grant yet, so the
-        only revision it can be is a new grant's 1.
+        the authority for it. A starting birth has no stored grant, so only an
+        ``active_dispatch`` may name it; a dependency pin waits until it lands.
         """
         from lib.project_dispatch.continuation import ACTIVE_ASSIGNMENT_STATUSES
         from lib.project_dispatch.repository import DispatchContention, ProjectDispatchError
         if assignment_id in self.starting_assignments:
-            if revision is None or revision == 1:
+            if revision is None:
                 return None
-            return 'is starting with revision 1, not the pinned revision ' + str(revision)
+            return 'is still starting and has no stored grant revision to pin; name it after it lands'
         try:
             assignment = self.dispatch(assignment_id)
         except DispatchContention as error:

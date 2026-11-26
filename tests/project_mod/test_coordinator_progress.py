@@ -1072,6 +1072,15 @@ def test_a_dependency_blocker_naming_a_missing_assignment_is_refused(board):
     assert board.store.puts == 0
 
 
+def test_a_dependency_blocker_cannot_pin_a_starting_birth(board):
+    progress = board.factory(dispatch=_missing_assignment, starting_assignments={'assignment-2'})
+    with pytest.raises(ValueError, match='is still starting and has no stored grant revision to pin'):
+        progress.publish(board.scope, {'summary': 'One wait.', 'tasks': [
+            {'title': 'Consume the dummy input', 'status': 'pending',
+             'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-2', 'revision': 1}}]})
+    assert board.store.puts == 0
+
+
 def test_an_in_progress_row_may_carry_a_typed_blocker_too(board):
     progress = board.factory(dispatch=lambda assignment_id: _assignment(assignment_id))
     blocker = {'kind': 'active_dispatch', 'assignmentId': 'assignment-1'}

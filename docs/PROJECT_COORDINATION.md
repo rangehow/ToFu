@@ -2685,7 +2685,8 @@ Decision: a pending row states its wait as one typed claim, `progressTask`
   be starting, queued, pending or running. A fictional, foreign, re-granted or
   already settled assignment is refused, naming the fact, so a pending row can
   no longer wait on an assignment that can never settle it. A starting birth
-  has no stored grant yet and can only be revision 1.
+  has no stored grant yet, so it cannot be a dependency pin; `active_dispatch`
+  may still name that birth.
 - `needs_external_resource` — the exact `resource` and the `check` that proves
   it is present, plus exactly one of: `ownerAction` (one concrete thing the
   owner does elsewhere to obtain it, e.g. confirming receipt on a phone), or

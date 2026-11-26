@@ -149,6 +149,102 @@ def test_short_provider_hold_sets_the_state_without_phase_spam():
     assert task.get(PROVIDER_WAIT_KEY) is None
 
 
+class _CooldownFakeDispatcher:
+    """One slot that parks on the provider's reset and then becomes eligible."""
+
+    def __init__(self, slot):
+        self.slot = slot
+        self.slots = [slot]
+
+    def pick_and_reserve(self, **_kwargs):
+        if self.slot.cooldown_until > time.time():
+            return None
+        self.slot.record_request()
+        return self.slot
+
+    def has_capable_slots(self, *_args, **_kwargs):
+        # A cooling slot is still capable; that is the all-slots-cooling wait.
+        return True
+
+    def summarize_slots(self, *_args, **_kwargs):
+        return 'cooldown-fake'
+
+    def note_shared_contention(self, _slot):
+        pass
+
+    def dominant_cooldown_cause(self, _capability='text', **_kwargs):
+        return 'quota' if self.slot.cooldown_reason == 'quota' else ''
+
+    def cooling_cause_summary(self, *_args, **_kwargs):
+        return {'quota'} if self.slot.cooldown_reason == 'quota' else set()
+
+
+def test_opencode_go_429_parks_then_waits_and_resumes(monkeypatch):
+    """The incident path: prose 429 reset -> slot parked -> waiting HUD
+    (reset clock + recharge hint) -> the same dispatch resumes and succeeds."""
+    from lib.llm_dispatch import _api_stream
+    from lib.llm.llm_errors import RateLimitError
+
+    slot = _make_slot()
+    dispatcher = _CooldownFakeDispatcher(slot)
+    monkeypatch.setattr(_api_stream, 'get_dispatcher', lambda: dispatcher)
+    monkeypatch.setattr('lib.llm_dispatch._api_stream.time.sleep',
+                        lambda *_a, **_k: None)
+    for name, value in (
+            ('lib.key_stats.is_key_enabled', lambda *a, **k: True),
+            ('lib.key_stats.record_outcome', lambda *a, **k: None),
+            ('lib.key_stats.record_rate_limit', lambda *a, **k: False)):
+        monkeypatch.setattr(name, value)
+
+    calls = []
+
+    def _stream(body, **_kwargs):
+        calls.append(body)
+        if len(calls) == 1:
+            raise RateLimitError(
+                'API HTTP 429: OpenCode Go usage limit reached (5-hour, '
+                'resets in 3h 21m). To keep going now, turn on Extra Usage '
+                'or upgrade to Go Plus.',
+                status_code=429)
+        return 'resumed', 'stop', {'completion_tokens': 2}
+
+    import lib.llm as llm_mod
+    monkeypatch.setattr(llm_mod, 'stream_chat', _stream)
+
+    waits = []
+    calls_at_first_wait = []
+
+    def _on_waiting(*, status=None, elapsed=None, slot=None):
+        # The dispatch swallows an observer exception, so assert AFTER the
+        # dispatch instead of leaving a failed assertion to look like a hang.
+        waits.append(status)
+        calls_at_first_wait.append(len(calls))
+        if len(waits) == 1:
+            # The provider window opens (or the owner tops up): the same
+            # dispatch continues; no new task, retry loop or model route.
+            dispatcher.slot.cooldown_until = 0.0
+            dispatcher.slot.cooldown_reason = ''
+
+    msg, finish, _usage = _api_stream.dispatch_stream(
+        [{'role': 'user', 'content': 'go'}], log_prefix='[t]',
+        on_waiting=_on_waiting)
+
+    assert (msg, finish) == ('resumed', 'stop')
+    assert len(calls) == 2, 'the parked window must not make extra model calls'
+    assert calls_at_first_wait[0] == 1, 'waiting must not make a model call'
+    assert waits and waits[0].cooldown_cause == 'quota'
+    assert waits[0].cooldown_until > time.time() + 3 * 3600
+    assert waits[0].requires_user_action is True
+
+    # The HUD frame names the reset clock and the recharge/upgrade action.
+    from lib.tasks_pkg.manager._stream import _waiting_phase_fields
+    _phase, key, detail, args = _waiting_phase_fields(
+        waits[0], 'waiting_slot', label='qwen-plus', secs=42, idle_secs=42)
+    assert key == 'stream.phase.waitingQuotaResetAction'
+    assert args['until']
+    assert 'resume sooner' in detail
+
+
 def test_quota_wait_phase_names_reset_and_action():
     """The HUD frame names the provider reset and whether the user can act."""
     import json

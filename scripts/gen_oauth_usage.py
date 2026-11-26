@@ -18,12 +18,16 @@ def render(schema: dict) -> str:
                'contracts/oauth_usage_v1.schema.json.\n')
     for name, rule in schema['$defs'].items():
         content += f'export type {name} = {ts_type(rule)};\n\n'
-    response = schema['x-response']
+    default_response = schema.get('x-response')
     content += ('export function createOAuthUsageClient(ports: {\n'
                 '  get<T>(path: string): Promise<T>;\n'
                 '}) {\n'
                 '  return {\n')
-    for name, path in schema['x-paths'].items():
+    for name, rule in schema['x-paths'].items():
+        if isinstance(rule, str):
+            path, response = rule, default_response
+        else:
+            path, response = rule['path'], rule['response']
         content += f'    {name}: () => ports.get<{response}>({json.dumps(path)}),\n'
     content += '  };\n}\n'
     return content

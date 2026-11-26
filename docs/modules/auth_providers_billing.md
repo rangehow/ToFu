@@ -398,7 +398,10 @@ specified in [`../CODEX_ACCOUNT_USAGE.md`](../runbooks/CODEX_ACCOUNT_USAGE.md).
 The same runbook owns the per-login local usage projection
 (`GET /api/v4/oauth/usage`, `lib/oauth/account_usage.py`): one witnessed scan
 feeds both the Codex account attribution and the subscription-directory
-provider/plan totals with their public-price token equivalents.
+provider/plan totals with their public-price token equivalents. That route
+never performs a provider network call; vendor meters come from the separate
+`GET /api/v4/oauth/usage/quotas` read, so opening Settings never waits for a
+vendor before showing the local record.
 
 ## Subscription plan tiers and value ranking
 
@@ -432,16 +435,22 @@ sources are labelled with their basis. Verify with
 `tests/oauth/test_subscription_pricing.py`,
 `tests/oauth/test_subscription_tiers.py`, `tests/api/test_oauth_usage_api.py`,
 `frontend/src/features/settings/subscription-usage.test.ts`, and
-`tests/frontend/test_settings_subscription_directory_browser.py`; viewport
-screenshots live under `docs/evidence/subscription-tier-ranking-20261125/`.
+`tests/frontend/test_settings_subscription_directory_browser.py` and
+`test_settings_subscription_progressive_browser.py`; viewport screenshots live
+under `docs/evidence/subscription-tier-ranking-20261125/` and
+`docs/evidence/subscription-detail-progressive-20261126/`.
 
 ## Plan quota: the vendor's own meters
 
 A coding plan's remaining allowance is provider accounting, never a local
 estimate: `lib/provider/plan_quota.py` holds the one registry that maps a
 subscription provider id to the reader that asks that vendor, and
-`GET /api/v4/oauth/usage` publishes its answer as `planQuotas` beside the local
-`$/Tokens/Requests` record. A reader returns either the vendor's meters
+`GET /api/v4/oauth/usage/quotas` publishes its answer as `planQuotas` beside
+the local `$/Tokens/Requests` record. That route may spend seconds on vendor
+network reads, so the local record has its own fast route: the browser holds
+one quota read per Settings opening, paints the last successful reading while
+the refresh runs, and names a failure with a retry instead of blocking the
+record. A reader returns either the vendor's meters
 (`windows[]` with `used_percent`, `remaining_percent`, `resets_at`) or an
 explicit `unavailable` plus a `reason`; every requested plan gets an entry, and
 the reason is repeated per connected account so the Settings account row can
@@ -968,7 +977,7 @@ OpenCode publishes each Go plan's own meters at
 `Bearer` credential: `rolling` (5-hour), `weekly` and `monthly` each state
 `status`, the used `percent` and `resetsAt`. `lib/provider/opencode_go_usage.py`
 reads them for the connected plan on a Settings open and
-`GET /api/v4/oauth/usage` returns them as `planQuotas`; the plan card renders
+`GET /api/v4/oauth/usage/quotas` returns them as `planQuotas`; the plan card renders
 these provider meters beside the local record. A missing key (401), an
 uncovered key (403), an unreachable endpoint or a drifted body stays an
 explicit `unavailable` reason — never a zero or a local estimate. Specs:

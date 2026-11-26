@@ -393,7 +393,12 @@ function outboxStateChip(item: OutboxItemView, copy: Pick<OutboxCopy, 'state'>):
 }
 
 function failureText(item: OutboxItemView): string {
-  return item.error ? (item.errorDetail ? `${item.error} — ${item.errorDetail}` : item.error) : '';
+  if (!item.error) return '';
+  // The stale 微信 reply context needs the owner's next inbound message, not a re-login (C12).
+  const reason = item.error === 'context_expired'
+    ? t('settings.channels.outbox.contextExpired')
+    : item.error;
+  return item.errorDetail ? `${reason} — ${item.errorDetail}` : reason;
 }
 
 /** One channel's outbox: each item's state, thread, text and attachments, with its owner decisions. */

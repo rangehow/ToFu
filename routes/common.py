@@ -40,6 +40,7 @@ from lib.vite_assets import (
 from lib.api_response import (
     api_bad_request,
     api_error,
+    api_forbidden,
     api_internal_error,
     api_ok,
 )
@@ -133,6 +134,7 @@ from lib.conversations.change_notifications import (  # noqa: E402
 
 from routes.api_v1.auth import (  # noqa: E402
     request_principal,
+    request_user_id,
     require_scope,
 )
 
@@ -300,6 +302,20 @@ def dispatch_model_health():
     return api_ok(aggregate_model_health(slots))
 
 
+def _key_stats_namespace() -> str:
+    """The authenticated owner's key-health namespace; never a process default.
+
+    Dispatch records each credential under ``owner:<owner>:<provider>``
+    (``Slot.key_stats_provider_id``). The HTTP surface must derive that
+    namespace from the request principal so one owner can neither read nor
+    mutate another owner's credential health.
+    """
+    from lib.identity import require_user_id
+
+    owner = require_user_id(request_user_id(), context="key-health owner")
+    return f"owner:{owner}:"
+
+
 @api_v1_common_bp.route("/api/v1/dispatch/key-stats", methods=["GET"])
 def dispatch_key_stats():
     """Return today's success/failure counts per API key.
@@ -321,6 +337,7 @@ def dispatch_key_stats():
       }
     }
     """
+    namespace = _key_stats_namespace()
     try:
         from lib.key_stats import get_all_stats
 
@@ -328,22 +345,24 @@ def dispatch_key_stats():
     except Exception as e:
         logger.warning("[dispatch/key-stats] Failed: %s", e, exc_info=True)
         return api_ok(
-            {"day": "", "providers": {}, "min_attempts": 5, "min_success_rate": 0.5}
+            {"day": "", "providers": {}, "min_attempts": 5,
+             "min_success_rate": 0.5, "key_namespace": namespace}
         )
 
     from lib.dispatch_stats import group_key_stats_by_provider
 
+    # The store is process-wide; filter before grouping so a foreign owner's
+    # rows never reach this projection. The namespace returned to the UI is
+    # the same one override writes are checked against below.
+    snapshot = {
+        **snapshot,
+        "keys": {
+            pair: row for pair, row in (snapshot.get("keys") or {}).items()
+            if str(pair).startswith(namespace)
+        },
+    }
     result = group_key_stats_by_provider(snapshot)
-    # Per-credential override writes (Settings → 服务商 key-card toggle) must
-    # target the same owner-scoped provider namespace the dispatcher records
-    # under (slot.key_stats_provider_id). Personal mode always records under
-    # owner:PERSONAL_USER_ID; enterprise mode resolves the request-bound
-    # owner here instead. TODO(enterprise)
-    from lib.identity import PERSONAL_USER_ID
-
-    result["key_namespace"] = (
-        f"owner:{PERSONAL_USER_ID}:" if PERSONAL_USER_ID > 0 else ""
-    )
+    result["key_namespace"] = namespace
     return api_ok(result)
 
 
@@ -360,6 +379,18 @@ def dispatch_key_override():
     enabled = data.get("enabled", None)
     if not key_name:
         return api_bad_request("key_name required")
+    if not prov_id:
+        return api_bad_request("provider_id required")
+    namespace = _key_stats_namespace()
+    if not prov_id.startswith(namespace) or not prov_id[len(namespace):]:
+        # The provider id is caller-supplied; never let it name another
+        # owner's durable key-health row.
+        logger.warning(
+            "[dispatch/key-override] Refused foreign provider namespace %r",
+            prov_id[:200],
+        )
+        return api_forbidden(
+            "Provider key namespace is not owned by this request")
     try:
         from lib.key_stats import clear_key_override, set_key_override
 

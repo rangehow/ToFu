@@ -300,6 +300,24 @@ Problem: aggregate request failure rate attributed harness/transport faults to c
 
 ### Key-health persistence
 
+#### HTTP owner boundary
+
+Problem: the key-health store is process-wide and `POST /api/v1/dispatch/key-override`
+trusted a caller-supplied `provider_id`; any authenticated principal could
+toggle another owner's credential, and `GET .../key-stats` labelled every
+process-wide row with the personal owner's namespace. Decision: both routes
+derive one namespace from `request_user_id()` (`owner:<owner>:`) at the HTTP
+boundary. The read filters the snapshot to that namespace before grouping; an
+override must name a provider inside it and is otherwise refused with 403, so
+a foreign or unnamespaced provider id never reaches the store. The store keeps
+its process-wide shape and full provider id; a direct in-process caller must
+pass the slot's `key_stats_provider_id()` (`lib/llm_dispatch/slot.py`).
+Alternatives rejected: adding an owner parameter to the JSON store (a second
+authority beside the already owner-prefixed pair key), and accepting a bare
+provider id by prefixing the caller's owner (it would keep an ambiguous write
+path alive after the frontend already sends the full namespace).
+Specs: `tests/api/test_api_v1_key_stats_owner.py`.
+
 `data/config/key_stats.json` holds two classes of data. Health telemetry (success, failure and credential-failure counts, 429 and gateway counts, the 429 streak and the last errors) is reconstructible: the next requests re-observe it. Manual overrides and billing stops are admission decisions: an override is durable user state, and a lost stop costs a live 402 per model to rediscover.
 
 Problem: every successful dispatch called `Slot.record_success` → `record_outcome`, which re-read, rewrote and fsynced the store and re-read the server config for the namespace fold, all while holding the process-wide key-stats `_lock` and the store's sidecar flock. The picker calls `is_key_enabled` under the dispatcher lock, so one success's disk transaction serialized every concurrent pick and success in the process, and another Tofu process holding the flock stalled them too. The dispatch-pick investigation measured about 40–50 ms per success on the deployment FUSE volume and up to about 0.5 s on the first dispatch.

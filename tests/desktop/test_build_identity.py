@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from lib import build_identity
+from lib.runtime import build_identity
 
 pytestmark = pytest.mark.unit
 

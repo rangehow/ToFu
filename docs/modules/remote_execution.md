@@ -452,7 +452,8 @@ server-built artifact is recorded with `source='built'` and the commit it came
 from (`git_sha`), so it outranks the same platform's older mirrored release;
 the mirror never replaces a built file. VERSION alone cannot distinguish a
 rebuilt installer from an earlier one with the same number, so `tofu.spec`
-freezes `BUILD_REVISION` into the bundle (`lib/build_identity.py`) and the
+freezes `BUILD_REVISION` into the bundle
+(`lib/runtime/build_identity.py`) and the
 copyable desktop diagnostics print `build revision:`. Publication
 requires the changelog, complete platform/component assets and size floors;
 each native build runs a frozen-runtime smoke before packaging and the smoke

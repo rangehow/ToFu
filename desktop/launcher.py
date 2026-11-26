@@ -260,7 +260,7 @@ def _local_version() -> str:
 def _local_revision() -> str:
     """Return the source revision this build was made from, or ''."""
     try:
-        from lib.build_identity import build_revision
+        from lib.runtime.build_identity import build_revision
         return (build_revision() or '').strip()
     except Exception as e:
         _log('Could not read build revision: %s' % e)

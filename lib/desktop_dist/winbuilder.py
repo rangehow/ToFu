@@ -58,7 +58,7 @@ import subprocess
 import threading
 import time
 
-from lib.build_identity import write_build_revision
+from lib.runtime.build_identity import write_build_revision
 from lib.log import get_logger, log_context
 from lib.tools.process_environment import inherited_child_environment
 

@@ -358,7 +358,7 @@ class TrayWiringTest(unittest.TestCase):
                                return_value=[record]), \
                     mock.patch('lib.desktop_agent.config.config_path',
                                return_value=os.path.join(scratch, 'node.json')), \
-                    mock.patch('lib.build_identity.build_revision',
+                    mock.patch('lib.runtime.build_identity.build_revision',
                                return_value='a' * 40):
                 return copy_diag()
 

@@ -98,6 +98,7 @@ export function presentConversationRateLimit(
   // chip. It renders through its own detailKey/reasonKey copy instead.
   const quotaExhausted = value.detailKey === 'stream.phase.subscriptionQuotaReached'
     || value.detailKey === 'stream.phase.waitingQuotaReset'
+    || value.detailKey === 'stream.phase.waitingQuotaResetAction'
     || detailArgs.reasonKey === 'stream.retryReason.subscriptionQuotaReached';
   if (quotaExhausted
       || detailArgs.reasonKey === 'stream.retryReason.keyBalanceExhausted') return null;

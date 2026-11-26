@@ -103,6 +103,27 @@ def test_fresh_event_clock_still_counted(monkeypatch):
         'either clock fresh must keep the task counted'
 
 
+def test_provider_quota_wait_is_counted_and_names_the_deadline(monkeypatch):
+    """A provider quota hold is live work; the status names what/until."""
+    from lib.tasks_pkg.manager import list_running_tasks
+    now = time.time()
+    stale = now - 4000
+    task = _mk('p1', 'convProviderWait', created=stale)
+    task['_providerWait'] = {
+        'reason': 'quota', 'model': 'deepseek-v4.1-flash-1017',
+        'provider': 'opencode_go', 'since': stale, 'until': now + 3600,
+        'action': 'recharge', 'action_hint': 'turn on Extra Usage',
+    }
+    _install(monkeypatch, [task])
+    out = list_running_tasks()
+    assert [entry['convId'] for entry in out] == ['convProviderWait']
+    waiting = out[0]['waitingFor']
+    assert waiting['reason'] == 'quota'
+    assert waiting['model'] == 'deepseek-v4.1-flash-1017'
+    assert waiting['requiresUserAction'] is True
+    assert waiting['secondsRemaining'] > 3000
+
+
 def test_fresh_heartbeat_clock_still_counted(monkeypatch):
     """REVERSE assertion: events stale but heartbeat fresh → ALIVE → counted.
 

@@ -92,6 +92,11 @@ class _SharedContentionAdmission:
     admitted: bool
     openings: tuple[AbortSignal, ...] = ()
     gates: tuple[tuple[str, str, str], ...] = ()
+    # Provider-named hold still in force (``Retry-After``/reset), in seconds.
+    # ``delay_s`` stays the short admission slice; this is the deadline the
+    # waiter can block on in one abortable wait (a gate may still open early
+    # through ``openings``). 0 when the delay is this process's own backoff.
+    wait_s: float = 0.0
 
 
 class _KeyAdmission:
@@ -1784,12 +1789,17 @@ class LLMDispatcher:
             keys = tuple(gate for gate, _ in gates)
             delay_s = max(0.0, max(
                 state.next_probe_at for _, state in gates) - now)
+            held = [state.held_until for _, state in gates
+                    if state.held_until is not None
+                    and state.held_until > now]
+            wait_s = (max(held) - now) if held else 0.0
             if delay_s > self._CONTENTION_MAX_WAIT_SLICE_S:
                 return _SharedContentionAdmission(
                     delay_s=self._CONTENTION_MAX_WAIT_SLICE_S,
                     admitted=False,
                     openings=openings,
                     gates=keys,
+                    wait_s=wait_s,
                 )
             probe_at = now + delay_s
             for gate, state in gates:
@@ -1805,6 +1815,7 @@ class LLMDispatcher:
                 admitted=True,
                 openings=openings,
                 gates=keys,
+                wait_s=wait_s,
             )
 
     def reserve_shared_contention_probe_now(

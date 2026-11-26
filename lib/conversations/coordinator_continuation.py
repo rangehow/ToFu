@@ -751,7 +751,7 @@ def _undispatched_wake_reply(turn):
     if not isinstance(attribution, dict) or attribution.get('roundNum') != 1:
         return False
     if (error.get('origin') == 'local' and error.get('providerReached') is False
-            and error.get('failureStage') == 'prompt_admission'):
+            and error.get('failureStage') in {'prompt_admission', 'context_compaction'}):
         return error.get('reason') in _SUMMARY_REFUSALS
     raw = error.get('raw')
     if error.get('source') != 'orchestrator' or not isinstance(raw, str) or error.get('providerReached') is True:

@@ -25,6 +25,29 @@ preparation and certification by `serverctl_pkg.native_engine`, native test
 lanes' `TOFU_TEST_TOFUDB_BIN`), stay local. The remote path returns output and
 an exit status, not downloadable build artifacts.
 
+### When remote builds are unavailable
+
+The wrapper checks its remote prerequisites before it snapshots or submits
+anything and exits 125 with every missing item, instead of falling back to a
+local build: the Hope CLI (`HOPE_BIN` or `hope` on `PATH`) with a logged-in
+token at `$HOPE_HOME_DIR/.hope/.token`, a Git common directory on DolphinFS
+(`/mnt/dolphinfs/`) for the node to read, and `zstd` installed on DolphinFS so
+the node runs the same binary.
+
+A checkout outside the production pod can lack all of them. There the only
+fallback is one direct local cargo run in a single crate, recorded as a local
+run:
+
+```sh
+cd packages/<crate> && cargo test --offline [--lib <filter>]
+```
+
+Local cargo is not the contract: on the production pod it competes with the
+server's CPU quota (the reason this wrapper exists), so keep such a run to one
+small crate and do not start concurrent builds. Do not choose a shared
+`CARGO_TARGET_DIR`. Run the same test through `remote_cargo.py` again when the
+prerequisites are available.
+
 ### Run an existing oracle next to a fresh binary
 
 ```sh

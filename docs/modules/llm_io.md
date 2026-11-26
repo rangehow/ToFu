@@ -616,9 +616,13 @@ parameter: 'X'`, `Unknown parameter: 'X'`, Anthropic `X: Extra inputs are not
 permitted`, `'X' is not supported with this model`) and that path must be in the
 closed `REPAIRABLE_PARAMETER_WIRE_NAMES` vocabulary: temperature, top_p, top_k,
 presence/frequency penalties, stop/stop_sequences, seed, parallel_tool_calls,
-logprobs, explicitly named reasoning_effort and thinking.display. Required
-fields, nested paths, several names, value errors and non-400 statuses stay
-generic. `ThinkingBlockBindingError` matches only the documented binding
+logprobs, reasoning_effort under either wire spelling (`reasoning_effort` or
+the Anthropic-shaped `effort`) and thinking.display. A gateway that maps an
+OpenAI-front request onto one native protocol also names an optional control
+it cannot represent (`effort: cannot be represented by anthropic-messages`);
+its own text says to scope that control elsewhere, so the same repair omits
+it. Required fields, nested paths, several names, value errors and non-400
+statuses stay generic. `ThinkingBlockBindingError` matches only the documented binding
 sentence; a bare invalid (tampered) signature stays generic.
 `MissingRequestHeaderError(header)` requires exactly one syntactically valid
 header name named as missing/required, and the name must end in a session,
@@ -646,8 +650,9 @@ the retry instead of fencing it with `execution_token_usage_unknown`. A
 repairable rejection arriving as an SSE error frame after any content,
 reasoning or tool output is re-raised as a plain `BadRequestError`: the
 provider already ran, so nothing is retried or learned. The parameter repair
-removes the canonical key (only the `display` subkey of `thinking`;
-`top_logprobs` follows `logprobs`) and learns `{param, first_seen, last_seen,
+removes the canonical key (both `effort` and `reasoning_effort` for
+`reasoning_effort`; only the `display` subkey of `thinking`; `top_logprobs`
+follows `logprobs`) and learns `{param, first_seen, last_seen,
 count, error_code}` under the body's `_route_output_limit_key`, the Deployment
 key dispatch stamps on stream bodies and passes to
 `chat(route_output_limit_key=)`, so facts carry across both paths (provider +

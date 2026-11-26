@@ -72,13 +72,41 @@ def test_summary_failure_defers_when_prompt_physically_fits(monkeypatch):
     assert measurement['totalTokens'] == 128_000
 
 
-def test_summary_failure_stays_fatal_when_prompt_no_longer_fits(monkeypatch):
+def test_summary_failure_over_window_is_retryable_and_keeps_history(monkeypatch):
+    """Over-window + failed summary is a retryable refusal, not a fatal turn.
+
+    Regression 2026-11-27 (conv coordinator-3f091eb9): a summary dispatch
+    rejection on the only auxiliary route left a 1.56M-token prompt; the
+    admission guard raised a fatal ``internal`` error and the owner's Turn was
+    discarded. Keeping the source intact is mandatory (no silent history
+    loss), so the refusal is typed evidence for the existing bounded
+    whole-turn retry: attempt 0 is admitted, the configured cap still stops
+    the loop, and the message list is untouched.
+    """
+    from copy import deepcopy
+
+    from lib.error_envelope import from_exception
     from lib.tasks_pkg.compaction import _prompt_admission as admission
+    from lib.tasks_pkg.turn_retry import should_auto_retry_turn
 
     _patch_common(monkeypatch, admission, 130_000)
     task = _task()
     task['_summaryBudgetFailure'] = 'summary_dispatch_failed'
-    with pytest.raises(admission.ContextCompactionError):
+    messages = _big_messages(128_000)
+    before = deepcopy(messages)
+    with pytest.raises(admission.ContextCompactionError) as raised:
         admission.enforce_dispatch_prompt_limit(
-            _big_messages(128_000), [], task, round_num=5,
-            model='glm-5.3-m17')
+            messages, [], task, round_num=5, model='glm-5.3-m17')
+
+    assert messages == before, 'a failed summary must not drop history'
+    assert raised.value.reason == 'summary_dispatch_failed'
+    envelope = from_exception(
+        raised.value, model='glm-5.3-m17', context='task-fatal',
+        source='orchestrator')
+    assert envelope['kind'] == 'context_compaction'
+    assert envelope['retryable'] is True
+    assert envelope['severity'] == 'warning'
+    retry, backoff_s = should_auto_retry_turn(envelope, 0, task['config'])
+    assert retry is True and backoff_s > 0
+    # The shared whole-turn budget bounds the retries; this is not a spin.
+    assert should_auto_retry_turn(envelope, 3, task['config']) == (False, 0.0)

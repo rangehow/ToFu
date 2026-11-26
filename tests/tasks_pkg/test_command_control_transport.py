@@ -148,6 +148,10 @@ def test_listener_shutdown_joins_entered_callback_and_closes_admission():
     ('channel_outbox_wake', '', None), ('channel_outbox_wake', '', {}),
     ('channel_outbox_wake', '', {'woken': 'yes'}),
     ('channel_outbox_wake', '', {'woken': True, 'applied': True}),
+    # A channel state read is a typed list, never null or an arbitrary object.
+    ('channel_outbox_state', '', None), ('channel_outbox_state', '', {}),
+    ('channel_outbox_state', '', {'channels': 'wechat'}),
+    ('channel_outbox_state', '', {'channels': ['wechat'], 'woken': True}),
 ])
 def test_remote_response_requires_the_requested_operation_result(method, task_id, result):
     from lib.tasks_pkg.command_control_transport import CommandControlServer, call, CommandControlUnavailable
@@ -188,6 +192,26 @@ def test_channel_outbox_wake_wakes_the_resident_owner(monkeypatch):
 
     asyncio.run(run())
     assert wakes == [41]
+
+
+def test_channel_outbox_state_lists_hosted_channels_without_waking(monkeypatch):
+    from lib.tasks_pkg import command_controls
+    from lib.tasks_pkg.command_control_transport import CommandControlServer, call
+    monkeypatch.setattr('lib.channels.outbox.local_executor_channels', lambda owner: ['wechat'])
+    monkeypatch.setattr('lib.channels.outbox.wake_local_executors',
+                        lambda *args, **kwargs: pytest.fail('a state read must not wake'))
+
+    async def run():
+        server = CommandControlServer('incarnation', command_controls.apply_command_control)
+        endpoint = await server.start()
+        try:
+            result = await asyncio.to_thread(call, endpoint, 'channel_outbox_state', '',
+                                             user_id=41, params={})
+            assert result == {'channels': ['wechat']}
+        finally:
+            await server.close()
+
+    asyncio.run(run())
 
 
 def test_swarm_controls_and_owner_view_round_trip_exact_arguments():

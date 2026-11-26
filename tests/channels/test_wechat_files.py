@@ -31,7 +31,11 @@ def binding(store, router, turns, vault, monkeypatch, tmp_path):
         'credential': {'name': f'channel.u{OWNER}.wechat.token.fixture', 'managed': True}})
     monkeypatch.setattr(attachments, '_scope', lambda task: ([str(tmp_path)], lambda p: p, set()))
     (tmp_path / 'proof.pdf').write_bytes(ORIGINAL)
-    return store
+    # A send tool call requires a live executor; these tests execute the outbox by hand.
+    from lib.channels import outbox
+    outbox.register_executor(store.owner, lambda: None, channel='wechat')
+    yield store
+    outbox.register_executor(store.owner, None, channel='wechat')
 
 
 def fixture_wire(send):

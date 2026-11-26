@@ -189,7 +189,9 @@ class WeChatTransport:
         if code == WECHAT['sessionExpiredCode']:
             return failure('auth_failed', '微信 ended the bot session')
         if code:
-            return failure('invalid_input', f'iLink sendmessage returned {code}')
+            detail = str(answer.get('errmsg') or answer.get('message') or '').strip()
+            return failure('invalid_input',
+                           f'iLink sendmessage returned {code}' + (f': {detail}' if detail else ''))
         if item['type'] == 4 and answer.get('ret') != 0 and not answer.get('message_id'):
             return failure('unknown', '微信 did not explicitly acknowledge the file message')
         # SendMessageResp.message_id: the server ID a quote of this message names (ref_msg.svr_id).

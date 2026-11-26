@@ -2418,8 +2418,12 @@ reversible.
   record before the effect, settled with the outcome; reads need the standing
   delegation but no trigger. An owner revocation stops the next call.
 - **Channels** (`channel_preconditions`, `:236`; `_channel`, `:264`). The
-  preconditions are reported first: account state, running session, and the
-  question the 大象 supervisor asks before every launch (`launcher_session` for
+  preconditions are reported first: account state; for a bot platform the
+  owner-wide bridge (`running`/`not_hosted`/`unknown`,
+  `lib.channels.outbox.bridge_state`) and `running_session` (true only when a
+  live executor is registered; a bot channel never reports the old `null`);
+  and the question the 大象 supervisor asks before every launch
+  (`launcher_session` for
   the account's login MIS, then the SSO adapter's `session_status`, which never
   requests an approval). Enabling with no login account, or while a relaunch
   would request a login approval, is `needs_owner_action` and changes nothing:

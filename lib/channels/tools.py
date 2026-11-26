@@ -310,6 +310,7 @@ def _execute(name: str, args: dict[str, Any], task: dict[str, Any]) -> dict[str,
         return _read(owner, args)
     if name == 'channel_send':
         files, channel = [], ThreadKey.parse(args.get('thread')).channel
+        from lib.channels.model import BOT_CHANNELS
         if args.get('attachments') is not None:
             from lib.channels import attachments
             # A platform without files gets each one named in the text (channel protocol P5).
@@ -320,7 +321,10 @@ def _execute(name: str, args: dict[str, Any], task: dict[str, Any]) -> dict[str,
             reply_to=args.get('reply_to'), attachments=files,
             origin={'kind': 'tool', 'conversationId': conversation_id, 'turnId': turn_id},
             authority=authority.kind, review=authority.events if authority.reviewing else None,
-            needs_approval=args.get('needs_approval') is True)
+            needs_approval=args.get('needs_approval') is True,
+            # The account's durable `connected` says a session once connected; a queued bot
+            # send also needs a live executor. Refuse before recording work that cannot go out.
+            require_hosted=channel in BOT_CHANNELS)
         result = {'item': service.outbox_item_view(owner, item.id),
                   'note': 'queued/draft is not proof of delivery; read channel_outbox for the outcome'}
         if channel == 'wechat':

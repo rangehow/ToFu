@@ -317,3 +317,23 @@ def test_resident_channel_outbox_wake_uses_the_verified_endpoint(monkeypatch):
 
     asyncio.run(exercise())
     assert wakes == [41]
+
+
+def test_resident_channel_state_reads_the_verified_endpoint(monkeypatch):
+    from lib.tasks_pkg import command_control_runtime as module
+    from lib.tasks_pkg.command_controls import apply_command_control
+    from lib.tasks_pkg.command_control_transport import CommandControlServer
+    monkeypatch.setattr('lib.channels.outbox.local_executor_channels', lambda owner: ['wechat'])
+
+    async def exercise():
+        server = CommandControlServer('current', apply_command_control)
+        endpoint = await server.start()
+        try:
+            monkeypatch.setattr('serverctl_pkg.execution_service.ExecutionService',
+                                lambda project, executable: _ready_service(endpoint))
+            assert await asyncio.to_thread(module.resident_channel_state,
+                                           'fixture-project', 41) == {'channels': ['wechat']}
+        finally:
+            await server.close()
+
+    asyncio.run(exercise())

@@ -45,7 +45,29 @@ def sender(store, router, turns, monkeypatch, tmp_path):
     session = BotSession(store.owner, 'wechat', store=store, transport=WeChatTransport(lambda: 'fixture', http=http))
     session.remember_reply(COMMAND, {'contextToken': 'command-context'})
     session.remember_reply(PEER, {'contextToken': 'peer-context'})
-    return session, wire, outcomes
+    # A send tool call requires a live executor; these tests execute the outbox by hand.
+    from lib.channels import outbox
+    outbox.register_executor(store.owner, session.tick, channel='wechat')
+    yield session, wire, outcomes
+    outbox.register_executor(store.owner, None, channel='wechat')
+
+
+def test_a_provider_refusal_keeps_the_providers_own_reason(store, sender, turns):
+    """`invalid_input` is the provider refusing this message; its words must survive (C12)."""
+    session, wire, outcomes = sender
+    outcomes.append({'ret': -2, 'errmsg': 'context token expired'})
+    task = owner_turn(turns, 'Say hello')
+    item = tools.execute('channel_send', {'thread': str(PEER), 'text': 'hello',
+                                          'idempotency_key': 'refused'}, task)['item']
+    approve = owner_turn(turns, f"Approve {item['approvalCode']}", name='approved')
+    item = tools.execute('channel_outbox_approve', {'item_id': item['id'], 'decision': 'approve'},
+                         approve)['item']
+    assert item['state'] == 'queued'
+    session.execute_outbox()
+    stored = service.outbox_item_view(store.owner, item['id'], store=store)
+    assert (stored['state'], stored['error']) == ('failed', 'invalid_input')
+    assert 'iLink sendmessage returned -2' in stored['errorDetail']
+    assert 'context token expired' in stored['errorDetail']
 
 
 @pytest.mark.parametrize('answer', [{}, {'ret': 0}, {'ret': 0, 'message_id': '123'}])

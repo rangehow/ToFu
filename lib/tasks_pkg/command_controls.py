@@ -161,6 +161,13 @@ def wake_channel_outbox(*, user_id: int, deadline_unix_ms: int | None = None) ->
     return {'woken': outbox.wake_local_executors(user_id)}
 
 
+def channel_outbox_state(*, user_id: int, deadline_unix_ms: int | None = None) -> dict:
+    """Read this process's hosted channels for the owner; no wake, no outbox pass."""
+    _admit(deadline_unix_ms)
+    from lib.channels import outbox
+    return {'channels': outbox.local_executor_channels(user_id)}
+
+
 def merge_background_activity(*views):
     """Union per-process views; one swarm run or command appears once."""
     merged = {'swarms': [], 'backgroundCommands': []}
@@ -202,4 +209,6 @@ def apply_command_control(method, task_id, *, user_id, deadline_unix_ms=None, **
         return reconcile_device_policy(user_id=user_id, deadline_unix_ms=deadline_unix_ms)
     if method == 'channel_outbox_wake' and not params and task_id == '':
         return wake_channel_outbox(user_id=user_id, deadline_unix_ms=deadline_unix_ms)
+    if method == 'channel_outbox_state' and not params and task_id == '':
+        return channel_outbox_state(user_id=user_id, deadline_unix_ms=deadline_unix_ms)
     raise ValueError('Unsupported execution command control')

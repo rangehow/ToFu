@@ -287,7 +287,13 @@ def channel_preconditions(owner: int, channel: str) -> dict:
     status = view.get('status') or {}
     result = {'channel': channel, 'enabled': bool(view.get('enabled')),
               'status': {'state': status.get('state'), 'detail': status.get('detail')},
-              'running_session': None, 'sso_login_state': None, 'relaunch_would_push_login_card': False}
+              'running_session': None, 'bridge': None, 'sso_login_state': None,
+              'relaunch_would_push_login_card': False}
+    from lib.channels.model import BOT_CHANNELS
+    if channel in BOT_CHANNELS:
+        from lib.channels.outbox import bridge_state
+        bridge = bridge_state(owner, channel)
+        result.update(bridge=bridge, running_session=bridge == 'running')
     from lib.channels.adapters import channel_adapter
     adapter = channel_adapter(channel)
     if adapter is not None:

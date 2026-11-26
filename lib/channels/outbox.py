@@ -23,7 +23,8 @@ with its own state (channel protocol P4/P5).
 
 Entry points: ``enqueue``, ``approve``, ``discard``, ``execute``,
 ``confirm_echo``, ``sent_message``, ``record_robot_texts``, ``record_robot_posted``, ``robot_echo``,
-``register_executor``/``kick``/``wake_local_executors``. The sender port is the
+``register_executor``/``kick``/``wake_local_executors``,
+``local_executor``/``local_executor_channels``/``bridge_state``/``require_bridge``. The sender port is the
 running adapter of the item's channel (``send``, ``history_since``); each
 adapter executes only its own channel's items. This module performs no durable
 I/O of its own besides the store; a split-process wake hint goes through the
@@ -103,6 +104,18 @@ def register_executor(owner: int, wake: Callable[[], None] | None, *, channel: s
             _EXECUTORS[(int(owner), channel)] = wake
 
 
+def local_executor(owner: int, channel: str) -> bool:
+    """Whether this process holds a live executor for ``(owner, channel)``; no side effect."""
+    with _EXECUTORS_GUARD:
+        return (int(owner), channel) in _EXECUTORS
+
+
+def local_executor_channels(owner: int) -> list[str]:
+    """The channels this process currently hosts for ``owner``; no side effect."""
+    with _EXECUTORS_GUARD:
+        return sorted(channel for (key_owner, channel) in _EXECUTORS if key_owner == int(owner))
+
+
 def wake_local_executors(owner: int, channel: str | None = None) -> bool:
     """Wake this process's executor of ``channel`` (every channel when None)."""
     with _EXECUTORS_GUARD:
@@ -121,13 +134,13 @@ def _hosts_channel_executors() -> bool:
                             CAPABILITY_SCHEDULED_JOBS)
 
 
-def _wake_resident_executors(owner: int) -> None:
+def _wake_resident_executors(owner: int) -> dict | None:
     """Wake the resident scheduled-jobs owner after a committed enqueue."""
     project = os.environ.get('TOFU_PROJECT_PATH')
     if not project:
-        return
+        return None
     from lib.tasks_pkg.command_control_runtime import wake_resident_channel_outbox
-    wake_resident_channel_outbox(project, int(owner))
+    return wake_resident_channel_outbox(project, int(owner))
 
 
 def kick(owner: int, channel: str | None = None) -> None:
@@ -140,6 +153,63 @@ def kick(owner: int, channel: str | None = None) -> None:
     except Exception:
         logger.debug('[Channels] resident channel executor wake unavailable owner=%s',
                      owner, exc_info=True)
+
+
+def _resident_channels(owner: int) -> set[str] | None:
+    """The channels the resident scheduled-jobs owner hosts for ``owner``; None when unasked."""
+    project = os.environ.get('TOFU_PROJECT_PATH')
+    if not project:
+        return None
+    try:
+        from lib.tasks_pkg.command_control_runtime import resident_channel_state
+        answer = resident_channel_state(project, int(owner))
+    except Exception:
+        logger.debug('[Channels] resident channel executor probe unavailable owner=%s',
+                     owner, exc_info=True)
+        return None
+    if not isinstance(answer, dict) or not isinstance(answer.get('channels'), list):
+        return None
+    return set(answer['channels'])
+
+
+def bridge_state(owner: int, channel: str) -> str:
+    """Owner-wide outbound bridge: ``running``, ``not_hosted`` or ``unknown``.
+
+    ``register_executor`` is the live fact: a channel can send only while a
+    process hosts its session. The durable account ``status.state`` says what
+    the session last reported (``connected`` once its platform connection came
+    up), which a crashed host never updates; it never proves an executor is
+    alive. ``not_hosted`` is authoritative only from a scheduled-jobs host
+    that holds no such executor, or from the resident owner answering so. A
+    reader in another process asks that owner instead of reading its own
+    empty registry; ``unknown`` means neither could be asked and is never
+    healthy.
+    """
+    if local_executor(owner, channel):
+        return 'running'
+    if _hosts_channel_executors():
+        return 'not_hosted'
+    remote = _resident_channels(owner)
+    if remote is None:
+        return 'unknown'
+    return 'running' if channel in remote else 'not_hosted'
+
+
+def require_bridge(owner: int, channel: str) -> str:
+    """Refuse a send no live bridge can carry, naming the owner's own recovery."""
+    state = bridge_state(owner, channel)
+    if state == 'running':
+        return state
+    label = CHANNEL_TRAITS[channel]['label']
+    if state == 'not_hosted':
+        raise ChannelError(
+            'channel_bridge_not_hosted',
+            f'{label} has no running message bridge, so this message was not queued and nothing was sent. '
+            f'Ask the owner to reconnect {label} in 设置 → 消息平台 → {label}, then send again.')
+    raise ChannelError(
+        'channel_bridge_unverified',
+        f'This process cannot verify a live {label} bridge, so this message was not queued. '
+        f'Read the channel status, or ask the owner to reconnect {label} in 设置 → 消息平台 → {label}.')
 
 
 def _admission(store: ChannelStore, key: ThreadKey, account: dict[str, Any], *, authority: str,
@@ -176,7 +246,8 @@ def enqueue(owner: int, thread: str, text: str, *, idempotency_key: str,
             origin: dict[str, str], reply_to: str | None = None,
             attachments: list[dict[str, Any]] | None = None, authority: str = 'owner',
             review: frozenset[str] | None = None, needs_approval: bool = False,
-            store: ChannelStore | None = None, required_binding: list | None = None) -> OutboxItem:
+            store: ChannelStore | None = None, required_binding: list | None = None,
+            require_hosted: bool = False) -> OutboxItem:
     """Record one outbound message; ``attachments`` are admitted records (``lib.channels.attachments``),
     named in the text instead where the platform carries no files.
 
@@ -185,6 +256,8 @@ def enqueue(owner: int, thread: str, text: str, *, idempotency_key: str,
     receipts and answers) keep ``owner``. ``review`` is the event scope of a
     review of other people's messages, ``needs_approval`` keeps an auto-reply
     thread's message a draft. A new draft is announced in the command chat.
+    ``require_hosted`` refuses a send that would be queued when no live
+    executor hosts its channel; a draft is still recorded.
     """
     if authority not in OUTBOX_AUTHORITIES:
         raise ValueError(f'unknown outbox authority {authority!r}')
@@ -212,6 +285,9 @@ def enqueue(owner: int, thread: str, text: str, *, idempotency_key: str,
     command = is_command_chat(key, account)
     state, decided_by = _admission(store, key, account, authority=authority, review=review,
                                    reply_to=reply_to or None, needs_approval=needs_approval)
+    if require_hosted and state == 'queued':
+        # A draft waits for the owner; a queued send needs a live executor now.
+        require_bridge(store.owner, key.channel)
     created = now_ms()
     queue_seq = store.next_queue_seq(key) if state == 'queued' else 0
     item = OutboxItem(
@@ -495,12 +571,34 @@ def _claim(current: OutboxItem) -> OutboxItem | None:
         return None
     current.state, current.attempt_at_ms = 'sending', now_ms()
     current.extra.pop('notBeforeMs', None)
+    _clear_error_detail(current)
     return current
 
 
 def _held(item: OutboxItem) -> bool:
     """Whether a deferred item still waits for the time its platform named."""
     return int(item.extra.get('notBeforeMs') or 0) > now_ms()
+
+
+def _error_detail(result: dict[str, Any]) -> dict[str, str]:
+    """The sender's own reason text, kept beside the typed code."""
+    detail = str((result.get('error') or {}).get('message') or '')
+    return {'errorDetail': detail} if detail else {}
+
+
+def _clear_error_detail(item: OutboxItem) -> None:
+    item.extra.pop('errorDetail', None)
+
+
+def _remember_error_detail(item: OutboxItem, result: dict[str, Any]) -> None:
+    _clear_error_detail(item)
+    item.extra.update(_error_detail(result))
+
+
+def _copy_error_detail(item: OutboxItem, part: dict[str, Any]) -> None:
+    _clear_error_detail(item)
+    if part.get('errorDetail'):
+        item.extra['errorDetail'] = part['errorDetail']
 
 
 def _deferral(result: dict[str, Any]) -> tuple[str, int | None] | None:
@@ -518,6 +616,7 @@ def _defer(store: ChannelStore, item_id: str, code: str, retry_after_ms: int | N
         if current.state != 'sending':
             return None
         current.state, current.error = 'queued', code
+        _clear_error_detail(current)
         if retry_after_ms:
             current.extra['notBeforeMs'] = now_ms() + retry_after_ms
         return current
@@ -545,6 +644,7 @@ def _send(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> Outbox
             if current.state != 'queued':
                 return None
             current.state, current.error = 'failed', 'unsupported_target'
+            current.extra['errorDetail'] = '微信 needs a new inbound message before this file can be sent'
             return current
         return _transition(store, item.id, refuse)
     item = _transition(store, item.id, _claim)
@@ -577,10 +677,13 @@ def _send(store: ChannelStore, item: OutboxItem, sender: OutboxSender) -> Outbox
         if result.get('ok'):
             current.state, current.error = 'sent', None
             current.external_id = str(result.get('externalId') or '') or None
-        elif code in DEFINITE_SEND_FAILURES:
-            current.state, current.error = 'failed', code
+            _clear_error_detail(current)
         else:
-            current.state, current.error = 'unknown', code or 'unknown'
+            if code in DEFINITE_SEND_FAILURES:
+                current.state, current.error = 'failed', code
+            else:
+                current.state, current.error = 'unknown', code or 'unknown'
+            _remember_error_detail(current, result)
         return current
     item = _transition(store, item.id, settle)
     if item.state == 'sent':
@@ -724,12 +827,14 @@ def _record_chunk(store: ChannelStore, item_id: str, index: int, result: dict[st
             return None
         if result.get('ok'):
             chunk.update(state='sent', externalId=external_id, clientId=client_id, error=None)
+            chunk.pop('errorDetail', None)
         elif code in DEFINITE_SEND_FAILURES:
-            chunk.update(state='failed', error=code)
+            chunk.update(state='failed', error=code, **_error_detail(result))
         elif code in DEFERRED_SEND_CODES:
             chunk.update(error=code)
         else:
-            chunk.update(clientId=client_id or chunk.get('clientId'), error=code or 'unknown')
+            chunk.update(clientId=client_id or chunk.get('clientId'), error=code or 'unknown',
+                         **_error_detail(result))
         current.extra['textChunks'][index] = chunk
         return current
     item = _transition(store, item_id, change)
@@ -775,10 +880,13 @@ def _send_chunks(store: ChannelStore, item: OutboxItem, sender: OutboxSender) ->
         pending = next((chunk for chunk in chunks if chunk['state'] == 'pending'), None)
         if refused is not None:
             current.state, current.error = 'failed', refused['error']
+            _copy_error_detail(current, refused)
         elif pending is not None:
             current.state, current.error = 'unknown', pending.get('error') or 'unknown'
+            _copy_error_detail(current, pending)
         else:
             _chunks_sent(current)
+            _clear_error_detail(current)
         return current
     item = _transition(store, item.id, settle)
     if item.state in ('failed', 'unknown'):
@@ -887,23 +995,26 @@ def _blocks(item: OutboxItem) -> bool:
     return not item.extra.get('attachments') or any(_unsent(part) for part in _parts(item))
 
 
-def _outcome(item: OutboxItem) -> tuple[str, str | None]:
-    """Item state and error derived from its parts."""
+def _outcome(item: OutboxItem) -> tuple[str, str | None, dict[str, Any] | None]:
+    """Item state, error and the part that carries its reason, derived from its parts."""
     parts = _parts(item)
     unsent = [part for part in parts if _unsent(part)]
     if unsent:
         if ThreadKey.parse(item.thread).channel == 'wechat':
-            return 'unknown', 'delivery_unconfirmed'
-        return 'unknown', str(unsent[0].get('error') or 'unknown')
-    waiting = {part.get('error') for part in parts if part.get('state') == 'pending'}
+            return 'unknown', 'delivery_unconfirmed', unsent[0]
+        return 'unknown', str(unsent[0].get('error') or 'unknown'), unsent[0]
+    pending = [part for part in parts if part.get('state') == 'pending']
+    waiting = {part.get('error') for part in pending}
     if waiting:
-        return 'unknown', next((reason for reason in _UNCONFIRMED if reason in waiting), _AWAITING)
+        reason = next((reason for reason in _UNCONFIRMED if reason in waiting), _AWAITING)
+        return 'unknown', reason, next(part for part in pending if part.get('error') == reason)
     text = parts[0]
     if text.get('state') == 'failed':
-        return 'failed', str(text.get('error') or 'failed')
-    if any(part.get('state') == 'failed' for part in parts[1:]):
-        return 'failed', 'attachment_failed'
-    return 'sent', None
+        return 'failed', str(text.get('error') or 'failed'), text
+    failed = next((part for part in parts[1:] if part.get('state') == 'failed'), None)
+    if failed is not None:
+        return 'failed', 'attachment_failed', failed
+    return 'sent', None, None
 
 
 def _settle(store: ChannelStore, item_id: str, *, claim: str | None = None) -> OutboxItem:
@@ -914,10 +1025,11 @@ def _settle(store: ChannelStore, item_id: str, *, claim: str | None = None) -> O
         if current.state not in ('sending', 'unknown') or (
                 claim is not None and current.extra.get('partClaim') != claim):
             return None
-        state, error = _outcome(current)
+        state, error, part = _outcome(current)
         if (state, error) == (current.state, current.error):
             return None
         current.state, current.error = state, error
+        _copy_error_detail(current, part or {})
         moved.append(True)
         return current
     item = _transition(store, item_id, change)
@@ -1207,13 +1319,15 @@ def _record_result(store: ChannelStore, item_id: str, index: int, result: dict[s
                       for identity in descriptor['identities'].values())
             part.update(externalId=external_id, clientId=client_id, error=None)
             part.update({'state': 'sent'} if index == _TEXT or ack else {'acked': True})
+            part.pop('errorDetail', None)
             if ack and index != _TEXT:
                 part['confirmation'] = 'provider_ack'
         elif code in DEFINITE_SEND_FAILURES:
-            part.update(state='failed', error=code)
+            part.update(state='failed', error=code, **_error_detail(result))
         elif code in DEFERRED_SEND_CODES:
             part.pop('submission', None)
             part.update(error=code)  # definitely not sent: the next attempt sends it, no lookup first
+            part.pop('errorDetail', None)
             if claim is not None:
                 current.state, current.error = 'queued', code
                 current.extra.pop('partClaim', None)
@@ -1221,7 +1335,8 @@ def _record_result(store: ChannelStore, item_id: str, index: int, result: dict[s
                 if retry:
                     current.extra['notBeforeMs'] = now_ms() + retry
         else:
-            part.update(attempted=True, clientId=client_id or part.get('clientId'), error=code or 'unknown')
+            part.update(attempted=True, clientId=client_id or part.get('clientId'), error=code or 'unknown',
+                        **_error_detail(result))
         if index == _TEXT:
             current.extra['textPart'] = part
             current.client_id = client_id or current.client_id
@@ -1574,6 +1689,7 @@ def execute(owner: int, sender: OutboxSender, *, channel: str,
         os.close(fd)
 
 
-__all__ = ['DEFERRED_SEND_CODES', 'DEFINITE_SEND_FAILURES', 'OutboxSender', 'ROBOT_ECHO', 'approve', 'confirm_echo',
-           'discard', 'enqueue', 'execute', 'kick', 'part_marker', 'record_robot_posted', 'record_robot_texts',
-           'register_executor', 'robot_echo', 'split_marker', 'wake_local_executors']
+__all__ = ['DEFERRED_SEND_CODES', 'DEFINITE_SEND_FAILURES', 'OutboxSender', 'ROBOT_ECHO', 'approve', 'bridge_state',
+           'confirm_echo', 'discard', 'enqueue', 'execute', 'kick', 'local_executor',
+           'local_executor_channels', 'part_marker', 'record_robot_posted', 'record_robot_texts',
+           'register_executor', 'require_bridge', 'robot_echo', 'split_marker', 'wake_local_executors']

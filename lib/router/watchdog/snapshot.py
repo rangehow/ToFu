@@ -169,9 +169,45 @@ def lead_router_entry(owner: int, project: str, binding: dict, *, client=None) -
     return _router(owner, project, binding, [], client)
 
 
+def channel_health(channel: str, account: dict, bridge: str, *, bridge_scope: str = 'owner') -> dict:
+    """One channel's health: its durable session state plus the bridge state.
+
+    ``state`` is what the hosted session last wrote; ``connected`` alone is
+    never sendable. ``can_send`` needs a live bridge *and* a connected
+    session, and a refusal names the owner's own recovery. A reader process
+    that cannot verify the bridge reports ``unknown``, never healthy.
+    ``bridge_scope`` says whether ``bridge`` is owner-wide (checked here and
+    in the resident host) or only this process's own view.
+    """
+    from lib.channels.model import CHANNEL_TRAITS
+    status = account.get('status') or {}
+    state = status.get('state') or 'disabled'
+    enabled = bool(account.get('enabled'))
+    can_send = enabled and bridge == 'running' and state == 'connected'
+    refusal = None
+    if not enabled:
+        refusal = {'code': 'channel_disabled',
+                   'recovery': 'Enable the channel in 设置 → 消息平台 before sending.'}
+    elif bridge not in ('running', 'unknown'):
+        label = CHANNEL_TRAITS[channel]['label'] if channel in CHANNEL_TRAITS else channel
+        refusal = {'code': 'channel_bridge_not_hosted',
+                   'recovery': f'Ask the owner to reconnect {label} in 设置 → 消息平台 → {label}, '
+                               'then send again.'}
+    elif bridge == 'unknown':
+        refusal = {'code': 'channel_bridge_unverified',
+                   'recovery': 'This process cannot verify a hosted channel bridge; treat the channel as '
+                               'not sendable until a hosting process answers.'}
+    elif state != 'connected':
+        refusal = {'code': 'channel_session_not_connected',
+                   'detail': status.get('detail') or state}
+    return {'channel': channel, 'enabled': enabled, 'state': state, 'detail': status.get('detail') or '',
+            'since_ms': status.get('updatedAtMs'), 'connected_at_ms': status.get('connectedAtMs'),
+            'bridge': bridge, 'bridge_scope': bridge_scope, 'can_send': can_send, 'send_refusal': refusal}
+
+
 def _channels(owner: int, client) -> tuple[list[dict], list[dict]]:
-    import importlib
     from lib.channels.model import CHANNELS
+    from lib.channels.outbox import bridge_state
     from lib.channels.store import ChannelStore
     store = ChannelStore(owner) if client is None else ChannelStore(owner, client=client)
     channels = []
@@ -179,20 +215,21 @@ def _channels(owner: int, client) -> tuple[list[dict], list[dict]]:
         account = store.account(channel)
         if not account:
             continue
-        status = account.get('status') or {}
         if channel in CHANNEL_SUPERVISORS:
-            supervisor = importlib.import_module(CHANNEL_SUPERVISORS[channel])
+            # The account's status is durable, but bridge hosting is a live executor fact:
+            # ask this process and the resident owner, never this process alone.
+            bridge = bridge_state(owner, channel)
+            channels.append(channel_health(channel, account, bridge))
         else:
             from lib.channels.adapters import channel_adapter
             adapter = channel_adapter(channel)
             if adapter is None:
                 continue
-            supervisor = adapter.supervisor
-        channels.append({'channel': channel, 'enabled': bool(account.get('enabled')),
-                         'state': status.get('state') or 'disabled', 'detail': status.get('detail') or '',
-                         'since_ms': status.get('updatedAtMs'), 'connected_at_ms': status.get('connectedAtMs'),
-                         'bridge': supervisor.bridge_state(owner)})
+            # An overlay adapter's bridge_state is its own process's view; publish that scope.
+            bridge = adapter.supervisor.bridge_state(owner)
+            channels.append(channel_health(channel, account, bridge, bridge_scope='process'))
     outbox = [{'item_id': item.id, 'thread': item.thread, 'state': item.state, 'error': item.error or '',
+               'errorDetail': item.extra.get('errorDetail') or '',
                'attempt_at_ms': item.attempt_at_ms, 'queued_at_ms': item.queued_at_ms}
               for item in store.active_outbox() if item.state in ('failed', 'unknown')] if channels else []
     return channels, outbox
@@ -253,10 +290,14 @@ def needs_review(snapshot: dict) -> dict:
         'stalled_leads': sum(bool(router.get('stalled')) for router in routers),
         'open_signals': len(snapshot['open_signals']) + bool(snapshot['open_signals_next_cursor']),
         'outbox_attention': len(snapshot['outbox']),
-        'unhealthy_channels': sum(channel['enabled'] and channel['state'] in UNHEALTHY_CHANNEL_STATES
-                                  for channel in snapshot['channels']),
+        'unhealthy_channels': sum(channel['enabled'] and (
+            channel['state'] in UNHEALTHY_CHANNEL_STATES
+            or (channel.get('bridge_scope') == 'owner'
+                and channel.get('bridge') in ('not_hosted', 'stopped')))
+            for channel in snapshot['channels']),
         'unreadable_routers': sum('activity_error' in router for router in routers),
     }
 
 
-__all__ = ['CHANNEL_SUPERVISORS', 'health_snapshot', 'lead_lane', 'lead_router_entry', 'needs_review']
+__all__ = ['CHANNEL_SUPERVISORS', 'channel_health', 'health_snapshot', 'lead_lane', 'lead_router_entry',
+           'needs_review']

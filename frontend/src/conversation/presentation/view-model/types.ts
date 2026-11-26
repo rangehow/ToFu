@@ -405,7 +405,7 @@ export interface ConversationPresentationState {
   expandedBranchLaneId?: string | null;
   /** Latest sync-channel health published by the conversation coordinator.
    *  Transport state only — it never mutates a Turn fact. */
-  syncHealth?: { state?: string } | null;
+  syncHealth?: { state?: string; retryCount?: number } | null;
   /** Per-turn client cost-cache signatures (turnId → rendered cost value).
    *  The batch fill mutates no Turn fact, so it must ride presentation
    *  state to reach the footer re-render compare. */

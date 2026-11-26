@@ -3,8 +3,11 @@
  * brief's progress timeline and files are projected from. Reads start when a panel asks for a person, older
  * pages append on request, and the project channel's `lead_deliverable` hint re-reads the first page of the
  * conversations already read (a re-read first page replaces the items it covers, older pages stay). Each
- * conversation has at most one read in flight plus one pending re-read: hints coalesce, never queue.
- * Entry point: createJournals. Dependencies: the live deliverables source, the shared item merge. */
+ * conversation has at most one read in flight plus one pending re-read: hints coalesce, never queue. A failed
+ * read stays failed until the owner asks again (the panel's Retry) or the next server hint: a render must not
+ * turn one failure into a request loop. Entry point: createJournals. Dependencies: the live deliverables
+ * source, the shared item merge. */
+import { t } from '../../i18n';
 import { appendDeliverables, type LeadDeliverable, type LeadDeliverablePage } from '../lead-deliverables/model';
 import type { DeliverablesSource } from './live';
 
@@ -16,11 +19,23 @@ export interface Journal {
   taskTitles: ReadonlyMap<string, string>;
   nextCursor: string | null;
   loadingMore: boolean;
+  /** Why the last first-page read failed, in words the owner can act on ('' unless status is 'error'). */
+  error: string;
 }
 
 interface Entry { path: string; journal: Journal; pages: number; inFlight: boolean; again: boolean }
 
-const UNAVAILABLE: Journal = { status: 'unavailable', items: [], taskTitles: new Map(), nextCursor: null, loadingMore: false };
+const UNAVAILABLE: Journal = { status: 'unavailable', items: [], taskTitles: new Map(), nextCursor: null, loadingMore: false, error: '' };
+
+/** The transport's failure as one short readable clause: a timeout says so, an HTTP failure names its status. */
+function failureReason(error: unknown): string {
+  const value = (error && typeof error === 'object' ? error : {}) as { status?: unknown; code?: unknown; message?: unknown };
+  if (value.code === 'timeout') return t('err.k.timeout.chip');
+  if (value.code === 'network' || value.code === 'aborted') return t('err.k.network.chip');
+  if (typeof value.status === 'number' && value.status > 0) return `HTTP ${value.status}`;
+  if (typeof value.message === 'string' && value.message.trim()) return value.message.trim().slice(0, 160);
+  return '';
+}
 
 function titlesOf(page: LeadDeliverablePage, previous: ReadonlyMap<string, string>): Map<string, string> {
   const titles = new Map(previous);
@@ -46,10 +61,13 @@ export function createJournals(source: DeliverablesSource | undefined, onChange:
         taskTitles: titlesOf(page, entry.journal.taskTitles),
         nextCursor: extended ? entry.journal.nextCursor : page.nextCursor,
         loadingMore: entry.journal.loadingMore,
+        error: '',
       };
       entry.pages = Math.max(entry.pages, 1);
-    }, () => {
-      if (!lifetime.signal.aborted && entry.journal.status !== 'ok') entry.journal = { ...entry.journal, status: 'error' };
+    }, error => {
+      if (!lifetime.signal.aborted) {
+        entry.journal = { ...entry.journal, status: 'error', error: failureReason(error) };
+      }
     }).finally(() => {
       entry.inFlight = false;
       if (lifetime.signal.aborted) return;
@@ -63,19 +81,26 @@ export function createJournals(source: DeliverablesSource | undefined, onChange:
   });
 
   return {
-    /** The journal of one conversation, read on first ask. */
+    /** The journal of one conversation, read on first ask. A failed read is not retried by rendering. */
     get(conversationId: string, projectPath: string): Journal {
       if (!source) return UNAVAILABLE;
       let entry = entries.get(conversationId);
       if (!entry) {
         entry = { path: projectPath, pages: 0, inFlight: false, again: false,
-          journal: { status: 'loading', items: [], taskTitles: new Map(), nextCursor: null, loadingMore: false } };
+          journal: { status: 'loading', items: [], taskTitles: new Map(), nextCursor: null, loadingMore: false, error: '' } };
         entries.set(conversationId, entry);
-        readFirst(conversationId, entry);
-      } else if (entry.journal.status === 'error' && !entry.inFlight) {
         readFirst(conversationId, entry);
       }
       return entry.journal;
+    },
+    /** The owner asked again after a failed read (the panel's Retry). */
+    retry(conversationId: string) {
+      const entry = entries.get(conversationId);
+      if (!entry || entry.inFlight) return;
+      if (entry.journal.status !== 'error') return;
+      entry.journal = { ...entry.journal, status: 'loading', error: '' };
+      onChange();
+      readFirst(conversationId, entry);
     },
     /** Append the next older page. */
     more(conversationId: string) {

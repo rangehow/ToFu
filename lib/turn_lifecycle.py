@@ -605,16 +605,19 @@ def _lane_turns_after(
 
 def lane_turns_newest_first(
     conversation_id: str, lane_id: str = 'main', *, user_id: Any,
-    before_ordinal: int | None = None,
+    before_ordinal: int | None = None, page_limit: int = 1,
 ) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
     """Yield one lane's Turns newest-first, each with its current attempt.
 
-    One ``turn.sync.page`` read per Turn, so a reader that stops at the Turn it
-    looks for reads nothing older (see ``_lane_turns_newest_first``); a reader
-    that knows a range resumes below it with ``before_ordinal`` (exclusive).
+    ``page_limit`` is passed to ``turn.sync.page``; the default of one Turn keeps
+    a reader that stops at the Turn it looks for from reading anything older
+    (see ``_lane_turns_newest_first``). A whole-lane reader passes the
+    authority's own default page bound instead of paying one storage round trip
+    per Turn. A reader that knows a range resumes below it with
+    ``before_ordinal`` (exclusive).
     """
     user_id = require_user_id(user_id, context='read lane turns')
-    yield from _lane_turns_newest_first(conversation_id, lane_id, user_id=user_id, limit=1,
+    yield from _lane_turns_newest_first(conversation_id, lane_id, user_id=user_id, limit=page_limit,
                                         before_ordinal=before_ordinal)
 
 

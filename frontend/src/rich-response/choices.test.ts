@@ -51,6 +51,21 @@ describe('native durable choices lifecycle',()=>{
     const {view}=mount({load:(_id,s)=>{signal=s;return new Promise(r=>{resolve=r;});}});
     const before=view.node.textContent;view.dispose();expect(signal.aborted).toBe(true);resolve(pending);await flush();expect(view.node.textContent).toBe(before);expect(view.node.querySelectorAll('input')).toHaveLength(0);
   });
+  it('renders at once and applies a slower reading-language copy without losing a draft', async () => {
+    let resolveDisplay!: (value: { displayQuestion?: string; displayOptions?: string[] } | null) => void;
+    const display = new Promise<{ displayQuestion?: string; displayOptions?: string[] } | null>(resolve => { resolveDisplay = resolve; });
+    const { view } = mount({ display: () => display });
+    await flush();
+    expect(view.node.querySelector('.rich-guidance-question')?.textContent).toContain('Choose scope');
+    select(view.node, 1);
+    resolveDisplay({ displayQuestion: '选择范围', displayOptions: ['客户端', '服务端'] });
+    await flush();
+    expect(view.node.querySelector('.rich-guidance-question')?.textContent).toContain('选择范围');
+    expect(view.node.querySelectorAll<HTMLInputElement>('input[type=radio]')[1].checked).toBe(true);
+    expect(view.node.textContent).toContain('服务端');
+    view.dispose();
+  });
+
   it('never offers unbound model interactions, scripts or arbitrary endpoints',async()=>{
     const view=renderChoices({interactionId:'https://evil.invalid/submit'},undefined);document.body.append(view.node);
     expect(view.node.querySelector('button')?.disabled).toBe(true);expect(view.node.querySelector('a')).toBeNull();view.dispose();

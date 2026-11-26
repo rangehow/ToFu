@@ -37,7 +37,8 @@ function pushPort(): PushPort | null {
 }
 
 type OpenAtQuestion = (conversationId: string, question: { turnId: string; ordinal?: number; guidanceId: string } | null) => Promise<boolean>;
-type AnswerPorts = (conversationId: string, turnId: string) => ChoicePorts;
+type AnswerPorts = (conversationId: string, turnId: string,
+  options?: { deferDisplayTranslation?: boolean }) => ChoicePorts;
 
 export function openWorld(): void {
   // Arriving in the office (the classic top bar's link, an address or the landing) makes it the landing view.
@@ -73,7 +74,8 @@ export function openWorld(): void {
     },
     answerPorts(conversationId, turnId) {
       const ports = readLiveRuntimeBinding('guidanceAnswerPorts') as AnswerPorts | undefined;
-      return typeof ports === 'function' ? ports(conversationId, turnId) : undefined;
+      // The office panel shows the question as written first; its reading-language copy follows.
+      return typeof ports === 'function' ? ports(conversationId, turnId, { deferDisplayTranslation: true }) : undefined;
     },
     downloadUrl: artifactId => artifactUrls.downloadUrl(artifactId),
     async confirmDefault(coordinatorId, guidanceId) {

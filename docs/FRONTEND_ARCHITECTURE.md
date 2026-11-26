@@ -3352,7 +3352,17 @@ questions and assignment rows the office already holds. Nothing is parsed from a
 The brief paints at once from the office's own reads (board, latest report as the timeline's first entry,
 questions) while the page loads behind a skeleton: first render 21-77 ms after the click in the preview over
 live data (tofu lead, 64 timeline items); the timeline then waits on the deliverables read (8.3 s on the tofu
-lead on 2026-11-18, being made cheap server-side with the same shape). "Full conversation", "answer in the
+lead on 2026-11-18, being made cheap server-side with the same shape). That read has no client deadline: the
+first projection of a lead walks its lane and can outlast the 12 s coordination deadline, and aborting it
+left the section saying "unreadable" for work that was still progressing. A failed read names its reason
+(timeout, network or HTTP status) and stays failed until the owner presses Retry or the project channel's
+`lead_deliverable` hint arrives; rendering never re-reads it. When the office facts carry the complete
+decision index, owner questions come from those facts alone and the office starts no per-lead Turn snapshot;
+a server without that coverage falls back to the tail read, and each question's card reads its own Turn when
+the owner opens it. In the office panel the answer control paints the question as written as soon as that
+Turn answers, then applies the conversation's reading-language copy through the shared choice port's
+non-blocking `display` read; a slow or failing translation no longer holds the question at "loading".
+Classic cards keep the copy in their first projection, as before. "Full conversation", "answer in the
 conversation" and a merged result's Turn leave the office for the classic view at that place
 (`WorldShell.openConversation` / `openQuestion`; the office stays the landing view). The brief follows the
 application theme through the `--office-*` tokens (walnut paper in dark, warm paper in light/tofu).

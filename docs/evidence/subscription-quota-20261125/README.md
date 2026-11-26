@@ -20,7 +20,9 @@ Aliyun AccessKey exchange, never the `sk-sp-` inference key.
 The credential probed here is the owner's connected `bailian_token_plan`
 credential (`byo-credential-e893…`, secret `mrs_7f8b…`): a 116-character
 `sk-sp-…YPLr` key read from the live model-routing authority in read-only mode.
-It was never printed or written to disk.
+It stayed in memory for the probes; the scratch CLI config/log that necessarily
+held it during the `bl auth login` check was deleted afterwards, and no copy
+entered the repository, a report, or a durable config.
 
 ### Exhaustive probe (2026-11-26)
 

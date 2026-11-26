@@ -226,6 +226,43 @@ silence after productive rounds. Decision: log the frozen verdict used to reap
 the task. Recomputing elapsed age or silence after terminal mutation loses that
 evidence. Verify `tests/tasks_pkg/test_stuck_task_reaper.py`.
 
+## Provider waits are a first-class task state
+
+Problem: a turn parked on an upstream quota hold was indistinguishable from a
+wedged turn. On 2026-11-26 round 179 of task `e56ffb99` received `OpenCode Go
+usage limit reached (5-hour, resets in 3h 21m)`; the dispatcher rebound to a
+sibling credential and waited for the provider's window. The wait lives in the
+dispatcher's pre-send admission (`_await_gate_openings` / `_wait_for_paced_send`),
+which correctly blocks on the provider's own signal but emits neither an event
+nor a heartbeat. Both reaper clocks went stale and `reap_stuck_running_tasks`
+force-failed the turn at 1821 s with `worker_lost`, discarding the remaining
+3 h 21 m of the provider wait (turn trace: `retryWaitMs=1952149`).
+
+Decision: the task publishes a bounded `_providerWait` marker for the DURATION
+of a provider-named hold. `until` is the provider's own reset/hold deadline;
+the marker carries the provider/model, the wait cause and whether the user can
+shorten the wait (recharge/upgrade), and never a locally chosen threshold.
+`explained_wait` owns it as a new reason (`'provider'`), so the reaper stamps
+the wait instead of reaping it, exactly like storage or writer-admission waits.
+The wait site clears the marker when the hold opens and ordinary dispatch
+resumes; a provider window that passes without activity is judged again after
+one silence threshold, so a genuinely wedged worker is still reaped. The wait
+blocks on the provider's gate signal (one abortable wait), not a poll: no model
+call, no token, no periodic wakeup. `stream.phase.waitingQuotaReset` renders the
+wait with the reset clock and the optional recharge/upgrade hint; the task
+keeps waiting in either case.
+
+A quiet wait with no provider deadline keeps the existing retry cadence and
+dispatch heartbeats; only a provider-named hold gets the timed exemption. The
+same rule separates "no output" from "no progress": the marker is positive
+evidence published by the owner of the wait, not an inference from a frozen
+log clock.
+
+Alternatives rejected: raising the silence threshold hides real wedges and is a
+new knob; a heartbeat-only fix leaves the user unable to tell a 3-hour quota
+wait from a hang; failing the turn forces the user to return and rerun it,
+which is exactly the behavior this decision removes.
+
 ## Terminal projection ownership
 
 Problem: error and queued-abort finalizers repeated the same event, task-result

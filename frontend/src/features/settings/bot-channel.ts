@@ -281,6 +281,7 @@ function renderSetup(channel: BotChannel): HTMLElement {
     steps.appendChild(element('li', '', t(`settings.bots.${channel}.${step}` as const)));
   }
   section.appendChild(steps);
+  if (channel === 'wechat') section.appendChild(hint(t('settings.bots.wechat.replyOnlyHint')));
   return section;
 }
 

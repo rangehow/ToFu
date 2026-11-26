@@ -33,7 +33,7 @@ def test_plan_subscription_multiple_accounts(browser, live_server, tmp_path):
                     (row['account_id'] for row in state['accounts'] if row['is_default']), None),
                 'accounts': [dict(row) for row in state['accounts']]}
 
-    def usage():
+    def quotas():
         quotas = {}
         for index, row in enumerate(state['accounts'], start=1):
             if index == 1:
@@ -57,9 +57,12 @@ def test_plan_subscription_multiple_accounts(browser, live_server, tmp_path):
                      'resets_at': 1_767_000_000},
                 ],
             }
-        return {'source': 'local_record', 'plans': {}, 'planQuotas': {
+        return {'status': 'ok', 'readAt': 1_764_000_000, 'planQuotas': {
             'opencode_go': {'source': 'provider_api', 'status': 'ok',
                             'accounts': quotas}}}
+
+    def usage():
+        return {'source': 'local_record', 'plans': {}}
 
     def intercept(route):
         parsed = urlparse(route.request.url)
@@ -79,6 +82,8 @@ def test_plan_subscription_multiple_accounts(browser, live_server, tmp_path):
             }]})
         if parsed.path == '/api/v4/oauth/accounts':
             return success(route, inventory())
+        if parsed.path == '/api/v4/oauth/usage/quotas':
+            return success(route, quotas())
         if parsed.path == '/api/v4/oauth/usage':
             return success(route, usage())
         if parsed.path == '/api/v4/oauth/accounts/commands':

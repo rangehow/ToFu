@@ -36,8 +36,10 @@ def render_migration(contract: dict) -> list[str]:
     python_lines.append(f'MAX_SOURCE_WIDE_ROW_BYTES = {migration["maximumSourceWideRowBytes"]}')
     python_lines.append(f'MAX_MIGRATION_TASK_RESULT_DOCUMENT_BYTES = {migration["documentImport"]["taskResultMaximumJSONBytes"]}')
     python_lines.append(f'MAX_MIGRATION_COMPACTION_DECODED_BYTES = {migration["documentImport"]["compactionArchiveMaximumDecodedBytes"]}')
-    event_bound = next(table for table in contract["logicalTables"] if table["name"] == "conversation_turns")["maximumAttemptEventDocumentBytes"]
+    turn_table = next(table for table in contract["logicalTables"] if table["name"] == "conversation_turns")
+    event_bound = turn_table["maximumAttemptEventDocumentBytes"]
     python_lines.append(f'MAX_ATTEMPT_EVENT_DOCUMENT_BYTES = {event_bound}')
+    python_lines.append(f'MAX_TURN_PRESENTATION_ID_CHARACTERS = {turn_table["maximumPresentationIdCharacters"]}')
     python_lines.append(f'FROZEN_TRANSCRIPTS = {frozen!r}')
     python_lines.append(f'LEGACY_RECEIPT_IMPORT = {migration["legacyReceiptImport"]!r}')
     python_lines.append(f'RETIRED_LARGE_ARCHIVE = {migration["retiredLargeArchive"]!r}')

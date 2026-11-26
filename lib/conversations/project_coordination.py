@@ -360,6 +360,10 @@ def _request_lines(path: str, user_id: int, task: dict, *, router: bool) -> str:
         else:
             lines += (f"\nYour current request is the owner's message Turn {source['turnId']}: "
                       f"route_to_project(source_turn_id=\"{source['turnId']}\") forwards it; never search for it.")
+        lines += ('\nIf this owner message contains work for several projects, forward each project only '
+                  'its own exact verbatim part with owner_excerpt (one call per non-contiguous part); '
+                  'parts that belong to no project stay with you. Never send the whole message to an '
+                  'unrelated project.')
     return lines
 
 

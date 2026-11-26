@@ -667,6 +667,30 @@ def test_task_delta_conflict_preserves_entire_canonical_tree_and_task_checkpoint
     assert git(root, 'show', row['checkpoint_sha'] + ':base.txt') == 'task replacement'
 
 
+def test_a_worktree_built_vite_graph_is_never_delivered(repo, monkeypatch):
+    """A task build rewrites the tracked graph; the delta carries the parent's."""
+    root, _work, _owner = repo
+    (root / 'static/vite/assets').mkdir(parents=True)
+    (root / 'static/vite/manifest.json').write_text('{"base": true}\n')
+    (root / 'static/vite/assets/main-base.js').write_text('export {};\n')
+    (root / '.gitignore').write_text('/static/vite\n')
+    git(root, 'add', '.gitignore')
+    git(root, 'add', '-f', 'static/vite')
+    git(root, 'commit', '-m', 'vite graph base')
+    work = automatic_workspace(repo, monkeypatch)
+    (work / 'static/vite/manifest.json').write_text('{"worktree": true}\n')
+    (work / 'static/vite/assets/main-worktree.js').write_text('export {};\n')
+    (work / 'feature.txt').write_text('finished\n')
+
+    receipt = automatic_settle(repo)
+
+    assert receipt['state'] == 'delivered', receipt
+    assert (root / 'feature.txt').read_text() == 'finished\n'
+    assert (root / 'static/vite/manifest.json').read_text() == '{"base": true}\n'
+    assert (root / 'static/vite/assets/main-base.js').is_file()
+    assert not (root / 'static/vite/assets/main-worktree.js').exists()
+
+
 def _independent_locale_edits(repo):
     """Task and canonical each add a locale key; compact i18n outputs conflict."""
     root, work, owner = repo

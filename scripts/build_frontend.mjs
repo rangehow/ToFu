@@ -11,7 +11,7 @@ import { composeRuntime } from './compose_frontend_runtime.mjs';
 import { checkLazyRuntimeBindings } from './check_lazy_runtime_bindings.mjs';
 import { checkFiles as checkFrontendTdz, defaultRuntimePaths } from './check_frontend_tdz.mjs';
 import { composeStyles } from './compose_frontend_styles.mjs';
-import { createViteArtifactValidator, safeViteAsset } from './vite_asset_manifest.mjs';
+import { createViteArtifactValidator, portableViteManifest, safeViteAsset } from './vite_asset_manifest.mjs';
 import { publishViteGeneration } from './vite_asset_publication.mjs';
 import { syncFrontendVendorAssets } from './frontend_vendor_assets.mjs';
 
@@ -252,7 +252,8 @@ async function main() {
     if (authoringDigestAfterBuild !== authoringDigest) {
       throw new Error('frontend authoring inputs changed during the frontend build; retry the build');
     }
-    const nextManifest = await readJson(join(temporaryDir, 'manifest.json'));
+    const nextManifest = portableViteManifest(
+      await readJson(join(temporaryDir, 'manifest.json')));
     // Keep source and deployable locale chunks in one atomic generation. The
     // server validates this digest before serving any Vite entry, so editing a
     // locale without rebuilding fails closed instead of silently serving the
@@ -261,7 +262,8 @@ async function main() {
     nextManifest[mainEntry][authoringDigestField] = authoringDigest;
     const nextAssets = await publishViteGeneration({
       manifest: nextManifest, artifactDir: temporaryDir, liveDir,
-      previousManifest, validator: artifactValidator,
+      previousManifest: previousManifest && portableViteManifest(previousManifest),
+      validator: artifactValidator,
       checkBudget: runBundleBudget, checkBoot: runBundleCanary,
     });
 

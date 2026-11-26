@@ -30,7 +30,8 @@ use crate::generated_tofudb_ir::{
     MAX_TASK_RESULT_DOCUMENT_BYTES, MAX_TASK_RESULT_RECOVERY_ROWS,
     MAX_TASK_RESULT_RECOVERY_SCAN_ROWS, MAX_TASK_RESULT_SUMMARY_ROWS,
     MAX_TASK_RESULT_SUMMARY_SCAN_ROWS, MAX_TENANT_USER_LIST_ROWS, MAX_TENANT_USER_LIST_SCAN_ROWS,
-    MAX_WORKER_JOB_CLAIM_KINDS, MAX_WORKER_JOB_CLOCK_MILLISECONDS, MAX_WORKER_JOB_ERROR_BYTES,
+    MAX_TURN_PRESENTATION_ID_CHARACTERS, MAX_WORKER_JOB_CLAIM_KINDS,
+    MAX_WORKER_JOB_CLOCK_MILLISECONDS, MAX_WORKER_JOB_ERROR_BYTES,
     MAX_WORKER_JOB_FUTURE_CLOCK_SKEW_MILLISECONDS, MAX_WORKER_JOB_PAYLOAD_BYTES,
     MAX_WORKER_JOB_PRIORITY, RECORD_DOCUMENT_NAMESPACE, TASK_RESULT_CACHE_SETTINGS_CONTRACT,
     TASK_RESULT_CHECKPOINT_GUARD_CONTRACT,
@@ -2539,12 +2540,15 @@ fn compile_turn(
                     )?,
                 })
             };
-            let input_presentation_id =
-                defaulted_text("input_presentation_id", &format!("{command_id}:input"), 512)?;
+            let input_presentation_id = defaulted_text(
+                "input_presentation_id",
+                &format!("{command_id}:input"),
+                MAX_TURN_PRESENTATION_ID_CHARACTERS,
+            )?;
             let output_presentation_id = defaulted_text(
                 "output_presentation_id",
                 &format!("{command_id}:output"),
-                512,
+                MAX_TURN_PRESENTATION_ID_CHARACTERS,
             )?;
             let input_attempt_id = (input_actor != "human").then(|| Uuid::new_v4().to_string());
             (

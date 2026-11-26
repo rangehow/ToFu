@@ -141,14 +141,17 @@ def _evict_earliest_expiring(session: Session, predicate: str,
 
 def _admit_tool_result(session: Session, *, user_id: int, incoming_bytes: int,
                        now_ms: int) -> None:
-    """Make room for one new artifact by reclaiming, never by refusing it.
+    """Make room for one new artifact by reclaiming; never refuse a valid one.
 
-    The byte/row ceilings are hard (``contracts/tool_result_query_v1.json``);
-    what they must not do is turn a full staging pool into a permanently broken
-    feature. So admission first drains rows past their TTL, then evicts the
-    earliest-expiring retained rows in the scope that is over budget. Only a
-    single artifact larger than the whole (possibly launch-tightened) byte
-    budget is refused: no eviction can ever admit it.
+    The byte/row targets are declared by ``contracts/tool_result_query_v1.json``
+    and may be tightened at launch. They are retention targets: admission first
+    drains rows past their TTL, then evicts the earliest-expiring retained rows
+    of every scope that is over target. A single artifact that is larger than
+    the whole target is still admitted once every reclaimable row is gone: the
+    per-artifact ``artifactBytes`` bound is the only size refusal, and a
+    reconstructible-evidence target must not turn a valid observation into a
+    failed user write. The newest row then carries the transient overshoot until
+    the next admission reclaims the earliest-expiring rows.
     """
     from lib.tool_results.tool_result_query_contract import retention_limits
     owner_bytes, global_bytes = retention_limits()
@@ -156,11 +159,6 @@ def _admit_tool_result(session: Session, *, user_id: int, incoming_bytes: int,
         ("WHERE user_id=?", (user_id,), owner_bytes, LIMITS["ownerRows"]),
         ("", (), global_bytes, LIMITS["globalRows"]),
     ]
-    for _predicate, _params, byte_cap, _row_cap in scopes:
-        if incoming_bytes > byte_cap:
-            raise StorageError(
-                "storage_payload_too_large",
-                "Tool result persistence quota exceeded")
     while True:
         deficits = []
         for predicate, params, byte_cap, row_cap in scopes:
@@ -182,9 +180,10 @@ def _admit_tool_result(session: Session, *, user_id: int, incoming_bytes: int,
                 session, predicate, params,
                 rows_needed=rows_needed, bytes_needed=bytes_needed)
         if not progressed:
-            raise StorageError(
-                "storage_payload_too_large",
-                "Tool result persistence quota exceeded")
+            # Everything reclaimable in the over-target scope is gone. A
+            # contract-sized artifact is durable user evidence; admit it and
+            # let the next admission reclaim this row if the target matters.
+            return
 
 
 def _tool_result_artifact_put(session: Session,

@@ -23,6 +23,7 @@ I18N_OUTPUTS = (
 )
 RUNTIME_OUTPUT = 'frontend/src/runtime/app-runtime.js'
 STYLE_OUTPUTS = ('static/styles.css', 'static/settings.css')
+VITE_GRAPH_ROOT = 'static/vite'
 
 # One registry serves branch landing and task-delta conflict recovery. Inputs
 # include the generator's validation reads, not just concatenated sections.
@@ -50,13 +51,28 @@ CONFLICT_GENERATORS = {
     'tofudb_contract': ('scripts/gen_tofudb_ir_contract.py', 'scripts/tofudb_contract_codegen',
                         'scripts/generated_rust.py'),
     'storage_v2': ('scripts/gen_storage_v2_contract.py', 'scripts/generated_rust.py'),
+    # The Vite manifests are generated delivery artifacts: a worktree build
+    # records checkout-local node_modules ids and every source change moves
+    # chunk hashes, so a three-way merge of their bytes is never meaningful.
+    # Conflict-only (not an ordinary landing family): rebuilding on every
+    # frontend change would make landings wait for Node and Chromium.
+    'vite': ('scripts/gen_vite_conflict_outputs.mjs',),
 }
 CONFLICT_INPUT_ROOTS = {
     # Cargo.toml names the edition rustfmt formats the outputs with.
     'tofudb_contract': ('contracts', 'packages/tofu-db/Cargo.toml'),
     'storage_v2': ('contracts/storage_v2.json', 'packages/tofu-db/Cargo.toml'),
+    # Everything build_frontend.mjs composes or validates from, plus the
+    # installed vendor artifacts its drift check compares against.
+    'vite': ('frontend', 'scripts', 'contracts', 'static/vendor',
+             'lib/http_transport/generated_frontend_vendor.py',
+             'lib/tasks_pkg/context_composer/registry.py',
+             'index.html', 'vite.config.mjs', 'package.json', 'package-lock.json',
+             'tsconfig.json'),
 }
 CONFLICT_OUTPUT_PATTERNS = {
+    'vite': ('static/vite/manifest.json', 'static/vite/previous-manifest.json',
+             'static/vite/assets/*'),
     # scripts/tofudb_contract_codegen/generation.py OUTPUT_PATHS.
     'tofudb_contract': (
         'lib/storage_authority_sql/generated_storage_receipts.py',
@@ -88,6 +104,11 @@ def _match_family(path, registry):
 def output_family(path):
     """Identify a reproducible output; previews have no source reconstruction."""
     return _match_family(path, OUTPUT_PATTERNS)
+
+
+def vite_graph_path(path):
+    """The Vite serving graph is rebuilt by the checkout that receives a landing."""
+    return path == VITE_GRAPH_ROOT or path.startswith(VITE_GRAPH_ROOT + '/')
 
 
 def conflict_output_family(path):
@@ -208,6 +229,14 @@ def _generator(argv, cwd, source_root):
         # toolchain come from the source checkout, read-only.
         from serverctl_pkg.native_engine import resolve_cargo
         _cargo, environment = resolve_cargo(environment, root=Path(source_root))
+        environment['PYTHONPATH'] = os.pathsep.join(
+            part for part in (str(source_root), environment.get('PYTHONPATH', '')) if part)
+    elif argv[0] == 'node':
+        # The Vite build's bundle canary is a Python child; make it use the
+        # source checkout's interpreter and package path, not whatever python
+        # happens to be first on PATH.
+        python = Path(source_root) / '.venv' / 'bin' / 'python3'
+        environment['TOFU_PYTHON'] = str(python if python.is_file() else sys.executable)
         environment['PYTHONPATH'] = os.pathsep.join(
             part for part in (str(source_root), environment.get('PYTHONPATH', '')) if part)
     result = run_activity_supervised(

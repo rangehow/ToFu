@@ -42,6 +42,10 @@ _PAPER_ORIGIN = ('owner standing paper rules, 2026-11-18 (Global Router route '
                  'note for the writing-pipeline request)')
 _PAPER_FENCE_ORIGIN = ('owner, 2026-11-18 (Coordinator Turn e09572cb): '
                        '"少宣称自己能做到什么地步，就谨慎地表达，但不要特地用言语再设置围栏"')
+_APPENDIX_ORIGIN = ('owner, 2026-11-26: top-venue appendices must be detailed but '
+                    'earned with real material, never padding; measured conventions '
+                    'of 19 ICML/NeurIPS/ICLR/ACL papers (knowledge-restored project, '
+                    'APPENDIX_CONVENTIONS_TOP_VENUES.md)')
 _RESUME_ORIGIN = ('owner corrections to resume v1-v3, 2026-11-17/18 '
                   '(Coordinator conversation, resume Workers 4e66c2f2/82891b57)')
 
@@ -138,6 +142,12 @@ RULES: tuple[Rule, ...] = (
     Rule('paper.figure-qa', 'gate', 'Figures are publication quality: vector '
          'or high-resolution raster, embedded fonts, captioned, labelled and '
          'referenced.', _PAPER_ORIGIN, stage='render'),
+    Rule('paper.appendix-evidence', 'gate', 'Every appendix section is referenced '
+         'from the body and names at least one checkable artifact (a table whose '
+         'numbers trace to its declared data file, a figure, dataset, prompt, '
+         'proof, captured command output or checklist) or an explicit '
+         'NOT-MEASURED reason; no appendix section is unplanned.', _APPENDIX_ORIGIN,
+         stage='render'),
     Rule('paper.compile-clean', 'gate', 'The PDF compiles with no errors, no '
          'overfull boxes, no undefined references or citations, and the body '
          'within the page limit.', _PAPER_ORIGIN, stage='render'),

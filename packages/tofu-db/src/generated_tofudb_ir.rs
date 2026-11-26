@@ -667,6 +667,7 @@ pub const TURN_DOCUMENT_NAMESPACE: &str = "conversation_turns";
 pub const TURN_LANE_INDEX_NAMESPACE: &str = "turns_by_lane_ordinal";
 pub const TURN_ACTIVITY_INDEX_NAMESPACE: &str = "turn_activity_timestamps";
 pub const MAX_ACTIVITY_TURN_ROWS_PER_QUERY: usize = 100000;
+pub const MAX_TURN_PRESENTATION_ID_CHARACTERS: usize = 512;
 pub const TURN_LANE_HEAD_NAMESPACE: &str = "turn_lane_heads";
 pub const TURN_LANE_LIVE_ATTEMPT_NAMESPACE: &str = "turn_lane_live_attempts";
 pub const TURN_LANE_COUNT_NAMESPACE: &str = "turn_lane_counts";

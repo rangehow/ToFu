@@ -86,6 +86,7 @@ def validate_turns(turns) -> None:
         or turns.get("laneIndexNamespace") != "turns_by_lane_ordinal"
         or turns.get("activityIndexNamespace") != "turn_activity_timestamps"
         or turns.get("maximumActivityTurnRowsPerQuery") != 100_000
+        or turns.get("maximumPresentationIdCharacters") != 512
         or turns.get("laneCountNamespace") != "turn_lane_counts"
         or turns.get("turnIdClaimNamespace") != "turn_id_claims"
         or turns.get("attemptIdClaimNamespace") != "attempt_id_claims"

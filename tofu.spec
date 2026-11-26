@@ -295,6 +295,17 @@ if sys.platform == 'win32' and os.path.isfile(_icon_win):
 elif sys.platform == 'darwin' and os.path.isfile(_icon_mac):
     icon_file = _icon_mac
 
+# ── Windows per-monitor v2 DPI awareness ──
+# A runtime SetProcessDpiAwarenessContext call cannot repair a process whose
+# first window already exists, and Windows bitmap-stretches an unaware window
+# at 125%/150%/200% — the owner's "resolution is blurry" report. Declaring it
+# in the executable manifest makes the process per-monitor-v2 aware before the
+# PyInstaller bootloader or any Python import runs. Other platforms keep their
+# existing manifest behavior (None is PyInstaller's default there).
+_exe_manifest = None
+if sys.platform == 'win32':
+    _exe_manifest = os.path.join(ROOT, 'desktop', 'windows.manifest')
+
 exe = EXE(
     pyz,
     a.scripts,
@@ -316,6 +327,7 @@ exe = EXE(
                        if sys.platform == 'darwin' else None),
     entitlements_file=None,
     icon=icon_file,
+    manifest=_exe_manifest,
 )
 
 coll = COLLECT(

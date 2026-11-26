@@ -283,11 +283,15 @@ def _source_identity(source):
     if not all(isinstance(value, str) and value for value in (conversation, turn)):
         return None
     fields = [name for name in ('steerId', 'guidanceId', 'instructionId') if name in source]
+    excerpt = source.get('excerpt')
+    if excerpt is not None and (not isinstance(excerpt, str) or not excerpt):
+        return None
     if not fields:
-        return conversation, turn, None, None
+        return (conversation, turn, 'excerpt', excerpt) if excerpt else (conversation, turn, None, None)
     if len(fields) != 1 or not isinstance(source[fields[0]], str) or not source[fields[0]]:
         return None
-    return conversation, turn, fields[0], source[fields[0]]
+    value = source[fields[0]] + (':' + excerpt if excerpt else '')
+    return conversation, turn, fields[0], value
 
 
 def _routed_request_sources(repository, router_id, tenant):

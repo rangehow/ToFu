@@ -51,6 +51,8 @@ export interface SubscriptionAccounts {
   selectedId: string | null;
   usage?: AccountUsageSummary | null;
   quotas?: Record<string, AccountQuota>;
+  /** The shared provider-meter read; loading and failure stay distinct. */
+  quotaState?: {phase: 'idle' | 'loading' | 'ready' | 'failed'; reason?: string};
 }
 export type AccountCopyKey =
   QuotaReasonCopy
@@ -60,7 +62,7 @@ export type AccountCopyKey =
   | 'remove' | 'rename' | 'unknown' | 'working' | 'heading'
   | 'error' | 'waitingAuth' | 'save' | 'empty'
   | 'usageNote' | 'usageWindow' | 'usageUnavailable' | 'usage'
-  | 'usageWithCost' | 'lastUsed' | 'unknownUsage'
+  | 'usageWithCost' | 'lastUsed' | 'unknownUsage' | 'accountDetailsReading'
   | 'keyLabel' | 'keyHint' | 'keyPlaceholder' | 'aliasPlaceholder'
   | 'connect' | 'replaceKey' | 'keyRejected' | 'methodOauth' | 'methodKey'
   | 'expires' | 'resetsAt' | 'quotaHeading' | 'quotaRemaining' | 'keyShort'
@@ -85,7 +87,7 @@ export interface AccountTextParams {
 export interface SubscriptionAccountActions {
   text(key: AccountCopyKey, params?: AccountTextParams): string;
   isCurrent(): boolean;
-  refresh(): void | Promise<void>;
+  refresh(forceQuota?: boolean): void | Promise<void>;
   multiAccount: boolean;
   /** OAuth browser/device sign-in. */
   addOauth?(): Promise<void | false>;
@@ -219,7 +221,7 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
     try {
       const result = await command?.();
       awaitingAcknowledgement = false;
-      if (result !== false && isCurrent()) await actions.refresh();
+      if (result !== false && isCurrent()) await actions.refresh(true);
     } catch {
       if (isCurrent()) {
         failure = awaitingAcknowledgement; // Never project raw server diagnostics.
@@ -270,11 +272,15 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
     const totalTokens = accounts.reduce((sum, account) => sum + (account.usage?.tokens ?? 0), 0);
     const used = accounts.map(account => quotaUsed(account.quota))
       .filter((value): value is number => value !== null);
+    const quotaLoading = snapshot?.quotaState?.phase === 'loading'
+      && accounts.some(account => account.method === 'api_key');
     details.hidden = accounts.length === 0;
     detailsSummary.textContent = accounts.length === 0 ? textFor('heading')
       : used.length
         ? textFor('accountDetails', {n: accounts.length, tokenText: compactTokens(totalTokens),
                                      used: Math.max(...used)})
+        : quotaLoading
+        ? textFor('accountDetailsReading', {n: accounts.length, tokenText: compactTokens(totalTokens)})
         : textFor('accountDetailsNoQuota', {n: accounts.length, tokenText: compactTokens(totalTokens)});
     const aliases = snapshot?.accounts.map(account => label(account.alias)) ?? [];
     const counts = new Map<string, number>();
@@ -283,7 +289,8 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
       const alias = aliases[index];
       const ordinal = textFor('number', {n: index + 1});
       const name = alias ? (counts.get(alias) === 1 ? alias : `${alias} · ${ordinal}`) : ordinal;
-      list.append(accountRow(account, name, alias, snapshotValue?.selectedId === account.id));
+      list.append(accountRow(account, name, alias,
+        snapshotValue?.selectedId === account.id, snapshotValue?.quotaState));
     });
     const unknown = snapshotValue?.usage?.unknown;
     if (snapshotValue?.usage?.status !== 'unavailable' && unknown && unknown.requests > 0) {
@@ -324,7 +331,8 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
     return line;
   }
 
-  function quotaBlock(quota: AccountQuota | undefined, keyHint: string): HTMLElement {
+  function quotaBlock(quota: AccountQuota | undefined, keyHint: string,
+                      state: SubscriptionAccounts['quotaState'] = undefined): HTMLElement {
     const section = doc.createElement('section');
     section.className = 'oauth-quota oauth-account-quota';
     const heading = doc.createElement('div');
@@ -334,9 +342,16 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
     if (!quota || quota.status !== 'ok' || !quota.windows?.length) {
       const unavailable = doc.createElement('div');
       unavailable.className = 'oauth-quota-pending';
-      unavailable.dataset.quotaReason = quota?.reason ?? '';
-      unavailable.textContent = quota?.reason
-        ? textFor(quotaReasonCopy(quota.reason), {reason: quota.reason})
+      const reason = quota?.reason
+        || (state?.phase === 'failed' ? state.reason || 'read_failed' : '');
+      unavailable.dataset.quotaReason = reason;
+      unavailable.dataset.quotaState = state?.phase === 'loading' && !quota ? 'loading'
+        : state?.phase === 'failed' && !quota ? 'failed'
+        : quota?.reason ? 'unavailable' : 'idle';
+      unavailable.textContent = state?.phase === 'loading' && !quota
+        ? textFor('loading')
+        : reason
+        ? textFor(quotaReasonCopy(reason), {reason})
         : textFor('quotaUnavailable');
       section.append(unavailable);
       return section;
@@ -378,7 +393,8 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
     return section;
   }
 
-  function accountRow(account: SubscriptionAccount, name: string, aliasValue: string, selected: boolean) {
+  function accountRow(account: SubscriptionAccount, name: string, aliasValue: string,
+                      selected: boolean, quotaState?: SubscriptionAccounts['quotaState']) {
     const id = account.id;
     const row = doc.createElement('li');
     row.className = 'oauth-account-row';
@@ -411,7 +427,7 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
     row.append(heading);
     if (meta.textContent) row.append(meta);
     if (isKey) {
-      row.append(quotaBlock(account.quota, ''));
+      row.append(quotaBlock(account.quota, '', quotaState));
     } else {
       const quota = doc.createElement('p');
       quota.className = 'oauth-account-notice';

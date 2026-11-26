@@ -131,13 +131,22 @@ def resolve_vertical(query: str, vertical: str = 'auto'):
 
 
 def _web_search_one(query: str, user_question: str, freshness: str = '',
-                    vertical: str = 'auto'):
+                    vertical: str = 'auto', ui_language: str = ''):
     """Return web results, diagnostics, engine breakdown and vertical results.
 
     Eligible vertical work overlaps the main search, retaining the same explicit
     task inputs. Both branches settle before the caller closes its task scope.
     Transport deadlines and cancellation remain owned by their existing ports.
+
+    ``ui_language`` is the conversation's configured user language; engines
+    that expose a market/UI-language parameter follow it instead of a fixed
+    default. The query itself is passed through verbatim.
     """
+    search_config = {}
+    if ui_language:
+        config = get_config()
+        if 'search_language' in getattr(type(config), '__dataclass_fields__', {}):
+            search_config['config'] = config.copy(search_language=str(ui_language))
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import ExitStack
 
@@ -151,7 +160,8 @@ def _web_search_one(query: str, user_question: str, freshness: str = '',
 
         try:
             results = perform_web_search(
-                query, user_question=user_question, freshness=freshness)
+                query, user_question=user_question, freshness=freshness,
+                **search_config)
         except Exception as e:
             logger.error('[Executor] web_search failed for query=%r: %s', query, e, exc_info=True)
             results = []

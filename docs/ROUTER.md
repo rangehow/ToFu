@@ -167,17 +167,52 @@ Project Router grants require a genuine human source Turn and synthetic input
 can never authorize Workers.
 
 **Decision:** `route_to_project(project_path, source_turn_id | source_steer_id,
-note?)` forwards one human message of the router's *current* request (its own
+owner_excerpt?, note?)` forwards one human message of the router's *current* request (its own
 Turn, or a message the owner steered into the running reply) into the Project Router of that
 project (creating the binding and its empty conversation when absent). The
-forwarded input is byte-identical to the human text and is submitted through the
+forwarded input is byte-identical to the human text (with `owner_excerpt`, to
+that contiguous part of it) and is submitted through the
 ordinary turn command (`dispatch_scheduled_turn`, steer when busy) with
 `origin = {initiator: 'human', forwardedFrom: {conversationId, turnId}}`.
 `require_human_turn` admits a forwarded origin only when the source Turn is a
 genuine human Turn of the same owner in the owner's bound Global Router and the
-text is identical; it rejects every other cross-conversation origin as before.
+text is identical (or, for a marked excerpt, a byte-identical contiguous part
+of it); it rejects every other cross-conversation origin as before.
 The router's optional `note` is nonhuman context of that same request and never
-becomes authority. Forwarding is idempotent per (source turn, project).
+becomes authority. Forwarding is idempotent per (source turn or excerpt, project).
+
+**One owner message, several projects.** Problem: on 2026-11-26 one owner
+message mixed WeChat delivery, ChatGPT/mihomo proxy work, leaked-key policy,
+paper appendices, the Tofu→Rust migration and the TofuDB switch. The Global
+Router correctly gave the appendices to the knowledge and parallel leads, but
+`route_to_project` forwards the owner's *whole* source Turn: both leads received
+every unrelated item verbatim, and the knowledge lead had to return the WeChat,
+mihomo, Rust and TofuDB items as outside its scope. Decision:
+`route_to_project(owner_excerpt=...)` forwards only that exact, contiguous part
+of the owner's message. The excerpt is verified as a byte-identical substring
+of the source Turn (a steered owner message is judged by its own text), and
+`forwardedFrom.excerpt` records its sha256; a forward
+without that marker still requires the whole text to be identical. Only the
+Global Router can create this origin: another conversation still cannot mint a
+forwarded excerpt, and the source Turn remains the visible authority in the
+router conversation. A multi-project owner message is forwarded once per
+project, each with its own excerpt; non-contiguous parts for the same project
+are separate forwards, one excerpt each. Items that belong to no project never
+enter a project forward: they stay with the Global Router, which handles or
+delegates them in its home. The
+forwarded evidence tells the recipient that the rest of the message is not its
+task, and a Router note is delivered as `reference only, not a task`. The
+excerpt is part of the command identity: the same excerpt retries idempotently,
+while two different excerpts to one project are distinct requests.
+Alternatives rejected: labelling the whole message with a per-project note (the
+recipient still reads unrelated owner words as its request); forwarding a
+router-authored summary (not the owner's authority); refusing a second
+whole-message forward (an owner may genuinely address several projects with the
+same words, and the refusal would guess). Specification:
+`tests/router/test_route_to_project.py::test_a_multi_project_owner_message_routes_only_each_projects_verbatim_part`,
+`test_an_item_that_belongs_to_no_project_is_never_forwarded`,
+`test_an_owner_excerpt_must_be_a_verbatim_part_of_the_owner_message`, and
+`tests/router/test_router_authority.py::test_a_forwarded_owner_excerpt_is_admitted_only_for_that_verbatim_part`.
 
 **Owner media rides the same input.** A verified human source Turn's canonical
 `/api/images/<f>` links and durable `attachments` refs are re-read owner-scoped
@@ -215,7 +250,7 @@ project break the one-binding epoch fences); router paraphrases as authority
 (prompt injection could mint instructions).
 
 **Current state.** `TurnOrigin.forwardedFrom {conversationId, turnId,
-steerId?, instructionId?, questionId?, question?}` is part of
+steerId?, instructionId?, questionId?, question?, excerpt?}` is part of
 `contracts/conversation_sync_v3.yaml` and survives projection normalization only
 when well formed. `route_to_project` resolves the
 current request's human Turn exactly as delegation does (`source_for_task`), so
@@ -232,15 +267,19 @@ labelled nonhuman evidence naming the router and source Turn (or steer), while
 `origin.forwardedFrom` renders as a visible banner above the message — so a
 forwarded owner message can never look like a fresh instruction. When the
 owner's message answers a question, `route_to_project(answers_question_id=<hg_
-id>)` (or the documented `note="Answers question <hg_ id>"` form the question
-notice itself produces) reads that question's durable record from the owner
-question index — only a question this Global Router or the target Project Router
-asked — and records `forwardedFrom.questionId` with a one-line `question`
-restatement; the input evidence names and restates it as well. An explicit id
-that is not such a question refuses before delivery; an unrecorded id in a
-free-text note never invents an attribution. Queue delivery stores the same
-input projection, so the attribution survives the "insert window closed · queued
-#N" path and the queued pair's later activation. Non-owner cross-project
+id>)` (or a note naming exactly one recorded owner-question id, whatever its
+phrasing: the question notice documents `note="Answers question <hg_ id>"`,
+while production wrote "Owner's answer to question <hg_ id>" on 2026-11-26)
+reads that question's durable record from the owner question index — only a
+question this Global Router or the target Project Router asked — and records
+`forwardedFrom.questionId` with a one-line `question` restatement; the input
+evidence names and restates it as well. An explicit id that is not such a
+question refuses before delivery. A free-text note never invents an attribution:
+its ids are candidates, exactly one must resolve to a recorded owner question,
+and none or several leave the forward unlabelled with only the router/source
+provenance. Queue delivery stores the same input projection, so the attribution
+survives the "insert window closed · queued #N" path and the queued pair's later
+activation. Non-owner cross-project
 messages already carry their sender (project mailbox, peer banner) and need no
 answer attribution. The command id hashes
 (router conversation, source, project path). A new Project Router is provisioned
@@ -272,10 +311,11 @@ input is nonhuman reads its binding's project Workers without a current request
 (PROJECT_COORDINATION.md, `get_project_workers`); delegation and finish still do.
 
 Decision: one forward is ONE Coordinator request. Its input `content` is the
-owner's verbatim text followed by the labelled nonhuman evidence block (the
-note, the instruction id and its triggering event); its `originalContent` is
-the owner's verbatim text alone, which is exactly what `authored_text` returns
-and `verify_forwarded_turn` compares. The owner words the authority is judged
+owner's verbatim text (or the selected verbatim excerpt) followed by the
+labelled nonhuman evidence block (the note, the instruction id and its
+triggering event); its `originalContent` is the owner's verbatim text (or
+excerpt) alone, which is exactly what `authored_text` returns and
+`verify_forwarded_turn` compares. The owner words the authority is judged
 by are unchanged, no human message is synthesized and no gate is bypassed; the
 evidence is labelled nonhuman in the same model view, and it can no longer
 become a standalone request on any delivery path (started, steered or queued).

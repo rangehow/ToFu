@@ -30,6 +30,8 @@ pytestmark = pytest.mark.unit
 # Two different subscription plans, each with an authored roster.
 OPEnCODE_PLAN = 'opencode_go'
 ARK_PLAN = 'ark_coding_plan'
+COMMAND_CODE_PLAN = 'command_code'
+OPENDESIGN_PLAN = 'opendesign'
 
 
 def _template(key: str) -> dict:
@@ -89,7 +91,8 @@ def _routing_candidates(document: dict, provider: str, offering_id: str) -> list
         None, ProviderOfferingRef(provider, offering_id)))
 
 
-@pytest.mark.parametrize('key', [OPEnCODE_PLAN, ARK_PLAN])
+@pytest.mark.parametrize('key', [OPEnCODE_PLAN, ARK_PLAN,
+                              COMMAND_CODE_PLAN, OPENDESIGN_PLAN])
 def test_probe_success_leaves_only_the_listed_models(key):
     authored = _authored_wires(key)
     listed, unlisted = authored[:2], authored[-1]

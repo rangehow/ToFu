@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +16,11 @@ from lib.scheduler.conversation_dispatch import ScheduledTurnDispatch
 pytestmark = pytest.mark.unit
 OWNER = 7
 TEXT = '把 parser 的空指针修掉，\n并补一个回归测试。  '
+MULTI = ('先修 parser 的空指针，并补回归测试。\n'
+         '另外把 knowledge 论文的附录扩写得更详实。\n'
+         '还有整个项目从 Tofu 朝 Rust 迁移，这个做了吗？')
+PARSER_PART = '先修 parser 的空指针，并补回归测试。'
+PAPER_PART = '另外把 knowledge 论文的附录扩写得更详实。'
 # The fixture replaces the current-request resolution; one case needs the real one.
 CURRENT_REQUEST_SOURCE = forwarding._current_request_source
 
@@ -96,6 +102,82 @@ def test_forwards_the_owner_text_byte_identical_with_its_provenance(r):
     assert provisioned['settings'] == {'codeExecEnabled': True, 'searchMode': 'single'}
 
 
+def test_a_multi_project_owner_message_routes_only_each_projects_verbatim_part(r, tmp_path):
+    """2026-11-26: one owner message reached unrelated leads whole; each gets only its part."""
+    import hashlib
+    r.turns['human-1']['projection']['content'] = MULTI
+    paper_project = tmp_path / 'paper-project'
+    paper_project.mkdir()
+    first = r.route(project_path=r.project, source_turn_id='human-1', owner_excerpt=PARSER_PART,
+                    note='Parser work for this project.')
+    second = r.route(project_path=str(paper_project), source_turn_id='human-1', owner_excerpt=PAPER_PART,
+                     note='Appendix work for this project.')
+    parser_call, paper_call = r.calls
+    assert parser_call['message']['originalContent'] == PARSER_PART
+    assert paper_call['message']['originalContent'] == PAPER_PART
+    for call, own, other in ((parser_call, PARSER_PART, 'knowledge 论文'),
+                             (paper_call, PAPER_PART, 'parser 的空指针')):
+        assert own in call['message']['content'] and other not in call['message']['content']
+        assert 'only the verbatim part' in call['message']['content']
+        assert 'not your task' in call['message']['content']
+        assert 'Router note (reference only, not a task)' in call['message']['content']
+        assert (call['message']['origin']['forwardedFrom']['excerpt']
+                == hashlib.sha256(own.encode()).hexdigest())
+    # The Rust item belongs to no project here: it entered no project's request.
+    assert all('Rust 迁移' not in json.dumps(call['message'], ensure_ascii=False) for call in r.calls)
+    assert first['command_id'] != second['command_id']
+
+
+def test_an_item_that_belongs_to_no_project_is_never_forwarded(r):
+    r.turns['human-1']['projection']['content'] = MULTI
+    r.route(project_path=r.project, source_turn_id='human-1', owner_excerpt=PARSER_PART)
+    [call] = r.calls
+    assert call['message']['originalContent'] == PARSER_PART
+    for unassigned in ('knowledge 论文', 'Rust 迁移'):
+        assert unassigned not in json.dumps(call['message'], ensure_ascii=False)
+    # An unassigned item is not project work: the router home takes it, where the
+    # router handles or delegates it, and refusing the forward makes that explicit.
+    os.makedirs(r.scope['project_path'], exist_ok=True)
+    with pytest.raises(ValueError, match='delegate home work'):
+        r.route(project_path=r.scope['project_path'], source_turn_id='human-1',
+                owner_excerpt='还有整个项目从 Tofu 朝 Rust 迁移，这个做了吗？')
+    assert len(r.calls) == 1
+
+
+def test_an_owner_excerpt_must_be_a_verbatim_part_of_the_owner_message(r):
+    r.turns['human-1']['projection']['content'] = MULTI
+    with pytest.raises(ValueError, match='exact, contiguous part'):
+        r.route(project_path=r.project, source_turn_id='human-1',
+                owner_excerpt='修掉 parser 的空指针。')
+    assert not r.calls and not r.bindings.provisioned
+
+
+def test_a_boundary_whitespace_does_not_make_the_excerpt_unverbatim(r):
+    r.turns['human-1']['projection']['content'] = MULTI
+    r.route(project_path=r.project, source_turn_id='human-1',
+            owner_excerpt=' ' + PARSER_PART + '  ')
+    [call] = r.calls
+    assert call['message']['originalContent'] == PARSER_PART
+
+
+def test_owner_excerpt_is_part_of_the_forward_identity(r):
+    r.turns['human-1']['projection']['content'] = MULTI
+    first = r.route(project_path=r.project, source_turn_id='human-1', owner_excerpt=PARSER_PART)
+    again = r.route(project_path=r.project, source_turn_id='human-1', owner_excerpt=PARSER_PART,
+                    note='new evidence')
+    other = r.route(project_path=r.project, source_turn_id='human-1', owner_excerpt=PAPER_PART)
+    assert first['command_id'] == again['command_id']
+    assert first['command_id'] != other['command_id']
+    assert first['command_id'] != forward_command_id('router', {'turnId': 'human-1'}, r.project)
+
+
+def test_a_standing_instruction_forwards_its_whole_frozen_text(r):
+    with pytest.raises(ValueError, match='standing instruction'):
+        r.route(project_path=r.project, instruction_id='ri-1', event_id='dx:1',
+                owner_excerpt='part')
+    assert not r.calls
+
+
 def test_forwards_the_owner_images_and_media_refs_from_the_verified_source_turn(r):
     """2026-11-24: a screenshot named only in a Router note reached no project."""
     link = '/api/images/1795490773201_8db2cbc0.jpg'
@@ -140,6 +222,16 @@ def test_a_steered_owner_screenshot_reaches_the_forwarded_input(r, monkeypatch):
     assert 'attachments' not in call['message']
     assert result['forwarded_from'] == {'conversationId': 'router', 'turnId': 'reply-1',
                                         'steerId': steer_id}
+    # A steered multi-item message is scoped the same way: only the excerpt travels.
+    import hashlib
+    excerpt = TEXT.split('\n')[0]
+    r.route(project_path=r.project, source_steer_id=steer_id, owner_excerpt=excerpt)
+    scoped = r.calls[1]
+    assert scoped['message']['originalContent'] == excerpt
+    assert scoped['message']['images'] == [{'preview': link, 'url': link, 'caption': 'owner shot'}]
+    assert scoped['message']['origin']['forwardedFrom'] == {
+        'conversationId': 'router', 'turnId': 'reply-1', 'steerId': steer_id,
+        'excerpt': hashlib.sha256(excerpt.encode()).hexdigest()}
 
 
 def test_replay_reuses_the_command_and_the_existing_project_router(r):
@@ -173,7 +265,7 @@ def test_note_is_nonhuman_context_of_the_same_request_never_the_owner_text(r, fo
 
 QUESTION_ID = 'hg_9c30b4894d4c'
 QUESTION = '是否给百炼 Token Plan 一个只读 RAM AccessKey？'
-PROJECT_QUESTION_ID = 'hg_project_question'
+PROJECT_QUESTION_ID = 'hg_0123456789ab'
 
 
 @pytest.fixture
@@ -220,7 +312,34 @@ def test_the_documented_answer_note_attaches_the_same_attribution(r, questions):
     [call] = r.calls
     forwarded = call['message']['origin']['forwardedFrom']
     assert forwarded['questionId'] == QUESTION_ID and forwarded['question'] == QUESTION
-    assert 'Router note (evidence):' in call['message']['content']
+    assert 'Router note (reference only, not a task):' in call['message']['content']
+
+
+def test_a_note_names_the_recorded_question_in_any_phrasing(r, questions):
+    """2026-11-26 production: "Owner's answer to question hg_…", with no explicit argument."""
+    r.route(project_path=r.project, source_turn_id='human-1',
+            note=f"Owner's answer to question {QUESTION_ID} (百炼 Token Plan 只读 RAM AccessKey): "
+                 'the owner says to use the API key already entered in login.')
+    [call] = r.calls
+    forwarded = call['message']['origin']['forwardedFrom']
+    assert forwarded['questionId'] == QUESTION_ID and forwarded['question'] == QUESTION
+    assert call['message']['originalContent'] == TEXT
+    assert QUESTION_ID in call['message']['content'] and QUESTION in call['message']['content']
+
+
+def test_a_note_naming_two_recorded_questions_attributes_neither(r, questions):
+    r.route(project_path=r.project, source_turn_id='human-1',
+            note=f'Answers question {QUESTION_ID}; also see {PROJECT_QUESTION_ID}.')
+    [call] = r.calls
+    assert 'questionId' not in call['message']['origin']['forwardedFrom']
+    assert 'forwarded from Global Router conversation router' in call['message']['content']
+
+
+def test_a_note_resolves_one_recorded_question_among_unknown_ids(r, questions):
+    r.route(project_path=r.project, source_turn_id='human-1',
+            note=f'Answers question {QUESTION_ID}; hg_ffffffffffff is unrelated.')
+    [call] = r.calls
+    assert call['message']['origin']['forwardedFrom']['questionId'] == QUESTION_ID
 
 
 def test_an_unknown_or_foreign_question_never_labels_the_forward(r, questions):

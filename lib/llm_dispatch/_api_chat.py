@@ -10,7 +10,7 @@ import time
 from lib.log import get_logger
 from lib.secret_envelope import secret_hint
 from lib.llm_dispatch._api_budget import _raise_dispatch_exhausted, _saturation_budget_secs, _saturation_escalate, _unix_time_ns, _validate_429_attempt_budget
-from lib.llm_dispatch._api_contention import _admit_or_defer_shared_contention, _note_paced_send_answered, _note_shared_contention_recovered, _paced_call
+from lib.llm_dispatch._api_contention import _admit_or_defer_shared_contention, _current_provider_hold, _note_dispatch_wait, _note_paced_send_answered, _note_shared_contention_recovered, _paced_call, _provider_hold_scope
 from lib.llm_dispatch._api_hygiene import (
     _audit_severity_downgrade,
 )
@@ -94,6 +94,11 @@ def dispatch_chat(messages, *, max_tokens=4096, temperature=0,
     # change is discoverable in audit.log without a code-search.
     _audit_severity_downgrade()
     max_429_attempts = _validate_429_attempt_budget(max_429_attempts)
+    if abort_check is None:
+        # A task-bound auxiliary call (compaction, direct dispatch) still
+        # honors the owning task's Stop during a multi-hour provider wait.
+        from lib.tasks_pkg.task_scope import current_task_abort_check
+        abort_check = current_task_abort_check()
     dispatcher = timed_call('route_resolution', get_dispatcher)
     excluded_models = set(exclude_models) if exclude_models else set()
 
@@ -190,9 +195,23 @@ def dispatch_chat(messages, *, max_tokens=4096, temperature=0,
                 if not _slots_exist and _held_routes:
                     if state.credential_outage.retry_cooled():
                         continue
+                    _note_dispatch_wait()
                     _queue_sleep(state.held_probe_delay_s())
                     continue
-                _queue_sleep(0.3)
+                hold = _current_provider_hold(
+                    state, dispatcher, capability,
+                    exclude_models=state.exclude,
+                    exclude_keys=(state.exclude_keys | state.exclude_keys_durable
+                                  | state.credential_outage.keys),
+                    exclude_pairs=(state.exclude_pairs | state.exclude_pairs_durable
+                                   | _held_routes),
+                    prefer_model=prefer_model if strict_model else None)
+                announced = bool(getattr(state, 'provider_wait_announced', False))
+                with _provider_hold_scope(
+                        state, hold, announce=not announced) as announced_now:
+                    _queue_sleep(0.3)
+                if announced_now:
+                    state.provider_wait_announced = True
                 state.note_cooldown_cycle()
                 if state.capacity_wait_cycles % 20 == 0:
                     logger.info(
@@ -353,7 +372,19 @@ def dispatch_chat(messages, *, max_tokens=4096, temperature=0,
                 raise
             retry_delay = failure_policy.handle(error, slot, tag=tag)
             if retry_delay > 0:
-                _queue_sleep(retry_delay)
+                hold = _current_provider_hold(
+                    state, dispatcher, capability,
+                    exclude_models=state.eff_exclude_models(),
+                    exclude_keys=state.eff_exclude_keys(),
+                    exclude_pairs=state.eff_exclude_pairs(),
+                    prefer_model=prefer_model if strict_model else None)
+                announced = bool(getattr(
+                    state, 'provider_wait_announced', False))
+                with _provider_hold_scope(
+                        state, hold, announce=not announced) as announced_now:
+                    _queue_sleep(retry_delay)
+                if announced_now:
+                    state.provider_wait_announced = True
 
     _raise_dispatch_exhausted(state.last_err, max_retries=max_retries,
                               capability=capability, prefer_model=prefer_model,

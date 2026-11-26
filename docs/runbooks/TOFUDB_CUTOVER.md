@@ -310,6 +310,14 @@ lands, the line is mandatory.
 
 Failure: `cp -p "$BK/env.before" .env`, stay on SQLite.
 
+**Startup guard.** A completed import, not the key edit, is what makes the
+native authority servable. If `data/tofudb-authority` is absent or still empty
+while `data/tofu.db` holds bytes, `lib/storage_authority_sql/native_launch.py`
+refuses before `tofu-db init`/`serve` and reports `existing SQLite authority …
+Import it first`. The same guard covers an interrupted step 4 (init done,
+import failed) and a bare `.env` edit. Do not delete or move `data/tofu.db` to
+silence it.
+
 ---
 
 ## 7. Restart on the native authority
@@ -331,6 +339,10 @@ Success:
 
 Failure `UncertifiedEngineRefusedError`: the record does not cover the
 restarted commit/contract; **do not** override. Go to step 9.
+
+Failure `StorageError database_unavailable` naming an existing SQLite
+authority: the import did not complete, or the target is still init-only.
+Return to step 4; never delete either authority to get past the refusal.
 
 ---
 
@@ -420,6 +432,27 @@ Legacy operator tool (do not use):
    so a mid-Turn switch fails with the settle refusal. Use the maintenance
    window above when any Turn is active.
 
+Fixed during the 2026-11-26 live-shape measurement:
+
+8. Large `storage_events.event_json` rows are stored in the SQL authority's
+   private `tofu.task-event.zlib.v1` envelope. The importer forwarded the
+   envelope bytes to `migration.storage.event.restore`, whose indexed JSON
+   projection rejected them with `database_integrity_error: indexed event JSON
+   is invalid`. `_storage_event_document` now decodes through
+   `lib/storage_authority_sql/task_event_codec.py`; the native target receives
+   the exact decoded JSON bytes. Covered by
+   `tests/tofudb/test_tofudb_migration_import.py::test_import_storage_events_decodes_compressed_task_payload`.
+
+9. The turns-domain refusal (`turn snapshot is invalid`, former blocker 7) is
+   fixed by one contract bound: `conversation_turns.maximumPresentationIdCharacters`
+   in `contracts/tofudb_ir_v1.json` (512 characters, the existing live-create
+   limit). Live native creation, the SQL write path, the offline importer and
+   the native restore all consume the generated constant; restore accepts the
+   129-character production identity and preserves it byte-for-byte, while a
+   513-character value is still refused rather than truncated. The full
+   7.66 GiB import was not re-run in this change; the turns-domain validation
+   that produced the refusal no longer rejects these rows.
+
 ---
 
 ## Rehearsal evidence (2026-11-25, copies only)
@@ -449,3 +482,44 @@ Exact commands and outputs are in the final report. Summary:
   (4.7 GB: 142 conversations, 615 turns, 489k attempt events, 726k storage
   events, 487k sync changes, 51k receipts; a partial attempt-events import was
   stopped after the preflight and is not a certification result).
+
+## Live-shape import measurement (2026-11-26, read-only snapshot)
+
+This measured the actual `data/tofu.db` without stopping or writing it. The
+source was 8,228,982,784 bytes (7.66 GiB) plus a 42,493,712-byte WAL when the
+snapshot started; it grew to 8,250,949,632 bytes plus a 145,584,352-byte WAL
+during the 51-second snapshot window, confirming active writes.
+
+- `VACUUM INTO` from a `mode=ro` connection: 42.43 s, 8,184,565,760 bytes,
+  `PRAGMA integrity_check=ok` (9.10 s). Snapshot counts: 268 conversations,
+  1,236 turns, 1,041 attempts, 752,366 attempt events, 22 running attempts,
+  22 projection checkpoints.
+- Settling the scratch copy: 3.39 s; 22 running attempts and 22 checkpoints to
+  zero, 22 attempt events added (752,388). The live source was not settled:
+  `scripts/tofudb_settle_source.py` refuses while `data/.server.lock` exists.
+- First import pass: 4,515.79 s (75.3 min), 2.9 GB target, five complete
+  domains (752,388 attempt events, 1,041 attempts, 268 conversations). It then
+  failed `turn snapshot is invalid` on the 129-character presentation IDs
+  (since fixed; see item 9). This is a measured lower bound for the import phase, not the full
+  window.
+- A scratch-only normalization of the seven IDs (integrity still `ok`, counts
+  unchanged; the live source held nine by 18:12) completed the turns domain
+  (1,236) and then exposed blocker 8;
+  the decode fix is in this tree. A further resume imported 403,968 of
+  1,017,139 `storage_events` rows before it was stopped to verify the partial
+  target; no full-import wall-clock total is claimed here.
+- Partial-target verification: `--rollback` in 104.25 s returned
+  `rollbackSafe=true`, `sourceUntouched=true`,
+  `incompleteDomains=["storage_events"]`, six complete domains and 65 unchanged
+  domains. `tofu-db verify` in 33.72 s returned `verdict=ok missing_blocks=0`
+  on the 6.3 GB target at that point; `conversation_headers` was 268 and one
+  coordinator conversation matched the source exactly at 168 turns / 85
+  attempts. The importer never printed `ok/planId`, because the source blockers
+  above prevent a complete pass.
+- The production server restarted at 15:42 (manager log) while this measurement
+  ran; this task did not issue it. The production selection stayed SQLite,
+  `data/tofudb-authority` stayed absent, and `.env` kept its 2026-11-24 mtime
+  and no backend key. By 15:50 the live source had grown to 11,188,944,896
+  bytes, 330 conversations, 1,483 turns, 1,281 attempts and 1,022,279 attempt
+  events; a cutover must freeze a source of that current size, not this
+  snapshot's.

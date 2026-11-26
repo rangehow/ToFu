@@ -508,6 +508,8 @@ never creates a second Provider, roster or disconnect identity
 | `ark_coding_plan` | `https://ark.cn-beijing.volces.com/api/coding/v3` | [Ark Coding Plan](https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview) |
 | `minimax_mplan` | `https://api.minimax.cn/v1` | [MiniMax M Plan](https://platform.minimax.cn/docs/m-plan/faq) |
 | `opencode_go` | `https://opencode.ai/inference/go/openai/v1` | [OpenCode Go](https://opencode.ai/docs/console/go/) |
+| `opendesign` | `https://amr-link.open-design.ai/v1` | [OpenDesign pricing](https://open-design.ai/pricing/) |
+| `command_code` | `https://api.commandcode.ai/provider/v1` | [Command Code models](https://commandcode.ai/docs/reference/cli/models) |
 
 `opencode_go` uses OpenCode's Chat Completions face. The Go page states that
 every API serves every paid Go text model and translates the request to the
@@ -528,6 +530,28 @@ roster models, including Qwen4-Max,
 Muse Spark 1.2, MiniMax M3.1 Flash, Hy3 and Hy4 Preview, have official Model
 facts and admit as `ready`.
 
+`opendesign` is OpenDesign Cloud's OpenAI-compatible link endpoint. The key is
+created at `https://open-design.ai/cloud/api-keys` and is distinct from a BYOK
+provider key; API calls and the OpenDesign app share the workspace's Coding
+Plan credits. The cold-start roster is the Coding Plan models every paid
+workspace lists (Go and above). Top Models are absent because a Go workspace
+cannot use them; the authenticated listing settles membership. DeepSeek V4.1
+Flash Eco is the slower serving tier of V4.1 Flash and rides the same recipe's
+`request_ids`. The wallet percentage is a console control-plane read, so the
+plan key cannot produce a provider quota and the card states
+`account_credential_required`.
+
+`command_code` is Command Code's Provider API, which serves OpenAI Chat
+Completions, OpenAI Responses and Anthropic Messages. The same key
+authenticates the CLI and the API. Its public `/provider/v1/models` listing
+carries each model's `supported_endpoints`; discovery projects those into the
+`api_faces` vocabulary so a decision-only `/v1/systemone` row is never chat
+supply. Because that listing answers without authentication, Connect additionally
+proves key possession against `/alpha/whoami?limits=1` before staging a
+credential. The cold-start roster seeds only the public listing's models whose
+exact identity already has maintained Model facts; the authenticated listing
+supplies the rest. GOAT and above meter API calls against included plan
+credits; the Go plan's allowance never pays an API request.
 
 `kimi_code` maps Kimi's plan wire names onto the maintained Moonshot
 identities (`k3.1-pro` → `kimi-k3.1-pro`, `k3-256k` and `k3` → `kimi-k3`,

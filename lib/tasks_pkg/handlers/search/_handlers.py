@@ -126,6 +126,7 @@ def _handle_web_search(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, 
     freshness = fn_args.get('freshness', '')
     vertical_param = fn_args.get('vertical', 'auto')
     user_question = task.get('lastUserQuery', '')
+    ui_language = str(cfg.get('uiLang') or '')
 
     # ── Fast-path: refuse empty or over-long queries before hitting the
     # orchestrator (5 engines + retry + browser fallback ≈ 4s of wasted work).
@@ -152,8 +153,11 @@ def _handle_web_search(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, 
                 task, binding, repair=True,
                 emit=lambda event: append_event(task, {'type': 'tool_progress',
                     'roundNum': rn, 'toolCallId': tc_id, **event})):
+        search_kwargs = {'vertical': vertical_param}
+        if ui_language:
+            search_kwargs['ui_language'] = ui_language
         results, search_diag, engine_breakdown, vertical_result = search_core._web_search_one(
-            query, user_question, freshness, vertical=vertical_param)
+            query, user_question, freshness, **search_kwargs)
     display_results = _format_search_display_for_results(results)
 
     if not display_results:
@@ -207,6 +211,7 @@ def _handle_web_search_batch(task, tc, fn_name, tc_id, fn_args, queries, rn, rou
     user_question = task.get('lastUserQuery', '')
     freshness = fn_args.get('freshness', '')
     batch_vertical = fn_args.get('vertical', 'auto')
+    ui_language = str(cfg.get('uiLang') or '')
     MAX_BATCH = 5
 
     query_specs = []  # list of (query_str, freshness_str, vertical_str)
@@ -240,8 +245,11 @@ def _handle_web_search_batch(task, tc, fn_name, tc_id, fn_args, queries, rn, rou
                     task, binding, repair=True,
                     emit=lambda event: append_event(task, {'type': 'tool_progress',
                         'roundNum': rn, 'toolCallId': tc_id, **event})):
+            search_kwargs = {'vertical': v}
+            if ui_language:
+                search_kwargs['ui_language'] = ui_language
             results, search_diag, engine_breakdown, vertical_result = search_core._web_search_one(
-                q, user_question, f, vertical=v)
+                q, user_question, f, **search_kwargs)
         return (q, results, search_diag, engine_breakdown, vertical_result)
 
     ran = iter(run_batch_concurrent(runnable, _worker, max_workers=5, tag='Search',

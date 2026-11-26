@@ -32,6 +32,10 @@ PLANS = {
                       'https://platform.minimax.cn/console/plan'),
     'opencode_go': ('https://opencode.ai/inference/go/openai/v1',
                     'https://opencode.ai/console/go'),
+    'opendesign': ('https://amr-link.open-design.ai/v1',
+                   'https://open-design.ai/cloud/api-keys'),
+    'command_code': ('https://api.commandcode.ai/provider/v1',
+                     'https://commandcode.ai/settings/keys'),
 }
 
 
@@ -168,6 +172,52 @@ def test_plan_offerings_carry_no_price_tier(templates, key):
     assert not any(MANAGED_TIER_TAGS & set(row['capabilities'])
                    for row in bundle['offerings'])
     assert all('text' in row['capabilities'] for row in bundle['offerings'])
+
+
+def test_opendesign_fallback_is_its_documented_coding_plan_roster():
+    bundle = compile_provider_template_bundle('opendesign')
+    wires = {row['wire_model_id'] for row in bundle['deployments']}
+    assert {'deepseek-v4.1-flash', 'deepseek-v4.1-flash-eco',
+            'minimax-m3.1-flash', 'mimo-v2.6-flash', 'mimo-v2.6-pro',
+            'hy4-preview', 'deepseek-v4-flash',
+            'deepseek-v4-flash-vision-exp', 'deepseek-v4-pro',
+            'glm-5.3-flash', 'kimi-k2.7-code'} == wires
+
+
+def test_command_code_fallback_uses_the_public_listing_wire_ids():
+    bundle = compile_provider_template_bundle('command_code')
+    wires = {row['wire_model_id'] for row in bundle['deployments']}
+    assert {'deepseek/deepseek-v4-pro', 'moonshotai/Kimi-K3.1-Pro',
+            'z-ai/glm-5.3-flash', 'Qwen/Qwen4-Max',
+            'tencent/hy4-preview', 'claude-sonnet-5-5',
+            'gpt-6-luna', 'xai/grok-4.7'} <= wires
+    assert 'typesafe/jev' not in wires
+
+
+def test_a_probed_plan_listing_is_the_member_set_and_drops_non_chat_rows():
+    bundle = compile_provider_template_bundle(
+        'command_code',
+        probed_models=[
+            {'model_id': 'deepseek/deepseek-v4.1-flash',
+             'api_faces': ['chat-completions', 'responses']},
+            # A decision endpoint on its own cannot serve chat, even when the
+            # vendor's public listing returns it beside chat models.
+            {'model_id': 'typesafe/jev', 'api_faces': ['systemone']},
+        ])
+    assert {row['wire_model_id'] for row in bundle['deployments']} == {
+        'deepseek/deepseek-v4.1-flash'}
+
+
+def test_an_opendesign_probe_keeps_chat_models_and_drops_media_rows():
+    bundle = compile_provider_template_bundle(
+        'opendesign',
+        probed_models=[
+            {'model_id': 'deepseek-v4.1-flash',
+             'api_faces': ['chat-completions']},
+            {'model_id': 'seedream-5.5', 'api_faces': ['images']},
+        ])
+    assert {row['wire_model_id'] for row in bundle['deployments']} == {
+        'deepseek-v4.1-flash'}
 
 
 def test_subscription_templates_never_author_model_facts(templates):

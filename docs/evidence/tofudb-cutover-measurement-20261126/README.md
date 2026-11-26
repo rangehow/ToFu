@@ -190,28 +190,85 @@ scan returns `storage-events:`
 returns the native prefix, so the existing round-trip/resume test catches the
 regression.
 
-### Resume
+### Resume (2026-11-26 23:10 → 2026-11-27 01:50 +08:00)
 
-A resumed run uses the same checkpoint and target (the checkpoint plan digest
-`bb39eced…` still matches; the source binding is unchanged). It re-imports
-the seven stale rows, runs the catalog scan with the corrected label, then
-imports the remaining domains. Final wall clock, target size, native
-`verify`, and `--rollback` results are appended when it completes.
+The cursor fix allowed the checkpoint to resume. `storage_events` completed
+after a domain-completion scan of 14,374 pages / 1,839,847 rows (about
+1 h 50 m). The next domain, `conversation_sync_events`, has no native batch
+restore: each source row is one `migration.conversation.sync.event.restore`
+with a strict commit. Measured rate: 13,056 → 40,112 rows in 26.5 min
+(1,022/min), then 40,112 → 56,352 in 15.9 min (1,025/min). The run was
+stopped with SIGTERM at 57,552 rows; the checkpoint is durable and resumable.
+
+| Item | Value |
+|---|---:|
+| resume wall clock | 2:39:37 (9,577 s) |
+| resume maximum RSS | 611,780 KiB |
+| target bytes at stop | 18,847,477,773 (17.55 GiB) |
+| sync events / changes | 57,552 of 1,099,442 |
+| projected remaining sync rows | (1,099,442 − 57,552) / 1,015 ≈ 1,026 min ≈ 17.1 h |
+
+The import did not produce `ok`/`planId`. The key domains are complete; the
+sync-event domain is not.
+
+### Rollback and native verify (partial target)
+
+`--rollback` (2:39.02, 189,640 KiB max RSS): `rollbackSafe=true`,
+`sourceUntouched=true`, `completeDomains=7` (`tenant_users`, `trash`,
+`conversations`, `attempts`, `attempt_events`, `turns`, `storage_events`),
+`incompleteDomains=['conversation_sync_events']`, `unchangedDomains=64`.
+
+`tofu-db verify` (3:43.64, 7,092,720 KiB max RSS): `verdict=ok`,
+`missing_blocks=0`, `payload_segments_ok=467/467`, `pages_verified=782550`,
+`semantic_verified=107069`, `history_blocks_verified=2384365`,
+`wal_blocks_verified=10884`.
+
+### Key counts
+
+| Table | Source (settled copy) | Target | Evidence |
+|---|---:|---:|---|
+| conversations | 352 | 352 | native `conversation_headers` |
+| turns | 1,625 | 1,625 | checkpoint `turns` complete |
+| attempts | 1,423 | 1,423 | checkpoint `attempts` complete |
+| attempt events | 1,095,837 | 1,095,837 | checkpoint `attempt_events` complete |
+| storage events | 1,839,847 | 1,839,847 | checkpoint + 14,374-page catalog walk |
+| sync events / changes | 1,099,442 | 57,552 | incomplete, stopped |
+| command receipts | 131,678 | 0 | unchanged domain |
+| raw archives | 25,850 | 0 | unchanged domain |
+
+The partial target's SQL catalog refused global `generation_attempts` and
+`conversation_turns` (`database_protocol_error`); `conversation_headers`
+answered 352. The completed-domain checkpoint counts are the importer's own
+independent target enumeration, and `rollbackSafe`/`sourceUntouched` are true.
 
 ## 6. Maintenance-window estimate
 
-Measured components available now:
+Measured components:
 
 - clean server stop: 1.4 s after SIGTERM (observed in
   `logs/server-manager.log`; not issued by this task);
 - restart request-to-ready: 35.3 s (8.9 s to spawn, 25.7 s boot), same log;
 - settle: 3.39 s for 11 running attempts/checkpoints;
+- import work so far: 4:43:32 (through the storage-event rows) + 1 h 50 m
+  (storage-event catalog scan) + 2:39:37 (resume to 57,552 sync rows) ≈
+  9 h 13 m;
+- rollback: 2:39.02; native verify: 3:43.64;
 - `.env` edit: sub-second;
-- import, backup, native verify, rollback: pending.
+- backup: 10.73 s for the 11,776,622,592-byte settled snapshot with
+  `cp --reflink=auto`; the volume refused reflink (`Operation not supported`),
+  so this was a full copy.
 
-The minimum window is the sum of stop, settle, backup, full import, verify,
-rollback (if run before the flip), `.env`, and restart. The import dominates;
-a snapshot cannot be pre-loaded because there is no delta import.
+The remaining sync rows alone project to ~17.1 h from the measured rate, and
+the sync domain still needs its own catalog scan (the storage-event scan ran
+1,839,847 rows in ~1 h 50 m, i.e. ~16.7k rows/min). The 64 unchanged domains
+(command receipts 131,678, raw archives 25,850 and the rest) are additional.
+The minimum full maintenance window with the current strict per-row
+sync-event lane is therefore **>27 h** (about 9 h 13 m already measured +
+17.1 h sync rows + ~1.1 h sync scan + the remaining domains), before backup,
+verify, rollback and restart. A single-window cutover is not operationally
+viable without a batch sync-event restore (or an explicit, separately
+authorized durability/offline path). The snapshot cannot be pre-loaded
+because the importer has no delta mode.
 
 ## 7. Scratch location and cleanup
 

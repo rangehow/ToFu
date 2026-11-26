@@ -1,11 +1,20 @@
-/** Antigravity's disposable Subscription Login card. The OAuth tab owns its
- * status, sign-in and prompts; none can publish after the tab retires. */
-import {ApiError} from '../../api/errors';
-import type {AntigravityState, createOauthEndpoints} from '../../api/endpoint-registry/oauth';
+/** Antigravity's Subscription Login account card.
+ *
+ * Antigravity is a subscription product, but Google prohibits third-party
+ * login and publishes no third-party quota API. The card therefore connects
+ * the official CLI's Google session (the credential stays in Google's
+ * keyring), verifies it by opening an authenticated ACP session, records the
+ * verified host-profile binding, and states why no numeric quota is shown.
+ * The one-off prompt capability lives under Settings → MCP, not here.
+ */
+import type {
+  AntigravityModel, AntigravityState, createOauthEndpoints,
+} from '../../api/endpoint-registry/oauth';
+import {brandIconHtml} from '../../core/model-brand-icons';
 import {featureRegistry} from '../../feature-registry';
 import {t} from '../../i18n';
 import {createLifecycleScope, type LifecycleScope} from '../../lifecycle';
-import {createButton, createField, setFieldError} from '../../ui';
+import {createButton} from '../../ui';
 import {currentSettingsReadSession, type SettingsReadSession} from './panel-read-session';
 
 const LOGIN_COMMAND = 'agy acp --login';
@@ -27,64 +36,59 @@ function createCard() {
   card.setAttribute('aria-label', 'Antigravity');
   const header = document.createElement('div');
   header.className = 'oauth-provider-header';
+  const icon = document.createElement('span');
+  icon.className = 'oauth-provider-icon';
+  icon.setAttribute('aria-hidden', 'true');
+  icon.innerHTML = brandIconHtml('antigravity', 20);
   const name = document.createElement('h3');
   name.className = 'oauth-provider-name';
   name.tabIndex = -1;
   name.textContent = 'Antigravity';
+  const method = document.createElement('span');
+  method.className = 'oauth-account-method';
   const status = document.createElement('span');
   status.setAttribute('role', 'status');
   const actions = document.createElement('div');
   actions.className = 'oauth-provider-actions';
-  const refresh = createButton({label: t('settings.oauthAntigravityRefresh'), size: 'sm', wrap: true});
-  const login = createButton({label: t('settings.oauthAntigravityLogin'), variant: 'primary', size: 'sm', wrap: true});
+  const connect = createButton({label: t('settings.oauthAntigravityConnect'), variant: 'primary', size: 'sm', wrap: true});
   const cancel = createButton({label: t('common.cancel'), size: 'sm', wrap: true});
+  const logout = createButton({label: t('settings.oauthAntigravityDisconnect'), variant: 'danger', size: 'sm', wrap: true});
   const install = createButton({label: t('settings.oauthAntigravityInstallRetry'), size: 'sm', wrap: true});
+  const refresh = createButton({label: t('settings.oauthAntigravityRefresh'), size: 'sm', wrap: true});
   install.hidden = true;
-  actions.append(login, cancel, install, refresh);
-  header.append(name, status, actions);
+  actions.append(connect, cancel, logout, install, refresh);
+  header.append(icon, name, method, status, actions);
 
+  const description = document.createElement('p');
+  description.className = 'oauth-provider-desc';
+  const account = document.createElement('p');
+  account.className = 'oauth-provider-desc';
+  account.setAttribute('aria-live', 'polite');
+  const quota = document.createElement('p');
+  quota.className = 'oauth-provider-desc';
   const installNotice = document.createElement('p');
   installNotice.className = 'oauth-provider-desc';
   installNotice.setAttribute('aria-live', 'polite');
-  const setup = document.createElement('p');
-  setup.className = 'oauth-provider-desc';
   const browserHint = document.createElement('p');
   browserHint.className = 'oauth-provider-desc';
-  const form = document.createElement('form');
-  const fields = document.createElement('div');
-  fields.className = 'ui-stack ui-stack--bounded';
-  const prompt = document.createElement('textarea');
-  prompt.className = 'ui-input';
-  prompt.rows = 3;
-  const field = createField({label: t('settings.oauthAntigravityPrompt'), control: prompt});
-  const disclosure = document.createElement('p');
-  disclosure.className = 'ui-field__hint ui-text-block';
-  const sendRow = document.createElement('div');
-  sendRow.className = 'ui-row';
-  const send = createButton({label: t('settings.oauthAntigravitySend'), variant: 'primary',
-    size: 'sm', type: 'submit', wrap: true});
-  sendRow.append(send);
-  const output = document.createElement('pre');
-  output.className = 'ui-text-block';
-  output.setAttribute('aria-live', 'polite');
-  fields.append(field.el, disclosure, sendRow, output);
-  form.append(fields);
-  card.append(header, installNotice, browserHint, setup, form);
-  return {card, status, installNotice, setup, browserHint, login, cancel, install, refresh,
-    form, prompt, field, disclosure, send, output};
+  const setup = document.createElement('p');
+  setup.className = 'oauth-provider-desc';
+  card.append(header, description, account, quota, installNotice, browserHint, setup);
+  return {card, icon, status, method, description, account, quota, installNotice,
+    browserHint, setup, connect, cancel, logout, install, refresh};
 }
 
 function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleScope {
   const scope = createLifecycleScope();
-  const {card, status, installNotice, setup, browserHint, login, cancel, install, refresh,
-    form, prompt, field, disclosure, send, output} = createCard();
+  const {card, status, method, description, account, quota, installNotice,
+    browserHint, setup, connect, cancel, logout, install, refresh} = createCard();
   const current = () => !scope.signal.aborted && session.isCurrent() && card.isConnected;
   const api = () => (featureRegistry.Api as {oauth: ReturnType<typeof createOauthEndpoints>}).oauth;
   let state: AntigravityState = 'unavailable';
-  let pending: 'status' | 'install' | 'login' | 'prompt' | null = null;
+  let pending: 'status' | 'install' | 'login' | 'verify' | 'logout' | null = null;
+  let models: AntigravityModel[] = [];
   let browserLoginAvailable = false;
-  let loginRequest: AbortController | null = null;
-  let invalidPrompt = false;
+  let actionRequest: AbortController | null = null;
   // The card installs a missing vendor CLI once per mount, without asking:
   // a refused or failed install stays visible and retryable.
   let autoInstallTried = false;
@@ -97,46 +101,46 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
     installNotice.hidden = !build;
   }
 
-  function updateSend() { send.disabled = pending !== null || prompt.value.trim() === ''; }
   function render() {
     const badge = pending ? ' pending' : state === 'ready' ? ' authenticated' : '';
     status.className = `oauth-status-badge${badge}`;
-    status.textContent = t(pending === 'status' ? 'settings.loadingStatus'
+    status.textContent = t(pending === 'status' || pending === 'verify' ? 'settings.loadingStatus'
       : pending === 'install' ? 'settings.oauthAntigravityInstalling'
       : pending === 'login' ? 'settings.oauthWaitingAuth'
-      : pending === 'prompt' ? 'settings.oauthAntigravitySending' : stateLabels[state]);
-    const canLogin = state === 'login_required' && browserLoginAvailable;
-    login.hidden = !canLogin || pending === 'login';
-    login.disabled = pending !== null;
+      : pending === 'logout' ? 'settings.oauthAntigravityDisconnecting' : stateLabels[state]);
+    const canConnect = state === 'login_required' && browserLoginAvailable;
+    connect.hidden = !canConnect || pending === 'login';
+    connect.disabled = pending !== null;
     cancel.hidden = pending !== 'login';
-    browserHint.hidden = !canLogin;
+    logout.hidden = state !== 'ready' || pending !== null;
+    logout.disabled = pending !== null;
+    browserHint.hidden = !canConnect;
     const command = state === 'missing_cli'
       ? 'curl -fsSL https://antigravity.google/cli/install.sh | bash' : LOGIN_COMMAND;
     setup.textContent = state === 'missing_cli' ? t('settings.oauthAntigravitySetup', {command}) : command;
     // The manual command is the fallback, not the first instruction.
-    setup.hidden = !((state === 'missing_cli' && installFailed) || state === 'login_required');
+    setup.hidden = !((state === 'missing_cli' && installFailed)
+      || (state === 'login_required' && !canConnect));
     install.hidden = !(state === 'missing_cli' && installFailed);
     install.disabled = pending !== null;
-    form.hidden = state !== 'ready';
     refresh.disabled = pending !== null;
-    prompt.readOnly = pending !== null;
-    updateSend();
-  }
-  function updateFieldError(invalid: boolean) {
-    invalidPrompt = invalid;
-    setFieldError(field, invalid ? t('settings.oauthAntigravityInvalidPrompt') : null);
+    account.hidden = state !== 'ready' && state !== 'login_required';
+    account.textContent = state === 'ready'
+      ? t('settings.oauthAntigravityAccountReady', {count: models.length})
+      : t('settings.oauthAntigravityAccountUnconnected');
+    quota.hidden = state !== 'ready';
+    quota.textContent = t('settings.oauthAntigravityQuotaCliOnly');
   }
   function translate() {
+    method.textContent = t('settings.subscriptionAccountMethodCli');
+    description.textContent = t('settings.oauthAntigravityAccountDesc');
     browserHint.textContent = t('settings.oauthAntigravityBrowserHint');
-    login.textContent = t('settings.oauthAntigravityLogin');
+    connect.textContent = t('settings.oauthAntigravityConnect');
     cancel.textContent = t('common.cancel');
-    disclosure.textContent = t('settings.oauthAntigravityDisclosure');
+    logout.textContent = t('settings.oauthAntigravityDisconnect');
     refresh.textContent = t('settings.oauthAntigravityRefresh');
     install.textContent = t('settings.oauthAntigravityInstallRetry');
     if (installMessage) installNotice.textContent = installMessage();
-    send.textContent = t('settings.oauthAntigravitySend');
-    field.el.querySelector('label')!.textContent = t('settings.oauthAntigravityPrompt');
-    updateFieldError(invalidPrompt);
     render();
   }
   async function installCli(): Promise<void> {
@@ -175,69 +179,71 @@ function mountCard(panel: HTMLElement, session: SettingsReadSession): LifecycleS
     if (usable && current()) void run('status');
   }
 
-  async function run(action: 'status' | 'login' | 'prompt', promptText = '') {
+  async function run(action: 'status' | 'login' | 'verify' | 'logout') {
     if (!current() || pending) return;
-    const sending = action === 'prompt';
-    const request = action === 'login' ? new AbortController() : null;
+    const request = action === 'login' || action === 'logout' ? new AbortController() : null;
     const abort = () => request?.abort();
     if (request) scope.signal.addEventListener('abort', abort, {once: true});
-    loginRequest = request;
+    actionRequest = request;
     pending = action;
-    updateFieldError(false);
-    if (sending) output.textContent = '';
     render();
+    let next: 'verify' | null = null;
     try {
       const options = {signal: request?.signal ?? scope.signal};
-      const result = sending ? await api().antigravityPrompt(promptText, options)
-        : request ? await api().antigravityLogin(options) : await api().antigravityStatus(options);
+      const result = action === 'login' ? await api().antigravityLogin(options)
+        : action === 'logout' ? await api().antigravityLogout(options)
+        : action === 'verify' ? await api().antigravityVerify(options)
+        : await api().antigravityStatus(options);
       if (!current() || request?.signal.aborted) return;
       state = Object.hasOwn(stateLabels, result.state) ? result.state : 'unavailable';
-      browserLoginAvailable = 'browser_login_available' in result && result.browser_login_available === true;
-      if (sending && state === 'ready') {
-        if ('text' in result && typeof result.text === 'string') {
-          output.textContent = result.text;
-          prompt.value = '';
-        } else state = 'unavailable';
-      }
-    } catch (error) {
+      browserLoginAvailable = result.browser_login_available === true;
+      models = Array.isArray(result.models) ? result.models : [];
+      if (action === 'login' && state === 'ready') next = 'verify';
+      if (action === 'logout' && state === 'login_required') models = [];
+    } catch {
       if (!current() || request?.signal.aborted) return;
-      if (sending && error instanceof ApiError && error.status === 400) updateFieldError(true);
-      else state = 'unavailable';
+      state = 'unavailable';
     } finally {
       if (request) scope.signal.removeEventListener('abort', abort);
-      loginRequest = null;
+      actionRequest = null;
       pending = null;
       if (current()) render();
     }
+    if (next && current()) void run(next);
+    // The directory opens detail immediately after the first status read; a
+    // pending retirement used to swallow that one prepare call.
     if (action === 'status') prepareDetail?.();
   }
 
   prepareDetail = () => {
-    if (current() && !panel.hidden && !pending && state === 'missing_cli' && !autoInstallTried) {
+    if (!current() || panel.hidden || pending) return;
+    if (state === 'missing_cli' && !autoInstallTried) {
       autoInstallTried = true;
       void installCli();
+      return;
     }
+    // Opening the account card is the explicit possession proof; the tile's
+    // read-only status probe never writes the binding.
+    if (state === 'ready') void run('verify');
   };
   scope.add(() => { prepareDetail = null; card.remove(); });
   scope.listen(session.scope.signal, 'abort', () => scope.destroy(), {once: true});
   scope.listen(window, 'tofu:language-change', translate);
-  scope.listen(refresh, 'click', () => { void run('status'); });
+  scope.listen(refresh, 'click', () => { void run('verify'); });
   scope.listen(install, 'click', () => { void installCli(); });
-  scope.listen(login, 'click', () => { void run('login'); });
-  scope.listen(cancel, 'click', () => loginRequest?.abort());
-  scope.listen(prompt, 'input', () => { updateFieldError(false); updateSend(); });
-  scope.listen(form, 'submit', event => {
-    event.preventDefault();
-    if (state === 'ready' && prompt.value.trim()) void run('prompt', prompt.value);
-  });
+  scope.listen(connect, 'click', () => { void run('login'); });
+  scope.listen(cancel, 'click', () => actionRequest?.abort());
+  scope.listen(logout, 'click', () => { void run('logout'); });
   setInstallNotice(null);
   translate();
   panel.append(card);
+  // Status is read-only: simply viewing the directory must not mutate the
+  // owner's account binding. /verify runs when the detail is opened.
   void run('status');
   return scope;
 }
 
-export function syncAntigravitySettingsTab(tab: string): void {
+export function syncAntigravityAccountTab(tab: string): void {
   if (tab !== 'oauth') { active?.destroy(); return; }
   if (active) return;
   const session = currentSettingsReadSession();

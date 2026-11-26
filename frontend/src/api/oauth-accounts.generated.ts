@@ -3,7 +3,7 @@ export type provider = string;
 
 export type method = "browser" | "device" | "api_key";
 
-export type accountMethod = "oauth" | "api_key";
+export type accountMethod = "oauth" | "api_key" | "local_cli";
 
 export type revision = number;
 
@@ -71,7 +71,7 @@ export type subscription = {
   provider: provider;
   name: string;
   brand: string;
-  method: "oauth" | "plan_key";
+  method: "oauth" | "plan_key" | "local_cli";
   multi_account: boolean;
   connected: boolean;
   account_count: number;

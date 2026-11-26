@@ -244,6 +244,25 @@ def test_no_url_paint_server_references():
         f'keep icons mono currentColor (see bedrock history 2026-08-31)')
 
 
+def test_antigravity_brand_icon_is_registered_and_used():
+    """The subscription card renders the official mark, never the generic smiley."""
+    icons = _brand_icons()
+    assert 'antigravity' in icons, (
+        'Antigravity has no MODEL_BRAND_ICONS entry: brandIconHtml falls back '
+        'to the generic grey smiley (the broken logo reported 2026-11-26)')
+    assert icons['antigravity'].startswith('<svg')
+    assert 'M21.751' in icons['antigravity'], (
+        'expected the lobehub/lobe-icons Antigravity path, not an alias')
+    registry = open(os.path.join(ROOT, 'frontend', 'src', 'core',
+                                 'model-brand-icons.ts'), encoding='utf-8').read()
+    assert re.search(r"antigravity:\s*'#[0-9A-Fa-f]{6}'", registry), (
+        'antigravity needs a MODEL_BRAND_COLORS entry so the badge is visible')
+    card = open(os.path.join(ROOT, 'frontend', 'src', 'features', 'settings',
+                             'antigravity-card.ts'), encoding='utf-8').read()
+    assert "brandIconHtml('antigravity', 20)" in card, (
+        'the Antigravity account card must render the registry mark explicitly')
+
+
 def test_referenced_icon_keys_resolve():
     """Every retained template brand must exist in the icon registry."""
     icons = _brand_icons()

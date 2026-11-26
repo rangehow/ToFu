@@ -140,6 +140,9 @@ export const MODEL_BRAND_ICONS: Readonly<Record<string, string>> = Object.freeze
   // Command Code — authored fallback, not an official logo: a terminal
   // prompt with a cursor block.
   commandcode: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 6.5 10 12l-6 5.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 17.5H20" fill="none" stroke-linecap="round"/></svg>',
+  // Google Antigravity — official mark from lobehub/lobe-icons (MIT),
+  // packages/static-svg/icons/antigravity.svg (retrieved 2026-11-26).
+  antigravity: '<svg viewBox="0 0 24 24"><path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/></svg>',
   generic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="3" width="18" height="18" rx="4" fill="none"/><circle cx="9" cy="10" r="1.5" fill="currentColor" stroke="none"/><circle cx="15" cy="10" r="1.5" fill="currentColor" stroke="none"/><path d="M8.5 15.5c1 1.5 6 1.5 7 0" fill="none" stroke-linecap="round"/></svg>',
 });
 
@@ -167,6 +170,7 @@ export const MODEL_BRAND_COLORS: Readonly<Record<string, string>> = Object.freez
   opencode: '#888888',
   opendesign: '#7C5CFF',
   commandcode: '#F97316',
+  antigravity: '#3186FF',
   bailian: '#615ced',
   catpaw: '#F97316',
   generic: '#888',

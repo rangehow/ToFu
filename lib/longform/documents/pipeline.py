@@ -1187,9 +1187,11 @@ def _gate_outline(ctx: dict, art: dict) -> list:
 # ── draft ───────────────────────────────────────────────────────────────────
 
 def _provenance_sources(ctx: dict) -> dict:
-    """What a number or citation in the output may trace to: the draft, the
-    usable dossier facts with the result files they cite, figure captions and
-    the bibliography. Unconfirmed facts await the owner and source nothing."""
+    """What a number in the output may trace to: the draft, the usable dossier
+    facts with the result files they cite, and figure captions. The bibliography
+    supplies citation keys only (``SourcePool``'s ``bib_keys``), never numbers:
+    its volume/page/number fields are metadata, not values a paper may state.
+    Unconfirmed facts await the owner and source nothing."""
     paper_dir = Path(ctx['paper_dir'])
     sources = {}
     if _draft_mode(ctx):
@@ -1206,8 +1208,6 @@ def _provenance_sources(ctx: dict) -> dict:
                 sources[rel] = path.read_text(encoding='utf-8', errors='replace')
     for figure in _art(ctx, 'dossier')['figures']:
         sources[f'figure {figure.get("label")}'] = str(figure.get('caption') or '')
-    sources['bibliography'] = (_art(ctx, 'dossier')['bib'] + '\n'
-                               + ((ctx['artifacts'].get('novelty') or {}).get('bib') or ''))
     return sources
 
 
@@ -1230,8 +1230,8 @@ def _section_check(ctx: dict, section_id: str, text: str) -> list[str]:
     invented = [row['value'] for row in found if row['kind'] == 'number']
     if invented:
         errors.append(f'draft.no-invented-numbers: section {section_id!r} states '
-                      f'{invented}, which neither the draft, a usable fact, its result '
-                      'file nor the bibliography states')
+                      f'{invented}, which neither the draft, a usable fact nor its '
+                      'result file states')
     keys = set(_bib_keys(ctx))
     cited = {key.strip() for group in re.findall(r'\\cite[a-z]*\*?(?:\[[^\]]*\])*\{([^}]*)\}', text)
              for key in group.split(',') if key.strip()}

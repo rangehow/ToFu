@@ -3,9 +3,11 @@
 Responsibility: for every number (percentages, decimals, counts, CI bounds,
 p-values, table cells, figure labels) and every citation key in an output
 text, decide whether it traces to a source text (the draft, the dossier and
-the result files its facts cite, the bibliography). A value that rounds a
-source value, or restates a fraction as a percentage (or back), is sourced
-and recorded as such; anything else is unsourced and named with its location.
+the result files its facts cite; never the bibliography, whose volume, page
+and number fields are citation metadata, not values a paper may state). A
+value that rounds a source value, or restates a fraction as a percentage (or
+back), is sourced and recorded as such; anything else is unsourced and named
+with its location. Citation keys are checked separately through ``bib_keys``.
 
 Layout markup is not content: comments, command options (``[width=…]``,
 ``[t]``), identifier arguments (labels, refs, cites, file names, package
@@ -155,7 +157,11 @@ def _citation_keys(text: str) -> list[tuple[str, int]]:
 
 
 class SourcePool:
-    """Every number and citation key the sources state, indexed for lookup."""
+    """Every number and citation key the sources state, indexed for lookup.
+
+    ``bib_keys`` supplies citation keys; the bibliography text itself is not a
+    source, so a value that only occurs in a bib field cannot be traced.
+    """
 
     def __init__(self, sources: dict[str, str], bib_keys=()):
         values, percents = {}, set()

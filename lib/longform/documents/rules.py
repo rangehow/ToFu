@@ -144,8 +144,8 @@ RULES: tuple[Rule, ...] = (
          'referenced.', _PAPER_ORIGIN, stage='render'),
     Rule('paper.appendix-evidence', 'gate', 'Every appendix section is referenced '
          'from the body and names at least one checkable artifact (a table whose '
-         'numbers trace to its declared data file, a figure, dataset, prompt, '
-         'proof, captured command output or checklist) or an explicit '
+         'cells match its declared data columns row by row, a figure, dataset, '
+         'prompt, proof, captured command output or checklist) or an explicit '
          'NOT-MEASURED reason; no appendix section is unplanned.', _APPENDIX_ORIGIN,
          stage='render'),
     Rule('paper.compile-clean', 'gate', 'The PDF compiles with no errors, no '

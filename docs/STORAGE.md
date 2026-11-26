@@ -2472,12 +2472,29 @@ or length-mismatched envelopes fail as `database_integrity`; existing plain
 JSON rows remain readable without migration.
 
 `tool_result_artifacts` 存放有界工具证据（正文及 canonical manifest），不是永久用户状态或 transcript authority；网页长文本按 UTF-8 边界分为 4 MiB part，由 manifest 跨 part 签名续读。
-容量满了不会拒绝新证据：超过 owner/global 字节或行上限时，先在配额锁内回收过期行，再按声明的 TTL 顺序淘汰最早到期的已保留行，直到新产物可以容纳；只有单个产物大于整个（可能被 launch 收紧的）字节预算时才拒绝，并在 envelope 上显式 `retentionCoverage=unavailable`。淘汰只发生在该表，会话/消息/审批等用户状态不在回收范围。
+容量满了不会拒绝新证据：超过 owner/global 字节或行目标时，先在配额锁内回收过期行，再按声明的 TTL 顺序淘汰最早到期的已保留行，直到新产物可以容纳。单个产物即使大于整个（可能被 launch 收紧的）字节目标，也会在回收完该范围内所有可回收行后照常写入——`artifactBytes` 是唯一的尺寸校验；目标超出部分由最新一行承担，下一次写入再回收最早到期行。淘汰只发生在该表，会话/消息/审批等用户状态不在回收范围。
 应用仅经 repository / `tool_result_artifact.put/read/search/prune` 访问，显式传 `user_id`；
 `contracts/tool_result_query_v1.json` 统一声明 typed manifest、read/search/JSON Pointer、签名游标及资源上限。
 引用暴露 CAS 摘要而非磁盘路径；每次 child 访问重验 owner/expiry，未获取/未保留的范围不得宣称完整零命中。
 source、retention、view coverage 与 executionStatus 独立；图片原始 bytes 继续归既有 attachment authority。
 同内容重写不缩短已有有效期；到期/缺失/超额明确不可用，绝不通过重执行伪造历史证据。
+
+**Retained evidence reclaims; it never refuses user work (decision 2026-11-26).**
+Problem: `tool_result_artifact.put` at `priority=user` was answered
+`storage_payload_too_large` (`Tool result persistence quota exceeded`) while the
+owner pool was full of live rows; after reclaim-to-admit landed, the residual
+refusal was one artifact larger than the launch-tightened byte target. The SQL
+writer's `priority` is a scheduling class, not a durability class, and a
+retention target is not an input-size bound. Decision: `artifactBytes` remains
+the only size validation; admission drains expired rows, evicts the
+earliest-expiring retained rows of every over-target scope, and when nothing
+remains reclaimable it admits the contract-sized artifact anyway. The overshoot
+is one row and the next admission reclaims it. Alternatives rejected: refusing
+a user-priority observation (hardware/probe budget would limit work), raising a
+number (a tuning fix, not a structural one), or silently downgrading the
+observation (loses visible evidence). Verify
+`tests/tools/test_tool_result_artifact_retention.py` and
+`tests/tools/test_tool_result_query_canonical.py`.
 
 最终宿主执行结论或 source coverage 改变时，结果预算入口重新发布对应的
 canonical manifest，继续引用原始证据；原 manifest 保持不可变。发布失败会
@@ -2491,7 +2508,7 @@ SQLite / TofuDB 的固定样本均验证：16,800 字节原文只增加一个 28
 
 **Model-facing semantic alias (decision 2026-09-22).** Problem: the sparse model projection of a spilled result quoted the raw `tool-result:<sha256>` pointer — 76 chars of random hex that tokenizes poorly and carries no meaning, and every `read_tool_artifact`/`search_tool_artifact` call had to re-quote it. Decision: storage keeps the bare digest as its ONLY key (CAS dedup, manifest children, signed cursor binding, and compaction anchors all depend on that shape), while the model-visible envelope projection carries a deterministic alias `tr:<slug>:<digest-prefix>` (semantic slug from the tool display, 8-hex digest prefix, schema stays within the 96-char ceiling). The alias is minted at settle time and persisted through the generic `record.*` store (namespace `tool_result_artifact_alias`, owner + lazy expiry in the value, same TODO(enterprise) caveat as the origin record); read/search handlers and the display relabel resolve it back to the digest BEFORE any storage call, so cursors keep binding the digest and a wrong alias fails loud (`artifact_unavailable`) instead of silently reading neighbouring evidence. Determinism keeps re-spills idempotent and replay/dedup projections stable; a same-slug same-prefix collision with different content lengthens the suffix (8/16/32/64; every claim is a version-guarded `record.put`, foreign or concurrently moved rows are never overwritten), so a wrong-content mapping is structurally impossible rather than merely unlikely. Mint/claim failures degrade to the digest projection, never failing a settle. Alternatives considered: (a) a truncated digest as the storage key was rejected — a collision would silently return the wrong evidence, strictly worse than a typed error, and would rewrite both backends' validators; (b) a monotonic short counter (`tr:7`) was rejected — it needs atomic counter state, is unstable across turns, breaks loop-breaker projection identity, and is no more memorable; (c) a bare semantic slug without hex was rejected — same-tool spills collide and a hallucinated slug cannot be distinguished from a wrong one; (d) re-encoding the digest (base32/base64) was rejected — ~20% shorter but still meaningless to BPE and to the model.
 
-**Alias claim cost (decision 2026-10-28).** Problem: the claim sat on the settle path as get → put → read-after-write get, and the per-result and round-aggregate budgets minted the same alias twice, so one spilled result cost seven alias round trips plus the artifact put before the model could see it (`benchmarks/tool_dispatch_overhead.py`: 9 synchronous non-event storage operations per spilled `search_files`). Decision: a fresh alias is one `record.put` with `expected_version: 0` (both authorities treat an absent row as version 0); on conflict the row is read once and only our own (refresh) or an expired row is replaced at exactly the observed version, otherwise the suffix lengthens; a re-mint in the same task reuses its own claim while that claim keeps at least half its TTL. The same benchmark measures 4 operations per spilled result. Alternatives considered: (a) keeping read-before-write and dropping only the verify still costs two round trips and needs the verify to close the race; (b) minting asynchronously after settle was rejected because the collision check decides the alias text the model sees. Expected CAS conflicts (cross-turn identical re-spills) appear in the SQLite sidecar's writer log at WARNING.
+**Alias claim cost (decision 2026-10-28).** Problem: the claim sat on the settle path as get → put → read-after-write get, and the per-result and round-aggregate budgets minted the same alias twice, so one spilled result cost seven alias round trips plus the artifact put before the model could see it (`benchmarks/tool_dispatch_overhead.py`: 9 synchronous non-event storage operations per spilled `search_files`). Decision: a fresh alias is one `record.put` with `expected_version: 0` (both authorities treat an absent row as version 0); on conflict the row is read once and only our own (refresh) or an expired row is replaced at exactly the observed version, otherwise the suffix lengthens; a re-mint in the same task reuses its own claim while that claim keeps at least half its TTL. The same benchmark measures 4 operations per spilled result. Alternatives considered: (a) keeping read-before-write and dropping only the verify still costs two round trips and needs the verify to close the race; (b) minting asynchronously after settle was rejected because the collision check decides the alias text the model sees. Expected CAS conflicts (cross-turn identical re-spills) are DEBUG `concurrency verdict` lines in the SQLite sidecar's writer log, never failures.
 
 ## Failure contract
 
@@ -2533,19 +2550,46 @@ that did not happen. Verify
 `failures_a_retry_can_outlive_stay_retryable_database_unavailable` and
 `server::tests::an_unclassified_engine_error_answers_a_non_retryable_internal_error_naming_its_cause`.
 
-**A CAS verdict is not a writer fault (decision 2026-11-26).** Problem: the
-SQLite writer logged every failed job at WARNING as `SQLite writer job
-failed`, so a correctly refused `record.put` version CAS, a lane fence, or a
-typed protocol refusal sat in the same stream as genuine acquisition
-timeouts and a wedged lane; the 2026-11-26 incident was unreadable for that
-reason. Decision: the writer classifies by the shared taxonomy
-(`http_status_for_storage_error`) — a StorageError answered below 500 is
-logged at INFO as a refused domain verdict, everything else stays WARNING.
-Classification is never derived from message text, and no code is silenced.
+**A replayed CAS race is not a writer refusal (decision 2026-11-26).**
+Problem: the SQLite writer logged every failed job at WARNING as `SQLite
+writer job failed`, so a correctly refused `record.put` version CAS, a lane
+fence, or a typed protocol refusal sat in the same stream as genuine
+acquisition timeouts and a wedged lane; the 2026-11-26 incident was
+unreadable for that reason. Decision: the writer classifies by the shared
+typed code — a rebaseable concurrency verdict (`database_conflict`,
+`turn_projection_stale`, `turn_in_progress`, `turn_lane_advanced`,
+`turn_superseded_by_human`, `turn_later_turns_changed`/
+`_unacknowledged`) is logged at DEBUG as a `concurrency verdict` because its
+owner re-reads and replays it; any other StorageError answered below 500 is
+an INFO `refused a domain request`; everything else stays WARNING.
+Classification is never derived from message text (the sole exception is the
+canonical command-id-reuse sentinel, a caller bug rather than a concurrency
+signal), and no code is silenced.
 Alternatives rejected: message matching (fragile), logging every refusal at
-WARNING (the defect), or suppressing conflicts (they are the caller's CAS
-retry signal). Verify
+WARNING (the defect), keeping a handled concurrency signal in the INFO
+failure stream, or suppressing conflicts (they are the caller's CAS retry
+signal). Verify
 `tests/storage_authority_sql/test_turn_lane_witness.py::test_writer_classifies_domain_verdicts_out_of_the_failure_stream`.
+
+**A model-routing CAS conflict is replayed, not thrown at the caller (decision
+2026-11-26).** Problem: `model_routing.commit` compared the caller's
+`expected_revision` under the owner lock and raised `database_conflict` on a
+race; `ModelRoutingRepository.compare_and_swap` passed that raw storage error
+through, so conflict-aware sweeps that catch `ModelRoutingError`
+(`template_supply`, `plan_accounts`) never re-read, and `mutate` exhausted a
+fixed retry count. A stale revision is the normal signal that another writer
+committed first, not a persistence failure. Decision: the repository translates
+the storage CAS verdict into
+`ModelRoutingError(kind=model_routing_revision_conflict)`; `mutate` re-reads
+the winner's document, replays the same pure mutation and commits its own
+change with no retry allowance to exhaust. `compare_and_swap` keeps the
+optimistic fence for whole-document callers: a genuine user edit still gets a
+typed 409, never a silent overwrite. Alternatives rejected: merging two whole
+documents (silently drops concurrent list edits), retrying the same stale
+document (lost update), or only renaming/silencing the log line (leaves the
+conflict unresolved). Verify
+`tests/model_routing/test_repository_mutate_commit.py` and
+`tests/model_routing/test_template_supply_races.py`.
 
 **Lane liveness is proved by the Attempt's own work (decision 2026-11-26).**
 Problem: `turn.create_pair` and `turn.queue.activate` called an Attempt live

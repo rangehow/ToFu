@@ -169,18 +169,13 @@ fn evict_earliest_expiring(
     Ok(progressed)
 }
 
-/// `_admit_tool_result`: reclaim capacity instead of refusing the observation.
+/// `_admit_tool_result`: reclaim capacity, never refuse a contract-sized artifact.
 fn admit(session: &Session<'_>, user_id: i64, incoming: i64, now: i64) -> OpResult<()> {
     let (owner_bytes, global_bytes) = retention_limits();
     let caps: [(&str, Vec<SqlValue>, i64, i64); 2] = [
         ("WHERE user_id=?", vec![user_id.into()], owner_bytes, limit("ownerRows")),
         ("", vec![], global_bytes, limit("globalRows")),
     ];
-    for (_predicate, _values, byte_cap, _row_cap) in &caps {
-        if incoming > *byte_cap {
-            return fail("storage_payload_too_large", "Tool result persistence quota exceeded");
-        }
-    }
     loop {
         let mut deficits: Vec<(&str, &Vec<SqlValue>, i64, i64)> = Vec::new();
         for (predicate, values, byte_cap, row_cap) in &caps {
@@ -202,7 +197,9 @@ fn admit(session: &Session<'_>, user_id: i64, incoming: i64, now: i64) -> OpResu
             progressed |= evict_earliest_expiring(session, predicate, values, rows_needed, bytes_needed)?;
         }
         if !progressed {
-            return fail("storage_payload_too_large", "Tool result persistence quota exceeded");
+            // Every reclaimable row is gone; the contract-sized artifact is
+            // admitted and carries the transient overshoot until the next put.
+            return Ok(());
         }
     }
 }

@@ -126,16 +126,18 @@ _REQUEST_OVERSIZE_MARKERS = (
 
 
 def _record_rpc(kind: str, operation: str, started_at: float,
-                outcome: str) -> None:
+                outcome: str, code: str = '') -> None:
     """Best-effort latency record; metrics must never break the RPC path.
 
     Mirrors lib/storage/client.py so the native backend feeds the same
-    ``tofu_storage_rpc_seconds`` histogram the v1 sidecar client feeds.
+    ``tofu_storage_rpc_seconds`` histogram the v1 sidecar client feeds, with
+    the same classified ``code`` label on every error series.
     """
     try:
         from lib.observability import record_storage_rpc
         record_storage_rpc(
-            kind, operation, time.monotonic() - started_at, outcome)
+            kind, operation, time.monotonic() - started_at, outcome,
+            code=code)
     except Exception as _e:
         logger.debug('record rpc failed: %s', _e)
         pass
@@ -464,7 +466,7 @@ class StorageV2Client:
                     or unavailable_transient)
                 replay_safe = read_replay_safe or command_replay_safe
                 if not retry_classified or not replay_safe:
-                    _record_rpc(kind, operation, started_at, 'error')
+                    _record_rpc(kind, operation, started_at, 'error', exc.code)
                     raise
                 if waits_while_alive is None:
                     waits_while_alive = self._waits_while_alive(kind)
@@ -472,7 +474,7 @@ class StorageV2Client:
                 if not waits_while_alive:
                     attempt_cap = _BUSY_COMMAND_ATTEMPTS if busy_command else attempts
                     if attempt + 1 >= attempt_cap:
-                        _record_rpc(kind, operation, started_at, 'error')
+                        _record_rpc(kind, operation, started_at, 'error', exc.code)
                         raise
                 # Local admission pressure needs congestion backoff; the
                 # millisecond schedule is only for authority WAL flow control.
@@ -514,8 +516,9 @@ class StorageV2Client:
                             != (self._owner_id, self._tenant_id)):
                         raise StorageError('database_integrity',
                             'Storage recovery changed the authenticated authority scope')
-                except BaseException:
-                    _record_rpc(kind, operation, started_at, 'error')
+                except BaseException as exc:
+                    _record_rpc(kind, operation, started_at, 'error',
+                                getattr(exc, 'code', ''))
                     raise
                 active_client = candidate
 
@@ -884,11 +887,13 @@ class StorageV2Client:
                 except StorageError as error:
                     if (error.retryable or error.code == 'database_timeout') and error.code in _RETRYABLE_CODES:
                         continue
-                    _record_rpc('query', operation, started_at, 'error')
+                    _record_rpc('query', operation, started_at, 'error',
+                                error.code)
                     outcomes[index] = error
                     continue
                 except (ValueError, TypeError) as exc:
-                    _record_rpc('query', operation, started_at, 'error')
+                    _record_rpc('query', operation, started_at, 'error',
+                                'database_protocol_error')
                     outcomes[index] = StorageError(
                         'database_protocol_error',
                         f'storage.v2 codec failure: {type(exc).__name__}: {exc}')

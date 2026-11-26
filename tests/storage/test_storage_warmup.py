@@ -68,6 +68,12 @@ class RunWarmupPassTests(unittest.TestCase):
         self.assertEqual(conversation_payload['limit'], 1)
         self.assertFalse(conversation_payload['include_messages'])
         self.assertEqual(conversation_payload['settings_keys'], [])
+        # Owner-scoped reads must satisfy the authority's user_id >= 1
+        # admission; without it every pass reported three false failures.
+        owner = warmup._owner_user_id()
+        self.assertEqual(client.calls[0][1]['user_id'], owner)
+        self.assertEqual(conversation_payload['user_id'], owner)
+        self.assertEqual(client.calls[3][1]['user_id'], owner)
         credential_payload = client.calls[4][1]
         self.assertGreater(credential_payload['owner_user_id'], 0)
 
@@ -190,6 +196,43 @@ class EnvParsingTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def test_payloads_are_accepted_by_the_real_authority_and_emit_no_warnings(caplog):
+    """The declared warm-up reads pass the authority's own admission.
+
+    The acceptance evidence for the owner-identity fix: the real operation
+    handlers (not a fake client) must warm every declared family and emit no
+    ``warm-up read failed`` WARNING.
+    """
+    import logging
+    import sqlite3
+
+    from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
+    from lib.storage_authority_sql.operations import resolve_operation_contract
+    from lib.storage_authority_sql.schema import initialize_schema
+
+    connection = sqlite3.connect(':memory:', check_same_thread=False)
+    connection.row_factory = sqlite3.Row
+    session = SQLiteSession(connection)
+    initialize_schema(session)
+
+    class _AuthorityClient:
+        def query(self, operation, payload, deadline=None):
+            _receipt, execute, _timeout = resolve_operation_contract(
+                operation, 'query', payload)
+            return execute(session)
+
+    try:
+        with caplog.at_level(logging.WARNING, logger='lib.storage.warmup'):
+            stats = warmup.run_warmup_pass(
+                _AuthorityClient(), deadline_seconds=10.0, budget_seconds=60.0)
+    finally:
+        connection.close()
+    assert stats['failed'] == []
+    assert len(stats['warmed']) == len(warmup._operations(1))
+    assert not [record for record in caplog.records
+                if 'warm-up read failed' in record.getMessage()]
 
 
 def test_initial_pass_runs_off_caller_with_periodic_warming_disabled(monkeypatch):

@@ -2787,7 +2787,10 @@ has no HTTP listener, so the API host's `/metrics` reads its histogram on each
 scrape through the private execution control's `storage_rpc_metrics` owner
 method (`contracts/command_control_v1.json`) and exports it as
 `tofu_execution_storage_rpc_seconds` with the same labels and buckets, beside
-the API's own family; `tofu_execution_metrics_available` is 0 when that
+the API's own family; every error series carries a bounded `code` label (the
+shared storage error taxonomy), so a concurrency verdict the writer logs only
+at DEBUG is still attributable at scrape time.
+`tofu_execution_metrics_available` is 0 when that
 incarnation did not confirm, so a missing read is never a zero histogram. A
 healthy native deployment should alert on `ready` flipping false, growth in
 listener rejected/failed connections, failed maintenance or packer rounds,

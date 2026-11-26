@@ -44,6 +44,22 @@ def test_incomplete_or_reset_counters_never_report_latency(before, after, status
     assert row['mean_wall_ms'] is None
 
 
+def test_error_rows_keep_their_typed_code_as_series_identity():
+    labels = ('kind="command",operation="turn.create_pair",'
+              'outcome="error",code="turn_in_progress"')
+    row, = analyze(_rpc(0, 0, labels), _rpc(2, 0.04, labels), 10)['storage_rpc']
+    assert row['labels']['code'] == 'turn_in_progress'
+    assert row['calls'] == 2
+    assert row['mean_wall_ms'] == 20
+
+
+def test_a_success_row_cannot_carry_an_error_code():
+    labels = ('kind="command",operation="turn.create_pair",'
+              'outcome="success",code="turn_in_progress"')
+    with pytest.raises(ValueError, match='unexpected labels'):
+        analyze(_rpc(1, 1, labels), _rpc(2, 2, labels), 1)
+
+
 def test_quiet_interval_and_gauges_preserve_their_different_meanings():
     before = _rpc(10, 5) + 'tofu_task_event_delivery_pending_bytes 2000000000\n'
     after = _rpc(10, 5) + 'tofu_task_event_delivery_pending_bytes 500000000\n'

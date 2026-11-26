@@ -70,6 +70,47 @@ def application_storage(request, tmp_path, monkeypatch, application_storage_owne
         runtime.stop()
 
 
+def test_storage_rpc_error_metric_names_the_concurrency_verdict(application_storage):
+    """A lane fence is silent at INFO but always countable by its typed code.
+
+    The writer logs ``turn_in_progress`` at DEBUG because the owner re-reads
+    and replays it; with the sidecar at INFO that line never lands. The client
+    RPC histogram is the always-on channel, so the failed command must leave
+    ``operation=turn.create_pair, outcome=error, code=turn_in_progress``.
+    """
+    from lib import observability
+    from lib.turn_lifecycle import LifecycleConflict, create_turn_pair
+
+    conv_id = f'contract-{uuid.uuid4().hex}'
+    create_turn_pair(
+        conv_id, command_id=f'create-{conv_id}',
+        input_projection={'content': 'first'}, config={}, user_id=1,
+        conversation_defaults={
+            'allowCreate': True, 'title': 'Metric code', 'settings': {}})
+    store = observability._STORE
+    with store.lock:
+        saved = dict(store.histograms)
+        store.histograms.clear()
+    try:
+        with pytest.raises(LifecycleConflict) as conflict:
+            create_turn_pair(
+                conv_id, command_id=f'second-{conv_id}',
+                input_projection={'content': 'second'}, config={}, user_id=1)
+        assert conflict.value.code == 'lane_busy'
+        series = [
+            row for row in observability.storage_rpc_snapshot()
+            if row['labels'].get('operation') == 'turn.create_pair'
+            and row['labels'].get('outcome') == 'error'
+        ]
+        assert series, 'the failed storage RPC left no histogram series'
+        assert any(row['labels'].get('code') == 'turn_in_progress'
+                   for row in series), series
+    finally:
+        with store.lock:
+            store.histograms.clear()
+            store.histograms.update(saved)
+
+
 @pytest.mark.parametrize("continuation_bytes", [128, 16 * 1024])
 def test_terminal_event_persists_turn_attempt_and_replay(application_storage, monkeypatch, continuation_bytes):
     from lib.turn_lifecycle import create_turn_pair, bind_task, record_task_event, get_turn, get_attempt

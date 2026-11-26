@@ -45,6 +45,7 @@ import sys
 import threading
 import time
 
+from lib.runtime.build_identity import write_build_revision
 from lib.log import get_logger, log_context
 from lib.tools.process_environment import inherited_child_environment
 
@@ -154,6 +155,7 @@ def _pipeline(workdir: str, version: str, sha: str, log_fh) -> str:
     # 1. Clean-tree snapshot of HEAD — never the dirty working tree.
     _sh(f'git -C {_REPO_ROOT} archive HEAD | tar -x -C {src}', log_fh,
         shell=True)
+    write_build_revision(src, sha)
     build_frontend(src, log_fh)
 
     # 2. Clean venv + the CI's EXACT pip recipe (build-desktop.yml's

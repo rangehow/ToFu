@@ -1,6 +1,22 @@
 # Changelog
 
 
+## [0.19.4] - 2026-11-26
+
+### Fixed
+- Windows desktop startup: the loop-stall watchdog resolves its helper
+  functions from their owning modules instead of `__main__`, so the frozen
+  launcher (`desktop/launcher.py` → `runpy.run_module('server')`) no longer
+  exits 1 with `AttributeError: module '__main__' has no attribute
+  '_fault_dump_limits'`; the server reaches ready and the local link becomes
+  reachable.
+
+### Added
+- Desktop diagnostics report the source revision the running bundle was built
+  from. Two installers carrying the same VERSION are therefore distinguishable
+  when the owner copies diagnostics.
+
+
 ## [0.19.3] - 2026-11-19
 
 ### Added

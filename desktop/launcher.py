@@ -257,6 +257,16 @@ def _local_version() -> str:
         return ''
 
 
+def _local_revision() -> str:
+    """Return the source revision this build was made from, or ''."""
+    try:
+        from lib.runtime.build_identity import build_revision
+        return (build_revision() or '').strip()
+    except Exception as e:
+        _log('Could not read build revision: %s' % e)
+        return ''
+
+
 def _parse_version(v: str):
     """Parse a version string into a comparable tuple of ints.
 
@@ -370,6 +380,7 @@ def _diag_report(state: dict) -> str:
     """
     lines = ['Tofu node diagnostics — %s' % time.strftime('%Y-%m-%d %H:%M:%S'),
              'version: %s' % (_local_version() or '?'),
+             'build revision: %s' % (_local_revision() or '?'),
              'platform: %s' % sys.platform]
     links = {row['id']: row for row in _node_links(state).statuses()}
     try:
@@ -775,6 +786,27 @@ def _run_tray(port: int, proc: subprocess.Popen):
 
 
 def main():
+    # The bundle has no standalone python.exe, so an internal child launched
+    # as `sys.executable --multiprocessing-fork ...` is THIS executable.
+    # Let the stdlib consume its own bootstrap arguments before any mode
+    # branch sees them.
+    import multiprocessing
+    multiprocessing.freeze_support()
+
+    # ── Frozen `-m <module>` dispatch (internal children) ──
+    # The storage supervisor launches its sidecar as
+    # `[sys.executable, '-m', 'lib.storage_authority_sql']` (and the native
+    # launcher the same way). In a PyInstaller onedir bundle sys.executable is
+    # THIS launcher, so without this branch the child falls into server mode
+    # and server.py rejects '-m' as an unsupported server option.
+    if (getattr(sys, 'frozen', False) and len(sys.argv) >= 3
+            and sys.argv[1] == '-m'):
+        import runpy
+        module = sys.argv[2]
+        sys.argv = [module, *sys.argv[3:]]
+        runpy.run_module(module, run_name='__main__')
+        return
+
     # ── Server mode (frozen self-relaunch) ──
     # When this executable is started with TOFU_RUN_SERVER=1 it IS the server:
     # execute server.py under __main__ so we reuse its full Hypercorn startup.
@@ -845,8 +877,10 @@ def main():
             n = len(getattr(app, 'blueprints', {}) or {})
             if n == 0:
                 raise RuntimeError('no blueprints registered on the app')
-            sys.stdout.write('TOFU_SMOKE_OK version=%s blueprints=%d\n'
-                             % (_local_version() or 'unknown', n))
+            sys.stdout.write('TOFU_SMOKE_OK version=%s blueprints=%d '
+                             'revision=%s\n'
+                             % (_local_version() or 'unknown', n,
+                                _local_revision() or 'unknown'))
             sys.stdout.flush()
         except BaseException:
             # Print the real traceback to stderr and fail loudly. CI asserts

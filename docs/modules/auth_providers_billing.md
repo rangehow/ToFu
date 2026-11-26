@@ -451,8 +451,13 @@ specified in [`../CODEX_ACCOUNT_USAGE.md`](../runbooks/CODEX_ACCOUNT_USAGE.md).
 The same runbook owns the per-login local usage projection
 (`GET /api/v4/oauth/usage`, `lib/oauth/account_usage.py`): one witnessed scan
 feeds both the Codex account attribution and the subscription-directory
-provider/plan totals with their public-price token equivalents. That route
-never performs a provider network call; vendor meters come from the separate
+provider/plan totals with their public-price token equivalents. The scan
+pipelines cold/changed conversations through the shared bounded history read;
+unchanged conversations reuse their witnessed records. This removes serial
+storage round trips without changing attribution or history coverage. A
+separate usage store or a shorter history window would require new authority
+or change those totals. The route never performs a provider network call;
+vendor meters come from the separate
 `GET /api/v4/oauth/usage/quotas` read, so opening Settings never waits for a
 vendor before showing the local record.
 
@@ -482,9 +487,11 @@ and therefore stays undecidable, and a multi-account subscription is always
 ambiguous. Claude and Kimi expose no billing tier; plan-key meters report usage,
 never the purchased tier. Quota percentages are never used to infer a tier.
 
-The ranking row states the full calculation: monthly price (tier, official
-source, check date) + last-30-day tokens → $/1M tokens. Owner and provider
-sources are labelled with their basis. Verify with
+The collapsed ranking row shows the subscription and account count, unit cost,
+30-day tokens and provider quota. Expanding the row reveals the monthly fee,
+calculation, official source link and check date, plus the existing tier
+controls. The methodology fold carries the definition and exchange rate.
+Owner and provider sources retain their evidence. Verify with
 `tests/oauth/test_subscription_pricing.py`,
 `tests/oauth/test_subscription_tiers.py`, `tests/api/test_oauth_usage_api.py`,
 `frontend/src/features/settings/subscription-usage.test.ts`, and

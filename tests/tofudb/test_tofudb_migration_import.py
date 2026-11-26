@@ -411,7 +411,7 @@ class FakeSession:
                           ('tenant_id', 'owner_user_id', 'task_id', 'sequence', 'payload_json_hex')})
 
     def _storage_event_scan(self, payload):
-        prefix = 'storage_events:'
+        prefix = 'storage-events:'
         after = (payload.get('cursor') or prefix).removeprefix(prefix)
         rows = sorted(self.storage_events)
         rows = [key for key in rows

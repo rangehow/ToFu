@@ -11,7 +11,8 @@ logger = get_logger(__name__)
 
 def attach_search_diagnostics(final_results, *, query, engines_run, engine_counts,
                                engine_errors, engine_empty, engine_unavailable,
-                               engine_warnings, deadline_hit, deadline_secs,
+                               engine_warnings, engine_unrelated, deadline_hit,
+                               deadline_secs,
                                constraint_scopes, constraint_rejected, unverified,
                                unverified_preview, irrelevant_urls, fallback_attempts):
     if not final_results:
@@ -36,6 +37,13 @@ def attach_search_diagnostics(final_results, *, query, engines_run, engine_count
         if engine_unavailable and not engine_counts:
             reason = 'partial_network_error'
             reason_detail = 'Some engines were unavailable; available engines supplied no usable evidence.'
+        if engine_unrelated and not engine_counts:
+            reason = 'unrelated_serp'
+            reason_detail = (
+                'The answering engine(s) returned only unrelated locale/trending '
+                'results under this query; no distinctive query identifier was present. '
+                'This is not proof of absence.'
+            )
         if constraint_rejected or unverified or irrelevant_urls:
             reason = 'no_usable_evidence'
             reason_detail = 'Returned candidates did not establish query-relevant evidence; this is not proof of absence.'
@@ -62,6 +70,7 @@ def attach_search_diagnostics(final_results, *, query, engines_run, engine_count
         'engine_ok': list(engine_counts), 'engine_empty': engine_empty,
         'engine_errors': engine_errors, 'engine_unavailable': engine_unavailable,
         'engine_warnings': engine_warnings,
+        'unrelated_serps': engine_unrelated,
         'deadline_hit': deadline_hit,
         'site_constraints': [scope for _, scope in constraint_scopes],
         'constraint_rejected': constraint_rejected,

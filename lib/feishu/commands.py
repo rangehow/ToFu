@@ -58,12 +58,16 @@ def _cmd_status(sender, text_stripped: str) -> str:
     model = get_model(sender.open_id)
     mode = get_mode(sender.open_id)
     project = get_project(sender.open_id)
+    project_line = (
+        f'📁 项目: `{os.path.basename(project)}`\n'
+        f'   路径: `{project}`\n'
+        if project else '📁 项目: 未选择（用 `/project` 选择已登记的项目）\n'
+    )
     return (
         f'📊 **状态**\n\n'
         f'🤖 模型: `{model}`\n'
         f'🔧 模式: `{mode}`\n'
-        f'📁 项目: `{os.path.basename(project)}`\n'
-        f'   路径: `{project}`\n'
+        f'{project_line}'
     )
 
 

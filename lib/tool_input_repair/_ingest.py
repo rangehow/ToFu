@@ -24,10 +24,13 @@ from lib.tool_input_repair._local_file import (
     redirect_local_file_fetch,
 )
 from lib.tool_input_repair._rejection import (
+    build_repeat_notice,
     build_rejection_message,
     clear_rejection,
+    record_contract_rejection,
     record_rejection,
     report_hallucinated,
+    report_repeated_rejection,
     report_tool_name_aliased,
 )
 from lib.tool_input_repair._repair import (
@@ -615,6 +618,34 @@ def ingest_tool_call(
                     'tool_contract_rejected', tool=fn_name,
                     code='missing_required_arguments', path='$',
                     retryable=True, model=model, conv_id=conv_id)
+
+    # ── Stage 6: a refusal that provably repeats ──
+    # The refusal is pre-execution: nothing ran and nothing changed, so this
+    # identity cannot succeed on resend. Naming the repetition is what stops a
+    # model from re-sending it; the durable event is what lets the periodic
+    # diagnosis separate a model that ignores a named correction from a
+    # contract that never names one. Neither retries nor weakens the refusal.
+    if contract_error is not None and parse_error is not None:
+        try:
+            _code = str(contract_error.get('code') or '')
+            _next_action = str(contract_error.get('nextAction') or '')
+            occurrence, _digest = record_contract_rejection(
+                conv_id, fn_name, _code, decoded_args)
+            if occurrence > 1:
+                parse_error += build_repeat_notice(
+                    fn_name, _code,
+                    next_action=('' if _next_action in parse_error
+                                 else _next_action))
+                if occurrence == 2 and emit_audit:
+                    report_repeated_rejection(
+                        fn_name, _code,
+                        path=str(contract_error.get('path') or ''),
+                        digest=_digest,
+                        has_correction=bool(_next_action or schema_hint(fn_name)),
+                        model=model, conv_id=conv_id)
+        except Exception as e:
+            logger.debug('[ingest] repeat-refusal diagnosis skipped for %s: %s',
+                         fn_name, e)
 
     return IngestedToolCall(
         raw_name=raw_name, fn_name=fn_name, fn_args=fn_args,

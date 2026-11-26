@@ -301,6 +301,7 @@ __pycache__/
 !/scripts/vite_asset_retention.mjs
 !/scripts/vite_asset_manifest.mjs
 !/scripts/vite_asset_publication.mjs
+!/scripts/gen_vite_conflict_outputs.mjs
 !/scripts/frontend_vendor_assets.mjs
 !/scripts/release_sign.py
 !/scripts/migrate_checkout_path.py
@@ -1214,7 +1215,10 @@ designs/ui-gallery/ui-kit.bundle.js
 !/scripts/vite_asset_manifest.mjs
 !/scripts/vite_asset_publication.mjs
 !/scripts/vite_asset_retention.mjs
+!/scripts/gen_vite_conflict_outputs.mjs
 !/scripts/vite_test_bundle.mjs
 
-# BEGIN tofu prebuilt frontend
-!/static/vite/
+# A published export tree may commit its prebuilt frontend; export.py appends
+# that unignore there after building the graph from the exported sources. It
+# must never appear in this source tree: a task worktree's manifest keys carry
+# its own `../node_modules` depth and cannot merge into the canonical checkout.

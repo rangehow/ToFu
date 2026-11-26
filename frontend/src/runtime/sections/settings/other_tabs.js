@@ -731,8 +731,6 @@ function _populateFeishuTab(cfg) {
     secretInput.value = '';
     secretInput.placeholder = f.has_secret ? t('settings.feishuSecretSaved') : t('settings.feishuSecretPlaceholder');
   }
-  _setVal('settingFeishuDefaultProject', f.default_project || '');
-  _setVal('settingFeishuWorkspaceRoot', f.workspace_root || '');
   var au = document.getElementById('settingFeishuAllowedUsers');
   if (au) au.value = (f.allowed_users || []).join('\n');
 
@@ -758,15 +756,11 @@ function _checkFeishuRestartHint() {
 function _collectFeishuConfig() {
   var appId = (document.getElementById('settingFeishuAppId') || {}).value || '';
   var secret = (document.getElementById('settingFeishuAppSecret') || {}).value || '';
-  var defProj = (document.getElementById('settingFeishuDefaultProject') || {}).value || '';
-  var wsRoot = (document.getElementById('settingFeishuWorkspaceRoot') || {}).value || '';
   var au = (document.getElementById('settingFeishuAllowedUsers') || {}).value || '';
   var allowedUsers = au.split('\n').map(function(s) { return s.trim(); }).filter(Boolean);
 
   var cfg = {
     app_id: appId.trim(),
-    default_project: defProj.trim(),
-    workspace_root: wsRoot.trim(),
     allowed_users: allowedUsers,
   };
   // Only include secret if user typed something new

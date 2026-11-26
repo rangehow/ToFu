@@ -52,3 +52,35 @@ def test_capture_never_stages_generated_vite_output(tmp_path, kind):
     paths = set(git(root, 'ls-tree', '-r', '--name-only', tree).split())
     assert 'static/new.css' in paths
     assert not any(path == 'static/vite' or path.startswith('static/vite/') for path in paths)
+
+
+def test_capture_restores_a_tracked_vite_graph_from_the_parent(tmp_path):
+    """A build rewrites tracked manifests and adds chunks; the checkpoint keeps the parent's."""
+    root = tmp_path / 'checkout'
+    (root / 'static/vite/assets').mkdir(parents=True)
+    shutil.copyfile(REPO / '.gitignore', root / '.gitignore')
+    (root / 'static/styles.css').write_text('body {}\n', encoding='utf-8')
+    (root / 'static/vite/manifest.json').write_text('{"base": true}\n', encoding='utf-8')
+    (root / 'static/vite/assets/main-base.js').write_text('export {};\n', encoding='utf-8')
+    git(root, 'init', '-q')
+    git(root, 'add', '.')
+    git(root, 'add', '-f', 'static/vite')
+    git(root, 'commit', '-qm', 'base')
+    parent = git(root, 'rev-parse', 'HEAD').strip()
+    (root / 'static/vite/manifest.json').write_text('{"worktree": true}\n', encoding='utf-8')
+    (root / 'static/vite/assets/main-worktree.js').write_text('export {};\n', encoding='utf-8')
+    (root / 'frontend.ts').write_text('export const task = 1;\n', encoding='utf-8')
+
+    tree = ic._alternate_index_tree(root, parent, str(tmp_path / 'index'))
+
+    paths = set(git(root, 'ls-tree', '-r', '--name-only', tree).split())
+    assert 'frontend.ts' in paths
+    assert 'static/vite/manifest.json' in paths
+    assert 'static/vite/assets/main-worktree.js' not in paths
+    assert git(root, 'show', f'{tree}:static/vite/manifest.json') == '{"base": true}\n'
+    assert git(root, 'show', f'{tree}:static/vite/assets/main-base.js') == 'export {};\n'
+
+
+def test_source_gitignore_does_not_readmit_the_export_only_unignore():
+    """The export-only ``!/static/vite/`` block belongs in a published tree, not here."""
+    assert '!/static/vite/' not in (REPO / '.gitignore').read_text(encoding='utf-8')

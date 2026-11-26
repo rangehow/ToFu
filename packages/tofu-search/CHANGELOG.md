@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- A whole engine SERP is rejected as unrelated when the query names a
+  distinctive identifier and no result title/snippet contains any of them.
+  Bing answers automation/no-match requests with a locale-dependent regional
+  or trending page (Japanese travel guides for a technical query was the
+  reported case) while `q` is sent verbatim; the orchestrator now records it
+  under `_search_diag['unrelated_serps']` and lets the existing DDG/Brave and
+  browser recovery find a real source instead of delivering the noise. Each
+  delivered result's `relevance_evidence` records its provider, exact query
+  and lexical terms.
+- `SearchConfig.search_language` carries the user's UI language to engines
+  with market/UI-language parameters. Bing's `mkt`, `setlang` and
+  `Accept-Language` follow it (query-script fallback only when unset); the
+  query itself is never translated, token-extracted or trimmed.
+
 - Native text kernels: an optional Rust extension `tofu_search._native`
   (`rust/`, built with `rust/scripts/build_wheel.py`) replaces `lexical`
   tokenization, `select_relevant_passages`, snippet/full-content dedup

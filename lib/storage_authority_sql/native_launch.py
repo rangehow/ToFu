@@ -19,11 +19,45 @@ from lib.storage_authority_sql.projection_paths import (
 )
 
 
+class FreshAuthorityRefused(RuntimeError):
+    """An empty native authority cannot be created without hiding source data."""
+
+
 def _native_fastpath_namespace(authority: Path) -> str:
     """Source-path namespace shared with the native storage contract."""
     import hashlib
 
     return hashlib.sha256(str(authority.resolve()).encode('utf-8')).hexdigest()
+
+
+def _refuse_unimported_sqlite(authority: Path) -> None:
+    """Refuse a native authority that would hide an unimported SQLite store.
+
+    An absent or still-empty native authority proves no import completed. If
+    the sibling SQLite authority holds bytes, the only safe next step is the
+    offline import; ``tofu-db init``/``serve`` must not make the SQLite
+    history invisible. A native authority with content is admitted unchanged.
+    """
+    from runtime_guards import sqlite_authority_bytes, tofudb_authority_has_data
+
+    if tofudb_authority_has_data(authority):
+        return
+    # A relocated authority keeps its content in the fastpath shadow; its
+    # local stores may be empty, but it is not a fresh install.
+    if (os.path.lexists(authority / 'FASTPATH')
+            or os.path.lexists(authority / 'FASTPATH_PENDING')):
+        return
+    sqlite_bytes = sqlite_authority_bytes(authority.parent)
+    if sqlite_bytes is None:
+        return
+    held = ('could not be inspected' if sqlite_bytes < 0
+            else f'holds {sqlite_bytes} bytes')
+    raise FreshAuthorityRefused(
+        'refusing to start an empty native authority: an existing '
+        f'SQLite authority {held}. Import it first '
+        '(docs/runbooks/TOFUDB_CUTOVER.md) and restart, or select '
+        'TOFU_PERSONAL_STORAGE_BACKEND=sqlite. Startup never creates an '
+        'empty native authority beside an existing SQLite installation.')
 
 
 def _bootstrap_fresh_authority(binary: str, authority: Path) -> None:
@@ -39,6 +73,7 @@ def _bootstrap_fresh_authority(binary: str, authority: Path) -> None:
     if authority.exists():
         raise RuntimeError(
             'native authority is absent; complete offline migration first')
+    _refuse_unimported_sqlite(authority)
     namespace = _native_fastpath_namespace(authority)
     shadow = authority.parent / 'tofudb-fastpath-shadow' / namespace
     local_base = os.environ.get('TOFU_DB_FASTPATH_DIR', '').strip()
@@ -114,6 +149,7 @@ def main() -> None:
 
         data_dir = Path(data_root()).resolve()
     authority = data_dir / 'tofudb-authority'
+    _refuse_unimported_sqlite(authority)
     if not authority.is_dir():
         _bootstrap_fresh_authority(binary, authority)
     # A supervisor-provided fourth argument pins the launch snapshot: a save
@@ -195,5 +231,27 @@ def main() -> None:
         lease.release()
 
 
+def _refuse_startup(message: str) -> None:
+    """Publish the refusal on the parent control channel, then fail."""
+    import json
+
+    from lib.storage.startup_control import STARTUP_ERROR_TYPE
+
+    try:
+        sys.stdout.write(json.dumps({
+            'type': STARTUP_ERROR_TYPE,
+            'code': 'database_unavailable',
+            'diagnostic': message[:500],
+            'retryable': False,
+        }, separators=(',', ':')) + '\n')
+        sys.stdout.flush()
+    except OSError:
+        pass
+
+
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except FreshAuthorityRefused as exc:
+        _refuse_startup(str(exc))
+        raise

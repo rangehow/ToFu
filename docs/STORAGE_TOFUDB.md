@@ -696,7 +696,13 @@ The native integration has three entry points:
    refuses and points at the offline migration, because initializing over it
    would silently discard recoverable evidence (`tofu-db init` itself
    refuses a non-empty directory, so an interrupted bootstrap stays
-   fail-closed).
+   fail-closed). An absent authority beside a nonempty `data/tofu.db` (or its
+   WAL) is not a fresh install: the launcher refuses before `init` and names
+   the offline import, so changing only `TOFU_PERSONAL_STORAGE_BACKEND` can
+   never start an empty native store beside an unimported SQLite authority.
+   The refusal is published as the same structured startup diagnostic the
+   supervisor surfaces, and an unreadable SQLite file also refuses rather
+   than assuming it is empty.
 
    Engine supply paths (newest first): a **bundled binary** inside the frozen
    application (PyInstaller's `sys._MEIPASS`, then the executable's own

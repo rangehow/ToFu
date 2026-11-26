@@ -825,6 +825,48 @@ and the [SearXNG DDG adapter](https://github.com/searxng/searxng/blob/master/sea
 `tests/test_engine_block_pages.py` covers exhaustion, genuine recovery, ordinary
 no-match pages, topic false positives and configured path failover.
 
+### Unrelated engine SERPs and the user's market
+
+**Problem:** a technical identifier query (`wxclawbot-cli GitHub WeChat
+ClawBot`) was answered with Japanese travel guides / an unrelated regional or
+trending SERP. The outbound `q` was the caller's query verbatim; Bing's
+HTML endpoint serves that fallback page under the requested query when the
+request looks like automation or has no confident match, and the page's topic
+follows the request locale (a Japanese market produced Japanese hotel/travel
+links, a US market produced unrelated local pages). The old parser accepted
+every `li.b_algo` block, so the fallback rows entered ranking as candidates.
+
+**Decision:** `search/quality.py::unrelated_serp_evidence` rejects a whole
+engine batch when the query contains at least one distinctive identifier
+(composite name, version/model token, camel-case name, quoted literal or
+non-generic acronym) and **no** row's title, snippet, destination URL or
+already received provider body contains any of them. (The URL/body exception
+is only engine-health evidence; per-row relevance still does not treat URLs
+as subject evidence.)
+The orchestrator records the batch under
+`_search_diag['unrelated_serps']` (engine, exact query, identifiers, sampled
+titles) and submits none of its rows for fetching. Existing recovery then runs
+its DDG/Brave retry and browser fallback; an explicit engine selection stays
+an authority boundary and returns no rows with the explanation instead. Each
+delivered row carries `relevance_evidence.provider`, `.query` and the lexical
+matched/query terms, so a verdict is diagnosable without the original call.
+
+Bing's `mkt`/`setlang` and `Accept-Language` now follow
+`SearchConfig.search_language`, set from the conversation's `uiLang` by the
+host search handler. Without a user setting, the query's script selects the
+market (Chinese CJK share, else `en-US`). The query itself is never
+translated, token-extracted or trimmed; identifiers are sent byte-for-byte.
+
+**Alternatives rejected:** translating or keyword-extracting the query would
+change provider semantics and can drop the identifier; trusting a per-result
+lexical score alone lets a whole fallback SERP look like weak-but-plausible
+candidates; hard-coding one market reproduces the locale-dependent junk; and
+retrying the same engine without removing its rows would return the same page.
+The check is lexical and does not establish that the subject is absent.
+`tests/test_bing_request_fidelity.py` and
+`tests/test_unrelated_serp_fallback.py` specify the request and rejection
+contracts.
+
 ### Offline measurements
 
 The package's offline specifications cover late answers, small candidate pools,

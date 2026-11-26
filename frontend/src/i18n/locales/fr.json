@@ -5684,6 +5684,7 @@
   "sync.transportDegraded": "Connexion dégradée — le contenu de la conversation ci-dessous n’est peut-être pas à jour pendant la resynchronisation.",
   "sync.transportOffline": "Vous semblez être hors connexion — la conversation se resynchronisera au retour de la connexion.",
   "sync.transportRecovering": "Reconnexion en cours — la conversation se met à jour automatiquement ; les réponses en cours ne seront pas perdues.",
+  "sync.transportLoadFailed": "Impossible d’ouvrir cette conversation : {reason} — nouvelle tentative automatique.",
   "systemNote.actionContinue": "Poursuite demandée",
   "systemNote.actionPrompt": "Contexte ajouté",
   "systemNote.actionStop": "Arrêté",

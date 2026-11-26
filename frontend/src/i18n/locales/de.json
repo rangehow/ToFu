@@ -5684,6 +5684,7 @@
   "sync.transportDegraded": "Verbindung eingeschränkt — der Verlauf unten ist während der Neusynchronisierung möglicherweise nicht aktuell.",
   "sync.transportOffline": "Sie sind anscheinend offline — der Verlauf wird automatisch synchronisiert, sobald die Verbindung wiederhergestellt ist.",
   "sync.transportRecovering": "Verbindung wird wiederhergestellt — der Verlauf wird automatisch aktualisiert; laufende Antworten gehen nicht verloren.",
+  "sync.transportLoadFailed": "Dieses Gespräch konnte nicht geöffnet werden: {reason} — automatischer Neuversuch läuft.",
   "systemNote.actionContinue": "Fortsetzung angefordert",
   "systemNote.actionPrompt": "Kontext angehängt",
   "systemNote.actionStop": "Beendet",

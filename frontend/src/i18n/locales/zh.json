@@ -4591,6 +4591,7 @@
   "sync.transportDegraded": "连接已降级 — 下方对话内容可能不是最新，正在自动重新同步。",
   "sync.transportOffline": "当前似乎已离线 — 连接恢复后会话会自动重新同步。",
   "sync.transportRecovering": "正在重新连接 — 会话会自动追上最新状态，进行中的回复不会丢失。",
+  "sync.transportLoadFailed": "无法打开此会话：{reason} — 正在自动重试。",
   "systemNote.actionContinue": "已请求继续",
   "systemNote.actionPrompt": "已追加上下文",
   "systemNote.actionStop": "已停止",

@@ -971,7 +971,7 @@ def test_task_history_keeps_every_task_the_board_ever_showed(page, monkeypatch, 
         {'title': '整理公众号文章要点', 'status': 'pending',
          'blocker': {'kind': 'next_action', 'action': '提炼公众号文章要点'}},
         {'title': '迁移旧的统计脚本', 'status': 'pending',
-         'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-live-2', 'revision': 1}},
+         'blocker': {'kind': 'next_action', 'action': '核对旧统计脚本的输入文件并迁移'}},
     ]})
     board.publish(scope, {'summary': '发版完成；文章要点在整理。', 'tasks': [
         {'title': '发布 0.19.1', 'status': 'completed', 'progress': '三个远端都已推送并核对。', 'due': due},

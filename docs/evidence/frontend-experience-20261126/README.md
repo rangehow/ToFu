@@ -34,7 +34,7 @@ export TOFU_LOAD_RECOVERY_OUTPUT=$PWD/.tmp-measure/load-recovery
 | first synthetic transcript visible (wall) | 1.889 s |
 | resources / transfer | 57 / 1.33 MB |
 
-The main entry is 627.8 KiB gzip against its 630 KiB ceiling
+The main entry is 627.7 KiB gzip against its 630 KiB ceiling
 (`scripts/build_frontend.mjs`), so this is not a bundle-budget regression.
 
 ## Conversation switch click → transcript paint (`switch-paint.json`, n=18)
@@ -112,7 +112,7 @@ The banner carries the server's own reason through
 - Cold conversation open is still 229 ms p50 / 260 ms p95 to paint; the
   authoritative snapshot is 46–128 ms and the rest is client ingestion/commit.
 - Startup is 1,089 ms to `app-ready` / 1.889 s to first transcript on
-  loopback, with the main entry at 627.8 of 630 KiB gzip.
+  loopback, with the main entry at 627.7 of 630 KiB gzip.
 - Background activity and Swarm status poll at ~3/10 s and 20 s; they are not
   streamed like foreground content.
 - `frontend/src/features/coordinator-task-deliverables.ts:202` renders a

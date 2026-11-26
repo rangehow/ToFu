@@ -324,6 +324,17 @@ def test_rule_discovery_refuses_direct_route():
         resolve_target_group(controller, TARGET)
 
 
+def test_rule_discovery_refuses_unknown_rule_type_before_match():
+    rules = [
+        {'type': 'GeoSite', 'payload': 'openai', 'proxy': 'AI订阅'},
+        {'type': 'Match', 'payload': '', 'proxy': 'AI订阅'},
+    ]
+    controller = FakeController(_three_nodes(), {}, rules=rules)
+
+    with pytest.raises(RotationError, match='unsupported rule type'):
+        resolve_target_group(controller, TARGET)
+
+
 def test_rule_discovery_refuses_ip_rule_before_match():
     rules = [
         {'type': 'GeoIP', 'payload': 'CN', 'proxy': 'DIRECT'},

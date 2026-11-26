@@ -59,6 +59,7 @@ _MAX_DETAIL_CHARS = 300
 
 _GROUP_TYPES = frozenset({'Selector', 'URLTest', 'Fallback', 'LoadBalance', 'Relay'})
 _IP_RULE_TYPES = frozenset({'GeoIP', 'IPCIDR', 'IPCIDR6', 'SrcIPCIDR', 'SrcGeoIP'})
+_HANDLED_RULE_TYPES = frozenset({'Domain', 'DomainSuffix', 'DomainKeyword', 'Match'})
 
 _rotation_lock = threading.Lock()
 # The controller is loopback and may receive an Authorization header; never
@@ -437,6 +438,10 @@ def resolve_target_group(controller: MihomoController, target_url: str) -> str:
             raise RotationError(
                 f'target {host!r} routing depends on an IP rule ({kind}); '
                 'pass --group explicitly')
+        if kind not in _HANDLED_RULE_TYPES:
+            raise RotationError(
+                f'target {host!r} routing depends on unsupported rule type '
+                f'{kind!r}; pass --group explicitly')
         if not _rule_matches_host(rule, host):
             continue
         proxy = str(rule.get('proxy') or '')

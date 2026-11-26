@@ -225,7 +225,9 @@ def register_accounts(blueprint):
                 if method == 'api_key':
                     spec = plan_subscription(provider)
                     if spec is None:
-                        return api_bad_request('This subscription does not use a plan key', field='method')
+                        return api_bad_request(
+                            'This subscription uses account sign-in, not an API key; '
+                            'start a browser or device login instead', field='method')
                     api_key = require_str(body, 'api_key', max_len=16384)
                     if action == 'add':
                         return api_ok(service.add_plan(

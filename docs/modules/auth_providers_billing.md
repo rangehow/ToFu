@@ -395,6 +395,32 @@ or row changes reset to three minutes; stable 200/304 responses and errors back
 off 6→12→24→48→60 minutes. Logout ends it; unauthenticated launch creates none. `codex_version.py` returns a pinned floor/last-good version without waiting for npm. One demand-driven owned worker coalesces refreshes, with a monotonic 60-second failure backoff and reset/shutdown publication fences; no executor or timer is added. Problem: cold/stale request preflight blocked on registry latency and concurrent calls duplicated work. Decision: background cache refresh; alternatives rejected: synchronous npm checks or one worker per request. Spec: `test_codex_version.py` (24 concurrent callers, one fetch).
 Measurement (synthetic, Python 3.12.13): with a 250 ms fetch delay, 30 cold resolver calls had p95 250.841 ms before and 0.218 ms after; imports/token resolution/model inference are excluded. Across 20 batches of 24 readers, all returned before fetch release with one fetch per batch; live workers/retained handles were 1/1 while blocked, 0/1 after completion, and 0/0 after joined reset. Cache I/O used warm local temporary storage, not deployment FUSE; this is not an end-to-end Codex speed claim.
 
+### ChatGPT/Codex subscription is not API credit
+
+The ChatGPT plan includes a Codex usage allowance, not an OpenAI Platform API
+credit. The pricing guide states that API-key sessions use separate API pricing
+rather than the ChatGPT allowance, and the credit help page says usage credits
+"are not API credits"; there is no redemption or claim endpoint that turns a
+subscription into a Platform key or balance. Codex access tokens are a
+Business/Enterprise authentication credential for CLI/app-server automation,
+not a Platform API key, and they do not create API credit.
+
+The subscription is still usable directly through the Codex backend.
+`oauth_codex` targets `https://chatgpt.com/backend-api/codex` with the stored
+ChatGPT OAuth bearer and `chatgpt-account-id`; the same bearer is rejected by
+`api.openai.com` for missing API scopes. Settings → 订阅登录 → Codex
+subscription → 连接 ChatGPT (browser or device code) is the only user action:
+the discovered roster passes `lib/model_routing/registration.py` and becomes
+selectable supply without a pasted API key. A missing or expired login is
+`authenticated: false` with an `auth_issue`, and request preparation raises
+`SubscriptionLoginRequiredError` naming the absent OAuth token; it never falls
+back to an API key. The only redeemable Codex entitlement is the earned
+rate-limit reset (`rate_limit_reset_credits`), owned by the existing reset-offer
+command and distinct from both API credit and the Codex usage-credit balance.
+
+Evidence and live probe output:
+[`../evidence/codex-subscription-api-20261126/`](../evidence/codex-subscription-api-20261126/README.md).
+
 ## Codex account usage and earned resets
 
 Quota-window rollover and manually redeemable reset credits are distinct.

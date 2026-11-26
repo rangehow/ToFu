@@ -691,6 +691,18 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
     _model_request_span = f'model:{_attempt_token}:{_model_request_ordinal}'
     _tag_digits = ''.join(character for character in str(tag) if character.isdigit())
     _activity_round_num = int(_tag_digits) if _tag_digits else None
+    # A fresh owner message/Retry is fresh evidence that a subscription quota
+    # may have been topped up since the last 429. Probe once at the turn's
+    # first round; background wakes and internal rounds keep their hold.
+    _probe_quota_reset = False
+    if _activity_round_num == 1 and task.get('_attended'):
+        try:
+            from lib.tasks_pkg.llm_fallback._refusal import turn_input_is_automatic
+            _probe_quota_reset = not turn_input_is_automatic(
+                body.get('messages') if isinstance(body, dict) else None)
+        except Exception as _probe_err:
+            logger.debug('[Task %s] quota-probe attribution failed: %s',
+                         task_log_tag(task.get('id')), _probe_err)
     from lib.tasks_pkg.round_evidence import round_evidence_turn
     _activity_turn = round_evidence_turn(task, _activity_round_num)
     _model_request_started_ms = int(time.monotonic() * 1000)
@@ -1179,6 +1191,7 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
                 on_attempt_restart=_text_deltas.wrap_boundary(
                     _on_attempt_restart),
                 on_waiting=_text_deltas.wrap_boundary(_on_waiting),
+                probe_quota_reset=_probe_quota_reset,
             ))
         msg, finish_reason, usage = stream_result
         # Final flush shares the request failure/span-cleanup path.

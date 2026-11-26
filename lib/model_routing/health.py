@@ -131,6 +131,21 @@ class RouteHealthRegistry:
             self._entries.popitem(last=False)
         return len(expired)
 
+    def clear_failure(self, target: HealthTarget, *,
+                      reason_prefix: str = '') -> bool:
+        """Drop one learned fact when fresh owner action supersedes it.
+
+        A reason prefix keeps unrelated evidence (for example a rejected
+        sign-in) in place while clearing only the quota hold.
+        """
+        with self._lock:
+            entry = self._entries.get(target)
+            if entry is None or (reason_prefix
+                                 and not entry.reason.startswith(reason_prefix)):
+                return False
+            self._entries.pop(target, None)
+            return True
+
     def record_failure(
         self,
         target: HealthTarget,

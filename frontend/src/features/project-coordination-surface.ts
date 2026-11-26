@@ -151,8 +151,27 @@ export function createProjectCoordinationSurface(ports: {
   function paintSidebarPending(path: string) {
     const row = document.createElement('section');
     row.className = 'coordination-leader';
-    row.dataset.coordinatorId = coordinatorByPath.get(norm(path)) || '';
+    const cached = coordinatorByPath.get(norm(path)) || '';
+    row.dataset.coordinatorId = cached;
     row.setAttribute('aria-busy', 'true');
+    const open = () => {
+      const scope = ports.scope();
+      if (!scope || norm(scope.path) !== norm(path)) return;
+      scope.navigate(cached);
+    };
+    if (cached) {
+      /* Returning to a project we already resolved opens its Coordinator at
+       * once; only the binding refresh is still pending. A loading row that
+       * withheld its click target read as a dead "正在加载" entry. */
+      row.tabIndex = 0; row.setAttribute('role', 'button');
+      row.title = t('projectCoordination.openCoordinator');
+      row.addEventListener('click', open);
+      row.addEventListener('keydown', event => {
+        if (event.target !== row) return;
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault(); open();
+      });
+    }
     const mark = document.createElement('span'); mark.className = 'coordination-leader-mark';
     mark.setAttribute('aria-hidden', 'true'); mark.append(coordinationMark());
     const body = document.createElement('span'); body.className = 'coordination-leader-body';
@@ -161,6 +180,10 @@ export function createProjectCoordinationSurface(ports: {
     const meta = document.createElement('span'); meta.className = 'coordination-leader-meta';
     meta.textContent = t('common.loading'); body.append(meta);
     row.append(mark, body);
+    if (cached) {
+      const go = document.createElement('span'); go.className = 'coordination-leader-go';
+      go.setAttribute('aria-hidden', 'true'); go.textContent = '›'; row.append(go);
+    }
     ports.sidebar.replaceChildren(row);
   }
   /** The folder has no project to bind yet: its row says so and opens the settings where a directory is added. */

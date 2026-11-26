@@ -277,16 +277,34 @@ Problem: assignment titles and briefs do not durably identify the board outcomes
 an assignment covers. One assignment can serve several outcomes and an outcome
 can require several assignments, repairs or successor sessions.
 
-Decision: `delegate_project_work` optionally takes `board_task_keys`. The lead
-reads `update_task_progress(read={})` first: `taskKeys` is aligned with `tasks`
-(and remains aligned when `read.title` filters the response). These are the
-existing stable task-history keys, not titles or physical task IDs. The tool
+Decision: `delegate_project_work` optionally takes `board_task_keys`, and a new
+delegation registers its own outcome on the board when the caller omits them.
+The lead reads `update_task_progress(read={})` first: `taskKeys` is aligned with
+`tasks` (and remains aligned when `read.title` filters the response). These are
+the existing stable task-history keys, not titles or physical task IDs. The tool
 checks supplied keys against the same owner's canonical project and current
 binding's current committed board head before any Worker conversation is
 created. Departed, history-only or unknown newly supplied keys refuse without
 listing other tasks; unpublished history candidates cannot establish a link.
 Persisted keys may later describe cancelled or departed history; they never
 assert that an outcome is currently active or complete.
+
+With no explicit keys (and no inherited rework/successor coverage), the birth
+registers the delegation's outcome: exactly one **open** board row whose title
+is byte-identical to the delegation's own `title` is reused, otherwise one
+in-progress row with that title is appended through the board's ordinary CAS,
+identity (`plan_transition`) and history owners, and the task's checklist plan
+is adopted where an `update_task_progress` write adopts it. The stored
+`request.boardTaskKeys` carries the resulting key, so coverage no longer
+depends on the caller remembering a field. This is identity, not inference: the
+platform creates the row, or reuses the row whose identity the delegation
+already names; it never guesses from a brief, a brief's title, or another
+script. `[]` still names no outcomes explicitly, and a Coordinator without a
+board keeps unknown coverage. After the grant exists the same row is bound with
+a typed `active_dispatch` blocker (best effort); task history keeps that Worker
+as `lastAssignmentId` after the row closes. A refusal after the row is
+registered leaves an honest `ready_to_dispatch`/`unverified` row, never a claim
+that a Worker runs.
 
 The admitted immutable dispatch `request.boardTaskKeys` is the only assignment
 coverage state. The existing request, Coordinator request and history request
@@ -2571,6 +2589,50 @@ The existing latest-request suite asserts both bounded index reads and selected
 document batches. This is source/SQLite fixture evidence, not native/PostgreSQL
 execution, deployment or production activation.
 
+### Progress evidence on board reads
+
+Problem: the board's `progress` is authored prose. An `in_progress` row proves
+no Worker runs (`task_is_idle` only judges pending rows), and the read showed
+no time from any real execution, so a row could sit "in progress" for hours
+with nothing behind it.
+
+Decision: `CoordinatorTaskProgress.read` also returns `progressEvidence`, one
+row per board task in board order (`progressEvidenceRow` in
+`project_coordination_v1.schema.json`). A task's Worker is linked by, in this
+priority, the assignment's frozen `request.boardTaskKeys` (the existing
+`workEvidence` latest/older request subset), the row's typed `active_dispatch`
+blocker, or the task history's `lastAssignmentId`; the row records which
+`source` proved it. No title matching and no inferred link: an unlinked row is
+reported as such.
+
+`lastEvidenceAt` is the newest event of the linked Worker's bound Attempt or
+Turn (epoch milliseconds of `createdAt`/`startedAt`/`settledAt` and
+`createdAt`/`updatedAt`), or its grant creation while it is still queued. It is
+never the board's `updatedAt` or a status edit. The phase reuses the existing
+Worker receipt phases (`queued`, `active`, `awaiting_review`, ...) for a linked
+row. An unlinked open row is `ready_to_dispatch` when its typed `next_action`
+can start now, `waiting` for a dependency/external-resource/owner-question
+wait, `limit` when an external resource is explicitly unavailable, `idle` for a
+parked pending row, and `unverified` for an in-progress row that names no wait
+and links no Worker. `stalledTaskKeys` lists the in-progress
+`ready_to_dispatch` keys; `unverifiedTaskKeys` lists the in-progress
+`unverified` keys. They and every phase are read-time facts: no status, blocker
+or assignment is changed, and no row is deleted or restatused.
+
+The read is bounded: the board head is already in hand, task history is one
+read, and only open linked rows are hydrated through their assignments' point
+records (Attempt and Turn metadata; no transcript, no full history scan). The
+same owning `chat`-scoped principal that gates `workEvidence` gates those
+hydrated fields; without it a linked row keeps its board-derived link and reads
+`phase=unknown`, never a phase or time the caller may not see. A
+closed task keeps its `assignmentId` (and a `conversationId` when the existing
+work-evidence subset already carries it) so a completed row stays
+reverse-lookupable without hydrating every finished row. When the committed
+head moves during the read, `progressEvidence` is omitted with `workEvidence`,
+never shown against a newer board. Regression:
+`tests/project_mod/test_coordinator_progress_evidence.py` and
+`tests/project_mod/test_coordinator_board_attribution.py`.
+
 ### One progress source (owner decision 2026-11-08)
 
 Problem: a Coordinator kept two progress lists. `update_task_progress` wrote
@@ -2878,7 +2940,10 @@ did; they now show read-only, and their removal is an owner decision.
   Coordinator, binding revision and task key): title, former titles, last
   status, last progress note, last due, first-seen, last-seen and last-change
   times and revisions, and while it is off the board when it left. A record is
-  never deleted by a later board. History preparation makes no writes. The
+  never deleted by a later board. It also keeps `lastAssignmentId`: the last
+  Worker a typed `active_dispatch` blocker bound to the task, preserved when
+  the row completes or leaves the board, so a finished task still names its
+  Worker. That is a link the board write made, never a title match. History preparation makes no writes. The
   head CAS publishes the board, its `taskKeys` and changed history values
   (`historyDelta`) together; a rejected candidate is never history. The existing
   per-task records index only committed deltas. Before replacing a head, its

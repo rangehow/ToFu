@@ -73,6 +73,7 @@ POLICY = CONTRACT['taskProgress']
 _PLAN_STATUSES = frozenset({'pending', 'in_progress', 'completed'})
 _REASON_STATUSES = frozenset({'pending', 'cancelled'})
 _BLOCKER_STATUSES = frozenset({'pending', 'in_progress'})
+_OPEN_TASK_STATUSES = _BLOCKER_STATUSES  # a task the board still shows as work
 # The payload every variant of a blocker kind must carry, read from the
 # contract so the refusal messages and the schema cannot drift apart. A kind
 # with several variants (an external resource the owner can act on, or one
@@ -575,6 +576,52 @@ class CoordinatorTaskProgress:
         return self._publish(scope, lambda previous: self._plan_request(scope, previous, todos, explanation),
                              translation_target)
 
+    def ensure_task(self, scope, title, *, translation_target=None):
+        """The key of the open row named ``title``, publishing one in-progress row when absent.
+
+        A delegation registers the outcome it starts: exactly one open row with
+        the delegation's own title is reused (never duplicated), otherwise one
+        in-progress row is appended. Only this head changes, through the same
+        CAS, identity and history owner as every other board write; another
+        task's status is never touched. Returns ``{'key': None, ...}`` when the
+        board is absent, another binding owns it, the title is ambiguous, or
+        the title cannot be a board task (one non-empty line).
+        """
+        validate_progress(scope, 'reportScope')
+        current, _, head = self.current()
+        if current != scope:
+            raise PermissionError('Coordinator binding changed')
+        if head is None:
+            return {'key': None, 'board': None, 'changed': False}
+
+        def open_matches(board, keys):
+            return [(task, key) for task, key in zip(board['tasks'], keys)
+                    if task['title'] == title and task['status'] in _OPEN_TASK_STATUSES]
+
+        matches = open_matches(head['board'], board_task_keys(head))
+        if len(matches) == 1:
+            return {'key': matches[0][1], 'board': deepcopy(head['board']), 'changed': False}
+        if len(matches) > 1:
+            return {'key': None, 'board': deepcopy(head['board']), 'changed': False}
+
+        def build(previous):
+            if previous is None:
+                return None
+            if any(task['title'] == title and task['status'] in _OPEN_TASK_STATUSES
+                   for task in previous['tasks']):
+                return None
+            return {'summary': previous['summary'],
+                    'tasks': [*previous['tasks'], {'title': title, 'status': 'in_progress'}]}
+
+        published = self._publish(scope, build, translation_target)
+        board = published['board']
+        if board is None:
+            return {'key': None, 'board': None, 'changed': False}
+        keys = published.get('taskKeys') or board_task_keys({'board': board})
+        matches = open_matches(board, keys)
+        return {'key': matches[-1][1] if len(matches) == 1 else None,
+                'board': board, 'changed': published['changed']}
+
     def _plan_request(self, scope, previous, todos, explanation):
         """The board a checklist leaves; its pending items claim no wait and are flagged idle.
 
@@ -790,6 +837,7 @@ class CoordinatorTaskProgress:
 
     def read(self, *, principal=None):
         from lib.identity import PrincipalContext
+        from .coordinator_progress_evidence import read_progress_evidence
         from .coordinator_work_evidence import read_evidence, unknown_evidence
         evidence_allowed = (isinstance(principal, PrincipalContext) and principal.kind == 'user'
                             and principal.owner_user_id == self.owner and principal.has_scope('chat'))
@@ -806,14 +854,16 @@ class CoordinatorTaskProgress:
                 if row['value'].get('commitments'):
                     result['commitments'] = deepcopy(row['value']['commitments'])
                 result['taskKeys'] = board_task_keys(row['value'])
+                stable = None
                 if evidence_allowed:
                     result['workEvidence'] = read_evidence(
                         self.owner, self.project, scope, row['value'], client=self.client,
                         bindings=self.bindings, principal=principal)
                     current_scope, _ = self._scope()
                     current_head = self._head()
-                    if (current_scope != scope or current_head is None
-                            or current_head['version'] != row['version']):
+                    stable = (current_scope == scope and current_head is not None
+                              and current_head['version'] == row['version'])
+                    if not stable:
                         result['workEvidence'] = unknown_evidence()
                     elif result['workEvidence']['requestId'] is not None:
                         # Unknown evidence never reads as "nothing runs": omit the flag instead.
@@ -822,6 +872,23 @@ class CoordinatorTaskProgress:
                         phases = {item['assignmentId']: item['phase']
                                   for item in result['workEvidence']['rows']}
                         result['idleTaskKeys'] = idle_task_keys(row['value'], running, phases)
+                if stable is None:
+                    current_scope, _ = self._scope()
+                    current_head = self._head()
+                    stable = (current_scope == scope and current_head is not None
+                              and current_head['version'] == row['version'])
+                # Evidence is only shown for the head that was actually returned.
+                if stable:
+                    try:
+                        rows, stalled, unverified = read_progress_evidence(
+                            self.owner, self.project, scope, row['value'], client=self.client,
+                            bindings=self.bindings, work_evidence=result['workEvidence'],
+                            hydrate=evidence_allowed)
+                        result['progressEvidence'] = rows
+                        result['stalledTaskKeys'] = stalled
+                        result['unverifiedTaskKeys'] = unverified
+                    except Exception:
+                        logger.debug('Task-board progress evidence unavailable', exc_info=True)
         return validate_progress(result, 'progressState')
 
     def _hint(self):
@@ -932,6 +999,93 @@ def publish_task_board(task, scope, request):
                                       binding_revision=scope['bindingRevision'],
                                       revision=published['board']['revision'])
     return published, state
+
+
+def delegation_board_task(task, scope, title, *, client=None, bindings=None):
+    """The board outcome a new delegation covers, registering its in-progress row when absent.
+
+    Called only where a delegation is actually born, never from its read-only
+    preflight. Returns the board task key, or None when the board cannot
+    register it: no board, a replaced binding, an ambiguous title, a title no
+    board task can hold (a board task is one non-empty line), or a storage
+    failure. None is unknown coverage, never a guessed title match. The write
+    reuses the board's CAS, identity and history owners and keeps the task's
+    checklist plan in step, exactly as an ``update_task_progress`` write does.
+    """
+    from lib.tools.todo import adopt_todo_projection, todo_lock
+    starting = _starting_assignment_ids(task, scope)
+    progress = CoordinatorTaskProgress(scope['owner'], scope['projectPath'], client=client, bindings=bindings,
+                                       starting_assignments=starting)
+    try:
+        with todo_lock(task):
+            published = _translate(task, scope, lambda target: progress.ensure_task(
+                scope, title, translation_target=target))
+            if published['board'] is not None and published['changed']:
+                plan = plan_from_board(published['board'])
+                adopt_todo_projection(task, plan['todos'], plan['explanation'],
+                                      binding_revision=scope['bindingRevision'],
+                                      revision=published['board']['revision'])
+            return published['key']
+    except ProgressWriteUnconfirmed:
+        # The CAS may have committed; read the identity back instead of
+        # claiming unknown and leaving the new row unowned by any request.
+        key = _open_task_key(progress, scope, title)
+        logger.warning('[Coordinator] delegation board row %r unconfirmed; read back %s', title, key)
+        return key
+    except (PermissionError, ValueError, StorageError) as error:
+        logger.warning('[Coordinator] delegation board row %r not registered (%s); '
+                       'board coverage is unknown', title, error)
+        return None
+
+
+def _open_task_key(progress, scope, title):
+    """The unique open row key named ``title`` on the current board, or None."""
+    try:
+        current, _, head = progress.current()
+    except Exception:
+        return None
+    if current != scope or head is None:
+        return None
+    matches = [key for task, key in zip(head['board']['tasks'], board_task_keys(head))
+               if task['title'] == title and task['status'] in _OPEN_TASK_STATUSES]
+    return matches[0] if len(matches) == 1 else None
+
+
+def assign_delegation_task(task, scope, title, assignment_id, *, client=None, bindings=None, dispatch=None):
+    """Bind the delegation's row to its Worker through the typed ``active_dispatch`` blocker.
+
+    Best effort after the grant exists. A failure leaves the row linked by the
+    assignment's ``boardTaskKeys`` (still visible while the request is read) but
+    without the durable task-history link, so the delegation itself is never
+    failed for it. A row that already carries a blocker is left as written.
+    """
+    from lib.tools.todo import adopt_todo_projection, todo_lock
+    starting = _starting_assignment_ids(task, scope)
+    progress = CoordinatorTaskProgress(scope['owner'], scope['projectPath'], client=client, bindings=bindings,
+                                       starting_assignments=starting, dispatch=dispatch)
+    try:
+        current, _, head = progress.current()
+        if current != scope or head is None:
+            return False
+        matches = [row for row in head['board']['tasks']
+                   if row['title'] == title and row['status'] in _OPEN_TASK_STATUSES]
+        if len(matches) != 1 or matches[0].get('blocker'):
+            return False
+        with todo_lock(task):
+            published = _translate(task, scope, lambda target: progress.publish(scope, {
+                'changes': [{'title': title, 'blocker': {'kind': 'active_dispatch',
+                                                        'assignmentId': assignment_id}}]},
+                translation_target=target))
+            if published['changed']:
+                plan = plan_from_board(published['board'])
+                adopt_todo_projection(task, plan['todos'], plan['explanation'],
+                                      binding_revision=scope['bindingRevision'],
+                                      revision=published['board']['revision'])
+            return True
+    except (PermissionError, ValueError, StorageError) as error:
+        logger.warning('[Coordinator] delegation row %r not bound to %s (%s); '
+                       'the assignment keeps its board key', title, assignment_id, error)
+        return False
 
 
 def plan_publication(task):

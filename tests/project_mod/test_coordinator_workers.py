@@ -54,7 +54,7 @@ def runtime(base_runtime, monkeypatch):
             row.pop('config', None)
         return row
     r.c.repo.attempt_get = attempt_get
-    monkeypatch.setattr(repository, 'ProjectDispatchRepository', lambda owner, path: r.c.repo)
+    monkeypatch.setattr(repository, 'ProjectDispatchRepository', lambda owner, path, **kwargs: r.c.repo)
     monkeypatch.setattr(workers, 'ProjectDispatchRepository', lambda owner, path: r.c.repo)
     class Commands:
         def create_turn(self, conv, owner, request, **kwargs):

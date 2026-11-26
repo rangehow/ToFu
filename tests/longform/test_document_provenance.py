@@ -158,6 +158,30 @@ def test_deliver_refuses_a_number_that_only_the_bibliography_states(tmp_path):
                for error in pl._gate_deliver(ctx, art))
 
 
+def test_a_draft_bibliography_file_or_environment_is_not_a_numeric_source(tmp_path):
+    """An existing draft's .bib file and manual thebibliography block are
+    bibliography metadata too; only the prose is a numeric source."""
+    manual = (r'\begin{thebibliography}{9}\bibitem{x}Vol. 37, pp. 370--379.'
+              r'\end{thebibliography}')
+    ctx = {
+        'paper_dir': str(tmp_path), 'workdir': str(tmp_path),
+        'brief': {'draft': {'main': 'main.tex'}, 'type': 'paper'},
+        'doc_type': document_type('paper'),
+        'artifacts': {
+            'dossier': {'facts': [], 'figures': [], 'bib': '',
+                        'bib_keys': ['x']},
+            'draft': {'files': {'references.bib': '@article{x, volume={37}}',
+                                'refs.tex': manual}},
+        },
+        '_draft_text': manual,
+    }
+    assert set(pl._provenance_sources(ctx)) == {'draft:refs.tex', 'draft (expanded)'}
+    assert '37' not in '\n'.join(pl._provenance_sources(ctx).values())
+    errors = pl._section_check(ctx, 'experiments', 'We train on 37 tasks.')
+    assert any('no-invented-numbers' in error and "'37'" in error
+               for error in errors), errors
+
+
 def test_existing_draft_delivers_only_its_changed_files_for_checking(tmp_path):
     ctx = _ctx(tmp_path)
     ctx['brief'] = {**ctx['brief'], 'draft': {'main': 'main.tex'}}

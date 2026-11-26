@@ -1198,20 +1198,34 @@ def _bibliography_text(ctx: dict) -> str:
     return str(dossier.get('bib') or '') + '\n' + str(novelty.get('bib') or '')
 
 
+_BIBLIOGRAPHY_SUFFIXES = ('.bib', '.bbl', '.bst')
+_BIBLIOGRAPHY_ENV_RE = re.compile(
+    r'\\begin\s*\{thebibliography\}.*?\\end\s*\{thebibliography\}', re.DOTALL)
+
+
+def _without_bibliography(text: str) -> str:
+    """A source text without its manual bibliography: entries are citation
+    metadata; ``_bib_keys`` supplies their keys, never their numbers."""
+    return _BIBLIOGRAPHY_ENV_RE.sub(' ', text or '')
+
+
 def _provenance_sources(ctx: dict) -> dict:
     """What a number in the output may trace to: the draft, the usable dossier
-    facts with the result files they cite, and figure captions. The bibliography
-    supplies citation keys only (``SourcePool``'s ``bib_keys``), never numbers:
-    its volume/page/number fields are metadata, not values a paper may state.
-    Unconfirmed facts await the owner and source nothing."""
+    facts with the result files they cite, and figure captions. A bibliography
+    (a ``.bib``/``.bbl``/``.bst`` file or a manual ``thebibliography``
+    environment) supplies citation keys only (``SourcePool``'s ``bib_keys``),
+    never numbers: its volume/page/number fields are metadata, not values a
+    paper may state. Unconfirmed facts await the owner and source nothing."""
     paper_dir = Path(ctx['paper_dir'])
     sources = {}
     if _draft_mode(ctx):
         # The owner's draft is evidence for its own results; nothing beyond it.
-        sources.update({f'draft:{rel}': text
-                        for rel, text in ((ctx['artifacts'].get('draft') or {}).get('files')
-                                          or {}).items()})
-        sources['draft (expanded)'] = _draft_text(ctx)
+        for rel, text in ((ctx['artifacts'].get('draft') or {}).get('files')
+                          or {}).items():
+            if Path(rel).suffix.lower() in _BIBLIOGRAPHY_SUFFIXES:
+                continue
+            sources[f'draft:{rel}'] = _without_bibliography(text)
+        sources['draft (expanded)'] = _without_bibliography(_draft_text(ctx))
     for fact in _usable_facts(ctx):
         sources[f'dossier fact {fact.get("id")}'] = str(fact.get('text') or '')
         for rel in _source_paths(fact):

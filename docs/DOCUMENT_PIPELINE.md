@@ -129,9 +129,10 @@ p-values, table cells, figure labels such as "Figure 1") and every
 `\cite`/`\bibitem` key to the sources: the draft (draft mode), each usable
 dossier fact's text, the whole text of the result files it cites, and the
 figure captions. The bibliography supplies citation keys only; it is not a
-numeric source. Its `volume`, `pages`, `number`, `year` and title fields are
-citation metadata, so `volume = {37}` no longer makes a prose "37" look
-sourced: a number written in prose must trace to the draft, a usable fact, its
+numeric source, whether it is a `.bib` file or a manual `thebibliography`
+block in an existing draft. Its `volume`, `pages`, `number`, `year` and title
+fields are citation metadata, so `volume = {37}` no longer makes a prose "37"
+look sourced: a number written in prose must trace to the draft, a usable fact, its
 result file or a figure caption. A value that rounds a source value at the
 precision written (0.8734 → 0.873), or restates
 a source fraction as a percentage where the output writes a % sign (and a

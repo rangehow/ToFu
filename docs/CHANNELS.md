@@ -1591,13 +1591,31 @@ using them get restricted or banned.
     whose bridge state is only its own process's view publishes
     `bridge_scope: process`, so it is not read as the owner's.
   - **A refusal keeps the provider's own words.** The item's `error` is the
-    typed code; `errorDetail` holds the sender's message (for example iLink's
-    `sendmessage returned -2: context token expired`). `invalid_input` therefore
-    always means the provider refused
-    this message, never that no bridge could carry it; a Watchdog outbox
-    signal carries the same text. On 2026-11-26 four 微信 sends failed as bare
-    `invalid_input`, which read as a payload bug while the provider's code was
-    being discarded.
+    typed code; `errorDetail` holds the sender's own text (for example iLink's
+    `sendmessage returned -2: prepare failed`). `invalid_input` therefore
+    always means the provider refused this message, never that no bridge
+    could carry it; a Watchdog outbox signal carries the same text.
+  - **微信 refusals are read from the provider's answer and the account's own
+    facts, not guessed from one code.** iLink's protocol reference publishes
+    no error table; the reason is the provider's own answer. iLink uses `-2`
+    for more than one refusal, so only `-2` with `errmsg=prepare failed` is
+    `context_expired`:
+    the chat's stored `context_token` is stale because the chat has not
+    written for a long time (iLink does not document the lifetime; observed
+    after about 20 hours without an inbound message). The login session is
+    still valid (`status.state` stays
+    `connected`; `-14` or HTTP 401/403 is `auth_failed` and does mean a new QR
+    login). Recovery for `context_expired` is the peer's next message to the
+    bot, which stores a fresh token (`BotSession.deliver` → `remember_reply`),
+    then a new send; a QR re-login does not help. Other `-2` reasons stay
+    `invalid_input` with their provider text. A refusal of only one item while
+    a minimal text send succeeds after a fresh inbound is a content or type
+    limit; an attachment that fails before `sendmessage` is
+    `attachment_rejected`/`not_connected`, not a chat-context refusal. A
+    refused bridge or network path is refused before enqueue or reported
+    `not_connected`/`unknown`; a provider `-2` with `errmsg` proves the request
+    reached iLink. `getupdates` working with the same headers rules out a
+    version/header refusal.
   - The shared outbox view separates personal 微信 send evidence from queue
     state. A queued item has no positive acceptance evidence. A `sent` item
     reports `deliveryEvidence: acceptance_unverified`: recorded as sent,

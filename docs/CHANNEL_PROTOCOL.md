@@ -225,6 +225,12 @@ sent.
   `not_connected`, `rate_limited` with `retryAfterMs`); `failed` (definitely
   not sent, never retried automatically); `unknown` (`answer_lost`,
   `platform_unavailable`, `adapter_failed`).
+- A failed intent whose chat reply context expired is `context_expired`
+  (iLink `sendmessage` `-2` with `errmsg=prepare failed`): the provider
+  proved it did not send it, and only a fresh inbound message from the peer
+  renews the context. It is never retried automatically and is not
+  `auth_failed`: the bot login still works, so a QR re-login is the wrong
+  recovery.
 - A deferred intent stays queued and is not attempted again before
   `retryAfterMs` (or the health's `resumeAtMs`); it is not an attempt. The
   outbox keeps the item `queued` with that time (`notBeforeMs`), holding its

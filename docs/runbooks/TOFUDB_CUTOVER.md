@@ -432,6 +432,34 @@ Legacy operator tool (do not use):
    so a mid-Turn switch fails with the settle refusal. Use the maintenance
    window above when any Turn is active.
 
+Live-shape blockers found on 2026-11-26:
+
+7. The live-shape import (2026-11-26) failed at the turns domain with
+   `turn snapshot is invalid`: seven `storage_conversation_turns` rows carried
+   a 129-character `presentation_id`
+   (`steer-requeue:injection:user-steer:router-watchdog-review:<sha>:output`);
+   the 18:12 snapshot of the same source held nine. The SQL authority and live
+   native Turn creation accept up to 512 characters
+   (`lib/storage_authority_sql/operations_pkg/_turns_write.py:318`,
+   `packages/tofu-db/src/semantic_executor.rs:2542`), but the native migration
+   restore caps `presentation_id` at 128
+   (`packages/tofu-db/src/turn/migration.rs:108`) and the importer mirrors that
+   cap (`lib/storage_authority_sql/migration/tofudb_migration_import.py:2344`).
+   Widen the migration restore contract to 512 (matching live writes) or
+   repair the source rows; never truncate user data silently. Until one of
+   those lands, the live cutover cannot pass the turns domain. The measured
+   scratch import used a copy-only truncation of the nine IDs and recorded the
+   originals; production was not modified.
+
+8. Large `storage_events.event_json` rows are stored in the SQL authority's
+   private `tofu.task-event.zlib.v1` envelope. The importer forwarded the
+   envelope bytes to `migration.storage.event.restore`, whose indexed JSON
+   projection rejected them with `database_integrity_error: indexed event JSON
+   is invalid`. `_storage_event_document` now decodes through
+   `lib/storage_authority_sql/task_event_codec.py`; the native target receives
+   the exact decoded JSON bytes. Covered by
+   `tests/tofudb/test_tofudb_migration_import.py::test_import_storage_events_decodes_compressed_task_payload`.
+
 ---
 
 ## Rehearsal evidence (2026-11-25, copies only)

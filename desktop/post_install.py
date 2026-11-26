@@ -192,6 +192,7 @@ def _prompt_gui(components: list[Component]) -> list[tuple]:
     from desktop import _tk_host as host
     parent = host.parent_or_none()
     root = tk.Toplevel(parent) if parent is not None else tk.Tk()
+    theme.apply_dpi_scale(root, _diag)
     p = theme.apply_theme(root)
     root.title('Tofu — %s' % theme.t('desktop.components.title', lang))
     root.resizable(False, False)

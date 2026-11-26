@@ -52,7 +52,7 @@ reviewer persona and rubric, and which audits apply; it never forks the graph.
 | 8 | revise | `08-revise.json/.md`: rewritten sections, lint refusals, blind adoption check, dropped patches with their reason | revised sections pass the draft gate; a rewrite is adopted only if the blind pairwise judge prefers it in both orders; a patch dropped by the reference check is reported as `N edits dropped: reference check (errors)`, never as "not needed" |
 | 9 | render | `09-render.json/.md`, `build/`: compiled PDF and QA report | compile success; 0 overfull boxes; 0 undefined refs/citations; body (a label after the conclusion, read from `.aux`) within the page limit; kit files byte-identical to the fetch; paper quality owner rows for the sources the document actually inputs (figures captioned/labelled/referenced, fonts embedded, raster DPI) clean; no venue-forbidden package; **paper.template-conformance**: every row of the conformance gate on the final build (official style files loaded unmodified per the `.fls`, no layout overrides, layout equal to the official sample, review mode, page limit, anonymity, required sections; see "Venues"); **paper.appendix-evidence**: every appendix section planned, body-referenced and carrying a checkable artifact or an explicit `NOT-MEASURED` reason (see "Appendix evidence contract"). Repairs repeat while each one strictly lowers the failure measure; the best render is kept |
 | 10 | blind | `10-blind.json/.md`: both presentation orders with scores and reasons, rubric totals over both orders | **paper.blind-ab**: the new version wins in both orders; otherwise nothing is delivered. One win each is reported as **no preference** with both orders' scores, and as position bias when the judge picked the same position twice |
-| 11 | deliver | `<doc_dir>/<output_dir>/`: PDF, `source/`, `manifest.json` (with `provenance`), audit copies; `11-deliver.md` the provenance report | **deliver.provenance**: every number and citation in the delivered text traces to a source, else nothing is written and each unsourced item is named; delivered PDF hash equals the render-QA PDF |
+| 11 | deliver | `<doc_dir>/<output_dir>/`: PDF, `source/`, `manifest.json` (with `provenance` and `references`), audit copies; `11-deliver.md` the provenance and citation-verification report | **deliver.provenance**: every number and citation in the delivered text traces to a source, else nothing is written and each unsourced item is named; **deliver.references**: every cited key resolves to a `verified` record with title, ordered authors and year, and `mismatch`/`not_found`/`retracted`/`unverified`/`unverifiable` refuse; delivered PDF hash equals the render-QA PDF |
 
 Each artifact is written before its gate runs, so a refused stage is
 inspectable. Model stages get one gated retry with the gate's errors as
@@ -95,6 +95,7 @@ checklists and gates all read the registry, and each rule records its origin.
 | novelty and solid experiments | `paper.novelty`, `paper.solid-experiments`, `paper.claims-supported` | novelty and evidence gates; experiment requests |
 | independent reviewer critique, then targeted revision | `paper.independent-review` | critique gate; revise adopts only on a blind win |
 | no overfull boxes, no broken refs, page limit | `paper.compile-clean` | render gate |
+| every citation is a real, matching, non-retracted work (not only a key in the bib) | `deliver.references` | deliver gate |
 | appendix detail must be earned with evidence, never padding; a missing measurement says so | `paper.appendix-evidence` | dossier schema + render gate |
 | blind A/B against the previous draft | `paper.blind-ab` | blind gate |
 | resume looked empty because cut experience was missing | `resume.complete-coverage` | outline gate |
@@ -126,9 +127,13 @@ and render into every Turn.
 every number in an output (percentages, decimals, counts, CI bounds,
 p-values, table cells, figure labels such as "Figure 1") and every
 `\cite`/`\bibitem` key to the sources: the draft (draft mode), each usable
-dossier fact's text and the whole text of the result files it cites, the
-figure captions, and the bibliography (dossier and novelty). A value that
-rounds a source value at the precision written (0.8734 → 0.873), or restates
+dossier fact's text, the whole text of the result files it cites, and the
+figure captions. The bibliography supplies citation keys only; it is not a
+numeric source. Its `volume`, `pages`, `number`, `year` and title fields are
+citation metadata, so `volume = {37}` no longer makes a prose "37" look
+sourced: a number written in prose must trace to the draft, a usable fact, its
+result file or a figure caption. A value that rounds a source value at the
+precision written (0.8734 → 0.873), or restates
 a source fraction as a percentage where the output writes a % sign (and a
 source percentage as a fraction), is sourced and recorded with the source
 value. Layout markup is not content: comments, command options, label/ref/
@@ -143,6 +148,42 @@ section) before it writes anything: any unsourced item refuses delivery as
 read-only over a past run's applied edits and revised/rendered text, and
 `validate.py provenance-audit` over the style studies' revisions.
 Numbers spelled as words ("three") are not checked.
+
+**Citation truth: the deliver gate resolves every cited key.** The provenance
+gate above proves a `\cite` key exists in the bibliography, so a plausible
+fabricated entry still passes. `references.py` closes that gap by consuming
+the PID-anchored citation stack rather than parsing anything itself:
+`lib.paper.citations.collect_entries` reads the full bibliography (dossier
+plus novelty), and `lib.paper.citations.verify_entries` resolves every key the
+delivered text cites against OpenAlex, applying the existing
+`docs/PAPER_CITATIONS.md` contract — DOI preferred then title search, 0.85
+title similarity, year ±1, first-author surname, and the retraction flag. A
+row is admitted only as `verified`, and only when its bibliography entry
+carries a title, its ordered authors and a year. `mismatch`, `not_found`
+(including a cited key with no bibliography entry), `retracted`, `unverified`
+(verification did not complete: the per-call budget was exhausted, or the
+entry has neither DOI nor title) and `unverifiable` (the scholarly index was
+unreachable) all refuse delivery; there is no offline bypass. Verification
+runs once over the same delivered text the provenance gate checks (an
+existing draft's changed files, or every written section) and the full
+bibliography in `_run_deliver`, before any output file is written, and `_gate_deliver`
+re-checks the persisted rows, so an artifact without a pass cannot be
+delivered. No similarity/year threshold, feature switch, retry count or
+second parser is introduced; `tests/longform/test_document_references.py`
+keeps 28/28 verification, year/author mutations, dead keys, retraction, an
+unreachable index and the existing local `\cite`-in-bib check.
+
+Why not verify earlier: the draft gate already refuses a `\cite` key absent
+from the bibliography (local and cheap), but the draft may still change every
+key it cites. Verifying after novelty would check entries the final text may
+never cite and would create a second verdict that could disagree with the
+delivered text. Delivery is the first point where the final cited set and
+the complete bibliography are both fixed, so it is the one network gate.
+
+Claim support remains a judgement, not a gate: a resolved DOI proves the
+work exists and that its bibliographic metadata matches, not that the
+sentence citing it is supported by it. `paper.claims-supported` stays a
+reviewer checklist item; no deterministic check here claims otherwise.
 
 Why a whole-pipeline gate: the earlier check covered only decimals and
 percentages at edit time, so an integer, a count or a repair edit could pass,

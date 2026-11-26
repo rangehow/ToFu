@@ -119,6 +119,11 @@ def _check_freshness(edition_id: str) -> dict:
     return venue_registry.check_freshness(venue_registry.edition(edition_id))
 
 
+def _citation_check(texts: dict, bib_text: str) -> dict:
+    from . import references
+    return references.check(texts, bib_text)
+
+
 def _conformance(ctx: dict, build: Path, main: str) -> dict:
     from . import venue_registry
     from .conformance import check_paper
@@ -1186,10 +1191,19 @@ def _gate_outline(ctx: dict, art: dict) -> list:
 
 # ── draft ───────────────────────────────────────────────────────────────────
 
+def _bibliography_text(ctx: dict) -> str:
+    """The bibliography the render assembled: the dossier's plus novelty's."""
+    dossier = ctx['artifacts'].get('dossier') or {}
+    novelty = ctx['artifacts'].get('novelty') or {}
+    return str(dossier.get('bib') or '') + '\n' + str(novelty.get('bib') or '')
+
+
 def _provenance_sources(ctx: dict) -> dict:
-    """What a number or citation in the output may trace to: the draft, the
-    usable dossier facts with the result files they cite, figure captions and
-    the bibliography. Unconfirmed facts await the owner and source nothing."""
+    """What a number in the output may trace to: the draft, the usable dossier
+    facts with the result files they cite, and figure captions. The bibliography
+    supplies citation keys only (``SourcePool``'s ``bib_keys``), never numbers:
+    its volume/page/number fields are metadata, not values a paper may state.
+    Unconfirmed facts await the owner and source nothing."""
     paper_dir = Path(ctx['paper_dir'])
     sources = {}
     if _draft_mode(ctx):
@@ -1206,8 +1220,6 @@ def _provenance_sources(ctx: dict) -> dict:
                 sources[rel] = path.read_text(encoding='utf-8', errors='replace')
     for figure in _art(ctx, 'dossier')['figures']:
         sources[f'figure {figure.get("label")}'] = str(figure.get('caption') or '')
-    sources['bibliography'] = (_art(ctx, 'dossier')['bib'] + '\n'
-                               + ((ctx['artifacts'].get('novelty') or {}).get('bib') or ''))
     return sources
 
 
@@ -1230,8 +1242,8 @@ def _section_check(ctx: dict, section_id: str, text: str) -> list[str]:
     invented = [row['value'] for row in found if row['kind'] == 'number']
     if invented:
         errors.append(f'draft.no-invented-numbers: section {section_id!r} states '
-                      f'{invented}, which neither the draft, a usable fact, its result '
-                      'file nor the bibliography states')
+                      f'{invented}, which neither the draft, a usable fact nor its '
+                      'result file states')
     keys = set(_bib_keys(ctx))
     cited = {key.strip() for group in re.findall(r'\\cite[a-z]*\*?(?:\[[^\]]*\])*\{([^}]*)\}', text)
              for key in group.split(',') if key.strip()}
@@ -1719,9 +1731,7 @@ def _gate_revise(ctx: dict, art: dict) -> list:
 
 def _render_inputs(ctx: dict):
     intake = _art(ctx, 'intake')
-    novelty = ctx['artifacts'].get('novelty') or {}
-    bib = _art(ctx, 'dossier')['bib'] + '\n' + (novelty.get('bib') or '')
-    return intake['kit'], Path(ctx['workdir']) / 'kit', bib
+    return intake['kit'], Path(ctx['workdir']) / 'kit', _bibliography_text(ctx)
 
 
 def _render_measure(report: dict) -> tuple:
@@ -2050,6 +2060,21 @@ def _delivered_text(ctx: dict) -> dict:
     return dict(render.get('sections') or _art(ctx, 'revise')['sections'])
 
 
+def _references_markdown(report: dict) -> str:
+    md = ['# Citation verification gate', '',
+          f'Checked {report["checked"]["citations"]} cited keys; '
+          f'{report["checked"]["verified"]} verified.', '']
+    if report.get('failures'):
+        md += ['## Refused', ''] + [f'- {item}' for item in report['failures']]
+    else:
+        md += ['## Verified citations', '', '| key | title | authors | year |',
+               '|---|---|---|---|']
+        md += [f'| {row["key"]} | {row["bib"]["title"]} | '
+               f'{", ".join(row["bib"]["authors"])} | {row["bib"]["year"]} |'
+               for row in report['rows']] or ['| — | — | — | — |']
+    return '\n'.join(md) + '\n'
+
+
 def _provenance_markdown(report: dict) -> str:
     from .provenance import describe
     md = ['# Provenance gate', '',
@@ -2118,19 +2143,30 @@ def _delivery_pdf_errors(ctx: dict, pdf: Path, data: bytes | None = None) -> lis
 def _run_deliver(ctx: dict) -> dict:
     from .provenance import check
     brief = ctx['brief']
+    texts = _delivered_text(ctx)
     # Hard gate: nothing is written to the output directory while any number
     # or citation in the delivered text traces to no source.
-    provenance = check(_delivered_text(ctx), _provenance_pool(ctx))
+    provenance = check(texts, _provenance_pool(ctx))
     if provenance['unsourced']:
         return _persist(ctx, 'deliver', {'refused': True, 'provenance': provenance},
                         markdown=_provenance_markdown(provenance))
+    # Every cited key must resolve to a verified public record with matching
+    # title, ordered authors and year; an unreachable index refuses too.
+    references = _citation_check(texts, _bibliography_text(ctx))
+    if references['failures']:
+        return _persist(ctx, 'deliver', {
+            'refused': True, 'failures': references['failures'],
+            'provenance': provenance, 'references': references},
+            markdown=_provenance_markdown(provenance) + '\n'
+            + _references_markdown(references))
     render = _art(ctx, 'render')
     candidate = Path(render['pdf'])
     payload = candidate.read_bytes() if candidate.is_file() else None
     failures = _delivery_pdf_errors(ctx, candidate, payload)
     if failures:
         return _persist(ctx, 'deliver', {'refused': True, 'failures': failures,
-                                         'provenance': provenance},
+                                         'provenance': provenance,
+                                         'references': references},
                         markdown='# Delivery refused\n\n' + '\n'.join(failures))
     out = Path(ctx['paper_dir']) / brief['output_dir']
     out.mkdir(parents=True, exist_ok=True)
@@ -2189,21 +2225,32 @@ def _run_deliver(ctx: dict) -> dict:
         'awaiting_owner': _art(ctx, 'dossier')['awaiting_owner'],
         'provenance': {'checked': provenance['checked'], 'unsourced': [],
                        'rounded': provenance['rounded']},
+        'references': references,
         'delivered_at': time.time(),
     }
     (out / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
                                        encoding='utf-8')
     artifact = {'output_dir': str(out), 'pdf': str(pdf_target), 'manifest': manifest,
-                'provenance': provenance}
-    return _persist(ctx, 'deliver', artifact, markdown=_provenance_markdown(provenance))
+                'provenance': provenance, 'references': references}
+    return _persist(ctx, 'deliver', artifact, markdown=_provenance_markdown(provenance)
+                    + '\n' + _references_markdown(references))
 
 
 def _gate_deliver(ctx: dict, art: dict) -> list:
     from .provenance import describe
+    from .references import describe as describe_reference
     if art.get('failures'):
         return list(art['failures'])
     if art['provenance']['unsourced']:
         return [describe(row) for row in art['provenance']['unsourced']]
+    report = art.get('references')
+    if report is None:
+        return ['deliver.references: no citation verification report; delivery '
+                'requires every cited key verified against the bibliography']
+    refused = [describe_reference(row) for row in report.get('rows') or []
+               if row.get('status') != 'verified']
+    if refused or report.get('failures'):
+        return list(report.get('failures') or refused)
     return _delivery_pdf_errors(ctx, Path(art['pdf']))
 
 

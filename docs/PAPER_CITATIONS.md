@@ -57,6 +57,22 @@ insert-path integrity guarantee.
   status is `error` when mismatches, not-found, retracted, duplicate or
   undefined problems exist. Cursor selection never certifies prior pages.
 
+## Document pipeline delivery gate
+
+`lib/longform/documents/references.py` consumes this stack; it is not a second
+verifier or parser. It calls `collect_entries` on the dossier + novelty
+bibliography and `verify_entries` on every key the delivered text cites, then
+requires every row to be `verified` with a title, ordered authors and year
+from the entry. `mismatch`, `not_found` (including a cited key with no
+bibliography entry), `retracted`, `unverified` (budget exhausted or the entry
+has neither DOI nor title) and `unverifiable` (backend unreachable) all refuse
+delivery. The 0.85 title-similarity floor, year ±1 and first-author surname
+checks are the contract above, not new thresholds; the gate adds no switch,
+retry count or alternate resolver. An unreachable OpenAlex is `unverifiable`
+and refuses: there is no offline bypass. Metadata resolution still does not
+establish claim support (see Problem), so that layer remains a reviewer
+judgement (`paper.claims-supported`), not this gate.
+
 ## Resumable coverage
 
 **Problem:** repeatedly auditing a larger bibliography always checked its first

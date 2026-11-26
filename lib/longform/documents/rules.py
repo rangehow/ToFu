@@ -42,6 +42,9 @@ _PAPER_ORIGIN = ('owner standing paper rules, 2026-11-18 (Global Router route '
                  'note for the writing-pipeline request)')
 _PAPER_FENCE_ORIGIN = ('owner, 2026-11-18 (Coordinator Turn e09572cb): '
                        '"少宣称自己能做到什么地步，就谨慎地表达，但不要特地用言语再设置围栏"')
+_CITATION_ORIGIN = ('owner, 2026-11-26: a plausible fabricated bibliography entry '
+                    'passed the deliver gate; every cited key must resolve to a '
+                    'verified public record')
 _APPENDIX_ORIGIN = ('owner, 2026-11-26: top-venue appendices must be detailed but '
                     'earned with real material, never padding; measured conventions '
                     'of 19 ICML/NeurIPS/ICLR/ACL papers (knowledge-restored project, '
@@ -108,6 +111,12 @@ RULES: tuple[Rule, ...] = (
          'pipeline: no dossier, fact ids, sources, project lead or experiment '
          'requests in the text.', 'first sample-paper run, 2026-11-18 (table '
          'captions cited "dossier fact" ids)', stage='draft'),
+    Rule('deliver.references', 'gate', 'Every cited key resolves to a '
+         'bibliography entry whose title, ordered authors and year match the '
+         'public record (docs/PAPER_CITATIONS.md: 0.85 title similarity, year '
+         '±1, first-author surname); mismatch, not_found, retracted, '
+         'unverified and unverifiable refuse delivery.', _CITATION_ORIGIN,
+         stage='deliver'),
     # ── paper ─────────────────────────────────────────────────────────────
     Rule('paper.official-template', 'gate', 'Use the venue\'s newest '
          'official LaTeX template, fetched from its official source in this '
@@ -243,7 +252,7 @@ def rules_for(document_type: str) -> tuple[Rule, ...]:
     prefix = document_type + '.'
     return tuple(rule for rule in RULES + _data_rules()
                  if rule.id.startswith(prefix)
-                 or rule.id.split('.', 1)[0] in ('dossier', 'draft'))
+                 or rule.id.split('.', 1)[0] in ('dossier', 'draft', 'deliver'))
 
 
 # Commands whose arguments are identifiers or dimensions, never prose.

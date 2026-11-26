@@ -23,6 +23,10 @@ until the corpus is republished in the same commit.
       The persisted pre-``attemptId`` client-observation shape (the
       clone-500 incident class): raw decode must fail closed; the service
       read-adapter registry must lift it back onto the contract.
+  contracts/fixtures/sync_v3/<Schema>.legacy-last-round-usage-attribution.json
+      The 0.19.3 persisted shape where dispatch subscription attribution
+      leaked into ``lastRoundUsage``: raw decode must fail closed; the
+      read-adapter registry removes only those two known ledger markers.
 
 Usage:
     python3 scripts/gen_wire_fixtures.py           # regenerate
@@ -61,6 +65,9 @@ SYNC_LEGACY_BOUNDARIES = (
 )
 
 LEGACY_OBSERVATION_SUFFIX = ".legacy-observation-attempt-id"
+LEGACY_LAST_ROUND_USAGE_ATTRIBUTION_SUFFIX = (
+    ".legacy-last-round-usage-attribution"
+)
 
 _FIELD_SAMPLES = {
     "str": "s",
@@ -236,6 +243,22 @@ def _strip_observation_attempt_ids(payload) -> int:
     return stripped
 
 
+def _inject_last_round_usage_attribution(payload) -> int:
+    """Add the leaked dispatch attribution; return the injection count."""
+    injected = 0
+    for turn in payload.get("turns") or []:
+        usage = (
+            (turn.get("projection") or {}).get("lastRoundUsage")
+            if isinstance(turn, dict) else None
+        )
+        if not isinstance(usage, dict):
+            continue
+        usage["subscriptionProvider"] = "codex"
+        usage["accountId"] = "oa_" + "a" * 32
+        injected += 1
+    return injected
+
+
 def _sync_fixtures() -> dict[str, object]:
     from lib.conversation_sync.generated_contract import OPENAPI_SCHEMAS
     from lib.conversation_sync.validation import decode
@@ -258,6 +281,18 @@ def _sync_fixtures() -> dict[str, object]:
                 "declared?"
             )
         fixtures[f"sync_v3/{schema_name}{LEGACY_OBSERVATION_SUFFIX}.json"] = legacy
+    for schema_name in SYNC_LEGACY_BOUNDARIES:
+        legacy = copy.deepcopy(fixtures[f"sync_v3/{schema_name}.json"])
+        injected = _inject_last_round_usage_attribution(legacy)
+        if injected == 0:
+            raise ValueError(
+                f"{schema_name}: legacy lastRoundUsage fixture is vacuous — "
+                "the sampled modern payload carried no lastRoundUsage object; "
+                "is TurnProjection.lastRoundUsage still declared?"
+            )
+        fixtures[
+            f"sync_v3/{schema_name}{LEGACY_LAST_ROUND_USAGE_ATTRIBUTION_SUFFIX}.json"
+        ] = legacy
     return fixtures
 
 

@@ -119,7 +119,10 @@ def test_the_same_receipt_is_counted_once():
 
 def test_dispatch_records_the_bound_account_as_local_evidence():
     from lib.llm_dispatch.slot import Slot
-    from lib.tasks_pkg.llm_fallback._usage import _response_route_projection
+    from lib.tasks_pkg.llm_fallback._usage import (
+        _record_charge,
+        _response_route_projection,
+    )
 
     bound = Slot(key_name='k', api_key='synthetic', model='codex-model',
                  capabilities=set(), oauth='codex',
@@ -132,11 +135,20 @@ def test_dispatch_records_the_bound_account_as_local_evidence():
     api_key_slot = Slot(key_name='k', api_key='synthetic', model='m', capabilities=set())
     assert api_key_slot.subscription_attribution() == {}
 
-    projected = _response_route_projection('codex-model', {'_dispatch': {
+    dispatch_usage = {'_dispatch': {
         'model': 'codex-model', 'provider_id': 'oauth_codex',
-        'account_id': A, 'subscription_provider': 'codex'}})
-    assert projected['accountId'] == A
-    assert projected['subscriptionProvider'] == 'codex'
+        'account_id': A, 'subscription_provider': 'codex'}}
+    route = _response_route_projection('codex-model', dispatch_usage)
+    assert 'accountId' not in route
+    assert 'subscriptionProvider' not in route
+
+    rounds = []
+    _record_charge(
+        dispatch_usage, 'codex-model', 1, {}, rounds, tag='R1',
+        response_authoring=True,
+    )
+    assert rounds[0]['accountId'] == A
+    assert rounds[0]['subscriptionProvider'] == 'codex'
 
 
 def test_loader_reads_only_stored_request_rows():

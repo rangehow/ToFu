@@ -35,6 +35,10 @@ def _record_charge(
     route = _response_route_projection(model, usage)
     if route.get('providerId'):
         record['providerId'] = route['providerId']
+    # Subscription attribution belongs to this per-request ledger row, which
+    # ``lib.oauth.account_usage`` reads. It is not a serving-route field and
+    # must never enter the closed ``TurnLastRoundUsage`` projection.
+    record.update(_subscription_attribution(usage))
     if not response_authoring:
         record['responseAuthoring'] = False
     api_rounds.append(record)
@@ -163,7 +167,12 @@ def _bounded_text(value, maximum):
 
 
 def _response_route_projection(model, usage):
-    """Project the credential-free route facts for one completed response."""
+    """Project the credential-free route facts for one completed response.
+
+    This is the ``TurnLastRoundUsage`` shape: only fields the generated
+    conversation-sync contract declares. Subscription attribution is a
+    per-request ledger marker owned by ``_subscription_attribution``.
+    """
     dispatch = usage.get('_dispatch') if isinstance(usage, dict) else None
     dispatch = dispatch if isinstance(dispatch, dict) else {}
     projection = {
@@ -178,10 +187,23 @@ def _response_route_projection(model, usage):
         # Only the already-public last four characters are retained. Never
         # project ``slot.api_key`` or another credential-bearing value here.
         ('keyTail', dispatch.get('key_tail'), 32),
-        ('accountId', dispatch.get('account_id'), 40),
-        ('subscriptionProvider', dispatch.get('subscription_provider'), 32),
     )
     for field, value, maximum in optional_fields:
+        text = _bounded_text(value, maximum)
+        if text:
+            projection[field] = text
+    return projection
+
+
+def _subscription_attribution(usage):
+    """Return the dispatch's subscription markers for the ``apiRounds`` row."""
+    dispatch = usage.get('_dispatch') if isinstance(usage, dict) else None
+    dispatch = dispatch if isinstance(dispatch, dict) else {}
+    projection = {}
+    for field, value, maximum in (
+        ('accountId', dispatch.get('account_id'), 40),
+        ('subscriptionProvider', dispatch.get('subscription_provider'), 32),
+    ):
         text = _bounded_text(value, maximum)
         if text:
             projection[field] = text
@@ -270,7 +292,7 @@ def _emit_round_usage(
             )
             task['_lastRoundUsage'] = {
                 'round': round_num,
-                **_response_route_projection(model, usage),
+                **route,
                 'tag': _bounded_text(tag, 80),
                 'tokensIn': int(tokens_in or 0),
                 'tokensOut': int(out or 0),

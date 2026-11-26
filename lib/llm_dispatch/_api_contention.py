@@ -117,6 +117,21 @@ def _notify_wait_tick(wait_tick, cause: str, log_prefix: str) -> None:
         logger.debug('%s wait tick raised: %s', log_prefix, exc)
 
 
+def _note_dispatch_wait() -> None:
+    """Beat the invocation's dispatch clock while this wait loop is running.
+
+    The dispatch owner is the only component that knows a pre-transport wait is
+    live; refreshing the task's existing liveness clock here keeps a cooling
+    slot or a paginated gate wait from looking like a wedged worker. A loop
+    that actually wedges stops calling this, so the reaper keeps its job.
+    """
+    try:
+        from lib.tasks_pkg.provider_wait import note_dispatch_wait
+        note_dispatch_wait()
+    except Exception as exc:
+        logger.debug('[Dispatch] task wait heartbeat unavailable: %s', exc)
+
+
 def _provider_wait_scope(state, seconds, *, cause: str,
                          announce: bool = True, model: str = '',
                          provider: str = ''):
@@ -129,6 +144,11 @@ def _provider_wait_scope(state, seconds, *, cause: str,
     paced) get a no-op scope.
     """
     factory = getattr(state, 'provider_wait_scope', None)
+    if not callable(factory):
+        # The invocation binds its task once (tasks_pkg.task_scope), so direct
+        # dispatch callers (research/paper engines, non-stream chat, fallback)
+        # publish their wait without carrying a task-scoped publisher.
+        factory = _current_task_publisher()
     try:
         seconds = float(seconds or 0.0)
     except (TypeError, ValueError):
@@ -165,6 +185,83 @@ def _provider_wait_scope(state, seconds, *, cause: str,
             state.provider_wait_until = previous
 
     return _published()
+
+
+def _current_task_publisher():
+    try:
+        from lib.tasks_pkg.provider_wait import current_provider_wait_scope
+        return current_provider_wait_scope()
+    except Exception as exc:
+        logger.debug('[Dispatch] task wait publisher unavailable: %s', exc)
+        return None
+
+
+def _current_provider_hold(state, dispatcher, capability, *, exclude_models=None,
+                          exclude_keys=None, exclude_pairs=None, prefer_model=None):
+    """The provider-named hold this dispatch is waiting on, or ``None``.
+
+    Prefers this request's own rejection (its cause carries the recharge hint),
+    then the earliest provider-named reset among capable cooling slots. A slot
+    parked by another request's 429 is the same account window and is equally
+    ours to wait on.
+    """
+    now = time.time()
+    try:
+        until = float(getattr(state, 'provider_retry_at', 0.0) or 0.0)
+    except (TypeError, ValueError):
+        until = 0.0
+    if math.isfinite(until) and until > now:
+        cause = getattr(state, 'provider_wait_cause', None) or {}
+        return {
+            'until': until,
+            'providerNamed': True,
+            'reason': str(cause.get('reason') or 'quota'),
+            'model': str(cause.get('model') or ''),
+            'provider': str(cause.get('provider') or ''),
+            'action': str(cause.get('action') or ''),
+            'action_hint': str(cause.get('action_hint') or ''),
+        }
+    read = getattr(dispatcher, 'provider_hold', None)
+    if not callable(read):
+        return None
+    try:
+        return read(capability, exclude_models=exclude_models,
+                    exclude_keys=exclude_keys, exclude_pairs=exclude_pairs,
+                    prefer_model=prefer_model)
+    except Exception as exc:
+        logger.debug('[Dispatch] provider hold read failed: %s', exc)
+        return None
+
+
+@contextmanager
+def _provider_hold_scope(state, hold, *, announce=True):
+    """Publish a provider-named hold for one cooling-slot wait slice."""
+    try:
+        seconds = float((hold or {}).get('until') or 0.0) - time.time()
+    except (AttributeError, TypeError, ValueError):
+        seconds = 0.0
+    if not isinstance(hold, dict) or not hold.get('providerNamed') or seconds <= 0:
+        _note_dispatch_wait()
+        yield False
+        return
+    cause = {
+        'reason': str(hold.get('reason') or 'quota'),
+        'model': str(hold.get('model') or ''),
+        'provider': str(hold.get('provider') or ''),
+        'action': str(hold.get('action') or ''),
+        'action_hint': str(hold.get('action_hint') or ''),
+    }
+    previous = getattr(state, 'provider_wait_cause', None)
+    state.provider_wait_cause = cause
+    try:
+        from lib.tasks_pkg.provider_wait import wait_will_announce
+        announced = bool(announce and wait_will_announce(seconds))
+        with _provider_wait_scope(
+                state, seconds, cause=cause['reason'], announce=announce,
+                model=cause['model'], provider=cause['provider']):
+            yield announced
+    finally:
+        state.provider_wait_cause = previous
 
 
 def _admit_or_defer_shared_contention(
@@ -234,6 +331,7 @@ def _await_gate_openings(openings, seconds, *, state, abort_check,
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
+                _note_dispatch_wait()
                 _notify_wait_tick(wait_tick, wait_cause, '[Dispatch]')
                 opening.wait(remaining if abort_check is None
                              else min(remaining, ABORT_POLL_INTERVAL_S))
@@ -261,6 +359,7 @@ async def _await_gate_openings_async(openings, seconds, *, state,
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return False
+                    _note_dispatch_wait()
                     _notify_wait_tick(wait_tick, wait_cause, '[Dispatch]')
                     await asyncio.wait(
                         (subscription.future,),
@@ -316,6 +415,7 @@ def _wait_for_shared_contention_admission(
                         openings, block_s, state=state, abort_check=abort_check,
                         wait_tick=wait_tick, wait_cause='quota')
                 else:
+                    _note_dispatch_wait()
                     sleep_fn(delay_s)
             announced = True
         if opened or admitted:
@@ -358,6 +458,7 @@ async def _wait_for_shared_contention_admission_async(
                         openings, block_s, state=state, abort_check=abort_check,
                         wait_tick=wait_tick, wait_cause='quota')
                 else:
+                    _note_dispatch_wait()
                     wait_started = time.monotonic()
                     await async_sleep_fn(delay_s, abort_check)
                     state.record_queue_wait(wait_started)

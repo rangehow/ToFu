@@ -375,3 +375,44 @@ def test_retained_fingerprint_is_not_a_witness_of_pre_pin_imports(tmp_path, monk
         sys.modules.pop(early_name, None)
         sys.modules.pop(lazy_name, None)
         linecache.cache.pop(str(lazy_path), None)
+
+
+def test_clean_execution_host_records_stopped_then_ends_without_interpreter_joins(
+        tmp_path, monkeypatch):
+    """Recorded 2026-11-26: a shard whose lifespan stopped cleanly never left
+    interpreter finalization, so its pid and lease outlived its ``stopped``
+    record and recovery could not prove its exit. A clean host now ends through
+    the shared completed-lifespan exit after publishing that record."""
+    from serverctl_pkg import execution_host
+    from serverctl_pkg.resident_service import read_record
+    from lib.server import server_shutdown
+    calls = []
+    app = SimpleNamespace(extensions={'tofu_lifecycle': {'status': 'stopped'}})
+    monkeypatch.setattr(
+        server_shutdown, 'exit_after_completed_lifespan',
+        lambda application, *, exit_fn=None: (calls.append('shared'), exit_fn(0), True)[-1])
+    record = {'format': execution_host.RECORD_FORMAT, 'state': 'ready'}
+    state_path = tmp_path / 'execution-shard.json'
+
+    execution_host._end_host(app, state_path, record,
+                             exit_fn=lambda status: calls.append(status))
+
+    assert calls == ['shared', 0]
+    assert read_record(state_path, record_format=execution_host.RECORD_FORMAT)['state'] == 'stopped'
+
+
+def test_unclean_execution_host_records_failed_and_still_leaves(tmp_path):
+    from serverctl_pkg import execution_host
+    from serverctl_pkg.resident_service import read_record
+    calls = []
+    app = SimpleNamespace(extensions={
+        'tofu_lifecycle': {'status': 'stopped', 'shutdown_errors': (('owner', 'X'),)}})
+    record = {'format': execution_host.RECORD_FORMAT, 'state': 'ready'}
+    state_path = tmp_path / 'execution-shard.json'
+
+    execution_host._end_host(app, state_path, record, exit_fn=calls.append)
+
+    assert calls == [1]
+    published = read_record(state_path, record_format=execution_host.RECORD_FORMAT)
+    assert published['state'] == 'failed'
+    assert 'did not stop every owner cleanly' in published['error']

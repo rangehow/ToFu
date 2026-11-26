@@ -146,6 +146,11 @@ def _tofu_maybe_reexec_into_env():
     _tofu_export_env_native_paths(env_prefix, backend)
     if already_in_env:
         return
+    if os.environ.get('TOFU_DISABLE_ENV_REEXEC') == '1':
+        # The test-harness opt-out shared with bootstrap_pkg.env_reexec:
+        # importing server.py under a lane's bridge interpreter must not
+        # execv the test runner into the marked environment.
+        return
     if os.environ.get('_TOFU_ENV_REEXEC') == '1':
         return
     os.environ['_TOFU_ENV_REEXEC'] = '1'

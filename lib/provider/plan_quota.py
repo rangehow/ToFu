@@ -21,13 +21,21 @@ answers 429 with the plan's exhaustion/reset instant, but the key is rejected
 as ``BailianGateway.Login.NotLogined`` by the console gateway and as
 ``InvalidAccessKeyId.NotFound`` by the OpenAPI gateway. The plan therefore
 states ``account_credential_required`` instead of an empty slot.
+
+OpenDesign is the same shape for a different reason: its plan API key
+authenticates the OpenAI-compatible link host (``amr-link.open-design.ai``),
+while the wallet percentage is a console control-plane read
+(``amr-api.open-design.ai/api/v1/wallet/balance``) that only the signed-in
+control key can perform; ``/v1/usage`` on the link host is 404. Command Code is
+the readable counterpart: its plan key reads the rolling 5-hour and weekly
+``windowLimits`` from ``/alpha/billing/credits``.
 """
 
 from __future__ import annotations
 
-import time
-
 from lib.log import get_logger
+from lib.provider.command_code_usage import PLAN_KEY as COMMAND_CODE_KEY
+from lib.provider.command_code_usage import read_command_code_usage
 from lib.provider.opencode_go_usage import PLAN_KEY as OPENCODE_GO_KEY
 from lib.provider.opencode_go_usage import read_opencode_go_usage
 
@@ -35,7 +43,10 @@ logger = get_logger(__name__)
 
 #: Plan provider id → reader. A plan without an entry keeps its local record
 #: only, reported as ``usage_not_integrated`` rather than as a zero.
-PLAN_READERS = {OPENCODE_GO_KEY: read_opencode_go_usage}
+PLAN_READERS = {
+    OPENCODE_GO_KEY: read_opencode_go_usage,
+    COMMAND_CODE_KEY: read_command_code_usage,
+}
 
 #: Plans whose vendor exposes quota only to an account-level credential. The
 #: value is the reason the Settings card shows; it names what is missing, not a
@@ -45,6 +56,11 @@ PLAN_READERS = {OPENCODE_GO_KEY: read_opencode_go_usage}
 PLAN_QUOTA_ACCOUNT_CREDENTIAL = {
     'bailian_token_plan': 'account_credential_required',
     'bailian_coding_plan': 'account_credential_required',
+    # OpenDesign's wallet percentage is the console control-plane read
+    # ``GET https://amr-api.open-design.ai/api/v1/wallet/balance`` with the
+    # signed-in control key. The OpenDesign API key authenticates inference on
+    # ``https://amr-link.open-design.ai/v1`` only; ``/v1/usage`` there is 404.
+    'opendesign': 'account_credential_required',
 }
 
 REASON_NOT_CONNECTED = 'not_connected'

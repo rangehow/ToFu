@@ -1565,7 +1565,8 @@ worker cleanup, including when the network observer disconnects or cancels.
 The admin `/metrics` exposition uses the same channel's `storage_rpc_metrics`
 owner method to export the execution host's storage RPC histogram as
 `tofu_execution_storage_rpc_seconds`, with `tofu_execution_metrics_available`
-reporting whether that incarnation confirmed the read (see
+reporting whether that incarnation confirmed the read; error series carry the
+classified `code` label (see
 [storage operations](../STORAGE_OPERATIONS.md)).
 
 ## 6. Adding a new endpoint — checklist

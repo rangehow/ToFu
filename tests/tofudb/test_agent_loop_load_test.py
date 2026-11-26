@@ -71,8 +71,12 @@ def test_a_root_inside_a_live_checkout_is_refused_before_anything_starts(harness
     assert not (checkout / 'data' / 'scratch' / 'results').exists()
 
 
-def _series(counts, total, count, *, operation='record.get', kind='query'):
-    return {'labels': {'kind': kind, 'operation': operation, 'outcome': 'success'},
+def _series(counts, total, count, *, operation='record.get', kind='query',
+            outcome='success', code=''):
+    labels = {'kind': kind, 'operation': operation, 'outcome': outcome}
+    if code:
+        labels['code'] = code
+    return {'labels': labels,
             'buckets': [0.001, 0.01, 0.1], 'counts': counts, 'sum': total, 'count': count}
 
 
@@ -81,7 +85,7 @@ def test_storage_latency_is_the_interval_delta_of_the_agent_process_histogram(ha
     after = [_series([10, 60, 110], 5.505, 110), _series([0, 2, 2], 0.01, 2, operation='turn.get')]
     delta = harness.histogram_delta(before, after)
 
-    record = delta[('query', 'record.get', 'success')]
+    record = delta[('query', 'record.get', 'success', '')]
     assert record['counts'] == [0, 50, 100] and record['count'] == 100
     table = harness.operation_table(delta, elapsed=10.0)
     assert table['query:record.get']['per_s'] == 10.0
@@ -93,8 +97,24 @@ def test_storage_latency_is_the_interval_delta_of_the_agent_process_histogram(ha
 
 
 def test_a_quantile_beyond_the_last_bucket_is_reported_as_a_bound(harness):
-    table = harness.operation_table({('command', 'x', 'success'): _series([0, 0, 1], 3.0, 4)}, elapsed=1.0)
+    table = harness.operation_table(
+        {('command', 'x', 'success', ''): _series([0, 0, 1], 3.0, 4)}, elapsed=1.0)
     assert table['command:x']['p50_ms'] == '>100'
+
+
+def test_error_series_keep_their_distinct_typed_codes(harness):
+    """The code axis must separate failures of one operation in the report."""
+    after = [
+        _series([0, 1, 1], 0.02, 1, operation='turn.create_pair',
+                kind='command', outcome='error', code='turn_in_progress'),
+        _series([0, 2, 2], 0.03, 2, operation='turn.create_pair',
+                kind='command', outcome='error', code='database_conflict'),
+    ]
+    delta = harness.histogram_delta([], after)
+    assert len(delta) == 2
+    table = harness.operation_table(delta, elapsed=1.0)
+    assert table['command:turn.create_pair:error:turn_in_progress']['n'] == 1
+    assert table['command:turn.create_pair:error:database_conflict']['n'] == 2
 
 
 def test_production_metrics_parse_to_the_same_series_the_execution_control_returns(harness):

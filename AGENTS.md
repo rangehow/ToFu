@@ -79,7 +79,12 @@ verification.
   the output and exits with cargo's status. Do not run cargo locally or choose
   a `CARGO_TARGET_DIR`. Only `cargo fmt` and builds whose artifact the pod
   itself executes (`serverctl_pkg.native_engine` engine preparation) stay
-  local. `docs/RUST_BUILDS.md` holds the contract and limits.
+  local. `docs/RUST_BUILDS.md` holds the contract and limits. If those remote
+  prerequisites are absent (a checkout outside the production pod), the
+  wrapper exits 125 with the missing list and never falls back; the only
+  fallback there is one direct local `cargo test` in a single crate, recorded
+  as a local run, and the same test must go through the wrapper once the
+  prerequisites return.
 - Use `docs/README.md` as the first-hop map to the owning module and contract;
   `docs/catalog.json` is the machine-readable documentation inventory. Change
   the authority first, then derive generated clients and bundles. Edit

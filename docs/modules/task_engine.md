@@ -263,10 +263,30 @@ same rule separates "no output" from "no progress": the marker is positive
 evidence published by the owner of the wait, not an inference from a frozen
 log clock.
 
+Binding the wait to its invocation: `execute_invocation` enters
+`tasks_pkg.task_scope`, so every dispatch wait slice publishes on the task it
+runs inside (`provider_wait.current_provider_wait_scope`) even when the caller
+passes no publisher. Direct stream callers (research/paper engines, fallback
+rescue) and `dispatch_chat` (compaction and other non-stream task work) now
+cover the same ground as the main chat stream. A cooling-slot wait also reads
+`LLMDispatcher.provider_hold`, the earliest provider-named reset among capable
+cooling slots, so a request that never received the 429 still waits on the
+account window instead of being reaped. Each slice beats the ordinary dispatch
+clock (`provider_wait.note_dispatch_wait`) and blocks on the existing sleep or
+gate opening: zero model calls, tokens or extra processes, and a phase frame
+only once per continuing hold. A dispatch loop that wedges stops beating, so
+the reaper still sees a true stall. `dispatch_chat` previously had no liveness
+beat at all during slot cooling; it now publishes the same hold and beats the
+same clock.
+
 Alternatives rejected: raising the silence threshold hides real wedges and is a
 new knob; a heartbeat-only fix leaves the user unable to tell a 3-hour quota
 wait from a hang; failing the turn forces the user to return and rerun it,
-which is exactly the behavior this decision removes.
+which is exactly the behavior this decision removes. Verify
+`tests/tasks_pkg/test_stuck_task_reaper.py` (marker, expiry, true wedge),
+`tests/llm_dispatch/test_provider_quota_wait.py` (streaming wait site) and
+`tests/llm_dispatch/test_provider_wait_task_scope.py` (invocation binding,
+non-stream and pre-cooled-slot coverage, cost and resume).
 
 ## Terminal projection ownership
 

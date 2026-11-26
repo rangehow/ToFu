@@ -2074,8 +2074,9 @@ user to grant more budget on exhaustion (requires the user to stay present).
 The request account (`requestBudgets` in the dispatch record, keyed by accepted
 human Turn/projection and binding epoch) holds an immutable task/attempt/nonce
 per physical root account, registered at task startup inside existing rollback.
-The command translates an owed input before the Turn exists, so the account
-registers against the finished source revision and no later write moves it
+The command persists the authored input at once; the accepted attempt's worker
+translates it before its first model request, and the account then registers
+against that settled source revision so no later write moves it
 (`docs/modules/ingest_media.md`, Accepted-input translation). After a restart, an
 interrupted attempt resumes as a new task/attempt under the unchanged durable
 source and joins the same account; it never resets the old physical nonce.

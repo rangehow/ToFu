@@ -40,6 +40,7 @@ def prompt_join(submit, log=_noop_log):
     result = {'value': None}
     parent = host.parent_or_none()
     root = tk.Toplevel(parent) if parent is not None else tk.Tk()
+    theme.apply_dpi_scale(root, log)
     theme.apply_theme(root)
     root.title(theme.t('desktop.join.title', lang))
     root.resizable(False, False)

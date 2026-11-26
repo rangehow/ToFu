@@ -294,8 +294,17 @@ def start_conversation_attempt_executor(
         if on_task_registered is not None:
             with measure_task_startup('binding', identity=timing_identity):
                 on_task_registered(task_id)
-        from lib.project_dispatch.request_budget import bind_source_account
-        bind_source_account(task)
+        # An accepted input that owes translation binds at worker entry,
+        # after its durable verdict settles the revision the model view
+        # carries (lib.tasks_pkg.input_translation). Binding here would pin
+        # the authored revision and refuse the post-translation dispatch.
+        from lib.conversation_sync.dispatch_contract import (
+            DEFERRED_INPUT_TRANSLATION_CONFIG_KEY,
+        )
+        if not (task.get('config') or config).get(
+                DEFERRED_INPUT_TRANSLATION_CONFIG_KEY):
+            from lib.project_dispatch.request_budget import bind_source_account
+            bind_source_account(task)
     except AttemptDispatchCancelled:
         _discard_unstarted_task(task, conv_id)
         raise

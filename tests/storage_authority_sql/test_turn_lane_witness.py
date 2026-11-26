@@ -190,32 +190,60 @@ def test_two_racing_turns_admit_exactly_one(backend):
 
 
 def test_writer_classifies_domain_verdicts_out_of_the_failure_stream(backend, caplog):
-    """A refused CAS is a verdict, not a writer fault; real faults stay WARNING.
+    """A replayed CAS race is not a refusal; real faults stay WARNING.
 
     2026-11-26: every ``record.put`` CAS conflict printed
     ``SQLite writer job failed`` beside genuine acquisition timeouts, so the
-    actual stall was invisible in the log.
+    actual stall was invisible in the log. The owner re-reads and replays a
+    concurrency verdict; only a final request refusal belongs in the INFO
+    stream, and a server fault stays WARNING.
     """
     import logging
 
-    def refuse(_session):
+    def conflict(_session):
         raise StorageError('database_conflict', 'Storage record version conflict')
+
+    def rejection(_session):
+        raise StorageError('storage_payload_too_large', 'Storage request is too large')
 
     def fault(_session):
         raise StorageError('database_internal', 'Storage operation failed')
 
-    with caplog.at_level(logging.INFO):
+    def lane_busy(_session):
+        raise StorageError('turn_in_progress', 'This lane already has a live generation attempt.')
+
+    with caplog.at_level(logging.DEBUG):
         with pytest.raises(StorageError) as verdict:
-            _command(backend, 'verdict', refuse)
+            _command(backend, 'verdict', conflict)
+        with pytest.raises(StorageError) as busy:
+            _command(backend, 'busy', lane_busy)
+        with pytest.raises(StorageError) as refused:
+            _command(backend, 'refused', rejection)
         with pytest.raises(StorageError) as failure:
             _command(backend, 'fault', fault)
 
     assert verdict.value.code == 'database_conflict'
+    assert busy.value.code == 'turn_in_progress'
+    assert refused.value.code == 'storage_payload_too_large'
     assert failure.value.code == 'database_internal'
-    refused = [record for record in caplog.records if 'domain verdict' in record.getMessage()]
-    failed = [record for record in caplog.records if 'writer job failed' in record.getMessage()]
-    assert [record.levelno for record in refused] == [logging.INFO]
+    concurrency = [r for r in caplog.records if 'concurrency verdict' in r.getMessage()]
+    rejections = [r for r in caplog.records if 'refused a domain request' in r.getMessage()]
+    failed = [r for r in caplog.records if 'writer job failed' in r.getMessage()]
+    assert [record.levelno for record in concurrency] == [logging.DEBUG, logging.DEBUG]
+    assert any('code=turn_in_progress' in record.getMessage()
+               for record in concurrency)
+    assert [record.levelno for record in rejections] == [logging.INFO]
     assert [record.levelno for record in failed] == [logging.WARNING]
+    assert any('code=storage_payload_too_large' in record.getMessage()
+               for record in rejections)
+    assert any('code=database_internal' in record.getMessage()
+               for record in failed)
+    assert not any('refused a domain verdict' in r.getMessage() for r in caplog.records)
+    # The verdict is retrievable but adds no INFO/WARNING noise; the always-on
+    # code channel is the client RPC histogram, not this log stream.
+    assert not any('turn_in_progress' in r.getMessage()
+                   for r in caplog.records
+                   if r.levelno >= logging.INFO)
 
 
 def test_record_put_conflict_is_a_verdict_not_a_lost_write(backend):

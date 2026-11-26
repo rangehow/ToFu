@@ -33,8 +33,9 @@ Metrics:
   * ``tofu_storage_fastpath_write_pressure_active{backend="…"}``
   * ``tofu_cgroup_relief_reclaimed_bytes_total{source="…"}``
   * ``tofu_cgroup_relief_duration_seconds``
-  * ``tofu_execution_storage_rpc_seconds{kind,operation,outcome}`` — the
-    resident execution host's storage RPC histogram, read per scrape
+  * ``tofu_execution_storage_rpc_seconds{kind,operation,outcome[,code]}`` — the
+    resident execution host's storage RPC histogram, read per scrape; error
+    series add the classified storage ``code``
   * ``tofu_execution_metrics_available``           — whether it answered
 
 Auth: requires ``admin`` scope. Without auth the

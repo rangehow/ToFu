@@ -11706,12 +11706,14 @@ async function uploadImageToServer(imgObj) {
   }
 }
 /**
- * Client-side image pre-shrink. Mirrors the backend's _shrink_upload_image()
- * policy (routes/upload.py) exactly — thresholds come from /api/server-config
- * via runtimeScope._uploadShrinkPolicy. The client-side pass only exists to cap
- * the UPLOAD wire (phone photos over mobile data) and avoid hitting Flask's
- * MAX_CONTENT_LENGTH; the server always runs the same logic again and owns
- * the final on-disk bytes.
+ * Client-side image pre-shrink. Downscales only when the image exceeds the
+ * long-side cap (MAX_UPLOAD_LONG_SIDE_PX in routes/upload.py, delivered via
+ * /api/server-config as runtimeScope._uploadShrinkPolicy). An image already
+ * within the cap is sent as its exact source bytes: a canvas re-encode at the
+ * same dimensions would add a lossy generation (and PNG screenshots would be
+ * flattened) without changing anything the server needs. The server applies
+ * the same boundary, so an image downscaled here is not encoded again on
+ * arrival.
  *
  * @param {File}   file
  * @param {number} userMaxWidth  Optional user override from Settings.
@@ -11725,8 +11727,6 @@ function compressImage(file, userMaxWidth) {
   const policy = (typeof window !== 'undefined' && runtimeScope._uploadShrinkPolicy) || {};
   const SRV_MAX_PX    = policy.max_long_side_px  || 2048;   // MAX_UPLOAD_LONG_SIDE_PX
   const SRV_QUALITY   = (policy.jpeg_quality     || 90) / 100;
-  const SKIP_PX       = policy.skip_long_side_px || 1600;   // SHRINK_SKIP_LONG_SIDE_PX
-  const SKIP_BYTES    = policy.skip_max_bytes    || (400 * 1024);
 
   // User override can only TIGHTEN the cap (smaller = stricter). A 0/negative
   // value means "trust the server policy" — the new default.
@@ -11752,41 +11752,29 @@ function compressImage(file, userMaxWidth) {
         const { width: origW, height: origH } = img;
         const longSide = Math.max(origW, origH);
 
-        // Skip rule — mirrors backend: small enough in BOTH dims AND bytes → pass through
-        // untouched (lossless, identical to what the server would keep).
-        if (longSide <= SKIP_PX && originalBytes <= SKIP_BYTES && longSide <= effectiveMaxPx) {
+        // No downscale needed → send the exact bytes we read. The backend
+        // keeps them unchanged for the same reason (same long-side boundary),
+        // so the file never takes an unnecessary lossy generation.
+        if (longSide <= effectiveMaxPx) {
           passthrough();
           return;
         }
 
-        // Resize if over the long-side cap; otherwise keep original dims but still re-encode
-        // only when we have to (i.e., we failed the skip rule above, which means size cap
-        // was exceeded or dims exceed user override).
-        let w = origW, h = origH;
-        if (longSide > effectiveMaxPx) {
-          const scale = effectiveMaxPx / longSide;
-          w = Math.max(1, Math.round(origW * scale));
-          h = Math.max(1, Math.round(origH * scale));
-        }
+        const scale = effectiveMaxPx / longSide;
+        const w = Math.max(1, Math.round(origW * scale));
+        const h = Math.max(1, Math.round(origH * scale));
         const canvas = document.createElement("canvas");
         canvas.width = w;
         canvas.height = h;
         canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+        // PNG stays PNG (lossless); other formats take one JPEG generation.
         const t = file.type === "image/png" ? "image/png" : "image/jpeg";
         const d = canvas.toDataURL(t, SRV_QUALITY);
-
-        // Sanity: if re-encode grew the payload (rare — tiny high-entropy JPEGs),
-        // keep the original. Same guard as the backend.
-        const newBytes = Math.round((d.length * 3) / 4);
-        if (newBytes >= originalBytes && w === origW && h === origH) {
-          passthrough();
-          return;
-        }
         resolve({
           base64: d.split(",")[1],
           mediaType: t,
           preview: d,
-          sizeKB: Math.round(newBytes / 1024),
+          sizeKB: Math.round(Math.round((d.length * 3) / 4) / 1024),
         });
       };
       img.onerror = () => {

@@ -62,6 +62,15 @@ _GENERIC_TERMS = frozenset({
 _LINKS_HEADER = '--- Page Links ---'
 _IDENTIFIER = re.compile(r'\b(?:[A-Za-z0-9]+[-_][A-Za-z0-9_-]+|'
                          r'[A-Za-z]+\d[A-Za-z0-9]*|[A-Z]{2,8})\b')
+_DISTINCTIVE_IDENTIFIER = re.compile(
+    r'\b(?:[A-Za-z0-9]+[-_][A-Za-z0-9_-]+|'
+    r'[A-Za-z]+\d[A-Za-z0-9]*|'
+    r'[A-Za-z]+[A-Z][A-Za-z0-9]*|'
+    r'[A-Z]{2,8})\b')
+_GENERIC_IDENTIFIER_TERMS = _GENERIC_TERMS | frozenset({
+    'api', 'cpu', 'gpu', 'http', 'https', 'sql', 'json', 'html', 'css', 'url',
+    'sdk', 'cli', 'llm', 'ai', 'os', 'ui', 'ux', 'id',
+})
 
 
 def fetched_body(result):
@@ -95,6 +104,74 @@ def _subject_anchors(query):
     phrases = _quoted_subjects(query)
     identifiers = _IDENTIFIER.findall(query_subject(query))
     return [s for s in phrases + identifiers if query_terms('"' + s + '"')]
+
+
+def _is_distinctive_subject(subject, quoted=False):
+    """Whether *subject* names a concrete token, not ordinary query wording.
+
+    A technical identifier is only useful evidence when the result contains
+    it: project/product/model names (hyphen, underscore, digit or camel case),
+    quoted literals and non-generic acronyms. Generic platform words and
+    protocol acronyms cannot prove that a result belongs to the query.
+    """
+    value = str(subject or '').strip()
+    if not value or value.lower() in _GENERIC_IDENTIFIER_TERMS:
+        return False
+    return bool(quoted or _DISTINCTIVE_IDENTIFIER.fullmatch(value))
+
+
+def query_identifiers(query):
+    """Distinctive query tokens whose total absence marks a SERP unrelated.
+
+    Compound alphabet/technical forms, quoted literals, model/version numbers
+    and camel-case names are identifiers. Ordinary prose words are not: a
+    translated or paraphrased snippet may legitimately omit them.
+    """
+    quoted = _quoted_subjects(query)
+    identifiers = []
+    for subject in _DISTINCTIVE_IDENTIFIER.findall(query_subject(query)):
+        if _is_distinctive_subject(subject) and subject not in identifiers:
+            identifiers.append(subject)
+    for subject in quoted:
+        if _is_distinctive_subject(subject, quoted=True) and subject not in identifiers:
+            identifiers.append(subject)
+    return identifiers
+
+
+def unrelated_serp_evidence(query, results):
+    """Evidence that a whole engine batch shares no distinctive query token.
+
+    Returns ``None`` unless the query names at least one identifier and not a
+    single row's title, snippet, destination URL or received provider body
+    contains any of them. That is the shape of an engine's locale/anti-bot
+    fallback page (trending or regional content served under the requested
+    query), never a judgement that the subject does not exist. This is
+    lexical engine-health evidence only; per-row relevance still does not
+    treat URLs as subject evidence.
+    """
+    rows = [row for row in (results or ()) if isinstance(row, dict)]
+    identifiers = query_identifiers(query)
+    if not rows or not identifiers:
+        return None
+    titles = [str(row.get('title') or '') for row in rows]
+    # This decides whether the engine answered the query at all, not whether a
+    # row is relevant: a provider-crawled body or destination URL that names a
+    # distinctive identifier proves the engine did search it. (Per-row
+    # relevance still treats URLs as non-evidence.) Normalize each row once.
+    normalized = [f" {_normalized(' '.join((title, str(row.get('snippet') or ''),
+                                             str(row.get('url') or ''),
+                                             str(row.get('full_content') or ''))))} "
+                  for title, row in zip(titles, rows, strict=True)]
+    normalized_ids = [f" {_normalized(subject)} " for subject in identifiers]
+    if any(identifier in row for identifier in normalized_ids for row in normalized):
+        return None
+    return {
+        'reason': 'unrelated_serp',
+        'query': str(query or ''),
+        'identifiers': identifiers,
+        'result_count': len(rows),
+        'titles': [title[:160] for title in titles[:5]],
+    }
 
 
 def _classify_text(query, text):
@@ -243,6 +320,10 @@ def annotate_relevance(result, query):
     evidence. ``relevance_evidence`` explains concrete terms and source coverage.
     """
     evidence = classify_relevance(result, query)
+    # Keep the provider and exact query beside the verdict so a delivered row
+    # explains where it came from even after formatting/compaction.
+    evidence['provider'] = str(result.get('source') or '')
+    evidence['query'] = str(query or '')
     result['relevance'] = evidence['status']
     result['relevance_evidence'] = evidence
     return result

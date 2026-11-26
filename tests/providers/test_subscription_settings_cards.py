@@ -133,7 +133,10 @@ global.fetch = async (input, init = {}) => {
     return reply({provider, ...accountState[provider]});
   }
   if (url.pathname === '/api/v4/oauth/usage') {
-    return reply({source: 'local_record', plans: {}, planQuotas: {}});
+    return reply({source: 'local_record', plans: {}});
+  }
+  if (url.pathname === '/api/v4/oauth/usage/quotas') {
+    return reply({status: 'ok', readAt: 1, planQuotas: {}});
   }
   if (url.pathname === '/api/v4/oauth/accounts/commands') {
     const body = JSON.parse(init.body);

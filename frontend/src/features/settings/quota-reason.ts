@@ -8,6 +8,7 @@
 export type QuotaReasonCopy =
   'quotaReasonNotConnected' | 'quotaReasonUnauthorized'
   | 'quotaReasonAccountCredential' | 'quotaReasonNetwork'
+  | 'quotaReasonTimeout' | 'quotaReasonReadFailed'
   | 'quotaReasonNotIntegrated' | 'quotaReasonOther';
 
 export function quotaReasonCopy(reason: string): QuotaReasonCopy {
@@ -18,7 +19,10 @@ export function quotaReasonCopy(reason: string): QuotaReasonCopy {
     case 'http_401':
     case 'http_403': return 'quotaReasonUnauthorized';
     case 'account_credential_required': return 'quotaReasonAccountCredential';
-    case 'network_failed': return 'quotaReasonNetwork';
+    case 'network_failed':
+    case 'network': return 'quotaReasonNetwork';
+    case 'timeout': return 'quotaReasonTimeout';
+    case 'read_failed': return 'quotaReasonReadFailed';
     case 'usage_not_integrated': return 'quotaReasonNotIntegrated';
     default: return 'quotaReasonOther';
   }

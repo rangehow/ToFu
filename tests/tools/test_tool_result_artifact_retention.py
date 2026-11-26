@@ -17,7 +17,6 @@ import pytest
 
 pytestmark = pytest.mark.unit
 
-from lib.storage.errors import StorageError
 from lib.storage_authority_sql.adapters.sqlite import SQLiteSession
 from lib.storage_authority_sql.operations_pkg._artifacts import (
     _artifact_create,
@@ -116,14 +115,29 @@ def test_expired_rows_are_reclaimed_before_any_live_row(monkeypatch):
         connection.close()
 
 
-def test_an_artifact_larger_than_the_whole_budget_is_still_refused(monkeypatch):
+def test_a_contract_sized_artifact_is_admitted_above_a_tightened_target(monkeypatch):
+    """The retention target is a reclamation target, never a refusal bound.
+
+    ``artifactBytes`` validates one artifact at the request boundary. A launch
+    budget tight enough to be smaller than that artifact must not turn a valid
+    observation into a failed user write: reclaim every row, then admit it.
+    """
     _budget(monkeypatch, owner_bytes=50)
     session, connection = _memory_session()
     try:
-        with pytest.raises(StorageError) as refused:
-            _put(session, "x" * 80, created=100)
-        assert refused.value.code == "storage_payload_too_large"
-        assert _usage(session) == (0, 0)
+        large = _put(session, "x" * 80, created=100)
+
+        stored = _read(session, large["artifactRef"], now=150)
+        assert stored is not None
+        assert stored["content"] == "x" * 80
+        assert _usage(session) == (1, 80)
+
+        # The next admission reclaims the earliest-expiring row and converges
+        # back under the target without refusing the new artifact.
+        small = _put(session, "y" * 40, created=200)
+        assert _read(session, small["artifactRef"], now=250) is not None
+        assert _read(session, large["artifactRef"], now=250) is None
+        assert _usage(session) == (1, 40)
     finally:
         connection.close()
 

@@ -78,6 +78,35 @@ def test_a_connected_plan_without_a_reader_states_the_missing_credential():
                      'reason': 'account_credential_required'}}
 
 
+def test_opendesign_states_the_console_credential_it_needs():
+    """The link plan key authenticates inference; the wallet is control-plane."""
+    account_id = account_id_for_credential('opendesign', 'cred_opendesign')
+    repository = FakeRepository(_document('opendesign', credential_id='cred_opendesign'))
+
+    with mock.patch.object(plan_quota, 'PLAN_READERS', {}):
+        quotas = plan_quota.load_plan_quotas(
+            repository, 'owner', ['opendesign'])
+
+    entry = quotas['opendesign']
+    assert entry['status'] == 'unavailable'
+    assert entry['reason'] == 'account_credential_required'
+    assert entry['accounts'][account_id]['reason'] == 'account_credential_required'
+
+
+def test_command_code_registers_its_provider_meter_reader():
+    assert (plan_quota.PLAN_READERS['command_code']
+            is plan_quota.read_command_code_usage)
+    reader = mock.Mock(return_value={'source': 'provider_api', 'status': 'ok'})
+    repository = FakeRepository(_document('command_code', credential_id='cred_cc'))
+
+    with mock.patch.object(plan_quota, 'PLAN_READERS', {'command_code': reader}):
+        quotas = plan_quota.load_plan_quotas(
+            repository, 'owner', ['command_code'])
+
+    assert quotas == {'command_code': reader.return_value}
+    reader.assert_called_once_with(repository, 'owner')
+
+
 def test_an_unintegrated_plan_says_so_instead_of_zero():
     repository = FakeRepository(_document('tencent_coding_plan'))
     account_id = account_id_for_credential('tencent_coding_plan', 'cred_bailian')

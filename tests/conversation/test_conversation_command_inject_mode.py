@@ -1021,3 +1021,53 @@ def test_queued_turns_run_in_turn_order_whatever_a_later_source_priority(
     turns = list_turns('conv-command-inject', user_id=1)['turns']
     assert [turn['projection']['content'] for turn in turns if turn['actor'] == 'human'] == [
         'first', 'scheduled review']
+
+
+def test_steer_command_never_waits_on_translation(
+        flask_client, conversation_command_db, monkeypatch):
+    """A coordinator steer acknowledges authored text; translation is later.
+
+    Same 2 s translator as the turn-create latency spec. The POST must not
+    scale with it; the running Turn's injection boundary pays it instead.
+    """
+    import time
+
+    import lib.chat.turn_builder as turn_builder
+    from lib import agent_inbox
+    from lib.tasks_pkg.input_translation import translate_steer_items
+
+    _start_first_turn(flask_client, monkeypatch)
+    delay = 2.0
+
+    def slow_translator(text, config, *, user_id, conv_id):
+        time.sleep(delay)
+        return 'Inserted in English', text, 'translator-model', None
+
+    monkeypatch.setattr(
+        turn_builder, 'auto_translate_user', slow_translator)
+
+    started = time.monotonic()
+    response = flask_client.post(
+        '/api/v4/conversations/conv-command-inject/turns',
+        json={'commandId': 'cmd-steer-latency',
+              'message': {'text': '插一句'},
+              'config': {'model': 'gpt-4o', 'autoTranslate': True},
+              'injectMode': 'steer'})
+    elapsed = time.monotonic() - started
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()['steered'] is True
+    print(f'\nPOST /turns (steer)={elapsed:.3f}s translator_delay={delay}s')
+    assert elapsed < delay / 2
+
+    items = agent_inbox.drain('conv-command-inject', modes=['user-steer'])
+    assert len(items) == 1
+    assert items[0]['value'] == '插一句'
+    task = {'convId': 'conv-command-inject', '_userId': 1,
+            'config': {'model': 'gpt-4o', 'autoTranslate': True}}
+    started = time.monotonic()
+    translate_steer_items(task, items)
+    boundary = time.monotonic() - started
+    print(f'steer injection translation={boundary:.3f}s')
+    assert boundary >= delay * 0.8
+    assert items[0]['value'] == 'Inserted in English'
+    assert items[0]['_user_msg']['originalContent'] == '插一句'

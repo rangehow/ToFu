@@ -43,16 +43,20 @@ logger = get_logger(__name__)
 
 # Representative replay-safe reads, one per hot entity family. Payloads are
 # validated against the live authority; keep them minimal so a warm pass is
-# millisecond-cheap once the block cache is resident.
+# millisecond-cheap once the block cache is resident. The conversation and
+# timer operations are owner-scoped and reject a missing/zero ``user_id``, so
+# they must carry the same explicit owner identity the application sends; they
+# take no ``tenant_id`` (their authority predicates use user_id only).
 def _operations(owner_user_id: int) -> list[tuple[str, Mapping[str, Any]]]:
     return [
-        ('conversation.count', {}),
+        ('conversation.count', {'user_id': owner_user_id}),
         ('conversation.list', {
+            'user_id': owner_user_id,
             'catalog_page': True, 'limit': 1,
             'include_messages': False, 'settings_keys': [],
         }),
         ('task_results.recovery_pending', {'limit': 1}),
-        ('timer.active.count', {}),
+        ('timer.active.count', {'user_id': owner_user_id}),
         ('credential.list', {'owner_user_id': owner_user_id, 'tenant_id': ''}),
     ]
 

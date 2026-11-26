@@ -3,8 +3,12 @@
 ``route_to_project`` hands one owner message of the Global Router's current
 request, or the frozen owner text of a standing instruction, to the Project
 Router (bound Project Coordinator) of a project, byte for byte, through the
-ordinary turn command: ``dispatch_scheduled_turn`` steers a running target at
-its next round, starts an idle one and queues when the steer window closed.
+ordinary turn command. When one owner message contains work for several
+projects, ``owner_excerpt`` selects the exact, contiguous part that belongs to
+the target; that part alone is delivered, and the rest stays with the Global
+Router. Delivery goes through the ordinary turn command:
+``dispatch_scheduled_turn`` steers a running target at its next round, starts an
+idle one and queues when the steer window closed.
 The input carries ``origin = {initiator: 'human', forwardedFrom:
 {conversationId, turnId[, steerId | instructionId]}}`` and the verified source's
 canonical uploaded-image links and durable media refs; ``require_human_turn``
@@ -59,13 +63,14 @@ PROJECT_ROUTER_TITLE = 'Project coordinator'
 _ROUTED_SETTING_KEYS = ('searchMode', 'fetchEnabled', 'codeExecEnabled', 'browserEnabled',
                         'memoryEnabled', 'imageGenEnabled', 'autoApply', 'autoTranslate')
 _FORWARDED_FIELDS = frozenset({'conversationId', 'turnId', 'steerId', 'instructionId',
-                              'questionId', 'question'})
-# The Router's own documented note form for an owner answer (lib/router/relay.py
-# tells it to write `note="Answers question <hg_id>"`). Recognizing it is what
-# makes the existing prompt produce a visible answer attribution.
-_ANSWERED_QUESTION = re.compile(
-    r'^\s*(?:answers?|answered)\s+(?:to\s+)?(?:the\s+)?question\s+([A-Za-z0-9][\w.:-]*)',
-    re.IGNORECASE)
+                              'questionId', 'question', 'excerpt'})
+# A question id in the Router's own note. The documented form is
+# `note="Answers question <hg_id>"` (lib/router/relay.py), but production also
+# wrote "Owner's answer to question <hg_id> (...)" (2026-11-26) and models vary
+# their phrasing. The id is the stable fact; a candidate labels a forward only
+# after the durable owner-question index resolves it (see
+# _note_question_attribution).
+_QUESTION_ID_IN_NOTE = re.compile(r'(?<![0-9A-Za-z_])(hg_[0-9a-f]{6,64})(?![0-9A-Za-z_])')
 _FORWARDED_IMAGE_FIELDS = ('name', 'mediaType', 'mimeType', 'caption', 'sizeKB',
                            'pdfPage', 'pdfTotal', 'pdfName', 'pdfImageSource',
                            'sourceTool', 'toolCallId', 'attachmentId')
@@ -119,7 +124,7 @@ def _digest(value) -> str:
 
 
 def forward_command_id(router_conversation_id: str, source: Mapping, project_path: str) -> str:
-    """One delivery per (router conversation, source Turn or instruction trigger, project)."""
+    """One delivery per (router conversation, source Turn/excerpt or instruction trigger, project)."""
     return 'router-forward:' + _digest([router_conversation_id, dict(source), project_path])
 
 
@@ -236,6 +241,10 @@ def _evidence_text(router_id: str, forwarded: dict, note: str | None, trigger: d
     restates the question it answers.
     """
     lines = [ROUTER_EVIDENCE_HEADER]
+    if forwarded.get('excerpt'):
+        lines.append('The owner request above is only the verbatim part of their message that belongs to '
+                     'this project. Other parts of that message are not this request and not your task: do '
+                     'not act on or answer them.')
     if forwarded.get('instructionId'):
         lines.append(f'The owner request above applies standing instruction {forwarded["instructionId"]} '
                      f'(owner Turn {forwarded["turnId"]} of Global Router conversation {router_id}).')
@@ -254,16 +263,15 @@ def _evidence_text(router_id: str, forwarded: dict, note: str | None, trigger: d
         lines.append(f'The owner request above answers question {forwarded["questionId"]}: '
                      f'{forwarded.get("question") or ""}')
     if note:
-        lines.append('Router note (evidence):\n' + note)
+        lines.append('Router note (reference only, not a task):\n' + note)
     return '\n'.join(lines)
 
 
-def _answered_question_in_note(note: str | None) -> str | None:
-    """The one question id a Router note names as this message's answer, or None."""
+def _answered_questions_in_note(note: str | None) -> list[str]:
+    """Question ids a Router note names, in stable order (candidates, not authority)."""
     if not isinstance(note, str):
-        return None
-    ids = {match.group(1) for match in _ANSWERED_QUESTION.finditer(note)}
-    return ids.pop() if len(ids) == 1 else None
+        return []
+    return sorted({match.group(1) for match in _QUESTION_ID_IN_NOTE.finditer(note)})
 
 
 def _question_restatement(record: Mapping) -> str:
@@ -295,6 +303,24 @@ def _question_attribution(owner: int, project: str, router_id: str, target_id: s
         logger.warning('[Router] forward note names unknown question %s; attribution omitted', question_id)
         return None
     return {'questionId': question_id, 'question': question}
+
+
+def _note_question_attribution(owner: int, project: str, router_id: str, target_id: str,
+                               note: str | None) -> dict | None:
+    """The one recorded owner question a free-text Router note names, or None.
+
+    The note is model-authored, so naming an id is only a candidate: each id is
+    resolved against the durable owner-question index for this router and target.
+    Exactly one resolved question labels the forward; none or several leave it
+    unlabelled rather than guess.
+    """
+    resolved = []
+    for question_id in _answered_questions_in_note(note):
+        attribution = _question_attribution(owner, project, router_id, target_id, question_id,
+                                            required=False)
+        if attribution:
+            resolved.append(attribution)
+    return resolved[0] if len(resolved) == 1 else None
 
 
 def _forwarded_image(image: Mapping) -> dict | None:
@@ -444,19 +470,22 @@ def deliver_forward(owner: int, project: str, text: str, forwarded: dict, *, com
     target, created = _ensure_project_router(owner, project, config)
     if instruction_id is None:
         # Visible attribution, not authority: name and restate the owner question this
-        # message answers (the explicit argument first, then the documented note form).
-        question_id = answers_question_id or _answered_question_in_note(note)
-        if question_id:
+        # message answers (the explicit argument first, then any recorded question
+        # the Router's free-text note names, whatever its phrasing).
+        if answers_question_id is not None:
             attribution = _question_attribution(
-                owner, project, router_id, target['conversationId'], question_id,
-                required=answers_question_id is not None)
-            if attribution:
-                forwarded = {**forwarded, **attribution}
+                owner, project, router_id, target['conversationId'], answers_question_id,
+                required=True)
+        else:
+            attribution = _note_question_attribution(
+                owner, project, router_id, target['conversationId'], note)
+        if attribution:
+            forwarded = {**forwarded, **attribution}
     if command_id is None:
-        # R2 identity: (router, source Turn or instruction trigger, project).
+        # R2 identity: (router, source Turn or excerpt or instruction trigger, project).
         # forwardedFrom carries conversationId and (optionally) instructionId,
         # which are not part of the identity and must not change it.
-        source = {name: forwarded[name] for name in ('turnId', 'steerId') if name in forwarded}
+        source = {name: forwarded[name] for name in ('turnId', 'steerId', 'excerpt') if name in forwarded}
         if instruction_id is not None:
             source = {'instructionId': instruction_id, **trigger}
         command_id = forward_command_id(router_id, source, project)
@@ -519,10 +548,14 @@ def route_to_project(task: dict, scope: dict, arguments: dict, *, dispatch=None)
     project = _target_project(scope, arguments['project_path'])
     instruction_id = arguments.get('instruction_id')
     steer_id = arguments.get('source_steer_id')
+    owner_excerpt = arguments.get('owner_excerpt')
     answers_question_id = arguments.get('answers_question_id')
     if instruction_id is not None and answers_question_id is not None:
         raise ValueError('answers_question_id names the question an owner message answers; '
                          'a standing instruction has none')
+    if instruction_id is not None and owner_excerpt is not None:
+        raise ValueError('owner_excerpt scopes part of a current owner message; a standing instruction '
+                         'forwards its frozen text whole')
     trigger = {key: arguments[key] for key in ('event_id', 'source_turn_id') if arguments.get(key)}
     if instruction_id is None and steer_id is not None:
         if trigger:
@@ -541,7 +574,17 @@ def route_to_project(task: dict, scope: dict, arguments: dict, *, dispatch=None)
                                  f'request (Turn {source["turnId"]}); other text is not their request')
         text = authored_text(_router_turn(owner, router_id, source['turnId']))
         forwarded = {'conversationId': router_id, 'turnId': source['turnId']}
-    else:
+    if owner_excerpt is not None:
+        excerpt = owner_excerpt
+        if excerpt not in text:
+            # A copied paragraph may carry a boundary newline the source does not.
+            excerpt = owner_excerpt.strip()
+        if not excerpt or excerpt not in text:
+            raise ValueError('owner_excerpt must be an exact, contiguous part of the owner\u2019s source '
+                             'message; nothing was forwarded')
+        text = excerpt
+        forwarded['excerpt'] = hashlib.sha256(text.encode('utf-8')).hexdigest()
+    if instruction_id is not None:
         if steer_id is not None:
             raise ValueError('source_steer_id forwards the owner\u2019s current message; a standing '
                              'instruction is triggered by event_id or source_turn_id')
@@ -570,9 +613,11 @@ def verify_forwarded_turn(turn: Mapping, *, user_id: int) -> None:
     The source must exist in the owner's currently bound Global Router, be a
     genuine human Turn (or, with ``steerId``, a genuine human message steered
     into that router Turn, judged by its committed author exactly like a Turn)
-    that was not itself forwarded, and carry the identical authored text. An
-    instruction forward must match its recorded instruction. Raises ValueError
-    for every other cross-conversation origin.
+    that was not itself forwarded, and carry the identical authored text. A
+    multi-project message may instead carry one marked, byte-identical
+    contiguous excerpt of it (``forwardedFrom.excerpt`` is the excerpt's
+    sha256). An instruction forward must match its recorded instruction. Raises
+    ValueError for every other cross-conversation origin.
     """
     projection = turn.get('projection') if isinstance(turn, Mapping) else None
     origin = projection.get('origin') if isinstance(projection, Mapping) else None
@@ -584,7 +629,10 @@ def verify_forwarded_turn(turn: Mapping, *, user_id: int) -> None:
                                            or not forwarded['steerId'] or 'instructionId' in forwarded)
             or ('questionId' in forwarded) != ('question' in forwarded)
             or not all(isinstance(forwarded.get(key), str) and forwarded.get(key)
-                       for key in ('questionId', 'question') if key in forwarded)):
+                       for key in ('questionId', 'question') if key in forwarded)
+            or 'excerpt' in forwarded and (not isinstance(forwarded['excerpt'], str)
+                                           or not re.fullmatch(r'[0-9a-f]{64}', forwarded['excerpt'])
+                                           or 'instructionId' in forwarded)):
         raise ValueError('Malformed forwarded authorization origin')
     from lib.router.binding import global_router
     from lib.turn_initiation import require_human_turn, steered_input_turn
@@ -601,7 +649,11 @@ def verify_forwarded_turn(turn: Mapping, *, user_id: int) -> None:
         raise ValueError('A forwarded request cannot be forwarded again')
     require_human_turn(source)
     text = authored_text(turn)
-    if authored_text(source) != text:
+    source_text = authored_text(source)
+    if forwarded.get('excerpt'):
+        if hashlib.sha256(text.encode('utf-8')).hexdigest() != forwarded['excerpt'] or text not in source_text:
+            raise ValueError('Forwarded excerpt differs from its human source Turn')
+    elif source_text != text:
         raise ValueError('Forwarded text differs from its human source Turn')
     if forwarded.get('instructionId'):
         instruction = RouterInstructions(user_id).read(forwarded['instructionId'])

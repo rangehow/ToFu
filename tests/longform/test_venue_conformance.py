@@ -878,7 +878,8 @@ def test_actual_inspected_pdf_bytes_bind_delivery_and_reject_another_valid_pdf(s
     assert len(PdfReader(delivered).pages) > 0
     ctx = {'doc_type': SimpleNamespace(needs_venue=True), 'portfolio_policy': profile,
            'artifacts': {'render': {'pdf_sha256': _sha(inspected), 'conformance': report}}}
-    art = {'pdf': str(delivered), 'provenance': {'unsourced': []}}
+    art = {'pdf': str(delivered), 'provenance': {'unsourced': []},
+           'references': {'failures': [], 'rows': []}}
     assert pipeline._gate_deliver(ctx, art) == []
     assert delivered.read_bytes() == inspected
     replacement = PdfWriter()

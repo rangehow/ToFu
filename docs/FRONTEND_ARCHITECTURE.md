@@ -61,6 +61,14 @@ present. Filesystem tests cover refusal at each admission phase and copy failure
 the serving manifest and old assets remain intact on these failures.
 Alternatives rejected: requiring new entries in old graphs makes migrations
 lose old-tab resources; accepting unchecked prior manifests hides corruption.
+The manifest's module ids are repository-relative: `portableViteManifest` rewrites
+`../…/node_modules/…` ids (which depend on the build checkout's depth) to
+`node_modules/…` before publication, so a task worktree build cannot carry a
+location-specific graph into a delivery. Task capture also restores
+`static/vite` from its checkpoint parent after staging
+(`integration_control._alternate_index_tree`), so a worktree build cannot
+enter a task delta at all; the receiving checkout rebuilds the graph after the
+source change lands.
 
 ## Background agent dock
 
@@ -2262,7 +2270,7 @@ Authoring source demand — Problem: preflight read only a CPU/memory-sized thre
 
 ## Composer translation wait receipt
 
-**Problem:** send translation was represented only by an assistant placeholder, conflating provider execution with command acceptance and storage waits. **Decision:** `conversation/application/composer-translation-status.ts` projects a compact, wrapping receipt inside the composer for send and manual Turn translations. The existing demand-scoped presentation ticker owns its one visible-demand timer and visibility listener; settlement, navigation away, and composition teardown release scheduling. Only pending operations and one terminal receipt are retained, never history. Elapsed seconds mean browser waiting (queueing/translation/saving/poll delivery), not provider execution duration. Actual returned model labels are shown on success; missing labels remain explicitly unknown. Cancellation and failure are distinct, terminal duplicate deliveries are idempotent, and task IDs fence stale terminal pushes. No transport or durable Turn write is added. **Alternatives rejected:** showing the cheap-pool candidate as the actual model is misleading; calling the whole HTTP round-trip model execution time hides storage contention. Provider execution duration for historical turns is unavailable and is not fabricated. Specs: `composer-translation-status.test.ts` and `tests/visual/test_visual_composer_translation_status.py`.
+**Problem:** send translation was represented only by an assistant placeholder, conflating provider execution with command acceptance and storage waits. **Decision:** `conversation/application/composer-translation-status.ts` projects a compact, wrapping receipt inside the composer for send and manual Turn translations. The existing demand-scoped presentation ticker owns its one visible-demand timer and visibility listener; settlement, navigation away, and composition teardown release scheduling. Only pending operations and one terminal receipt are retained, never history. Elapsed seconds mean browser waiting (queueing/translation/saving/poll delivery), not provider execution duration. Actual returned model labels are shown on success; missing labels remain explicitly unknown. Cancellation and failure are distinct, terminal duplicate deliveries are idempotent, and task IDs fence stale terminal pushes. No transport or durable Turn write is added. A send command now acknowledges before its input translation runs, so the receipt covers command acceptance; a later translation verdict arrives on the input Turn and renders as the durable `translation-failed` tag under the human bubble. **Alternatives rejected:** showing the cheap-pool candidate as the actual model is misleading; calling the whole HTTP round-trip model execution time hides storage contention. Provider execution duration for historical turns is unavailable and is not fabricated. Specs: `composer-translation-status.test.ts` and `tests/visual/test_visual_composer_translation_status.py`.
 
 ### Active Goal/flow progress context
 

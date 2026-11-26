@@ -155,10 +155,44 @@ the tenant gets the owner's account); treating default-owner senders as the
 owner (third-party text becomes human authority, contrary to
 [`../CHANNELS.md`](../CHANNELS.md) C7); confining paths inside the bridge with
 its own resolver (a second guard that drifts from `abs_path_guard`); listing
-`FEISHU_WORKSPACE_ROOT` subdirectories (a directory is not a registration).
-TODO(enterprise): one bot app and default owner per deployment. Known limit:
-`FEISHU_WORKSPACE_ROOT` no longer affects selection. Verify
+configured workspace-root subdirectories (a directory is not a registration).
+TODO(enterprise): one bot app and default owner per deployment. Verify
 `tests/feishu/test_feishu_authority.py` and `test_feishu_turn_persistence.py`.
+
+### No configured project or workspace
+
+Problem: Settings asked for a default project path and a workspace root. The
+workspace root was read by no runtime path (the bridge resolves projects
+through `lib/router/registered_projects.py`), and the default project only
+seeded a per-Feishu-user `/project` selection; neither decided who a message
+belongs to. Both came from the old model where the bot was bound to one
+project, while the product model is that a channel message reaches the owner
+(the main coordinator, 总负责人) and project work is dispatched from there.
+
+Decision: the bridge has no project or workspace setting. Every message runs
+under the owner (`lib/feishu/authority.py`); project tools are enabled only
+after `/project` selects one of the owner's registered projects, and that
+selection is per-Feishu-user, reconstructible session state. No selection
+means no project tools. `FEISHU_DEFAULT_PROJECT` and `FEISHU_WORKSPACE_ROOT`
+are retired; legacy `default_project` / `workspace_root` keys in
+`server_config.json` are ignored and dropped by the next Settings save, so an
+older deployment keeps its credentials and admission without a migration.
+
+Alternatives rejected: auto-selecting the first registered project (could run
+tools in the wrong project and hides the choice); keeping an env-only default
+(retains the project-bound model the owner rejected); migrating the stored
+value to a per-user selection at boot (there is no Feishu user at config load,
+and the selection is reconstructible state, not durable authority).
+
+Known limits (reported, not changed here): Feishu still runs its own task
+pipeline rather than entering the owner's Global Router; the settings now
+match the owner-first model, but the full channel-to-router migration is a
+separate cross-contract change. Admission is also not owner binding: only
+`FEISHU_USER_OWNER_MAP` makes a sender the owner, while `FEISHU_ALLOWED_USERS`
+admits third-party senders under `THIRD_PARTY_TEXT`; 企业微信/QQ/微信 bind the
+owner with a one-time pairing code and treat everyone else as thread data. The
+allowlist is retained (it narrows admission) and the owner map stays env-only
+until a pairing contract exists for Feishu.
 
 ### Third-party senders get a plain model reply
 

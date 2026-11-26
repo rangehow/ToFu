@@ -22,7 +22,7 @@ from lib.llm_dispatch._api_budget import (
     _gateway_outage_budget_secs, _raise_dispatch_exhausted, _saturation_budget_secs,
     _saturation_escalate, _unix_time_ns, _validate_429_attempt_budget,
 )
-from lib.llm_dispatch._api_contention import _admit_or_defer_shared_contention, _admit_or_defer_shared_contention_async, _paced_acall, _paced_call
+from lib.llm_dispatch._api_contention import _admit_or_defer_shared_contention, _admit_or_defer_shared_contention_async, _current_provider_hold, _note_dispatch_wait, _paced_acall, _paced_call, _provider_hold_scope
 from ._api_retry_state import DispatchRetryState as _StreamRetryState, _cycling_can_ever_serve, responses_state_bound_pairs
 from lib.llm_dispatch._api_stream_state import _adapt_stream_body_for_slot, _first_output_callbacks, _settle_stream_result, _sleep_and_record_queue_wait
 
@@ -290,12 +290,26 @@ def _handle_empty_slot_pick(state, dispatcher, *, capability, prefer_model,
             # probe them again on the fixed backoff instead of polling.
             if state.credential_outage.retry_cooled():
                 return True
+            _note_dispatch_wait()
             _sleep_and_record_queue_wait(
                 state, state.held_probe_delay_s(),
                 abort_check=abort_check)
             return True
-        _sleep_and_record_queue_wait(
-            state, 0.3, abort_check=abort_check)
+        hold = _current_provider_hold(
+            state, dispatcher, capability,
+            exclude_models=state.exclude,
+            exclude_keys=(state.exclude_keys | state.exclude_keys_durable
+                          | state.credential_outage.keys),
+            exclude_pairs=(state.exclude_pairs | state.exclude_pairs_durable
+                           | _held_routes),
+            prefer_model=prefer_model if strict_model else None)
+        announced = bool(getattr(state, 'provider_wait_announced', False))
+        with _provider_hold_scope(
+                state, hold, announce=not announced) as announced_now:
+            _sleep_and_record_queue_wait(
+                state, 0.3, abort_check=abort_check)
+        if announced_now:
+            state.provider_wait_announced = True
         state.note_cooldown_cycle()
         # Notify the caller the FIRST time we enter the cooldown
         #   wait and then sparsely (every 20 cycles ≈ 6s). Under
@@ -428,6 +442,12 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
         except Exception as exc:
             logger.debug('%s wait tick callback raised: %s',
                          log_prefix, exc)
+
+    if abort_check is None:
+        # Direct dispatch callers (research/paper engines, fallback) still
+        # honor the owning task's Stop during a multi-hour provider wait.
+        from lib.tasks_pkg.task_scope import current_task_abort_check
+        abort_check = current_task_abort_check()
 
     # Detect if it's a pre-built body or raw messages
     is_body = isinstance(body_or_messages, dict) and 'messages' in body_or_messages
@@ -616,7 +636,20 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
         except BaseException as error:
             retry_delay = failure_policy.handle(error, slot, tag=tag)
             if retry_delay > 0:
-                _sleep_and_record_queue_wait(state, retry_delay, abort_check=abort_check)
+                hold = _current_provider_hold(
+                    state, dispatcher, capability,
+                    exclude_models=state.eff_exclude_models(),
+                    exclude_keys=state.eff_exclude_keys(),
+                    exclude_pairs=state.eff_exclude_pairs(),
+                    prefer_model=prefer_model if strict_model else None)
+                announced = bool(getattr(
+                    state, 'provider_wait_announced', False))
+                with _provider_hold_scope(
+                        state, hold, announce=not announced) as announced_now:
+                    _sleep_and_record_queue_wait(
+                        state, retry_delay, abort_check=abort_check)
+                if announced_now:
+                    state.provider_wait_announced = True
             continue
 
         if _provider_reported_network_failure(stream_result, msg, finish):
@@ -784,6 +817,9 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
         max_429_attempts=max_429_attempts, owner_user_id=owner_user_id,
         log_prefix=log_prefix, on_retry=on_retry, restart=_fire_attempt_restart,
         attempt_observer=attempt_observer)
+    if abort_check is None:
+        from lib.tasks_pkg.task_scope import current_task_abort_check
+        abort_check = current_task_abort_check()
     is_body = isinstance(body_or_messages, dict) and 'messages' in body_or_messages
 
     while state.hard_attempts < max_retries:
@@ -912,9 +948,23 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
                         state.held_probe_delay_s(), abort_check)
                     state.record_queue_wait(_wait_started)
                     continue
-                _wait_started = time.monotonic()
-                await async_abortable_sleep(0.3, abort_check)
-                state.record_queue_wait(_wait_started)
+                hold = _current_provider_hold(
+                    state, dispatcher, capability,
+                    exclude_models=state.exclude,
+                    exclude_keys=(state.exclude_keys | state.exclude_keys_durable
+                                  | state.credential_outage.keys),
+                    exclude_pairs=(state.exclude_pairs | state.exclude_pairs_durable
+                                   | _held_routes),
+                    prefer_model=prefer_model if strict_model else None)
+                announced = bool(getattr(
+                    state, 'provider_wait_announced', False))
+                with _provider_hold_scope(
+                        state, hold, announce=not announced) as announced_now:
+                    _wait_started = time.monotonic()
+                    await async_abortable_sleep(0.3, abort_check)
+                    state.record_queue_wait(_wait_started)
+                if announced_now:
+                    state.provider_wait_announced = True
                 state.note_cooldown_cycle()
                 if on_waiting and (
                         state._cooldown_cycles == 1
@@ -1027,9 +1077,21 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
         except BaseException as error:
             retry_delay = failure_policy.handle(error, slot, tag=tag)
             if retry_delay > 0:
-                wait_started = time.monotonic()
-                await async_abortable_sleep(retry_delay, abort_check)
-                state.record_queue_wait(wait_started)
+                hold = _current_provider_hold(
+                    state, dispatcher, capability,
+                    exclude_models=state.eff_exclude_models(),
+                    exclude_keys=state.eff_exclude_keys(),
+                    exclude_pairs=state.eff_exclude_pairs(),
+                    prefer_model=prefer_model if strict_model else None)
+                announced = bool(getattr(
+                    state, 'provider_wait_announced', False))
+                with _provider_hold_scope(
+                        state, hold, announce=not announced) as announced_now:
+                    wait_started = time.monotonic()
+                    await async_abortable_sleep(retry_delay, abort_check)
+                    state.record_queue_wait(wait_started)
+                if announced_now:
+                    state.provider_wait_announced = True
             continue
 
         if _provider_reported_network_failure(stream_result, msg, finish):

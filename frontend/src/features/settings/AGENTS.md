@@ -54,10 +54,17 @@
   14-day chart). Effective unit cost = monthly price (per connected account) ÷
   last-30-day local tokens; only a known, unambiguous published price ranks,
   and every missing or ambiguous field stays visible as `Unknown` with what is
-  needed. It reads only the projection, never credentials; container observers
-  re-paint retained summaries when the directory or plan presenters rebuild
-  their lists. Start with `subscription-usage.test.ts`, then
-  `tests/frontend/test_settings_subscription_directory_browser.py`.
+  needed. Provider meters are a second, independent read:
+  `/api/v4/oauth/usage/quotas` runs once per opening in the background, its
+  last successful reading is retained across openings, and every detail open
+  reads that shared projection instead of asking again. While it loads the
+  quota cell says `Reading…`; a failure names the reason and offers a retry
+  without hiding the local record. It reads only projections, never
+  credentials; container observers re-paint retained summaries when the
+  directory or plan presenters rebuild their lists. Start with
+  `subscription-usage.test.ts`, then
+  `tests/frontend/test_settings_subscription_directory_browser.py` and
+  `test_settings_subscription_progressive_browser.py`.
 - `subscription-navigation.ts` owns the unified subscription directory, focus
   and selection. It merges static OAuth/local detail cards and directory-driven
   plan cards into one grid, mirrors only rendered name/status, and prepares a
@@ -68,9 +75,12 @@
   but its notice only paints the original mount.
 - `oauth-accounts.ts` mounts the revisioned account inventory for any
   subscription: Codex uses the existing browser/device flow; every plan key uses
-  Add account → verified key → independent credential. `oauth-account-view.ts`
-  owns the shared rows, alias/default/remove commands, per-account quota meters
-  and key replacement form. Account rows sit under a disclosure whose summary
+  Add account → verified key → independent credential. The inventory read is
+  the fast local projection and paints immediately; it consumes
+  `subscription-usage.ts`'s shared provider reading (loading, retained and
+  failed states stay distinct) instead of issuing its own usage request.
+  `oauth-account-view.ts` owns the shared rows, alias/default/remove commands,
+  per-account quota meters and key replacement form. Account rows sit under a disclosure whose summary
   carries the subscription-level account count, total local tokens and tightest
   quota reading; the disclosure is open by default so existing account actions
   stay visible. `subscription-plans.ts` owns the directory read and plan detail

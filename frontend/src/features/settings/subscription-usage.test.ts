@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from '../../api/transport';
 import type { OAuthUsageSummary } from '../../api/oauth-usage.generated';
 import { aggregateQuota, periodTokenCount, subscriptionUsage } from './subscription-usage';
 
@@ -16,6 +17,7 @@ vi.mock('../../i18n', () => ({
 vi.mock('./panel-read-session', () => ({ currentSettingsReadSession: () => session }));
 
 const USAGE_PATH = '/api/v4/oauth/usage';
+const QUOTAS_PATH = '/api/v4/oauth/usage/quotas';
 const COMMANDS_PATH = '/api/v4/oauth/accounts/commands';
 
 function login(costUsd: number, requests = 3, priced = requests) {
@@ -32,6 +34,33 @@ const tier = (name: string, amount: number, currency: 'USD' | 'CNY', amountUsd: 
   sourceUrl: 'https://prices.example.test', checkedAt: '2026-11-25',
 });
 
+function planQuotasFixture() {
+  return {
+    'glm-coding-plan': {
+      source: 'provider_api' as const, status: 'ok' as const, captured_at: 1,
+      windows: [
+        {name: 'rolling', used_percent: 30, remaining_percent: 70, resets_at: 1_795_273_200},
+        {name: 'weekly', used_percent: 100, remaining_percent: 0},
+        {name: 'monthly', used_percent: 50, remaining_percent: 50},
+      ],
+    },
+    opencode_go: {
+      source: 'provider_api' as const, status: 'ok' as const, captured_at: 1,
+      accounts: {
+        a: {source: 'provider_api' as const, status: 'ok' as const, captured_at: 1,
+          windows: [{name: 'monthly', used_percent: 40, remaining_percent: 60},
+            {name: 'weekly', used_percent: 90, remaining_percent: 10}]},
+        b: {source: 'provider_api' as const, status: 'ok' as const, captured_at: 2,
+          windows: [{name: 'monthly', used_percent: 75, remaining_percent: 25}]},
+      },
+    },
+  };
+}
+
+function quotasFixture() {
+  return {status: 'ok' as const, readAt: 1_764_000_000, planQuotas: planQuotasFixture()};
+}
+
 function summary(): OAuthUsageSummary {
   const old = new Date(Date.now() - 40 * 86_400_000).toISOString().slice(0, 10);
   const bailian = login(4.5, 1);
@@ -41,26 +70,6 @@ function summary(): OAuthUsageSummary {
     providers: { claude: login(12.34), codex: login(56.78), kimi: login(0, 3, 0) },
     plans: { 'glm-coding-plan': login(4.5, 1), bailian_coding_plan: bailian,
       opencode_go: login(39.12, 2) },
-    planQuotas: {
-      'glm-coding-plan': {
-        source: 'provider_api', status: 'ok', captured_at: 1,
-        windows: [
-          {name: 'rolling', used_percent: 30, remaining_percent: 70, resets_at: 1_795_273_200},
-          {name: 'weekly', used_percent: 100, remaining_percent: 0},
-          {name: 'monthly', used_percent: 50, remaining_percent: 50},
-        ],
-      },
-      opencode_go: {
-        source: 'provider_api', status: 'ok', captured_at: 1,
-        accounts: {
-          a: {source: 'provider_api', status: 'ok', captured_at: 1,
-            windows: [{name: 'monthly', used_percent: 40, remaining_percent: 60},
-              {name: 'weekly', used_percent: 90, remaining_percent: 10}]},
-          b: {source: 'provider_api', status: 'ok', captured_at: 2,
-            windows: [{name: 'monthly', used_percent: 75, remaining_percent: 25}]},
-        },
-      },
-    },
     subscriptionPricing: {
       exchangeRate: {usdToCny: 7, source: 'api', updatedAt: 1},
       revision: 7,
@@ -121,7 +130,10 @@ function valueHost(): HTMLElement {
   unranked.append(unrankedList);
   const rate = document.createElement('p');
   rate.id = 'oauthSubscriptionValueRate';
-  section.append(ranked, zero, unranked, rate);
+  const status = document.createElement('div');
+  status.id = 'oauthSubscriptionValueStatus';
+  status.hidden = true;
+  section.append(ranked, zero, unranked, rate, status);
   return section;
 }
 
@@ -146,6 +158,7 @@ beforeEach(() => {
                                 card('oauthKimiCard', undefined, 'Kimi Code'));
   request.mockReset().mockImplementation(async (path: string) => {
     if (path === USAGE_PATH) return summary();
+    if (path === QUOTAS_PATH) return quotasFixture();
     throw new Error(`unexpected path ${path}`);
   });
 });
@@ -186,10 +199,16 @@ describe('subscription usage projection', () => {
   });
 
   it('never turns an unavailable provider reading into a local estimate', async () => {
-    const data = summary();
-    data.planQuotas = {'glm-coding-plan': {source: 'provider_api', status: 'unavailable', reason: 'entitlement'}};
-    request.mockImplementation(async () => data);
+    request.mockImplementation(async (path: string) => {
+      if (path === USAGE_PATH) return summary();
+      if (path === QUOTAS_PATH) return {
+        status: 'ok', readAt: 1,
+        planQuotas: {'glm-coding-plan': {source: 'provider_api', status: 'unavailable', reason: 'entitlement'}},
+      };
+      throw new Error(`unexpected path ${path}`);
+    });
     await subscriptionUsage.refresh();
+    await subscriptionUsage.ensureQuotas();
     expect(document.querySelector('.oauth-plan-quota')).toBeNull();
     // The local record still paints; an absent provider reading only omits meters.
     expect(document.querySelector('#oauthPlanDetail-glm-coding-plan > .oauth-usage')).not.toBeNull();
@@ -239,8 +258,8 @@ describe('subscription usage projection', () => {
     const rows = [...document.querySelectorAll<HTMLElement>('#oauthSubscriptionValueRanked .oauth-value-row')];
     expect(rows.map(row => row.dataset.provider)).toEqual(['claude', 'bailian_coding_plan']);
     expect(rows[0].querySelector('.oauth-value-rank')!.textContent).toBe('1');
-    expect(rows[0].querySelector('.oauth-value-number')!.textContent).toContain('"cost":"$16.20"');
-    expect(rows[1].querySelector('.oauth-value-number')!.textContent).toContain('"cost":"$23.14"');
+    expect(rows[0].querySelector('.oauth-value-number')!.textContent).toBe('$16.20');
+    expect(rows[1].querySelector('.oauth-value-number')!.textContent).toBe('$23.14');
     // The 40-day-old record is outside the monthly window and never buys a better unit cost.
     expect(rows[1].textContent).toContain('settings.subscriptionValueTokensLabel');
     expect(rows[0].textContent).toContain('settings.subscriptionValueWhyFirst');
@@ -273,7 +292,7 @@ describe('subscription usage projection', () => {
   });
 
   it('aggregates a plan quota from its accounts and keeps only the monthly window', () => {
-    expect(aggregateQuota(summary().planQuotas!.opencode_go)).toEqual({
+    expect(aggregateQuota(planQuotasFixture().opencode_go)).toEqual({
       used: 75, window: 'monthly', capturedAt: 2,
     });
     expect(aggregateQuota({source: 'provider_api', status: 'unavailable', reason: 'entitlement'})).toBeNull();
@@ -419,5 +438,126 @@ describe('subscription usage projection', () => {
       '#oauthSubscriptionValueUnrankedList [data-provider="tencent_coding_plan"]')!;
     expect(stale.textContent).toContain('settings.subscriptionValueMissingTierInvalid');
     expect(stale.querySelector('.oauth-value-rank')).toBeNull();
+  });
+
+  it('paints the local record while the provider quota is still loading', async () => {
+    request.mockReset().mockImplementation(async (path: string) => {
+      if (path === USAGE_PATH) return summary();
+      if (path === QUOTAS_PATH) return {status: 'ok', readAt: 1, planQuotas: {}};
+      throw new Error(`unexpected path ${path}`);
+    });
+    await subscriptionUsage.refresh();
+    await subscriptionUsage.ensureQuotas();
+
+    let settle: (value: unknown) => void = () => {};
+    const pending = new Promise(resolve => { settle = resolve; });
+    request.mockReset().mockImplementation(async (path: string) => {
+      if (path === USAGE_PATH) return summary();
+      if (path === QUOTAS_PATH) return pending;
+      throw new Error(`unexpected path ${path}`);
+    });
+
+    await subscriptionUsage.refresh();
+    // First phase: metadata, local record and the ranking exist; only the
+    // provider meter is still in flight and it says so instead of "Unknown".
+    expect(document.querySelector('#oauthClaudeCard .oauth-usage')).not.toBeNull();
+    expect(document.querySelectorAll('#oauthSignInTiles .oauth-subscription-usage').length).toBe(3);
+    const opencode = document.querySelector<HTMLElement>(
+      '#oauthSubscriptionValueUnrankedList [data-provider="opencode_go"]')!;
+    expect(opencode).not.toBeNull();
+    expect(opencode.textContent).toContain('settings.subscriptionValueQuotaReadingShort');
+    expect(opencode.textContent).not.toContain('75%');
+    const status = document.getElementById('oauthSubscriptionValueStatus')!;
+    expect(status.hidden).toBe(false);
+    expect(status.textContent).toContain('settings.subscriptionValueQuotaReading');
+
+    settle(quotasFixture());
+    await vi.waitFor(() => {
+      expect(document.querySelector<HTMLElement>(
+        '#oauthSubscriptionValueUnrankedList [data-provider="opencode_go"]')!.textContent)
+        .toContain('75%');
+    });
+    const settled = document.querySelector<HTMLElement>(
+      '#oauthSubscriptionValueUnrankedList [data-provider="opencode_go"]')!;
+    expect(settled.textContent).not.toContain('settings.subscriptionValueQuotaReadingShort');
+    expect(settled.textContent).toContain('settings.subscriptionValueSourceQuota');
+    expect(document.getElementById('oauthSubscriptionValueStatus')!.hidden).toBe(true);
+  });
+
+  it('names a failed provider quota read and retries without hiding local usage', async () => {
+    request.mockReset().mockImplementation(async (path: string) => {
+      if (path === USAGE_PATH) return summary();
+      if (path === QUOTAS_PATH) return {status: 'ok', readAt: 1, planQuotas: {}};
+      throw new Error(`unexpected path ${path}`);
+    });
+    await subscriptionUsage.refresh();
+    await subscriptionUsage.ensureQuotas();
+
+    let attempts = 0;
+    request.mockReset().mockImplementation(async (path: string) => {
+      if (path === USAGE_PATH) return summary();
+      if (path === QUOTAS_PATH) {
+        attempts++;
+        if (attempts === 1) throw new ApiError('timeout', {status: 0, code: 'timeout'});
+        return quotasFixture();
+      }
+      throw new Error(`unexpected path ${path}`);
+    });
+    await subscriptionUsage.refresh();
+    await subscriptionUsage.ensureQuotas();
+
+    expect(document.querySelector('#oauthClaudeCard .oauth-usage')).not.toBeNull();
+    const status = document.getElementById('oauthSubscriptionValueStatus')!;
+    expect(status.hidden).toBe(false);
+    expect(status.textContent).toContain('settings.subscriptionValueQuotaFailed');
+    expect(status.textContent).toContain('settings.subscriptionValueQuotaTimeout');
+    const retry = status.querySelector<HTMLButtonElement>('.oauth-value-retry')!;
+    expect(retry).not.toBeNull();
+    retry.click();
+    await vi.waitFor(() => {
+      expect(status.hidden).toBe(true);
+    });
+    expect(attempts).toBe(2);
+    expect(document.querySelector<HTMLElement>(
+      '#oauthSubscriptionValueUnrankedList [data-provider="opencode_go"]')!.textContent)
+      .toContain('75%');
+  });
+
+  it('shares one provider quota read across concurrent callers', async () => {
+    let requests = 0;
+    let settle: (value: unknown) => void = () => {};
+    const pending = new Promise(resolve => { settle = resolve; });
+    request.mockReset().mockImplementation(async (path: string) => {
+      if (path === USAGE_PATH) return summary();
+      if (path === QUOTAS_PATH) { requests++; return pending; }
+      throw new Error(`unexpected path ${path}`);
+    });
+    await subscriptionUsage.refresh();
+    const first = subscriptionUsage.ensureQuotas();
+    const second = subscriptionUsage.ensureQuotas();
+    expect(requests).toBe(1);
+    settle(quotasFixture());
+    await Promise.all([first, second]);
+    expect(requests).toBe(1);
+  });
+
+  it('starts one fresh provider read per opening, never per item', async () => {
+    let reads = 0;
+    request.mockReset().mockImplementation(async (path: string) => {
+      if (path === USAGE_PATH) return summary();
+      if (path === QUOTAS_PATH) { reads++; return quotasFixture(); }
+      throw new Error(`unexpected path ${path}`);
+    });
+    await subscriptionUsage.refresh();
+    await subscriptionUsage.ensureQuotas();
+    expect(reads).toBe(1);
+    expect(subscriptionUsage.quotaReading('opencode_go').phase).toBe('ready');
+    // A detail open reads the retained projection; it never asks again.
+    await subscriptionUsage.ensureQuotas();
+    expect(reads).toBe(1);
+    // A new opening refreshes once.
+    await subscriptionUsage.refresh();
+    await subscriptionUsage.ensureQuotas();
+    expect(reads).toBe(2);
   });
 });

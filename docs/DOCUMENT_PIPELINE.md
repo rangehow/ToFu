@@ -50,9 +50,9 @@ reviewer persona and rubric, and which audits apply; it never forks the graph.
 | 6 | draft | `06-draft.json/.md`: LaTeX per section | rule lint (hedges/fences); **no invented numbers** (the provenance check below, per section and per edit); no pipeline internals in the text (dossier, fact ids, project lead); citations resolve; references resolve; no placeholders or stray `\section` |
 | 7 | critique | `07-critique.json/.md`: venue-rubric scores, overall, owner checklist, findings, calibrated verdict | well-formed integer scores; every checklist item marked; findings name real sections |
 | 8 | revise | `08-revise.json/.md`: rewritten sections, lint refusals, blind adoption check, dropped patches with their reason | revised sections pass the draft gate; a rewrite is adopted only if the blind pairwise judge prefers it in both orders; a patch dropped by the reference check is reported as `N edits dropped: reference check (errors)`, never as "not needed" |
-| 9 | render | `09-render.json/.md`, `build/`: compiled PDF and QA report | compile success; 0 overfull boxes; 0 undefined refs/citations; body (a label after the conclusion, read from `.aux`) within the page limit; kit files byte-identical to the fetch; paper quality owner rows for the sources the document actually inputs (figures captioned/labelled/referenced, fonts embedded, raster DPI) clean; no venue-forbidden package; **paper.template-conformance**: every row of the conformance gate on the final build (official style files loaded unmodified per the `.fls`, no layout overrides, layout equal to the official sample, review mode, page limit, anonymity, required sections; see "Venues"). Repairs repeat while each one strictly lowers the failure measure; the best render is kept |
+| 9 | render | `09-render.json/.md`, `build/`: compiled PDF and QA report | compile success; 0 overfull boxes; 0 undefined refs/citations; body (a label after the conclusion, read from `.aux`) within the page limit; kit files byte-identical to the fetch; paper quality owner rows for the sources the document actually inputs (figures captioned/labelled/referenced, fonts embedded, raster DPI) clean; no venue-forbidden package; **paper.template-conformance**: every row of the conformance gate on the final build (official style files loaded unmodified per the `.fls`, no layout overrides, layout equal to the official sample, review mode, page limit, anonymity, required sections; see "Venues"); **paper.appendix-evidence**: every appendix section planned, body-referenced and carrying a checkable artifact or an explicit `NOT-MEASURED` reason (see "Appendix evidence contract"). Repairs repeat while each one strictly lowers the failure measure; the best render is kept |
 | 10 | blind | `10-blind.json/.md`: both presentation orders with scores and reasons, rubric totals over both orders | **paper.blind-ab**: the new version wins in both orders; otherwise nothing is delivered. One win each is reported as **no preference** with both orders' scores, and as position bias when the judge picked the same position twice |
-| 11 | deliver | `<doc_dir>/<output_dir>/`: PDF, `source/`, `manifest.json` (with `provenance`), audit copies; `11-deliver.md` the provenance report | **deliver.provenance**: every number and citation in the delivered text traces to a source, else nothing is written and each unsourced item is named; delivered PDF hash equals the render-QA PDF |
+| 11 | deliver | `<doc_dir>/<output_dir>/`: PDF, `source/`, `manifest.json` (with `provenance` and `references`), audit copies; `11-deliver.md` the provenance and citation-verification report | **deliver.provenance**: every number and citation in the delivered text traces to a source, else nothing is written and each unsourced item is named; **deliver.references**: every cited key resolves to a `verified` record with title, ordered authors and year, and `mismatch`/`not_found`/`retracted`/`unverified`/`unverifiable` refuse; delivered PDF hash equals the render-QA PDF |
 
 Each artifact is written before its gate runs, so a refused stage is
 inspectable. Model stages get one gated retry with the gate's errors as
@@ -95,6 +95,8 @@ checklists and gates all read the registry, and each rule records its origin.
 | novelty and solid experiments | `paper.novelty`, `paper.solid-experiments`, `paper.claims-supported` | novelty and evidence gates; experiment requests |
 | independent reviewer critique, then targeted revision | `paper.independent-review` | critique gate; revise adopts only on a blind win |
 | no overfull boxes, no broken refs, page limit | `paper.compile-clean` | render gate |
+| every citation is a real, matching, non-retracted work (not only a key in the bib) | `deliver.references` | deliver gate |
+| appendix detail must be earned with evidence, never padding; a missing measurement says so | `paper.appendix-evidence` | dossier schema + render gate |
 | blind A/B against the previous draft | `paper.blind-ab` | blind gate |
 | resume looked empty because cut experience was missing | `resume.complete-coverage` | outline gate |
 | count only accepted papers as first-author | `resume.accepted-first-author` | dossier gate |
@@ -125,9 +127,14 @@ and render into every Turn.
 every number in an output (percentages, decimals, counts, CI bounds,
 p-values, table cells, figure labels such as "Figure 1") and every
 `\cite`/`\bibitem` key to the sources: the draft (draft mode), each usable
-dossier fact's text and the whole text of the result files it cites, the
-figure captions, and the bibliography (dossier and novelty). A value that
-rounds a source value at the precision written (0.8734 → 0.873), or restates
+dossier fact's text, the whole text of the result files it cites, and the
+figure captions. The bibliography supplies citation keys only; it is not a
+numeric source, whether it is a `.bib` file or a manual `thebibliography`
+block in an existing draft. Its `volume`, `pages`, `number`, `year` and title
+fields are citation metadata, so `volume = {37}` no longer makes a prose "37"
+look sourced: a number written in prose must trace to the draft, a usable fact, its
+result file or a figure caption. A value that rounds a source value at the
+precision written (0.8734 → 0.873), or restates
 a source fraction as a percentage where the output writes a % sign (and a
 source percentage as a fraction), is sourced and recorded with the source
 value. Layout markup is not content: comments, command options, label/ref/
@@ -142,6 +149,42 @@ section) before it writes anything: any unsourced item refuses delivery as
 read-only over a past run's applied edits and revised/rendered text, and
 `validate.py provenance-audit` over the style studies' revisions.
 Numbers spelled as words ("three") are not checked.
+
+**Citation truth: the deliver gate resolves every cited key.** The provenance
+gate above proves a `\cite` key exists in the bibliography, so a plausible
+fabricated entry still passes. `references.py` closes that gap by consuming
+the PID-anchored citation stack rather than parsing anything itself:
+`lib.paper.citations.collect_entries` reads the full bibliography (dossier
+plus novelty), and `lib.paper.citations.verify_entries` resolves every key the
+delivered text cites against OpenAlex, applying the existing
+`docs/PAPER_CITATIONS.md` contract — DOI preferred then title search, 0.85
+title similarity, year ±1, first-author surname, and the retraction flag. A
+row is admitted only as `verified`, and only when its bibliography entry
+carries a title, its ordered authors and a year. `mismatch`, `not_found`
+(including a cited key with no bibliography entry), `retracted`, `unverified`
+(verification did not complete: the per-call budget was exhausted, or the
+entry has neither DOI nor title) and `unverifiable` (the scholarly index was
+unreachable) all refuse delivery; there is no offline bypass. Verification
+runs once over the same delivered text the provenance gate checks (an
+existing draft's changed files, or every written section) and the full
+bibliography in `_run_deliver`, before any output file is written, and `_gate_deliver`
+re-checks the persisted rows, so an artifact without a pass cannot be
+delivered. No similarity/year threshold, feature switch, retry count or
+second parser is introduced; `tests/longform/test_document_references.py`
+keeps 28/28 verification, year/author mutations, dead keys, retraction, an
+unreachable index and the existing local `\cite`-in-bib check.
+
+Why not verify earlier: the draft gate already refuses a `\cite` key absent
+from the bibliography (local and cheap), but the draft may still change every
+key it cites. Verifying after novelty would check entries the final text may
+never cite and would create a second verdict that could disagree with the
+delivered text. Delivery is the first point where the final cited set and
+the complete bibliography are both fixed, so it is the one network gate.
+
+Claim support remains a judgement, not a gate: a resolved DOI proves the
+work exists and that its bibliographic metadata matches, not that the
+sentence citing it is supported by it. `paper.claims-supported` stays a
+reviewer checklist item; no deterministic check here claims otherwise.
 
 Why a whole-pipeline gate: the earlier check covered only decimals and
 percentages at edit time, so an integer, a count or a repair edit could pass,
@@ -178,6 +221,10 @@ file, because Paper 3 changed after the study. Unsourced:
 
 Neither is in the shipped configuration's 52 revisions. 11 values traced by
 rounding, all "§6" written for a source "§6.1" (`rule_ab`, unit C6b934f47).
+This audit predates 2026-11-26, when the bibliography stopped being a numeric
+source; a number those runs sourced only from a bib field would now be
+unsourced. Re-run `scripts/document_pipeline.py provenance <workdir>` before
+relying on these counts.
 
 **The A/B judge is style-blind; the reviewer reads the registry.** The
 writer, the lints and the critique reviewer read every rule from
@@ -720,6 +767,72 @@ and is exempt. A report counting it toward the body limit is incorrect.
 Always audit current source/PDF hashes; old pipeline copies are distinct
 from current formal papers.
 
+## Appendix evidence contract
+
+The measured appendix convention of 19 ICML/NeurIPS/ICLR/ACL papers is
+structural, not a page target: 68% carry full per-cell results, 58% proofs,
+53% hyperparameters, 42% dataset construction, 37% ablations, 32% prompts,
+32% compute and 26% a reproducibility checklist; the median is 12 appendix
+pages, but length is an outcome, never a gate (`APPENDIX_CONVENTIONS_TOP_VENUES.md`
+in the knowledge-restored project; 19 PDFs measured with PyMuPDF). ToFu
+checks what a section can prove, not how long it is.
+
+`appendix.json` (optional; required once the expanded source has an
+`\appendix`) declares every top-level appendix section:
+
+```json
+{"schema": "tofu.appendix-plan/v1",
+ "sections": [
+   {"id": "app:cells", "title": "Full per-cell results", "kind": "per-cell-results",
+    "evidence": [{"kind": "table", "label": "tab:cells", "path": "results/cells.csv",
+                  "columns": ["arm", "loss", "accuracy"], "key": "arm"}]},
+   {"id": "app:missing", "title": "Unfinished arm", "kind": "ablations",
+    "not_measured": "the 910C arm did not finish"}]}
+```
+
+The dossier gate validates the schema, unique `app:` ids, evidence paths
+(inside the paper directory) and the evidence-or-reason rule. The render gate
+then audits the final expanded source:
+
+- every top-level appendix section is planned and carries `\label{app:...}`;
+- the body references it (`\ref{app:...}` or a `\cref` list) at least once;
+- it names a checkable artifact, or prints `NOT-MEASURED` with the plan's
+  reason;
+- a `table` artifact's numeric cells are compared cell by cell with its
+  declared data file (CSV/TSV/JSON/JSONL/YAML/TXT/log/MD; rounding follows
+  `provenance`). `columns` lists, in table order, the data-file column behind
+  each table column; `key` (default the first column) names the data column
+  whose value identifies the row. Every numeric cell must match that row's
+  value in that column: a value that exists in the file but comes from another
+  column fails. The declared file may not be the `.tex` that renders the
+  table, which would check the table against itself.
+
+`columns` is optional only for plans written before it existed: without it the
+gate infers the mapping from a table header that names the data columns in
+order, and otherwise refuses the table and asks for `columns`. A header row is
+recognized by such a matching name row or by the first
+`\midrule`/`\cmidrule`/`\cline`; a header that does neither is read as a data
+row and refused. New plans declare `columns` explicitly.
+
+A paper without an appendix needs no plan; `{"sections": [],
+"absent_reason": "..."}` records the deliberate choice. Fresh mode (no draft)
+writes only the fixed body sections, so a plan with sections is refused at
+dossier there; the existing-draft path is enforced now.
+
+**What this does not prove.** Positional comparison proves that a numeric
+cell comes from the declared row and column; it cannot prove that the column
+means what its heading says. A plan that maps a loss column to a table headed "Accuracy"
+still passes, and a wrong heading remains a judgment for the evidence audit.
+The check does catch the sibling projects' defect (a column-index bug filled a
+36-cell table with values from another column): each of the 36 cells is read
+from its own row and column, so a value copied from the wrong column fails
+even though it exists in the data file.
+
+A heading with no label, no float/theorem and no prose is a cover page and is
+not a section. The appendix boundary is read from `\appendix` in the source,
+never from PDF page heuristics (float pages were once mistaken for
+references in a sibling build).
+
 ## Model choice and provenance
 
 The brief names `writer_model` and `judge_model` per run, and `run
@@ -737,6 +850,39 @@ The Claude routes refuse frontier-LLM research content with
 history and content, not to the prompt. The stage then fails with that reason
 and the instruction to name a writer from another model family. Rerunning
 with `--writer-model` resumes from the failed stage.
+
+## CLI
+
+`scripts/document_pipeline.py` is the only command-line entry point; it is a
+thin wrapper over `lib/longform/documents/` and holds no stage or gate logic.
+`run` also uses the shared `lib/production/deliverable_launch.py` preflight and
+outcome taxonomy; `tex-check` uses `lib/paper/checks.py`. Run it from the Tofu
+checkout with `.venv/bin/python3`; the script puts the checkout first on
+`sys.path`.
+
+| Command | What it does | Exit |
+|---|---|---|
+| `run <paper_dir> [--draft main.tex] [--writer-model M] [--workdir DIR] [--owner-user-id N] [--endpoint URL] [--portfolio-policy NAME]` | Runs the eleven-stage pipeline through the shared deliverable-launcher preflight. The default workdir is `<paper_dir>/.pipeline`; model calls go to the running Tofu server endpoint; the outcome is also written to `<workdir>/launch_result.json` | 0 delivered, 2 stage gate refused or measured `timeout`/`harness_error`, 1 setup/preflight or an unreachable network route/model endpoint |
+| `status <workdir>` | Lists `artifacts/NN-<stage>.json` and the model behind every call in `artifacts/models.json` | 0; 1 when the workdir does not exist |
+| `rules <doc-type>` | Prints every rule for `paper`, `resume` or `longform`, with its kind, stage and origin | 0 |
+| `venues` | Prints every registry edition: status, page limits, anonymity rule, archive and page-limit source | 0 |
+| `check-venue <edition\|venue> [--workdir DIR]` | Fetches the pinned official kit and compiles its official sample with the edition's engine. An edition id is canonical (`icml-2027`); a bare venue name is accepted only when it names exactly one pinned edition | 0 clean, 2 the sample did not compile or the edition was refused |
+| `provenance <workdir>` | Read-only provenance gate over a past run's applied edits and revised/rendered text. The workdir must sit under its paper directory (the default `<paper_dir>/.pipeline` does), because dossier result files resolve from there | 0 sourced, 2 unsourced |
+| `tex-check <main.tex> --log <build/main.log>` | The built-paper layout gate for papers built outside the build service: source length rows plus one row per overfull box and TeX error | 0 clean, 2 any error or warning row |
+| `conformance <paper_dir> --venue V [--year Y] [--track T] [--paper-type P] [--stage S] [--main main.tex] [--identities "Name One,Name Two"] [--portfolio-policy NAME] [--json]` | Runs the template conformance gate on a scratch copy and prints every row | 0 every row passes and the paper is submission-ready, 2 otherwise |
+| `venue-freshness [edition …]` | Re-fetches each edition's archive and quoted rules; no arguments checks every catalogue edition | 0 only when every checked edition is `current`, 2 otherwise |
+| `venue-pin <archive URL> --sample <sample.tex> [--kit-dir D] [--suffix .sty] [--workdir DIR]` | Measures a new pin: archive sha256, kit file hashes, the sample's measured layout and anonymous sample lines. It does not edit `venue_templates.json` | 0 |
+
+`venues` is a registry listing, not a buildability guarantee: `check-venue`
+and `run` refuse a non-pinned edition. `venue-freshness` with no arguments
+checks unpinned and unverified editions too, so it is expected to exit 2 while
+the catalogue contains them; name the editions you need for a green check.
+`provenance` is read-only and never writes the paper. `check-venue` and
+`venue-pin` download official archives; `conformance` and `run` re-check
+freshness. None of these commands edits the paper's sources. A download or
+network failure is exit 1 for `run`, `check-venue` and `venue-pin`;
+`conformance` reports the freshness row as `unverifiable` and exits 2, and
+`venue-freshness` reports `unverifiable` and exits 2.
 
 ## Runbook for a project lead
 
@@ -789,7 +935,7 @@ server, TeX Live (`latexmk`) and poppler (`pdftotext`, `pdffonts`) on `PATH`:
    | 0 | Delivered to `<paper_dir>/<output_dir>/`: PDF, `source/`, `revision.patch`, `manifest.json`, the evidence/novelty/review/blind/render reports, `models.json` | Review `revision.patch`, apply it to your draft if you agree, and send `experiment_requests.json` to whoever runs experiments |
    | 2 | A stage gate refused. The stage, its errors and `<paper_dir>/.pipeline/artifacts/` are printed | `evidence`: answer the experiment requests. `novelty`: sharpen the delta. `render`: fix the cited overfull box, page overrun or unreferenced figure. `blind`: the judge preferred your draft, or had no preference (one win each, often position bias); read `10-blind.md` for both orders' scores. Writer `content_filter`: rerun with `--writer-model` from another family. Then rerun; unchanged stages resume |
    | 2 | `timeout` or `harness_error` (printed with the outcome record) | A harness error is a defect: report it with `<workdir>/launch_result.json` |
-   | 1 | `setup_error` or `infra_error`, before any model call when the preflight catches it: missing brief, dossier/draft or a file the brief names, unwritable workdir or `<paper_dir>/<output_dir>`, no `latexmk`; or a storage or model-endpoint failure during the run | Read the failed `preflight` rows in the printed record (also `<workdir>/launch_result.json`); fix and rerun |
+   | 1 | `setup_error` or `infra_error`, before any model call when the preflight catches it: missing brief, dossier/draft or a file the brief names, unwritable workdir or `<paper_dir>/<output_dir>`, no `latexmk`; or an unreachable network route or model endpoint during the run | The CLI prints `setup error:` lines (a deliverable launch also records failed `preflight` rows in `<workdir>/launch_result.json`); fix and rerun |
 6. `scripts/document_pipeline.py status <paper_dir>/.pipeline` lists the stage
    artifacts and the model behind every call.
 
@@ -819,7 +965,10 @@ needs read/write access to that directory only. Load the
 4. `scripts/document_pipeline.py status <workdir>` lists the stage artifacts.
 
 The sample paper `tests/longform/fixtures/sample_paper/` is a complete,
-synthetic example of both files.
+synthetic example of both input files. Its figure and blind-A/B baseline PDF
+are compiled, not committed: materialize a runnable copy with
+`.venv/bin/python3 tests/longform/fixtures/build_sample_paper.py <target_dir>`
+(add `--draft` for the existing-draft variant).
 
 ## Alternatives considered
 
@@ -872,7 +1021,8 @@ synthetic example of both files.
 - The provenance gate matches values, not meaning: a sourced number reused
   for another quantity passes (the evidence audit judges claims), small
   integers are present in almost every source, and numbers written as words
-  are not checked.
+  are not checked. The bibliography is not a numeric source (its keys are
+  checked separately), so bibliographic metadata cannot source prose numbers.
 - The resume type's rules and gates are implemented and specified by tests;
   an end-to-end resume run is not part of this change.
 - The calibrated reviewer predicts decisions from text the judge may have seen
@@ -985,6 +1135,12 @@ metadata; that requires a separately verified edition-specific field contract.
 (missing year, unreleased year, unpinned, superseded) and the labelled draft.
 `tests/longform/test_document_provenance.py` specifies the provenance gate
 (the style-study case, rounding and percent records, layout vs content,
-deliver refusing before it writes); `tests/longform/test_document_judge.py`
+deliver refusing before it writes, and bibliography metadata never sourcing a
+number); `tests/longform/test_document_appendix.py`
+the appendix contract (schema refusals, source-derived sections, cover pages,
+body references, unplanned sections, the `NOT-MEASURED` marker, the
+mutation-sensitive table-to-data trace, wrong-column swaps in one row and in
+a 36-cell table, explicit `columns`/`key`, header inference, and the render
+gate refusing a mutated cell without a TeX compile); `tests/longform/test_document_judge.py`
 the single judge entry point and its image pairs. Neighbors: `tests/production/`,
 `tests/slides/` and `tests/motion_video/` critic users, `tests/paper/test_paper_quality.py`.

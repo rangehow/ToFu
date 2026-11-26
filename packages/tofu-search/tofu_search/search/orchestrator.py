@@ -52,7 +52,12 @@ from tofu_search.search.engines.marginalia import search_marginalia
 from tofu_search.search.engines.searxng import search_searxng
 from tofu_search.search.engines.xhs import search_xhs, xhs_search_available
 from tofu_search.search.prefetch_gate import partition_fetchable
-from tofu_search.search.quality import annotate_relevance, is_established_evidence, site_scopes
+from tofu_search.search.quality import (
+    annotate_relevance,
+    is_established_evidence,
+    site_scopes,
+    unrelated_serp_evidence,
+)
 from tofu_search.search.ranking_phase import rank_search_candidates
 from tofu_search.search.rerank import (
     rerank_by_bm25,
@@ -165,6 +170,32 @@ def _counts_toward_target(result, query):
     return is_established_evidence(annotate_relevance(result, query))
 
 
+def _accept_engine_batch(tag, batch, query, elapsed, engine_counts,
+                         engine_unrelated, engine_timings, submit):
+    """Admit one engine SERP or record why none of it may enter ranking.
+
+    Bing (and some other engines) answer a no-match/anti-bot request with a
+    regional or trending SERP under the requested query. Reject a whole batch
+    that contains no distinctive query identifier so the existing recovery
+    wave/browser fallback can find a real source; never deliver the noise.
+    """
+    unrelated = unrelated_serp_evidence(query, batch)
+    engine_timings[tag] = elapsed
+    if unrelated is not None:
+        engine_unrelated[tag] = unrelated
+        logger.warning(
+            '[Search] %s returned %d results with none of the query identifiers '
+            '%s — rejecting the SERP as unrelated. query=%r titles=%s',
+            tag, len(batch), unrelated['identifiers'], query[:80],
+            ' | '.join(unrelated['titles'][:3]))
+        return False
+    engine_counts[tag] = len(batch)
+    logger.info('[Search] %s returned %d results in %.1fs -> submitting fetches',
+                tag, len(batch), elapsed)
+    submit(batch, tag)
+    return True
+
+
 @with_bound_optional_providers
 def _perform_web_search_impl(query, max_results=None, user_question='', freshness='',
                              *, fetch_pages=True, filter_pages=True, rerank=True,
@@ -230,6 +261,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
     engine_errors = {}
     engine_warnings = {}
     engine_unavailable = {}
+    engine_unrelated = {}
     engine_empty = []
 
     query_chars = len(query.strip())
@@ -396,11 +428,9 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
                             engine_unavailable[tag] = unavailable
                             engine_timings[tag] = engine_elapsed
                         elif r:
-                            engine_counts[tag] = len(r)
-                            engine_timings[tag] = engine_elapsed
-                            logger.info('[Search] %s returned %d results in %.1fs -> submitting fetches',
-                                        tag, len(r), engine_elapsed)
-                            _submit_fetches_for_batch(r, tag)
+                            _accept_engine_batch(tag, r, query, engine_elapsed, engine_counts,
+                                                 engine_unrelated, engine_timings,
+                                                 _submit_fetches_for_batch)
                         else:
                             engine_empty.append(tag)
                             engine_timings[tag] = engine_elapsed
@@ -821,6 +851,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
         final_results, query=query, engines_run=engines_run, engine_counts=engine_counts,
         engine_errors=engine_errors, engine_empty=engine_empty,
         engine_unavailable=engine_unavailable, engine_warnings=engine_warnings,
+        engine_unrelated=engine_unrelated,
         deadline_hit=_deadline_hit, deadline_secs=_deadline_secs,
         constraint_scopes=constraint_scopes, constraint_rejected=candidates.constraint_rejected,
         unverified=unverified, unverified_preview=unverified_preview,

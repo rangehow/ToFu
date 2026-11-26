@@ -253,6 +253,11 @@ def _owned_task_callable(
             return None
         native_invocation_owned = task.get('_nativePreparedInvocation') is not None
         try:
+            # Accepted human input is translated here, before the runner reads
+            # its model view. The send command already returned; this wait is
+            # on the task worker, so the browser's POST never pays it.
+            from lib.tasks_pkg.input_translation import prepare_accepted_input
+            prepare_accepted_input(task)
             return run_task(task)
         except BaseException as error:
             committed_native_stop=(isinstance(error,asyncio.CancelledError)

@@ -37,10 +37,11 @@ _COUNTERS = {f'tofu_task_event_delivery_{name}_total': set() for name in (
     'revoked_events', 'merged_progress',
 )}
 _RPC = 'tofu_storage_rpc_seconds'
+_RPC_LABELS = frozenset({'kind', 'operation', 'outcome'})
 _LABELS = {
     **_GAUGES, **_COUNTERS,
-    f'{_RPC}_count': {'kind', 'operation', 'outcome'},
-    f'{_RPC}_sum': {'kind', 'operation', 'outcome'},
+    f'{_RPC}_count': _RPC_LABELS,
+    f'{_RPC}_sum': _RPC_LABELS,
 }
 _SAMPLE = re.compile(r'([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{(.*)\})?\s+(\S+)')
 _LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)=("(?:[^"\\]|\\[\\"n])*")(?:,|$)')
@@ -67,7 +68,16 @@ def parse_metrics(text: str) -> dict:
                 raise ValueError(f'invalid labels at line {number}')
             labels[label[1]] = json.loads(label[2])
             position = label.end()
-        if set(labels) != _LABELS[name]:
+        actual_labels = frozenset(labels)
+        if name in (f'{_RPC}_count', f'{_RPC}_sum'):
+            # An error row adds the classified storage code; a success row
+            # never carries it, so the extra axis still has one closed shape.
+            allowed = actual_labels == _RPC_LABELS or (
+                actual_labels == _RPC_LABELS | {'code'}
+                and labels.get('outcome') == 'error')
+        else:
+            allowed = actual_labels == _LABELS[name]
+        if not allowed:
             raise ValueError(f'unexpected labels for {name} at line {number}')
         try:
             value = float(match[3])

@@ -15163,6 +15163,13 @@ async function _guidanceDisplayTranslation({ conversationId, guidanceId, questio
   const known = project(humanGuidancePresentation.read(conversationId, guidanceId));
   if (known) return known;
   const parts = [question, ...options.flatMap((option, index) => [option, descriptions[index] || ''])];
+  // A question already written in the target language is its own display copy; translating it would
+  // spend a model call and hold the card's first paint for a result identical to the original.
+  try {
+    if (await _isAlreadyInTarget(parts.filter(Boolean).join(' '), 'Chinese')) return null;
+  } catch {
+    // Detection is an optimization; a failed probe falls through to the translator.
+  }
   const translated = String(await _callTranslateAPI(parts.join(_GUIDANCE_TRANSLATION_SEPARATOR), 'Chinese', 'English') || '')
     .split(/\n?‖‖‖\n?/);
   if (!translated[0]) return null;

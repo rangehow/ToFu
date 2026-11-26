@@ -111,6 +111,17 @@ describe('live office reads follow push hints, never a timer', () => {
     live.stop();
   });
 
+  it('with complete decision facts, reads no conversation snapshot per lead', async () => {
+    officeSnapshot = async () => stream.snapshot as unknown as RouterOfficeFacts;
+    const live = createWorldLive(() => {}, pushPort().port);
+    await live.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(live.state.facts?.coverage.decisions).toBe('complete');
+    expect(reads).not.toContain('questions');
+    expect(reads.sort()).toEqual(['assignments', 'progress', 'reports', 'team']);
+    live.stop();
+  });
+
   it('with office facts, a plain hint reads nothing and a finished Worker reads only its assignment row', async () => {
     officeSnapshot = async () => stream.snapshot as unknown as RouterOfficeFacts;
     const { live, push } = await started();

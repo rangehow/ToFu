@@ -3,7 +3,7 @@
  * Draft fields survive reload and an uncertain ACK reuses the command identity.
  */
 import {createButton,createDisclosureSummary,createField} from '../ui';
-import {setGuidanceQuestion,type ChoicePorts,type ChoiceInteraction} from './choices';
+import {setGuidanceQuestion,type ChoiceDisplay,type ChoicePorts,type ChoiceInteraction} from './choices';
 import type {form_prompt} from './contract.generated';
 import {validGuidanceAnswer,type GuidanceQuestion} from './guidance-values';
 
@@ -21,7 +21,8 @@ export function renderGuidanceForm(doc:Document,block:form_prompt,ports:ChoicePo
   submit.dataset.richControl='form-submit';reload.dataset.richControl='form-reload';
   const toolbar=doc.createElement('div');toolbar.className='ui-toolbar rich-guidance-actions';toolbar.append(submit,reload);
   node.append(heading,fields,fallback,status,toolbar);
-  let disposed=false,saving=false,flight:AbortController|undefined,interaction:ChoiceInteraction|undefined,signature='';
+  let disposed=false,saving=false,flight:AbortController|undefined,displayFlight:AbortController|undefined,interaction:ChoiceInteraction|undefined,signature='';
+  const setQuestionLabels:Array<(text:string)=>void>=[];
   let inputs:Array<HTMLInputElement|HTMLSelectElement>=[],command:{response:string;id:string}|undefined;
   // A choice question's select can switch to its own-answer field; declared options never bound the owner.
   let owns:Array<HTMLInputElement|undefined>=[];
@@ -35,12 +36,12 @@ export function renderGuidanceForm(doc:Document,block:form_prompt,ports:ChoicePo
   }
   function apply(value:ChoiceInteraction){
     if(value.interactionId!==block.interactionId||!['free_text','batch'].includes(value.mode??''))throw new Error('Unsupported form');
-    const questions:GuidanceQuestion[]=value.mode==='batch'?value.questions??[]:[{question:value.displayQuestion||value.question,options:[]}];
+    const questions:GuidanceQuestion[]=value.mode==='batch'?value.questions??[]:[{question:value.question,options:[]}];
     if(!questions.length||questions.length>8||questions.some(q=>!q.question||q.question.length>32768||!Array.isArray(q.options)))throw new Error('Invalid form');
     interaction=value;heading.textContent=text('rich.surface.formHint','Your answers will be saved to this task. Execution remains subject to its existing checks.');
     const next=JSON.stringify(questions);
     if(next!==signature){
-      signature=next;fields.replaceChildren();inputs=[];owns=[];
+      signature=next;fields.replaceChildren();inputs=[];owns=[];setQuestionLabels.length=0;
       questions.forEach((question,index)=>{
         const field=createField({label:question.question,required:true,
           ...(question.options.length?{choices:[{value:'',label:text('rich.surface.choose','Choose…')},...question.options.map(option=>({value:option,label:option})),
@@ -48,10 +49,16 @@ export function renderGuidanceForm(doc:Document,block:form_prompt,ports:ChoicePo
         const input=field.control as HTMLInputElement|HTMLSelectElement;input.required=true;input.dataset.richControl='form-field-'+index;
         if(input.tagName==='INPUT')(input as HTMLInputElement).maxLength=32768;
         const label=field.el.querySelector('label');
+        let setQuestion=(text:string)=>{
+          if(!label)return;
+          if(label.firstChild?.nodeType===3)label.firstChild.textContent=text;else label.textContent=text;
+        };
         if(label?.firstChild?.nodeType===3&&renderMarkdown){
           const prose=doc.createElement('span');prose.className='rich-guidance-question';
           setGuidanceQuestion(prose,question.question,renderMarkdown);label.firstChild.replaceWith(prose);
+          setQuestion=(text:string)=>setGuidanceQuestion(prose,text,renderMarkdown);
         }
+        setQuestionLabels.push(setQuestion);
         inputs.push(input);fields.append(field.el);
         if(question.options.length){
           const own=doc.createElement('input');own.className='ui-input rich-guidance-own-input';own.maxLength=32768;own.hidden=true;
@@ -75,12 +82,26 @@ export function renderGuidanceForm(doc:Document,block:form_prompt,ports:ChoicePo
     fallback.textContent=value.defaultAnswer?`${text('rich.defaultAnswer','If unanswered')}: ${value.defaultAnswer}`:'';
     status.textContent=value.state==='answered'?value.note??text('rich.answerSaved','Answer saved')
       :value.state==='stale'?text('rich.answerStale','This question is no longer answerable. Reload to check its current state.'):value.note??text('rich.surface.unsaved','Answers are not saved until you submit.');
+    if(value.displayQuestion)applyDisplay({displayQuestion:value.displayQuestion});
   }
   function restore(index:number,answer:string){
     const own=owns[index];
     if(own&&![...(inputs[index] as HTMLSelectElement).options].some(option=>option.value===answer&&answer!==OWN_ANSWER)){
       inputs[index].value=OWN_ANSWER;own.value=answer;
     }else inputs[index].value=answer;
+  }
+  function applyDisplay(display:ChoiceDisplay){
+    if(disposed||!interaction||interaction.mode==='batch')return;
+    if(display.displayQuestion){
+      interaction={...interaction,displayQuestion:display.displayQuestion};setQuestionLabels[0]?.(display.displayQuestion);
+    }
+  }
+  function loadDisplay(){
+    if(!ports?.display||displayFlight)return;
+    const controller=new AbortController();displayFlight=controller;
+    void ports.display(block.interactionId,controller.signal).then(display=>{
+      if(!disposed&&!controller.signal.aborted&&display)applyDisplay(display);
+    },()=>undefined).finally(()=>{if(displayFlight===controller)displayFlight=undefined;});
   }
   async function run(write:boolean){
     if(disposed||flight||!ports||(write&&submit.disabled))return;
@@ -90,7 +111,7 @@ export function renderGuidanceForm(doc:Document,block:form_prompt,ports:ChoicePo
       const answer=response();
       if(write&&(!command||command.response!==answer))command={response:answer,id:ports.commandId()};
       const value=write?await ports.submit(block.interactionId,answer,command!.id,controller.signal):await ports.load(block.interactionId,controller.signal);
-      if(!disposed&&!controller.signal.aborted)apply(value);
+      if(!disposed&&!controller.signal.aborted){apply(value);if(!write)loadDisplay();}
     }catch(error){
       if(!disposed&&!controller.signal.aborted){ports.reportError?.(error);status.textContent=text('rich.surface.formError','The answer could not be confirmed. Your draft is preserved; reload or retry.');}
     }finally{if(flight===controller){flight=undefined;saving=false;if(!disposed)availability();}}
@@ -104,5 +125,5 @@ export function renderGuidanceForm(doc:Document,block:form_prompt,ports:ChoicePo
   };
   node.addEventListener('submit',onSubmit);fields.addEventListener('input',onInput);fields.addEventListener('change',onInput);reload.addEventListener('click',onReload);
   availability();if(ports)void run(false);else status.textContent=text('rich.surface.noContext','Open this view in its task to answer.');
-  return {node,reload:()=>void run(false),dispose(){disposed=true;flight?.abort();node.removeEventListener('submit',onSubmit);fields.removeEventListener('input',onInput);fields.removeEventListener('change',onInput);reload.removeEventListener('click',onReload);}};
+  return {node,reload:()=>void run(false),dispose(){disposed=true;flight?.abort();displayFlight?.abort();node.removeEventListener('submit',onSubmit);fields.removeEventListener('input',onInput);fields.removeEventListener('change',onInput);reload.removeEventListener('click',onReload);}};
 }

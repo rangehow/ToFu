@@ -118,6 +118,10 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   let discovering = true;
   let factsUnanswered = true;
   let missed = false;
+  // Owner questions come from the office facts' complete decision index, so the first screen does not read
+  // one full conversation snapshot per lead just to find them. Only a server without that coverage falls
+  // back to the tail reads; each question's own card reads its Turn when the owner opens it.
+  const questionsWaiting = new Set<LiveTeam>();
   const store = createFactStore();
   let factsSupported = true;
   let factsInFlight = false;
@@ -140,8 +144,14 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     }).then(snapshot => openQuestions(team.leadId, snapshot.turns)),
   };
 
+  const factsCoverDecisions = () => state.facts?.coverage.decisions === 'complete';
   function refresh(team: LiveTeam, name: SourceName): void {
     if (!SOURCES[team.kind].includes(name)) return;
+    if (name === 'questions') {
+      if (factsCoverDecisions()) return;
+      // Wait for the facts answer: starting per-lead snapshots now would defeat the one indexed read.
+      if (factsUnanswered) { questionsWaiting.add(team); return; }
+    }
     const slot = team[name] as SourceState<unknown>;
     if (slot.inFlight) { slot.again = true; return; }
     slot.inFlight = true;
@@ -232,6 +242,15 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       factsUnanswered = false;
       state.loading = discovering;
       onChange();
+      // The first facts answer decides the question source: covered means no per-lead snapshots at all;
+      // absent (an older server) or failed reads the teams already waiting, and every later one as it arrives.
+      if (!factsCoverDecisions()) {
+        const waiting = new Set([...questionsWaiting, ...state.teams]);
+        questionsWaiting.clear();
+        for (const team of waiting) if (team.questions.status === 'idle') refresh(team, 'questions');
+      } else {
+        questionsWaiting.clear();
+      }
       if (factsAgain) { factsAgain = false; readFacts(); }
     });
   }
@@ -269,7 +288,9 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     } else if ((fact.fact === 'report' && fact.source === 'assignment_result') || fact.fact === 'document') {
       if (fact.assignmentId) readRow(team, fact.assignmentId);
     } else if (fact.fact === 'report' && fact.source === 'coordinator_report') refresh(team, 'reports');
-    else if (fact.fact === 'decision') refresh(team, 'questions');
+    else if (fact.fact === 'decision') {
+      if (!factsCoverDecisions()) refresh(team, 'questions');
+    }
     else if (fact.fact === 'board') refresh(team, 'progress');
   }
 

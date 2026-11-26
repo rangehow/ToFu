@@ -153,10 +153,15 @@ describe('non-blocking questions answer through the chat', () => {
       readTurn: async () => asked({ guidanceDefault: 'Under 500' }), createAttempt: vi.fn(), commandId: () => 'cmd',
       replyInChat, displayTranslation });
     const loaded = await ports.load('hg_chat', signal());
+    // The card renders the question as written; the reading-language copy is a later, separate read.
+    expect(loaded).toMatchObject({ defaultAnswer: 'Under 500', question: 'Which nightly budget?',
+      options: ['Under 500', '500 to 1000'] });
+    expect(loaded.displayQuestion).toBeUndefined();
+    expect(displayTranslation).not.toHaveBeenCalled();
+    const display = await ports.display!('hg_chat', signal());
     expect(displayTranslation).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'owned', guidanceId: 'hg_chat',
       question: 'Which nightly budget?', options: ['Under 500', '500 to 1000'] }), expect.anything());
-    expect(loaded).toMatchObject({ defaultAnswer: 'Under 500', question: 'Which nightly budget?', displayQuestion: '每晚预算是多少？',
-      options: ['Under 500', '500 to 1000'], displayOptions: ['500 以下', '500 到 1000'] });
+    expect(display).toMatchObject({ displayQuestion: '每晚预算是多少？', displayOptions: ['500 以下', '500 到 1000'] });
     // The answer and its quote keep the original text the model asked in; the card keeps reading translated.
     const answered = await ports.submit('hg_chat', 'Under 500', 'cmd', signal());
     expect(replyInChat).toHaveBeenCalledWith(expect.objectContaining({ quote: 'Which nightly budget?\n\n[question hg_chat]', responseText: 'Under 500' }));
@@ -169,6 +174,15 @@ describe('non-blocking questions answer through the chat', () => {
     const loaded = await ports.load('hg_chat', signal());
     expect(loaded.question).toBe('Which nightly budget?');
     expect(loaded.displayQuestion).toBeUndefined();
+    await expect(ports.display!('hg_chat', signal())).resolves.toBeNull();
+  });
+
+  it('renders the question without waiting for a slow reading-language copy', async () => {
+    const ports = createChoiceInteractionPorts({ conversationId: 'owned', turnId: 'turn', readTurn: async () => asked(),
+      createAttempt: vi.fn(), commandId: () => 'cmd', displayTranslation: () => new Promise(() => {}) });
+    const loaded = await ports.load('hg_chat', signal());
+    expect(loaded.question).toBe('Which nightly budget?');
+    expect(loaded.state).toBe('pending');
   });
 
   it('refuses without a chat reply port rather than inventing a guidance command', async () => {

@@ -4284,7 +4284,11 @@ these reached a browser as a push:
   sockets under the default inproc bus, so a hint published where a tool writes
   a fact never arrives (as "One progress source" above records for the board).
 - **Polled windows miss facts.** Results were found by diffing the 32-row
-  assignment page, and questions by reading a 20-Turn sync window.
+  assignment page, and questions by reading a 20-Turn sync window. The
+  office now reads owner questions from the decision facts themselves when
+  their coverage is complete; it starts one full conversation snapshot per
+  lead only as the fallback for a server that does not publish that coverage.
+  A question's card reads its own Turn on demand.
 
 The only change signal that crosses processes is the conversation commit watch.
 

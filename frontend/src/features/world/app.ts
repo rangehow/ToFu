@@ -102,7 +102,7 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     open: item => { deliverables.open(item); },
     downloadUrl: artifactId => shell.downloadUrl(artifactId),
     more: () => { const id = panel.person(); if (id) journals.more(id); },
-    retry: () => schedule(),
+    retry: () => { const id = panel.person(); if (id) journals.retry(id); },
     confirmDefault: decision => shell.confirmDefault(decision.conversationId, decision.guidanceId),
   });
   const empty = document.createElement('p');

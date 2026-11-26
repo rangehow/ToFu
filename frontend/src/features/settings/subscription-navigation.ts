@@ -37,6 +37,7 @@ type OpenDetail = (card: HTMLElement, returnTo: HTMLButtonElement) => void;
 
 function methodLabel(method: string | undefined): string {
   if (method === 'plan_key') return t('settings.subscriptionAccountMethodKey');
+  if (method === 'local_cli') return t('settings.subscriptionAccountMethodCli');
   if (method === 'local') return t('settings.subscriptionAccountMethodLocal');
   return t('settings.subscriptionAccountMethodOauth');
 }

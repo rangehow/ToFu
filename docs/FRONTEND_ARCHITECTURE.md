@@ -3392,21 +3392,20 @@ The rules that keep it a status board:
   rose). Saturation is spent only on signals. Amber `#F4B740` (question), red (exception) and gold `#E8B04A`
   (delivery) remain reserved; ambient art never uses them. Status lights: green working, periwinkle waiting,
   grey idle, amber question, red exception, gold delivering.
-- **Typography**: the UI font throughout. Tags are bold 8.5 units drawn in screen pixels (never below 10 CSS
-  px). A Worker's tag says the lead clause of its name (`life.ts` `tagLabels`: the words before its first
-  colon, dash, bracket or sentence break, an all-capitals marker such as "URGENT:" skipped; teammates who
-  share a lead clause read the clause after it), cut at a whole word, and is at most two desks wide. A desk
-  row's tags are packed left to right, each on the innermost line where it clears the tags already there
-  (`tagLines`), so a row of short names stays on one line, neighbours that would touch alternate between two
-  lines, and every tag stays centred on its person with no leader line. The whole name is in the tooltip and
-  the panel. Because tags never shrink below 10 CSS px and the camera never zooms out past the fit, the floor
-  plan keeps room for two lines at the scale it is laid out at (`layout.ts` `tagBands`: under the head desk,
-  between stacked pods, under the last pod), so a narrow window spaces its pods further apart instead of
-  letting tags collide; `layout.ts` owns the tag size and placement (`TAG_*`, `tagUnit`, `deskTagY`) that
-  `life.ts` draws and `scene.ts` places. Pills are cream with ink text in the light theme and walnut with cream text in the dark, so a
-  busy floor is not peppered with dark labels; a lead's pill is edged in its team colour. Each person in the
-  line at the owner's door gets a line of their own. Signs are walnut plaques with the team's colour chip and
-  13-unit heavy cream type, painted once per content; nothing glows.
+- **Typography**: the floor should still scan when the camera fits a busy office. `signs.ts` anchors walnut
+  plaques to their rooms, but measures and paints type in screen pixels: at least 13 CSS px for team names
+  and 11 for the board tally and idle count. A sign uses the width before the wall clock. It keeps the room
+  name first, then the exact tally and idle count when they fit; the progress bar uses only spare space.
+  This avoids either shrinking the entire sign with the floor or painting fixed-width signs across room
+  boundaries. Each sign is repainted only when its text, available width or resolution changes.
+  `life.ts` draws quieter worker tags at no less than 11 CSS px, with a stronger name and a team-colour
+  rail for the lead. A worker tag uses the lead clause of its task name (`tagLabels`) and spans at most
+  two desks; rows pack onto the innermost clear line. `layout.ts` reserves two lines around each pod at
+  fit zoom (`TAG_*`, `tagBands`, `deskTagY`) instead of letting bigger tags collide with the next row.
+  At far zoom, the room sign wins over an overlapping lead tag, and a worker tag that cannot fit a name
+  keeps only its status light. The line at the owner's door gives each person a line of their own. Paint
+  uses measured ellipses (`label-fit.ts`), not compressed glyphs; the full task name remains in the
+  accessible target and brief.
 - **Light**: the office lights stay on at every hour (owner, 11-17: the night of light pools was light
   pollution). The grade only shades: a faint warm tint at dawn and golden hour, a faint violet one at dusk,
   and once the evening comes a slight cool dim (13 % in the light theme, 10 % in the dark) with a soft glow

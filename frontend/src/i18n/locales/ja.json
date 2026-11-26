@@ -7058,5 +7058,15 @@
   "settings.oauthQuotaReasonOther": "割当の読み取りに失敗しました（{reason}）",
   "settings.oauthQuotaReasonTimeout": "プロバイダーが応答する前にクォータ読み取りがタイムアウトしました",
   "settings.oauthQuotaReasonReadFailed": "クォータサービスがプロバイダーのメーターを読み取れませんでした",
-  "stream.phase.waitingQuotaResetAction": "⏳ {model} が上流の利用上限に達しました — {until} にクォータ枠がリセットされるまで待機中（{elapsed}秒経過）。早く再開するにはチャージまたはプランアップグレードを行ってください。タスクは待機を続け、リセット時に自動で再開します。"
+  "stream.phase.waitingQuotaResetAction": "⏳ {model} が上流の利用上限に達しました — {until} にクォータ枠がリセットされるまで待機中（{elapsed}秒経過）。早く再開するにはチャージまたはプランアップグレードを行ってください。タスクは待機を続け、リセット時に自動で再開します。",
+  "settings.oauthAntigravityAccountDesc": "このホストでサインイン済みの Google Antigravity CLI に接続します。認証情報は Google と CLI が管理し、Tofu は検証済みのローカルアカウント紐付けのみを記録します。",
+  "settings.oauthAntigravityAccountReady": "ローカル Google アカウント · 検証済み · 利用可能なモデル {count} 件",
+  "settings.oauthAntigravityAccountUnconnected": "Google アカウント未接続",
+  "settings.oauthAntigravityConnect": "Google アカウントを接続",
+  "settings.oauthAntigravityDisconnect": "接続を解除",
+  "settings.oauthAntigravityDisconnecting": "接続を解除しています…",
+  "settings.oauthAntigravityPromptAccountHint": "アカウントの紐付けとクォータの説明は「サブスクリプション ログイン → Antigravity」で管理します。このカードは 1 回のプロンプトのみを送信します。",
+  "settings.oauthAntigravityQuotaCliOnly": "クォータ: Antigravity は公式 CLI の /usage パネルでのみ表示します。Tofu は読み取りも推定も行いません。",
+  "settings.subscriptionAccountMethodCli": "ローカル CLI",
+  "settings.oauthQuotaReasonCliUsageOnly": "Antigravity は公式 CLI の /usage パネルでのみクォータを表示します"
 }

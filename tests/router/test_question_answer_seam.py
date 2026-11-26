@@ -177,12 +177,99 @@ def test_the_owners_forwarded_daxiang_answer_ends_the_project_routers_wait(waiti
     assert row['guidanceSuperseded'] is True and len(waiting.registry) == 0
     # One steer carries the owner's own words and the router's note as evidence;
     # its committed author keeps the verbatim words the forward is judged by.
+    # 2026-11-26: the forward also names and restates the question it answers, so
+    # neither the Project Router nor a human reads the answer as a new instruction.
     [answer] = agent_inbox.pending_items(waiting.target, modes=['user-steer'])
     assert answer['value'].startswith(ANSWER) and row['guidanceId'] in answer['value']
+    assert ASK['question'] in answer['value']
     assert answer['steerAuthor']['text'] == ANSWER
     assert answer['steerAuthor']['origin']['forwardedFrom'] == {
-        'conversationId': waiting.router, 'turnId': waiting.router_turn, 'steerId': steer_id}
+        'conversationId': waiting.router, 'turnId': waiting.router_turn, 'steerId': steer_id,
+        'questionId': row['guidanceId'], 'question': ASK['question']}
+    assert forwarded['forwarded_from'] == answer['steerAuthor']['origin']['forwardedFrom']
     assert waiting.spawned == []
+
+
+def test_a_delayed_answer_queued_then_landed_keeps_its_question(  # noqa: F811 (module parametrization)
+        semantic_authority, monkeypatch, tmp_path):
+    """The reported journey: an answer arriving after the steer window closes.
+
+    The forward is queued behind the Project Router's live reply (``queued``,
+    the UI's "insert window closed · queued #1"). Both the queued input Turn and
+    the turn it becomes after landing must still name the question: a queue
+    must never strip provenance and land a bare owner message.
+    """
+    from lib import agent_inbox
+    from lib.conversations.project_coordination import ProjectCoordinationRepository
+    from lib.message_queue import get_queue
+    from lib.router.binding import global_router
+    from lib.router.forwarding import route_to_project
+    from lib.router.home import router_home_location
+    from lib.router.proactive.questions import record_question
+    from lib.turn_lifecycle import (abort_attempt, bind_task, create_turn_pair, get_turn,
+                                    list_turns)
+    from tests.support.chat_tasks import chat_task_registry, register_local_executor
+    client, owner, _engine = semantic_authority
+    monkeypatch.setattr('lib.storage.get_storage_client', client)
+    monkeypatch.setattr('lib.scheduler.conversation_dispatch.get_storage_client', client)
+    monkeypatch.setattr('lib.integration_state_repository.get_storage_client', client)
+    monkeypatch.setattr('lib.router.home.router_home_root', lambda: str(tmp_path / 'router'))
+    router = global_router(owner, create=True)
+    router_pair = create_turn_pair(router['conversationId'], command_id='router-request',
+                                   input_projection={'content': 'Look at the Token Plan.'}, config={},
+                                   user_id=owner, conversation_defaults={'allowCreate': True})
+    bind_task(router_pair['attempt']['attemptId'], 'router-task', user_id=owner)
+    register_local_executor('router-task', conv_id=router['conversationId'],
+                            attempt_id=router_pair['attempt']['attemptId'],
+                            turn_id=router_pair['turn']['turnId'], user_id=owner)
+    project = tmp_path / 'project'
+    project.mkdir()
+    target = ProjectCoordinationRepository(owner).provision(
+        str(project), title='Project coordinator', settings={}, command_id='route-to-project')
+    # Live, but not steerable: no executor task is bound, so the steer window is closed.
+    project_pair = create_turn_pair(target['conversationId'], command_id='project-request',
+                                    input_projection={'content': 'Working on the rollout.'}, config={},
+                                    user_id=owner, conversation_defaults={'allowCreate': True})
+    question_id = 'hg_9c30b4894d4c'
+    question = '是否给百炼 Token Plan 一个只读 RAM AccessKey？'
+    record_question(owner, {
+        'projectPath': str(project), 'coordinatorId': target['conversationId'],
+        'turnId': project_pair['turn']['turnId'], 'toolCallId': 'call-ask',
+        'guidanceId': question_id, 'blocking': False, 'question': question,
+        'options': [], 'questions': []})
+    task = {'id': 'router-task', 'convId': router['conversationId'], '_userId': owner,
+            '_turnId': router_pair['turn']['turnId'],
+            '_attemptId': router_pair['attempt']['attemptId'],
+            'config': {'projectPath': router['projectPath']}}
+    scope = {'user_id': owner, 'project_path': router_home_location(owner),
+             'conversation_id': router['conversationId'], 'binding_revision': router['revision']}
+    source_turn = router_pair['submittedTurn']['turnId']
+    result = route_to_project(task, scope, {
+        'project_path': str(project), 'source_turn_id': source_turn,
+        'note': 'Answers question ' + question_id, 'answers_question_id': question_id})
+    assert result['disposition'] == 'queued'
+    # The queue preview a human sees names the question too.
+    [row] = get_queue(target['conversationId'], user_id=owner)
+    assert row['steerFallback'] is True and question_id in row['text'] and question in row['text']
+    humans = [turn for turn in list_turns(target['conversationId'], user_id=owner)['turns']
+              if turn['actor'] == 'human']
+    queued = humans[-1]
+    pointer = queued['projection']['origin']['forwardedFrom']
+    assert pointer['questionId'] == question_id and pointer['question'] == question
+    assert queued['projection']['originalContent'].startswith('Look at the Token Plan.')
+    assert question_id in queued['projection']['content'] and question in queued['projection']['content']
+    # Land it: settle the occupying reply, then run the ordinary queue drain
+    # (the same entry the settlement hook uses). No executor is registered, so
+    # the drain may fail to start a task; the pair and its projection persist.
+    import lib.message_queue as message_queue
+    abort_attempt(project_pair['attempt']['attemptId'], user_id=owner)
+    message_queue.dispatch_next_queued(target['conversationId'], user_id=owner)
+    landed = get_turn(target['conversationId'], queued['turnId'], user_id=owner)
+    landed_pointer = landed['projection']['origin']['forwardedFrom']
+    assert landed_pointer == pointer
+    assert landed['projection']['originalContent'].startswith('Look at the Token Plan.')
+    chat_task_registry.pop('router-task', None)
+    agent_inbox.reset_for_test(router['conversationId'])
 
 
 NOT_ANSWERS = ('forged-forward', 'edited-forward', 'peer-notice', 'channel-batch')

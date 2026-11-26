@@ -215,8 +215,9 @@ project break the one-binding epoch fences); router paraphrases as authority
 (prompt injection could mint instructions).
 
 **Current state.** `TurnOrigin.forwardedFrom {conversationId, turnId,
-instructionId?}` is part of `contracts/conversation_sync_v3.yaml` and survives
-projection normalization only when well formed. `route_to_project` resolves the
+steerId?, instructionId?, questionId?, question?}` is part of
+`contracts/conversation_sync_v3.yaml` and survives projection normalization only
+when well formed. `route_to_project` resolves the
 current request's human Turn exactly as delegation does (`source_for_task`), so
 synthetic input cannot forward; it forwards that Turn's authored text
 (`originalContent` before any input translation). When that request is an owner
@@ -225,7 +226,23 @@ router's, so `source_turn_id` refuses and names the `source_steer_id` that
 forwards it. A forward steered into a busy Project Router reply to nonhuman
 input (a notice, a relay) is that reply's request once its model has received it
 (PROJECT_COORDINATION.md, "The owner's message steered into a Turn without a
-request"). The command id hashes
+request"). Every forward is attributed on both surfaces: `content` appends the
+labelled nonhuman evidence naming the router and source Turn (or steer), while
+`originalContent` keeps the owner's verbatim words, and the projection's
+`origin.forwardedFrom` renders as a visible banner above the message — so a
+forwarded owner message can never look like a fresh instruction. When the
+owner's message answers a question, `route_to_project(answers_question_id=<hg_
+id>)` (or the documented `note="Answers question <hg_ id>"` form the question
+notice itself produces) reads that question's durable record from the owner
+question index — only a question this Global Router or the target Project Router
+asked — and records `forwardedFrom.questionId` with a one-line `question`
+restatement; the input evidence names and restates it as well. An explicit id
+that is not such a question refuses before delivery; an unrecorded id in a
+free-text note never invents an attribution. Queue delivery stores the same
+input projection, so the attribution survives the "insert window closed · queued
+#N" path and the queued pair's later activation. Non-owner cross-project
+messages already carry their sender (project mailbox, peer banner) and need no
+answer attribution. The command id hashes
 (router conversation, source, project path). A new Project Router is provisioned
 when the project has none (deterministic identity, no folder; it inherits the
 router request's composer capability switches so its Workers keep them). The

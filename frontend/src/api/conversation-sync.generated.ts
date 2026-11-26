@@ -3863,6 +3863,13 @@ export const CONVERSATION_SYNC_SCHEMAS = {
       "instructionId": {
         "type": "string"
       },
+      "question": {
+        "type": "string"
+      },
+      "questionId": {
+        "maxLength": 256,
+        "type": "string"
+      },
       "steerId": {
         "type": "string"
       },
@@ -7090,6 +7097,8 @@ export type TurnForwardedFrom = {
   "turnId": string;
   "steerId"?: string;
   "instructionId"?: string;
+  "questionId"?: string;
+  "question"?: string;
 };
 
 export type TurnContextSnapshot = {

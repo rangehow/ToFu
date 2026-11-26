@@ -82,8 +82,12 @@ def test_forwards_the_owner_text_byte_identical_with_its_provenance(r):
     result = r.route(project_path=r.project, source_turn_id='human-1')
     [call] = r.calls
     assert call['conversation'] == 'coordinator-project'
-    assert call['message'] == {'role': 'user', 'content': TEXT, 'origin': {
-        'initiator': 'human', 'forwardedFrom': {'conversationId': 'router', 'turnId': 'human-1'}}}
+    message = call['message']
+    assert message['originalContent'] == TEXT
+    assert message['content'].startswith(TEXT + '\n\n' + forwarding.ROUTER_EVIDENCE_HEADER)
+    assert 'forwarded from Global Router conversation router, Turn human-1' in message['content']
+    assert message['origin'] == {
+        'initiator': 'human', 'forwardedFrom': {'conversationId': 'router', 'turnId': 'human-1'}}
     assert call['input_actor'] == 'human' and call['inject_mode'] == 'steer' and call['user_id'] == OWNER
     assert call['command_id'] == forward_command_id('router', {'turnId': 'human-1'}, r.project)
     assert result['disposition'] == 'started' and result['project_router_created'] is True
@@ -107,7 +111,7 @@ def test_forwards_the_owner_images_and_media_refs_from_the_verified_source_turn(
     result = r.route(project_path=r.project, source_turn_id='human-1')
     [call] = r.calls
     message = call['message']
-    assert message['content'] == TEXT
+    assert message['originalContent'] == TEXT and message['content'].startswith(TEXT)
     assert message['images'] == [{'preview': link, 'url': link, 'mediaType': 'image/jpeg',
                                   'caption': 'owner shot', 'sizeKB': 320}]
     assert 'inline-bytes' not in json.dumps(message) and 'data:image' not in json.dumps(message)
@@ -131,7 +135,7 @@ def test_a_steered_owner_screenshot_reaches_the_forwarded_input(r, monkeypatch):
                         lambda task, scope, source_steer_id: steered if source_steer_id == steer_id else None)
     result = r.route(project_path=r.project, source_steer_id=steer_id)
     [call] = r.calls
-    assert call['message']['content'] == TEXT
+    assert call['message']['originalContent'] == TEXT and call['message']['content'].startswith(TEXT)
     assert call['message']['images'] == [{'preview': link, 'url': link, 'caption': 'owner shot'}]
     assert 'attachments' not in call['message']
     assert result['forwarded_from'] == {'conversationId': 'router', 'turnId': 'reply-1',
@@ -165,6 +169,82 @@ def test_note_is_nonhuman_context_of_the_same_request_never_the_owner_text(r, fo
     assert call['message']['origin'] == {'initiator': 'human', 'forwardedFrom': {
         'conversationId': 'router', 'turnId': 'human-1'}}
     assert result['disposition'] == forward and result['context_disposition'] is None
+
+
+QUESTION_ID = 'hg_9c30b4894d4c'
+QUESTION = '是否给百炼 Token Plan 一个只读 RAM AccessKey？'
+PROJECT_QUESTION_ID = 'hg_project_question'
+
+
+@pytest.fixture
+def questions(monkeypatch):
+    """The durable question index as the forward reads it (owner-scoped records)."""
+    from lib.router.proactive import questions as owner_questions
+    records = {
+        ('router', QUESTION_ID): {'guidanceId': QUESTION_ID, 'coordinatorId': 'router',
+                                  'projectPath': '/router/home', 'question': QUESTION},
+        ('coordinator-project', PROJECT_QUESTION_ID): {
+            'guidanceId': PROJECT_QUESTION_ID, 'coordinatorId': 'coordinator-project',
+            'projectPath': '/some/project', 'question': 'Which migration window?'},
+        ('another-project', 'hg_other_project'): {
+            'guidanceId': 'hg_other_project', 'coordinatorId': 'another-project',
+            'projectPath': '/other', 'question': 'Unrelated question'},
+    }
+
+    def read_question(owner, guidance_id, *, coordinator_ids, client=None):
+        assert owner == OWNER
+        return next((dict(value) for (coordinator, key), value in records.items()
+                     if key == guidance_id and coordinator in coordinator_ids), None)
+    monkeypatch.setattr(owner_questions, 'read_question', read_question)
+    return records
+
+
+@pytest.mark.parametrize('question_id', [QUESTION_ID, PROJECT_QUESTION_ID])
+def test_a_forwarded_owner_answer_names_and_restates_its_question(r, questions, question_id):
+    """2026-11-26: a delayed owner answer landed as a bare instruction in the project."""
+    result = r.route(project_path=r.project, source_turn_id='human-1',
+                     answers_question_id=question_id)
+    [call] = r.calls
+    record = next(value for (_coordinator, key), value in questions.items() if key == question_id)
+    forwarded = call['message']['origin']['forwardedFrom']
+    assert forwarded['questionId'] == question_id
+    assert forwarded['question'] == record['question']
+    assert call['message']['originalContent'] == TEXT
+    assert question_id in call['message']['content'] and record['question'] in call['message']['content']
+    assert result['forwarded_from'] == forwarded
+
+
+def test_the_documented_answer_note_attaches_the_same_attribution(r, questions):
+    r.route(project_path=r.project, source_turn_id='human-1',
+            note='Answers question ' + QUESTION_ID)
+    [call] = r.calls
+    forwarded = call['message']['origin']['forwardedFrom']
+    assert forwarded['questionId'] == QUESTION_ID and forwarded['question'] == QUESTION
+    assert 'Router note (evidence):' in call['message']['content']
+
+
+def test_an_unknown_or_foreign_question_never_labels_the_forward(r, questions):
+    with pytest.raises(ValueError, match='not an owner question'):
+        r.route(project_path=r.project, source_turn_id='human-1',
+                answers_question_id='hg_never_asked')
+    with pytest.raises(ValueError, match='not an owner question'):
+        r.route(project_path=r.project, source_turn_id='human-1',
+                answers_question_id='hg_other_project')
+    assert not r.calls
+    # A free-text note naming no recorded question still forwards the owner's
+    # words, with the generic source provenance and no invented question.
+    r.route(project_path=r.project, source_turn_id='human-1',
+            note='Answers question hg_never_asked')
+    [call] = r.calls
+    assert 'questionId' not in call['message']['origin']['forwardedFrom']
+    assert 'forwarded from Global Router conversation router' in call['message']['content']
+
+
+def test_a_standing_instruction_has_no_answered_question(r):
+    with pytest.raises(ValueError, match='standing instruction has none'):
+        r.route(project_path=r.project, instruction_id='ri-1', event_id='dx:1',
+                answers_question_id=QUESTION_ID)
+    assert not r.calls
 
 
 @pytest.mark.parametrize('case', ['other-turn', 'synthetic-request'])
@@ -245,7 +325,8 @@ def test_ordinary_turn_command_steers_a_busy_target_and_starts_an_idle_one(r, mo
     assert (conversation, owner) == ('coordinator-project', OWNER)
     assert payload['injectMode'] == 'steer' and payload['inputActor'] == 'human'
     assert payload['commandId'] == forward_command_id('router', {'turnId': 'human-1'}, r.project)
-    assert payload['inputTurn']['content'] == TEXT and '_initiator' not in payload['inputTurn']
+    assert payload['inputTurn']['originalContent'] == TEXT
+    assert payload['inputTurn']['content'].startswith(TEXT) and '_initiator' not in payload['inputTurn']
     assert payload['inputTurn']['origin']['forwardedFrom'] == {'conversationId': 'router',
                                                               'turnId': 'human-1'}
     assert result['disposition'] == expected

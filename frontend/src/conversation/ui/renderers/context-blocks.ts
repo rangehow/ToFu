@@ -21,6 +21,48 @@ export function renderOriginBlock(
   node.className = 'conversation-block conversation-block--origin';
   node.replaceChildren();
   node.hidden = false;
+  const forwarded = origin.forwardedFrom;
+  if (forwarded) {
+    /* A Global Router forward is the owner's own words delivered by another
+     * conversation. Without this attribution it is indistinguishable from a
+     * new instruction, so it always names its source and, for an answer, the
+     * question it answers (2026-11-26). */
+    const banner = document.createElement('div');
+    banner.className = 'forwarded-msg-banner';
+    const head = document.createElement('div');
+    head.className = 'forwarded-msg-head';
+    const label = document.createElement('span');
+    label.className = 'forwarded-msg-label';
+    label.textContent = textFor(ports, 'origin.forwardedLabel', 'Forwarded from the Global Router');
+    head.appendChild(label);
+    if (forwarded.questionId) {
+      const answer = document.createElement('span');
+      answer.className = 'forwarded-msg-answer';
+      answer.textContent = textFor(
+        ports, 'origin.forwardedAnswer', 'answer to question {id}', { id: forwarded.questionId },
+      );
+      head.append(' · ', answer);
+    }
+    if (forwarded.conversationId) {
+      const source = document.createElement('button');
+      source.type = 'button';
+      source.className = 'peer-msg-from conversation-origin-link';
+      source.dataset.conversationAction = 'open-conversation';
+      source.dataset.operation = forwarded.conversationId;
+      source.title = textFor(ports, 'origin.forwardedOpen', 'Open the Global Router');
+      source.textContent = `conv ${forwarded.conversationId.slice(0, 8)}`;
+      head.append(' ', source);
+    }
+    banner.appendChild(head);
+    if (forwarded.question) {
+      const question = document.createElement('div');
+      question.className = 'forwarded-msg-question';
+      question.textContent = `\u201c${forwarded.question}\u201d`;
+      banner.appendChild(question);
+    }
+    node.appendChild(banner);
+    return;
+  }
   if (origin.initiator === 'peer' || origin.initiator === 'operator') {
     const banner = document.createElement('div');
     banner.className = `peer-msg-banner${

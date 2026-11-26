@@ -64,7 +64,7 @@ COORDINATOR_TOOLS = [
           'Any lead (the Global Router, or a Project Coordinator under the owner\'s full grant): when your current '
           'request has no owner message of its own (a standing instruction, a nonhuman notice, a wake), or the '
           'session belongs to another project you were asked to help, pass owner_delegation for continue, '
-          'checkpoint_resume, stop, hold or resume to use the grant ("Act for me"). The delegation never '
+          'checkpoint_resume, stop, hold or resume under the owner\'s standing delegation to every lead. The delegation never '
           'allows regenerate. Delegated control is '
           'recorded in the '
           'owner\'s audit log, and a session of another project tells that project\'s lead (target_lead_notified). '
@@ -309,7 +309,7 @@ ROUTER_TOOL_SCHEMAS = []
 # Every lead restarts under the owner's full delegation (docs/ROUTER.md R9, owner
 # decision 2026-11-18); the gate refuses without the grant.
 COORDINATOR_TOOLS.append(_tool('restart_server', (
-    'Restart the Tofu server under the delegation the owner granted in Tofu ("Act for me"), which reaches '
+    'Restart the Tofu server under the owner\'s standing delegation to every lead, which reaches '
     'every lead. Give the reason and the one owner trigger that asks for it (each trigger field says when it '
     'applies); with no owner message, under_delegation fits a restart you judge necessary, such as merged '
     'fixes that are live only after a restart. '
@@ -317,8 +317,9 @@ COORDINATOR_TOOLS.append(_tool('restart_server', (
     'server stops only if that succeeds. It waits for a protected step (a git_land landing or an export) and '
     'refuses while other conversations run unless the restart should interrupt them '
     '(interrupt_running_conversations=true; they resume from their checkpoint by themselves afterwards). '
-    'Without the grant it refuses and nothing is pending: tell the owner to turn on "Act for me" in the main '
-    'coordinator\'s header or to restart in Settings. One restart runs at a time across every lead: while '
+    'Without it (the owner explicitly revoked the standing delegation) it refuses and nothing is pending: '
+    'tell the owner their delegation is revoked; only the owner can restore it. One restart runs at a time '
+    'across every lead: while '
     'another lead\'s restart holds it you are refused with that lead\'s identity (restart_in_progress), and '
     'every other lead receives a project-message report when a restart starts and when it ends. It is refused '
     'inside a restart blackout window the owner declared (restart_blackout), and before anything runs unless '
@@ -404,7 +405,7 @@ for _name, _definition, _description in (
      'needs_owner_action), and connector_owned; a kicked 大象 account reconnects only on the owner\'s own '
      'message. Human-only actions (secrets, login approval, QR pairing) return '
      'needs_owner_action with the Settings remedy; destructive or external actions are refused, never inferred. '
-     'Every change is in the owner\'s audit log; revoking "Act for me" stops it.'),
+     'Every change is in the owner\'s audit log; an explicit owner revocation of the standing delegation stops it.'),
     ('broadcast_project_message', 'broadcastProjectMessage',
      'Send one fix, workaround or instruction to every Project Router and every running Worker at once '
      '(targets ["all"]) or to the projects you name, instead of relaying it lead by lead. Each recipient '
@@ -417,7 +418,7 @@ for _name, _definition, _description in (
      'the project defaults (update_defaults) and configure the Project Router (configure_router). Every create '
      'or register binds exactly one Project Router through the same backend operation the UI uses, so a project '
      'never needs a second one. Writes act under the owner\'s delegation: give reason and one owner trigger, '
-     'they require the owner\'s "Act for me" grant, and each '
+     'they act under the owner\'s standing delegation, and each '
      'one is recorded in the owner\'s audit log. list and get need no grant. create writes only the new folder; '
      'register changes nothing in the existing one. update_defaults writes the project settings dialog\'s fields '
      '(name, color, projectPaths, readOnlyPaths, collapsed, order) and ensures the primary root\'s Router. '

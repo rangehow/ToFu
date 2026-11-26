@@ -361,6 +361,19 @@ def test_a_delegated_session_model_change_takes_the_same_r9_path_and_stays_audit
         validate(record, 'ownerDelegatedAction')
 
 
+def test_the_owner_can_restore_a_revoked_delegation_and_the_restore_is_audited(d, approvals):
+    """A stored revocation is not a permanent off: the owner's restore returns the
+    standing full grant and records who restored it (docs/ROUTER.md R9)."""
+    d.revoke()
+    assert gate.delegation(OWNER)['state'] == 'revoked'
+    restored = d.grant()
+    assert (restored['state'], restored['coverage'], restored['revision']) == ('granted', 'full', 2)
+    assert restored['grantedBy']['kind'] == 'human-ui'
+    assert gate.check_delegation(OWNER, REQUESTER, 'restart')['state'] == 'granted'
+    record = _approval_document(approvals)['delegations'][str(OWNER)]
+    assert record['state'] == 'granted' and record['revokedAt'] is None
+
+
 def test_revocation_takes_effect_immediately_even_during_preparation(d):
     d.grant()
     d.restart()
@@ -401,6 +414,16 @@ def test_open_mode_grants_are_recorded_as_advisory_and_owner_scoped(approvals):
 
 
 REQUESTER = {**ROUTER, 'turnId': None, 'attemptId': None}
+
+
+def test_with_no_stored_record_the_delegation_is_the_standing_full_grant(approvals):
+    """Owner decisions 2026-11-25 and 2026-11-26: no grant record means the full
+    grant, never an off state; only an explicit stored revocation stops it."""
+    assert not (approvals / 'lifecycle_approvals.json').exists()
+    grant = gate.delegation(OWNER)
+    assert (grant['state'], grant['coverage'], grant['scopes']) == (
+        'granted', 'full', list(gate.DELEGATION_SCOPES))
+    assert gate.check_delegation(OWNER, REQUESTER, 'restart')['state'] == 'granted'
 
 
 def _store_grant(approvals, **fields):

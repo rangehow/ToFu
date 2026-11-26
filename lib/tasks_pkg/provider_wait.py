@@ -24,6 +24,12 @@ Cost: one dict per waiting task, one blocked waiter thread (already assigned to
 the task) and no model call, token, timer or polling loop. A phase frame is
 emitted only when the hold could outlive the reaper's own silence threshold,
 reusing that existing contract rather than adding a knob.
+
+Every dispatch wait slice also beats the current task's ordinary liveness clock
+(:func:`note_dispatch_wait`); the marker adds the provider's own deadline on
+top. :func:`provider_wait_publisher` and :func:`current_provider_wait_scope`
+let the LLM dispatch layer bind a wait to the invocation it runs inside,
+without a per-call task argument.
 """
 from __future__ import annotations
 
@@ -42,6 +48,14 @@ QUOTA_WAIT_ACTION_DETAIL_KEY = 'stream.phase.waitingQuotaResetAction'
 
 def _bounded(value, limit: int = 200) -> str:
     return str(value or '')[:limit]
+
+
+_TERMINAL_STATUSES = frozenset({'done', 'error', 'aborted', 'interrupted'})
+
+
+def _publishable(task) -> bool:
+    return (isinstance(task, dict)
+            and str(task.get('status') or '') not in _TERMINAL_STATUSES)
 
 
 def format_reset_clock(until: float, *, now: float | None = None) -> str:
@@ -113,6 +127,15 @@ def _should_announce(seconds: float) -> bool:
     return max_silent > 0 and seconds >= max_silent
 
 
+def wait_will_announce(seconds) -> bool:
+    """Whether a hold of ``seconds`` will publish its own phase frame."""
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(seconds) and seconds > 0 and _should_announce(seconds)
+
+
 @contextmanager
 def provider_wait(task, seconds, *, reason: str = '', model: str = '',
                   provider: str = '', action: str = '',
@@ -125,7 +148,7 @@ def provider_wait(task, seconds, *, reason: str = '', model: str = '',
     silence judgement applies again. Yields the marker (or ``None`` when the
     wait is not a positive finite duration).
     """
-    if not isinstance(task, dict):
+    if not _publishable(task):
         yield None
         return
     try:
@@ -156,6 +179,49 @@ def provider_wait(task, seconds, *, reason: str = '', model: str = '',
     finally:
         if task.get(PROVIDER_WAIT_KEY) is marker:
             task.pop(PROVIDER_WAIT_KEY, None)
+        task['_dispatch_heartbeat'] = time.time()
+
+
+def provider_wait_publisher(task: dict):
+    """Return a dispatch-shaped publisher bound to ``task``.
+
+    The signature matches ``_provider_wait_scope`` in ``llm_dispatch``; the
+    result is a context-manager factory, not a running wait.
+    """
+    def _publish(seconds, *, reason='', cause=None, announce=True):
+        cause = cause if isinstance(cause, dict) else {}
+        return provider_wait(
+            task, seconds,
+            reason=cause.get('reason') or reason,
+            model=cause.get('model') or '',
+            provider=cause.get('provider') or '',
+            action=cause.get('action') or '',
+            action_hint=cause.get('action_hint') or '',
+            announce=announce,
+        )
+
+    return _publish
+
+
+def current_provider_wait_scope():
+    """Publisher for the invocation this thread/context is executing, or None."""
+    from lib.tasks_pkg.task_scope import current_task
+    task = current_task()
+    if not _publishable(task):
+        return None
+    return provider_wait_publisher(task)
+
+
+def note_dispatch_wait() -> None:
+    """Beat the current task's dispatch clock for one live dispatch wait slice.
+
+    Called by the dispatcher's own wait loops while they are running. A loop
+    that wedges stops beating, so this never grants immunity to a dead worker;
+    a provider-named hold additionally publishes the marker with its deadline.
+    """
+    from lib.tasks_pkg.task_scope import current_task
+    task = current_task()
+    if _publishable(task):
         task['_dispatch_heartbeat'] = time.time()
 
 
@@ -200,6 +266,8 @@ def provider_wait_snapshot(task, now: float | None = None) -> dict | None:
 
 __all__ = [
     'PROVIDER_WAIT_KEY', 'QUOTA_WAIT_ACTION_DETAIL_KEY', 'QUOTA_WAIT_DETAIL_KEY',
-    'format_reset_clock', 'live_provider_wait', 'provider_wait',
-    'provider_wait_detail', 'provider_wait_snapshot', 'wait_phase_fields',
+    'current_provider_wait_scope', 'format_reset_clock', 'live_provider_wait',
+    'note_dispatch_wait', 'provider_wait', 'provider_wait_detail',
+    'provider_wait_publisher', 'provider_wait_snapshot', 'wait_phase_fields',
+    'wait_will_announce',
 ]

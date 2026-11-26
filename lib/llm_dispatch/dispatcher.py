@@ -1972,6 +1972,58 @@ class LLMDispatcher:
                 return cause
         return next(iter(causes), '') if causes else ''
 
+    def provider_hold(self, capability: str = 'text', *, exclude_models=None,
+                      exclude_keys=None, exclude_pairs=None,
+                      prefer_model=None) -> dict | None:
+        """Earliest provider-named reset among capable cooling slots.
+
+        Read-only: returns the slot whose cooldown end is the hold the provider
+        itself named (``provider_retry_at == cooldown_until``), using the same
+        capability/selection/exclusion filters as the picker. A request that
+        never received the 429 but waits behind another request's parked slot
+        gets the same waitable state; a short local steering cooldown returns
+        ``None`` so only provider evidence explains a long silence.
+        """
+        self.initialize()
+        ex_models = exclude_models or set()
+        ex_keys = exclude_keys or set()
+        ex_pairs = exclude_pairs or set()
+        matcher = self._prefer_matcher(prefer_model) if prefer_model else None
+        from lib.llm_dispatch.provider_pin import get_pinned_provider
+        pinned_provider = get_pinned_provider()
+        now = time.time()
+        best = None
+        with self._lock:
+            for slot in self._selection_scope(pinned_provider):
+                if capability not in slot.capabilities:
+                    continue
+                if slot.model in ex_models or slot.key_name in ex_keys:
+                    continue
+                if (slot.key_name, slot.model) in ex_pairs:
+                    continue
+                if matcher is not None and not matcher(slot):
+                    continue
+                if not self._is_chat_compatible(slot):
+                    continue
+                if slot.cooldown_until <= now:
+                    continue
+                if not (slot.provider_retry_at > now
+                        and abs(slot.provider_retry_at - slot.cooldown_until) < 0.001):
+                    continue
+                if best is None or slot.cooldown_until < best.cooldown_until:
+                    best = slot
+        if best is None:
+            return None
+        return {
+            'until': best.cooldown_until,
+            'providerNamed': True,
+            'reason': best.cooldown_reason or 'quota',
+            'model': best.model,
+            'provider': (best.routing_provider_id or best.provider_id),
+            'action': '',
+            'action_hint': '',
+        }
+
     def sticky_cooldown_remaining_s(self, conv_id: str, prefer_model=None,
                                     *, exclude_keys=None, exclude_pairs=None):
         """Seconds until ``conv_id``'s warm sticky key becomes pickable again.

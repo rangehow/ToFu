@@ -349,6 +349,7 @@ class DispatchFailurePolicy:
             _provider_hold_s = 0.0
         self.state.provider_retry_at = (
             time.time() + _provider_hold_s if _provider_hold_s > 0 else 0.0)
+        self.state.provider_wait_announced = False
         self.state.provider_wait_cause = {
             'reason': 'quota' if (_is_quota or _is_subscription) else 'rate_limit',
             'model': str(slot.model or ''),
@@ -470,7 +471,18 @@ class DispatchFailurePolicy:
             self._record_account_health(
                 slot, kind='subscription_quota_exhausted', reason='429',
                 cooldown_seconds=getattr(error, 'retry_after_s', None))
-            self.state.note_account_exclusion(slot, self.dispatcher)
+            # A provider-named reset is a wait, not a dead generation: the slot
+            # is already parked for that exact window and stays capable, so the
+            # dispatch waits and resumes instead of exhausting the request and
+            # relying on a whole-turn retry. Without a reset the account is
+            # durably excluded so rotation cannot cycle back.
+            try:
+                _timed_reset = float(
+                    getattr(error, 'retry_after_s', 0) or 0) > 0
+            except (TypeError, ValueError):
+                _timed_reset = False
+            if not _timed_reset:
+                self.state.note_account_exclusion(slot, self.dispatcher)
             self._retry_notice(
                 slot,
                 attempt=self.state._429_count,

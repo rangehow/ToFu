@@ -178,6 +178,9 @@ class DispatchRetryState:
         # marker; the per-slice HUD tick reads the SAME deadline instead of
         # overwriting it with a generic "waiting" frame.
         self.provider_wait_until = 0.0
+        # One wait-phase frame per continuing hold: cooling-slot slices
+        # republish the marker each pass, but only the first may announce.
+        self.provider_wait_announced = False
 
     def record_queue_wait(self, started_monotonic: float) -> None:
         """Accumulate only explicit dispatcher backpressure waits."""

@@ -295,6 +295,10 @@ def show_role_window(state_fn, actions, log=_noop_log) -> None:
         root = tk.Toplevel(parent)
     else:
         root = tk.Tk()
+    # Windows: the monitor's real DPI, not whatever scale the shared tk
+    # interpreter captured at startup. Must precede apply_theme/fonts and
+    # every px()/image decision below.
+    theme.apply_dpi_scale(root, log)
     _OPEN['root'] = root
     palette = theme.apply_theme(root)
     root.title('Tofu')

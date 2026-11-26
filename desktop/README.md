@@ -73,6 +73,18 @@ resolves an explicit per-platform font stack (the tk default fell through to
 SimSun serif on Chinese-locale Windows) and `detect_lang()` understands
 Windows display-name locales (`Chinese (Simplified)_China` → zh).
 
+**High-DPI (Windows).** The packaged `Tofu.exe` declares `PerMonitorV2` in
+`desktop/windows.manifest` (wired through `tofu.spec`), so Windows renders the
+window at the monitor's device scale instead of bitmap-stretching a DPI-unaware
+process at 125%/150%/200%. Tk 8.6 freezes `tk scaling` when its interpreter
+starts, so `_tk_theme.apply_dpi_scale()` re-anchors it from `GetDpiForWindow`
+before any widget is built; the result is recorded in `desktop.log` as
+`dpi: awareness=per-monitor-v2 monitor_dpi=… tk_dpi=… scale=…`. The launcher
+opens the system browser for the web UI, so the page's CSS pixels/DPR are the
+browser's responsibility (no WebView device-scale setting exists here). Tk 8.6
+has no live `WM_DPICHANGED` relayout: a window dragged between monitors with
+different scaling stays crisp at its launch scale until it is reopened.
+
 The **installer only ships files and launches the app** — it never shells out to
 download components (a PyInstaller `--onedir` bundle has no standalone
 `python.exe`, so the old installer `[Run]` step that called

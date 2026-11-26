@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import resource
@@ -92,15 +93,27 @@ def _pool(bodies: list[str]) -> list[dict]:
     return rows
 
 
+def _percentile(samples: list[float], fraction: float) -> float:
+    """Nearest-rank percentile of an already sorted sample list."""
+    return samples[min(len(samples) - 1, math.ceil(len(samples) * fraction) - 1)]
+
+
 def _timed(function, repeat: int) -> dict:
-    samples = []
+    wall, cpu = [], []
     for _ in range(repeat):
-        start = time.perf_counter()
+        wall_start = time.perf_counter()
+        cpu_start = time.process_time()
         function()
-        samples.append((time.perf_counter() - start) * 1000)
-    samples.sort()
-    return {'median_ms': round(statistics.median(samples), 3),
-            'p90_ms': round(samples[min(len(samples) - 1, int(len(samples) * 0.9))], 3),
+        cpu.append((time.process_time() - cpu_start) * 1000)
+        wall.append((time.perf_counter() - wall_start) * 1000)
+    wall.sort()
+    cpu.sort()
+    return {'median_ms': round(statistics.median(wall), 3),
+            'p90_ms': round(_percentile(wall, 0.90), 3),
+            'p95_ms': round(_percentile(wall, 0.95), 3),
+            'max_ms': round(wall[-1], 3),
+            'cpu_median_ms': round(statistics.median(cpu), 3),
+            'cpu_p95_ms': round(_percentile(cpu, 0.95), 3),
             'samples': repeat}
 
 
@@ -282,14 +295,24 @@ def main() -> int:
     same = all(py[key] == prev[key] == nat[key]
                for key in ('ranked_urls', 'extracted_sha256', 'searched', 'citations'))
     for arm in arms.values():
+        payload = {key: arm[key]
+                   for key in ('ranked_urls', 'extracted_sha256', 'searched', 'citations')}
+        arm['output_sha256'] = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         del arm['citations']
     report = {
         'arms': arms,
-        'identical_outputs': same,
+        'identical_outputs': same and len({arm['output_sha256'] for arm in arms.values()}) == 1,
         'load_avg_1m': [round(load_before, 1), round(os.getloadavg()[0], 1)],
         'speedup_median': {name: round(py['timings'][name]['median_ms']
                                        / nat['timings'][name]['median_ms'], 2)
                            for name in py['timings']},
+        'speedup_p95': {name: round(py['timings'][name]['p95_ms']
+                                    / nat['timings'][name]['p95_ms'], 2)
+                        for name in py['timings']},
+        'speedup_cpu_median': {name: round(py['timings'][name]['cpu_median_ms']
+                                           / nat['timings'][name]['cpu_median_ms'], 2)
+                               for name in py['timings']},
         'speedup_vs_previous_native': {name: round(prev['timings'][name]['median_ms']
                                                    / nat['timings'][name]['median_ms'], 2)
                                        for name in py['timings']},

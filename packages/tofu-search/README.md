@@ -564,8 +564,12 @@ derives from the BeautifulSoup tree after trafilatura's article pass (the
 `html.parser` tree, visibility boundary, main region, fallback text,
 table/code/button supplements, ranked page links, rendering signals and the
 budget). When the extension is installed those names are the native
-functions; otherwise the Python implementations run. Both produce identical
-results: each module keeps its Python body in `PYTHON_KERNELS`, and
+functions; otherwise the Python implementations run. The extension reproduces
+CPython 3.12.13+ `html.parser`/`urllib.parse` behaviour, so
+`tofu_search._native_kernels` admits it only on CPython 3.12.13-3.12.x; on any
+other interpreter the Python implementation runs even if the abi3 wheel is
+installed. On the admitted interpreter both produce identical results: each
+module keeps its Python body in `PYTHON_KERNELS`, and
 `tests/test_native_parity.py` and `tests/test_native_layers_parity.py`
 compare them bit for bit, including CPython's own Unicode, `re` and HTML
 entity tables (exported into the crate by `rust/scripts/gen_unicode_tables.py`
@@ -580,9 +584,11 @@ dependencies, extras, `tofu-search-mcp`) plus the extension, built locally:
 
 ```bash
 uv tool install maturin
-python rust/scripts/build_wheel.py --out dist   # abi3 wheel, CPython >= 3.10
+python rust/scripts/build_wheel.py --out dist   # abi3 wheel, installs on CPython >= 3.10
 ```
 
+The native path is selected only on CPython 3.12.13-3.12.x, where the parser
+behaviour matches; the pure Python path remains the fallback everywhere else.
 The pure wheel (`uv build`, setuptools) is unchanged. Network, browser,
 trafilatura, PDF, engines, MCP and orchestration code remains Python.
 

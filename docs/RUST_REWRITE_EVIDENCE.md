@@ -12,7 +12,10 @@ leaf owners, the MCP client and the channel stdio host, have complete
 parity-tested ports, also not yet wired in
 ([Phase 5 progress](#phase-5-progress-leaf-owners)). The independent Phase 5
 leaf [tofu-search](#phase-5-leaf-tofu-search) has its first two steps in
-(native text kernels; URL, authority, citation and HTML-extraction layers).
+(native text kernels; URL, authority, citation and HTML-extraction layers); on
+2026-11-26 its extension was built and executed in-process on the serving
+interpreter for the first time (see
+[In-process execution](#in-process-execution-and-the-interpreter-contract)).
 Phase 1, the rest of Phase 3, Phases 4–5 beyond those leaf owners and the rest
 of Phase 7 are not delivered here. Phase 6 has all node commands ported, but distribution
 still ships the Python node. The one other Rust round that exists is the
@@ -3042,11 +3045,57 @@ produced it (trafilatura 2.3.1, beautifulsoup4 4.15.0, lxml 6.1.3).
   - **Checkout without the extension**: 1,666 cases, 1,636 passed and 30
     skipped (22 of them native parity), 0 failed. The corpus golden test
     passes on the Python path.
+- 2026-11-26 adds 8 native parity cases (one URL bracket case, seven malformed
+  recovery cases) and 2 packaging cases (interpreter gate, recorder oracle).
+  The focused native suites are 37 cases and pass under 3.12.16. The standard
+  3.12.2 dev bridge ignores the extension by the gate; its full suite keeps
+  the repository's pre-existing `test_ssrf_allowlist` (8) and
+  `test_travel_flyai` signature (1) failures, which reproduce on the untouched
+  shared checkout, plus one DNS-dependent blocklist case that fails when
+  `www.dropbox.com` resolves to a blocked IPv6 address in this worktree.
 - `cargo test` has 28 unit tests. `cargo clippy --all-targets
   [--all-features] -- -D warnings`, `cargo fmt --check`,
   `gen_py_tables.py --check`, `scripts/check_static_gates.py` and
   `tests/meta/test_hardware_never_limits_work.py` pass. The new kernels start
   no threads and size nothing by CPU count.
+
+### In-process execution and the interpreter contract
+
+On 2026-11-26 the extension was built from `packages/tofu-search/rust` with
+the local `cargo` and loaded by a fresh process that imports
+`lib.search.search_bridge` under the serving interpreter, CPython 3.12.16.
+`tofu_search._native` resolved to the built `_native.abi3.so`, and
+`lexical.tokenize`, `passages.select_relevant_passages`,
+`dedup._group_indices` and `rerank._bm25_scores` were the extension's
+functions (identity checks, not just import success). The pure wheel remains
+the default install; `_native_kernels.py` is the only selector, and it admits
+the extension only on CPython 3.12.13-3.12.x.
+
+`rust/scripts/build_wheel.py` with maturin 1.16.0 under 3.12.16 produced
+`tofu_search-0.12.28-cp310-abi3-manylinux_2_34_x86_64.whl` (905,934 bytes).
+Unzipped outside the checkout, `tofu_search` imported from that wheel selected
+`_native.abi3.so` and returned native tokenization. The live serving
+environment's installed copy
+(`.tofu-envs/uv.YJliUc/lib/python3.12/site-packages/tofu_search`) still has no
+`_native`; activating it is an install of this wheel into that environment and
+a restart, not a source change. The live server was not restarted and still
+maps no Rust library; the fresh-process proof above used the worktree package.
+
+The interpreter range is a correctness boundary, not a tuning choice. The
+port reproduces CPython 3.12.13+'s patched `html.parser`/`urllib.parse`.
+3.12.0-3.12.12 parse malformed documents differently: the captured 163.com page
+whose unterminated IE conditional comment closes the document yields 12,155
+characters on 3.12.2 and no text on 3.12.13/3.12.16. A 3.12.2 bridge therefore
+must not run the native parity suites, and `_native_kernels` falls back to
+Python there even if the abi3 wheel is installed. The serving interpreter is
+3.12.16; the golden interpreter 3.12.13 produces the same 128 corpus cases.
+
+The corpus recorder (`rust/scripts/record_html_corpus_golden.py`) now binds
+`PYTHON_KERNELS['_assemble_document']` before recording. Previously it used
+the selected implementation, so a native defect could be frozen into the
+golden that is supposed to catch it. Re-recording under 3.12.16 reproduces the
+committed golden in all 128 cases; under 3.12.2 it correctly records the
+12,155-character 163.com output instead.
 
 ### Benchmark of the second step
 
@@ -3084,6 +3133,46 @@ Limits of these numbers:
 - Peak RSS was 213 MiB (Python), 217 MiB (previous) and 221 MiB (native). The
   arena tree adds a few MiB during a page.
 - Network time, which dominates a real search, is not included.
+
+### Benchmark 2026-11-26 (in-process, serving interpreter)
+
+The rerun used the serving interpreter (CPython 3.12.16), the built
+`_native.abi3.so`, 15 samples (5 for the extraction workloads) and
+`nice -n 19`; host load moved from 22.4 to 5.8 during the run. The three arms
+produced the same serialized output digest
+(`b94ea3d883d55adc…`: ranked URLs, extraction digest, search labels and
+citations), so `identical_outputs` is true. Raw results are in
+`/tmp/tofu_search_native_bench_31216.json` in the task workspace; the command
+is:
+
+```sh
+PYTHONPATH=<site-packages>:packages/tofu-search:. python3.12 \
+  packages/tofu-search/rust/scripts/bench_native.py --repeat 15 --json OUT
+```
+
+| Workload | Python p50 / p95 / CPU p50 ms | Native p50 / p95 / CPU p50 ms | p50 speedup |
+|---|---:|---:|---:|
+| `canonical_url_key`, corpus links | 51.3 / 54.0 / 51.3 | 15.5 / 18.3 / 15.5 | 3.3× |
+| `classify_authority`, corpus links | 201 / 246 / 201 | 26.6 / 26.7 / 26.6 | 7.6× |
+| `parse_bibtex`, 200 entries | 11.4 / 11.8 / 11.4 | 1.67 / 1.78 / 1.67 | 6.8× |
+| `parse_references`, 200 | 5.14 / 5.38 / 5.13 | 1.27 / 1.38 / 1.27 | 4.0× |
+| `extract_citations_from_text`, 20 docs | 67.6 / 67.8 / 67.6 | 4.39 / 5.15 / 4.38 | 15.4× |
+| HTML assembly, 64 pages | 3,757 / 3,859 / 3,757 | 230 / 231 / 230 | 16.3× |
+| `extract_html_text`, 64 pages | 7,538 / 7,688 / 7,537 | 4,026 / 4,040 / 4,025 | 1.87× |
+| post-fetch with extraction, 6 searches | 12,771 / 12,808 / 12,770 | 6,495 / 6,499 / 6,495 | 1.97× |
+| 8 threads × 8 pages, wall | 10,009 / 10,434 / 10,391 | 4,938 / 5,367 / 5,207 | 2.03× |
+| `tokenize`, 20 bodies | 174 / 221 / 174 | 46.8 / 68.9 / 46.8 | 3.7× |
+| `select_relevant_passages`, 20 × 8k | 276 / 277 / 276 | 50.5 / 52.0 / 50.5 | 5.5× |
+| `group_by_content`, 20 rows | 0.98 / 1.03 / 0.98 | 0.43 / 1.07 / 0.43 | 2.3× |
+| `dedup_by_full_content`, 20 bodies | 130 / 134 / 130 | 25.6 / 26.4 / 25.6 | 5.1× |
+| `rerank_by_bm25`, 20 bodies | 293 / 296 / 293 | 58.4 / 64.6 / 58.4 | 5.0× |
+| post-fetch stage, 6 queries | 3,019 / 3,024 / 3,019 | 716 / 721 / 716 | 4.2× |
+| 8 concurrent `rerank_by_bm25`, wall | 5,280 / 5,319 / 5,416 | 131 / 166 / 706 | 40× wall |
+
+Peak RSS was 204 MiB (Python), 211 MiB (previous) and 219 MiB (native). The
+concurrent row shows the GIL release; its native CPU total is higher because
+eight threads run at once. Whole-page extraction remains dominated by
+trafilatura, which stays Python and serialized by `_TRAFILATURA_LOCK`.
 
 ### Remaining for this leaf
 

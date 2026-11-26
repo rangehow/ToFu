@@ -194,10 +194,24 @@ class ContentFilterError(Exception):
     pass
 
 
-class ModelRefusalError(ContentFilterError):
-    """The model itself declined: an HTTP 200 stream finished ``content_filter``.
+class ProviderInputPolicyError(ContentFilterError):
+    """A provider explicitly flagged its assembled input as potentially disallowed.
 
-    Anthropic's ``stop_reason: "refusal"`` is projected to that finish reason,
+    This is not a model-generated refusal or an availability failure. Preserve
+    the selected model and normalized status without inferring which input or
+    component of the request triggered the provider's verdict.
+    """
+
+    def __init__(self, message: str, *, model: str, status_code: int = 400):
+        super().__init__(message)
+        self.model = str(model or '')
+        self.status_code = status_code
+
+
+class ModelRefusalError(ContentFilterError):
+    """The model itself declined, as a verified finish or provider error.
+
+    Anthropic's ``stop_reason: "refusal"`` is projected to ``content_filter``,
     with ``stop_details`` in ``refusal``. Unlike the HTTP 450 gateway block,
     another model may answer the same request, so the task layer retries it
     once on the configured fallback model. ``refusal`` keeps only the bounded
@@ -541,13 +555,13 @@ class ModelRouteMissingError(BadRequestError):
     for that 404 verdict and 0 for the 400 verdict, so an escaped 404 still
     renders as ``not_found`` while the 400 envelope keeps carrying no status.
 
-    A ``BadRequestError`` subclass so the payload-rejection bookkeeping
-    (first-400-wins, turn-level fallback, any ``except BadRequestError``)
-    still applies, but the dispatch layer catches it FIRST and excludes the
-    whole MODEL for the rest of the dispatch: every remaining key would
-    reject identically, so pair-exclusion would just burn attempts and let
-    this verdict mask the actionable one. Not slot health — the catalog sync
-    owns the durable removal of unserved models.
+    A ``BadRequestError`` subclass for existing error-envelope and dispatch
+    bookkeeping compatibility. The dispatch layer catches it first and
+    excludes the rejected model for the rest of that dispatch; the turn-level
+    fallback policy treats this explicit route verdict as model availability,
+    not as a malformed conversation payload. It still respects fallback opt-out
+    and request-continuity checks. Not slot health — the catalog sync owns
+    durable removal of unserved models.
     """
     def __init__(self, message, model='', *, status_code=0):
         super().__init__(message)
@@ -663,7 +677,7 @@ class EndpointUnreachableError(Exception):
 # 2026-08-31 mtgrjqtuhzi4i9 — nano's route-missing 400 masked kimi-k3's
 # invalid-tool-schema 400). provider_probe shares this one authority.
 ROUTE_MISSING_MARKERS = (
-    'model_not_found', 'does not exist', 'no such model',
+    'model_not_found', 'no such model',
     'unsupported model', 'unsupported_model', 'model not supported',
     'invalid model name',
     '不支持的模型类型',
@@ -942,8 +956,17 @@ PROVIDER_RESPONSE_ERRORS = (
 )
 
 
+def _is_provider_input_policy_error(error) -> bool:
+    """Recognize the explicit structured policy verdict, not ``invalid_prompt`` alone."""
+    if not isinstance(error, dict) or error.get('code') != 'invalid_prompt':
+        return False
+    message = error.get('message')
+    return (isinstance(message, str)
+            and 'flagged as potentially violating our usage policy' in message.lower())
+
+
 def provider_error_http_status(error) -> int | None:
-    """Read explicit status before a provider's code/type, without text guesses."""
+    """Prefer explicit status, then known code/type or a specific structured verdict."""
     if not isinstance(error, dict):
         return None
     for field in ('http_code', 'status_code', 'status', 'code'):
@@ -960,7 +983,7 @@ def provider_error_http_status(error) -> int | None:
         value = error.get(field)
         if isinstance(value, str) and value in _PROVIDER_ERROR_STATUS:
             return _PROVIDER_ERROR_STATUS[value]
-    if invalid_encrypted_content_error_object(error):
+    if invalid_encrypted_content_error_object(error) or _is_provider_input_policy_error(error):
         return 400
     return None
 
@@ -1625,7 +1648,17 @@ def _is_route_missing_error(err_msg: str) -> bool:
     if not err_msg:
         return False
     lower = str(err_msg).lower()
-    return any(marker in lower for marker in ROUTE_MISSING_MARKERS)
+    if any(marker in lower for marker in ROUTE_MISSING_MARKERS):
+        return True
+    # The unqualified phrase "does not exist" also describes conversations,
+    # files and tool calls. Only a model-specific subject proves this route
+    # is missing; inspect the normalized provider message, not escaped JSON.
+    _, message = _provider_error_projection(err_msg)
+    text = (message or lower).lower()
+    return bool(re.search(
+        r'''\bmodel(?:\s+(?:`[^`]+`|'[^']+'|"[^"]+"|\S+))?\s+does not exist\b''',
+        text,
+    ))
 
 
 # 5xx route-unavailability evidence is deliberately narrower than the HTTP 400
@@ -1878,6 +1911,11 @@ def _classify_http_error(status_code: int, err_msg: str, model: str,
                        'treating as prompt-too-long: %s', log_prefix, err_msg[:_ERR_BODY_LIMIT])
         raise PromptTooLongError(display_msg)
     if status_code == 400:
+        error_object, _ = _provider_error_projection(err_msg)
+        if _is_provider_input_policy_error(error_object):
+            logger.warning('%s Provider flagged the assembled input under its usage policy '
+                           '(normalized status 400)', log_prefix)
+            raise ProviderInputPolicyError(display_msg, model=model, status_code=400)
         if _is_quota_exhausted(err_msg):
             # A dead balance is credential-scoped, not a request-shape
             # rejection, regardless of the gateway's status code. Keep the

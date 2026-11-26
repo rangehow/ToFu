@@ -596,8 +596,11 @@ class DispatchFailurePolicy:
         raise error
 
     def _content_filter(self, error, slot, tag):
+        # Transport reports the wire alias; only dispatch knows the selected
+        # logical identity needed to attribute a non-strict pool rejection.
+        error.logical_model = str(getattr(slot, 'logical_model', '') or slot.model or '')
         slot.release()
-        logger.warning('%s Content filter (HTTP 450) — not retrying', tag, exc_info=True)
+        logger.warning('%s Provider content rejection — not retrying', tag, exc_info=True)
         raise error
 
     def _prompt_too_long(self, error, slot, tag):

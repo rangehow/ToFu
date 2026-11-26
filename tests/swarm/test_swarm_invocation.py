@@ -184,6 +184,54 @@ def test_provider_terminal_outcomes_never_fabricate_success(runtime, monkeypatch
         assert not result.error_message
 
 
+@pytest.mark.parametrize('error_kind', ['permission', 'route-missing-400', 'route-missing-404'])
+def test_model_availability_fallback_continues_after_completed_tool_without_reexecution(runtime, monkeypatch, error_kind):
+    from lib.llm import PermissionError_
+    from lib.llm.llm_errors import ModelRouteMissingError
+    from lib.tasks_pkg.llm_fallback import _retry
+    monkeypatch.setattr(_retry, '_get_fallback_model', lambda task: 'fixture-fallback')
+    error = (PermissionError_('primary unavailable') if error_kind == 'permission'
+             else ModelRouteMissingError('no route for model', 'fixture-primary',
+                                         status_code=404 if error_kind.endswith('404') else 0))
+    scripted_provider(monkeypatch, runtime, [
+        reply('Partial findings', [tool_call()]), error,
+        reply('Fallback finished the work.'),
+    ])
+    result = agent_for(runtime).run()
+    assert result.status == 'completed', result.error_message
+    assert 'Fallback finished' in result.final_answer
+    assert len(runtime.tool_calls) == 1
+    assert len(runtime.calls) == 3
+    assert runtime.calls[-1]['model'] == 'fixture-fallback'
+    assert any(message.get('role') == 'tool' and TOOL_RESULT in message.get('content', '')
+               for message in runtime.calls[-1]['messages'])
+
+
+@pytest.mark.parametrize('rejection_kind', ['input', 'gateway'])
+def test_provider_input_policy_rejection_preserves_worker_evidence_and_reason(runtime, monkeypatch, rejection_kind):
+    from lib.llm.llm_errors import ContentFilterError, _classify_http_error
+    from lib.tasks_pkg.llm_fallback import _retry
+    monkeypatch.setattr(_retry, '_get_fallback_model', lambda task: 'fixture-fallback')
+    raw = ('{"error":{"code":"invalid_prompt","type":"invalid_request_error",'
+           '"message":"your prompt was flagged as potentially violating our usage policy"}}')
+    try:
+        _classify_http_error(400, raw, 'fixture-model', '[test]')
+    except Exception as error:
+        rejection = error
+    else:
+        raise AssertionError('provider rejection was not classified')
+    if rejection_kind == 'gateway':
+        rejection = ContentFilterError('provider gateway blocked by policy')
+    scripted_provider(monkeypatch, runtime, [reply('Partial findings', [tool_call()]), rejection])
+    result = agent_for(runtime).run()
+    assert result.status == 'failed'
+    assert 'Partial findings' in result.final_answer
+    assert ('potentially violating' if rejection_kind == 'input' else 'blocked by policy') in result.error_message
+    assert len(runtime.tool_calls) == 1
+    assert len(runtime.calls) == 2
+    assert result.total_tokens >= 23
+
+
 def test_later_provider_failure_preserves_previous_evidence(runtime, monkeypatch):
     scripted_provider(monkeypatch, runtime, [reply('Partial findings', [tool_call()]),
         RuntimeError('HTTP 400: schema rejected')] * 1)

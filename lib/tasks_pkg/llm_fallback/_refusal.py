@@ -5,10 +5,11 @@ content_filter`` — Claude's ``stop_reason: "refusal"`` (its ``stop_details``
 ride ``usage['_model_refusal']``) or an OpenAI-compatible filter. Anthropic
 documents that a refused response's partial output must be discarded and
 that resending it to the same model usually refuses again, so ``_call``
-retries the round once on the configured fallback model. The HTTP 450 gateway
-block filters the content for every model and never switches models.
+retries the round once on the configured fallback model. An HTTP 450 gateway
+block or an explicit provider input-policy rejection is settled without
+replaying that request on another model.
 
-Both outcomes settle as ``truncated`` with a dedicated cause. The typed
+These outcomes settle as ``truncated`` with a dedicated cause. The typed
 envelope travels in ``task[CONTENT_FILTER_SETTLEMENT_KEY]`` rather than
 ``task['error']``: an error would turn the verdict into ``failed`` and the
 OpenAI-compatible ``200 finish_reason=content_filter`` into a server error.
@@ -25,7 +26,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from lib.error_envelope import make_envelope
-from lib.llm.llm_errors import ModelRefusalError
+from lib.llm.llm_errors import ModelRefusalError, ProviderInputPolicyError
 from lib.log import get_logger, task_log_tag
 from lib.tasks_pkg.message_semantics import is_human_message
 from lib.turn_verdict import (
@@ -72,9 +73,11 @@ def is_model_refusal(stream_result: Any) -> bool:
 
 
 def model_refusal_error(model: str, usage: Any) -> ModelRefusalError:
-    """Type a refused attempt, keeping Claude's bounded ``stop_details``."""
+    """Type a verified refusal after its usage and round have been retired."""
     details = usage.get('_model_refusal') if isinstance(usage, Mapping) else None
-    return ModelRefusalError(model, details if isinstance(details, Mapping) else None)
+    error = ModelRefusalError(model, details if isinstance(details, Mapping) else None)
+    error._round_attempt_retired = True
+    return error
 
 
 def turn_input_is_automatic(messages: Sequence[Any] | None) -> bool:
@@ -123,7 +126,21 @@ def model_refusal_envelope(
 
 
 def gateway_block_envelope(error: BaseException, *, model: str) -> dict[str, Any]:
-    """Typed ``content_filter`` envelope for an HTTP 450 gateway block."""
+    """Typed provider input rejection or HTTP 450 gateway block."""
+    if isinstance(error, ProviderInputPolicyError):
+        return make_envelope(
+            'content_filter',
+            message=('服务商拦截了本次组装的请求\n'
+                     'The provider flagged the assembled request'),
+            detail=str(error), model=model, context='provider-input-policy',
+            source='llm-stream', raw=str(error),
+            hint=('请先查看已保存的工作和请求详情。若认为此判定有误，可联系服务商；'
+                  '与该请求无关的工作仍可根据已保存的证据继续。\n\n'
+                  'Review earlier saved work and the request details. If you believe '
+                  'the verdict is an error, contact the provider; unrelated work '
+                  'can continue using saved evidence.'),
+            extensions={'providerErrorCode': 'invalid_prompt'},
+        )
     return make_envelope(
         'content_filter',
         detail=str(error),
@@ -175,18 +192,11 @@ def _discard_refused_attempt(
         tag=tag,
         response_authoring=False,
     )
-    retire_tool_attempt = getattr(
-        getattr(on_tool_call_ready, '__self__', None),
-        'on_provider_attempt_restart',
-        None,
-    )
-    if callable(retire_tool_attempt):
-        retire_tool_attempt(reason='model refusal')
     # The round-base reset also records the discarded text as FloorRetry
     # residue, which the shrink-convergent checkpoint guard requires.
-    from lib.tasks_pkg.round_retry import reset_round_to_base
+    from lib.tasks_pkg.round_retry import retire_round_attempt
 
-    reset_round_to_base(task, round_num)
+    retire_round_attempt(task, round_num, on_tool_call_ready, reason='model refusal')
 
 
 def _settle_model_refusal(

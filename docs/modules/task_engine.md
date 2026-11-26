@@ -4,6 +4,16 @@
 Live file-change stamps in `commit_round/_derive.py` are best-effort presentation; settlement rebuilds from the authoritative journal. Unexpected registry misses and stamp failures emit WARNING with a short task identifier and bounded state/exception-type metadata, never file entries or exception text. A miss probes state afterward (not an atomic witness); terminal/aborted late callbacks stay DEBUG. Problem: DEBUG-only failures hid missing live cards. Decision: use the existing incident/coalescing pipeline without new per-task log state; warning on every late callback was rejected as routine lifecycle noise. Specs: `tests/tasks_pkg/test_commit_round_derive.py`.
 
 ## Boundary
+A refused Swarm child projects the canonical content-filter settlement's detail
+into its failed `SubAgentResult`, while keeping completed child evidence and
+letting the parent integrate unaffected work. The settlement remains the only
+error authority; neither a new child nor its effects are replayed. **Problem:**
+content-filter evidence lives outside `task.error`, so the parent previously
+received an empty failure reason. **Decision:** project it only for the matching
+truncated verdict; a real task error retains precedence. **Alternative rejected:**
+reading a stale filter stamp for an unrelated terminal error. Coverage:
+`tests/swarm/test_swarm_invocation.py`.
+
 A text-only round may carry `None` tool schemas: discovery treats this as an empty tool set and retracts unavailable private-input directories before prompt admission. Keep the original schema carrier for provider compilation and token evidence; normalizing every consumer would change those contracts to repair discovery. Input is an API-ready message list plus task configuration. Output is a stream of typed task events and cumulative executor state. For conversation work, the task is bound to a durable `(turnId, attemptId, userId)` before execution. Fatal and BaseException exits hand the loop-retained messages back before terminal capture; ordinary terminal errors use the shared terminal stamp before DONE/persistence, preserving tool evidence and measured elapsed time without replay or reconstructing earlier compaction.
 
 Queue-wait metrics are non-authoritative: ordinary observer exceptions are logged without preventing callable execution or Future/accounting settlement. Letting the observer escape was rejected because it strands a running Future; `tests/agent_core/test_agent_worker_executor.py` fault-injects this boundary. Queued cancellation in the demand Agent executor removes the job under the scheduler lock, then invokes Future callbacks outside that lock. Removed Futures complete the executor cancellation handshake so `wait()` and `as_completed()` observe a terminal result without waiting for a worker that will never consume the job. Direct Future cancellation and shutdown retain the same rule; running and quarantined workers keep their existing lifecycle.

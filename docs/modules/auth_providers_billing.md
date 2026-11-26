@@ -445,15 +445,23 @@ The reason vocabulary is the contract's: `not_connected`, `unauthorized` /
 rendered as `0%` and never borrows the local record when the vendor did not
 answer.
 
-Alibaba Model Studio is the measured `account_credential_required` case: the
-console percentage comes from `GET /tokenplan/subscription/stats` (and
-`/seat-detail`) on `modelstudio.cn-beijing.aliyuncs.com`, which answers only to
-an Aliyun AccessKey signature or a console session. A Token Plan key
-(`sk-sp-…`) authenticates inference only — every path under
-`/compatible-mode/v1/` is the chat handler, and `/v1/usage` answers 404. OpenCode
-Go is the readable counterpart (`GET /inference/go/v1/usage` with the plan
-key). The probe log, the per-provider audit and the minimal AccessKey plan are
-in `docs/evidence/subscription-quota-20261125/`.
+Alibaba Model Studio is the measured `account_credential_required` case. The
+personal Token Plan percentage is the console action
+`zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage`, which the official
+`bl usage token-plan` command calls through the
+`bailian-cs.console.aliyun.com` gateway; both the command and the gateway
+require a console access token (or an Aliyun AccessKey exchange). The team
+OpenAPI `GET /tokenplan/subscription/stats` and `/seat-detail` on
+`modelstudio.cn-beijing.aliyuncs.com` require a Date header and an ACS-signed
+AccessKey. A Token Plan key (`sk-sp-…`) authenticates inference only:
+`GET /compatible-mode/v1/models` answers 200 and a chat request answers 429
+with the plan's exhaustion/reset instant, but the console gateway rejects the
+key with `BailianGateway.Login.NotLogined`, the OpenAPI gateway with
+`InvalidAccessKeyId.NotFound`, and every non-chat path on the token-plan host
+is 404 or the chat handler's 400. OpenCode Go is the readable counterpart
+(`GET /inference/go/v1/usage` with the plan key). The probe log, the
+per-provider audit and the minimal account-credential plan are in
+`docs/evidence/subscription-quota-20261125/`.
 
 Verify with `tests/providers/test_plan_quota.py`,
 `tests/providers/test_opencode_go_usage.py`,

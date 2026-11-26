@@ -5,6 +5,7 @@ import {createButton} from '../../ui';
 import {setCodexAccountDetailActive} from './oauth-accounts';
 import {prepareAntigravityDetail} from './antigravity-card';
 import {preparePlanDetail} from './subscription-plans';
+import {subscriptionUsage} from './subscription-usage';
 import {currentSettingsReadSession} from './panel-read-session';
 
 const byId = (id: string) => document.getElementById(id);
@@ -127,6 +128,7 @@ function mount(surface: Surface, signal: AbortSignal): void {
     setCodexAccountDetailActive(false);
     if (selected) selected.hidden = true;
     selected = null;
+    subscriptionUsage.showDetail(null);
     detail.hidden = true;
     overview.hidden = false;
     if (focus && scroller) scroller.scrollTop = overviewScroll;
@@ -145,6 +147,7 @@ function mount(surface: Surface, signal: AbortSignal): void {
     overview.hidden = true;
     detail.hidden = false;
     card.hidden = false;
+    subscriptionUsage.showDetail(card);
     if (card.id === 'oauthDetailCodex') setCodexAccountDetailActive(true);
     if (card.id === 'oauthDetailAntigravity') prepareAntigravityDetail();
     if (card.dataset.planKey) preparePlanDetail(card);
@@ -179,6 +182,7 @@ function mount(surface: Surface, signal: AbortSignal): void {
       if (!selected) showOverview(true);
       else {
         selected.hidden = false;
+        subscriptionUsage.showDetail(selected);
         if (selected.dataset.planKey) preparePlanDetail(selected);
         if (document.activeElement === document.body) {
           selected.querySelector<HTMLElement>('.oauth-provider-name')?.focus({preventScroll: true});

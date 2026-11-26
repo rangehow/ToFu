@@ -304,6 +304,28 @@ Problem: aggregate request failure rate attributed harness/transport faults to c
 
 ### Key-health persistence
 
+#### HTTP owner boundary
+
+Problem: the key-health store and the dispatcher slot pool are process-wide.
+`POST /api/v1/dispatch/key-override` trusted a caller-supplied `provider_id`,
+so any authenticated principal could toggle another owner's credential;
+`GET .../key-stats` labelled every process-wide row with the personal owner's
+namespace; and the quota, endpoint-metrics and model-health routes aggregated
+every owner's slots, exposing their models, base URLs and last-error
+diagnostics. Decision: all four routes derive the owner from
+`request_user_id()` at the HTTP boundary. The key-health read filters its
+snapshot to that owner's `owner:<owner>:` namespace before grouping; an
+override must name a provider inside it and is otherwise refused with 403.
+Slot telemetry filters `get_slots_info()` rows by their explicit
+`owner_user_id` before aggregation. The stores keep their process-wide shape
+and full provider id; a direct in-process caller must pass the slot's
+`key_stats_provider_id()` (`lib/llm_dispatch/slot.py`).
+Alternatives rejected: adding an owner parameter to the JSON store (a second
+authority beside the already owner-prefixed pair key), and accepting a bare
+provider id by prefixing the caller's owner (it would keep an ambiguous write
+path alive after the frontend already sends the full namespace).
+Specs: `tests/api/test_api_v1_key_stats_owner.py`.
+
 `data/config/key_stats.json` holds two classes of data. Health telemetry (success, failure and credential-failure counts, 429 and gateway counts, the 429 streak and the last errors) is reconstructible: the next requests re-observe it. Manual overrides and billing stops are admission decisions: an override is durable user state, and a lost stop costs a live 402 per model to rediscover.
 
 Problem: every successful dispatch called `Slot.record_success` → `record_outcome`, which re-read, rewrote and fsynced the store and re-read the server config for the namespace fold, all while holding the process-wide key-stats `_lock` and the store's sidecar flock. The picker calls `is_key_enabled` under the dispatcher lock, so one success's disk transaction serialized every concurrent pick and success in the process, and another Tofu process holding the flock stalled them too. The dispatch-pick investigation measured about 40–50 ms per success on the deployment FUSE volume and up to about 0.5 s on the first dispatch.
@@ -433,8 +455,13 @@ specified in [`../CODEX_ACCOUNT_USAGE.md`](../runbooks/CODEX_ACCOUNT_USAGE.md).
 The same runbook owns the per-login local usage projection
 (`GET /api/v4/oauth/usage`, `lib/oauth/account_usage.py`): one witnessed scan
 feeds both the Codex account attribution and the subscription-directory
-provider/plan totals with their public-price token equivalents. That route
-never performs a provider network call; vendor meters come from the separate
+provider/plan totals with their public-price token equivalents. The scan
+pipelines cold/changed conversations through the shared bounded history read;
+unchanged conversations reuse their witnessed records. This removes serial
+storage round trips without changing attribution or history coverage. A
+separate usage store or a shorter history window would require new authority
+or change those totals. The route never performs a provider network call;
+vendor meters come from the separate
 `GET /api/v4/oauth/usage/quotas` read, so opening Settings never waits for a
 vendor before showing the local record.
 
@@ -464,9 +491,11 @@ and therefore stays undecidable, and a multi-account subscription is always
 ambiguous. Claude and Kimi expose no billing tier; plan-key meters report usage,
 never the purchased tier. Quota percentages are never used to infer a tier.
 
-The ranking row states the full calculation: monthly price (tier, official
-source, check date) + last-30-day tokens → $/1M tokens. Owner and provider
-sources are labelled with their basis. Verify with
+The collapsed ranking row shows the subscription and account count, unit cost,
+30-day tokens and provider quota. Expanding the row reveals the monthly fee,
+calculation, official source link and check date, plus the existing tier
+controls. The methodology fold carries the definition and exchange rate.
+Owner and provider sources retain their evidence. Verify with
 `tests/oauth/test_subscription_pricing.py`,
 `tests/oauth/test_subscription_tiers.py`, `tests/api/test_oauth_usage_api.py`,
 `frontend/src/features/settings/subscription-usage.test.ts`, and

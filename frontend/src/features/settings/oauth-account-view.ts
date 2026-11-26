@@ -1,5 +1,5 @@
 /** Subscription account inventory presentation. Provider adapters own wire fields. */
-import {createButton, createField} from '../../ui';
+import {createButton, createDisclosureSummary, createField} from '../../ui';
 import {quotaReasonCopy, type QuotaReasonCopy} from './quota-reason';
 
 export interface AccountUsageBucket {
@@ -167,7 +167,7 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
   const list = doc.createElement('ul');
   const details = doc.createElement('details');
   details.className = 'oauth-account-details';
-  const detailsSummary = doc.createElement('summary');
+  const detailsSummary = createDisclosureSummary(doc);
   details.append(detailsSummary, list);
   details.open = true;
   const toolbar = doc.createElement('div');

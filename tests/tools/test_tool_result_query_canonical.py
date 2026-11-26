@@ -88,9 +88,9 @@ def test_manifest_identity_selector_and_expiry(store):
     assert read(store,{**args(first),'now_ms':1000}) is None
     with pytest.raises(Exception): read(store,args('tool-result:forged'))
 
-def test_quota_reclaims_a_full_pool_and_refuses_only_an_oversized_artifact(store, monkeypatch):
+def test_quota_reclaims_a_full_pool_and_admits_an_oversized_artifact(store, monkeypatch):
     from lib.tool_results import tool_result_query_contract
-    # A launch-tightened byte budget: admission must reclaim, not refuse.
+    # A launch-tightened byte target: admission reclaims, never refuses.
     monkeypatch.setattr(tool_result_query_contract,'retention_limits',lambda: (32,1024))
     old=save(store,'existing')
     store.execute('UPDATE tool_result_artifacts SET size_bytes=?',(32,))
@@ -98,7 +98,11 @@ def test_quota_reclaims_a_full_pool_and_refuses_only_an_oversized_artifact(store
     # The earliest-expiring retained row made room; the new observation exists.
     assert read(store,args(old)) is None
     assert read(store,args(fresh))['content']=='new body'
-    with pytest.raises(Exception,match='quota'): save(store,'x'*64)
+    # A single artifact larger than the whole target is still contract-sized;
+    # it is admitted and the next put reclaims it first.
+    large=save(store,'x'*64)
+    assert read(store,args(large))['content']=='x'*64
+    assert read(store,args(fresh)) is None
 
 def test_storage_failure_is_explicit(store, monkeypatch):
     def fail(*a): raise RuntimeError('offline')

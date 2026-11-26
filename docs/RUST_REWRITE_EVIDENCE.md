@@ -28,6 +28,15 @@ gitignored and is a separate workspace root, so the generator
 classification it validates (`output/rust_rewrite/dependency_classification.json`)
 sit next to it. Measured at commit `235644fae3` with tokei 15.0.0 and Python 3.12.13.
 
+The inventory is a generated artifact, never committed: `/output/` is ignored
+(`.gitignore:755`) and the generator lives in that workspace root, not in Git.
+Whoever changes the inventory tables runs
+`python3 output/rust_rewrite/measure_inventory.py` from the repository root to
+refresh it. A clean checkout (including this recovery tree) therefore has no
+inventory and no generator; the historical measurement above remains the
+evidence. `make rust-gate` never reads it: the gate derives its progress
+numbers from tracked sources, so they are reproducible from any checkout.
+
 ## Inventory
 
 ### How it was measured
@@ -493,21 +502,33 @@ and recorded in a manifest.
 `tests/meta/test_rust_phase_gate.py`) turns the table above into numbers: it
 reads `scripts/gen_test_classification.py`'s manifest and reports, per phase,
 the declared directories, files, tests, black-box versus white-box counts and
-per-surface counts. `--check` fails on a declared path that does not exist or a
-phase with no black-box file. The Phase 5 row now names one concrete directory
-set per owner in its dependency order; `packages/tofu-search/tests` is measured
-by the same classification rules even though the generator scans `tests/`
-only, so every phase is measurable.
+per-surface counts. `--check` fails on a declared path that does not exist, a
+phase with no black-box file, or an unparsable `packages/*/Cargo.toml`. The
+Phase 5 row names one concrete directory set per owner in its dependency
+order; `packages/tofu-search/tests` is measured by the same classification
+rules even though the generator scans `tests/` only, so every phase is
+measurable.
+
+`--json` also reports the migration's structural inputs: `crates` (every
+`packages/*/Cargo.toml`, with workspace membership, path dependencies and the
+tracked files that reference it), `pending` (white-box Python test cases that
+still need a Rust rewrite), `inventory` (the generated, gitignored policy) and
+`parityExternal` (evidence rows whose export-excluded private keeper is not in
+this checkout). `make ci` and the CI `lint` job run `make rust-gate`, so a
+migration-progress claim is measured before it lands.
 
 | Phase | Files | Tests | Black-box | White-box |
 |---|---:|---:|---|---|
-| 1 Rust front door | 259 | 864 | 133f/375t | 126f/489t |
-| 2 Manager and lifecycle | 176 | 1,647 | 43f/606t | 133f/1,041t |
-| 3 Storage clients and SQL authority | 324 | 3,052 | 50f/712t | 274f/2,340t |
-| 4 Execution engine | 940 | 8,965 | 33f/315t | 907f/8,650t |
-| 5 Domains, one owner at a time | 1,582 | 15,061 | 157f/1,784t | 1,425f/13,277t |
-| 6 Node and distribution | 108 | 1,233 | 25f/317t | 83f/916t |
-| 7 Endpoint | 45 | 416 | 9f/78t | 36f/338t |
+| 1 Rust front door | 261 | 869 | 134f/379t | 127f/490t |
+| 2 Manager and lifecycle | 179 | 1,674 | 44f/614t | 135f/1,060t |
+| 3 Storage clients and SQL authority | 332 | 3,112 | 50f/718t | 282f/2,394t |
+| 4 Execution engine | 951 | 9,079 | 34f/325t | 917f/8,754t |
+| 5 Domains, one owner at a time | 1,600 | 15,313 | 160f/1,777t | 1,440f/13,536t |
+| 6 Node and distribution | 112 | 1,286 | 25f/322t | 87f/964t |
+| 7 Endpoint | 50 | 441 | 10f/87t | 40f/354t |
+
+The table is a snapshot of `make rust-gate` at this commit; the command is the
+authority and its `--json` report is the machine-readable form.
 
 "Black-box" here is the manifest's signal classification. An audit of the six
 Phase-1 directories shows the executable subset is smaller still: 56 test

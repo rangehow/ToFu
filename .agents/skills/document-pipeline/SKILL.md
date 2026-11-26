@@ -29,16 +29,19 @@ Follow "Runbook for a project lead" in `docs/DOCUMENT_PIPELINE.md` (the
 authority for brief fields, exit codes and what to do on each refusal). In
 short:
 
-1. `scripts/document_pipeline.py venues` lists the registered venues (ACL,
-   ICLR, COLM, ICML, NeurIPS, AAAI, CVPR) with their page limits and
-   anonymity rules; `check-venue <venue>` fetches the newest official kit and
-   compiles its sample.
+1. `scripts/document_pipeline.py venues` lists every registered edition
+   (e.g. `icml-2027`, `neurips-2026`) with its status, page limits and
+   anonymity rule; `check-venue <edition>` fetches the pinned official kit
+   and compiles its sample. A bare venue name works only when exactly one of
+   its editions is pinned.
 2. Write `document_brief.json` in the paper directory. For a paper that
    already exists as LaTeX, add `"draft": {"main": "main.tex"}` (or pass
    `--draft main.tex`): the pipeline audits and revises that draft by
    targeted edits, keeps your figures, never invents results and A/Bs
    against it. Without a draft it writes from `dossier.json`
-   (example: `tests/longform/fixtures/sample_paper/`). A finished draft
+   (example: `tests/longform/fixtures/sample_paper/`; materialize a runnable
+   copy with `tests/longform/fixtures/build_sample_paper.py <dir>` because its
+   figure and blind-A/B PDF are compiled, not committed). A finished draft
    takes `"role": "final"`: copy edits only, and render repair may fix only
    references, floats and layout. Intake refuses fields outside the brief
    schema ("Brief fields" in the authority) instead of ignoring them.
@@ -50,7 +53,10 @@ short:
    `revision.patch` for drafts, reports, `models.json`); 2 a gate refused
    (act on it, rerun: unchanged stages resume); 1 could not proceed.
 5. `status <paper_dir>/.pipeline` lists stage artifacts and the model behind
-   every call; `rules paper` lists every rule and where it is enforced.
+   every call; `rules paper` lists every rule and where it is enforced;
+   `provenance <paper_dir>/.pipeline` re-runs the source-tracing gate
+   read-only, and `tex-check main.tex --log build/main.log` checks a paper
+   built outside the pipeline.
 
 Do not edit generated artifacts to pass a gate, and do not swap the judge to
 the writer model. Report the delivered path, the blind verdict with both

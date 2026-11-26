@@ -423,6 +423,7 @@
       "storageEventSnapshot": "caller-explicit-application-sequence-and-payload-bytes;insert-or-match;atomic-sparse-index-and-physical-stream;no-sequence-recomputation;independent-task-catalog",
       "conversationSyncEventOperations": [
         "migration.conversation.sync.event.restore",
+        "migration.conversation.sync.event.restore_batch",
         "migration.conversation.sync.event.get",
         "migration.conversation.sync.event.scan"
       ],

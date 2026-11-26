@@ -5931,6 +5931,14 @@ def _verify_conversation_sync_event(session, document: dict[str, Any]) -> None:
             'conversation_sync_events source and target snapshots differ')
 
 
+# The operator frame is 16 MiB. Reserve half of it for the per-row JSON
+# envelope fields; a batch row may then carry at most this many hex bytes.
+# Larger events keep the single-row restore.
+_SYNC_EVENT_BATCH_MAX_ROWS = 128
+_SYNC_EVENT_BATCH_HEX_BYTES = (
+    OPERATOR_SESSION['maximumFrameBytes'] // (2 * _SYNC_EVENT_BATCH_MAX_ROWS))
+
+
 def _import_conversation_sync_events(source, session, checkpoint, *, batch_rows, after_verified_prefix):
     _import_document_domain(
         source, session, checkpoint, 'conversation_sync_events', batch_rows=batch_rows,
@@ -5949,6 +5957,12 @@ def _import_conversation_sync_events(source, session, checkpoint, *, batch_rows,
         verify_document=lambda document: _verify_conversation_sync_event(session, document),
         precheck=lambda row: _sync_change_owner(source, session, row),
         scan_payload_extra={'tenant_id': session.tenant_id, 'owner_user_id': session.owner_id},
+        restore_batch=lambda docs: _command(
+            session, 'migration.conversation.sync.event.restore_batch',
+            {'rows': [document for _row, document in docs]}),
+        restore_batchable=lambda document: (
+            len(document['event_json_hex']) <= _SYNC_EVENT_BATCH_HEX_BYTES),
+        restore_batch_max_rows=_SYNC_EVENT_BATCH_MAX_ROWS,
     )
 
 

@@ -105,6 +105,7 @@ def validate_migration(document: dict) -> None:
                                 'migration.storage.event.scan'],
      'storageEventSnapshot': 'caller-explicit-application-sequence-and-payload-bytes;insert-or-match;atomic-sparse-index-and-physical-stream;no-sequence-recomputation;independent-task-catalog',
      'conversationSyncEventOperations': ['migration.conversation.sync.event.restore',
+                                         'migration.conversation.sync.event.restore_batch',
                                          'migration.conversation.sync.event.get',
                                          'migration.conversation.sync.event.scan'],
      'conversationSyncEventSnapshot': 'caller-explicit-sync-sequence-and-envelope-payload;insert-or-match;exact-event-contract-and-timestamps;retention-indexes-preserved;head-restored-separately',

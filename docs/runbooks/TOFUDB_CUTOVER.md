@@ -453,6 +453,23 @@ Fixed during the 2026-11-26 live-shape measurement:
    7.66 GiB import was not re-run in this change; the turns-domain validation
    that produced the refusal no longer rejects these rows.
 
+10. `conversation_sync_events` had no batch restore, so each of its 1,099,442
+    rows paid one `migration.conversation.sync.event.restore` with a strict
+    commit. `contracts/tofudb_ir_v1.json` now declares
+    `migration.conversation.sync.event.restore_batch`. The native handler
+    (`packages/tofu-db/src/turn/sync_event_migration.rs`) decodes and
+    envelope-checks every row before one transaction, preserves insert-or-match
+    on exact bytes and the retention/age plus Attempt-reference indexes, and
+    commits the bounded run once; a failing row aborts the whole batch.
+    `_import_conversation_sync_events` batches 128 rows, keeps the single-row
+    path for events larger than the frame-derived hex bound, and still verifies
+    every target row byte-for-byte through its completion catalog. Measured on
+    the 11.76 GB production-shaped snapshot: 23,485 rows/min restore (46.8 min
+    for 1,099,442 rows) and 4:10:25 for the full domain including its two
+    complete per-row verification passes. Coverage:
+    `turn::sync_event_migration::tests::sync_event_batch_*` and
+    `test_offline_child_sync_event_batch_resumes_after_verified_prefix`.
+
 ---
 
 ## Rehearsal evidence (2026-11-25, copies only)

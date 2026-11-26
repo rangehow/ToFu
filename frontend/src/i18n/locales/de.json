@@ -5004,7 +5004,6 @@
   "settings.oauthAntigravityInstalled": "Antigravity-CLI {version} nach {path} installiert.",
   "settings.oauthAntigravityInstalling": "Antigravity-CLI wird automatisch installiert…",
   "settings.oauthAntigravityInvalidPrompt": "Der Prompt wurde abgelehnt. Bearbeiten Sie ihn und versuchen Sie es erneut.",
-  "settings.oauthAntigravityLogin": "Mit Google anmelden",
   "settings.oauthAntigravityMissingCli": "Antigravity-CLI nicht installiert",
   "settings.oauthAntigravityPrompt": "Prompt",
   "settings.oauthAntigravityReady": "Bereit",

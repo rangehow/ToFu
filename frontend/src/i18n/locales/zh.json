@@ -3934,7 +3934,6 @@
   "settings.mtTestReqFail": "请求失败: ",
   "settings.mtTesting": "测试中…",
   "settings.notLoggedIn": "未登录",
-  "settings.oauthAntigravityLogin": "使用 Google 登录",
   "settings.oauthAntigravityAccountDesc": "连接本机已登录的 Google Antigravity CLI。登录凭据由 Google 与 CLI 保管，Tofu 只记录已验证的本机账号绑定。",
   "settings.oauthAntigravityAccountReady": "本机 Google 账号 · 已验证 · 可用模型 {count} 个",
   "settings.oauthAntigravityAccountUnconnected": "未连接 Google 账号",

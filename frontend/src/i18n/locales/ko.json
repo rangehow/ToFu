@@ -5004,7 +5004,6 @@
   "settings.oauthAntigravityInstalled": "Antigravity CLI {version}을(를) {path}에 설치했습니다.",
   "settings.oauthAntigravityInstalling": "Antigravity CLI를 자동으로 설치하는 중…",
   "settings.oauthAntigravityInvalidPrompt": "프롬프트가 거부되었습니다. 수정한 뒤 다시 시도하세요.",
-  "settings.oauthAntigravityLogin": "Google로 로그인",
   "settings.oauthAntigravityMissingCli": "Antigravity CLI가 설치되지 않음",
   "settings.oauthAntigravityPrompt": "프롬프트",
   "settings.oauthAntigravityReady": "준비됨",

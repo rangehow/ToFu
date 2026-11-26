@@ -5004,7 +5004,6 @@
   "settings.oauthAntigravityInstalled": "CLI Antigravity {version} installée dans {path}.",
   "settings.oauthAntigravityInstalling": "Installation automatique de la CLI Antigravity…",
   "settings.oauthAntigravityInvalidPrompt": "Le prompt a été refusé. Modifiez-le, puis réessayez.",
-  "settings.oauthAntigravityLogin": "Se connecter avec Google",
   "settings.oauthAntigravityMissingCli": "CLI Antigravity non installée",
   "settings.oauthAntigravityPrompt": "Prompt",
   "settings.oauthAntigravityReady": "Prêt",

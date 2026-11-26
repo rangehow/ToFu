@@ -5004,7 +5004,6 @@
   "settings.oauthAntigravityInstalled": "Antigravity CLI {version} を {path} にインストールしました。",
   "settings.oauthAntigravityInstalling": "Antigravity CLI を自動インストールしています…",
   "settings.oauthAntigravityInvalidPrompt": "このプロンプトは受け付けられませんでした。編集してもう一度お試しください。",
-  "settings.oauthAntigravityLogin": "Google でログイン",
   "settings.oauthAntigravityMissingCli": "Antigravity CLI が未インストール",
   "settings.oauthAntigravityPrompt": "プロンプト",
   "settings.oauthAntigravityReady": "準備完了",

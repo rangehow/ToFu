@@ -3934,7 +3934,6 @@
   "settings.mtTestReqFail": "Request failed: ",
   "settings.mtTesting": "Testing…",
   "settings.notLoggedIn": "Not logged in",
-  "settings.oauthAntigravityLogin": "Sign in with Google",
   "settings.oauthAntigravityAccountDesc": "Connects the Google Antigravity CLI signed in on this host. Google and the CLI own the credential; Tofu records only the verified local account binding.",
   "settings.oauthAntigravityAccountReady": "Local Google account · verified · {count} models available",
   "settings.oauthAntigravityAccountUnconnected": "No Google account connected",

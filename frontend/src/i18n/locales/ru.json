@@ -5004,7 +5004,6 @@
   "settings.oauthAntigravityInstalled": "Antigravity CLI {version} установлен в {path}.",
   "settings.oauthAntigravityInstalling": "Автоматическая установка Antigravity CLI…",
   "settings.oauthAntigravityInvalidPrompt": "Запрос отклонён. Измените его и попробуйте снова.",
-  "settings.oauthAntigravityLogin": "Войти через Google",
   "settings.oauthAntigravityMissingCli": "CLI Antigravity не установлен",
   "settings.oauthAntigravityPrompt": "Запрос",
   "settings.oauthAntigravityReady": "Готово",

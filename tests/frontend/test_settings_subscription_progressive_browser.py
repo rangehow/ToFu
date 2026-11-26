@@ -193,6 +193,53 @@ def test_progressive_subscription_open(browser, live_server, tmp_path, width):
         context.close()
 
 
+
+def test_directory_opens_with_slow_usage_and_status(browser, live_server, tmp_path):
+    from playwright.sync_api import expect
+
+    context = browser.new_context(viewport={'width': 390, 'height': 980}, service_workers='block')
+    context.add_init_script("localStorage.setItem('tofu_ui_lang','zh');"
+                            "localStorage.setItem('tofu_onboarding_v1_done','1');")
+    origin = urlparse(live_server).netloc
+    held = {}
+
+    def intercept(route):
+        path = urlparse(route.request.url).path
+        if path in {'/api/v4/oauth/usage', '/api/v4/oauth/status'} and urlparse(route.request.url).netloc == origin:
+            held[path] = route
+            return None
+        if path == '/api/v4/oauth/usage/quotas' and urlparse(route.request.url).netloc == origin:
+            return route.fulfill(json={'data': _quota(), 'meta': {}})
+        return _intercept(route, origin, [])
+
+    context.route('**/*', intercept)
+    try:
+        page = context.new_page()
+        page.goto(live_server, wait_until='domcontentloaded')
+        page.wait_for_function('window.TofuModules && window.TofuModules.version === 3')
+        page.locator('[data-tofu-action="toggleSidebar()"]').first.click()
+        page.locator('[data-tofu-action="openSettings()"]').first.click()
+        page.locator('.settings-tab[data-tab="oauth"]').click()
+        value = page.locator('#oauthSubscriptionValue')
+        expect(value).to_be_visible()
+        expect(value.locator('#oauthSubscriptionUsageStatus')).to_have_attribute('data-state', 'loading')
+        tile = page.locator('.oauth-subscription-tile[aria-controls="oauthPlanDetail-opencode_go"]')
+        tile.click()
+        expect(page.get_by_role('heading', name='OpenCode Go')).to_be_focused()
+        expect(page.get_by_text('Work', exact=True)).to_be_visible()
+        expect(page.locator('.oauth-usage-chart')).to_have_count(0)
+        held.pop('/api/v4/oauth/usage').fulfill(json={'data': _usage(), 'meta': {}})
+        expect(page.locator('#oauthPlanDetail-opencode_go .oauth-usage-chart')).to_be_visible()
+        page.locator('#oauthSubscriptionBack button').click()
+        expect(tile).to_be_focused()
+        expect(value.locator('#oauthSubscriptionUsageStatus')).to_be_hidden()
+        expect(value.get_by_role('heading', name='性价比排名')).to_be_visible()
+        assert value.evaluate('(node) => node.scrollWidth <= node.clientWidth')
+        value.screenshot(path=tmp_path / 'subscription-ranking-zh-390.png')
+    finally:
+        context.close()
+
+
 def test_quota_failure_names_reason_and_retries(browser, live_server, tmp_path):
     from playwright.sync_api import expect
 

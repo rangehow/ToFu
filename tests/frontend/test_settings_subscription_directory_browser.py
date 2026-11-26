@@ -1,4 +1,5 @@
 """The served subscription directory reveals only the selected provider's detail."""
+import re
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 
@@ -180,12 +181,17 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
         assert unranked.count() >= 2
         opencode = unranked.filter(has_text='OpenCode Go')
         expect(opencode).to_contain_text('62%')
-        expect(opencode).to_contain_text('Official tiers')
+        expect(opencode.get_by_text(re.compile(r'^Official tiers:'))).to_be_hidden()
+        expect(opencode.locator('select')).to_be_hidden()
+        expect(ranked.nth(0).locator('.oauth-value-source a')).to_be_hidden()
+        expect(overview.locator('.oauth-usage-chart')).to_have_count(0)
+        value.screenshot(path=tmp_path / f'subscriptions-value-section-{width}.png')
+        opencode.locator('summary').press('Enter')
+        expect(opencode.get_by_text(re.compile(r'^Official tiers:'))).to_be_visible()
         expect(opencode).to_contain_text('$16.20/1M tokens')
         expect(opencode).to_contain_text('$64.80/1M tokens')
         expect(value).to_contain_text('No connected account')
         assert value.evaluate('(node) => node.scrollWidth <= node.clientWidth')
-        value.screenshot(path=tmp_path / f'subscriptions-value-section-{width}.png')
         opencode.screenshot(path=tmp_path / f'subscriptions-value-opencode-{width}.png')
         value.screenshot(path=tmp_path / f'subscriptions-value-before-tier-{width}.png')
         opencode.locator('select.oauth-value-tier-select').select_option('Go Plus')
@@ -193,7 +199,8 @@ def test_subscription_directory(browser, live_server, tmp_path, width):
         ranked_opencode = value.locator('#oauthSubscriptionValueRanked [data-provider="opencode_go"]')
         expect(ranked_opencode).to_be_visible()
         expect(ranked_opencode).to_contain_text('Go Plus')
-        expect(ranked_opencode).to_contain_text('$64.80/1M tokens')
+        expect(ranked_opencode.locator('summary')).to_contain_text('$64.80/1M tokens')
+        expect(ranked_opencode.get_by_role('link', name='Official page checked 2026-11-25')).to_be_visible()
         value.screenshot(path=tmp_path / f'subscriptions-value-after-tier-{width}.png')
         ranked_opencode.locator('.oauth-value-tier-clear').click()
         expect(value.locator('#oauthSubscriptionValueRanked .oauth-value-row')).to_have_count(2)

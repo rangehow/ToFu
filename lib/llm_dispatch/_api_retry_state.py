@@ -79,7 +79,8 @@ class DispatchRetryState:
     _EXCLUSION_RESET_INTERVAL = 60  # reset hard-error exclusions every 60s of 429 cycling
 
     def __init__(self, exclude_models=None, avoid_pairs=None, *,
-                 dispatcher=None, owner_user_id=None, state_bound_pairs=()):
+                 dispatcher=None, owner_user_id=None, state_bound_pairs=(),
+                 provider_wait_scope=None):
         self.exclude = set(exclude_models) if exclude_models else set()
         # Credential-source outages exclude every slot sharing the failed
         # source for this call; learned cooldowns from earlier calls demote
@@ -163,6 +164,16 @@ class DispatchRetryState:
         # When this request's own run of minute-limit rejections began on each
         # (key, model) pair; bounds a budgeted request's window hold.
         self._minute_limit_since: dict[tuple[str, str], float] = {}
+        # Optional task-owned publisher for a provider-named hold (see
+        # lib.tasks_pkg.provider_wait). None keeps pure dispatch callers (and
+        # tests) free of task state; the wait still happens, only its public
+        # "waiting" projection is absent.
+        self.provider_wait_scope = provider_wait_scope
+        # Bounded cause of the latest rate-limit failure, used by the wait
+        # publisher and the HUD (model/provider, recharge hint, reset clock).
+        self.provider_wait_cause: dict | None = None
+        # Wall-clock end of the provider-named hold, when one was stated.
+        self.provider_retry_at = 0.0
 
     def record_queue_wait(self, started_monotonic: float) -> None:
         """Accumulate only explicit dispatcher backpressure waits."""
@@ -190,6 +201,9 @@ class DispatchRetryState:
             transport_idle_s=elapsed,
             semantic_idle_s=elapsed,
             cooldown_cause=cooldown_cause,
+            cooldown_until=float(self.provider_retry_at or 0.0),
+            requires_user_action=bool(
+                (self.provider_wait_cause or {}).get('action')),
         )
 
     def gateway_outage_exceeded(self, budget_s):

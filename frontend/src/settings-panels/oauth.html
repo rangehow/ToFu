@@ -9,8 +9,11 @@
             <section id="oauthSubscriptionValue" class="oauth-value" hidden>
               <header class="oauth-value-head">
                 <h3 class="oauth-value-title" data-i18n="settings.subscriptionValueTitle">性价比排名</h3>
-                <p class="oauth-value-definition" data-i18n="settings.subscriptionValueDefinition">有效单位成本 = 订阅月费（按已连接账号数）÷ 近 30 天本地实际使用 token；越低越划算。额度利用率低，说明月费花在了未用额度上。</p>
-                <div id="oauthSubscriptionValueStatus" class="oauth-value-status" role="status" hidden></div>
+                <details class="oauth-value-method">
+                  <summary class="ui-disclosure" data-i18n="settings.subscriptionValueMethod">计算口径</summary>
+                  <p data-i18n="settings.subscriptionValueDefinition">单位成本 = 已连接账号的总月费 ÷ 近 30 天本地用量。单位成本越低，按实际用量计算越划算。</p>
+                  <p id="oauthSubscriptionValueRate"></p>
+                </details>
               </header>
               <ol id="oauthSubscriptionValueRanked" class="oauth-value-list" role="list"></ol>
               <div id="oauthSubscriptionValueZero" class="oauth-value-group" hidden>
@@ -21,7 +24,8 @@
                 <h4 class="oauth-value-group-title" data-i18n="settings.subscriptionValueUnrankedTitle">未参与排名（缺少可核对的价格）</h4>
                 <ul id="oauthSubscriptionValueUnrankedList" class="oauth-value-list" role="list"></ul>
               </div>
-              <p id="oauthSubscriptionValueRate" class="oauth-value-rate"></p>
+              <div id="oauthSubscriptionUsageStatus" class="oauth-value-status" role="status" hidden></div>
+              <div id="oauthSubscriptionValueStatus" class="oauth-value-status" role="status" hidden></div>
             </section>
             <div class="oauth-subscription-grid oauth-subscription-directory">
               <div id="oauthSignInTiles" class="oauth-subscription-cell-group"></div>

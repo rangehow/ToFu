@@ -3044,6 +3044,16 @@ focus and scroll to its tile. Leaving the tab or Settings resets to the director
 This replaces the flat stack of unrelated auth controls without adding a new
 status read or moving provider policy into navigation.
 
+The value ranking renders an immediate loading state; local usage settlement
+renders its rows or a distinct empty/retry state. Provider-meter refresh never
+blocks those rows. The collapsed rows form a compact three-metric comparison;
+calculation, source and tier controls expand per subscription and stay expanded
+when asynchronous quota or pricing moves that row. Navigation builds the local
+usage chart only for the selected detail. The quota flight is owned by its
+Settings opening; reopening starts a new read without dropping a valid retained
+reading or accepting a retired response. Keeping all controls and graphs mounted
+up front made the directory harder to scan and did work for unopened details.
+
 The ChatGPT detail separates the existing primary connection and its quota from
 linked Codex accounts. `settings/oauth-accounts.ts` mounts the account inventory
 only on entry to that detail and retires it when leaving. It uses the generated

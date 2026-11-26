@@ -445,6 +445,17 @@ Legacy operator tool (do not use):
    repair the seven source rows; never truncate user data silently. Until one
    of those lands, the live cutover cannot pass the turns domain.
 
+Fixed during the 2026-11-26 live-shape measurement:
+
+8. Large `storage_events.event_json` rows are stored in the SQL authority's
+   private `tofu.task-event.zlib.v1` envelope. The importer forwarded the
+   envelope bytes to `migration.storage.event.restore`, whose indexed JSON
+   projection rejected them with `database_integrity_error: indexed event JSON
+   is invalid`. `_storage_event_document` now decodes through
+   `lib/storage_authority_sql/task_event_codec.py`; the native target receives
+   the exact decoded JSON bytes. Covered by
+   `tests/tofudb/test_tofudb_migration_import.py::test_import_storage_events_decodes_compressed_task_payload`.
+
 ---
 
 ## Rehearsal evidence (2026-11-25, copies only)
@@ -474,3 +485,34 @@ Exact commands and outputs are in the final report. Summary:
   (4.7 GB: 142 conversations, 615 turns, 489k attempt events, 726k storage
   events, 487k sync changes, 51k receipts; a partial attempt-events import was
   stopped after the preflight and is not a certification result).
+
+## Live-shape import measurement (2026-11-26, read-only snapshot)
+
+This measured the actual `data/tofu.db` without stopping or writing it. The
+source was 8,228,982,784 bytes (7.66 GiB) plus a 42,493,712-byte WAL when the
+snapshot started; it grew to 8,250,949,632 bytes plus a 145,584,352-byte WAL
+during the 51-second snapshot window, confirming active writes.
+
+- `VACUUM INTO` from a `mode=ro` connection: 42.43 s, 8,184,565,760 bytes,
+  `PRAGMA integrity_check=ok` (9.10 s). Snapshot counts: 268 conversations,
+  1,236 turns, 1,041 attempts, 752,366 attempt events, 22 running attempts,
+  22 projection checkpoints.
+- Settling the scratch copy: 3.39 s; 22 running attempts and 22 checkpoints to
+  zero, 22 attempt events added (752,388). The live source was not settled:
+  `scripts/tofudb_settle_source.py` refuses while `data/.server.lock` exists.
+- First import pass: 4,515.79 s (75.3 min), 2.9 GB target, five complete
+  domains (752,388 attempt events, 1,041 attempts, 268 conversations). It then
+  failed `turn snapshot is invalid` on the 129-character presentation IDs in
+  blocker 7. This is a measured lower bound for the import phase, not the full
+  window.
+- A scratch-only normalization of the seven IDs (integrity still `ok`, counts
+  unchanged) completed the turns domain (1,236) and then exposed blocker 8;
+  the decode fix is in this tree. A further resume was still running when this
+  evidence was recorded, so no full-import wall-clock total is claimed here.
+- The production server restarted at 15:42 (manager log) while this measurement
+  ran; this task did not issue it. The production selection stayed SQLite,
+  `data/tofudb-authority` stayed absent, and `.env` kept its 2026-11-24 mtime
+  and no backend key. By 15:50 the live source had grown to 11,188,944,896
+  bytes, 330 conversations, 1,483 turns, 1,281 attempts and 1,022,279 attempt
+  events; a cutover must freeze a source of that current size, not this
+  snapshot's.

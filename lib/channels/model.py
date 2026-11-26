@@ -212,6 +212,8 @@ class ChannelMedia:
     ``source`` and ``token`` locate the provider original for the adapter's
     download port only. A media URL or file token is a credential-bearing
     locator, so neither is ever recorded, rendered or shown in a ``repr``.
+    ``cipher_bytes`` is the provider's declared ciphertext length for an
+    encrypted transfer; ``retryable`` marks a failure a replay may overcome.
     ``attachment`` is the owner-scoped attachment ref once the original is
     stored (``lib.media_attachments``); voice also carries its transcript.
     """

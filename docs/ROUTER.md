@@ -385,7 +385,13 @@ project conversation.
 records a passive notice for the owner's Global Router (project, report kind,
 report Turn ID, short body) and wakes it with a nonhuman initiator. The Global
 Router decides whether and where to tell the owner (channel norms). The project
-report Turn remains the canonical record; the notice is a pointer.
+report Turn remains the canonical record; the notice is a pointer, not a
+channel post: a Project Router has no inbound messaging-platform thread, and a
+reply to the notice stays in Tofu unless the Router sends with its channel
+tools (or the notice steered a live human command-chat Turn, whose reply
+returns to that chat). Inbound command routing and every thread other than the
+owner's own command chat belong to the Global Router; a lead's `channel_send`
+reaches only the owner's command chat (R9).
 
 **Alternatives rejected:** polling project conversations (paid polling); routing
 every report to 大象 directly (no judgment, violates low-disturbance norms).

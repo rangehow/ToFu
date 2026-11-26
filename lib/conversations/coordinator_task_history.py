@@ -170,10 +170,19 @@ def _content(record, task, at):
     if 'progress' in task:
         record['progress'] = task['progress']
     # A typed wait belongs to an open task only: a completed or cancelled one carries none.
+    previous_blocker = record.get('blocker')
     if task['status'] in _OPEN and 'blocker' in task:
         record['blocker'] = task['blocker']
     else:
         record.pop('blocker', None)
+    # A finished row stays reverse-lookupable: keep the last Worker a typed
+    # active_dispatch blocker bound to this task identity, never a title match.
+    # Closing the row clears its blocker, so the previous one still counts.
+    blocker = (task.get('blocker') if task['status'] in _OPEN else None) or previous_blocker
+    if isinstance(blocker, dict) and blocker.get('kind') == 'active_dispatch':
+        assignment = blocker.get('assignmentId')
+        if isinstance(assignment, str) and assignment:
+            record['lastAssignmentId'] = assignment
     if 'due' in task:
         record['due'] = task['due']
         record['dueAt'] = due_ms(task['due'])
@@ -531,7 +540,8 @@ def _entry(record, *, board=None, task=None, now):
     """The shown task: a record, overlaid by its current board task when on the board."""
     entry = {name: deepcopy(record[name]) for name in (
         'key', 'title', 'formerTitles', 'status', 'progress', 'reason', 'blocker', 'due', 'dueAt',
-        'firstSeenAt', 'lastSeenAt', 'changedAt', 'departedAt', 'completedAt') if name in record}
+        'firstSeenAt', 'lastSeenAt', 'changedAt', 'departedAt', 'completedAt',
+        'lastAssignmentId') if name in record}
     if task is not None:
         _content(entry, task, board['updatedAt'])
         if 'reason' in task:

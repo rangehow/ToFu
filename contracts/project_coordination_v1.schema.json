@@ -783,6 +783,7 @@
         "changedAt": {"type": "integer", "minimum": 0},
         "departedAt": {"type": "integer", "minimum": 0},
         "completedAt": {"type": "integer", "minimum": 0},
+        "lastAssignmentId": {"$ref": "#/$defs/progressHistoryRecord/properties/lastAssignmentId", "description": "The last Worker assignment a board write bound to this task; kept so a finished or off-board task still names its Worker."},
         "translation": {"$ref": "#/$defs/progressTaskTranslation"}
       }
     },

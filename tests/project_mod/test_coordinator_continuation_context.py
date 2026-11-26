@@ -108,18 +108,22 @@ def test_dropped_open_outcome_is_visible_until_owned_or_cancelled(wake_inputs, m
     assert '- [unowned] Paper B: the missing gate verdict' not in content
 
 
-def test_a_live_legacy_worker_with_an_identical_title_leaves_ownership_unknown(wake_inputs):
+def test_a_delegation_registers_the_open_outcome_it_names(wake_inputs):
+    from lib.conversations.coordinator_progress import CoordinatorTaskProgress
     r = wake_inputs
     title = 'Paper B: the missing gate verdict'
     r.publish([{'title': title, 'status': 'in_progress'}])
+    key, = CoordinatorTaskProgress(r.c.repo.owner, r.c.repo.project, client=r.c.repo.client,
+                                    bindings=r.c.repo.binding_repository).read()['taskKeys']
     legacy = r.call('delegate_project_work', **{**r.args, 'title': title})
     assert legacy['dispatch'] == 'accepted'
+    assert r.c.repo.read(legacy['assignment_id'])['request']['boardTaskKeys'] == [key]
     end(r, delegate(r, 'wake-trigger'))
     _settle_request_turn(r)
     assert r.wake() == ['accepted']
     content = r.inputs['coordinator'][-1]
-    assert f'- [ownership_unknown] {title}' in content
-    assert '[active_owner]' not in content and '[unowned]' not in content
+    assert f'- [active_owner] {key}: {legacy["assignment_id"]}' in content
+    assert '[unowned]' not in content
 
 
 def test_request_turn_history_supplies_a_dropped_outcome_the_head_never_recorded(wake_inputs):
@@ -228,7 +232,8 @@ def test_exact_link_survives_rename_and_does_not_claim_duplicate_or_finish_board
     assert summary['status'] == 'completed' and summary['delivery']['status'] == 'delivered'
     content = continuation_context(r.c.repo, controls(r)[-1])
     assert '[active_owner]' not in content
-    assert [task['status'] for task in progress.read()['board']['tasks']] == ['in_progress', 'pending']
+    board = progress.read()['board']['tasks']
+    assert board[0]['status'] == 'in_progress' and board[1]['status'] == 'pending'
 
 
 def test_returning_title_cannot_inherit_the_worker_of_a_renamed_task(wake_inputs):

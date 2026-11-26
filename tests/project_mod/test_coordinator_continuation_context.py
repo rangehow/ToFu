@@ -496,7 +496,7 @@ def test_committed_history_and_visible_continuation_agree_after_head_race(wake_i
     progress = CoordinatorTaskProgress(repo.owner, repo.project, client=repo.client,
                                        bindings=repo.binding_repository)
     anchor = {'title': 'Anchor', 'status': 'pending',
-              'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-anchor', 'revision': 1}}
+              'blocker': {'kind': 'next_action', 'action': 'Collect the archived figures'}}
     r.publish([anchor, {'title': 'Original', 'status': 'in_progress'}])
     _, key = progress.read()['taskKeys']
     linked = _delegate_link(r, key)
@@ -672,10 +672,11 @@ def test_canonical_no_change_audit_without_publication_is_omitted(wake_inputs):
     assert before.get('publication') is None
 
 
-def _board_line(task, *, dispatched=None, assignment_ids=(), active_ids=(), wake_times=()):
+def _board_line(task, *, dispatched=None, assignment_ids=(), active_ids=(), wake_times=(),
+                phases=None, revisions=None):
     from lib.conversations.coordinator_continuation import _board_task_line
     return _board_task_line(task, dispatched or {}, set(assignment_ids), set(active_ids),
-                            list(wake_times))
+                            list(wake_times), phases, revisions)
 
 
 def test_an_abstract_wait_reason_is_idle_and_its_prose_is_never_projected():
@@ -751,12 +752,78 @@ def test_a_legacy_row_without_a_typed_blocker_is_idle_but_preserved():
     assert 'No fixed task list' not in line and 'Offline qualification' not in line
 
 
-def test_a_typed_dependency_is_a_wait_not_an_idle_row():
+def test_a_typed_dependency_is_a_wait_only_while_its_assignment_runs_at_the_pinned_revision():
+    task = {'title': 'Land the migration', 'status': 'pending', 'key': 'f' * 32, 'firstSeenAt': 1000,
+            'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-9', 'revision': 4}}
+    line = _board_line(task, assignment_ids={'assignment-9'}, active_ids={'assignment-9'},
+                       wake_times=[1000], phases={'assignment-9': 'running'},
+                       revisions={'assignment-9': 4})
+    assert 'Waiting for: assignment assignment-9 at revision 4' in line
+    assert 'idle' not in line
+
+
+def test_a_dependency_on_an_assignment_that_already_ended_is_idle_not_a_wait():
+    task = {'title': 'Land the migration', 'status': 'pending', 'key': 'f' * 32, 'firstSeenAt': 1000,
+            'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-9', 'revision': 4}}
+    line = _board_line(task, assignment_ids={'assignment-9'}, wake_times=[1000],
+                       phases={'assignment-9': 'ended'}, revisions={'assignment-9': 4})
+    assert 'Waiting for:' not in line
+    assert 'dependency assignment assignment-9 is ended; its wait ended' in line
+    assert 'idle: dispatch or cancel' in line
+
+
+def test_a_dependency_pinned_to_a_changed_revision_or_missing_assignment_is_idle():
+    task = {'title': 'Land the migration', 'status': 'pending', 'key': 'f' * 32, 'firstSeenAt': 1000,
+            'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-9', 'revision': 4}}
+    stale = _board_line(task, assignment_ids={'assignment-9'}, wake_times=[1000],
+                        phases={'assignment-9': 'running'}, revisions={'assignment-9': 5})
+    assert 'Waiting for:' not in stale and 'not the pinned revision 4' in stale
+    assert 'idle: dispatch or cancel' in stale
+    missing = _board_line(task, assignment_ids=set(), wake_times=[1000], phases={}, revisions={})
+    assert 'Waiting for:' not in missing and 'is not in this Coordinator binding' in missing
+    assert 'idle: dispatch or cancel' in missing
+
+
+def test_unread_dependency_evidence_never_becomes_a_dead_dependency():
     task = {'title': 'Land the migration', 'status': 'pending', 'key': 'f' * 32, 'firstSeenAt': 1000,
             'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-9', 'revision': 4}}
     line = _board_line(task, wake_times=[1000])
     assert 'Waiting for: assignment assignment-9 at revision 4' in line
     assert 'idle' not in line
+
+
+def test_a_board_row_waiting_on_a_dependency_that_ended_is_reported_idle(wake_inputs):
+    from lib.conversations import coordinator_continuation
+    from lib.conversations.coordinator_progress import CoordinatorTaskProgress
+    from lib.project_dispatch.continuation import assignment_execution_status
+    r = wake_inputs
+    dependency = delegate(r, 'dependency')
+
+    def dispatch(assignment_id):
+        row = r.c.repo.read_point(assignment_id)
+        status = assignment_execution_status(r.c.repo, row)
+        return {**row, 'execution': {**(row.get('execution') or {}), 'status': status}}
+
+    progress = CoordinatorTaskProgress(7, '/project', client=r.c.client, bindings=r.c.binding,
+                                       notify=lambda: None, clock=lambda: r.c.now[0],
+                                       arm=lambda *a: None, dispatch=dispatch)
+    scope = {'owner': 7, 'projectPath': '/project', 'coordinatorId': 'coordinator', 'bindingRevision': 1}
+    progress.publish(scope, {'summary': 'One dependency', 'tasks': [
+        {'title': 'Land the migration', 'status': 'pending',
+         'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': dependency['id'],
+                     'revision': dependency['grant']['revision']}}]})
+    trigger = delegate(r, 'trigger')
+    end(r, trigger)
+    _settle_request_turn(r)
+    assert r.wake() == ['accepted']
+    content = r.inputs['coordinator'][-1]
+    assert ('Waiting for: assignment ' + dependency['id'] + ' at revision '
+            + str(dependency['grant']['revision'])) in content
+    end(r, dependency, status='failed')
+    content = coordinator_continuation.continuation_context(r.c.repo, controls(r)[-1])
+    assert 'Waiting for: assignment ' + dependency['id'] not in content
+    assert ('dependency assignment ' + dependency['id'] + ' is ended; its wait ended') in content
+    assert 'idle: dispatch or cancel' in content
 
 
 def test_unreadable_dispatch_facts_never_read_as_a_dispatch_or_as_idle():

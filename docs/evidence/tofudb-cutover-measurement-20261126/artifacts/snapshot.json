@@ -1,0 +1,38 @@
+{
+ "integrity_check": "ok",
+ "integrity_seconds": 15.421,
+ "journal_mode": "delete",
+ "snapshot_bytes": 11763699712,
+ "snapshot_counts": {
+  "attempts_by_status": {
+   "completed": 1254,
+   "failed": 94,
+   "interrupted": 64,
+   "running": 11
+  },
+  "long_presentation_ids": 9,
+  "storage_attempt_events": 1095826,
+  "storage_command_receipts_v2": 131678,
+  "storage_conversation_changes": 1099442,
+  "storage_conversation_turns": 1625,
+  "storage_conversations": 352,
+  "storage_events": 1839847,
+  "storage_generation_attempts": 1423,
+  "storage_raw_archives": 25850,
+  "storage_turn_projection_checkpoints": 11,
+  "turns_by_status": {
+   "completed": 1532,
+   "failed": 60,
+   "interrupted": 22,
+   "running": 11
+  }
+ },
+ "source": "/mnt/rangehow/github-recovery-2026-11/ToFu/data/tofu.db",
+ "source_bytes_after": 11834314752,
+ "source_bytes_before": 11834314752,
+ "source_mtime_before": 1795687949964832702,
+ "source_wal_bytes_after": 236413872,
+ "source_wal_bytes_before": 58903672,
+ "target": "/mnt/rangehow/github-recovery-2026-11/tofudb-cutover-scratch-ab1f5368/source-snapshot.db",
+ "vacuum_seconds": 91.577
+}

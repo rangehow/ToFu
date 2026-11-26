@@ -536,11 +536,11 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["kind", "assignmentId", "revision"],
-          "description": "Another assignment this task waits on, pinned to the exact revision that must settle.",
+          "description": "Another assignment this task waits on, pinned to the exact grant revision that must settle; the assignment must still be starting, queued, pending or running.",
           "properties": {
             "kind": {"const": "blocked_by_dependency"},
             "assignmentId": {"$ref": "#/$defs/progressBlockerRef"},
-            "revision": {"type": "integer", "minimum": 1, "description": "The depended assignment's revision the wait is pinned to."}
+            "revision": {"type": "integer", "minimum": 1, "description": "The depended assignment's grant revision the wait is pinned to; the write refuses an assignment at another revision or one that already settled."}
           }
         },
         {

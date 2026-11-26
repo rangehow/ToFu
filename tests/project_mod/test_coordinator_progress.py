@@ -836,11 +836,12 @@ def test_status_reason_is_explicit_and_never_follows_a_status_change(board):
 # board keep reading and are flagged idle instead of being deleted or restatused.
 
 def _assignment(assignment_id, *, status='running', revoked=False, coordinator='coordinator',
-                revision=1, project='/project', owner=7):
+                revision=1, grant_revision=1, project='/project', owner=7):
     """An injected assignment view, not the immutable row a repository stores."""
     return {'id': assignment_id,
             'request': {'projectPath': project, 'coordinatorId': coordinator},
-            'grant': {'owner': owner, 'bindingRevision': revision, 'revoked': revoked},
+            'grant': {'owner': owner, 'bindingRevision': revision, 'revision': grant_revision,
+                      'revoked': revoked},
             'execution': {'status': status}}
 
 
@@ -1022,7 +1023,7 @@ def test_an_owner_decision_without_its_question_is_refused_naming_the_field(boar
 
 @pytest.mark.parametrize('blocker', [
     {'kind': 'active_dispatch', 'assignmentId': 'assignment-1'},
-    {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-2', 'revision': 3},
+    {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-2', 'revision': 1},
     {'kind': 'needs_external_resource', 'resource': 'the read-only storage snapshot',
      'check': 'the snapshot opens read-only and lists the 4,000 events',
      'ownerAction': 'approve the read-only snapshot in the storage console'},
@@ -1040,6 +1041,44 @@ def test_each_blocker_kind_is_accepted_with_its_payload(board, blocker):
     assert published['board']['tasks'] == [
         {'title': 'Ship the folder fix', 'status': 'pending', 'blocker': blocker}]
     assert progress.read()['board']['tasks'][0]['blocker'] == blocker
+
+
+@pytest.mark.parametrize('status', ['completed', 'failed', 'cancelled', 'interrupted', 'held'])
+def test_a_dependency_blocker_naming_a_settled_assignment_is_refused(board, status):
+    # The defect: a pending row kept "waiting" on an assignment that already ended.
+    progress = board.factory(dispatch=lambda assignment_id: _assignment(assignment_id, status=status))
+    with pytest.raises(ValueError, match='blocked_by_dependency assignment .* is not running'):
+        progress.publish(board.scope, {'summary': 'One wait.', 'tasks': [
+            {'title': 'Consume the dummy input', 'status': 'pending',
+             'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-2', 'revision': 1}}]})
+    assert board.store.puts == 0
+
+
+def test_a_dependency_blocker_cannot_pin_a_different_revision(board):
+    progress = board.factory(dispatch=lambda assignment_id: _assignment(assignment_id, grant_revision=2))
+    with pytest.raises(ValueError, match='is at revision 2, not the pinned revision 1'):
+        progress.publish(board.scope, {'summary': 'One wait.', 'tasks': [
+            {'title': 'Consume the dummy input', 'status': 'pending',
+             'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-2', 'revision': 1}}]})
+    assert board.store.puts == 0
+
+
+def test_a_dependency_blocker_naming_a_missing_assignment_is_refused(board):
+    progress = board.factory(dispatch=_missing_assignment)
+    with pytest.raises(ValueError, match="blocked_by_dependency assignment 'assignment-2' does not exist"):
+        progress.publish(board.scope, {'summary': 'One wait.', 'tasks': [
+            {'title': 'Consume the dummy input', 'status': 'pending',
+             'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-2', 'revision': 1}}]})
+    assert board.store.puts == 0
+
+
+def test_a_dependency_blocker_cannot_pin_a_starting_birth(board):
+    progress = board.factory(dispatch=_missing_assignment, starting_assignments={'assignment-2'})
+    with pytest.raises(ValueError, match='is still starting and has no stored grant revision to pin'):
+        progress.publish(board.scope, {'summary': 'One wait.', 'tasks': [
+            {'title': 'Consume the dummy input', 'status': 'pending',
+             'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-2', 'revision': 1}}]})
+    assert board.store.puts == 0
 
 
 def test_an_in_progress_row_may_carry_a_typed_blocker_too(board):
@@ -1171,6 +1210,30 @@ def test_the_read_projection_flags_parked_pending_rows(pending_board, monkeypatc
     assert progress.read(principal=principal)['idleTaskKeys'] == []
     head['board']['tasks'][2]['blocker'] = {'kind': 'active_dispatch', 'assignmentId': 'assignment-2'}
     assert progress.read(principal=principal)['idleTaskKeys'] == [state['taskKeys'][2]]
+
+
+def test_the_read_projection_flags_a_pending_row_whose_dependency_settled(pending_board, monkeypatch):
+    from lib.conversations import coordinator_work_evidence
+    from lib.identity import PrincipalContext
+    b = pending_board
+    head = b.store.rows[b.store.head_key]['value']
+    head['board']['tasks'][2]['blocker'] = {
+        'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-2', 'revision': 1}
+    evidence = {'scope': 'latest_request', 'coverage': 'unknown', 'requestId': 'request-1',
+                'sourceTurnId': 'turn-1', 'rows': [
+                    {'assignmentId': 'assignment-2', 'conversationId': 'worker-2', 'taskKeys': [],
+                     'phase': 'ended'}]}
+    monkeypatch.setattr(coordinator_work_evidence, 'read_evidence', lambda *args, **kwargs: deepcopy(evidence))
+    principal = PrincipalContext(kind='user', subject_id='7', owner_user_id=7, tenant_id=None,
+                                 scopes=frozenset({'chat'}))
+    progress = b.factory()
+    key = progress.read(principal=principal)['taskKeys'][2]
+    assert progress.read(principal=principal)['idleTaskKeys'] == [key]
+    # A dependency that is queued or running is a real wait; unknown evidence never flags.
+    evidence['rows'][0]['phase'] = 'active'
+    assert progress.read(principal=principal)['idleTaskKeys'] == []
+    evidence['rows'] = []
+    assert progress.read(principal=principal)['idleTaskKeys'] == []
 
 
 def test_queued_worker_evidence_is_not_idle(pending_board, monkeypatch):

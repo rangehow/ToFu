@@ -1,8 +1,10 @@
 # TofuDB cutover: empty-authority guard and live-shape import measurement
 
-Status: measurement in progress (2026-11-26). This record covers the guard,
-the consistency method, and the snapshot/settle baseline. The import, native
-verify, and rollback numbers are appended when the scratch import finishes.
+Status: measurement complete (2026-11-26); the sync-event batch follow-up was
+measured 2026-11-27 and is recorded in
+`docs/evidence/tofudb-sync-batch-20261127/README.md`. This record covers the
+guard, the consistency method, the snapshot/settle baseline, the partial
+import, and the rollback/verify evidence.
 
 Scope: read-only against the production authority. No production write, no
 pruning, no `.env` edit, no restart, and no `data/tofudb-authority` creation
@@ -262,13 +264,17 @@ The remaining sync rows alone project to ~17.1 h from the measured rate, and
 the sync domain still needs its own catalog scan (the storage-event scan ran
 1,839,847 rows in ~1 h 50 m, i.e. ~16.7k rows/min). The 64 unchanged domains
 (command receipts 131,678, raw archives 25,850 and the rest) are additional.
-The minimum full maintenance window with the current strict per-row
-sync-event lane is therefore **>27 h** (about 9 h 13 m already measured +
+At this measurement's strict per-row sync-event lane the minimum full
+maintenance window was therefore **>27 h** (about 9 h 13 m already measured +
 17.1 h sync rows + ~1.1 h sync scan + the remaining domains), before backup,
-verify, rollback and restart. A single-window cutover is not operationally
-viable without a batch sync-event restore (or an explicit, separately
-authorized durability/offline path). The snapshot cannot be pre-loaded
-because the importer has no delta mode.
+verify, rollback and restart. That was the pre-batch state.
+
+Superseded 2026-11-27: `migration.conversation.sync.event.restore_batch` now
+restores the domain at 23,485 rows/min (46.8 min for 1,099,442 rows) and the
+full domain, including its two complete per-row verification passes, completes
+in 4:10:25. The follow-up measurement and the revised all-72-domain window are
+in `docs/evidence/tofudb-sync-batch-20261127/README.md`. The snapshot still
+cannot be pre-loaded because the importer has no delta mode.
 
 ## 7. Scratch location and cleanup
 

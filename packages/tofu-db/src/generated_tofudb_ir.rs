@@ -1266,6 +1266,7 @@ pub const MIGRATION_SESSION_STORAGE_EVENT_OPERATIONS: &[&str] = &[
 ];
 pub const MIGRATION_SESSION_CONVERSATION_SYNC_EVENT_OPERATIONS: &[&str] = &[
     "migration.conversation.sync.event.restore",
+    "migration.conversation.sync.event.restore_batch",
     "migration.conversation.sync.event.get",
     "migration.conversation.sync.event.scan",
 ];

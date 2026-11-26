@@ -311,6 +311,7 @@ class FakeSession:
             'migration.storage.event.get': self._storage_event_get,
             'migration.storage.event.scan': self._storage_event_scan,
             'migration.conversation.sync.event.restore': self._sync_event_restore,
+            'migration.conversation.sync.event.restore_batch': self._sync_event_restore_batch,
             'migration.conversation.sync.event.get': self._sync_event_get,
             'migration.conversation.sync.event.scan': self._sync_event_scan,
             'migration.conversation.sync.head.restore': self._sync_head_restore,
@@ -425,6 +426,14 @@ class FakeSession:
         key = (payload['conversation_id'], payload['sync_sequence'])
         inserted = key not in self.sync_events
         self.sync_events.setdefault(key, dict(payload))
+        return _Response({'inserted': inserted})
+
+    def _sync_event_restore_batch(self, payload):
+        inserted = []
+        for row in payload.get('rows', ()):
+            key = (row['conversation_id'], row['sync_sequence'])
+            inserted.append(key not in self.sync_events)
+            self.sync_events.setdefault(key, dict(row))
         return _Response({'inserted': inserted})
 
     def _sync_event_get(self, payload):
@@ -3553,10 +3562,23 @@ def test_offline_child_import_preserves_identity_and_resumes(tmp_path):
     binary = _resolve_tofudb_binary()
     source = tmp_path / 'source.db'
     wallets, ledger = _sample_billing()
+    sync_events = [
+        {'conversation_id': 'conv-alpha', 'user_id': 11, 'sync_sequence': sequence,
+         'change_type': 'message.append',
+         'event': {'contract': 'tofu.conversation-sync.event/v1',
+                   'type': 'message.append', 'conversationId': 'conv-alpha',
+                   'syncSeq': sequence, 'occurredAt': 1_700_000_000_000 + sequence,
+                   'payload': {'text': f'batch-{sequence}'}},
+         'created_at': 1_700_000_000_000 + sequence}
+        for sequence in (1, 2)
+    ]
     _seed_source(source, users=_sample_users(), conversations=_sample_conversations(),
                  turns=_sample_turns(),
                  credentials=_sample_credentials(), providers=_sample_providers(),
-                 records=_sample_records(), wallets=wallets, ledger=ledger)
+                 records=_sample_records(), wallets=wallets, ledger=ledger,
+                 sync_events=sync_events,
+                 sync_heads=[{'conversation_id': 'conv-alpha', 'user_id': 11,
+                              'sync_sequence': 2, 'updated_at': 1_700_000_000_002}])
     data_dir = tmp_path / 'target'
     authority = _initialize(binary, data_dir)
     checkpoint = tmp_path / 'progress.json'
@@ -3692,6 +3714,87 @@ def test_offline_child_import_preserves_identity_and_resumes(tmp_path):
             {'user_id': 11, 'conv_id': 'conv-alpha', 'derive_messages': True},
             command_id=None, deadline_unix_ms=deadline)
         transcript.raise_for_error()
+        sync_event = session.request(
+            'migration.conversation.sync.event.get',
+            {'tenant_id': 7, 'owner_user_id': 11,
+             'conversation_id': 'conv-alpha', 'sync_sequence': 2},
+            command_id=None, deadline_unix_ms=deadline)
+        sync_event.raise_for_error()
+        assert json.loads(bytes.fromhex(sync_event.json()['event_json_hex'])) == (
+            sync_events[1]['event'])
+        sync_catalog = session.request(
+            'migration.conversation.sync.event.scan',
+            {'tenant_id': 7, 'owner_user_id': 11, 'cursor': None},
+            command_id=None, deadline_unix_ms=deadline)
+        sync_catalog.raise_for_error()
+        assert [(row['conversation_id'], row['sync_sequence'])
+                for row in sync_catalog.json()['rows']] == [
+                    ('conv-alpha', 1), ('conv-alpha', 2)]
+        assert binding.target_authority_uuid == authority
+
+
+def test_offline_child_sync_event_batch_resumes_after_verified_prefix(tmp_path):
+    binary = _resolve_tofudb_binary()
+    source = tmp_path / 'source.db'
+    sync_events = [
+        {'conversation_id': 'conv-resume', 'user_id': 11, 'sync_sequence': sequence,
+         'change_type': 'message.append',
+         'event': {'contract': 'tofu.conversation-sync.event/v1',
+                   'type': 'message.append', 'conversationId': 'conv-resume',
+                   'syncSeq': sequence, 'occurredAt': 1_700_000_000_000 + sequence,
+                   'payload': {'text': f'row-{sequence}'}},
+         'created_at': 1_700_000_000_000 + sequence}
+        for sequence in range(1, 301)
+    ]
+    _seed_source(
+        source,
+        conversations=[{'id': 'conv-resume', 'user_id': 11, 'title': 'resume',
+                        'created_at_ms': 1_700_000_000_000,
+                        'updated_at_ms': 1_700_000_000_300}],
+        sync_events=sync_events)
+    target = tmp_path / 'target'
+    authority = _initialize(binary, target)
+    checkpoint = tmp_path / 'progress.json'
+
+    def crash(domain, entry):
+        if (domain == 'conversation_sync_events' and entry['rows'] == 64
+                and not entry['complete']):
+            raise _Crash(domain)
+
+    with OfflineMigrationSession(
+            binary, target, authority, owner_id=11, tenant_id=7) as session:
+        with pytest.raises(_Crash):
+            import_sqlite_authority(
+                source, session, checkpoint, authority, batch_rows=16,
+                after_verified_prefix=crash)
+    with OfflineMigrationSession(
+            binary, target, authority, owner_id=11, tenant_id=7) as session:
+        binding = import_sqlite_authority(
+            source, session, checkpoint, authority, batch_rows=16)
+        deadline = int(time.time() * 1000) + 15_000
+        seen = []
+        cursor = None
+        while True:
+            page = session.request(
+                'migration.conversation.sync.event.scan',
+                {'tenant_id': 7, 'owner_user_id': 11, 'cursor': cursor},
+                command_id=None, deadline_unix_ms=deadline)
+            page.raise_for_error()
+            body = page.json()
+            seen.extend((row['conversation_id'], row['sync_sequence'])
+                        for row in body['rows'])
+            cursor = body['cursor']
+            if cursor is None:
+                break
+        assert seen == [('conv-resume', sequence) for sequence in range(1, 301)]
+        last = session.request(
+            'migration.conversation.sync.event.get',
+            {'tenant_id': 7, 'owner_user_id': 11,
+             'conversation_id': 'conv-resume', 'sync_sequence': 300},
+            command_id=None, deadline_unix_ms=deadline)
+        last.raise_for_error()
+        assert json.loads(bytes.fromhex(last.json()['event_json_hex']))['payload'] == {
+            'text': 'row-300'}
         assert binding.target_authority_uuid == authority
 
 
@@ -7044,6 +7147,100 @@ def test_conversation_sync_state_imports_events_and_heads_with_owner_scoping(tmp
         },
     }
     assert binding.target_authority_uuid is not None
+
+
+def test_conversation_sync_events_use_batch_and_fall_back_for_a_large_row(tmp_path):
+    source = tmp_path / 'source.db'
+    conversation = {
+        'id': 'conv-sync', 'user_id': _OWNER_ID, 'title': 'sync',
+        'created_at_ms': 1_700_000_000_000, 'updated_at_ms': 1_700_000_000_100,
+    }
+
+    def envelope(sequence, text):
+        return {'contract': 'tofu.conversation-sync.event/v1', 'type': 'message.append',
+                'conversationId': 'conv-sync', 'syncSeq': sequence,
+                'occurredAt': 1_700_000_000_000 + sequence,
+                'payload': {'text': text}}
+
+    sync_events = [
+        {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': sequence,
+         'change_type': 'message.append', 'event': envelope(sequence, 'small'),
+         'created_at': 1_700_000_000_000 + sequence}
+        for sequence in (1, 2, 3)
+    ] + [
+        {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': 4,
+         'change_type': 'message.append', 'event': envelope(4, 'x' * 40_000),
+         'created_at': 1_700_000_000_004},
+    ]
+    _seed_source(source, conversations=[conversation], sync_events=sync_events)
+
+    class RecordingSession(FakeSession):
+        def __init__(self):
+            super().__init__()
+            self.operations: list[str] = []
+
+        def request(self, operation, payload, *, command_id, deadline_unix_ms):
+            self.operations.append(operation)
+            return super().request(
+                operation, payload, command_id=command_id,
+                deadline_unix_ms=deadline_unix_ms)
+
+    session = RecordingSession()
+    import_sqlite_authority(source, session, tmp_path / 'checkpoint', str(uuid4()))
+    assert session.operations.count(
+        'migration.conversation.sync.event.restore_batch') == 1
+    # The 40 KB event exceeds the frame-derived batch row bound and keeps the
+    # single-row path; nothing is skipped.
+    assert session.operations.count(
+        'migration.conversation.sync.event.restore') == 1
+    assert set(session.sync_events) == {
+        ('conv-sync', sequence) for sequence in (1, 2, 3, 4)}
+    assert json.loads(bytes.fromhex(
+        session.sync_events[('conv-sync', 4)]['event_json_hex'])) == envelope(4, 'x' * 40_000)
+
+
+def test_conversation_sync_events_resume_after_verified_prefix_crash(tmp_path):
+    source = tmp_path / 'source.db'
+    conversation = {
+        'id': 'conv-sync', 'user_id': _OWNER_ID, 'title': 'sync',
+        'created_at_ms': 1_700_000_000_000, 'updated_at_ms': 1_700_000_000_100,
+    }
+
+    def envelope(sequence):
+        return {'contract': 'tofu.conversation-sync.event/v1', 'type': 'message.append',
+                'conversationId': 'conv-sync', 'syncSeq': sequence,
+                'occurredAt': 1_700_000_000_000 + sequence,
+                'payload': {'text': 'row'}}
+
+    sync_events = [
+        {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': sequence,
+         'change_type': 'message.append', 'event': envelope(sequence),
+         'created_at': 1_700_000_000_000 + sequence}
+        for sequence in range(1, 6)
+    ]
+    _seed_source(source, conversations=[conversation], sync_events=sync_events)
+    session = FakeSession()
+    authority = str(uuid4())
+    checkpoint = tmp_path / 'checkpoint'
+
+    def crash(domain, entry):
+        if (domain == 'conversation_sync_events' and entry['rows'] == 2
+                and not entry['complete']):
+            raise _Crash(domain)
+
+    with pytest.raises(_Crash):
+        import_sqlite_authority(
+            source, session, checkpoint, authority, batch_rows=2,
+            after_verified_prefix=crash)
+    # The batch committed all five rows before the checkpoint advanced only to
+    # two; resume re-verifies that prefix and replays the rest idempotently.
+    assert set(session.sync_events) == {
+        ('conv-sync', sequence) for sequence in range(1, 6)}
+    before = {key: dict(value) for key, value in session.sync_events.items()}
+    binding = import_sqlite_authority(
+        source, session, checkpoint, authority, batch_rows=2)
+    assert binding.target_authority_uuid == authority
+    assert session.sync_events == before
 
 
 def test_conversation_sync_event_document_uses_the_native_restore_shape():

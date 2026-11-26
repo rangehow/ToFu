@@ -5,7 +5,8 @@
 //! verbatim through insert-or-match on the full byte content. It also
 //! reproduces the retention/age secondary indexes so the restored target is
 //! queryable identically to a natively written one. No envelope or sequence
-//! recomputation happens at this boundary.
+//! recomputation happens at this boundary. The bounded batch operation applies
+//! the same per-row rules in one transaction, amortizing the strict commit.
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -22,6 +23,9 @@ use crate::generated_tofudb_ir::{
     MIGRATION_SESSION_MAX_PAGE_ROWS,
 };
 use crate::versioned_document::PutRequest;
+
+const MAX_BATCH_ROWS: usize = 256;
+const MAX_BATCH_EVENT_BYTES: usize = 8 * 1024 * 1024;
 
 fn conflict(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, message.to_string())
@@ -134,11 +138,12 @@ fn read(
     Ok(Some(raw))
 }
 
-fn restore(
-    database: &AuthorityDatabase,
-    tx: &mut AuthorityTransaction,
-    row: &Restore,
-) -> io::Result<bool> {
+struct Prepared {
+    event_json: Vec<u8>,
+    event: Value,
+}
+
+fn prepare(row: &Restore) -> io::Result<Prepared> {
     validate_conversation_id(&row.conversation_id)?;
     if row.sync_sequence == 0 {
         return Err(invalid_input("conversation sync event sequence is invalid"));
@@ -155,13 +160,23 @@ fn restore(
             "conversation sync event envelope identity differs",
         ));
     }
+    Ok(Prepared { event_json, event })
+}
+
+fn restore(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    row: &Restore,
+    prepared: Prepared,
+) -> io::Result<bool> {
     let key = conversation_sync_event_key(tx, &row.conversation_id, row.sync_sequence)?;
     if let Some(existing) = read(database, tx, &row.conversation_id, row.sync_sequence)? {
-        if existing != event_json {
+        if existing != prepared.event_json {
             return Err(conflict("conversation sync event snapshot differs"));
         }
         return Ok(false);
     }
+    let Prepared { event_json, event } = prepared;
     crate::versioned_document::put_with_blob_owner_bounded(
         database,
         tx,
@@ -284,8 +299,53 @@ pub(crate) fn execute(
             let row: Restore = serde_json::from_value(payload)
                 .map_err(|_| invalid_input("invalid conversation sync event restore request"))?;
             scope(&tx, row.tenant_id, row.owner_user_id)?;
-            let inserted = restore(database, &mut tx, &row)?;
+            let prepared = prepare(&row)?;
+            let inserted = restore(database, &mut tx, &row, prepared)?;
             if inserted {
+                database.commit(tx)?;
+            }
+            Ok(json!({"inserted": inserted}))
+        }
+        "migration.conversation.sync.event.restore_batch" => {
+            // One transaction for a bounded run of rows: identical per-row
+            // validation/insert-or-match/retention-index semantics as the
+            // single-row op, with the strict commit amortized. Every row is
+            // decoded and envelope-checked before the first write; a failure
+            // aborts the whole batch and idempotent replay makes a partially
+            // applied batch impossible to observe.
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Batch {
+                rows: Vec<Restore>,
+            }
+            let batch: Batch = serde_json::from_value(payload)
+                .map_err(|_| invalid_input("invalid conversation sync event batch request"))?;
+            if batch.rows.is_empty() || batch.rows.len() > MAX_BATCH_ROWS {
+                return Err(invalid_input(
+                    "conversation sync event batch exceeds its bounded range",
+                ));
+            }
+            let mut prepared = Vec::with_capacity(batch.rows.len());
+            let mut total = 0_usize;
+            for row in &batch.rows {
+                scope(&tx, row.tenant_id, row.owner_user_id)?;
+                let item = prepare(row)?;
+                total = total
+                    .checked_add(item.event_json.len())
+                    .filter(|total| *total <= MAX_BATCH_EVENT_BYTES)
+                    .ok_or_else(|| {
+                        invalid_input("conversation sync event batch exceeds its byte budget")
+                    })?;
+                prepared.push(item);
+            }
+            let mut inserted = Vec::with_capacity(batch.rows.len());
+            let mut any = false;
+            for (row, item) in batch.rows.into_iter().zip(prepared) {
+                let one = restore(database, &mut tx, &row, item)?;
+                any |= one;
+                inserted.push(one);
+            }
+            if any {
                 database.commit(tx)?;
             }
             Ok(json!({"inserted": inserted}))

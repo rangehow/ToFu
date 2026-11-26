@@ -3,9 +3,9 @@ import {ApiError, request} from '../../api/transport';
 import {
   createOAuthAccountClient, type flow,
 } from '../../api/oauth-accounts.generated';
-import {createOAuthUsageClient, type OAuthUsageSummary} from '../../api/oauth-usage.generated';
 import {t} from '../../i18n';
-import {createLifecycleScope, type LifecycleScope} from '../../lifecycle';
+import {subscriptionUsage} from './subscription-usage';
+import {createLifecycleScope} from '../../lifecycle';
 import {currentSettingsReadSession} from './panel-read-session';
 import {
   createSubscriptionAccountView, type AccountCopyKey, type AccountQuota,
@@ -25,6 +25,7 @@ function copy(key: AccountCopyKey, params?: AccountTextParams): string {
   if (key === 'resetsAt') return t('settings.oauthQuotaResetsAt', {time: params?.time ?? ''});
   if (key === 'accountDetails') return t('settings.subscriptionAccountDetails', {n: params?.n ?? 0, tokens: params?.tokenText ?? '0', used: params?.used ?? 0});
   if (key === 'accountDetailsNoQuota') return t('settings.subscriptionAccountDetailsNoQuota', {n: params?.n ?? 0, tokens: params?.tokenText ?? '0'});
+  if (key === 'accountDetailsReading') return t('settings.subscriptionAccountDetailsReading', {n: params?.n ?? 0, tokens: params?.tokenText ?? '0'});
   if (key === 'keyLabel') return t('settings.subscriptionAccountKeyLabel');
   if (key === 'keyHint') return t('settings.subscriptionAccountKeyHint');
   if (key === 'keyPlaceholder') return t('settings.subscriptionAccountKeyPlaceholder');
@@ -40,6 +41,8 @@ function copy(key: AccountCopyKey, params?: AccountTextParams): string {
   if (key === 'quotaReasonUnauthorized') return t('settings.oauthQuotaReasonUnauthorized');
   if (key === 'quotaReasonAccountCredential') return t('settings.oauthQuotaReasonAccountCredential');
   if (key === 'quotaReasonNetwork') return t('settings.oauthQuotaReasonNetwork');
+  if (key === 'quotaReasonTimeout') return t('settings.oauthQuotaReasonTimeout');
+  if (key === 'quotaReasonReadFailed') return t('settings.oauthQuotaReasonReadFailed');
   if (key === 'quotaReasonNotIntegrated') return t('settings.oauthQuotaReasonNotIntegrated');
   if (key === 'quotaReasonOther') return t('settings.oauthQuotaReasonOther', {reason: params?.reason ?? ''});
   if (key === 'keyShort') return t('settings.subscriptionAccountKeyShort');
@@ -80,18 +83,6 @@ export interface SubscriptionAccountOptions {
 
 const mounted = new Map<string, () => void>();
 
-function usageClient(scope: LifecycleScope) {
-  return createOAuthUsageClient({get: path => request(path, {signal: scope.signal})});
-}
-
-function planQuotas(summary: OAuthUsageSummary | null, provider: string):
-    Record<string, AccountQuota> {
-  const quotas = (summary?.planQuotas as unknown as Record<string, {
-    accounts?: Record<string, AccountQuota>;
-  }> | undefined)?.[provider];
-  return quotas?.accounts ?? {};
-}
-
 /** Mount one provider's account inventory into a disposable detail root. */
 export function mountSubscriptionAccounts(
   root: HTMLElement, options: SubscriptionAccountOptions,
@@ -116,7 +107,6 @@ export function mountSubscriptionAccounts(
     get: path => request(path, {signal: scope.signal}),
     post: (path, json) => request(path, {method: 'POST', json}),
   });
-  const usage = usageClient(scope);
   const list = document.createElement('div'), flowRoot = document.createElement('div');
   const notice = document.createElement('p'), help = document.createElement('p');
   notice.className = 'oauth-account-notice';
@@ -127,47 +117,55 @@ export function mountSubscriptionAccounts(
   root.append(list, notice, help, flowRoot);
   let revision: number | null = null;
   let generation = 0;
-  let quotas: Record<string, AccountQuota> = {};
+  let inventory: Awaited<ReturnType<typeof client.inventory>> | null = null;
 
-  async function refresh() {
+  function paint(): void {
+    if (!isCurrent() || !inventory) return;
+    const reading = subscriptionUsage.quotaReading(options.provider);
+    const quotas = (reading.quota?.accounts ?? {}) as Record<string, AccountQuota>;
+    view.present({
+      provider: options.provider,
+      selectedId: inventory.default_account_id,
+      usage: inventory.usage ?? null,
+      quotas,
+      quotaState: {phase: reading.phase, reason: reading.reason},
+      accounts: inventory.accounts.map(row => ({
+        id: row.account_id, alias: row.alias,
+        status: row.status === 'authorized' ? 'ready'
+          : row.status === 'needs_reauth' ? 'expired'
+          : row.status === 'disabled' ? 'disabled' : 'unknown',
+        method: row.method, credentialId: row.credential_id,
+        isDefault: row.is_default, keyHint: row.key_hint,
+        expiresAt: row.expires_at,
+        usage: inventory!.usage?.accounts?.[row.account_id],
+        quota: quotas[row.account_id],
+      })),
+    });
+  }
+
+  async function refresh(forceQuota = false) {
     if (!isCurrent()) return;
+    // The provider-meter read is shared with the value section: one per
+    // opening, never one per account or detail. The inventory below paints
+    // from the local projection without waiting for it.
+    if (options.method === 'api_key') void subscriptionUsage.ensureQuotas(forceQuota);
     const read = ++generation;
     try {
-      const [inventory, summary] = await Promise.all([
-        client.inventory(options.provider),
-        options.method === 'api_key'
-          ? usage.usage().catch(() => null)
-          : Promise.resolve(null),
-      ]);
+      const next = await client.inventory(options.provider);
       if (!isCurrent() || generation !== read) return;
-      revision = inventory.revision;
-      quotas = planQuotas(summary, options.provider);
-      view.present({
-        provider: options.provider,
-        selectedId: inventory.default_account_id,
-        usage: inventory.usage ?? null,
-        quotas,
-        accounts: inventory.accounts.map(row => ({
-          id: row.account_id, alias: row.alias,
-          status: row.status === 'authorized' ? 'ready'
-            : row.status === 'needs_reauth' ? 'expired'
-            : row.status === 'disabled' ? 'disabled' : 'unknown',
-          method: row.method, credentialId: row.credential_id,
-          isDefault: row.is_default, keyHint: row.key_hint,
-          expiresAt: row.expires_at,
-          usage: inventory.usage?.accounts?.[row.account_id],
-          quota: quotas[row.account_id],
-        })),
-      });
+      revision = next.revision;
+      inventory = next;
+      paint();
       options.onInventory?.({
-        total: inventory.accounts.length,
-        ready: inventory.accounts.filter(row => row.status === 'authorized').length,
-        defaultId: inventory.default_account_id,
-        revision: inventory.revision,
+        total: next.accounts.length,
+        ready: next.accounts.filter(row => row.status === 'authorized').length,
+        defaultId: next.default_account_id,
+        revision: next.revision,
       });
     } catch {
       if (!isCurrent() || generation !== read) return;
       revision = null;
+      inventory = null;
       view.present(null, true);
     }
   }
@@ -262,6 +260,8 @@ export function mountSubscriptionAccounts(
     select: account_id => write({action: 'default', account_id}),
     confirmRemove: async alias => isCurrent() && window.confirm(t('settings.oauthAccountRemoveConfirm', {name: alias})),
   });
+  const unsubscribeQuota = subscriptionUsage.onQuotaChange(paint);
+  scope.add(() => { unsubscribeQuota(); });
   void refresh();
 }
 

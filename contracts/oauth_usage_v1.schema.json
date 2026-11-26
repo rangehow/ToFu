@@ -137,7 +137,7 @@
       }
     },
     "OAuthUsageSummary": {
-      "description": "Tofu's local request record per subscription login; dollar figures are public-price equivalents, never provider billing.",
+      "description": "Tofu's local request record per subscription login; dollar figures are public-price equivalents, never provider billing. Provider meters are read by their own route so a vendor network call never delays this projection.",
       "type": "object",
       "required": ["source"],
       "properties": {
@@ -151,13 +151,26 @@
           "required": ["fromMs", "toMs"],
           "properties": {"fromMs": {"type": "integer"}, "toMs": {"type": "integer"}}
         },
-        "planQuotas": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthPlanQuota"}},
         "subscriptionPricing": {"$ref": "#/$defs/OAuthSubscriptionPricingProjection"},
         "conversationsScanned": {"type": "integer", "minimum": 0},
         "truncated": {"type": "boolean"}
       }
+    },
+    "OAuthPlanQuotas": {
+      "description": "Provider-reported plan meters read on their own request: a vendor network read may be slow or fail, so it never blocks the local record. ``status: unavailable`` names a whole-read failure; an individual plan's missing reading stays inside ``planQuotas`` with its own reason.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "planQuotas"],
+      "properties": {
+        "status": {"enum": ["ok", "unavailable"]},
+        "reason": {"type": "string"},
+        "readAt": {"type": "integer"},
+        "planQuotas": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthPlanQuota"}}
+      }
     }
   },
-  "x-paths": {"usage": "/api/v4/oauth/usage"},
-  "x-response": "OAuthUsageSummary"
+  "x-paths": {
+    "usage": {"path": "/api/v4/oauth/usage", "response": "OAuthUsageSummary"},
+    "quotas": {"path": "/api/v4/oauth/usage/quotas", "response": "OAuthPlanQuotas"}
+  }
 }

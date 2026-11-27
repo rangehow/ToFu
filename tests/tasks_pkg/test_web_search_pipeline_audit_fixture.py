@@ -231,7 +231,6 @@ def test_clean_empty_item_is_not_an_engine_error(rig):
     assert row['status'] == 'done' and settled[0].execution_status == 'ok'
 
 
-@pytest.mark.xfail(strict=True, reason='schema admits all batch items but both handlers silently slice to five')
 @pytest.mark.parametrize('streaming', [False, True], ids=['serial', 'stream'])
 def test_schema_admitted_batch_does_not_drop_items_beyond_five(rig, streaming):
     fake, _events = rig

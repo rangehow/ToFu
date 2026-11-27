@@ -169,6 +169,32 @@ not provision those services.
 directory and uninstall identity, and macOS keeps its bundle identifier, so
 upgrades retain settings and replace the existing installation.
 
+## Local Windows installer design builds (NSIS)
+
+To iterate on `desktop/installer.nsi.tmpl` or the wizard art, reuse a trusted
+frozen Windows payload (`Tofu.exe` and `_internal/` together), such as the
+server builder's extracted payload or an existing Windows `dist/Tofu` for the
+same `VERSION`. Rewrap it from a source checkout on Linux with Pillow and
+`makensis` installed (`TOFU_MAKENSIS` can point to an existing compiler):
+
+```sh
+.venv/bin/python3 -m lib.desktop_dist.winbuilder \
+  --payload-dir /path/to/frozen/Tofu --output-dir output/windows-installer
+sha256sum output/windows-installer/Tofu-Setup-"$(cat VERSION)"-win64.exe
+```
+
+This uses the same template and art as the server's NSIS build, including the
+explicit initialization of the wizard's temporary directory before extracting
+its bitmaps. It does not rebuild the application, provision the Wine toolchain,
+write the distribution store, or trigger GitHub CI. The GitHub release installer
+uses Inno Setup and is not a substitute for testing this wizard. The executable
+printed by the command is unsigned; test on a disposable Windows VM as a
+standard user. Verify that the welcome page opens without a bitmap error, step
+through install and launch, compare the app diagnostics' `build revision:` with
+the frozen payload's revision, then check interactive uninstall. The installed
+app reports the **payload** revision; the installer SHA-256 distinguishes
+rewraps that use the same payload.
+
 ## CI / Automated Builds
 
 A push to `main` triggers `.github/workflows/build-desktop.yml` when `VERSION`

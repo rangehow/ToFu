@@ -592,6 +592,34 @@ Verification: `test_browser_v2_surface.py` pins automation-only seeding, the `li
 
 A write approval is durable only for its exact scope. It does not cross to a subdomain, redirect target, profile, browser, or owner. New grants require the target device to be connected for the authenticated owner. Audit projections never include cookies, credentials, page bodies, uploads, or raw script data. Browser URLs in diagnostics retain only their HTTP(S) origin; userinfo, path, query, fragment, and URLs embedded by exceptions are discarded fail-closed. File-completion audits retain domains, byte count and digest, never the response filename or URL.
 
+### Browser URL display projection
+
+Problem: a tab URL may contain an OAuth temporary code or state that is unknown
+to the known-credential store. Returning the URL before handler presentation
+publishes it to the timeline as well as model and canonical result. Query
+normalization also altered ordinary Unicode and escaped URLs.
+
+Decision: the existing `network_evidence.redact_url` is the shared URL-display
+projection used by tab-list, navigation-result and legacy read-result formatting,
+and by the existing network inventory, content evidence, research analysis and
+DevTools URL call sites. It strips userinfo and all fragments, masks recognized
+credential, OAuth and vendor-signature query values including repeated and
+encoded names and recognizable nested assignments, and withholds malformed or
+ambiguous URL components. Other query bytes and ordinary titles and tab IDs are
+preserved. This is a **display value, not a navigable credential**. Owner/domain
+policy, navigation, tab selection and change comparison use the original URL;
+no redacted URL authorizes a response or supplies a browser navigation target.
+
+Alternatives rejected: relying on a known-value redactor misses freshly issued
+values and runs too late for handler presentation; redacting all queries loses
+ordinary search and pagination; widening text redaction to all business data
+would change unrelated data. This projection recognizes named shapes, not every
+possible opaque or provider-specific signature. It is not a global URL scrubber:
+input-derived timeline labels, action receipts, history and other handlers must
+apply their own boundaries; `content.observed_url` independently decides whether
+an observed link is admitted as navigable. Verify the synthetic registered-handler
+and network-evidence cases in `tests/browser/test_browser_url_display_security.py`.
+
 ## Adapter contract
 
 Each `SiteAdapter` declares identity/version, domains, login URL, risk, and commands; every command declares access, executable JSON schemas, capabilities, timeout, optional pacing and one native handler. The same schema validates inputs and outputs. `browser_site()` discovers permitted sources; `browser_site(site=...)` exposes their schemas; adding `operation` and `params` invokes one declared read operation on the selected owner's device. Availability describes a transport, not task suitability.

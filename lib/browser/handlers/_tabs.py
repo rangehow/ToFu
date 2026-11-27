@@ -6,6 +6,7 @@ Each handler receives an explicit :class:`BrowserToolRuntime` authority.
 
 import json
 
+from lib.browser.network_evidence import redact_url
 from lib.log import get_logger
 from lib.tools.result_envelope import typed_tool_error
 
@@ -54,7 +55,9 @@ def _handle_list_tabs(fn_args, runtime):
                                if t.get('automation') else '')
             client_mark = (' [Tofu client — never navigated]'
                            if t.get('isClient') else '')
-            url = t.get('url', '')
+            # Authorization and work-tab selection above use the original;
+            # the displayed URL is never a navigation credential.
+            url = redact_url(t.get('url', ''))
             title = t.get('title', '(no title)')
             lines.append(
                 f'  Tab {t["id"]}: {title}{active_mark}{automation_mark}{client_mark}')
@@ -73,7 +76,11 @@ def _handle_list_tabs(fn_args, runtime):
         if selected is not None:
             remember_work_tab(runtime.route_key, selected['id'])
         return '\n'.join(lines)
-    return json.dumps(result, ensure_ascii=False, indent=2)
+    return typed_tool_error(
+        'browser_list_tabs_invalid_result', retryable=True,
+        message='The browser returned an invalid tab list; details were withheld.',
+        next_action='Reconnect the selected browser and retry the tab listing.',
+    ).to_envelope_text()
 
 
 def _render_read_result(result, tab_id, *, network_text='', max_chars=50_000):
@@ -98,7 +105,7 @@ def _render_read_result(result, tab_id, *, network_text='', max_chars=50_000):
         elements = result.get('elements')
         if isinstance(elements, list):
             title = bounded_string(result.get('title'))
-            url = bounded_string(result.get('url'))
+            url = bounded_string(redact_url(result.get('url')))
             output = (f'Tab: {title}\nURL: {url}\n'
                       f'Found {len(elements)} element(s):\n')[:budget]
             for i, element in enumerate(elements[:budget]):
@@ -165,7 +172,7 @@ def _handle_navigate(fn_args, runtime):
         if isinstance(result, dict):
             new_id = result.get('id')
             remember_work_tab(runtime.route_key, new_id)
-            return (f'Opened new tab #{new_id} -> {url} '
+            return (f'Opened new tab #{new_id} -> {redact_url(url)} '
                     f'(now the working tab)')
         return json.dumps(result, ensure_ascii=False, indent=2)
     params = {
@@ -184,6 +191,6 @@ def _handle_navigate(fn_args, runtime):
         if result.get('redirectedToNewTab'):
             return (f'Tab #{tab_id} is the Tofu client tab and is never '
                     f'navigated; opened new tab #{result.get("id")} -> '
-                    f'{result.get("url", url)} instead (now the working tab)')
-        return f'Navigated tab #{result.get("id", tab_id)} -> {result.get("url", url)} (status: {result.get("status", "?")})'
+                    f'{redact_url(result.get("url", url))} instead (now the working tab)')
+        return f'Navigated tab #{result.get("id", tab_id)} -> {redact_url(result.get("url", url))} (status: {result.get("status", "?")})'
     return json.dumps(result, ensure_ascii=False, indent=2)

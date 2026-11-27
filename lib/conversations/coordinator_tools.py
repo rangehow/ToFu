@@ -34,6 +34,28 @@ def _scope(task: dict) -> dict:
     return scope
 
 
+def _summary_assignment_view(view):
+    """Default assignment read: final answer and receipt, no background payload.
+
+    ``execution.result._bgCommandInjects`` carries the Worker's background
+    command output. It is evidence only when that output is the subject; the
+    final answer, acceptance checks, review, publication and delivery stay.
+    """
+    if not isinstance(view, dict):
+        return view
+    result = dict(view)
+    execution = result.get('execution')
+    if isinstance(execution, dict):
+        execution = dict(execution)
+        worker_result = execution.get('result')
+        if isinstance(worker_result, dict):
+            worker_result = dict(worker_result)
+            worker_result.pop('_bgCommandInjects', None)
+            execution['result'] = worker_result
+        result['execution'] = execution
+    return result
+
+
 def worker_identity(scope: dict, key: str) -> tuple[str, str]:
     """``(conversation ID, creation digest)`` of the conversation created for ``key``."""
     digest = hashlib.sha256(json.dumps(
@@ -361,6 +383,8 @@ def _execute_coordinator_tool(task: dict, name: str, arguments: dict, *, runtime
                     owned_admission()
                     return service.view_for_coordinator(assignment_id, scope=scope)
                 result = reread_on_contention(task, view, label='coordinator assignment view', effect_free=True)
+                if (arguments.get('view') or 'summary') != 'full':
+                    result = _summary_assignment_view(result)
         elif name == 'list_project_leads':
             from lib.router.projects import project_leads
             result = project_leads(scope['user_id'], scope['conversation_id'], arguments)

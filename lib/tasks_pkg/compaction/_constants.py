@@ -89,6 +89,19 @@ _SUMMARY_TRIGGER_RATIO = 0.90
 Layer 2 summary is lossy; delay firing until we're truly close to the wall.
 With 1M context that's still 100k tokens of headroom."""
 
+_COORDINATOR_WORKING_SET_TOKENS = 180_000
+"""Automatic-L2 working-set ceiling for a dispatch-only Coordinator.
+
+A Coordinator's transcript is evidence, not authority: the actionable state is
+its task board, open owner questions, pending Worker settlements and the
+current request. The route-window safety ceiling is a physical limit, not a
+cost target; without a role policy the transcript grows to that ceiling and
+every model round re-sends it. This role policy lets the existing L2 fire at a
+smaller working set while the physical safety ceiling stays unchanged. It is
+not a configurable economic target and never applies to ordinary conversations
+(owner decision 2026-11-27; docs/CONTEXT_BUDGET_POLICY.md,
+"Coordinator working-set policy")."""
+
 _CONTEXT_BUDGET_DIAGNOSTIC_RATIO = 0.70
 """Usable-window pressure threshold for content-free audit telemetry.
 

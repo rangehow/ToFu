@@ -59,6 +59,18 @@ _STATUS_NOTES = {
 }
 
 
+def _dispatch_only_coordinator(task: dict) -> bool:
+    """Whether this Turn runs the dispatch-only Coordinator role.
+
+    The pinned dispatch scope is the authority; the provision marker covers the
+    first model round before a tool admission pins that scope. A conversation
+    name is never a role test.
+    """
+    config = task.get('config') or {}
+    return bool(task.get('_coordinatorDispatchScope')
+                or config.get('_coordinatorProvision'))
+
+
 def _state(task: dict) -> dict:
     # Tool dispatch can run sibling reads concurrently. setdefault installs one
     # task-owned lock/state; neither survives or cross-contaminates another task.
@@ -243,6 +255,12 @@ def refresh_project_guidance(task: dict, messages: list[dict], *, model: str) ->
     """Deliver exactly the rule blocks the model-visible history is missing."""
     config = task.get('config') or {}
     if task.get('aborted') or not config.get('projectPath') or config.get('project_remote'):
+        return
+    if _dispatch_only_coordinator(task):
+        # A dispatch-only Coordinator never reads or edits files itself; the
+        # repository's coding rules are not actionable for it. Its role block
+        # and the short project_rules pointer remain, so review policy and the
+        # project journal stay visible without re-sending every AGENTS.md.
         return
     if not task.get('_projectGuidance'):
         # Bootstrap at the closed pre-model boundary, not at the first command.

@@ -108,12 +108,13 @@ class _HistoryEvidence:
     distinct path resolves once. Nothing outlives the build.
     """
 
-    def __init__(self, rows, previous, cancelled):
+    def __init__(self, rows, previous, cancelled, *, include_previews=True):
         from lib.integration_state_repository import find_workspaces
         from lib.turn_lifecycle import get_attempts, get_turns
         from .publication import delivery_workspace, memoized_resolver
         self.resolve = memoized_resolver()
         self.metadata, self.bodies, self.attempts, self.workspaces = {}, {}, {}, {}
+        self.include_previews = include_previews
         bound = [row for row in rows if row['execution'] is not None]
         for owner in sorted({row['grant']['owner'] for row in bound}):
             mine = [row for row in bound if row['grant']['owner'] == owner]
@@ -122,7 +123,7 @@ class _HistoryEvidence:
             self._stop_if(cancelled)
             # A remembered identity needs only metadata; a new one needs its
             # server-cut preview. Neither reads the full projection body.
-            reads = [(*identity, identity not in previous) for identity in identities]
+            reads = [(*identity, include_previews and identity not in previous) for identity in identities]
             for (*identity, preview), turn in zip(reads, get_turns(
                     [(conversation, turn, False,
                       HISTORY_PREVIEW_CHARACTERS if preview else None)
@@ -132,8 +133,9 @@ class _HistoryEvidence:
             self._stop_if(cancelled)
             self.attempts.update(((owner, attempt), found) for attempt, found in zip(
                 attempts, get_attempts(attempts, user_id=owner)))
-            changed = [identity for identity in identities if (owner, identity) in self.metadata
+            changed = ([identity for identity in identities if (owner, identity) in self.metadata
                        and self._needs_body(self.metadata[owner, identity], previous[identity])]
+                       if include_previews else [])
             workspaces = sorted({key for key in (
                 delivery_workspace(row, self.attempts[owner, row['execution']['attemptId']],
                                    resolve=self.resolve)
@@ -163,6 +165,8 @@ class _HistoryEvidence:
 
     def bound_turn(self, owner, identity, previews):
         """``_bound_turn`` of one page row, answered from this build's reads."""
+        if previews is None:
+            return _answer(self.metadata[owner, identity]), (None, None)
         if identity in previews[0]:
             turn = _answer(self.metadata[owner, identity])
             remembered = previews[0][identity]
@@ -173,6 +177,10 @@ class _HistoryEvidence:
 
     def attempt(self, owner, attempt_id):
         return _answer(self.attempts[owner, attempt_id])
+
+    def metadata_turn(self, owner, conversation_id, turn_id):
+        """The bound Turn metadata this build read, or the exception it raised."""
+        return _answer(self.metadata[owner, (conversation_id, turn_id)])
 
     def workspace_get(self, project_root, task_id, *, user_id):
         return _answer(self.workspaces[user_id, (project_root, task_id)])
@@ -717,6 +725,20 @@ class ProjectDispatchService:
             views.append(self._view(row, previews=previews, snapshot=page['snapshot'], evidence=evidence))
         self.history_previews.replace(owner, project, previews[1])
         return {'assignments': views, 'olderCursor': page['olderCursor'], 'newerCursor': page['newerCursor']}
+
+    def settlement_evidence(self, rows, *, cancelled=None):
+        """Bound Attempt/Turn/workspace evidence for settlement-only reads, one exchange kind by kind.
+
+        Board reads inspect many assignments but need no result body or preview.
+        Injected single-read ports keep their row-by-row calls; the returned
+        object is request-local and re-raises each failed read at its row.
+        """
+        if (not self._default_evidence_reads
+                or not getattr(self.repository, 'batched_turn_reads', False)
+                or not getattr(self.repository, 'batched_attempt_reads', False)
+                or not getattr(self.repository, 'batched_workspace_reads', False)):
+            return None
+        return _HistoryEvidence(rows, {}, cancelled or (lambda: False), include_previews=False)
 
     def cancel_for_coordinator(self, task, scope, arguments):
         """Withdraw a Worker this Coordinator binding dispatched, in any of its requests."""

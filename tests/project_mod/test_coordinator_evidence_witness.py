@@ -102,6 +102,53 @@ def test_queued_without_association_may_report_the_actual_dispatch_event():
     assert _last_evidence(repo, row) is None
 
 
+def test_settlement_evidence_reads_each_kind_once(monkeypatch):
+    from lib.project_dispatch.service import ProjectDispatchService
+
+    reads = {'turns': [], 'attempts': [], 'workspaces': []}
+    turn = {'turnId': 'turn', 'conversationId': 'worker', 'actor': 'assistant',
+            'projectionRevision': 2, 'status': 'running', 'createdAt': 1000}
+    attempt = {'attemptId': 'attempt', 'turnId': 'turn', 'conversationId': 'worker',
+               'taskId': 'work', 'status': 'running'}
+    workspace = {'task_id': 'work', 'user_id': 7, 'project_root': '/project',
+                 'origin': {}}
+
+    def get_turns(requests, *, user_id):
+        reads['turns'].append((list(requests), user_id))
+        return [turn for _ in requests]
+
+    def get_attempts(attempts, *, user_id):
+        reads['attempts'].append((list(attempts), user_id))
+        return [attempt for _ in attempts]
+
+    def find_workspaces(keys, *, user_id):
+        reads['workspaces'].append((list(keys), user_id))
+        return [workspace for _ in keys]
+
+    monkeypatch.setattr('lib.turn_lifecycle.get_turns', get_turns)
+    monkeypatch.setattr('lib.turn_lifecycle.get_attempts', get_attempts)
+    monkeypatch.setattr('lib.integration_state_repository.find_workspaces', find_workspaces)
+    repository = SimpleNamespace(workspace_get=None, batched_turn_reads=True,
+                                 batched_attempt_reads=True, batched_workspace_reads=True)
+    rows = [{'id': 'assignment', 'grant': {'owner': 7},
+             'request': {'recipientId': 'worker', 'projectPath': '/project',
+                         'profile': {'mode': 'project'}},
+             'execution': {'turnId': 'turn', 'attemptId': 'attempt', 'taskId': 'work'}}]
+    service = ProjectDispatchService(repository, commands=object())
+    evidence = service.settlement_evidence(rows)
+
+    assert reads['turns'] == [([('worker', 'turn', False, None)], 7)]
+    assert reads['attempts'] == [(['attempt'], 7)]
+    assert reads['workspaces'] == [([('/project', 'work')], 7)]
+    assert evidence.bound_turn(7, ('worker', 'turn'), None) == (turn, (None, None))
+    assert evidence.metadata_turn(7, 'worker', 'turn') == turn
+    assert evidence.attempt(7, 'attempt') == attempt
+    assert evidence.workspace_get('/project', 'work', user_id=7) == workspace
+
+    repository.batched_turn_reads = False
+    assert service.settlement_evidence(rows) is None
+
+
 @pytest.mark.parametrize('visible', ['older_active', 'not_in_page', 'unknown', 'conflicting'])
 def test_partial_or_unknown_evidence_never_proves_an_active_dispatch_idle(visible):
     from lib.conversations.coordinator_progress import _idle_evidence_inputs, idle_task_keys

@@ -108,15 +108,16 @@ def _requested_file_specs(tool_arguments: Mapping[str, Any] | None) -> list[dict
         return []
 
     requested: list[dict] = []
-    for raw in reads:
+    for index, raw in enumerate(reads, 1):
         if isinstance(raw, Mapping) and raw.get("path") is not None:
             requested.append({
+                "index": index,
                 "path": str(raw.get("path") or ""),
                 "start_line": raw.get("start_line"),
                 "end_line": raw.get("end_line"),
             })
         elif isinstance(raw, str) and raw.strip():
-            requested.append({"path": raw.strip()})
+            requested.append({"index": index, "path": raw.strip()})
     return requested
 
 
@@ -160,21 +161,24 @@ def normalize_file_read_projection_items(
                 item["media"] = str(raw.get("media"))[:32]
 
     requested = _requested_file_specs(tool_arguments)
-    represented_paths = {str(item.get("path") or "") for item in normalized}
+    # A path may occur repeatedly with different ranges (or exact duplicates).
+    # Producer indices identify occurrences; one path hit cannot establish
+    # that a missing sibling occurrence was actually read.
+    represented_indices = {int(item.get("index") or 0) for item in normalized}
     for spec in requested:
-        path = _clip_middle(spec.get("path"), _FILE_READ_PATH_CHARS)
-        if path in represented_paths:
+        index = spec["index"]
+        if index in represented_indices:
             continue
         normalized.append(file_read_result_projection_item(
-            index=len(normalized) + 1,
-            path=path,
+            index=index,
+            path=_clip_middle(spec.get("path"), _FILE_READ_PATH_CHARS),
             result=("No independently attributable preview was emitted for "
                     "this requested file."),
             start_line=spec.get("start_line"),
             end_line=spec.get("end_line"),
             status="unknown",
         ))
-        represented_paths.add(path)
+        represented_indices.add(index)
 
     normalized.sort(key=lambda item: int(item.get("index") or 0))
     for index, item in enumerate(normalized, 1):

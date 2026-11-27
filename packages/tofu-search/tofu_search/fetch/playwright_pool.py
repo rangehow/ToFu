@@ -30,7 +30,8 @@ from tofu_search.log import get_logger
 logger = get_logger(__name__)
 
 __all__ = [
-    'PlaywrightPool', 'run_browser_blocking', 'bind_browser_blocking', 'open_browser_context', 'close_browser_context',
+    'PlaywrightPool', 'PlaywrightPolicyRefusal', 'run_browser_blocking', 'bind_browser_blocking',
+    'open_browser_context', 'close_browser_context',
 ]
 
 # Default UA for browser contexts (the fetch/auth/search tasks all used the
@@ -162,6 +163,22 @@ async def _await_result(value):
     return await value if inspect.isawaitable(value) else value
 
 
+class PlaywrightPolicyRefusal(RuntimeError):
+    """A browser render cannot safely enforce the caller's source bans."""
+
+    reason = 'browser_policy_unenforceable'
+
+
+def _check_render_policy(config):
+    if config.skip_domains:
+        raise PlaywrightPolicyRefusal(
+            'Browser rendering is unavailable while search.skip_domains is non-empty: '
+            'Chromium service-worker and background requests cannot be guaranteed '
+            'to obey source bans. This render was not started; direct HTTP can '
+            'still be used with its per-request ban checks.'
+        )
+
+
 class _TaskDispatch:
     """Compatibility put interface dispatches immediately without an execution queue."""
     def __init__(self, pool):
@@ -277,9 +294,18 @@ class PlaywrightPool:
                 browser.close()
 
     def _submit_payload(self, payload):
-        runtime = self._get_runtime()
         is_kind = isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[0], str)
         kind, body = payload if is_kind else ('fetch', payload)
+        # Refuse before even starting the shared browser. The binding captured
+        # at admission belongs to this call, never to the shared resource or a
+        # different owner's concurrent call. Copy the mutable ban set as well.
+        config = None
+        if kind in ('fetch', 'auth_fetch', 'auth_search'):
+            from tofu_search.config import get_config
+            config = get_config()
+            config = config.copy(skip_domains=set(config.skip_domains or ()))
+            _check_render_policy(config)
+        runtime = self._get_runtime()
         with self._lock:
             legacy = self._kind_handlers.get(kind)
             custom = self._async_kind_handlers.get(kind)
@@ -296,6 +322,10 @@ class PlaywrightPool:
                 return await handlers[kind](browser, body)
             logger.warning('Unknown Playwright task kind=%r', kind)
             return None
+        if config is not None:
+            from tofu_search.config import bind_call_config
+            with bind_call_config(config):
+                return runtime.submit(action, needs_resource=legacy is None)
         return runtime.submit(action, needs_resource=legacy is None)
 
     def submit_task(self, kind, payload):
@@ -310,6 +340,8 @@ class PlaywrightPool:
             return None
         except CancelledError:
             return None
+        except PlaywrightPolicyRefusal:
+            raise
         except Exception as error:
             logger.warning('Playwright call unavailable: %s', error, exc_info=True)
             return None
@@ -409,6 +441,8 @@ class PlaywrightPool:
         Returns a list of result dicts (possibly empty) or None on hard
         error. The engine layer owns the per-site extractor + URL.
         """
+        from tofu_search.config import get_config
+        _check_render_policy(get_config())
         url = (payload or {}).get('url') or ''
         timeout = int((payload or {}).get('timeout') or 20)
         cookies = (payload or {}).get('cookies') or []
@@ -482,6 +516,8 @@ class PlaywrightPool:
             wait_for_rendered_source,
         )
 
+        from tofu_search.config import get_config
+        _check_render_policy(get_config())
         url = (payload or {}).get('url') or ''
         timeout = int((payload or {}).get('timeout') or 20)
         max_chars = (payload or {}).get('max_chars')
@@ -553,6 +589,8 @@ class PlaywrightPool:
 
     async def _do_fetch(self, browser, url, timeout, max_chars):
         """在专用线程内执行：打开页面 → 渲染 → 提取文本。"""
+        from tofu_search.config import get_config
+        _check_render_policy(get_config())
         # Import here to avoid circular imports — html_extract is a sibling module
         from tofu_search.fetch.browser_proxy import anonymous_browser_proxy
         from tofu_search.fetch.rendered_source import (
@@ -668,12 +706,16 @@ class PlaywrightPool:
         return self._ensure_thread()
 
     def fetch(self, url, timeout=20, max_chars=None):
+        from tofu_search.config import get_config
+        _check_render_policy(get_config())
         if not HAS_PLAYWRIGHT:
             return None
         call = self._submit_payload((url, timeout, max_chars))
         return self._wait_call(call, timeout + 30)
 
     def fetch_authenticated(self, url, cookies, proxy='', timeout=25, max_chars=None):
+        from tofu_search.config import get_config
+        _check_render_policy(get_config())
         if not HAS_PLAYWRIGHT:
             return None
         call = self.submit_task('auth_fetch', {'url':url, 'timeout':timeout,
@@ -682,6 +724,8 @@ class PlaywrightPool:
 
     def search_authenticated(self, url, cookies, proxy='', timeout=20,
                              extractor_js='[]', wait_selector=''):
+        from tofu_search.config import get_config
+        _check_render_policy(get_config())
         if not HAS_PLAYWRIGHT:
             return None
         call = self.submit_task('auth_search', {'url':url, 'timeout':timeout,

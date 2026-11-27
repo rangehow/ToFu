@@ -2214,7 +2214,13 @@ malformed-frame count, stream state, `_model_refusal`, `is_model_refusal`,
 the canonicalized usage, `normalize_usage`, `usage_cache_convention` and
 `split_input_tokens`. `scripts/gen_stream_golden.py` feeds 213 raw SSE
 bodies (the original 88 are unchanged) through the Python byte path, and
-`tests/stream_golden.rs` requires equal projections. Token-limit learning,
+`tests/stream_golden.rs` requires equal projections. The simulated provider
+capacity replies are authored as test data in
+`packages/tofu-core-rs/tests/fixtures/stream_provider_error_inputs.json`, not
+as local admission behavior in the tracked generator. The fixture-input test
+checks their raw SSE and projected errors against the unchanged golden corpus;
+the hardware-policy scan continues to cover the generator and runtime code.
+Token-limit learning,
 which mutates process-global state in Python, is recorded as the
 `learned_limit` call (`{model, limit, route_key}`) on the raised error. The
 corpus includes:

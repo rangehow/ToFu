@@ -21,6 +21,11 @@ def test_packaged_worker_observes_main_response_of_controlled_local_page(tmp_pat
             pass
 
         def do_GET(self):
+            if self.path == '/favicon.ico':
+                self.send_response(204)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
             if self.path == '/redirect':
                 self.send_response(302)
                 self.send_header('Location', '/status/429')

@@ -159,7 +159,6 @@ def test_serial_empty_or_failed_request_then_recovered_request_runs_again(rig, b
     assert {call[0] for call in fake.calls} == {fake.clock}
 
 
-@pytest.mark.xfail(strict=True, reason='streaming currently caches empty search by args across occurrences')
 @pytest.mark.parametrize('batch', [False, True], ids=['single', 'batch'])
 @pytest.mark.parametrize('phase', ['empty', 'failure', 'raise'])
 def test_streamed_empty_or_failed_occurrence_is_adopted_once_but_retry_recovers(rig, batch, phase):
@@ -257,7 +256,6 @@ def test_partial_failure_is_not_replayed_as_fresh_success_on_retry(rig, streamin
     assert len(second['results']) == 2 and 'RESULT-owner-1-conversation-a-beta' in content
 
 
-@pytest.mark.xfail(strict=True, reason='streaming batch searchDiag projection differs from serial per-query diagnostics')
 def test_streamed_batch_projects_per_query_and_primary_failure_diagnostics(rig):
     fake, _events = rig
     fake.phase = 'failure'
@@ -267,7 +265,7 @@ def test_streamed_batch_projects_per_query_and_primary_failure_diagnostics(rig):
     assert row['_batchQueries'] == ['alpha', 'beta']
 
 
-def test_cancel_after_prefetch_prevents_model_adoption(rig):
+def test_cancel_after_refused_prefetch_prevents_model_adoption(rig):
     fake, _events = rig
     task = make_task()
     args = search_args()
@@ -279,7 +277,9 @@ def test_cancel_after_prefetch_prevents_model_adoption(rig):
         accumulator.on_tool_call_ready(call)
         accumulator.reconcile_announced_rounds(assistant)
         accumulator.inject_into_cache(task)
-        assert len(fake.calls) == 1
+        # This legacy document is reconcile-class; the conservative preflight
+        # must not contact the provider before the formal occurrence.
+        assert fake.calls == []
         task['aborted'] = True
         parsed, _ = parse_tool_calls(assistant, task, round_num=0,
             tool_round_num=accumulator.tool_round_num, project_enabled=False,
@@ -292,15 +292,14 @@ def test_cancel_after_prefetch_prevents_model_adoption(rig):
         assert parsed[0][5]['status'] == 'aborted'
         assert settled[0].execution_status == 'aborted'
         assert 'RESULT-' not in messages[-1]['content']
-        assert len(fake.calls) == 1
+        assert fake.calls == []
     finally:
         accumulator.close(wait=True)
 
 
 @pytest.mark.parametrize('streaming', [
     pytest.param(False, id='serial'),
-    pytest.param(True, id='stream', marks=pytest.mark.xfail(
-        strict=True, reason='argument-addressed prefetch reuse skips the worker pre-hook')),
+    pytest.param(True, id='stream'),
 ])
 def test_pre_hook_denial_never_delivers_search_evidence(rig, monkeypatch, streaming):
     from lib.tasks_pkg.tool_hooks import HookResult
@@ -311,9 +310,7 @@ def test_pre_hook_denial_never_delivers_search_evidence(rig, monkeypatch, stream
     assert row['status'] == 'rejected'
     assert settled[0].execution_status != 'ok'
     assert 'RESULT-' not in content
-    # The stream may have speculatively read before this separate pre-hook;
-    # denial must still prevent adoption. Serial admission has no such read.
-    assert len(fake.calls) == (1 if streaming else 0)
+    assert fake.calls == [], 'a registered pre-hook must precede provider IO in both lanes'
 
 
 def test_oversized_query_never_calls_engine_in_either_lane(rig):
@@ -341,7 +338,7 @@ def test_revoked_catalog_does_not_adopt_announced_search(rig):
         accumulator.on_tool_call_ready(call)
         accumulator.reconcile_announced_rounds(assistant)
         accumulator.inject_into_cache(task)
-        assert len(fake.calls) == 1
+        assert fake.calls == []
         # Fault injection at the authorization boundary; the existing parser,
         # not this fixture, decides whether a formerly visible tool is admitted.
         task['_executable_tool_catalog'] = []
@@ -356,7 +353,7 @@ def test_revoked_catalog_does_not_adopt_announced_search(rig):
         assert parsed[0][5]['status'] == 'rejected'
         assert settled[0].execution_status == 'rejected'
         assert 'RESULT-' not in messages[-1]['content']
-        assert len(fake.calls) == 1
+        assert fake.calls == []
     finally:
         accumulator.close(wait=True)
 
@@ -416,17 +413,8 @@ def test_progress_counts_rejected_and_failed_items_without_claiming_success(rig,
         assert by_item['alpha'] is True and by_item['beta'] is False
 
 
-def test_stop_during_inflight_search_withholds_late_preview_and_settles_aborted(rig, monkeypatch):
-    from lib.tasks_pkg.handlers.search import _core
+def test_stop_before_formal_search_withholds_prefetch_and_settles_aborted(rig):
     fake, events = rig
-    entered, release = threading.Event(), threading.Event()
-
-    def waiting(*args, **kwargs):
-        entered.set()
-        assert release.wait(5), 'the fixture did not release its own search worker'
-        return fake(*args, **kwargs)
-
-    monkeypatch.setattr(_core, 'perform_web_search', waiting)
     task = make_task()
     call = {'id': 'inflight-search', 'type': 'function', 'function': {
         'name': 'web_search', 'arguments': json.dumps(search_args())}}
@@ -435,10 +423,10 @@ def test_stop_during_inflight_search_withholds_late_preview_and_settles_aborted(
     try:
         accumulator.on_tool_call_ready(call)
         accumulator.reconcile_announced_rounds(assistant)
-        assert entered.wait(5)
+        # The reconcile-class contract refuses speculative IO; Stop must still
+        # leave the formal occurrence aborted without a late preview or call.
+        assert fake.calls == []
         task['aborted'] = True
-        release.set()
-        accumulator._futures['inflight-search'][0].result(timeout=5)
         assert not any(event.get('speculativePreview') for event in events)
         accumulator.inject_into_cache(task)
         parsed, _ = parse_tool_calls(assistant, task, round_num=0,
@@ -449,19 +437,17 @@ def test_stop_during_inflight_search_withholds_late_preview_and_settles_aborted(
             project_enabled=False, tool_list=[], messages=messages, all_search_results_text=[],
             round_num=0, model='fixture',
             internal_result_sink=SimpleNamespace(capture=lambda _id, value: settled.append(value)))
-        assert len(fake.calls) == 1
+        assert fake.calls == []
         assert parsed[0][5]['status'] == 'aborted'
         assert settled[0].execution_status == 'aborted'
         assert 'RESULT-' not in messages[-1]['content']
     finally:
-        release.set()
         accumulator.close(wait=True)
 
 
 @pytest.mark.parametrize('streaming', [
     pytest.param(False, id='serial'),
-    pytest.param(True, id='stream', marks=pytest.mark.xfail(
-        strict=True, reason='speculative provider read starts before the registered pre-hook')),
+    pytest.param(True, id='stream'),
 ])
 def test_registered_block_hook_stops_provider_before_any_call(rig, monkeypatch, streaming):
     """A synthetic in-process hook is not a claim about the built-in policy."""
@@ -487,8 +473,7 @@ def test_registered_block_hook_stops_provider_before_any_call(rig, monkeypatch, 
 
 @pytest.mark.parametrize('streaming', [
     pytest.param(False, id='serial'),
-    pytest.param(True, id='stream', marks=pytest.mark.xfail(
-        strict=True, reason='speculative provider read starts before registered argument rewrite')),
+    pytest.param(True, id='stream'),
 ])
 def test_registered_rewrite_hook_hides_original_query_from_provider(rig, monkeypatch, streaming):
     """Compare exact provider arguments, not only the eventual display row."""
@@ -555,8 +540,7 @@ def test_page_preview_cache_does_not_cross_synthetic_owner_bindings(monkeypatch,
 
 @pytest.mark.parametrize('cached', [
     pytest.param(False, id='no-cache'),
-    pytest.param(True, id='prior-cache', marks=pytest.mark.xfail(
-        strict=True, reason='dedup delivery bypasses the currently registered URL blocklist hook')),
+    pytest.param(True, id='prior-cache'),
 ])
 def test_current_fetch_url_hook_also_guards_prior_cached_result(rig, monkeypatch, cached):
     """Tighten only this test process's synthetic setting; no network is used."""

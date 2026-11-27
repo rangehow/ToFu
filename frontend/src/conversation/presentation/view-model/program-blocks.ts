@@ -5,6 +5,7 @@
 import type { TurnRecord, TurnToolRound } from '../../../api/conversation-sync.generated';
 import { roundIdentityOf, type RoundIdentity } from '../round-outline';
 import { createProgramGatewayResolver } from '../program-activity';
+import { isBatchExecutionGateway, isExecutionGatewayName } from '../execution-gateway';
 import type {
   ProgramBlockViewModel,
   ConversationBlockViewModel,
@@ -88,7 +89,9 @@ export function addProgramBlocks(
   let resolveGateway: ((value: unknown) => TurnToolRound | undefined) | undefined;
   const slots = new Map<TurnToolRound, { index: number; score: number; count: number }>();
   blocks.forEach((block, index) => {
-    if (block.kind !== 'tool' || (block.name !== 'execute_program' && block.name !== 'execute_tools')) return;
+    if (block.kind !== 'tool' || !isExecutionGatewayName(block.name)) return;
+    // The actual occurrence-linked program event outranks classification of
+    // ambiguous input (for example JSON with duplicate keys).
     // Rich rows can be greedily paired across reused provider IDs. The ordered
     // segment's explicit round/scope remains authoritative for replacement.
     const identity = roundIdentityOf(block.source) ?? roundIdentityOf(block.round);
@@ -116,7 +119,9 @@ export function addProgramBlocks(
     const block = blocks[readIndex];
     const replacement = replacements.get(readIndex);
     if (replacement) blocks[writeIndex++] = replacement;
-    else if (block.kind !== 'tool' || block.name !== 'execute_tools') blocks[writeIndex++] = block;
+    else if (block.kind !== 'tool' || !isBatchExecutionGateway({
+      toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs,
+    })) blocks[writeIndex++] = block;
   }
   blocks.length = writeIndex;
   const programIndices: number[] = [];

@@ -67,14 +67,14 @@ function renderToolBlockContent(
 ): void {
   node.className = 'conversation-block conversation-block--tool';
 
-  if (isNativeProgramGateway(block.round ?? { toolName: block.name })) {
+  if (isNativeProgramGateway({ ...block.round, toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs })) {
     const reference = block.round?._snapshotToolResult;
     const loaded = loadedToolResult(node, reference);
     // A live turn announces the call (and streams its code) before a round
     // exists. A settled Turn's unanswered call is history, never in flight.
     const live = turn.status === 'pending' || turn.status === 'running';
     const status = block.round?.status ?? block.result?.status;
-    const round = { ...block.round, toolName: block.name, toolArgs: block.input,
+    const round = { ...block.round, toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs,
       status: live ? status ?? 'pending' : isActiveToolStatus(status) ? undefined : status,
       result: block.result };
     if (loaded !== undefined) { delete round._snapshotToolResult; round.toolContent = loaded; }

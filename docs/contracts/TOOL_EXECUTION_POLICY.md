@@ -1224,6 +1224,21 @@ the user can add to the workspace. Temp scratch registers nothing; forbidden
 system paths remain refused. UI drops remain stricter and require adding the
 folder first.
 
+An isolated task's shell writes are admission text, not a filesystem sandbox.
+`command_workspace_refusal` refuses a literal target that resolves to a
+canonical or peer checkout after literal `cd`/`pushd` and after substituting
+the plain literal values the command itself binds (`D=/path; touch "$D/x"`);
+Git is resolved by `git_command_scopes`, which refuses a directory only the
+shell can choose at run time. Every command still runs with the server user's
+full filesystem access: a target computed at run time (command substitution,
+`read`, an unbound or caller-exported variable), a directory a program enters
+itself (`env -C` for non-Git commands), and a program that writes by itself
+(Python, a script, a build tool) are not seen. The write/edit tool checks
+above resolve real paths; arbitrary processes are not under that check. A true
+write boundary requires an OS mechanism (read-only bind mount or Landlock over
+canonical/peer checkouts, or a separate runner UID with ACLs), which this
+policy does not provide.
+
 Same-repo worktree (2026-10-04): a write into a git worktree whose main repo
 IS a registered root (or whose repo shares its common dir with one) is a
 bounded expansion of the current project, not a silent workspace mutation: the

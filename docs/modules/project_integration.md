@@ -432,6 +432,31 @@ non-Git command. Specifications: `test_git_that_may_write_runs_only_in_the_task_
 `test_an_expansion_git_reads_as_data_leaves_the_target_resolved` in
 `tests/project_mod/test_git_command_scope.py`.
 
+**A write target is judged after the command's own literal bindings (2026-11-27).**
+Problem: `command_workspace_refusal` compared the target as written, so
+`D=<shared>; touch "$D/probe"` and `D=<shared>; cd "$D" && touch probe` were admitted while
+their literal spellings were refused. A Worker created a 5-byte probe in the shared checkout
+(removed immediately) and reported it instead of using it. Decision: before judging a
+segment, the guard substitutes only the shell variables the same command binds to plain
+literal values — standalone assignments, `export`/`readonly`, chained aliases and
+redirect-only assignment segments — in `cd`/`pushd` targets and write targets; single-quoted
+and escaped dollars stay data. This is still a textual admission gate, not a filesystem
+boundary: a value computed at run time (command substitution, `read`, a variable the command
+does not bind or the caller's exported environment), a directory changed by a program
+(`env -C` for a non-Git command, a script's own chdir), and a program that writes by itself
+remain unseen. A true write boundary requires an OS mechanism: a read-only bind mount or
+Landlock rule over canonical and peer checkouts, or a separate runner UID with ACLs; this
+guard does not provide one. Alternatives rejected: refusing every write whose target
+contains an expansion (it refuses ordinary worktree outputs such as `cargo test > "$OUT"`
+without gaining a boundary), and widening the literal check with more string patterns (each
+new spelling leaves the same unbounded class). Specifications:
+`test_variable_built_cross_checkout_writes_are_refused`,
+`test_variable_bindings_inside_the_task_worktree_stay_admitted`,
+`test_a_variable_binding_outside_every_checkout_stays_admitted`,
+`test_a_variable_binding_read_in_another_checkout_stays_admitted` and
+`test_a_single_quoted_dollar_is_a_filename_not_a_binding` in
+`tests/tasks_pkg/test_workspace_delivery.py`.
+
 Terminal intent precedes evidence release. Failed/cancelled/stopped outcomes revoke publication
 for the attempt that recorded them; checkpoint/undo evidence remains. Background commands and
 child agents fence capture.

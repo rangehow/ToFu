@@ -1368,7 +1368,12 @@ Decision: the isolated-workspace target check
 retains known literal write targets independently of whether a complete undo
 snapshot is possible. Resolve them physically and reject canonical/peer
 checkout writes; incomplete analysis remains incomplete for snapshotting.
-Opaque execution is not an operating-system sandbox. Background dispatch
+`command_workspace_refusal` also substitutes the shell variables the command
+itself binds to plain literal values (`D=/path; touch "$D/x"`, chained and
+exported ones included) before it judges a target. A target computed at run
+time, `env -C` for a non-Git command, and a program that writes by itself
+remain unseen: this is a textual admission check, not an operating-system
+sandbox. Background dispatch
 preserves the issued runtime-root context and uses the original command only
 when the existing internal receipt binds it to the exact recording wrapper.
 User arguments or a lookalike wrapper never confer that provenance. Recording

@@ -1,0 +1,107 @@
+1979376 socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0) = -1 EPERM (Operation not permitted)
+1979376 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1979376 socket(AF_INET6, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1979376 socket(AF_NETLINK, SOCK_STREAM|SOCK_CLOEXEC, NETLINK_ROUTE) = -1 EPERM (Operation not permitted)
+1979376 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+1979376 getsockname(3, {sa_family=AF_UNIX}, [128 => 2]) = 0
+1979376 getsockname(4, {sa_family=AF_UNIX}, [128 => 2]) = 0
+1979376 socketpair(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, 0, 0x7ffee8320b28) = -1 EPERM (Operation not permitted)
+1979376 connect(-1, NULL, 0)            = -1 EPERM (Operation not permitted)
+1979376 bind(-1, NULL, 0)               = -1 EPERM (Operation not permitted)
+1979376 listen(-1, 0)                   = -1 EPERM (Operation not permitted)
+1979376 accept(-1, NULL, NULL)          = -1 EPERM (Operation not permitted)
+1979376 accept4(-1, NULL, NULL, 0)      = -1 EPERM (Operation not permitted)
+1979376 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+1979376 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+1979462 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979423 socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0) = -1 EPERM (Operation not permitted)
+1979423 socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0) = -1 EPERM (Operation not permitted)
+1979462 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979473 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979462 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979469 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979469 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979470 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979469 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1979462, si_uid=1000} ---
+1979514 +++ exited with 0 +++
+1979470 ???( <unfinished ...>
+1979558 +++ exited with 0 +++
+1979496 +++ exited with 0 +++
+1979495 +++ exited with 0 +++
+1979494 +++ exited with 0 +++
+1979493 +++ exited with 0 +++
+1979492 +++ exited with 0 +++
+1979491 +++ exited with 0 +++
+1979490 +++ exited with 0 +++
+1979489 +++ exited with 0 +++
+1979488 +++ exited with 0 +++
+1979487 +++ exited with 0 +++
+1979486 +++ exited with 0 +++
+1979485 +++ exited with 0 +++
+1979484 +++ exited with 0 +++
+1979483 +++ exited with 0 +++
+1979482 +++ exited with 0 +++
+1979481 +++ exited with 0 +++
+1979479 +++ exited with 0 +++
+1979478 +++ exited with 0 +++
+1979477 +++ exited with 0 +++
+1979476 +++ exited with 0 +++
+1979475 +++ exited with 0 +++
+1979474 +++ exited with 0 +++
+1979473 +++ exited with 0 +++
+1979471 +++ exited with 0 +++
+1979470 +++ exited with 0 +++
+1979469 +++ exited with 0 +++
+1979467 +++ exited with 0 +++
+1979466 +++ exited with 0 +++
+1979480 +++ exited with 0 +++
+1979462 +++ exited with 0 +++
+1979376 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1979462, si_uid=1000, si_status=0, si_utime=2 /* 0.02 s */, si_stime=5 /* 0.05 s */} ---
+1979409 +++ exited with 0 +++
+1979410 +++ exited with 0 +++
+1979407 +++ exited with 0 +++
+1979406 +++ exited with 0 +++
+1979408 +++ exited with 0 +++
+1979420 +++ exited with 0 +++
+1979423 +++ exited with 0 +++
+1979422 +++ exited with 0 +++
+1979421 +++ exited with 0 +++
+1979415 +++ exited with 0 +++
+1979376 +++ exited with 0 +++

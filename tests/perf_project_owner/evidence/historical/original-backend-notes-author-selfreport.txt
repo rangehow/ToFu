@@ -1,0 +1,45 @@
+# Synthetic project-owner backend measurement
+
+Source under test: Git commit `840f739ac4602d9c16114d1f5c94d24413b755d0`, tree `ba865050f93d7067d347b169aa813df59f7d1238`. The production source hashes and fixture hashes are in `backend_before.json`. These are observations on one host, **not production p50/p95**, and no optimization or before/after gain is asserted.
+
+## Endpoint and authority map
+
+- The mounted sidebar/coordinator surface issues **GET** `/api/v4/project/coordination?path=…`, `/api/v4/project/coordination/progress?path=…`, and `/api/v4/project/coordination/reports?path=…` in parallel (`frontend/src/features/project-coordination-surface.ts:136-140`; registry paths in `frontend/src/api/endpoint-registry/project.ts:97-114`). The harness samples each endpoint independently and serially; it does not measure the browser's parallel navigation. The lazily opened history uses **GET** `/api/v4/project/coordination/progress/history?path=…` and its cursor (`frontend/src/runtime/sections/presence.js:243-245`; `lib/conversations/coordinator_task_history.py:592-631`). Expanded deliverables use **GET** `/api/v4/project/coordination/deliverables`; assignment lookup uses **GET** `/api/v4/project/coordination/assignments`. Their complete latency or contents were not measured here. The blueprint's `/api/v1/...` source spellings are projected under v4; `routes/__init__.py:72-98` explains mounting.
+- Project notification subscriptions share **WebSocket** `/api/push` (`routes/push.py:351`, `frontend/src/runtime/sections/push.js:398`); conversation progress reaches the open Coordinator in the ordinary v4 conversation event stream, including **GET** `/api/v4/conversations/<conversation_id>/events` (`routes/conversation_sync_v3.py:1049-1050`). These transports were mapped, not measured. `update_task_progress` and `todo_write` attach `coordinatorProgress` with project, conversation, binding revision and board revision (`lib/conversations/coordinator_progress.py:980-995`, `frontend/src/runtime/sections/ui/tool_rounds.js:445-454`); a newer valid observation triggers a fresh read (`frontend/src/features/project-coordination-surface.ts:541-558`). A local project push is a hint, not durable authority.
+- Coordinator task progress is a **full-replacement per-owner/project record under CAS**, scoped to the bound Coordinator and binding revision (`lib/conversations/coordinator_progress.py:447-488, 685-798`). Changed heads increment board revision; no-op publication does not. The same head atomically carries stable task keys and committed history delta. History indexing writes individual records after commit and overlays a committed delta even when indexing was interrupted (`lib/conversations/coordinator_task_history.py:424-488, 642-682`). This board is a model-authored display/checklist, not execution or grant authority.
+- Worker evidence is a separate owner/project/binding-scoped ProjectDispatch repository and validates actual grant identity (`lib/conversations/coordinator_progress_evidence.py:105-184`, `lib/project_dispatch/repository.py:1305-1307`). Actual task/Attempt and delivery are separate authorities. In the linked-assignment synthetic fixture a real repository, queued Attempt and SQL grant were created; no Worker was launched and the synthetic human-shaped Turn has authority **only inside its disposable test store**.
+- **GET** `/api/v4/project/board` and `/api/v4/project/feed` refer to the distinct signal-driven Project Brain, not the Coordinator task-progress CAS board. Its SQL authority appends and folds an owner/project monotonic event, projection and idempotent command receipt atomically (`lib/storage_authority_sql/operations_pkg/_project_brain.py:574-617`). On the source threshold 1200 it records checkpoint event 1201 and reclaims the older rebuildable prefix; rebuild validates scope and contiguous tail (`:620-663, 1178-1259`). This sequence is not the progress board revision.
+
+## Captured run
+
+Full raw 360 individual measured HTTP samples and their response hashes, operation counts, bodies/target lengths, all 18 groups, source and harness hashes, and environment: `backend_before.json`; also shared artifact `backend_project_owner_synthetic_840f739ac4`.
+
+Synthetic SQL Sidecar + in-process Quart test client, Python 3.12.2, SQLite 3.46.0, Linux x86_64. One warmup then **20** measured serial requests per endpoint/stage; nearest rank `sorted(samples)[ceil(p*n)-1]`, no interpolation. The timer covers synchronous test-client GET and its private event-loop setup, not bootstrap/seeding or JSON inspection. Response bytes are actual uncompressed bodies only; request bytes are ASCII request target plus zero body, excluding headers. Observed storage client attempts can include asynchronous health checks and are not SQL statements or guaranteed physical socket round trips. No timing thresholds are encoded.
+
+| In-progress tasks | `/progress` p50/p95 ms | response bytes | `/progress/history` p50/p95 ms | response bytes |
+|---:|---:|---:|---:|---:|
+| 0 | 3.15 / 4.90 | 408 | 4.15 / 6.39 | 431 |
+| 1 | 12.54 / 15.15 | 769 | 7.63 / 9.20 | 637 |
+| 8 | 25.70 / 28.36 | 2,278 | 13.84 / 17.32 | 2,086 |
+| 32 | 61.31 / 64.69 | 7,438 | 35.56 / 37.41 | 7,055 |
+
+Binding and reports results are also in the raw file. At 32 rows the normal `/progress` call made 14 storage attempts (4 `conversation.get`, 8 `record.get`, 1 `record.list`, 1 `project.dispatch.get`); occasional independent health checks made 15. Each warm request encoded a 166-byte target and empty body. The fixture uses in-progress rows without assigned Workers; it is not a claim about a real workload mix.
+
+The separate fixed-order 8-row pending-attempt fixture measured one shared assignment at **66.88 / 71.56 ms**, eight distinct assignments at **65.10 / 72.05 ms**, respectively 3,869 and 3,874 response bytes. Each arm had 20 samples and 8 actual `read_point` calls, 1 versus 8 distinct IDs. Normally 62 storage transport attempts per request: 17 `project.dispatch.get`, 16 `turn.attempt.get`, 16 `turn.get`, 8 `record.get`, 4 `conversation.get`, 1 `record.list`; health sometimes raised this to 63. These arms differ intentionally in assignment links and are not identical-output performance comparisons. The fixture counts calls without requiring the implementation to retain that count.
+
+## Consistency and coverage
+
+- A controlled one-shot failure **after** a real board CAS left the materialized history record at old revision 1 while head revision 4 carried the new delta. HTTP history showed the new value before and after a clean Sidecar restart (different PID); the next board write indexed the committed delta. Final board revision 5 and all 32 current/history rows agreed. A synthetic foreign-owner route read returned no board. The foreign-owner test changes the local `_owner` seam and is not a complete authentication test.
+- Real semantic commands created one synthetic Project Brain work item, replayed its start idempotently, advanced to the stock checkpoint at sequence 1201, then appended three new changes. After clean Sidecar restart, rebuilding from retained checkpoint plus 3 tail events reproduced the exact pre-restart projection at head 1204. SQLite integrity check was `ok`; retained event sequences were 602–1204 (603 rows). Offline post-shutdown SQLite file sizes and page facts are in the raw JSON; this is not an I/O-amplification measurement.
+- Not covered: actual browser/DOM and parallel navigation, real TCP HTTP, production traffic and load, model/Workers, running/completed assignment evidence, paged history above 64, concurrent writes, replay across a client disconnect, process crash/power-loss and full app restart, PostgreSQL or TofuDB. The clean restart and one injected application-level indexing interruption are not crash-durability proof.
+
+## Reproduce / verification
+
+```sh
+PYTHONPATH="$PWD" .venv/bin/python3 -m pytest -q -s -p no:cacheprovider \
+  tests/perf_project_owner/backend_selftest.py \
+  tests/perf_project_owner/backend_measure.py \
+  tests/perf_project_owner/backend_assignments.py
+```
+
+The output contains `BACKEND_MEASUREMENT_JSON=` and `BACKEND_ASSIGNMENTS_JSON=` lines. The saved assignment sample is from a separate final rerun of the last file after removing an accidental fixed-read-count assertion; the main sample is from the three-file run. That run was **3 passed, 0 skipped, 0 failed**; the final assignment rerun was **1 passed, 0 skipped, 0 failed**. A separate optimized-Python self-check passed, and ruff passed after fixing an initial unused-fixture lint error. Three neighboring existing API/history/checkpoint cases passed (0 skipped, 0 failed). Separate recomputation verified all 18 p50/p95 pairs, 360 HTTP 200 samples and the then-current source/fixture hashes. After capture, one trailing space was removed from `backend_assignments.py` line 143: restoring that space reproduces the recorded fixture SHA; the raw samples and their historical hash were not changed. See `README.md` for both hashes and independent-review status. No dependencies were installed; no production files were changed.

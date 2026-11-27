@@ -1,0 +1,583 @@
+1977847 socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0) = -1 EPERM (Operation not permitted)
+1977847 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1977847 socket(AF_INET6, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1977847 socket(AF_NETLINK, SOCK_STREAM|SOCK_CLOEXEC, NETLINK_ROUTE) = -1 EPERM (Operation not permitted)
+1977847 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+1977847 getsockname(3, {sa_family=AF_UNIX}, [128 => 2]) = 0
+1977847 getsockname(4, {sa_family=AF_UNIX}, [128 => 2]) = 0
+1977847 socketpair(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, 0, 0x7ffda12b2fe8) = -1 EPERM (Operation not permitted)
+1977847 connect(-1, NULL, 0)            = -1 EPERM (Operation not permitted)
+1977847 bind(-1, NULL, 0)               = -1 EPERM (Operation not permitted)
+1977847 listen(-1, 0)                   = -1 EPERM (Operation not permitted)
+1977847 accept(-1, NULL, NULL)          = -1 EPERM (Operation not permitted)
+1977847 accept4(-1, NULL, NULL, 0)      = -1 EPERM (Operation not permitted)
+1977847 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+1977847 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+1977894 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977906 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977905 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977894 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977871 socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0) = -1 EPERM (Operation not permitted)
+1977871 socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0) = -1 EPERM (Operation not permitted)
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977899 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977894 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977922 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977910 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977909 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977922 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977910 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977922 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977922 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977922 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977922 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977922 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977922 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977922 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977922 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977922 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977922 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977901 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977922 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977906 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977919 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977913 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977906 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977919 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977919 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977913 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977905 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977905 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977913 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977905 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977894 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977894 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977894 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977913 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977924 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977926 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977924 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977918 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977912 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977924 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977912 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977916 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977923 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977923 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977924 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977926 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977912 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977905 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977910 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977912 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977920 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977912 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977910 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977903 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978202 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978202 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977927 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977924 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978202 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978202 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978202 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977927 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977913 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977924 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977923 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977912 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977923 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977913 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977923 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977923 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977923 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977923 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977923 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977923 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977923 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977923 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977923 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977923 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977923 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977912 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978202 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978202 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978278 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977925 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977901 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978202 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978202 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977931 +++ exited with 0 +++
+1977921 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978202 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977907 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977927 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977906 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977926 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977927 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977920 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978202 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978202 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977905 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977920 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977907 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977905 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977920 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978202 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978202 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977897 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977900 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977925 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977925 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977925 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977925 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977925 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977925 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977925 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977925 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977925 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977925 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977925 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978202 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977925 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977925 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977907 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977926 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977926 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977914 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977910 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978160 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977907 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977906 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978278 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978340 +++ exited with 0 +++
+1977915 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977906 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1978796 +++ exited with 0 +++
+1977906 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977906 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977907 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977901 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977927 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977901 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977913 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977901 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977920 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977913 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977898 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977905 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977917 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977901 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977901 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977901 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977901 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977901 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977901 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977901 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977901 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977904 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977901 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1977901 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=1977894, si_uid=1000} ---
+1979014 +++ exited with 0 +++
+1978278 +++ exited with 0 +++
+1978202 +++ exited with 0 +++
+1978160 +++ exited with 0 +++
+1977927 +++ exited with 0 +++
+1977926 +++ exited with 0 +++
+1977925 +++ exited with 0 +++
+1977924 +++ exited with 0 +++
+1977923 +++ exited with 0 +++
+1977922 +++ exited with 0 +++
+1977921 +++ exited with 0 +++
+1977920 +++ exited with 0 +++
+1977919 +++ exited with 0 +++
+1977918 +++ exited with 0 +++
+1977917 +++ exited with 0 +++
+1977916 +++ exited with 0 +++
+1977915 +++ exited with 0 +++
+1977914 +++ exited with 0 +++
+1977913 +++ exited with 0 +++
+1977912 +++ exited with 0 +++
+1977910 +++ exited with 0 +++
+1977909 +++ exited with 0 +++
+1977907 +++ exited with 0 +++
+1977906 +++ exited with 0 +++
+1977905 +++ exited with 0 +++
+1977904 +++ exited with 0 +++
+1977903 +++ exited with 0 +++
+1977901 +++ exited with 0 +++
+1977900 +++ exited with 0 +++
+1977899 +++ exited with 0 +++
+1977898 +++ exited with 0 +++
+1977897 +++ exited with 0 +++
+1977896 +++ exited with 0 +++
+1977894 +++ exited with 0 +++
+1977853 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1977894, si_uid=1000, si_status=0, si_utime=29 /* 0.29 s */, si_stime=29 /* 0.29 s */} ---
+1977855 +++ exited with 0 +++
+1977854 +++ exited with 0 +++
+1977857 +++ exited with 0 +++
+1977856 +++ exited with 0 +++
+1977853 +++ exited with 0 +++
+1977869 +++ exited with 0 +++
+1977871 +++ exited with 0 +++
+1977868 +++ exited with 0 +++
+1977870 +++ exited with 0 +++
+1977862 +++ exited with 0 +++
+1977847 +++ exited with 0 +++

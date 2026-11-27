@@ -2642,8 +2642,10 @@ and re-read its versioned owned/tenant-scoped document in the final batch. When
 progress hydration copies that request-local document instead of doing another
 point read; it still rechecks owner, tenant, project and binding and admits the
 same version to the final witness. History or blocker links without such a
-selected document continue through their own point read. A changed or unavailable
-witness makes all dependent open rows unknown. Failed reads are not memoized, so another task can still
+selected document continue through their own point read. A source witness must
+also name the same owner/project store before any document is adopted; the
+assignment's grant tenant remains an explicit per-row check. A changed or
+unavailable witness makes all dependent open rows unknown. Failed reads are not memoized, so another task can still
 recover within the same response. Nothing is reused across requests, owners,
 projects or binding epochs. Move the existing binding/head fence after both
 projections, so a head that changed during hydration invalidates both sets of

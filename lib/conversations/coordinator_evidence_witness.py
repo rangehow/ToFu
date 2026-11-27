@@ -46,12 +46,18 @@ class EvidenceWitness:
 
     def before_assignment_read(self, repository, identity):
         """Pin before a point read when no earlier document supplied its version."""
-        if self._store(repository) is None:
+        store = self._store(repository)
+        if store is None:
             return None
         key = ('assignments', identity)
         if key not in self.documents:
             for source in self.sources:
                 if key in source.documents:
+                    # Source documents are trusted only in the repository scope
+                    # that produced them; never relabel a foreign snapshot.
+                    if source.store is None or source.store.scope != store.scope:
+                        self.valid = False
+                        return None
                     self.observe(repository, {key: source.documents[key]})
                     break
         if key in self.documents:

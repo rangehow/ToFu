@@ -141,3 +141,43 @@ def test_unadmitted_point_version_does_not_invalidate_an_unrelated_latest_row(re
     assert witness.before_assignment_read(repository, 'foreign') == 4
     repository.documents[foreign] = {'version': 5, 'value': {'record': {'id': 'foreign'}}}
     assert witness.verify()
+
+
+@pytest.mark.parametrize('owner,project', [(8, '/synthetic'), (7, '/other-synthetic')])
+def test_source_document_is_never_adopted_across_owner_or_project(repository, owner, project):
+    """A caller cannot relabel another source's selected document as its own."""
+    key = ('assignments', 'work')
+    source = EvidenceWitness()
+    source.observe(repository, {key: _document(4, 'active')})
+    other = SimpleNamespace(owner=owner, project=project, documents={})
+    other.assignment_version = lambda identity: None
+    progress = EvidenceWitness(sources=(source,))
+    assert progress.before_assignment_read(other, 'work') is None
+    assert key not in progress.documents
+    assert not progress.verify()
+
+
+def test_selected_snapshot_is_a_copy_and_requires_the_matching_version(repository):
+    key = ('assignments', 'work')
+    source = EvidenceWitness()
+    source.observe(repository, {key: _document(4, 'active')})
+    progress = EvidenceWitness(sources=(source,))
+    version = progress.before_assignment_read(repository, 'work')
+    row = progress.assignment_snapshot('work', version)
+    row['state'] = 'changed-only-in-the-copy'
+    assert source.documents[key]['value']['record']['state'] == 'active'
+    assert progress.assignment_snapshot('work', version + 1) is None
+    assert not progress.valid
+
+
+def test_snapshot_still_requires_the_callers_exact_tenant(repository):
+    from lib.conversations.coordinator_progress_evidence import _linked_row
+    key = ('assignments', 'work')
+    document = {'version': 1, 'value': {'record': {'id': 'work',
+        'request': {'projectPath': '/synthetic', 'coordinatorId': 'lead'},
+        'grant': {'owner': 7, 'tenant': 'foreign', 'bindingRevision': 3}}}}
+    source = EvidenceWitness()
+    source.observe(repository, {key: document})
+    progress = EvidenceWitness(sources=(source,))
+    scope = {'coordinatorId': 'lead', 'bindingRevision': 3}
+    assert _linked_row(repository, 7, '/synthetic', scope, 'work', 'tenant-a', witness=progress) is None

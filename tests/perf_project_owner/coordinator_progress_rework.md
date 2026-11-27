@@ -52,9 +52,86 @@ env -i HOME="$S/home" TMPDIR="$S/tmp" XDG_CONFIG_HOME="$S/config" \
   tests/storage/test_coordinator_progress_load_measurement.py
 ```
 
+## Pinned red and witness boundaries
+
+`pinned_28460f3e_red_probes.txt` is the exact synthetic two-test source used on
+commit `28460f3e402ca5b8937a2c33bcaadac70f5a68fc` (SHA-256
+`8371e54bd9c3e6e1d900e5059ad358b7555ef4a2ea0a4e7c7175c68f9c88f47c`).
+With an isolated scratch checkout of that tree, copy the text to
+`tests/storage/test_coordinator_rework_red.py` in that scratch tree and run the
+same `env -i`/guard prelude above, setting `PYTHONPATH` to
+`$S/guard:$S/baseline`, with:
+
+```sh
+cd "$S/baseline"
+env -i HOME="$S/home" TMPDIR="$S/tmp" XDG_CONFIG_HOME="$S/config" \
+  XDG_CACHE_HOME="$S/cache" XDG_DATA_HOME="$S/share" \
+  TOFU_DATA_DIR="$S/data" TOFU_PROJECT_PATH="$S/baseline" \
+  ISOLATION_ROOT="$S" ISOLATION_CHECKOUT="$C" \
+  PYTHONPATH="$S/guard:$S/baseline" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 \
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PATH='/usr/bin:/bin' \
+  "$C/.venv/bin/python3" -m pytest -q -p no:cacheprovider \
+  tests/storage/test_coordinator_rework_red.py
+```
+
+On the pinned tree both tests failed (pytest exit 1); the actual current
+executable specifications are in `tests/storage/test_coordinator_progress_witness.py`.
+The owner/project source-mismatch unit negatives also failed before the
+source-scope fence and passed after it; the production route always constructs
+its source witnesses from the same owner/project, so these artificial mixed-scope
+unit fixtures alone do not establish an externally reachable leak. Copies still
+pass explicit tenant checks, and final versioned storage checks remain mandatory.
+
 Before trusting another host's run, exercise the guard's external synthetic
 canary (`open` and `stat`, including `dir_fd`), child-process isolation and
 unowned loopback refusal. Never point it at a real data directory, a deployed
 storage credential, or an existing service. Independently test source-matched
 native behavior in an appropriate process/network sandbox; a missing native
 binary or unproved isolation remains unknown, not a pass.
+
+
+## Verification command and limitations
+
+Using the same scratch variables and `env -i` prelude, the post-merge adjacent
+suite was run with the following arguments (the xdist plugin is explicit because
+plugin autoload is disabled):
+
+```sh
+env -i HOME="$S/home" TMPDIR="$S/tmp" XDG_CONFIG_HOME="$S/config" \
+  XDG_CACHE_HOME="$S/cache" XDG_DATA_HOME="$S/share" \
+  TOFU_DATA_DIR="$S/data" TOFU_PROJECT_PATH="$S/project" \
+  ISOLATION_ROOT="$S" ISOLATION_CHECKOUT="$C" PYTHONPATH="$S/guard:$C" \
+  PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  GIT_CONFIG_NOSYSTEM=1 PATH='/usr/bin:/bin' \
+  "$C/.venv/bin/python3" -m pytest -q -n 4 -p xdist.plugin -p no:cacheprovider \
+  --basetemp="$BASE" -k 'not native' \
+  tests/project_mod/test_coordinator_progress.py \
+  tests/project_mod/test_coordinator_progress_evidence.py \
+  tests/project_mod/test_coordinator_progress_interface.py \
+  tests/project_mod/test_coordinator_progress_outcomes.py \
+  tests/project_mod/test_coordinator_progress_races.py \
+  tests/project_mod/test_coordinator_progress_replacement.py \
+  tests/project_mod/test_coordinator_task_history.py \
+  tests/project_mod/test_coordinator_evidence_witness.py \
+  tests/storage/test_coordinator_board_work_evidence.py \
+  tests/storage/test_coordinator_progress_witness.py \
+  tests/storage/test_coordinator_parallel_evidence_boundary.py \
+  tests/storage/test_storage_query_many.py \
+  tests/api/test_api_v1_project_coordination.py \
+  tests/conversation/test_conversation_sync_lineage.py \
+  tests/conversation/test_conversation_stream_ownership.py \
+  tests/project_mod/test_lead_turn_facts.py \
+  tests/project_mod/test_coordinator_session_control.py
+```
+
+The manifest `rework_test_manifest.json` records observed pytest exit codes,
+summary counts and failing/errored synthetic test names, including unsuccessful
+intermediate runs. The wider pre-final gate had four collection errors when the
+Python guard refused `git ls-files` in the global hardware-policy test. Those
+errors remain errors; a later owner-only green run does not establish that global
+gate. PostgreSQL tests skip without local test binaries. Native rework tests skip
+without a source-matched test engine and a demonstrated process/network sandbox.
+The recorded native benchmark in the predecessor is not proof for this change.
+Actual process crash/restart replay, deployed storage, frontend/network behavior,
+production P50/P95, event/serialization counts and fresh-process cold readings
+remain unverified; the first-fixture observation is not a cold process.

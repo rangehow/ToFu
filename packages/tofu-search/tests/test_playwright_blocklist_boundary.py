@@ -77,6 +77,12 @@ def owned_sites():
             if self.path == '/hold':
                 body = ('<main></main><script>fetch("/gate").then(() => '
                         'fetch("/after-cancel"));</script>')
+            elif self.path == '/hold-worker':
+                body = ('<main></main><script>'
+                        'navigator.serviceWorker.register("/sw-hold.js");</script>')
+            elif self.path == '/sw-hold.js':
+                body = ('self.addEventListener("install", event => event.waitUntil('
+                        'fetch("/gate").then(() => fetch("/after-cancel"))));')
             elif self.path == '/resources':
                 body = ('<main>Waiting for owned resources</main>'
                         '<iframe src="' + blocked + '/frame"></iframe>'
@@ -102,7 +108,7 @@ def owned_sites():
                 body = '<main>Owned archive response with readable fixture content.</main>'
             body = body.encode()
             self.send_response(200)
-            self.send_header('Content-Type', 'application/javascript' if self.path == '/sw.js'
+            self.send_header('Content-Type', 'application/javascript' if self.path.endswith('.js')
                              else 'text/html; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
@@ -132,7 +138,6 @@ def config_with(*bans):
 
 
 @REAL_BROWSER
-@pytest.mark.visual
 @pytest.mark.parametrize('scenario', ['redirect', 'relative', 'resources', 'worker'])
 def test_nonempty_ban_prevents_all_anonymous_browser_traffic(scenario):
     with owned_sites() as (origin, port, snapshot, _control):
@@ -159,7 +164,6 @@ def test_nonempty_ban_prevents_all_anonymous_browser_traffic(scenario):
 
 
 @REAL_BROWSER
-@pytest.mark.visual
 @pytest.mark.parametrize('scenario, expected', [
     ('redirect', '/redirect-target'),
     ('relative', '/relative-target'),
@@ -259,7 +263,6 @@ def test_policy_failure_is_not_swallowed_by_wait():
 
 
 @REAL_BROWSER
-@pytest.mark.visual
 def test_concurrent_owners_keep_bans_call_local_on_shared_browser():
     with owned_sites() as (origin, port, snapshot, _control):
         pool = IsolatedPool()
@@ -294,13 +297,13 @@ def test_concurrent_owners_keep_bans_call_local_on_shared_browser():
 
 
 @REAL_BROWSER
-@pytest.mark.visual
-def test_cancel_joins_context_before_pending_page_can_continue_network():
+@pytest.mark.parametrize('path', ['/hold', '/hold-worker'])
+def test_cancel_joins_context_before_pending_page_can_continue_network(path):
     with owned_sites() as (origin, _port, snapshot, control):
         pool = IsolatedPool()
         try:
             with bind_call_config(config_with()):
-                call = pool.submit_task('fetch', (origin + '/hold', 20, 0))
+                call = pool.submit_task('fetch', (origin + path, 20, 0))
             assert control.gate_entered.wait(15), snapshot()
             call.cancel_and_join()
             assert call.done()
@@ -312,7 +315,7 @@ def test_cancel_joins_context_before_pending_page_can_continue_network():
         finally:
             control.gate_release.set()
             pool.shutdown()
-        print(f'CANCEL after_cancel={after_cancel} after_shutdown={after_shutdown}', flush=True)
+        print(f'CANCEL path={path} after_cancel={after_cancel} after_shutdown={after_shutdown}', flush=True)
         assert ('allowed.localhost', '/gate') in after_cancel
         assert ('allowed.localhost', '/after-cancel') not in after_shutdown
         assert after_shutdown == after_cancel

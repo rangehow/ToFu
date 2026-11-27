@@ -96,8 +96,11 @@ operations therefore raise `PlaywrightPolicyRefusal` with reason
 they do not return an empty page or claim that the
 initial URL itself matched a ban. Direct HTTP remains available under the
 canonical per-hop matcher. With an empty ban, the existing renderer and its
-call-owned context lifecycle are unchanged. **Problem:** an allowed page can
-redirect, embed a frame, issue XHR, or launch a service worker which contacts
+call-owned context lifecycle are unchanged. The ban decision is bound to the
+call at admission; a settings change does not retroactively revoke an already
+running empty-ban render. Stop/cancel still joins its context cleanup.
+**Problem:** an allowed page can redirect, embed a frame, issue XHR, or launch
+a service worker which contacts
 a banned target before a final URL/content check. **Alternative rejected:**
 relying on `page.route` or final-content filtering without proof that all
 browser traffic and state are covered. This rule concerns the pool's built-in

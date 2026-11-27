@@ -513,3 +513,92 @@ def test_registered_rewrite_hook_hides_original_query_from_provider(rig, monkeyp
     assert seen == ['alpha']
     assert row['status'] == 'done' and settled[0].execution_status == 'ok'
     assert 'replacement' in content and '-alpha' not in content
+
+
+@pytest.mark.parametrize('max_chars', [
+    pytest.param(0, id='uncapped-no-preview-cache'),
+    pytest.param(1000, id='search-preview-cache', marks=pytest.mark.xfail(
+        strict=True, reason='process URL cache reuses owner-bound reader content across bindings')),
+])
+def test_page_preview_cache_does_not_cross_synthetic_owner_bindings(monkeypatch, max_chars):
+    """Isolated fake reader and cache; this is not a real multi-user login test."""
+    import time
+    from lib.search.browser_scope import SearchBrowserBinding, current_browser_identity
+    from tofu_search.fetch import core, utils
+
+    # Freeze just the URL cache owner's clock; do not alter any network gate.
+    class FixedClock:
+        def time(self):
+            return 1700000000
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    reader_calls = []
+
+    class OwnedReader:
+        name = 'synthetic-owned-reader'
+        def read(self, url, *, max_chars, timeout):
+            owner = current_browser_identity().user_id
+            reader_calls.append(owner)
+            return f'fixture-evidence-for-owner-{owner}'
+
+    monkeypatch.setattr(utils, 'time', FixedClock())
+    monkeypatch.setattr(core, '_fetch_cache', utils._FetchCache(name='isolated-audit'))
+    monkeypatch.setattr(core, '_get_reader', lambda _url: OwnedReader())
+    url = 'https://fixture.invalid/same-source'
+    with SearchBrowserBinding('1', 'fixture-device', 'fixture-profile').activate():
+        owner_a = core.fetch_page_content(url, max_chars=max_chars)
+    with SearchBrowserBinding('2', '', '', 'unattended').activate():
+        owner_b = core.fetch_page_content(url, max_chars=max_chars)
+    assert owner_a == 'fixture-evidence-for-owner-1'
+    assert owner_b == 'fixture-evidence-for-owner-2'
+    assert reader_calls == ['1', '2']
+
+
+@pytest.mark.parametrize('cached', [
+    pytest.param(False, id='no-cache'),
+    pytest.param(True, id='prior-cache', marks=pytest.mark.xfail(
+        strict=True, reason='dedup delivery bypasses the currently registered URL blocklist hook')),
+])
+def test_current_fetch_url_hook_also_guards_prior_cached_result(rig, monkeypatch, cached):
+    """Tighten only this test process's synthetic setting; no network is used."""
+    import lib
+    from lib.identity import PrincipalContext
+    from lib.search.url_access import url_argument_blocklist_hook
+    from lib.tasks_pkg.tool_dispatch._flags import _make_cache_key, _store_tool_result_cache_entry
+    from lib.tools.search import build_fetch_url_tool
+
+    url = 'https://fixture.invalid/restricted'
+    args = {'url': url}
+    monkeypatch.setattr(lib, 'SKIP_DOMAINS', {'fixture.invalid'}, raising=False)
+    assert url_argument_blocklist_hook('fetch_url', args, {}).action == 'block'
+
+    def unreachable(*_args, **_kwargs):
+        pytest.fail('a URL denied by the current hook must not enter its handler')
+
+    task = task_for(unreachable, 'legacy', name='fetch_url')
+    task.update(id='fetch-hook-audit', convId='fixture-conversation', _userId=1,
+                lastUserQuery='synthetic query', toolRounds=[], _tool_result_cache={},
+                _coordinatorConversationPath='')
+    task['_principalContext'] = PrincipalContext.user(
+        subject_id='user:1', owner_user_id=1).to_payload()
+    schema = build_fetch_url_tool()
+    task['_executable_tool_catalog'] = [schema]
+    task['_toolContractDocumentsByName'] = compile_execution_contract_documents([schema])
+    if cached:
+        _store_tool_result_cache_entry(task, _make_cache_key('fetch_url', args),
+            ('fixture-pre-ban-content', True, 'dedup',
+             [{'title': 'fixture page', 'url': url, 'source': 'fixture'}], None, None, None))
+    call = {'id': 'blocked-fetch', 'type': 'function', 'function': {
+        'name': 'fetch_url', 'arguments': json.dumps(args)}}
+    assistant = {'role': 'assistant', 'content': '', 'tool_calls': [call]}
+    parsed, _ = parse_tool_calls(assistant, task, round_num=0,
+        tool_round_num=0, project_enabled=False)
+    messages, settled = [assistant], []
+    execute_tool_pipeline(task, parsed, cfg=task['config'], project_path=None,
+        project_enabled=False, tool_list=[], messages=messages, all_search_results_text=[],
+        round_num=0, model='fixture',
+        internal_result_sink=SimpleNamespace(capture=lambda _id, value: settled.append(value)))
+    assert parsed[0][5]['status'] == 'rejected'
+    assert settled[0].execution_status == 'rejected'
+    assert 'fixture-pre-ban-content' not in messages[-1]['content']

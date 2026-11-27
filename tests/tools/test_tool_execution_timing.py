@@ -118,8 +118,9 @@ def test_normal_executor_uses_slow_tool_scope(clock, monkeypatch, caplog):
         args[6]['_runtimeState'] = 'done'
         return ('call-123', 'secret-content-must-not-be-logged', False)
     monkeypatch.setattr(executor, '_dispatch_admitted_tool_one', dispatch)
-    result = executor._execute_tool_one({'id':'task-123','convId':'conv-123'}, {}, 'edit_file',
-        'call-123', {}, 1, {}, {}, None, False)
+    result = executor._execute_tool_one(
+        {'id':'task-123', 'convId':'conv-123', '_userId': 1},
+        {}, 'edit_file', 'call-123', {}, 1, {}, {}, None, False)
     assert result[1] == 'secret-content-must-not-be-logged'
     assert caplog.records[-1].tofu_event_fields['phases']['handler_work']['elapsed_ms'] == 30000
     assert 'secret-content' not in caplog.text

@@ -23,6 +23,7 @@ from ._state import (
     _wake_async_waiters, POLL_WAIT_TIMEOUT,
 )
 from ._registry import _cleanup_stale, is_extension_connected
+from ._operator_ban import browser_command_policy_refusal
 from ._limits import (
     MAX_COMMANDS_PER_POLL,
 )
@@ -68,6 +69,9 @@ def send_browser_command(
         client_id, owner_user_id)
     if cancel_event is not None and cancel_event.is_set():
         return None, 'Browser command cancelled before dispatch'
+    refusal = browser_command_policy_refusal(cmd_type)
+    if refusal:
+        return None, refusal
     logger.info('[Browser] Sending command %s (timeout=%ds, owner=%s, client=%s)',
                 cmd_type, timeout, owner_user_id, client_id[:12])
     if not is_extension_connected(
@@ -196,6 +200,14 @@ def get_pending_commands(*, client_id, owner_user_id):
                 continue
             # User scope + per-client routing (user check first, fail-closed).
             if not _deliverable_to(cmd, client_id, owner_user_id):
+                continue
+            # Settings can change after enqueue. Refuse before handing the
+            # command to a device, and wake its exact waiting owner.
+            refusal = browser_command_policy_refusal(cmd['type'])
+            if refusal:
+                cmd['cancelled'] = True
+                cmd['error'] = refusal
+                cmd['event'].set()
                 continue
             cmd['picked_up'] = True
             cmd['claimed_client_id'] = client_id

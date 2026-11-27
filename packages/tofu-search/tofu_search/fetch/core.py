@@ -297,7 +297,7 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
             return True
         if result.kind == 'denied' and result.reason in {
                 'skip_domain', 'skip_domain_post_response', 'policy_unavailable'}:
-            reason = ('browser_policy_unavailable'
+            reason = ('browser_policy_unenforceable'
                       if result.reason == 'policy_unavailable' else 'skip_domain')
             _diag(reason, 'Browser policy refused the target before publishing content.')
             return True

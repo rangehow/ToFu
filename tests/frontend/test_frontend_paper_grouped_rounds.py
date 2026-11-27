@@ -53,6 +53,10 @@ for (let n=1; n<=101; n++) {
 }
 const expected = Array.from({length:101}, (_,i)=>String(i+1));
 const originalEvents = JSON.stringify(events);
+function exactIdentities(rounds) {
+  return rounds.length === 101 && rounds.every((row,i) => row.roundNum === i+1
+    && row.toolCallId === `call-${i+1}` && row.query === `Synthetic query ${i+1}`);
+}
 function ingest(state, apply) {
   for (const event of events) paperIngestEvent(state, event, apply);
   // Push/poll overlap must not duplicate or replace a projected round.
@@ -84,14 +88,14 @@ function assertPanel(name, container) {
 (async () => {
 const assistant = {role:'assistant', content:'', status:'done', toolRounds:[]};
 ingest(assistant, qa.applyQAEvent);
-check('qa_projection_exact_ids', assistant.toolRounds.map(row=>row.toolCallId).join(',') === expected.map(n=>`call-${n}`).join(','));
+check('qa_projection_exact_ids', exactIdentities(assistant.toolRounds));
 featureRegistry._paperQAHistory = [assistant];
 qa.renderPaperQA();
 assertPanel('qa', document.getElementById('paperQAMessages'));
 
 const stream = rec.newRecStream('offline fixture');
 ingest(stream, rec.applyRecommendEvent); stream.status='done';
-check('rec_projection_count', stream.toolRounds.length === 101);
+check('rec_projection_exact_ids', exactIdentities(stream.toolRounds));
 featureRegistry._recStream = stream;
 rec.paintRecommendNow();
 const research = document.querySelector('[data-rec-research]');
@@ -117,7 +121,7 @@ const applyReport = reports.createReportEventProjection({ isActivePaper:()=>true
   viewFor:()=>viewPort, setPaperHash:()=>{}, rememberSnapshot:()=>{},
   persistReviewVenue:()=>{}, applyResolvedTitle:()=>{} });
 ingest(state, applyReport); state.status='done';
-check('report_projection_count', state.toolRounds.length === 101 && state.segments.length === 101);
+check('report_projection_exact_ids', exactIdentities(state.toolRounds) && state.segments.length === 101);
 const view = {kind:'report', containerId:'reportContent', idPrefix:'report', stream:state};
 _paintReportFromState(view);
 assertPanel('report_timeline', document.getElementById('reportToolZone'));
@@ -165,14 +169,14 @@ featureRegistry._activePaperId = 'paper-fixture';
 featureRegistry._paperParsedText = 'synthetic source';
 window._paperHash = 'a'.repeat(32);
 await qa.sendPaperQuestion();
-check('qa_actual_start_and_poll', featureRegistry._paperQAHistory.at(-1).toolRounds.length === 101 && !subscriptions.has('qa-task'));
+check('qa_actual_start_and_poll', exactIdentities(featureRegistry._paperQAHistory.at(-1).toolRounds) && !subscriptions.has('qa-task'));
 assertPanel('qa_start', document.getElementById('paperQAMessages'));
 // A fresh view starts from defaults; the earlier view intentionally retained
 // its own reader choice during reconciliation.
 document.getElementById('paperPdfViewer').replaceChildren();
 await rec.recommendPapers('synthetic description');
 rec.paintRecommendNow();
-check('recommend_actual_start_and_poll', featureRegistry._recStream.toolRounds.length === 101 && !subscriptions.has('rec-task'));
+check('recommend_actual_start_and_poll', exactIdentities(featureRegistry._recStream.toolRounds) && !subscriptions.has('rec-task'));
 const startedResearch = document.querySelector('[data-rec-research]'); startedResearch.open=true;
 assertPanel('recommend_start', startedResearch);
 
@@ -189,7 +193,7 @@ const startedView = {kind:'report',containerId:'reportContent',idPrefix:'report'
   langKey:()=> 'en', uiLang:()=> 'en', model:'fixture', cache:'', stream:null};
 await reportRuntime.generatePaperReport(false, startedView);
 await reportPaint;
-check('report_actual_start_and_poll', startedView.stream.toolRounds.length === 101 && startedView.stream.segments.length === 101);
+check('report_actual_start_and_poll', exactIdentities(startedView.stream.toolRounds) && startedView.stream.segments.length === 101);
 assertPanel('report_start', document.getElementById('reportToolZone'));
 reportRuntime.resetReportLocalState(startedView);
 check('report_subscription_released', !subscriptions.has('report-task'));

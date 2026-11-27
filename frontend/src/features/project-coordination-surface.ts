@@ -70,6 +70,7 @@ export function createProjectCoordinationSurface(ports: {
 }) {
   let alive = true, generation = 0, pending = false;
   let flight: AbortController | null = null;
+  let recoveringFlight = false;
   // Failed binding demand that recovery signals retry: either shown, or kept stale behind a confirmed binding.
   let bindingFailed = false, bindingStale = false, bindingConfirmed = false;
   // The board starts folded to its one-line head: the sidebar already lists the
@@ -133,12 +134,12 @@ export function createProjectCoordinationSurface(ports: {
   };
   /* Every read is a project-level fact, so one settled set remains a valid
    * first paint for any conversation of that project while fresh reads run. */
-  const readProject = (scope: ProjectCoordinationPorts, binding: Promise<CoordinationBinding>, signal: AbortSignal) => Promise.allSettled([
-    binding,
-    scope.progress ? read(() => scope.progress!.read(scope.path, signal)) : Promise.resolve(null),
-    scope.reports ? read(() => scope.reports!.read(scope.path, signal)) : Promise.resolve(undefined),
-  ]);
-  type ProjectReads = Awaited<ReturnType<typeof readProject>>;
+  const readProject = (scope: ProjectCoordinationPorts, binding: Promise<CoordinationBinding>, signal: AbortSignal) => {
+    const progress = scope.progress ? read(() => scope.progress!.read(scope.path, signal)) : Promise.resolve(null);
+    const reports = scope.reports ? read(() => scope.reports!.read(scope.path, signal)) : Promise.resolve(undefined);
+    return { progress, reports, all: Promise.allSettled([binding, progress, reports]) };
+  };
+  type ProjectReads = Awaited<ReturnType<typeof readProject>['all']>;
   /* Newest read set of the mounted project whose binding resolved. A
    * conversation switch inside that project repaints the canvas from it at
    * once: blanking it until every fresh read landed (up to seconds) collapsed
@@ -205,7 +206,16 @@ export function createProjectCoordinationSurface(ports: {
     row.append(mark, body, actions);
     ports.sidebar.replaceChildren(row);
   }
-  function invalidate() { pending = true; void refresh(true); }
+  function invalidate(reason?: 'reconnect') {
+    if (reason === 'reconnect') {
+      if (flight && !recoveringFlight) {
+        // A transport left behind by a restart may never answer. Fence it before
+        // starting the one recovery read; duplicate reconnects join that read.
+        generation++; flight.abort(); flight = null; pending = false; recoveringFlight = true;
+      } else if (!flight) recoveringFlight = true;
+    }
+    pending = true; void refresh(true);
+  }
   /* Recovery signals retry failed demand, never ordinary list renders or a timer
    * of this surface. Besides its own browser events, the application's shared
    * revalidation (push reconnect, backend recovery, its reconcile) calls
@@ -241,7 +251,7 @@ export function createProjectCoordinationSurface(ports: {
       const projectChanged = projectKey !== projectSignature;
       projectSignature = projectKey;
       signature = key; generation++;
-      flight?.abort(); flight = null; pending = false;
+      flight?.abort(); flight = null; pending = false; recoveringFlight = false;
       dropBoardCard();
       if (projectChanged) {
         bindingFailed = false; bindingStale = false; bindingConfirmed = false;
@@ -275,10 +285,13 @@ export function createProjectCoordinationSurface(ports: {
     const valid = () => alive && own === generation && norm(scope.currentPath()) === norm(scope.path)
       && (ports.mode === 'sidebar' || !scope.currentConversation || scope.currentConversation() === scope.currentConversationId);
     const bindingRequest = read(() => scope.binding(scope.path, controller.signal));
-    const allReads = readProject(scope, bindingRequest, controller.signal);
+    const projectReads = readProject(scope, bindingRequest, controller.signal);
+    const allReads = projectReads.all;
+    let reportSettled = false;
+    void projectReads.reports.then(() => { reportSettled = true; }, () => { reportSettled = true; });
     /* `resumed` repaints from settled reads inside a conversation switch; the
      * conversation list it would refresh has not changed. */
-    const paint = async (results: ProjectReads, detailsPending = false, resumed = false) => {
+    const paint = async (results: ProjectReads, detailsPending = false, resumed = false, reportPending = false) => {
       const [bindingRead, progressRead, reportRead] = results;
       if (!valid()) return;
       if (bindingRead.status === 'rejected' && (ports.canvas.childElementCount || ports.mode === 'sidebar' && ports.sidebar.childElementCount)) {
@@ -291,13 +304,30 @@ export function createProjectCoordinationSurface(ports: {
           bindingStale = true; return;
         }
         bindingFailed = true;
-        const pendingRow = ports.mode === 'sidebar'
+        const denial = failure.status === 401 || failure.status === 403;
+        const deniedFocus = denial && (ports.sidebar.contains(document.activeElement) || ports.canvas.contains(document.activeElement));
+        if (denial) {
+          // A denial is evidence against continued visibility, not an offline
+          // retry: remove the old board and cached navigation authority.
+          coordinatorByPath.delete(norm(scope.path)); settled = undefined; lastReport = undefined;
+          bindingConfirmed = false; unreadInView = null; dropBoardCard(); ports.canvas.replaceChildren();
+          if (ports.mode !== 'canvas' && norm(ports.sidebarPath()) === norm(scope.path)) {
+            paintSidebarPending(scope.path);
+          }
+        }
+        const pendingRow = ports.mode !== 'canvas'
           ? ports.sidebar.querySelector<HTMLElement>('.coordination-leader[aria-busy="true"]') : null;
         if (pendingRow) {
-          pendingRow.removeAttribute('aria-busy');
-          pendingRow.dataset.coordinatorId = '';
-          const meta = pendingRow.querySelector('.coordination-leader-meta');
+          // Cloning also removes cached click/key handlers: an unavailable
+          // binding cannot retain a navigation target behind an error label.
+          const safeRow = pendingRow.cloneNode(true) as HTMLElement;
+          safeRow.removeAttribute('aria-busy'); safeRow.removeAttribute('role'); safeRow.removeAttribute('tabindex');
+          safeRow.dataset.coordinatorId = '';
+          safeRow.querySelector('.coordination-leader-go')?.remove();
+          const meta = safeRow.querySelector('.coordination-leader-meta');
           if (meta) meta.textContent = t('projectCoordination.error');
+          pendingRow.replaceWith(safeRow);
+          coordinatorByPath.delete(norm(scope.path));
           /* The cached identity no longer applies, so the list must stop hiding
            * the conversation it claimed. The re-render's own refresh returns at
            * the unchanged signature; it does not queue another read. */
@@ -305,16 +335,20 @@ export function createProjectCoordinationSurface(ports: {
         }
         const host = ports.mode === 'sidebar' ? ports.sidebar : ports.canvas;
         host.querySelector('.coordination-read-error')?.remove();
-        const warning = document.createElement('div'); warning.className = 'coordination-read-error'; warning.setAttribute('role', 'status');
+        const warning = document.createElement('div'); warning.className = 'coordination-read-error'; warning.dataset.kind = 'binding'; warning.setAttribute('role', 'status');
         const cause = failure.code === 'timeout' ? t('err.k.timeout.chip')
           : failure.code === 'network' ? t('err.k.network.chip') : failure.message;
-        warning.append(coordinationText(`${t('projectCoordination.error')} · ${cause}`, 'small'),
-          createButton({ label: t('projectCoordination.retry'), size: 'sm', variant: 'ghost', onClick: invalidate }));
-        host.append(warning); return;
+        const retry = createButton({ label: t('projectCoordination.retry'), size: 'sm', variant: 'ghost', onClick: () => invalidate() });
+        warning.append(coordinationText(`${t('projectCoordination.error')} · ${cause}`, 'small'), retry);
+        host.append(warning);
+        if (deniedFocus) retry.focus({ preventScroll: true });
+        return;
       }
       bindingFailed = bindingRead.status === 'rejected'; bindingStale = false;
-      ports.canvas.querySelector('.coordination-read-error')?.remove();
-      ports.sidebar.querySelector('.coordination-read-error')?.remove();
+      // Recovery clears binding errors immediately. A report warning stays
+      // until report evidence changes, including on an identical repaint.
+      ports.canvas.querySelector('.coordination-read-error[data-kind="binding"]')?.remove();
+      ports.sidebar.querySelector('.coordination-read-error[data-kind="binding"]')?.remove();
       const binding: CoordinationBinding | null = bindingRead.status === 'fulfilled' ? bindingRead.value : null;
       // A Coordinator without a progress port (the Router Watchdog) has no board to show.
       const coordinatorChat = ports.mode !== 'sidebar' && binding?.availability === 'available'
@@ -325,19 +359,31 @@ export function createProjectCoordinationSurface(ports: {
         if (!valid()) return;
       }
       const boardViewUnavailable = !!(coordinatorChat && scope.progress && !createBoard);
-      const progressUnavailable = progressRead.status === 'rejected';
       const progress = progressRead.status === 'fulfilled' ? progressRead.value : null;
-      // A board belongs to exactly one binding; a replaced Coordinator starts empty.
-      const progressBoard: CoordinatorProgressBoard | null = progress && binding
-        && progress.conversationId === binding.conversationId && progress.bindingRevision === binding.revision
-        ? progress.board : null;
+      // A board belongs to the exact project and binding, never merely a
+      // conversation ID that another project or older binding can share.
+      const progressMatches = !progress || !!binding && typeof progress.projectPath === 'string'
+        && norm(progress.projectPath) === norm(scope.path)
+        && progress.conversationId === binding.conversationId && progress.bindingRevision === binding.revision;
+      const progressUnavailable = progressRead.status === 'rejected' || !progressMatches;
+      const progressBoard: CoordinatorProgressBoard | null = progress && progressMatches ? progress.board : null;
       const translation = progressBoard ? progress?.translation : undefined;
       const workEvidence = progressBoard && !detailsPending && !resumed ? progress?.workEvidence : undefined;
 
-      if (!detailsPending && reportRead.status === 'fulfilled') lastReport = reportRead.value;
-      const report = lastReport?.conversationId === binding?.conversationId
-        && lastReport?.bindingRevision === binding?.revision ? lastReport : undefined;
-      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressUnavailable, boardViewUnavailable, report]);
+      const returnedReport = reportRead.status === 'fulfilled' ? reportRead.value : undefined;
+      const reportMatches = !returnedReport || !!binding && typeof returnedReport.projectPath === 'string'
+        && norm(returnedReport.projectPath) === norm(scope.path)
+        && returnedReport.conversationId === binding.conversationId && returnedReport.bindingRevision === binding.revision;
+      const reportFailure = !detailsPending && !reportPending
+        ? reportRead.status === 'rejected' ? apiFailure(reportRead.reason)
+          : !reportMatches ? apiFailure(new Error(t('projectCoordination.unavailable'))) : null : null;
+      if (!reportMatches || reportFailure && (reportFailure.status === 401 || reportFailure.status === 403)) lastReport = undefined;
+      if (!detailsPending && !reportPending && reportRead.status === 'fulfilled' && reportMatches) lastReport = returnedReport;
+      const report = lastReport && typeof lastReport.projectPath === 'string' && norm(lastReport.projectPath) === norm(scope.path)
+        && lastReport.conversationId === binding?.conversationId
+        && lastReport.bindingRevision === binding?.revision ? lastReport : undefined;
+      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressUnavailable, boardViewUnavailable, report,
+        reportFailure && [reportFailure.code, reportFailure.status, reportFailure.message]]);
       if (facts === rendered) return;
       rendered = facts;
       bindingConfirmed = bindingRead.status === 'fulfilled';
@@ -349,6 +395,7 @@ export function createProjectCoordinationSurface(ports: {
       const focusLabel = focusHost ? focused?.textContent : null;
 
       const focusKey = focusHost && focused instanceof HTMLElement ? focused.dataset.coordinationFocus : undefined;
+      const focusLeader = focused instanceof HTMLElement && focused.matches('.coordination-leader[role="button"]');
       const details = () => { if (valid()) ports.details(scope); };
       const history = () => { if (valid()) ports.history(scope, { subscribe: subscribeBoard }); };
       const navigate = (id: string) => {
@@ -444,6 +491,15 @@ export function createProjectCoordinationSurface(ports: {
           row.append(actions);
         }
         ports.sidebar.append(row);
+        if (reportFailure) {
+          const warning = document.createElement('div'); warning.className = 'coordination-read-error'; warning.dataset.kind = 'report';
+          warning.setAttribute('role', 'status');
+          const cause = reportFailure.code === 'timeout' ? t('err.k.timeout.chip')
+            : reportFailure.code === 'network' ? t('err.k.network.chip') : reportFailure.message;
+          warning.append(coordinationText(`${t('projectCoordination.error')} · ${cause}`, 'small'),
+            createButton({ label: t('projectCoordination.retry'), size: 'sm', variant: 'ghost', onClick: () => invalidate() }));
+          ports.sidebar.append(warning);
+        }
       }
       // The sidebar owns navigation only, never the active conversation canvas.
       if (ports.mode !== 'sidebar' && binding?.availability === 'available' && binding.conversationId === scope.currentConversationId) {
@@ -464,7 +520,7 @@ export function createProjectCoordinationSurface(ports: {
           const warning = document.createElement('div'); warning.className = 'coordination-read-error';
           warning.setAttribute('role', 'status');
           warning.append(coordinationText(t('coordinatorProgress.unavailable'), 'small'),
-            createButton({ label: t('projectCoordination.retry'), size: 'sm', variant: 'ghost', onClick: invalidate }));
+            createButton({ label: t('projectCoordination.retry'), size: 'sm', variant: 'ghost', onClick: () => invalidate() }));
           ports.canvas.append(warning);
         }
         const latest = report?.unread ? report.latest : null;
@@ -496,11 +552,12 @@ export function createProjectCoordinationSurface(ports: {
           label: t('projectCoordination.returnCoordinator'), size: 'sm', variant: 'ghost', onClick: () => navigate(binding.conversationId),
         }));
       }
-      if (!binding && ports.mode !== 'canvas') ports.sidebar.append(createButton({ label: t('projectCoordination.retry'), size: 'sm', onClick: invalidate }));
+      if (!binding && ports.mode !== 'canvas') ports.sidebar.append(createButton({ label: t('projectCoordination.retry'), size: 'sm', onClick: () => invalidate() }));
 
       if (focusHost) {
-        const replacement = [...focusHost.querySelectorAll<HTMLElement>('button, summary, [data-coordination-focus]')]
-          .find(node => focusKey ? node.dataset.coordinationFocus === focusKey : node.textContent === focusLabel);
+        const replacement = focusLeader ? focusHost.querySelector<HTMLElement>('.coordination-leader[role="button"]')
+          : [...focusHost.querySelectorAll<HTMLElement>('button, summary, [data-coordination-focus]')]
+            .find(node => focusKey ? node.dataset.coordinationFocus === focusKey : node.textContent === focusLabel);
         replacement?.focus({ preventScroll: true });
       }
       if (!resumed) ports.changed?.();
@@ -521,13 +578,20 @@ export function createProjectCoordinationSurface(ports: {
           { status: 'fulfilled', value: undefined },
         ], true);
         if (!valid() || bindingRead.status === 'rejected') { controller.abort(); return; }
+        // The work headline is independent of unread-report metadata. A slow
+        // report must not leave a completed board looking like a loading row.
+        const [progressRead] = await Promise.allSettled([projectReads.progress]);
+        if (!valid()) return;
+        if (!reportSettled) await paint([
+          bindingRead, progressRead, { status: 'fulfilled', value: undefined },
+        ], false, false, true);
       }
       const reads = await allReads;
       if (own === generation && reads[0].status === 'fulfilled') settled = { path: scope.path, reads };
       await paint(reads);
     } finally {
       if (flight === controller) {
-        flight = null;
+        flight = null; recoveringFlight = false;
         if (alive && pending) void refresh(true);
         else if (alive && !valid()) void refresh();
       }
@@ -546,7 +610,8 @@ export function createProjectCoordinationSurface(ports: {
    * revision than the one shown re-reads the board in place. */
   function observeProgress(progress: CoordinatorProgressObservation) {
     const reads = settled?.reads;
-    if (!alive || !reads || reads[0].status !== 'fulfilled' || !Number.isInteger(progress?.revision)) return;
+    if (!alive || !reads || reads[0].status !== 'fulfilled' || !Number.isInteger(progress?.revision)
+      || norm(progress.projectPath) !== norm(settled!.path)) return;
     const binding = reads[0].value;
     if (binding.availability !== 'available' || binding.conversationId !== progress.conversationId
       || binding.revision !== progress.bindingRevision) return;

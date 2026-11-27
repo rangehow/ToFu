@@ -67,7 +67,7 @@ export interface LiveState { teams: LiveTeam[]; started: boolean; error: string;
  * channel's `lead_deliverable` hint naming the conversation that has a new one ('' after a push reconnect: any). */
 export interface DeliverablesSource {
   read(conversationId: string, projectPath: string, cursor: string | null, signal: AbortSignal): Promise<LeadDeliverablePage>;
-  subscribe(changed: (conversationId: string) => void): () => void;
+  subscribe(changed: (conversationId: string, reason?: 'reconnect') => void): () => void;
 }
 export interface WorldLive {
   state: LiveState; start(): Promise<void>; refreshAll(): void; stop(): void;
@@ -125,13 +125,15 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   const store = createFactStore();
   let factsSupported = true;
   let factsInFlight = false;
+  let factsFlight: AbortController | null = null;
+  let factsRecovering = false;
   let factsAgain = false;
   let factsStale = false;
   const heldFrames: FactFrame[] = [];
   const rowReads = new Map<string, { again: boolean }>();
   const hinted = new Map<LiveTeam, { timer: number; lead: boolean }>();
   const releases: Array<() => void> = [];
-  const deliverableListeners = new Set<(conversationId: string) => void>();
+  const deliverableListeners = new Set<(conversationId: string, reason?: 'reconnect') => void>();
 
   const readers: { [K in SourceName]: (team: LiveTeam, signal: AbortSignal) => Promise<NonNullable<LiveTeam[K]['value']>> } = {
     team: (team, signal) => project.workerConversations(team.key, undefined, signal),
@@ -215,10 +217,16 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     for (const team of state.teams) refreshTeam(team);
   }
 
-  function readFacts() {
-    if (factsInFlight) { factsAgain = true; return; }
-    factsInFlight = true;
-    void project.routerOffice(lifetime.signal).then(snapshot => {
+  function readFacts(replace = false) {
+    if (factsInFlight) {
+      if (!replace || factsRecovering) { factsAgain = true; return; }
+      factsFlight?.abort(); factsFlight = null; factsInFlight = false; factsAgain = false;
+    }
+    const controller = new AbortController();
+    factsFlight = controller; factsInFlight = true; factsRecovering = replace;
+    const valid = () => !lifetime.signal.aborted && factsFlight === controller && !controller.signal.aborted;
+    void project.routerOffice(controller.signal).then(snapshot => {
+      if (!valid()) return;
       const before = store.view()?.facts ?? null;
       store.reset(snapshot);
       factsSupported = true;
@@ -230,14 +238,15 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       }
       for (const frame of heldFrames.splice(0)) applyFrame(frame);
     }, (error: { status?: number }) => {
+      if (!valid()) return;
       factsInFlight = false;
-      if (lifetime.signal.aborted) return;
       // An older server has no office facts: the derived reads stay the source.
       if (error?.status === 404) factsSupported = false;
       store.clear();
       heldFrames.length = 0;
     }).finally(() => {
-      if (lifetime.signal.aborted) return;
+      if (!valid()) return;
+      factsFlight = null; factsRecovering = false;
       state.facts = store.view();
       factsUnanswered = false;
       state.loading = discovering;
@@ -350,9 +359,9 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       releases.push(push.onReconnect(() => {
         // Frames may have been lost, and a restarted server may now have office facts.
         factsSupported = true;
-        readFacts();
+        readFacts(true);
         for (const team of state.teams) refreshTeam(team);
-        for (const listener of deliverableListeners) listener('');
+        for (const listener of deliverableListeners) listener('', 'reconnect');
       }));
     }
     readFacts();
@@ -405,7 +414,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       },
     },
     stop: () => {
-      lifetime.abort();
+      lifetime.abort(); factsFlight?.abort(); factsFlight = null;
       deliverableListeners.clear();
       for (const release of releases.splice(0)) release();
       for (const entry of hinted.values()) window.clearTimeout(entry.timer);

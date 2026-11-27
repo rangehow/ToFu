@@ -101,8 +101,9 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     answered: decision => { answered.add(answerKey(decision.conversationId, decision.guidanceId)); schedule(); },
     open: item => { deliverables.open(item); },
     downloadUrl: artifactId => shell.downloadUrl(artifactId),
-    more: () => { const id = panel.person(); if (id) journals.more(id); },
-    retry: () => { const id = panel.person(); if (id) journals.retry(id); },
+    more: () => { if (activeJournal) journals.more(activeJournal.id, activeJournal.path); },
+    retry: () => { if (activeJournal) journals.retry(activeJournal.id, activeJournal.path); },
+    cancel: () => { if (activeJournal) journals.cancel(activeJournal.id, activeJournal.path); },
     confirmDefault: decision => shell.confirmDefault(decision.conversationId, decision.guidanceId),
   });
   const empty = document.createElement('p');
@@ -154,13 +155,19 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   }
 
   let panelFocus: DeskDocument['ref'] | undefined;
+  let activeJournal: { id: string; path: string } | undefined;
   let briefSignature = '';
   /** Repaints the brief only when what it shows changed, so reading, focus and selection survive live updates. */
   function showBrief(personId: string, force = false): boolean {
     const person = personOf(personId);
     if (!person) return false;
     const input = inputs.get(person.team);
-    const journal = journals.get(personId, input?.reports?.projectPath || person.team);
+    const path = input?.reports?.projectPath || person.team;
+    if (activeJournal && (activeJournal.id !== personId || activeJournal.path !== path)) {
+      journals.close(activeJournal.id, activeJournal.path);
+    }
+    activeJournal = { id: personId, path };
+    const journal = journals.get(personId, path);
     const brief = projectBrief(person, input, now(), panelFocus, journal);
     const who = identity(person);
     const signature = JSON.stringify([brief, who, Math.floor(now() / 60_000)]);
@@ -224,6 +231,8 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
   }
 
   function closePanel() {
+    if (activeJournal) journals.close(activeJournal.id, activeJournal.path);
+    activeJournal = undefined;
     panel.hide();
     dock('closed');
     scene.select(null);

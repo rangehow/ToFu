@@ -14,6 +14,7 @@ vi.mock('../i18n', () => ({ t: (key: string) => key }));
 // The composed runtime's prelude import every presence.js harness below resolves as a free identifier.
 Object.assign(globalThis, { backgroundAgentContextHost });
 const passiveReads = { coordinatorReports: async () => undefined, coordinatorBudget: async () => null, coordinatorProgress: async () => null,
+  leadDeliverables: async (conversationId: string) => ({ conversationId, items: [], tasks: [], otherCount: 0, nextCursor: null }),
   workerConversations: async () => ({ conversations: [], nextCursor: null, coverage: 'complete' }) };
 // presence.js also bridges the Global Router, its owner delegation and the Watchdog entries; these coordination specs stub them.
 const routerStub = 'const createGlobalRouterEntry = () => ({ refresh() {}, destroy() {}, home() { return \'\'; }, conversationId() { return \'\'; } });\n'
@@ -296,11 +297,17 @@ const facts = frozen({
   coordinatorProgress: { projectPath: '/project', conversationId: 'leader', bindingRevision: 4, board: { revision: 1, updatedAt: 1,
     summary: 'Ship the release by Friday.', tasks: [{ title: 'Ship the release', status: 'in_progress' }] } },
 });
-const coordinatorReads = () => ({ ...Object.fromEntries(Object.entries(facts)
-  .map(([name, value]) => [name, vi.fn(async () => value)])),
-  workerConversations: vi.fn(async () => ({ conversations: [], nextCursor: null, coverage: 'complete' })) }) as Record<keyof typeof facts, ReturnType<typeof vi.fn>>;
+const coordinatorReads = () => {
+  return { ...Object.fromEntries(Object.entries(facts)
+    .map(([name, value]) => [name, vi.fn(async () => value)])),
+    workerConversations: vi.fn(async () => ({ conversations: [], nextCursor: null, coverage: 'complete' })),
+    leadDeliverables: vi.fn(async (conversationId: string) =>
+      ({ conversationId, items: [], tasks: [], otherCount: 0, nextCursor: null })) } as unknown as Record<keyof typeof facts, ReturnType<typeof vi.fn>>;
+};
+// The optional board helper's summary is not a project-fact push read.
 const issued = (reads: Record<string, ReturnType<typeof vi.fn>>) =>
-  Object.fromEntries(Object.entries(reads).map(([name, read]) => [name, read.mock.calls.length]));
+  Object.fromEntries(Object.entries(reads).filter(([name]) => name !== 'leadDeliverables')
+    .map(([name, read]) => [name, read.mock.calls.length]));
 const nextTask = () => new Promise(resolve => setTimeout(resolve, 0));
 const projectFrame = { channel: 'project', taskId: '0123456789abcdef', type: 'project.changed' };
 
@@ -690,4 +697,20 @@ it('never joins reads whose path, cursor or command differ', () => {
   expect(reads.coordinationAssignments).toHaveBeenCalledTimes(4);
   expect(reads.workerConversations).toHaveBeenCalledTimes(2);
   expect(reads.coordination).toHaveBeenCalledTimes(2);
+});
+
+
+it('does not start an underlying coordination read for an already-aborted caller', async () => {
+  const join = createSameTaskReadJoin(), controller = new AbortController();
+  controller.abort();
+  const read = vi.fn(async () => 'unexpected');
+  await expect(join(['binding', '/synthetic'], controller.signal, read)).rejects.toBe(controller.signal.reason);
+  expect(read).not.toHaveBeenCalled();
+  let finish!: (value: string) => void;
+  const activeRead = vi.fn((_signal: AbortSignal) => new Promise<string>(resolve => { finish = resolve; }));
+  const active = join(['binding', '/synthetic'], undefined, activeRead);
+  await expect(join(['binding', '/synthetic'], controller.signal, activeRead)).rejects.toBe(controller.signal.reason);
+  expect(activeRead).toHaveBeenCalledTimes(1);
+  expect(activeRead.mock.calls[0][0].aborted).toBe(false);
+  finish('ok'); await expect(active).resolves.toBe('ok');
 });

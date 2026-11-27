@@ -66,7 +66,7 @@
           },
           subscribe: function (refresh) {
             pushSubscribe('project', '*', refresh);
-            var stopReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(refresh) : null;
+            var stopReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(function () { refresh('reconnect'); }) : null;
             return function () { pushUnsubscribe('project', '*', refresh); stopReconnect?.(); };
           },
           binding: function (path, signal) { return sharedRead('coordination', [path], signal); },

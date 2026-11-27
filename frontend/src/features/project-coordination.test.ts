@@ -81,14 +81,14 @@ it('renders tasks without roster or usage reads and finds completed work in olde
   await vi.waitFor(() => expect(overview.textContent).toContain('Finished work'));
   expect(overview.querySelectorAll('.coordination-work-row')).toHaveLength(1);
   expect(overview.textContent).not.toContain('Current work');
-  expect(p.dispatch!.list).toHaveBeenLastCalledWith('/project', undefined, { cursor: 'older' });
+  expect(p.dispatch!.list).toHaveBeenLastCalledWith('/project', undefined, { cursor: 'older' }, expect.any(AbortSignal));
   const originalList = p.dispatch!.list;
   vi.mocked(p.dispatch!.list).mockImplementation(async (path, command, options) => options?.cursor
     ? originalList(path, command, options)
     : { assignments: [], olderCursor: 'older', newerCursor: null });
   refresh();
   await vi.waitFor(() => expect(overview.textContent).toContain('Finished work'));
-  await vi.waitFor(() => expect(p.dispatch!.list).toHaveBeenLastCalledWith('/project', undefined, { cursor: 'older' }));
+  await vi.waitFor(() => expect(p.dispatch!.list).toHaveBeenLastCalledWith('/project', undefined, { cursor: 'older' }, expect.any(AbortSignal)));
   expect(overview.textContent).toContain('Finished work');
   document.querySelector('dialog')!.close(); await run;
 });
@@ -204,27 +204,6 @@ it('retains usable content and keyboard focus across background failures, retrie
     worker.focus(); refresh(); await vi.advanceTimersByTimeAsync(300);
     expect(document.activeElement?.getAttribute('data-coordination-focus')).toBe(worker.dataset.coordinationFocus);
     expect(document.body.textContent).toContain('Updated');
-    document.querySelector('dialog')!.close(); await run;
-  } finally { vi.useRealTimers(); }
-});
-
-it('does not release an in-flight refresh when binding rejects before the other reads settle', async () => {
-  vi.useFakeTimers();
-  try {
-    const p = ports(); let refresh!: () => void;
-    p.subscribe = callback => { refresh = callback; return vi.fn(); };
-    const run = openProjectCoordination(p); await vi.advanceTimersByTimeAsync(0);
-    let resolve!: (value: Awaited<ReturnType<typeof p.board>>) => void;
-    vi.mocked(p.board).mockImplementationOnce(() => new Promise(r => { resolve = r; }));
-    vi.mocked(p.binding).mockRejectedValueOnce(new Error('early failure'));
-    refresh(); await vi.advanceTimersByTimeAsync(300);
-    refresh(); await vi.advanceTimersByTimeAsync(1000);
-    expect(p.board).toHaveBeenCalledTimes(2);
-    resolve(null); await vi.advanceTimersByTimeAsync(0);
-    expect(document.body.textContent).toContain('early failure');
-    await vi.advanceTimersByTimeAsync(300);
-    expect(p.board).toHaveBeenCalledTimes(3);
-    expect(document.body.textContent).not.toContain('early failure');
     document.querySelector('dialog')!.close(); await run;
   } finally { vi.useRealTimers(); }
 });
@@ -348,4 +327,67 @@ it('keeps Overview and hidden Team reference disclosure and focus independent af
     expect(overview.contains(document.activeElement)).toBe(true);
     document.querySelector('dialog')!.close(); await run;
   } finally { vi.useRealTimers(); }
+});
+
+
+it('shows binding failure and permits retry without waiting for an unrelated stuck work read', async () => {
+  const p = ports();
+  let oldWork!: (value: Awaited<ReturnType<typeof p.board>>) => void;
+  vi.mocked(p.board).mockImplementationOnce(() => new Promise(resolve => { oldWork = resolve; }));
+  vi.mocked(p.binding).mockRejectedValueOnce(Object.assign(new Error('HTTP 500'), { status: 500 }));
+  const run = openProjectCoordination(p);
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain('HTTP 500'));
+    const retry = [...document.querySelectorAll<HTMLButtonElement>('button')]
+      .find(button => button.textContent === 'projectCoordination.retry')!;
+    expect(retry).toBeDefined(); retry.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain('projectCoordination.openCoordinator'));
+    oldWork({ active: [{ id: 'stale', title: 'stale', status: 'active' }], recentOutcomes: [] });
+    await Promise.resolve();
+    expect(document.body.textContent).not.toContain('stale');
+  } finally {
+    document.querySelector('dialog')?.close(); oldWork?.(null); await run;
+  }
+});
+
+
+it('settles a closed workspace while its abandoned binding ignores cancellation', async () => {
+  const p = ports();
+  let resolve!: (value: Awaited<ReturnType<typeof p.binding>>) => void;
+  vi.mocked(p.binding).mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+  const run = openProjectCoordination(p);
+  const signal = vi.mocked(p.binding).mock.calls[0][1]!;
+  document.querySelector('dialog')!.close();
+  await run;
+  expect(signal.aborted).toBe(true);
+  resolve({ projectPath: '/project', conversationId: 'stale', revision: 1, availability: 'available',
+    capabilities: { assign: false, sendMessage: false, steerSubagent: false } });
+  await Promise.resolve();
+  expect(document.querySelector('dialog')).toBeNull();
+  expect(p.navigate).not.toHaveBeenCalled();
+});
+
+
+it('withdraws the workspace after a binding permission denial, while keeping drafts mounted for recovery', async () => {
+  const p = ports();
+  const run = openProjectCoordination(p);
+  try {
+    await rendered();
+    const entry = document.querySelector<HTMLElement>('.coordination-entry')!;
+    const tabs = document.querySelector<HTMLElement>('[role="tablist"]')!;
+    vi.mocked(p.binding).mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+    [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'projectCoordination.refresh')!.click();
+    await vi.waitFor(() => expect(document.querySelector('.coordination-refresh-feedback')?.textContent).toContain('Forbidden'));
+    expect(entry.hidden).toBe(true);
+    expect(entry.inert).toBe(true);
+    expect(tabs.closest<HTMLElement>('[hidden]')).not.toBeNull();
+    const retry = [...document.querySelectorAll<HTMLButtonElement>('.coordination-refresh-feedback button')]
+      .find(button => button.textContent === 'projectCoordination.retry')!;
+    expect(document.activeElement).toBe(retry);
+    retry.click();
+    await vi.waitFor(() => expect(entry.hidden).toBe(false));
+    expect(Boolean(entry.inert)).toBe(false);
+    expect(document.querySelector('[role="tablist"]')).toBe(tabs);
+    expect(document.querySelector('.coordination-refresh-feedback')?.textContent).not.toContain('Forbidden');
+  } finally { document.querySelector('dialog')?.close(); await run; }
 });

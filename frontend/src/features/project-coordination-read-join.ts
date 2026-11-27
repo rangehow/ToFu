@@ -22,6 +22,9 @@ export function createSameTaskReadJoin() {
   /** `identity` names the endpoint and every argument except the signal. */
   return function joinRead<T>(identity: readonly unknown[], signal: AbortSignal | undefined,
     read: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    // A departed caller cannot start or join a flight, nor abort one owned
+    // by another live caller.
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const key = JSON.stringify(identity);
     let entry = inFlight.get(key);
     if (!entry) {

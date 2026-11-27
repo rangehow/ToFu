@@ -61,3 +61,48 @@ it('cancels an unanswered office read only when the office is left, through the 
   expect(changes).toHaveBeenCalledTimes(rendered);
   expect(vi.getTimerCount()).toBe(0);
 });
+
+
+it('replaces an unanswered pre-restart office snapshot on reconnect and fences its late reply', async () => {
+  let reconnect!: () => void;
+  let oldResolve!: (value: Response) => void, recoveryResolve!: (value: Response) => void;
+  const old = new Promise<Response>(resolve => { oldResolve = resolve; }); // deliberately ignores abort
+  const recovery = new Promise<Response>(resolve => { recoveryResolve = resolve; });
+  let officeFrame!: (frame: { type: string; streamId: string; seq: number; state: string; fact: string; key: string; conversationId: string }) => void;
+  const snapshot = { contract: 'tofu.office-facts/v1', streamId: 'synthetic-new-boot', seq: 0,
+    coverage: { busy: 'complete', reports: 'complete', decisions: 'complete', boards: 'complete' }, facts: [] };
+  let reads = 0;
+  vi.stubGlobal('fetch', vi.fn((url: string, init: RequestInit) => {
+    if (new URL(url, 'http://synthetic.invalid').pathname !== '/api/v4/router/office') {
+      return Promise.resolve(new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } }));
+    }
+    officeSignals.push(init.signal!); reads++;
+    return reads === 1 ? old : reads === 2 ? recovery : Promise.resolve(new Response(JSON.stringify({ meta: {}, data: snapshot }),
+      { headers: { 'content-type': 'application/json' } }));
+  }));
+  const live = createWorldLive(() => {}, { subscribe: (channel, callback) => {
+    if (channel === 'office') officeFrame = callback;
+    return () => {};
+  }, connected: () => true, onReconnect: callback => { reconnect = callback; return () => {}; } });
+  try {
+    await live.start();
+    expect(officeSignals).toHaveLength(1);
+    reconnect(); reconnect(); reconnect();
+    officeFrame({ type: 'office.fact', streamId: 'synthetic-new-boot', seq: 1, state: 'set', fact: 'busy',
+      key: 'busy:synthetic', conversationId: 'synthetic' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reads).toBe(2); // repeated reconnects cannot starve the recovery flight
+    expect(officeSignals[0].aborted).toBe(true);
+    recoveryResolve(new Response(JSON.stringify({ meta: {}, data: snapshot }), { headers: { 'content-type': 'application/json' } }));
+    await vi.advanceTimersByTimeAsync(0);
+    console.info('synthetic-office-reconnect', JSON.stringify({ requests: reads, firstAborted: officeSignals[0].aborted,
+      loading: live.state.loading, hasFacts: !!live.state.facts }));
+    expect(reads).toBe(3); // duplicate reconnects share one follow-up
+    expect(live.state.loading).toBe(false);
+    expect(live.state.facts?.facts.has('busy:synthetic')).toBe(true);
+    oldResolve(new Response(JSON.stringify({ meta: {}, data: { ...snapshot, streamId: 'synthetic-old-boot', facts: [{ key: 'old', fact: 'busy', conversationId: 'old' }] } }),
+      { headers: { 'content-type': 'application/json' } }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(live.state.facts?.facts.has('old')).toBe(false);
+  } finally { live.stop(); oldResolve(new Response('{}')); recoveryResolve(new Response('{}')); }
+});

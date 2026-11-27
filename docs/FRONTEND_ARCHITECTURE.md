@@ -3356,7 +3356,17 @@ lead on 2026-11-18, being made cheap server-side with the same shape). That read
 first projection of a lead walks its lane and can outlast the 12 s coordination deadline, and aborting it
 left the section saying "unreadable" for work that was still progressing. A failed read names its reason
 (timeout, network or HTTP status) and stays failed until the owner presses Retry or the project channel's
-`lead_deliverable` hint arrives; rendering never re-reads it. When the office facts carry the complete
+`lead_deliverable` hint arrives; rendering never re-reads it. A stranded first-page read is replaced once on
+push reconnect; repeated reconnect notifications coalesce behind that recovery and late results cannot
+publish. The progress section also offers the existing Cancel control while a read is pending, then shows
+an explicit stopped/error state with Retry. Closing or switching the panel cancels its active reads, and a
+journal is keyed by both conversation and project. A successful warm journal may be reused on reopening.
+This avoids inventing a timeout for a legitimately long read; a server or network that never responds and
+produces no disconnect/reconnect signal still requires the person to cancel or retry. The office facts
+baseline has the same reconnect replacement and generation fence; its store refuses an older sequence from
+the same stream, preserving already applied deltas, while a new stream remains a restart. Repeated reconnects
+join the recovery and queue one follow-up. Specifications: `world/office-reconnect.test.ts`,
+`world/journal.test.ts`, `world/live-office-read.test.ts` and `world/facts.test.ts`. When the office facts carry the complete
 decision index, owner questions come from those facts alone and the office starts no per-lead Turn snapshot;
 a server without that coverage falls back to the tail read, and each question's card reads its own Turn when
 the owner opens it. In the office panel the answer control paints the question as written as soon as that

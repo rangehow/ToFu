@@ -82,3 +82,15 @@ describe('office facts follow the recorded stream (tests/fixtures/office_facts/s
     expect(changedFacts(after.view()!.facts, after.view()!.facts)).toEqual([]);
   });
 });
+
+
+it('does not roll back applied incremental facts with an older snapshot of the same stream', () => {
+  const initial = { contract: 'tofu.office-facts/v1', streamId: 'synthetic-stream', seq: 0, facts: [],
+    coverage: { busy: 'complete', reports: 'complete', decisions: 'complete', boards: 'complete' } } as unknown as RouterOfficeFacts;
+  const store = createFactStore();
+  store.reset(initial);
+  expect(store.apply({ streamId: 'synthetic-stream', seq: 1, state: 'set', fact: 'busy',
+    key: 'busy:synthetic', conversationId: 'synthetic' } as FactFrame).kind).toBe('applied');
+  store.reset(initial);
+  expect(store.view()?.facts.has('busy:synthetic')).toBe(true);
+});

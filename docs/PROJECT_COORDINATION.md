@@ -3835,6 +3835,33 @@ second timeout wrapper duplicates existing invalidation and transport owners.
 Specs: `project-coordination-surface.test.ts` and
 `api/endpoint-registry/project-coordination-read.test.ts`.
 
+The sidebar work headline is independently paintable once binding and progress
+answer; a slower report cannot keep completed board data labelled loading.
+The report still reads to completion and its unread title replaces the headline
+when it arrives. A report failure remains visible with Retry; it is not an empty
+report. Board and report evidence must match the requested project and binding
+identity/revision. A 401/403 binding denial withdraws the previously displayed
+board and cached navigation instead of treating it as an offline failure. A
+push reconnect retires one pre-reconnect in-flight read and starts a recovery
+read; repeated reconnects join that recovery and coalesce into one follow-up.
+The generation fence rejects an old response even when cancellation is ignored.
+An already-cancelled same-task joiner starts no underlying read and does not
+cancel other live callers. No added timer or truncated response is used. Alternatives rejected: waiting
+for report data after the board has answered; trusting a cached binding after a
+permission denial; or reusing an in-flight read across unrelated push frames
+without a server revision witness. Specifications:
+`project-coordination-sidebar-read.test.ts` and
+`project-coordination-surface.test.ts`. The adjacent main-coordinator card
+likewise fences its initial passive read against a later successful ensure: an
+older unbound snapshot cannot erase a newly ensured binding or hide its header
+(`global-router.test.ts`). In the management drawer, a binding failure is
+reported immediately rather than waiting for independent board/assignment
+reads; those reads are cancelled and old completions cannot affect the next
+attempt. Closing the drawer also settles its lifetime even if a read ignores
+cancellation. A 401/403 hides and disables the previously mounted workspace
+until a successful binding read restores it, retaining draft DOM across that
+recovery. Specifications: `project-coordination.test.ts`.
+
 Problem: a failed binding read left a permanent sidebar warning because an
 unchanged list-render signature suppresses reads and the project subscription
 missed reconnects. A later successful binding also left the warning visible

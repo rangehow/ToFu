@@ -559,6 +559,10 @@ in an untrusted directory. The Windows launch wrapper keeps the project lease
 while the engine runs: CRT exec does not preserve the PID or transfer its
 byte-range lock. A kill-on-close Job Object contains the engine if the wrapper
 is terminated; a normal shutdown joins the engine before releasing the lease.
+The daemon keeps its listener nonblocking but puts accepted Winsock streams
+back in blocking mode with read/write deadlines before handling the first
+handshake byte. Otherwise Winsock can reject a connection before the client
+has sent anything.
 Frozen Windows build smoke requires an authenticated ready reply from a
 scratch native authority, not just successful Python imports.
 

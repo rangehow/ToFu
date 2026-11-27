@@ -12,22 +12,30 @@ class TaskBoardChanged(ValueError):
     """A write was not applied because the board changed underneath its intent."""
 
     execution_started = False
-    recovery = 'Read the current board with update_task_progress(read={}) and reconcile the intended change before retrying.'
+    recovery = ('Read the current board with update_task_progress(read={}) and reconcile the intended change. '
+                'If a fresh read cannot be established, use changes or start a new turn.')
 
     def __init__(self):
         super().__init__('The task board changed; ' + self.recovery)
 
 
 _MISSING = object()
+_NO_INTENT = object()
 _UNOBSERVED = object()
 
 
 def _model_batch(context):
     """The provider response that authored a call, not its tool ordinal."""
+    if context is None:
+        return None  # Trusted direct calls have no parallel model response.
     entry = context if isinstance(context, dict) else getattr(context, 'round_entry', None)
-    if not isinstance(entry, dict) or type(entry.get('llmRound')) is not int:
-        return None
-    from lib.tool_results.tool_round_identity import execution_batch_key
+    if not isinstance(entry, dict):
+        return ('unknown-model-batch',)
+    from lib.tool_results.tool_round_identity import execution_batch_key, execution_llm_round
+    if execution_llm_round(entry) is None:
+        # With no response identity, a read cannot prove that a sibling has
+        # observed it. Fail closed rather than treating it as an earlier read.
+        return ('unknown-model-batch',)
     return execution_batch_key(entry)
 
 
@@ -98,10 +106,10 @@ def _task(board, title):
     return matches[0] if matches else None
 
 
-def _changed_field(before, current, field, desired=_MISSING):
+def _changed_field(before, current, field, desired=_NO_INTENT):
     old = (before or {}).get(field, _MISSING)
     new = (current or {}).get(field, _MISSING)
-    return old != new and (desired is _MISSING or desired != new)
+    return old != new and (desired is _NO_INTENT or desired != new)
 
 
 def _check_patch(before, current, request):
@@ -122,7 +130,7 @@ def _check_patch(before, current, request):
         if 'status' in change:
             fields.update(('reason', 'blocker'))
         for field in fields:
-            desired = change.get(field, _MISSING)
+            desired = change.get(field, _NO_INTENT)
             if field in {'reason', 'blocker'} and desired is None:
                 desired = _MISSING
             if _changed_field(old, new, field, desired):

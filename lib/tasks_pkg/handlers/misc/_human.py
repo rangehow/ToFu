@@ -631,6 +631,17 @@ def _handle_ask_human_batch(task, tc, fn_name, tc_id, fn_args, rn,
     return tc_id, tool_content, False
 
 
+def _todo_board_failure(task, fn_name, tc_id, rn, round_entry, error):
+    """Finalize an uncertain or committed board failure without a false rejection."""
+    from lib.conversations.coordinator_tools import failed_result, refusal_payload
+    content = failed_result(refusal_payload('update_task_progress', error))
+    meta = _build_simple_meta(fn_name, content, source='Checklist',
+                              title='Task board update needs reconciliation',
+                              snippet=str(error)[:200], extra=getattr(error, 'progress_view', None) or {})
+    _finalize_tool_round(task, rn, round_entry, [meta])
+    return tc_id, content, False
+
+
 @tool_registry.handler('todo_write', category='task',
                        description='Maintain the structured task checklist')
 def _handle_todo_write(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, project_path, project_enabled, all_tools=None):
@@ -639,12 +650,16 @@ def _handle_todo_write(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, 
     Note: NOT a state-changing tool (no file mutation) — so it correctly does
     NOT reset the zero-deliverable streak; the two guards stay orthogonal.
     """
-    from lib.conversations.coordinator_progress import plan_publication
+    from lib.conversations.coordinator_progress import (
+        ProgressPostCommitError, ProgressWriteUnconfirmed, plan_publication)
     from lib.tools.todo import apply_todo_write_to_task, public_todo_state
 
     # A board-keeping Coordinator's checklist is its task board: one progress source.
-    todos, tool_content, outcome = apply_todo_write_to_task(
-        task, fn_args, publish=plan_publication(task, round_entry=round_entry))
+    try:
+        todos, tool_content, outcome = apply_todo_write_to_task(
+            task, fn_args, publish=plan_publication(task, round_entry=round_entry))
+    except (ProgressPostCommitError, ProgressWriteUnconfirmed) as error:
+        return _todo_board_failure(task, fn_name, tc_id, rn, round_entry, error)
     if project_enabled and project_path:
         try:
             from lib.conversations.project_brain import note_todo_signal

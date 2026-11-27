@@ -3,8 +3,11 @@ from copy import deepcopy
 
 import pytest
 
-from tests.project_mod.test_coordinator_progress import board, coordinator_tool, coordinator_task  # noqa: F401
+from tests.project_mod import test_coordinator_progress as progress_fixtures
 
+board = progress_fixtures.board
+coordinator_task = progress_fixtures.coordinator_task
+coordinator_tool = progress_fixtures.coordinator_tool
 pytestmark = pytest.mark.unit
 
 
@@ -112,13 +115,14 @@ def test_own_prior_patch_does_not_look_like_an_external_conflict(board, coordina
     assert board.factory().read()['board']['tasks'][1]['progress'] == 'Second update.'
 
 
-def test_parallel_same_model_round_read_cannot_authorize_replacement(board, coordinator_task):
+@pytest.mark.parametrize('llm_round', [3, '3', None])
+def test_parallel_same_model_round_read_cannot_authorize_replacement(board, coordinator_task, llm_round):
     import json
     from types import SimpleNamespace
     from lib.conversations.coordinator_tools import execute_coordinator_tool
 
     board.factory().publish(board.scope, board.request)
-    context = SimpleNamespace(round_entry={'llmRound': 3})
+    context = SimpleNamespace(round_entry={'llmRound': llm_round})
     read = execute_coordinator_tool(coordinator_task.task, 'update_task_progress', {'read': {}},
                                     runtime_context=context)
     result = execute_coordinator_tool(coordinator_task.task, 'update_task_progress',
@@ -197,3 +201,30 @@ def test_checklist_cannot_implicitly_remove_a_known_active_task(board, coordinat
 
     assert result['rejected'] and 'remove' in result['reason'].lower()
     assert [row['title'] for row in board.factory().read()['board']['tasks']] == ['First', 'Second']
+
+
+def test_committed_checklist_failure_refreshes_the_board_and_reports_the_effect(board, coordinator_task, monkeypatch):
+    import json
+    from lib.tasks_pkg.handlers.misc import _human
+    from lib.tools import todo
+    from lib.tools.result_value import tool_result_failure_verdict
+
+    coordinator_task.checklist({'todos': [{'content': 'First', 'status': 'in_progress'}]})
+    def fail(*args, **kwargs):
+        raise ValueError('injected projection failure')
+    monkeypatch.setattr(todo, 'board_todo_state', fail)
+    monkeypatch.setattr(_human, '_finalize_tool_round',
+                        lambda task, rn, entry, results: entry.update(results=results))
+    entry = {'llmRound': 3}
+
+    _, content, _ = _human._handle_todo_write(
+        coordinator_task.task, {}, 'todo_write', 'call',
+        {'todos': [{'content': 'First', 'status': 'completed'}]},
+        1, entry, {}, '/project', True)
+
+    payload = json.loads(content)
+    assert tool_result_failure_verdict(content) == 'error'
+    assert payload['execution_started'] is True and payload['details'] == {'committed': True}
+    assert entry['results'][0]['coordinatorProgress']['revision'] == 2
+    assert 'todos' not in entry['results'][0]  # No invented checklist projection.
+    assert board.factory().read()['board']['tasks'][0]['status'] == 'completed'

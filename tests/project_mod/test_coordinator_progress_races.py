@@ -1,8 +1,9 @@
 """Concurrent task-board writes never silently erase a newer board edit."""
 import pytest
 
-from tests.project_mod.test_coordinator_progress import board  # noqa: F401
+from tests.project_mod import test_coordinator_progress as progress_fixtures
 
+board = progress_fixtures.board
 pytestmark = pytest.mark.unit
 
 
@@ -51,3 +52,31 @@ def test_concurrent_same_value_becomes_a_noop(board):
     assert not result['changed']
     assert result['board']['revision'] == 2
     assert result['board']['tasks'][1]['progress'] == 'Same evidence.'
+
+
+def test_status_change_does_not_clear_a_concurrently_changed_blocker(board):
+    progress = board.factory()
+    progress.publish(board.scope, board.request)
+    title = board.request['tasks'][2]['title']
+    blocker = {'kind': 'next_action', 'action': 'Inspect the newer source'}
+    board.store.before_put = lambda: progress.publish(board.scope, {'changes': [
+        {'title': title, 'blocker': blocker}]})
+
+    with pytest.raises(ValueError, match='board changed'):
+        progress.publish(board.scope, {'changes': [{'title': title, 'status': 'in_progress'}]})
+
+    current = progress.read()['board']['tasks'][2]
+    assert current['status'] == 'pending' and current['blocker'] == blocker
+
+
+def test_two_concurrent_explicit_blocker_clears_are_a_noop(board):
+    progress = board.factory()
+    request = dict(board.request, tasks=[dict(board.request['tasks'][1], blocker={
+        'kind': 'needs_owner_decision', 'questionId': 'turn-1:q1', 'question': 'Proceed?'})])
+    progress.publish(board.scope, request)
+    change = {'changes': [{'title': request['tasks'][0]['title'], 'blocker': None}]}
+    board.store.before_put = lambda: progress.publish(board.scope, change)
+
+    result = progress.publish(board.scope, change)
+
+    assert not result['changed'] and 'blocker' not in result['board']['tasks'][0]

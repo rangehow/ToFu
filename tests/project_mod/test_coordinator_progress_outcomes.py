@@ -216,3 +216,63 @@ def test_fatal_and_cancellation_exceptions_are_not_converted(rig, monkeypatch, s
     with pytest.raises(type(failure)):
         rig.call(_UPDATE)
     assert rig.store.puts == 2 and rig.read()['revision'] == 2
+
+
+def test_binding_change_during_lost_ack_does_not_claim_the_write_never_started(rig, monkeypatch):
+    _seed(rig)
+    progress = CoordinatorTaskProgress(7, '/project')
+    original_scope = progress._scope
+    calls = 0
+    def changed_after_submission():
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            return None, {'availability': 'unbound'}
+        return original_scope()
+    # The tool constructs its own progress object, so change the class's
+    # scope lookup after its first in-flight attempt.
+    monkeypatch.setattr(CoordinatorTaskProgress, '_scope', lambda self: changed_after_submission())
+    rig.store.lost_ack = True
+
+    result, payload = rig.call(_UPDATE)
+
+    assert tool_result_failure_verdict(result) == 'error'
+    assert payload['execution_started'] is None
+    assert 'confirm' in payload['error'].lower()
+    assert rig.store.rows[rig.store.head_key]['value']['board']['revision'] == 2
+
+
+def test_nonretryable_storage_error_after_submission_is_still_unconfirmed(rig, monkeypatch):
+    _seed(rig)
+    command = rig.store.command
+    def committed_then_error(operation, payload, command_id):
+        result = command(operation, payload, command_id)
+        if payload['namespace'] == POLICY['namespace']:
+            raise StorageError('database_integrity', 'injected error after commit')
+        return result
+    monkeypatch.setattr(rig.store, 'command', committed_then_error)
+
+    result, payload = rig.call(_UPDATE)
+
+    assert tool_result_failure_verdict(result) == 'error'
+    assert payload['execution_started'] is None
+    assert 'confirm' in payload['error'].lower()
+    assert rig.store.rows[rig.store.head_key]['value']['board']['revision'] == 2
+
+
+def test_unexpected_error_after_submission_does_not_claim_no_effect(rig, monkeypatch):
+    _seed(rig)
+    command = rig.store.command
+    def committed_then_error(operation, payload, command_id):
+        result = command(operation, payload, command_id)
+        if payload['namespace'] == POLICY['namespace']:
+            raise RuntimeError('injected error after commit')
+        return result
+    monkeypatch.setattr(rig.store, 'command', committed_then_error)
+
+    result, payload = rig.call(_UPDATE)
+
+    assert tool_result_failure_verdict(result) == 'error'
+    assert payload['execution_started'] is None
+    assert 'confirm' in payload['error'].lower()
+    assert rig.store.rows[rig.store.head_key]['value']['board']['revision'] == 2

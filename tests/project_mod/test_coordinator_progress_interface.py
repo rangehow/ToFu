@@ -11,8 +11,11 @@ from lib.tool_input_repair import ingest_tool_call
 from lib.tools.contracts import compile_execution_contract_documents
 from lib.tools.coordinator import COORDINATOR_TOOLS
 from lib.tools.todo import render_todo_snapshot
-from tests.project_mod.test_coordinator_progress import board, coordinator_task, coordinator_tool
+from tests.project_mod import test_coordinator_progress as progress_fixtures
 
+board = progress_fixtures.board
+coordinator_task = progress_fixtures.coordinator_task
+coordinator_tool = progress_fixtures.coordinator_tool
 pytestmark = pytest.mark.unit
 
 
@@ -210,3 +213,18 @@ def test_history_replays_legacy_and_canonical_progress_receipts():
     assert result[1]['tasks'] == [{'title': 'One', 'status': 'completed'}]
     assert result[2]['tasks'] == [{'title': 'One', 'status': 'completed'},
                                    {'title': 'Two', 'status': 'in_progress'}]
+
+
+def test_history_keeps_a_board_commit_even_when_its_checklist_projection_failed():
+    first = {'summary': 'First.', 'tasks': [{'title': 'One', 'status': 'in_progress'}]}
+    patch = {'changes': [{'title': 'One', 'status': 'completed'}]}
+    rounds = [
+        _round('update_task_progress', first, {'changed': True, 'revision': 1}, at=10),
+        _round('update_task_progress', patch,
+               {'error': 'Checklist failed', 'code': 'task_board_post_commit_failure',
+                'details': {'committed': True}}, at=20,
+               metadata={'coordinatorProgress': {'revision': 2}}),
+    ]
+    result = boards_from_rounds(rounds)
+    assert [entry['revision'] for entry in result] == [1, 2]
+    assert result[-1]['tasks'][0]['status'] == 'completed'

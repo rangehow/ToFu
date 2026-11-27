@@ -332,7 +332,12 @@ def boards_from_rounds(rounds):
                 revision = hint.get('revision')
         if name == 'update_task_progress':
             content = _json_value(entry.get('toolContent'))
-            if not isinstance(content, dict) or content.get('changed') is not True:
+            if not isinstance(content, dict):
+                continue
+            details = content.get('details') if isinstance(content.get('details'), dict) else {}
+            committed_error = (content.get('code') == 'task_board_post_commit_failure'
+                               and details.get('committed') is True and revision is not None)
+            if content.get('changed') is not True and not committed_error:
                 continue
             if revision is None:
                 # Historical rounds predate the out-of-band progress receipt.

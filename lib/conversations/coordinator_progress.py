@@ -427,11 +427,15 @@ class ProgressPostCommitError(ValueError):
         super().__init__(outcome + ', but completing its checklist or follow-up failed. ' + self.recovery)
 
 
-def _raise_board_completion_failure(error, revision, *, committed, scope=None):
-    # Cancellation and fatal process failures must keep their normal lifecycle.
+def _fatal_progress_error(error):
+    # Cancellation and fatal process failures keep their normal lifecycle.
     from concurrent.futures import CancelledError
     from lib.llm.llm_errors import AbortedError
-    if isinstance(error, (AbortedError, CancelledError, MemoryError, RecursionError)):
+    return isinstance(error, (AbortedError, CancelledError, MemoryError, RecursionError))
+
+
+def _raise_board_completion_failure(error, revision, *, committed, scope=None):
+    if _fatal_progress_error(error):
         raise error
     logger.error('[Coordinator] task board revision %s follow-up failed (committed=%s)',
                  revision, committed, exc_info=True)
@@ -685,8 +689,20 @@ class CoordinatorTaskProgress:
             return transcript[0]
 
         for _ in range(POLICY['casAttempts']):
-            # A board racing a binding replacement must never reach the new team.
-            if self._scope()[0] != scope:
+            # Never send an old binding's board to its replacement. If an
+            # earlier submission lost its acknowledgement, however, binding
+            # movement cannot prove that submission had no effect.
+            try:
+                current_scope = self._scope()[0]
+            except Exception as error:
+                if _fatal_progress_error(error):
+                    raise
+                if submission is not None:
+                    raise ProgressWriteUnconfirmed(last_error.code) from error
+                raise
+            if current_scope != scope:
+                if submission is not None:
+                    raise ProgressWriteUnconfirmed(last_error.code) from last_error
                 raise PermissionError('Coordinator binding changed')
             try:
                 if submission is None:
@@ -701,11 +717,21 @@ class CoordinatorTaskProgress:
                 self.client(write=True).command('record.put', *submission)
             except StorageError as exc:
                 if exc.code != 'database_conflict' and not exc.retryable:
+                    # Once submitted, even a non-retryable transport/storage
+                    # error does not establish whether the command committed.
+                    if submission is not None:
+                        raise ProgressWriteUnconfirmed(exc.code) from exc
                     raise
                 last_error = exc
                 if exc.code == 'database_conflict':
                     submission = None  # Only a confirmed CAS conflict can rebase.
                 continue
+            except Exception as exc:
+                if _fatal_progress_error(exc):
+                    raise
+                if submission is not None:
+                    raise ProgressWriteUnconfirmed('database_unavailable') from exc
+                raise
             return self._published(scope, submission[0]['value'])
         if submission is not None:
             raise ProgressWriteUnconfirmed(last_error.code) from last_error

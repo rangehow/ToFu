@@ -4,8 +4,9 @@
 
 - Optional `BrowserProvider.fetch_url_outcome` and `fetch_html_outcome`
   preserve the final main-document HTTP status separately from extracted
-  content. `try_browser_fetch` returns `ok`, `http_error`, `unknown` or a typed
-  refusal; a legacy text-only provider is explicitly `unknown`, while 4xx/5xx
+  content. `try_browser_fetch_outcome` returns `ok`, `http_error`, `unknown`
+  or a typed refusal; the compatibility `try_browser_fetch` wrapper keeps its
+  historical text return. A legacy text-only provider is explicitly `unknown`, while 4xx/5xx
   and `Retry-After` remain failure evidence. Raw HTML search fallback parses
   only a known 2xx, or labels old-extension HTML as HTTP-status-unknown; a
   browser policy refusal never falls through to another unprotected browser

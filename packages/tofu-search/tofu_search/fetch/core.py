@@ -29,7 +29,7 @@ from tofu_search.fetch.http import BrowserFetchResult, normalize_browser_result
 from tofu_search.fetch.http import HttpError as _HttpError
 from tofu_search.fetch.http import do_request as _do_request
 from tofu_search.fetch.http import try_authenticated_fetch as _try_authenticated_fetch
-from tofu_search.fetch.http import try_browser_fetch as _try_browser_fetch
+from tofu_search.fetch.http import try_browser_fetch_outcome as _try_browser_fetch
 from tofu_search.fetch.http import try_playwright_fallback as _try_playwright_fallback
 from tofu_search.fetch.pdf_extract import PDFExtractionError
 from tofu_search.fetch.pdf_extract import extract_pdf_text as _extract_pdf_text
@@ -179,8 +179,19 @@ def _fetch_page_content(url, max_chars=None, pdf_max_chars=None, timeout=None,
     cfg = get_config()
     if deadline_secs is None:
         deadline_secs = getattr(cfg, 'fetch_url_deadline_secs', 0) or 0
-    with page_budget(deadline_secs):
-        return _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg)
+    try:
+        with page_budget(deadline_secs):
+            return _fetch_page_with_budget(
+                url, max_chars, pdf_max_chars, timeout, diag, cfg)
+    except Exception as exc:
+        # A policy refusal is a typed answer, not an empty render that may be
+        # retried through another unprotected browser transport.
+        if getattr(exc, 'reason', None) == 'browser_policy_unenforceable':
+            if diag is not None:
+                diag['reason'] = 'browser_policy_unenforceable'
+                diag['detail'] = str(exc)
+            return None
+        raise
 
 
 def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
@@ -707,10 +718,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                 browser_text = _browser_text(browser)
                 if browser_text:
                     return browser_text
-                failure = _browser_failure(browser)
-                if failure:
-                    return None
-                return _diag('bot_wall', 'Browser fallback could not read the bot-wall page.')
+                _browser_failure(browser)
+                return None
             html_for_spa_check = html
             _html_head_cache.put(url, html[:20480])
             result = _extract_html_text(html, extraction_limit, url=url, scope=html_scope)

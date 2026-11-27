@@ -105,6 +105,7 @@ __all__ = [
     'try_playwright_fallback',
     'try_authenticated_fetch',
     'try_browser_fetch',
+    'try_browser_fetch_outcome',
     'BrowserFetchResult',
     'normalize_browser_result',
 ]
@@ -313,7 +314,7 @@ def _browser_result(value, max_chars, url=''):
         result.url, result.reason)
 
 
-def try_browser_fetch(url, max_chars, reason='unknown'):
+def try_browser_fetch_outcome(url, max_chars, reason='unknown'):
     """Fetch a page via the host browser provider (if one is registered).
 
     Useful for 401/403/429/timeout: the server lacks auth/network access but
@@ -352,15 +353,19 @@ def try_browser_fetch(url, max_chars, reason='unknown'):
         raw = (outcome_method(
             url, max_chars=max_chars, timeout=_BROWSER_TIMEOUT)
             if callable(outcome_method) else None)
+        structured = raw is not None
         if raw is None:
             raw = provider.fetch_url(
                 url, max_chars=max_chars, timeout=_BROWSER_TIMEOUT)
         bf_elapsed = time.time() - bf_t0
         result = _browser_result(raw, max_chars, url)
         if result.kind in ('ok', 'unknown'):
+            # A legacy text-only provider still counts as a delivered attempt;
+            # its status remains unknown to the fetch pipeline.
+            count_as_success = result.kind == 'ok' or not structured
             with _browser_fallback_lock:
                 _browser_fallback_stats[
-                    'success' if result.kind == 'ok' else 'fail'] += 1
+                    'success' if count_as_success else 'fail'] += 1
             logger.info('[Fetch] Browser fallback %s in %.1fs — %s (%d chars)',
                         result.kind, bf_elapsed, url[:80], len(result.text or ''))
             return result
@@ -383,4 +388,17 @@ _HttpError = HttpError
 _do_request = do_request
 _try_playwright_fallback = try_playwright_fallback
 _try_authenticated_fetch = try_authenticated_fetch
+
+
+def try_browser_fetch(url, max_chars, reason='unknown'):
+    """Compatibility text wrapper for callers of the historical seam.
+
+    ``try_browser_fetch_outcome`` preserves the status for the fetch pipeline;
+    this wrapper keeps the long-standing ``str | None`` return for direct
+    callers. Unlike an HTTP success, its result cannot assert a status.
+    """
+    result = try_browser_fetch_outcome(url, max_chars, reason=reason)
+    return result.text if result.kind in ('ok', 'unknown') else None
+
+
 _try_browser_fetch = try_browser_fetch

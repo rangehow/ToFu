@@ -208,6 +208,20 @@ def test_mixed_batch_keeps_each_status_and_siblings(browser, monkeypatch):
     assert [row['fetched'] for row in rows] == [False, True]
 
 
+def test_playwright_policy_refusal_is_explicit_and_not_empty(browser, monkeypatch):
+    from tofu_search.fetch.playwright_pool import PlaywrightPolicyRefusal
+
+    monkeypatch.setattr(fetch_core, '_is_known_spa', lambda url: True)
+    monkeypatch.setattr(fetch_core, '_try_playwright_fallback',
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            PlaywrightPolicyRefusal('render refused by owner ban')))
+    diagnostics = {}
+    assert fetch_core.fetch_page_content(URL, max_chars=0, diag=diagnostics) is None
+    assert diagnostics['reason'] == 'browser_policy_unenforceable'
+    assert 'render refused' in diagnostics['detail']
+    assert browser['calls'] == [], 'policy refusal must not start another browser attempt'
+
+
 def test_legacy_text_provider_is_preserved_as_unknown(monkeypatch):
     class LegacyProvider:
         def is_connected(self):
@@ -217,10 +231,11 @@ def test_legacy_text_provider_is_preserved_as_unknown(monkeypatch):
             return 'legacy useful text'
 
     monkeypatch.setattr(fetch_http, 'get_browser_provider', lambda: LegacyProvider())
-    result = fetch_http.try_browser_fetch(URL, 0)
+    result = fetch_http.try_browser_fetch_outcome(URL, 0)
     assert result.kind == 'unknown'
     assert result.text == 'legacy useful text'
     assert result.http_status is None
+    assert fetch_http.try_browser_fetch(URL, 0) == 'legacy useful text'
 
 
 def test_search_policy_refusal_does_not_fall_through_to_other_browser(browser):
@@ -232,7 +247,7 @@ def test_search_policy_refusal_does_not_fall_through_to_other_browser(browser):
     assert calls == []
 
 
-@pytest.mark.parametrize('status', [200, 429, None])
+@pytest.mark.parametrize('status', [200, 403, 429, 404, 500, None])
 def test_raw_html_consumer_keeps_html_and_does_not_parse_http_errors(browser, monkeypatch, status):
     serp = 'https://html.duckduckgo.com/html/?q=synthetic'
     browser['statuses'][serp] = status
@@ -245,13 +260,13 @@ def test_raw_html_consumer_keeps_html_and_does_not_parse_http_errors(browser, mo
     outcome = browser['provider'].fetch_html_outcome(
         'https://html.duckduckgo.com/html/?q=synthetic')
     assert outcome.kind == ('ok' if status == 200 else
-                            'http_error' if status == 429 else 'unknown')
+                            'unknown' if status is None else 'http_error')
     assert outcome.content == browser['pages']['https://html.duckduckgo.com/html/?q=synthetic']
     results = search_via_browser('synthetic', max_results=8)
     if status == 200:
         assert results
         assert all('HTTP status unknown' not in row['source'] for row in results)
-    elif status == 429:
+    elif status is not None:
         assert results == []
         assert search_calls == [], 'must not fall through to another browser search'
     else:

@@ -94,6 +94,16 @@ to the standalone package as `tofu_search/generated_url_blocklist.py` by
   bypass: an authenticated Settings Save that sends an explicit clear still
   clears, per the existing route authorization.
 
+Refusals match the original input, then project only the displayed rule and URL:
+userinfo and fragments are removed, recognized credential values and the bound
+owner's known values are redacted, and query arguments are withheld because a
+shell token can end partway through a known credential. Normal host/path and the
+operator-ban reason remain visible when safe. An unprovable task identity or
+credential scope produces a generic refusal without input details; an
+unreadable operator policy is a generic fail-closed block. Neither turns a
+blocked URL into an allowed one. This applies to the shared pre-hook refusal
+text, not to matching, navigation or the supplied tool arguments.
+
 **Problem:** Requests and WHATWG prepare URLs differently from raw user input,
 so Unicode, escaped paths, normalized dot segments, IPv6 spelling and omitted
 default ports could evade a literal comparison. **Decision:** compare both

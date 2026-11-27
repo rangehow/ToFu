@@ -631,6 +631,68 @@ Verification: `test_browser_v2_surface.py` pins automation-only seeding, the `li
 
 A write approval is durable only for its exact scope. It does not cross to a subdomain, redirect target, profile, browser, or owner. New grants require the target device to be connected for the authenticated owner. Audit projections never include cookies, credentials, page bodies, uploads, or raw script data. Browser URLs in diagnostics retain only their HTTP(S) origin; userinfo, path, query, fragment, and URLs embedded by exceptions are discarded fail-closed. File-completion audits retain domains, byte count and digest, never the response filename or URL.
 
+### Browser URL display projection
+
+Problem: a tab URL may contain an OAuth temporary code or state that is unknown
+to the known-credential store. Returning the URL before handler presentation
+publishes it to the timeline as well as model and canonical result. Query
+normalization also altered ordinary Unicode and escaped URLs.
+
+Decision: `network_evidence.redact_url` is the URL-display projection used by
+the existing network inventory, content evidence, research analysis and DevTools
+URL call sites. It strips userinfo and fragments, masks recognized credential,
+OAuth and vendor-signature query values including repeated or encoded names and
+recognizable nested assignments, and withholds malformed or ambiguous components.
+`browser.presentation.BrowserPresentation` composes that projection with the
+existing owner/tenant-scoped known-credential authority for browser display text
+and independent canonical parts. The browser task handler applies it **before**
+the result event, snippet clipping and canonical settlement for tab, page,
+research, DevTools, JS, history, cookie and interaction tools; input-derived
+browser labels project a copy before clipping. The task's authenticated principal, tenant and any bound
+request repository are validated when re-establishing the credential scope in a
+bounded worker; invalid identity or a reported scope/display failure withholds the
+result before browser execution. Nested scopes restore their prior context. The
+known-credential authority's own durable-source fallback can return a partial or
+cached set, so it does not guarantee discovery of every known credential.
+
+Tab enumeration validates every row, then withholds a pending tab with no URL or
+a row whose original URL is unparseable, denied, or operator-banned while still
+listing other safe rows. A structurally malformed row fails the whole list with
+a typed error rather than looking empty; an unreadable policy fails closed. The
+header distinguishes `shown` from `withheld`, and only safe automation rows seed
+the working tab.
+
+Navigation results and action receipts compare/send the original URLs and
+preserve the selected tab ID, but check the current read policy on the original
+destination before displaying its title/URL; a cross-domain redirect is shown
+as withheld rather than as a redacted navigable-looking URL. Cached titles likewise require a current owner/device match and a
+parseable original URL allowed by live policy; an unprovable title is withheld,
+not an authorization for a new read. Ordinary titles and query bytes remain
+intact when safe. This is a **display value, not a navigable credential**:
+authorization, navigation, tab selection and change comparison use the original
+URL. A changed URL is not published as a source link or suggested as a redacted
+navigation target. The legacy element-read content filter rechecks the original
+owner/domain/operator policy and receives only projected text; it uses the
+original source URL only when that URL is unchanged by projection. If the URL
+is sensitive or cannot be proved, filtering is skipped and the result explicitly
+says it is not relevance-filtered. No projected URL becomes a cache key. The
+filter's existing API returns identical raw text for several outcomes, including
+budget exhaustion, so the browser cannot distinguish those individual outcomes.
+Preview/screenshot presentation is a separate owner.
+
+Alternatives rejected: relying on known values misses freshly issued OAuth
+values and runs too late for early events; redacting all ordinary queries loses
+search and pagination; widening text redaction to all business data changes
+unrelated behavior. Named-shape and known-value projection cannot identify every
+opaque path, provider-specific signature, or unknown value in an ordinary field.
+`content.observed_url` independently decides whether observed links are admitted
+as navigable; this display policy does not expand that authority. Verify the
+synthetic registered-handler, canonical and network-evidence cases in
+`tests/browser/test_browser_url_display_security.py`,
+`tests/browser/test_browser_url_rework_security.py`,
+`tests/browser/test_browser_js_display_metadata.py` and the display-label
+compatibility cases in `tests/tools/test_tool_display_readability.py`.
+
 ## Adapter contract
 
 Each `SiteAdapter` declares identity/version, domains, login URL, risk, and commands; every command declares access, executable JSON schemas, capabilities, timeout, optional pacing and one native handler. The same schema validates inputs and outputs. `browser_site()` discovers permitted sources; `browser_site(site=...)` exposes their schemas; adding `operation` and `params` invokes one declared read operation on the selected owner's device. Availability describes a transport, not task suitability.

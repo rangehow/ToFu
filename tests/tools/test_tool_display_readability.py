@@ -12,6 +12,16 @@ import pytest
 pytestmark = pytest.mark.unit
 
 
+@pytest.fixture(autouse=True)
+def _synthetic_display_safety(monkeypatch):
+    """No real credential, saved-domain or browser policy is touched here."""
+    from lib.tool_results.credential_redaction import KnownCredentialRedactor
+    monkeypatch.setattr('lib.tool_results.credential_redaction.known_credential_redactor',
+                        lambda **kwargs: KnownCredentialRedactor.build([]))
+    monkeypatch.setattr('lib.browser.access.is_read_allowed', lambda _owner, raw: bool(raw))
+    monkeypatch.setattr('lib.search.url_access.blocked_url_message', lambda *args, **kwargs: None)
+
+
 # ── edit_file: description headlines, op enums are gone ──────────────────
 
 def test_edit_file_label_headlines_description_not_op_enums():
@@ -191,7 +201,10 @@ def _clean_display_caches():
 
 def test_tab_title_cache_unique_match_and_cross_device_ambiguity():
     from lib.browser import tab_titles
+    _assert_tab_title_cache_contract(tab_titles)
 
+
+def _assert_tab_title_cache_contract(tab_titles):
     tabs = [{'id': 42, 'title': 'Friday MCP Hub', 'url': 'https://f.example'}]
     tab_titles.ingest_tab_list('7', 'dev-a', tabs)
     assert tab_titles.tab_title('7', 42, client_ids=['dev-a']) == \
@@ -200,11 +213,11 @@ def test_tab_title_cache_unique_match_and_cross_device_ambiguity():
     assert tab_titles.tab_title('8', 42, client_ids=['dev-a']) == ''
     # Same tab id on a second device with a DIFFERENT title → ambiguous → ''.
     tab_titles.ingest_tab_list(
-        '7', 'dev-b', [{'id': 42, 'title': 'Other Page', 'url': ''}])
+        '7', 'dev-b', [{'id': 42, 'title': 'Other Page', 'url': 'https://other.example'}])
     assert tab_titles.tab_title('7', 42, client_ids=['dev-a', 'dev-b']) == ''
     # Same title on both devices is unambiguous.
     tab_titles.ingest_tab_list(
-        '7', 'dev-b', [{'id': 42, 'title': 'Friday MCP Hub', 'url': ''}])
+        '7', 'dev-b', [{'id': 42, 'title': 'Friday MCP Hub', 'url': 'https://f.example'}])
     assert tab_titles.tab_title(
         '7', 42, client_ids=['dev-a', 'dev-b']) == 'Friday MCP Hub'
 
@@ -281,7 +294,7 @@ def test_enrich_display_args_resolves_tab_title(monkeypatch):
         browser_queue, 'get_connected_clients',
         lambda *, owner_user_id: [{'client_id': 'dev-a'}])
     tab_titles.ingest_tab_list(
-        '7', 'dev-a', [{'id': 42, 'title': 'Friday MCP Hub', 'url': ''}])
+        '7', 'dev-a', [{'id': 42, 'title': 'Friday MCP Hub', 'url': 'https://f.example'}])
 
     # Explicit tab id.
     enriched = enrich_display_args(
@@ -328,7 +341,7 @@ def test_build_tool_round_entry_renders_resolved_titles(monkeypatch):
         browser_queue, 'get_connected_clients',
         lambda *, owner_user_id: [{'client_id': 'dev-a'}])
     tab_titles.ingest_tab_list(
-        '7', 'dev-a', [{'id': 42, 'title': 'Friday MCP Hub', 'url': ''}])
+        '7', 'dev-a', [{'id': 42, 'title': 'Friday MCP Hub', 'url': 'https://f.example'}])
     _, entry2, _ = _build_tool_round_entry(
         'browser_read_page', {'tab_id': 42},
         'tc_2', '{}', 0, False, task={'_userId': '7'})

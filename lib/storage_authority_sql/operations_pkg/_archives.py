@@ -9,7 +9,7 @@ from typing import Any
 
 import orjson
 
-from lib.agent_core.model_context_limits import MAX_ENTRY_BYTES, MAX_RESUME_ARCHIVE_CANDIDATES
+from lib.conversation_sync.model_context_limits import MAX_ENTRY_BYTES, MAX_RESUME_ARCHIVE_CANDIDATES
 from lib.storage.errors import StorageError
 from lib.storage.protocol import validate_finite_json_numbers
 from lib.storage_authority_sql.adapters.base import Session, utf8_byte_order

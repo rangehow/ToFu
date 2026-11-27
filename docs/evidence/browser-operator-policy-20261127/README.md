@@ -36,6 +36,30 @@ existing [operator-ban contract](../../contracts/TOOL_EXECUTION_POLICY.md).
   `mainDocument` separately associates the extracted document with the final
   CDP-observed effective HTTP status. Neither mechanism is changed here.
 
+### Synthetic request-selection contract
+
+`tests/browser/test_browser_policy_request_selection.py` makes the admission
+requirement executable without a browser. Its filtering dispatcher serves an
+unblocked synthetic destination and records **zero** dispatches for a banned
+one across document, redirect, iframe, script, XHR and service-worker URL
+forms; a policy change also applies to the next redirect hop. This is a
+specification for a future transport, not evidence that the current one meets
+it.
+
+The same suite pins why the current whole-browser refusal remains necessary:
+the canonical matcher is explicitly HTTP(S)-only, so `ws://`/`wss://` and
+UDP/WebRTC are not URL-matched. A tab route or per-request HTTP hook therefore
+cannot claim complete coverage while those channels exist. The legacy
+extension queue refuses banned and even otherwise-allowed network commands
+before enqueue and claim; the pool refuses its built-in fetch kinds before
+acquiring a browser; and the host `page_preview` custom-handler surface refuses
+before submitting to the pool. A non-string command type is treated as unknown
+and refused rather than raising a queue error.
+
+No real browser, DNS or external socket is used. The isolated run creates only
+literal loopback fixtures and is guarded before importing the project so any
+non-loopback socket/DNS operation fails.
+
 ## Observations
 
 All destinations intentionally named in the experiments were synthetic

@@ -82,7 +82,7 @@ def _attempt_headers(*, api_protocol, api_key, extra_headers, oauth, base_url,
 
 def _parse_nonstream_response(resp, *, responses, anthropic, cloak_reverse,
                               name_reverse, reasoning_replay, model, max_tokens,
-                              log_prefix, credential_present):
+                              log_prefix, credential_present, allowed_custom_names=()):
     """Parse, normalize and validate one successful non-stream provider reply.
 
     Returns ``(data, first_choice, message)``. Protocol converters share the
@@ -106,7 +106,8 @@ def _parse_nonstream_response(resp, *, responses, anthropic, cloak_reverse,
     if responses:
         from lib.llm.responses_outbound import responses_response_to_openai
         data = timed_call('response_normalize', responses_response_to_openai,
-            data, tool_name_reverse=name_reverse, reasoning_replay=reasoning_replay)
+            data, tool_name_reverse=name_reverse, reasoning_replay=reasoning_replay,
+            allowed_custom_names=allowed_custom_names)
     elif anthropic:
         from lib.llm.anthropic_outbound import anthropic_response_to_openai
         data = timed_call('response_normalize', anthropic_response_to_openai, data)
@@ -188,6 +189,21 @@ def _prepare_request_body_for_transport(body, *, provider_id, log_prefix,
 
 @budgeted_nonstream_chat
 @timed_stage('chat_total')
+def _add_nonstream_tool_usage(message, usage):
+    """Expose canonical calls and their replay witness through the tuple API."""
+    calls = message.get('tool_calls')
+    if calls is None:
+        return
+    if isinstance(calls, dict):
+        calls = [calls]
+    elif not isinstance(calls, list):
+        raise Exception('API returned invalid response shape: tool_calls must be an array')
+    if calls:
+        usage['_tool_calls'] = calls
+        if message.get('_responses_items'):
+            usage['_responses_items'] = message['_responses_items']
+
+
 def chat(messages, model=None, *, max_tokens=4096, temperature=0,
          thinking_enabled=None, preset='low', effort=None, extra=None,
          thinking_depth=None,
@@ -385,12 +401,15 @@ def chat(messages, model=None, *, max_tokens=4096, temperature=0,
 
         _reasoning_resolution = dict(body.get('_reasoning_resolution') or {})
         _cloak_reverse = None
-        _resp_reverse, _resp_replay = None, False
+        _resp_reverse, _resp_replay, _resp_custom_names = None, False, set()
         if _responses:
             from lib.llm.responses_outbound import openai_body_to_responses, responses_reasoning_replay
             _resp_profile = 'codex' if oauth == 'codex' else 'default'
             _resp_replay = responses_reasoning_replay(body, profile=_resp_profile)
             body, _resp_reverse = openai_body_to_responses(body, profile=_resp_profile, stream=False)
+            _resp_custom_names = {tool['name'] for tool in body.get('tools') or ()
+                                  if isinstance(tool, dict) and tool.get('type') == 'custom'
+                                  and isinstance(tool.get('name'), str)}
         elif _anthropic:
             from lib.llm.anthropic_outbound import openai_body_to_anthropic
             from lib.llm.gateway_shape import apply_gateway_anthropic_shape
@@ -632,7 +651,8 @@ def chat(messages, model=None, *, max_tokens=4096, temperature=0,
         cloak_reverse=_cloak_reverse, name_reverse=_resp_reverse,
         reasoning_replay=_resp_replay, model=model, max_tokens=max_tokens,
         log_prefix=log_prefix,
-        credential_present=_has_outbound_credential(hdrs))
+        credential_present=_has_outbound_credential(hdrs),
+        allowed_custom_names=_resp_custom_names)
     raw_content = msg.get('content', '')
     if raw_content is None:
         content = ''
@@ -675,15 +695,7 @@ def chat(messages, model=None, *, max_tokens=4096, temperature=0,
             logger.debug('[chat] Stripped <think> tags from non-stream response '
                         '(%d → %d chars)', raw_len, len(content))
 
-    _tool_calls = msg.get('tool_calls')
-    if _tool_calls is not None:
-        if isinstance(_tool_calls, dict):
-            _tool_calls = [_tool_calls]
-        elif not isinstance(_tool_calls, list):
-            raise Exception(
-                'API returned invalid response shape: tool_calls must be an array')
-        if _tool_calls:
-            usage['_tool_calls'] = _tool_calls
+    _add_nonstream_tool_usage(msg, usage)
     # DeepSeek V4 thinking-mode tool calls require the complete reasoning
     # content to be echoed on the assistant message in every later request.
     # The streaming path already preserves this field; expose it to callers

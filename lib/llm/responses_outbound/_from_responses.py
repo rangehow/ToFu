@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from lib.cost import RESPONSES_INPUT_USAGE_KEY, responses_input_usage_evidence
 from lib.llm.responses_outbound._message_phase import capture_phase_messages
-from lib.llm.responses_replay import capture_replay_order
+from lib.llm.responses_replay import capture_custom_calls, capture_replay_order, custom_arguments
 
 from lib.llm.responses_outbound._sse import (
     _CAPTURE_ITEM_TYPES,
@@ -56,7 +56,8 @@ def _string_part(value: object, *, field: str) -> tuple[str, str | None]:
 
 def responses_response_to_openai(data: object,
                                   tool_name_reverse: dict | None = None, *,
-                                  reasoning_replay: bool = True) -> dict:
+                                  reasoning_replay: bool = True,
+                                  allowed_custom_names=()) -> dict:
     """Convert a Responses API response object to chat.completion shape.
 
     ``tool_name_reverse`` (the request converter's second return value)
@@ -171,10 +172,22 @@ def responses_response_to_openai(data: object,
                         return _invalid_response(error)
                     if text:
                         reasoning_parts.append(text)
-        elif itype == 'function_call':
+        elif itype in ('function_call', 'custom_tool_call'):
             call_id = item.get('call_id', '')
             name = item.get('name', '')
-            arguments = item.get('arguments', '')
+            if itype == 'custom_tool_call' and (
+                    not isinstance(name, str) or name not in allowed_custom_names):
+                return _invalid_response('unadvertised custom tool call')
+            if itype == 'custom_tool_call' and item.get('status') not in (None, 'completed'):
+                return _invalid_response('custom tool call is not completed')
+            if itype == 'custom_tool_call' and not isinstance(item.get('input'), str):
+                return _invalid_response('custom tool input must be text')
+            if itype == 'custom_tool_call':
+                try:
+                    item['input'].encode('utf-8')
+                except UnicodeError:
+                    return _invalid_response('custom tool input must be valid UTF-8')
+            arguments = item.get('input', '') if itype == 'custom_tool_call' else item.get('arguments', '')
             if arguments is None:
                 arguments = ''
             if (not isinstance(call_id, str)
@@ -191,6 +204,8 @@ def responses_response_to_openai(data: object,
                 return _invalid_response(
                     f'Responses output[{item_index}].function_call arguments '
                     'must be text or null')
+            if itype == 'custom_tool_call':
+                arguments = custom_arguments(arguments)
             if tool_name_reverse and isinstance(name, str):
                 name = tool_name_reverse.get(name, name)
             tool_call = {
@@ -258,9 +273,14 @@ def responses_response_to_openai(data: object,
         message['_responses_items'] = response_items
     if tool_calls:
         message['tool_calls'] = tool_calls
-    if response_items:
-        message['_responses_items'] = capture_replay_order(
+    custom_marker = capture_custom_calls(output, message, tool_name_reverse=tool_name_reverse)
+    if response_items or custom_marker:
+        response_items = capture_replay_order(
             output, message, response_items, tool_name_reverse=tool_name_reverse)
+        if custom_marker:
+            response_items.append(custom_marker)
+        if response_items:
+            message['_responses_items'] = response_items
 
     usage = _usage_to_openai(data.get('usage'))
     usage[RESPONSES_INPUT_USAGE_KEY] = responses_input_usage_evidence(data)

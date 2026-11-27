@@ -433,13 +433,22 @@ async def run_native_route(
         if prepare_wire_tools is not None:
             if not callable(prepare_wire_tools) or 'wire_tools' in configuration:
                 raise NativeRouteError('native_route_wire_binding')
-            wire_tools = prepare_wire_tools(json.loads(json.dumps(metadata)),
+            from lib.llm.route_features import native_route_tool_profile
+            wire_metadata = json.loads(json.dumps(metadata))
+            wire_metadata['inference_profile'] = native_route_tool_profile(
+                wire_metadata.get('inference_profile'))
+            wire_tools = prepare_wire_tools(wire_metadata,
                 json.loads(json.dumps(template)), json.loads(json.dumps(configuration.get('tools') or {})))
             import inspect
             if inspect.isawaitable(wire_tools):
                 wire_tools = await wire_tools
             if not isinstance(wire_tools,list):
                 raise NativeRouteError('native_route_wire_binding')
+            # Rust supports only canonical function tools, never this hint.
+            wire_tools = [{**tool, 'function': {key: value for key, value in tool['function'].items()
+                                               if key != 'x-tofu-freeform'}}
+                          if isinstance(tool, dict) and isinstance(tool.get('function'), dict)
+                          and 'x-tofu-freeform' in tool['function'] else tool for tool in wire_tools]
         binding_template = dict(template, tools=wire_tools) if wire_tools is not None else template
         if bind_round_policy is not None:
             binding = bind_round_policy(json.loads(json.dumps(metadata)),

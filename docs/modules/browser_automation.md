@@ -607,9 +607,9 @@ recognizable nested assignments, and withholds malformed or ambiguous components
 `browser.presentation.BrowserPresentation` composes that projection with the
 existing owner/tenant-scoped known-credential authority for browser display text
 and independent canonical parts. The browser task handler applies it **before**
-the result event, snippet clipping and canonical settlement for tab, page, JS,
-history, cookie and interaction tools; input-derived browser labels project a
-copy before clipping. The task's authenticated principal, tenant and any bound
+the result event, snippet clipping and canonical settlement for tab, page,
+research, DevTools, JS, history, cookie and interaction tools; input-derived
+browser labels project a copy before clipping. The task's authenticated principal, tenant and any bound
 request repository are validated when re-establishing the credential scope in a
 bounded worker; invalid identity or a reported scope/display failure withholds the
 result before browser execution. Nested scopes restore their prior context. The

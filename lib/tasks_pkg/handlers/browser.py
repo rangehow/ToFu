@@ -26,7 +26,8 @@ BROWSER_CONNECTION_WAIT_SECONDS = 15.0
 # Browser owners whose results are projected here before events and capture.
 # Preview is an independent owner and screenshot data remains untouched.
 _BROWSER_OUTPUT_PROJECTION_TOOLS = frozenset({
-    'browser_list_tabs', 'browser_read_page', 'browser_navigate',
+    'browser_list_tabs', 'browser_read_page', 'browser_research_page',
+    'browser_devtools', 'browser_navigate',
     'browser_close_tab', 'browser_execute_js', 'browser_get_cookies',
     'browser_get_history', 'browser_click', 'browser_type',
     'browser_press_key', 'browser_scroll', 'browser_check',

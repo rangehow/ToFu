@@ -966,3 +966,20 @@ def test_navigation_redirect_to_banned_destination_does_not_publish_its_title_or
     assert 'NAV DENIED TITLE' not in text and 'NAV_DENIED_SYNTHETIC' not in text
     assert 'denied.example' not in text and '[destination withheld by policy]' in text
     assert next(p for n, p, _ in world['calls'] if n == 'navigate')['url'] == 'https://a.test/home'
+
+
+@pytest.mark.parametrize('tool_name', ['browser_research_page', 'browser_devtools'])
+@pytest.mark.parametrize('envelope', ['legacy', 'v2'])
+def test_research_and_devtools_task_outputs_receive_the_same_projection(
+        browser_world, monkeypatch, tool_name, envelope):
+    world, _ = browser_world
+    import lib.browser.dispatch as dispatch
+    output = (f'{tool_name} result\\nFinal URL: {URL}\\n'
+              f'Ordinary text page=2')
+    monkeypatch.setattr(dispatch, 'execute_browser_tool',
+                        lambda *args, **kwargs: output)
+    row, events, messages, canonical = _run(
+        world, tool_name, {'url': URL, 'action': 'console_read'}, envelope=envelope)
+    for text in _surfaces(row, events, messages, canonical).values():
+        assert CODE not in text and STATE not in text
+        assert 'Final URL: https://a.test/' in text and 'page=2' in text

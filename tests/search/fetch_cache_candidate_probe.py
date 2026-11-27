@@ -17,6 +17,7 @@ observations that the controlled harness cannot prove.
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import socket
 import threading
@@ -28,6 +29,7 @@ from unittest.mock import patch
 from requests import Response
 from requests.adapters import HTTPAdapter
 from requests.structures import CaseInsensitiveDict
+from urllib3.response import HTTPResponse
 
 from tofu_search.fetch import cache as cache_mod
 from tofu_search.fetch import core, utils
@@ -64,7 +66,8 @@ class Raw:
         pass
 
 
-def response(request, status=200, headers=None, body=b'', *, content_encoding=''):
+def response(request, status=200, headers=None, body=b'', *, content_encoding='',
+             content_consumed=True):
     headers = dict(headers or {})
     if status not in (301, 302, 303, 307, 308):
         headers.setdefault('Content-Length', str(len(body)))
@@ -76,6 +79,23 @@ def response(request, status=200, headers=None, body=b'', *, content_encoding=''
     result.encoding = 'utf-8'
     result.raw = Raw(body, content_encoding)
     result._content = body
+    result._content_consumed = content_consumed
+    return result
+
+
+def wire_response(request, body, *, headers, status=200):
+    """A real urllib3 HTTPResponse raw, with the real requests decoder path."""
+    raw = HTTPResponse(body=io.BytesIO(body), headers=headers, status=status,
+                       preload_content=False, decode_content=True)
+    result = Response()
+    result.request = request
+    result.url = request.url
+    result.status_code = status
+    result.headers = CaseInsensitiveDict(headers)
+    result.encoding = 'utf-8'
+    result.raw = raw
+    result._content = False
+    result._content_consumed = False
     return result
 
 
@@ -463,18 +483,23 @@ def case_ttl_expiry():
     return {'first': first, 'second': second}
 
 
-def case_length_mismatch_observation():
-    cfg, cache = _cache_cfg()
-    server = Server(lambda req, calls: response(
-        req, 200, {'Content-Type': 'text/plain; charset=utf-8',
-                   'Cache-Control': 'public, max-age=60', 'Content-Length': '40'},
-        body_text(len(calls)).encode()))
-    first = fetch(BASE + '/length', server, cache, cfg)
-    second = fetch(BASE + '/length', server, cache, cfg)
-    return {'status': 'OBSERVE', 'first': first, 'second': second,
-            'cache_size': cache.size,
-            'observation': 'Content-Length does not match observed 200 body; '
-                           'candidate admitted and hit the content'}
+def case_length_mismatch():
+    records = {}
+    for label, declared in (('short', 40), ('long', 400)):
+        cfg, cache = _cache_cfg()
+        server = Server(lambda req, calls, _n=declared: response(
+            req, 200, {'Content-Type': 'text/plain; charset=utf-8',
+                       'Cache-Control': 'public, max-age=60',
+                       'Content-Length': str(_n)},
+            body_text(len(calls), label.upper()).encode()))
+        first = fetch(BASE + f'/length/{label}', server, cache, cfg)
+        second = fetch(BASE + f'/length/{label}', server, cache, cfg)
+        assert first['text'] and second['text']
+        assert second['sends'] == 2 and second['hits'] == 0 and cache.size == 0, label
+        assert body_text(2, label.upper()) in second['text']
+        records[label] = {'sends': second['sends'], 'hits': second['hits'],
+                          'cache_size': cache.size}
+    return {'cases': records}
 
 
 def case_oversize():
@@ -492,18 +517,139 @@ def case_oversize():
 
 def case_gzip_public():
     cfg, cache = _cache_cfg()
-    raw = body_text(1, 'GZIP').encode()
-    compressed = gzip.compress(raw)
-    server = Server(lambda req, calls: response(
-        req, 200, {'Content-Type': 'text/plain; charset=utf-8',
-                   'Cache-Control': 'public, max-age=60',
-                   'Content-Encoding': 'gzip'}, compressed,
-        content_encoding='gzip'))
+    body = body_text(1, 'GZIP').encode()
+    compressed = gzip.compress(body)
+    headers = {'Content-Type': 'text/plain; charset=utf-8',
+               'Cache-Control': 'public, max-age=60',
+               'Content-Encoding': 'gzip', 'Content-Length': str(len(compressed))}
+    server = Server(lambda req, _calls: wire_response(req, compressed, headers=headers))
     first = fetch(BASE + '/gzip', server, cache, cfg)
     second = fetch(BASE + '/gzip', server, cache, cfg)
     assert first['text'] and second['text']
     assert second['sends'] == 1 and second['hits'] == 1
     assert 'GZIP_1' in second['text']
+    return {'first': first, 'second': second, 'cache_size': cache.size}
+
+
+def case_gzip_missing_trailer():
+    cfg, cache = _cache_cfg()
+    compressed = gzip.compress(body_text(1, 'GZIP_TRUNC').encode())[:-8]
+    headers = {'Content-Type': 'text/plain; charset=utf-8',
+               'Cache-Control': 'public, max-age=60',
+               'Content-Encoding': 'gzip', 'Content-Length': str(len(compressed))}
+    server = Server(lambda req, _calls: wire_response(req, compressed, headers=headers))
+    first = fetch(BASE + '/gzip-truncated', server, cache, cfg)
+    second = fetch(BASE + '/gzip-truncated', server, cache, cfg)
+    assert second['sends'] == 2 and second['hits'] == 0 and cache.size == 0
+    assert first['text'] == second['text']
+    return {'first': first, 'second': second, 'cache_size': cache.size}
+
+
+def _chunked_body(chunks, terminator=True):
+    out = bytearray()
+    for chunk in chunks:
+        out += f'{len(chunk):x}'.encode() + b'\r\n' + chunk + b'\r\n'
+    if terminator:
+        out += b'0\r\n\r\n'
+    return bytes(out)
+
+
+def case_chunked_complete():
+    cfg, cache = _cache_cfg()
+    body = _chunked_body([b'CHUNKED_' + b'x' * 60, b'TAIL_' + b'y' * 60])
+    headers = {'Content-Type': 'text/plain; charset=utf-8',
+               'Cache-Control': 'public, max-age=60',
+               'Transfer-Encoding': 'chunked'}
+    server = Server(lambda req, _calls: wire_response(req, body, headers=headers))
+    first = fetch(BASE + '/chunked', server, cache, cfg)
+    second = fetch(BASE + '/chunked', server, cache, cfg)
+    assert first['text'] and second['text']
+    assert second['sends'] == 2 and second['hits'] == 0 and cache.size == 0
+    assert first['text'] == second['text']
+    return {'first': first, 'second': second, 'cache_size': cache.size,
+            'observation': 'complete chunked body is readable but deliberately uncached'}
+
+
+def case_chunked_missing_terminator():
+    cfg, cache = _cache_cfg()
+    body = _chunked_body([b'CHUNKED_TRUNC_' + b'x' * 60], terminator=False)
+    headers = {'Content-Type': 'text/plain; charset=utf-8',
+               'Cache-Control': 'public, max-age=60',
+               'Transfer-Encoding': 'chunked'}
+    server = Server(lambda req, _calls: wire_response(req, body, headers=headers))
+    first = fetch(BASE + '/chunked-truncated', server, cache, cfg)
+    second = fetch(BASE + '/chunked-truncated', server, cache, cfg)
+    assert second['sends'] == 2 and second['hits'] == 0 and cache.size == 0
+    assert first['text'] == second['text']
+    return {'first': first, 'second': second, 'cache_size': cache.size}
+
+
+def case_close_delimited():
+    cfg, cache = _cache_cfg()
+    body = body_text(1, 'CLOSE_DELIMITED').encode()
+    headers = {'Content-Type': 'text/plain; charset=utf-8',
+               'Cache-Control': 'public, max-age=60'}
+    server = Server(lambda req, _calls: wire_response(req, body, headers=headers))
+    first = fetch(BASE + '/close-delimited', server, cache, cfg)
+    second = fetch(BASE + '/close-delimited', server, cache, cfg)
+    assert first['text'] and second['text']
+    assert second['sends'] == 2 and second['hits'] == 0 and cache.size == 0
+    return {'first': first, 'second': second, 'cache_size': cache.size}
+
+
+def case_no_wire_proof():
+    cfg, cache = _cache_cfg()
+    calls = []
+
+    def fake_request(url, *_args, **_kwargs):
+        calls.append(url)
+        body = body_text(len(calls), 'NO_WIRE_PROOF').encode()
+        req = __import__('requests').Request('GET', url).prepare()
+        resp = response(req, 200, {'Content-Type': 'text/plain; charset=utf-8',
+                                   'Cache-Control': 'public, max-age=60'}, body)
+        return resp, body
+
+    patches = [(core, '_do_request', fake_request)]
+    first = fetch(BASE + '/no-wire-proof', None, cache, cfg, patches=patches)
+    second = fetch(BASE + '/no-wire-proof', None, cache, cfg, patches=patches)
+    assert first['text'] and second['text']
+    assert second['hits'] == 0 and cache.size == 0 and len(calls) == 2
+    return {'first': first, 'second': second, 'cache_size': cache.size,
+            'wire_calls': calls}
+
+
+def case_preread_gzip():
+    cfg, cache = _cache_cfg()
+    body = gzip.compress(body_text(1, 'PREREAD_GZIP').encode())
+    headers = {'Content-Type': 'text/plain; charset=utf-8',
+               'Cache-Control': 'public, max-age=60',
+               'Content-Encoding': 'gzip', 'Content-Length': str(len(body))}
+
+    def responder(req, _calls):
+        result = wire_response(req, body, headers=headers)
+        result.raw.read(1)  # pre-read raw: no zero-position provenance
+        return result
+
+    server = Server(responder)
+    first = fetch(BASE + '/preread-gzip', server, cache, cfg)
+    second = fetch(BASE + '/preread-gzip', server, cache, cfg)
+    assert second['sends'] == 2 and second['hits'] == 0 and cache.size == 0
+    assert first['text'] == second['text']
+    return {'first': first, 'second': second, 'cache_size': cache.size}
+
+
+def case_multiple_encoding():
+    cfg, cache = _cache_cfg()
+    body = body_text(1, 'MULTI_ENCODING').encode()
+    headers = {'Content-Type': 'text/plain; charset=utf-8',
+               'Cache-Control': 'public, max-age=60',
+               'Content-Encoding': 'gzip, gzip',
+               'Content-Length': str(len(body))}
+    server = Server(lambda req, _calls: wire_response(req, body, headers=headers))
+    first = fetch(BASE + '/multi-encoding', server, cache, cfg)
+    second = fetch(BASE + '/multi-encoding', server, cache, cfg)
+    assert second['hits'] == 0 and cache.size == 0
+    assert first['text'] == second['text']
     return {'first': first, 'second': second, 'cache_size': cache.size}
 
 
@@ -565,9 +711,16 @@ def main():
         ('policy-hot-update', case_policy_hot_update),
         ('policy-identity-change', case_policy_identity_change),
         ('ttl-expiry', case_ttl_expiry),
-        ('length-mismatch', case_length_mismatch_observation),
+        ('length-mismatch', case_length_mismatch),
         ('oversize', case_oversize),
         ('gzip-public', case_gzip_public),
+        ('gzip-missing-trailer', case_gzip_missing_trailer),
+        ('chunked-complete', case_chunked_complete),
+        ('chunked-missing-terminator', case_chunked_missing_terminator),
+        ('close-delimited', case_close_delimited),
+        ('no-wire-proof', case_no_wire_proof),
+        ('preread-gzip', case_preread_gzip),
+        ('multiple-encoding', case_multiple_encoding),
         ('negative-proof', case_negative_proof),
         ('concurrent-public', case_concurrent_public),
     ]

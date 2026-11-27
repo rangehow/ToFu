@@ -12,12 +12,14 @@ fallbacks are optional and routed through :mod:`tofu_search.providers`
 import re
 import time
 from concurrent.futures import as_completed
+from functools import partial
 from urllib.parse import urlparse
 
 import requests
 
 from tofu_search._worker_executor import DemandThreadPoolExecutor as ThreadPoolExecutor
 from tofu_search.config import get_config
+from tofu_search.fetch.cache import capture_fetch_cache, current_blocked_url
 from tofu_search.fetch.declared_alternates import (
     declared_text_alternate,
     is_text_alternate_type,
@@ -56,7 +58,6 @@ from tofu_search.fetch.utils import (
     _session,
     _should_fetch,
 )
-from tofu_search.generated_url_blocklist import blocked_url
 from tofu_search.log import get_logger
 from tofu_search.providers import (
     get_auth_source_provider,
@@ -120,6 +121,71 @@ def _read_declared_alternate(alternate_url, timeout, transport):
     text = _decode_bytes(raw, resp.encoding).strip()
     if len(text) <= 50 or _is_bot_extracted_text(text):
         return None
+    if current_blocked_url(getattr(resp, 'url', None) or alternate_url):
+        return None
+    return text, resp, len(raw)
+
+
+def _prepare_fetch_source(url, cfg):
+    """Check the original and rewritten sources before any identity tier."""
+    banned = current_blocked_url(url, cfg)
+    if banned:
+        return url, banned
+    rewritten = _normalize_code_hosting_url(url)
+    return rewritten, current_blocked_url(rewritten, cfg)
+
+
+def _cached_public_preview(requested_url, url, pdf_cache_key, max_chars, diag):
+    """Look up a certified public preview after reader/auth admission."""
+    cached = _fetch_cache.get(pdf_cache_key, request_url=requested_url, diagnostics=diag)
+    if cached is not None:
+        return cached
+    cached = _fetch_cache.get(url, request_url=requested_url, diagnostics=diag)
+    if cached is not None and len(cached) > max_chars:
+        if diag is not None:
+            diag['truncated'] = True
+        return cached[:max_chars] + '\n[…truncated]'
+    return cached
+
+
+def _cache_public_result(key, text, *, capture, max_chars, proof, diagnostics):
+    if max_chars:
+        bound = capture.bind_result(proof, text)
+        _fetch_cache.put(key, text, provenance=bound, diagnostics=diagnostics)
+
+
+def _try_declared_alternate(html, *, url, response, timeout, transport, capture,
+                            document_proof, max_chars, extraction_limit, diag,
+                            page_budget_exhausted):
+    """Deliver and certify a document-declared alternate and both source chains."""
+    if not html:
+        return None
+    document_url = getattr(response, 'url', None) or url
+    alternate_url = declared_text_alternate(document_url, response.headers, html)
+    if not alternate_url or page_budget_exhausted():
+        return None
+    alternate = _read_declared_alternate(alternate_url, timeout, transport)
+    if not alternate:
+        return None
+    text, alternate_response, alternate_bytes = alternate
+    alternate_proof = capture.certify(alternate_response, start_url=alternate_url,
+                                      observed_bytes=alternate_bytes)
+    combined_proof = capture.combine(document_proof, alternate_proof)
+    logger.info('[Fetch] Declared alternate OK — %s (%d chars)', url[:80], len(text))
+    if diag is not None:
+        diag.pop('truncated', None)
+        diag['strategy'] = 'declared_alternate'
+        diag['alternate_url'] = alternate_url
+    if len(text) > extraction_limit:
+        text = text[:extraction_limit] + '\n[…truncated]'
+        if diag is not None: diag['truncated'] = True
+    alternate_diag = dict(diag or {}, strategy='declared_alternate', alternate_url=alternate_url)
+    if max_chars and combined_proof is not None:
+        _fetch_cache.put(url, text, provenance=capture.bind_result(combined_proof, text),
+                         diagnostics=alternate_diag)
+    if max_chars and len(text) > max_chars:
+        if diag is not None: diag['truncated'] = True
+        return text[:max_chars] + '\n[…truncated]'
     return text
 
 
@@ -180,9 +246,10 @@ def _fetch_page_content(url, max_chars=None, pdf_max_chars=None, timeout=None,
     if deadline_secs is None:
         deadline_secs = getattr(cfg, 'fetch_url_deadline_secs', 0) or 0
     try:
-        with page_budget(deadline_secs):
+        with page_budget(deadline_secs), capture_fetch_cache(
+                url, _normalize_code_hosting_url(url)) as capture:
             return _fetch_page_with_budget(
-                url, max_chars, pdf_max_chars, timeout, diag, cfg)
+                url, max_chars, pdf_max_chars, timeout, diag, cfg, capture)
     except Exception as exc:
         # A policy refusal is a typed answer, not an empty render that may be
         # retried through another unprotected browser transport.
@@ -194,7 +261,7 @@ def _fetch_page_content(url, max_chars=None, pdf_max_chars=None, timeout=None,
         raise
 
 
-def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
+def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg, capture):
     """Run one raw page pipeline inside its caller-owned elapsed allowance."""
     if diag is not None:
         for key in ('reason', 'detail', 'truncated', 'http_status', 'retry_after',
@@ -240,31 +307,15 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
     # A source ban refuses before the cache, the reader tier and the identity
     # paths below. Fetch-quality skips stay in _should_fetch, after those tiers,
     # so a reader-handled or connected URL on a skipped host is still read.
-    banned = blocked_url(url, cfg.skip_domains)
+    requested_url = url
+    url, banned = _prepare_fetch_source(url, cfg)
     if banned:
         return _diag('skip_domain', SKIP_DOMAIN_DETAIL % banned)
-
-    # Rewrite code-hosting blob URLs to raw-content URLs (GitHub, GitLab, Bitbucket)
-    url = _normalize_code_hosting_url(url)
     # PDF limits differ from ordinary page previews. Include the effective
     # budget in their cache identity; Content-Type/magic may identify a PDF
     # even when the URL has no .pdf suffix.
     pdf_lim = min(pdf_max_chars, extraction_limit) if pdf_max_chars > 0 else extraction_limit
     pdf_cache_key = (url, 'pdf', pdf_lim)
-    cached_pdf = _fetch_cache.get(pdf_cache_key) if max_chars else None
-    if cached_pdf is not None:
-        if diag is not None and re.search(r'\[\.\.\.truncated at [^\]]+\]\s*$', cached_pdf):
-            diag['truncated'] = True
-        return cached_pdf
-    # The small shared cache may hold a search-sized excerpt. A direct full
-    # fetch cannot mistake that excerpt for complete source evidence.
-    cached = _fetch_cache.get(url) if max_chars else None
-    if cached is not None:
-        logger.debug('Cache hit (%s chars) — %s', f'{len(cached):,}', url[:80])
-        if max_chars and len(cached) > max_chars:
-            return cached[:max_chars] + '\n[…truncated]'
-        return cached
-
     if _page_budget_exhausted():
         return None
 
@@ -332,7 +383,6 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
     if _reader is not None:
         reader_text = _reader.read(url, max_chars=max_chars, timeout=timeout)
         if reader_text:
-            if max_chars: _fetch_cache.put(url, reader_text)
             if not max_chars and len(reader_text) > extraction_limit:
                 if diag is not None: diag['truncated'] = True
                 return reader_text[:extraction_limit] + '\n[…truncated]'
@@ -348,6 +398,7 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
     if _page_budget_exhausted():
         return None
     _auth_src = None
+    _auth_lookup_failed = False
     _auth_provider = get_auth_source_provider()
     if _auth_provider is not None:
         try:
@@ -355,6 +406,7 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
         except Exception as e:
             logger.debug('[Fetch] auth-source lookup failed for %s: %s', url[:80], e)
             _auth_src = None
+            _auth_lookup_failed = True
     if _auth_src:
         strategy = str(_auth_src.get('access_strategy') or 'browser_first').strip()
         if strategy == 'public':
@@ -451,6 +503,15 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
 
     if _page_budget_exhausted():
         return None
+
+    # Only public anonymous responses have shareable proof. Consult the
+    # request-bound reader and auth providers *before* trying that cache;
+    # neither a matching identity nor an unavailable authorization lookup may
+    # be masked by somebody else's public view.
+    if max_chars and _reader is None and not _auth_src and not _auth_lookup_failed:
+        cached = _cached_public_preview(requested_url, url, pdf_cache_key, max_chars, diag)
+        if cached is not None:
+            return cached
 
     # ── Ban / fetch-quality skip / SSRF / binary-media / circuit gate ──
     # After the reader + auth-source bypasses so a connected or reader-handled
@@ -644,37 +705,21 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
         return None
 
     # A custom request seam must not publish a banned final destination either.
-    banned_final = blocked_url(getattr(resp, 'url', None) or url, cfg.skip_domains)
+    banned_final = current_blocked_url(getattr(resp, 'url', None) or url, cfg)
     if banned_final:
         return _diag('skip_domain', SKIP_DOMAIN_DETAIL % banned_final)
 
     # ── Connection succeeded → clear the domain's failure count ──
     _circuit.record_success(url)
+    document_proof = capture.certify(resp, observed_bytes=len(raw))
 
-    def _declared_alternate(html):
-        """Deliver a text alternate that an unreadable received document declares."""
-        if not html:
-            return None
-        # Seam substitutes for _do_request may omit the final response URL.
-        document_url = getattr(resp, 'url', None) or url
-        alternate_url = declared_text_alternate(document_url, resp.headers, html)
-        if not alternate_url or _page_budget_exhausted():
-            return None
-        text = _read_declared_alternate(alternate_url, timeout, transport)
-        if not text:
-            return None
-        logger.info('[Fetch] Declared alternate OK — %s (%d chars)', url[:80], len(text))
-        if diag is not None:
-            diag.pop('truncated', None)
-            diag['strategy'] = 'declared_alternate'
-            diag['alternate_url'] = alternate_url
-        if len(text) > extraction_limit:
-            text = text[:extraction_limit] + '\n[…truncated]'
-            if diag is not None: diag['truncated'] = True
-        if max_chars: _fetch_cache.put(url, text)
-        if max_chars and len(text) > max_chars:
-            return text[:max_chars] + '\n[…truncated]'
-        return text
+    _cache_page = partial(_cache_public_result, capture=capture, max_chars=max_chars,
+                          proof=document_proof, diagnostics=diag)
+    _declared_alternate = partial(
+        _try_declared_alternate, url=url, response=resp, timeout=timeout,
+        transport=transport, capture=capture, document_proof=document_proof,
+        max_chars=max_chars, extraction_limit=extraction_limit, diag=diag,
+        page_budget_exhausted=_page_budget_exhausted)
 
     try:
         ct = resp.headers.get('Content-Type', '').lower()
@@ -699,8 +744,10 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                 text = text[:extraction_limit] + '\n[…truncated]'
                 if diag is not None: diag['truncated'] = True
             logger.debug('Text asset (ct=%s, %d chars) — %s', ct[:40], len(text), url[:80])
-            if max_chars: _fetch_cache.put(url, text)
+            _cache_page(url, text)
             if max_chars and len(text) > max_chars:
+                if diag is not None:
+                    diag['truncated'] = True
                 return text[:max_chars] + '\n[…truncated]'
             return text
         else:
@@ -721,7 +768,10 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                 _browser_failure(browser)
                 return None
             html_for_spa_check = html
-            _html_head_cache.put(url, html[:20480])
+            head = html[:20480]
+            _html_head_cache.put(url, head,
+                                 provenance=capture.bind_result(
+                                     capture.certify(resp, kind='head', observed_bytes=len(raw)), head))
             result = _extract_html_text(html, extraction_limit, url=url, scope=html_scope)
     except PDFExtractionError as e:
         logger.info('[Fetch] PDF extraction unavailable — %s: %s', url[:80], e)
@@ -784,8 +834,10 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
         if failure:
             return None
         if result and len(result) > 50 and not empty_application_main(html_scope.get('rendering')):
-            if max_chars: _fetch_cache.put(url, result)
+            _cache_page(url, result)
             if max_chars and len(result) > max_chars:
+                if diag is not None:
+                    diag['truncated'] = True
                 return result[:max_chars] + '\n[…truncated]'
             return result
         return _diag('spa_shell',
@@ -794,9 +846,11 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                      'yielded nothing (often a login-walled single-page app).')
 
     if result and (len(result) > 50 or selected_fragment or is_pdf):
-        if max_chars: _fetch_cache.put(pdf_cache_key if is_pdf else url, result)
+        _cache_page(pdf_cache_key if is_pdf else url, result)
         logger.debug('OK (%s chars%s) — %s', f'{len(result):,}', ', PDF' if is_pdf else '', url[:80])
         if max_chars and not is_pdf and len(result) > max_chars:
+            if diag is not None:
+                diag['truncated'] = True
             return result[:max_chars] + '\n[…truncated]'
         return result
     logger.debug('Empty result (len=%d) — %s', len(result) if result else 0, url[:80])
@@ -844,7 +898,7 @@ def fetch_url_bytes(url, timeout=None, max_bytes=None):
     if p.scheme not in ('http', 'https') or not p.netloc:
         logger.debug('[Fetch] bytes: rejected non-HTTP URL — %.80s', url)
         return None
-    if blocked_url(url, cfg.skip_domains):
+    if current_blocked_url(url, cfg):
         return None
     if cfg.block_private_addresses and not _host_is_safe(p.hostname or ''):
         logger.warning('[Fetch] bytes: SSRF guard blocked internal address — %s', url[:80])
@@ -859,7 +913,7 @@ def fetch_url_bytes(url, timeout=None, max_bytes=None):
         logger.warning('[Fetch] bytes: download failed — %s: %s: %s', url[:80], type(e).__name__, e)
         return None
 
-    if blocked_url(getattr(resp, 'url', None) or url, cfg.skip_domains):
+    if current_blocked_url(getattr(resp, 'url', None) or url, cfg):
         return None
     if not raw:
         return None
@@ -877,41 +931,40 @@ def fetch_url_bytes(url, timeout=None, max_bytes=None):
 # ═══════════════════════════════════════════════════════
 
 def get_publish_date_from_url(url, timeout=8):
-    """Try to extract publication date from a URL's HTML meta tags.
-
-    Checks the _html_head_cache first (populated by prior fetch_page_content
-    calls); on miss, does a lightweight range request for the first 20KB.
-    Returns ISO string 'YYYY-MM-DD' (day-level) or ''.
-    """
-    if not url:
+    """Return a publication date using only currently permitted source data."""
+    if not url or current_blocked_url(url):
         return ''
-    cached_html = _html_head_cache.get(url)
+    cached_html = _html_head_cache.get(url, request_url=url, kind='head')
     if cached_html:
         return extract_html_publish_date(cached_html)
 
     try:
-        sess = _session
-        resp = sess.get(url, timeout=(5, timeout), stream=True,
-                        allow_redirects=True, verify=True,
-                        headers={'Range': 'bytes=0-20479'})
-        try:
-            if not resp.ok and resp.status_code != 206:
-                return ''
-            ct = resp.headers.get('Content-Type', '').lower()
-            if 'html' not in ct and 'text' not in ct:
-                return ''
-            chunks = []
-            total = 0
-            for chunk in resp.iter_content(4096):
-                chunks.append(chunk)
-                total += len(chunk)
-                if total >= 20480:
-                    break
-            html_head = b''.join(chunks).decode('utf-8', errors='replace')
-        finally:
-            resp.close()
-        _html_head_cache.put(url, html_head)
-        return extract_html_publish_date(html_head)
+        with capture_fetch_cache(url, url, kind='head') as capture:
+            resp = _session.get(url, timeout=(5, timeout), stream=True,
+                                allow_redirects=True, verify=True,
+                                headers={'Range': 'bytes=0-20479'})
+            try:
+                if current_blocked_url(getattr(resp, 'url', None) or url):
+                    return ''
+                if not resp.ok and resp.status_code != 206:
+                    return ''
+                ct = resp.headers.get('Content-Type', '').lower()
+                if 'html' not in ct and 'text' not in ct:
+                    return ''
+                chunks = []
+                total = 0
+                for chunk in resp.iter_content(4096):
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if total >= 20480:
+                        break
+                html_head = b''.join(chunks).decode('utf-8', errors='replace')
+            finally:
+                resp.close()
+            proof = capture.certify(resp, observed_bytes=total)
+            _html_head_cache.put(url, html_head,
+                                 provenance=capture.bind_result(proof, html_head))
+            return extract_html_publish_date(html_head)
     except Exception as e:
         logger.debug('[Fetch] publish date HEAD request failed for %s: %s', url[:80], e, exc_info=True)
         return ''

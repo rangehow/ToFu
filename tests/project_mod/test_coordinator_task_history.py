@@ -226,7 +226,14 @@ def test_competing_head_advance_preserves_the_restored_identity(board, monkeypat
         return command(operation, payload, command_id)
 
     monkeypatch.setattr(b.store, 'command', advance_before_cas)
-    result = b.publish(planned, returning)
+    # A full replacement cannot silently discard the competing note. After
+    # inspecting the newer board, an intentional replacement keeps both the
+    # note and the returning task's prior history identity.
+    with pytest.raises(ValueError, match='board changed'):
+        b.publish(planned, returning)
+    current = b.history().progress.read()['board']
+    assert current['tasks'][0]['progress'] == 'Competing note'
+    result = b.publish(current['tasks'][0], returning)
     assert result['board']['revision'] == 4 and result['taskKeys'][1] == original
     assert b.read()['counts']['dropped'] == 0
 

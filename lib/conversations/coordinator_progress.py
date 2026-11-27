@@ -916,41 +916,40 @@ class CoordinatorTaskProgress:
                 if row['value'].get('commitments'):
                     result['commitments'] = deepcopy(row['value']['commitments'])
                 result['taskKeys'] = board_task_keys(row['value'])
-                stable = None
                 if evidence_allowed:
                     result['workEvidence'] = read_evidence(
                         self.owner, self.project, scope, row['value'], client=self.client,
                         bindings=self.bindings, principal=principal)
-                    current_scope, _ = self._scope()
-                    current_head = self._head()
-                    stable = (current_scope == scope and current_head is not None
-                              and current_head['version'] == row['version'])
-                    if not stable:
-                        result['workEvidence'] = unknown_evidence()
-                    elif result['workEvidence']['requestId'] is not None:
+                projected = None
+                try:
+                    projected = read_progress_evidence(
+                        self.owner, self.project, scope, row['value'], client=self.client,
+                        bindings=self.bindings, work_evidence=result['workEvidence'],
+                        hydrate=evidence_allowed,
+                        tenant_id=principal.tenant_id if evidence_allowed else None)
+                except Exception:
+                    logger.debug('Task-board progress evidence unavailable', exc_info=True)
+                # Fence both sets of evidence after their last storage read.
+                # Moving the original fence here adds no extra binding/head read.
+                current_scope, _ = self._scope()
+                current_head = self._head()
+                stable = (current_scope == scope and current_head is not None
+                          and current_head['version'] == row['version'])
+                if not stable:
+                    result['workEvidence'] = unknown_evidence()
+                else:
+                    if evidence_allowed and result['workEvidence']['requestId'] is not None:
                         # Unknown evidence never reads as "nothing runs": omit the flag instead.
                         running = {item['assignmentId'] for item in result['workEvidence']['rows']
                                    if item['phase'] in ('active', 'queued')}
                         phases = {item['assignmentId']: item['phase']
                                   for item in result['workEvidence']['rows']}
                         result['idleTaskKeys'] = idle_task_keys(row['value'], running, phases)
-                if stable is None:
-                    current_scope, _ = self._scope()
-                    current_head = self._head()
-                    stable = (current_scope == scope and current_head is not None
-                              and current_head['version'] == row['version'])
-                # Evidence is only shown for the head that was actually returned.
-                if stable:
-                    try:
-                        rows, stalled, unverified = read_progress_evidence(
-                            self.owner, self.project, scope, row['value'], client=self.client,
-                            bindings=self.bindings, work_evidence=result['workEvidence'],
-                            hydrate=evidence_allowed)
+                    if projected is not None:
+                        rows, stalled, unverified = projected
                         result['progressEvidence'] = rows
                         result['stalledTaskKeys'] = stalled
                         result['unverifiedTaskKeys'] = unverified
-                    except Exception:
-                        logger.debug('Task-board progress evidence unavailable', exc_info=True)
         return validate_progress(result, 'progressState')
 
     def _hint(self):

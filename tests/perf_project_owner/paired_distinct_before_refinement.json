@@ -1,0 +1,316 @@
+{
+  "baseline": "840f739ac4602d9c16114d1f5c94d24413b755d0",
+  "candidate_source_sha256": {
+    "lib/conversations/coordinator_progress.py": "278e10390e96e604fe6f5f1904f2d4d581e6f4fd0a9a1b1bb78ffd62950d94b7",
+    "lib/conversations/coordinator_progress_evidence.py": "dcc1fd0eff8b735bf5000047283d5c82360a38676e0f2051b028a6191b20357f",
+    "tests/storage/test_coordinator_progress_load_measurement.py": "90d53af4b243830c1a04966b43010d33d5c12015b2609f8a7c201344a5590b2c"
+  },
+  "command": "PYTHONPATH=\"$PWD\" .venv/bin/python3 -m pytest -s -q -p no:cacheprovider tests/storage/test_coordinator_progress_load_measurement.py::test_assignment_load_measurement[32-distinct-sqlite]",
+  "clock": "time.perf_counter, milliseconds",
+  "p50": "median",
+  "p95": "nearest-rank ceil(0.95*n)",
+  "environment": "Linux 6.8.0 x86_64, Python 3.12.2, SQLite 3.46.0; isolated synthetic Quart and SQLite",
+  "limitations": "fixture-first is not cold; synthetic binding and Turn/Attempt ports; not deployment evidence",
+  "measurements": [
+    {
+      "delay_ms": 0.0,
+      "evidence_p50_ms": 80.944,
+      "evidence_p95_ms": 96.042,
+      "evidence_samples_ms": [
+        90.221,
+        80.611,
+        81.891,
+        76.275,
+        81.277,
+        90.03,
+        81.986,
+        99.262,
+        77.668,
+        70.282,
+        75.952,
+        96.042,
+        86.243,
+        89.845,
+        71.932,
+        69.471,
+        73.908,
+        75.659,
+        67.305,
+        85.763
+      ],
+      "fixture_first_ms": 188.382,
+      "http_p50_ms": 166.695,
+      "http_p95_ms": 185.689,
+      "http_samples_ms": [
+        177.163,
+        167.915,
+        172.797,
+        156.443,
+        166.27,
+        177.575,
+        166.744,
+        179.942,
+        166.645,
+        152.879,
+        165.47,
+        194.952,
+        169.674,
+        185.689,
+        152.151,
+        154.568,
+        159.187,
+        159.279,
+        145.469,
+        172.542
+      ],
+      "implementation": "main",
+      "layout": "distinct",
+      "ordering": "paired, order reverses on alternate iterations",
+      "point_reads": [
+        32
+      ],
+      "queries": {
+        "project.dispatch.get": 131,
+        "project.dispatch.list": 2,
+        "record.get": 4,
+        "record.list": 1
+      },
+      "response_bytes": [
+        16732
+      ],
+      "samples": 20,
+      "storage_exchanges": [
+        76
+      ],
+      "tasks": 32,
+      "view_calls": [
+        64
+      ]
+    },
+    {
+      "delay_ms": 1.0,
+      "evidence_p50_ms": 181.883,
+      "evidence_p95_ms": 187.924,
+      "evidence_samples_ms": [
+        182.346,
+        183.744,
+        182.066,
+        187.924,
+        189.484,
+        174.365,
+        183.573,
+        182.821,
+        184.673,
+        158.235,
+        181.701,
+        170.671,
+        171.101,
+        186.703,
+        180.927,
+        171.382,
+        167.125,
+        171.328,
+        179.943,
+        184.869
+      ],
+      "fixture_first_ms": 282.889,
+      "http_p50_ms": 278.502,
+      "http_p95_ms": 292.328,
+      "http_samples_ms": [
+        283.21,
+        273.116,
+        272.448,
+        297.248,
+        292.328,
+        274.797,
+        279.107,
+        285.273,
+        289.646,
+        246.337,
+        267.247,
+        277.897,
+        267.705,
+        288.505,
+        281.965,
+        272.272,
+        270.514,
+        274.271,
+        281.142,
+        286.6
+      ],
+      "implementation": "main",
+      "layout": "distinct",
+      "ordering": "paired, order reverses on alternate iterations",
+      "point_reads": [
+        32
+      ],
+      "queries": {
+        "project.dispatch.get": 131,
+        "project.dispatch.list": 2,
+        "record.get": 4,
+        "record.list": 1
+      },
+      "response_bytes": [
+        16732
+      ],
+      "samples": 20,
+      "storage_exchanges": [
+        76
+      ],
+      "tasks": 32,
+      "view_calls": [
+        64
+      ]
+    },
+    {
+      "delay_ms": 0.0,
+      "evidence_p50_ms": 94.013,
+      "evidence_p95_ms": 100.357,
+      "evidence_samples_ms": [
+        87.068,
+        99.106,
+        93.588,
+        97.995,
+        76.272,
+        99.7,
+        98.325,
+        96.533,
+        100.357,
+        82.12,
+        95.643,
+        75.037,
+        93.982,
+        101.798,
+        79.106,
+        95.996,
+        93.813,
+        89.566,
+        94.044,
+        74.786
+      ],
+      "fixture_first_ms": 183.495,
+      "http_p50_ms": 179.02,
+      "http_p95_ms": 187.797,
+      "http_samples_ms": [
+        178.333,
+        185.82,
+        179.008,
+        196.186,
+        159.049,
+        179.676,
+        182.661,
+        184.815,
+        182.381,
+        163.689,
+        180.107,
+        156.67,
+        174.068,
+        187.797,
+        156.768,
+        180.329,
+        178.543,
+        172.078,
+        179.033,
+        154.85
+      ],
+      "implementation": "changed",
+      "layout": "distinct",
+      "ordering": "paired, order reverses on alternate iterations",
+      "point_reads": [
+        32
+      ],
+      "queries": {
+        "project.dispatch.get": 131,
+        "project.dispatch.list": 2,
+        "record.get": 4,
+        "record.list": 1
+      },
+      "response_bytes": [
+        16732
+      ],
+      "samples": 20,
+      "storage_exchanges": [
+        76
+      ],
+      "tasks": 32,
+      "view_calls": [
+        64
+      ]
+    },
+    {
+      "delay_ms": 1.0,
+      "evidence_p50_ms": 179.236,
+      "evidence_p95_ms": 195.023,
+      "evidence_samples_ms": [
+        176.797,
+        196.371,
+        184.998,
+        174.466,
+        187.135,
+        185.609,
+        176.798,
+        177.453,
+        180.375,
+        189.302,
+        181.365,
+        195.023,
+        164.837,
+        190.262,
+        180.807,
+        165.286,
+        172.575,
+        169.979,
+        174.674,
+        178.097
+      ],
+      "fixture_first_ms": 281.718,
+      "http_p50_ms": 287.742,
+      "http_p95_ms": 307.513,
+      "http_samples_ms": [
+        285.837,
+        312.782,
+        293.955,
+        284.995,
+        296.534,
+        291.571,
+        282.166,
+        291.043,
+        283.645,
+        292.499,
+        283.556,
+        307.513,
+        252.734,
+        295.73,
+        289.647,
+        263.908,
+        277.84,
+        276.94,
+        275.039,
+        290.353
+      ],
+      "implementation": "changed",
+      "layout": "distinct",
+      "ordering": "paired, order reverses on alternate iterations",
+      "point_reads": [
+        32
+      ],
+      "queries": {
+        "project.dispatch.get": 131,
+        "project.dispatch.list": 2,
+        "record.get": 4,
+        "record.list": 1
+      },
+      "response_bytes": [
+        16732
+      ],
+      "samples": 20,
+      "storage_exchanges": [
+        76
+      ],
+      "tasks": 32,
+      "view_calls": [
+        64
+      ]
+    }
+  ]
+}

@@ -12,7 +12,7 @@ from lib.log import get_logger
 logger = get_logger(__name__)
 
 
-def _handle_preview_page(fn_args):
+def _handle_preview_page(fn_args, *, cancellation=None):
     # Injected by the tasks_pkg browser handler — see
     # lib/tasks_pkg/handlers/browser.py. Handlers on this table receive
     # fn_args only, so the workspace root arrives as an internal arg.
@@ -31,4 +31,5 @@ def _handle_preview_page(fn_args):
         height=fn_args.get('height') or 800,
         full_page=bool(fn_args.get('fullPage', False)),
         wait_ms=wait_ms,
+        **({'cancellation': cancellation} if cancellation is not None else {}),
     )

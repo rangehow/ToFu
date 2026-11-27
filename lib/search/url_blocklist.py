@@ -19,7 +19,8 @@ import posixpath
 import re
 from urllib.parse import unquote, urlsplit
 
-__all__ = ['blocked_url', 'url_is_blocked', 'valid_blocklist_entry', 'same_blocklist_entry']
+__all__ = ['blocked_url', 'url_is_blocked', 'valid_blocklist_entry',
+           'blocklist_entry_error', 'same_blocklist_entry']
 
 # A wildcard written literally in an entry is different from a percent-encoded
 # literal star. Control characters cannot be valid in the decoded path.
@@ -185,6 +186,23 @@ def valid_blocklist_entry(entry: str) -> bool:
         return _entry_parts(entry) is not None
     except _Indeterminate:
         return False
+
+
+def blocklist_entry_error(entry) -> str | None:
+    """Why a saved-list element cannot be compared safely, or None.
+
+    The save boundary uses this before persisting a list. Documented inert
+    elements (blank text, a bare ``*``, a non-HTTP scheme) stay admissible
+    because the matcher already ignores them; a non-string or a form whose
+    meaning is ambiguous would otherwise make every URL indeterminate.
+    """
+    if not isinstance(entry, str):
+        return 'entry must be a string'
+    try:
+        _entry_parts(entry)
+    except _Indeterminate as exc:
+        return str(exc)
+    return None
 
 
 def same_blocklist_entry(first: str, second: str) -> bool:

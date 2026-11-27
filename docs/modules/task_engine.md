@@ -248,35 +248,42 @@ nor a heartbeat. Both reaper clocks went stale and `reap_stuck_running_tasks`
 force-failed the turn at 1821 s with `worker_lost`, discarding the remaining
 3 h 21 m of the provider wait (turn trace: `retryWaitMs=1952149`).
 
-Decision: the task publishes a bounded `_providerWait` marker for the DURATION
-of a provider-named hold. `until` is the provider's own reset/hold deadline;
-the marker carries the provider/model, the wait cause and whether the user can
-shorten the wait (recharge/upgrade), and never a locally chosen threshold.
+Decision: the live task publishes a bounded `_providerWait` marker while it
+blocks on a provider gate or a scheduled recovery check. The projection uses
+`until` only for a provider-named hold; without one it reports `nextCheckAt`,
+not a guessed reset time. The marker carries provider/model and wait cause;
+any top-up hint is optional, not a condition for continuing.
 `explained_wait` owns it as a new reason (`'provider'`), so the reaper stamps
 the wait instead of reaping it, exactly like storage or writer-admission waits.
-The wait site (`tasks_pkg.provider_wait`, bound by `manager._stream`) clears
-the marker when the hold opens and ordinary dispatch resumes; a provider
-window that passes without activity is judged again after one silence
-threshold, so a genuinely wedged worker is still reaped. The wait blocks on the
-provider's gate/lane signal rather than polling the provider; the existing
-abort poll shared by every cancellable wait remains the only periodic wakeup,
-and each dispatch slice also refreshes the ordinary heartbeat as a second
-witness. No model call, token or extra process is spent. The marker also feeds
-`list_running_tasks().waitingFor`, so the sidebar/restart surfaces name what is
-waited on. `stream.phase.waitingQuotaReset` / `…Action` renders the wait with
-the reset clock and the optional recharge/upgrade hint; the task keeps waiting
-in either case.
+The wait site (`tasks_pkg.provider_wait`) clears the marker when admission
+reopens, Stop wins or the timer expires. A worker that does not make progress
+after its exemption ends is judged by the existing dual-clock reaper; this
+change does not alter true-wedge settlement or grant another worker takeover.
+The task blocks on the gate's wake signal and the exact deadline, with the
+existing abort/heartbeat check for callers that supply a cancellation
+predicate. No model request, token or extra process is spent in a sleep.
+`list_running_tasks().waitingFor` projects the marker in the owning process;
+the existing phase-event path carries `waitingQuotaReset` or
+`waitingQuotaRecovery` to the conversation even when its API observer is a
+separate process. The provider gate and its probe cost/authority are described
+in [LLM I/O](llm_io.md#waitable-quota-in-an-admitted-python-invocation).
 
-A quiet wait with no provider deadline keeps the existing retry cadence and
-dispatch heartbeats; only a provider-named hold gets the timed exemption. The
-same rule separates "no output" from "no progress": the marker is positive
-evidence published by the owner of the wait, not an inference from a frozen
-log clock.
+The waiter is not a durable execution record: an API-only restart can leave
+it running in the resident execution host. Losing that host uses the ordinary
+checkpoint and restart-resume policy, which can admit a fresh Attempt on the
+same Turn, not re-enter the exited Attempt. A newer queued user Turn, explicit
+Stop or stand-down guard still wins; uncertain tool effects require their
+existing reconciliation proof. Billing-stop evidence can survive the process
+change, but the task-local marker, unknown probe outcome and process-local
+subscription/headerless holds do not. A wait does not by itself prove that a
+checkpoint is recoverable or that the native runtime shares this Python path.
 
 Binding the wait to its invocation: `execute_invocation` enters
 `tasks_pkg.task_scope`, so every dispatch wait slice publishes on the task it
 runs inside (`provider_wait.current_provider_wait_scope`) even when the caller
-passes no publisher. Direct stream callers (research/paper engines, fallback
+passes no publisher. This identity is context-local, including on a shared
+async loop; a thread-local fallback would let a standalone request borrow a
+previous waiter's probe admission. Direct stream callers (research/paper engines, fallback
 rescue) and `dispatch_chat` (compaction and other non-stream task work) now
 cover the same ground as the main chat stream. A cooling-slot wait also reads
 `LLMDispatcher.provider_hold`, the earliest provider-named reset among capable

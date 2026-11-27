@@ -9,7 +9,7 @@ pytestmark = pytest.mark.unit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-_SCRIPT = os.path.join(ROOT, 'scripts', 'test_select.py')
+_SCRIPT = os.path.join(ROOT, 'scripts/test_select.py')
 
 
 def _load():
@@ -347,7 +347,7 @@ def test_cache_forgets_removed_files_and_rebuilds_invalid_entries(selection_repo
     assert set(changed) == {keep.relative_to(root).as_posix()}
     assert _p('lib', 'after.py') in next(iter(changed.values()))['refs']
     assert ts.build_index(str(root / 'tests'), str(cache)) == changed
-    cache.write_text(json.dumps({'version': 4, 'index': []}))
+    cache.write_text(json.dumps({'version': ts._INDEX_CACHE_VERSION, 'index': []}))
     assert ts.build_index(str(root / 'tests'), str(cache)) == changed
     cache.write_text('{')
     assert ts.build_index(str(root / 'tests'), str(cache)) == changed
@@ -710,3 +710,34 @@ def test_selected_specs_without_a_runner_fail_closed(selection_repo, tmp_path):
                             cwd=selection_repo, text=True, capture_output=True, timeout=60, env=env)
     assert result.returncode != 0
     assert 'npm' in result.stderr and SPEC_RAW in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(('test_path', 'script_path'), [
+    ('tests/meta/test_test_select.py', _p('scripts', 'test_select.py')),
+    ('tests/meta/test_remote_cargo.py', 'scripts/remote_cargo.py'),
+    ('tests/meta/test_local_rust_differential.py', 'packages/tofu-core-rs/scripts/differential.py'),
+])
+def test_script_change_selects_its_real_executable_specification(test_path, script_path):
+    with open(os.path.join(ROOT, test_path), encoding='utf-8') as stream:
+        refs = ts.refs_of_test_file(stream.read())
+    assert script_path in refs
+    index = {f'tests/contracts/{name}': set() for name in ts.GUARD_CORE_BASENAMES}
+    index[ts.AGENT_WHEEL_BOUNDARY_GUARD] = set()
+    index[test_path] = refs
+    selected, _ = ts.select_tests(index, [script_path])
+    assert test_path in selected
+
+
+def test_old_reference_cache_cannot_hide_package_path_inputs(selection_repo):
+    import json
+    root = selection_repo
+    source = "SCRIPT = 'packages/tofu-core-rs/scripts/differential.py'\n"
+    path = write_test(root, _p('tests', 'domain/test_package_path.py'), source)
+    stat = path.stat()
+    relative = path.relative_to(root).as_posix()
+    cache = root / 'cache.json'
+    cache.write_text(json.dumps({'version': 4, 'index': {
+        relative: {'fingerprint': [stat.st_mtime_ns, stat.st_size], 'refs': []},
+    }}))
+    assert 'packages/tofu-core-rs/scripts/differential.py' in ts.build_index(
+        str(root / 'tests'), str(cache))[relative]['refs']

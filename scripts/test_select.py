@@ -29,6 +29,7 @@ import tempfile
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 TESTS_DIR = os.path.join(ROOT, 'tests')
 CACHE_PATH = os.path.join(ROOT, '.tofu', 'test_select_index.json')
+_INDEX_CACHE_VERSION = 5  # Package path literals are dependencies starting in this format.
 
 _REPO_MODULE_ROOTS = ('lib', 'routes', 'tests')
 UNKNOWN_PLUGIN_INPUT = '::pytest_plugins:unknown'
@@ -38,7 +39,7 @@ UNKNOWN_PLUGIN_INPUT = '::pytest_plugins:unknown'
 PACKAGE_RELATIVE = './'
 
 _LITERAL_REF_RE = re.compile(
-    r"""(?x)['"`]((?:frontend/src|static/vite|lib|routes|docs|scripts|tests|contracts|\.github)/[\w.\-]+(?:/[\w.\-]+)*\.(?:js|mjs|ts|py|md|json|yaml|yml|toml))['"`]""")
+    r"""(?x)['"`]((?:frontend/src|static/vite|lib|routes|docs|scripts|tests|packages|contracts|\.github)/[\w.\-]+(?:/[\w.\-]+)*\.(?:js|mjs|ts|py|md|json|yaml|yml|toml))['"`]""")
 
 # Files whose change invalidates whole FAMILIES of tests — their dependents
 # are structural (eval'd, session-wide, or manifest-driven), so no per-file
@@ -260,7 +261,7 @@ def build_index(tests_dir: str = TESTS_DIR, cache_path: str | None = CACHE_PATH)
         try:
             with open(cache_path, encoding='utf-8') as fh:
                 saved = json.load(fh)
-            if isinstance(saved, dict) and saved.get('version') == 4:
+            if isinstance(saved, dict) and saved.get('version') == _INDEX_CACHE_VERSION:
                 cache = saved.get('index', {})
                 if not isinstance(cache, dict):
                     cache = {}
@@ -287,7 +288,7 @@ def build_index(tests_dir: str = TESTS_DIR, cache_path: str | None = CACHE_PATH)
                                          dir=parent, delete=False) as fh:
             tmp = fh.name
             try:
-                json.dump({'version': 4, 'index': index}, fh)
+                json.dump({'version': _INDEX_CACHE_VERSION, 'index': index}, fh)
                 fh.close()
                 os.replace(tmp, cache_path)
             finally:

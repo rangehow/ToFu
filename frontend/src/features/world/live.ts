@@ -42,7 +42,9 @@ const WATCHDOG_COLOR = '#5b7fa6';
 const TEAM_COLORS = ['#e8a33d', '#58b7a8', '#8f7ae6', '#e46f7a', '#6aa6e8', '#9bc455'];
 
 export type SourceName = 'team' | 'assignments' | 'progress' | 'reports' | 'questions';
-export interface SourceState<T> { value: T | null; status: 'idle' | 'loading' | 'ok' | 'error'; at: number; inFlight: boolean; again: boolean }
+export interface SourceState<T> { value: T | null; status: 'idle' | 'loading' | 'ok' | 'error'; at: number; inFlight: boolean; again: boolean;
+  /** The server denied this source; its previous value is no longer display authority. */
+  denied?: boolean }
 export interface LiveTeam {
   key: string; name: string; color: string; kind: TeamKind; leadId: string; order: number;
   team: SourceState<CoordinatorConversationPage>;
@@ -62,15 +64,19 @@ export interface PushPort {
   onReconnect(listener: () => void): () => void;
 }
 /** `loading`: the teams are still being discovered, or the first office facts read has not answered. */
-export interface LiveState { teams: LiveTeam[]; started: boolean; error: string; facts: FactsView | null; loading: boolean }
+export interface LiveState {
+  teams: LiveTeam[]; started: boolean; error: string; facts: FactsView | null; loading: boolean;
+  factsStatus: 'loading' | 'ready' | 'cancelled' | 'error'; factsError: string;
+}
 /** One conversation's deliverables projection (GET /api/v4/project/coordination/deliverables), and the project
  * channel's `lead_deliverable` hint naming the conversation that has a new one ('' after a push reconnect: any). */
 export interface DeliverablesSource {
   read(conversationId: string, projectPath: string, cursor: string | null, signal: AbortSignal): Promise<LeadDeliverablePage>;
-  subscribe(changed: (conversationId: string) => void): () => void;
+  subscribe(changed: (conversationId: string, reason?: 'reconnect') => void): () => void;
 }
 export interface WorldLive {
-  state: LiveState; start(): Promise<void>; refreshAll(): void; stop(): void;
+  state: LiveState; start(): Promise<void>; refreshAll(): void; retryDiscovery(): void; stop(): void;
+  cancelFacts(): void; retryFacts(): void;
   /** Absent where the office has no deliverables projection (a recorded fixture without one). */
   deliverables?: DeliverablesSource;
 }
@@ -114,8 +120,10 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   const project = createProjectEndpoints(ports);
   const folders = createFoldersEndpoints(ports);
   const lifetime = new AbortController();
-  const state: LiveState = { teams: [], started: false, error: '', facts: null, loading: true };
+  const state: LiveState = { teams: [], started: false, error: '', facts: null, loading: true,
+    factsStatus: 'loading', factsError: '' };
   let discovering = true;
+  let discoveryRunning = false;
   let factsUnanswered = true;
   let missed = false;
   // Owner questions come from the office facts' complete decision index, so the first screen does not read
@@ -125,13 +133,17 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   const store = createFactStore();
   let factsSupported = true;
   let factsInFlight = false;
+  let factsFlight: AbortController | null = null;
+  let factsRecovering = false;
+  let factsPaused = false;
+  let factsFailureStatus = 0;
   let factsAgain = false;
   let factsStale = false;
   const heldFrames: FactFrame[] = [];
   const rowReads = new Map<string, { again: boolean }>();
   const hinted = new Map<LiveTeam, { timer: number; lead: boolean }>();
   const releases: Array<() => void> = [];
-  const deliverableListeners = new Set<(conversationId: string) => void>();
+  const deliverableListeners = new Set<(conversationId: string, reason?: 'reconnect') => void>();
 
   const readers: { [K in SourceName]: (team: LiveTeam, signal: AbortSignal) => Promise<NonNullable<LiveTeam[K]['value']>> } = {
     team: (team, signal) => project.workerConversations(team.key, undefined, signal),
@@ -148,6 +160,8 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   function refresh(team: LiveTeam, name: SourceName): void {
     if (!SOURCES[team.kind].includes(name)) return;
     if (name === 'questions') {
+      // A denied facts read is not authority to fetch around that denial.
+      if (factsFailureStatus === 401 || factsFailureStatus === 403) return;
       if (factsCoverDecisions()) return;
       // Wait for the facts answer: starting per-lead snapshots now would defeat the one indexed read.
       if (factsUnanswered) { questionsWaiting.add(team); return; }
@@ -160,10 +174,15 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
     onChange();
     void readers[name](team, lifetime.signal).then(value => {
       slot.value = name === 'assignments' ? keepNewerRows(previous as ReadonlyArray<Row> | null, value as ReadonlyArray<Row>) : value;
-      slot.status = 'ok'; slot.at = Date.now();
+      slot.status = 'ok'; slot.denied = false; slot.at = Date.now();
       if (name === 'team') teamChanged(team, previous as CoordinatorConversationPage | null, value as CoordinatorConversationPage);
-    }, () => {
-      if (!lifetime.signal.aborted) slot.status = 'error';
+    }, (error: { status?: number }) => {
+      if (!lifetime.signal.aborted) {
+        slot.status = 'error';
+        if (error?.status === 401 || error?.status === 403) {
+          slot.denied = true; slot.value = null;
+        }
+      }
     }).finally(() => {
       slot.inFlight = false;
       if (lifetime.signal.aborted) return;
@@ -209,20 +228,31 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
 
   function onVisibility() {
     if (document.hidden) return;
-    if (factsStale) { factsStale = false; readFacts(); }
+    if (factsStale && !factsPaused) { factsStale = false; readFacts(); }
     if (!missed) return;
     missed = false;
     for (const team of state.teams) refreshTeam(team);
   }
 
-  function readFacts() {
-    if (factsInFlight) { factsAgain = true; return; }
-    factsInFlight = true;
-    void project.routerOffice(lifetime.signal).then(snapshot => {
+  function readFacts(replace = false) {
+    if (factsInFlight) {
+      if (!replace || factsRecovering) { factsAgain = true; return; }
+      factsFlight?.abort(); factsFlight = null; factsInFlight = false; factsAgain = false;
+    }
+    const controller = new AbortController();
+    factsFlight = controller; factsInFlight = true; factsRecovering = replace;
+    factsUnanswered = !store.view();
+    state.loading = discovering || factsUnanswered;
+    state.factsStatus = 'loading'; state.factsError = '';
+    onChange();
+    const valid = () => !lifetime.signal.aborted && factsFlight === controller && !controller.signal.aborted;
+    void project.routerOffice(controller.signal).then(snapshot => {
+      if (!valid()) return;
       const before = store.view()?.facts ?? null;
       store.reset(snapshot);
-      factsSupported = true;
+      factsSupported = true; factsFailureStatus = 0;
       factsInFlight = false;
+      state.factsStatus = 'ready';
       if (before) {
         const changes = changedFacts(before, store.view()!.facts);
         if (document.hidden) missed ||= changes.length > 0;
@@ -230,14 +260,23 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       }
       for (const frame of heldFrames.splice(0)) applyFrame(frame);
     }, (error: { status?: number }) => {
+      if (!valid()) return;
       factsInFlight = false;
-      if (lifetime.signal.aborted) return;
       // An older server has no office facts: the derived reads stay the source.
-      if (error?.status === 404) factsSupported = false;
-      store.clear();
-      heldFrames.length = 0;
+      factsFailureStatus = typeof error?.status === 'number' ? error.status : 0;
+      if (factsFailureStatus === 404) factsSupported = false;
+      state.factsStatus = 'error';
+      state.factsError = factsFailureStatus ? `HTTP ${factsFailureStatus}` : '';
+      // A denial or an unsupported endpoint withdraws the snapshot. A
+      // retryable 500/network failure keeps the last authorized facts for
+      // reading while its error and retry remain visible.
+      if (factsFailureStatus === 404 || factsFailureStatus === 401 || factsFailureStatus === 403) {
+        store.clear();
+        heldFrames.length = 0;
+      }
     }).finally(() => {
-      if (lifetime.signal.aborted) return;
+      if (!valid()) return;
+      factsFlight = null; factsRecovering = false;
       state.facts = store.view();
       factsUnanswered = false;
       state.loading = discovering;
@@ -256,6 +295,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   }
 
   function applyFrame(frame: FactFrame) {
+    if (factsPaused) { factsStale = true; return; }
     if (factsInFlight) { heldFrames.push(frame); return; }
     const outcome = store.apply(frame);
     if (outcome.kind === 'resnapshot') {
@@ -318,6 +358,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
   }
 
   function addTeam(kind: TeamKind, key: string, name: string, color: string, leadId: string, order: number) {
+    if (state.teams.some(team => team.kind === kind && trimPath(team.key) === trimPath(key))) return;
     const team: LiveTeam = { key, name, color, kind, leadId, order,
       team: blank(), assignments: blank(), progress: blank(), reports: blank(), questions: blank() };
     state.teams.push(team);
@@ -350,52 +391,88 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       releases.push(push.onReconnect(() => {
         // Frames may have been lost, and a restarted server may now have office facts.
         factsSupported = true;
-        readFacts();
+        factsPaused = false; factsStale = false;
+        readFacts(true);
         for (const team of state.teams) refreshTeam(team);
-        for (const listener of deliverableListeners) listener('');
+        for (const listener of deliverableListeners) listener('', 'reconnect');
       }));
     }
     readFacts();
-    // The Global Router and the Watchdog take their desks (and start their reads) as soon as each answers,
-    // without waiting for the folder list that names the project teams.
-    const seen = new Set<string>();
-    const [folderItems] = await Promise.all([
-      folders.list().then(items => items as FolderItem[]).catch(() => [] as FolderItem[]),
-      project.globalRouter(lifetime.signal).catch(() => null).then(router => {
-        if (lifetime.signal.aborted || router?.availability !== 'available' || !router.conversationId || !router.projectPath) return;
-        seen.add(router.projectPath);
-        addTeam('router', router.projectPath, '', ROUTER_COLOR, router.conversationId, -1);
-      }),
-      project.routerWatchdog(lifetime.signal).catch(() => null).then(watchdog => {
-        if (lifetime.signal.aborted || watchdog?.availability !== 'available' || !watchdog.conversationId || !watchdog.projectPath) return;
-        seen.add(watchdog.projectPath);
-        addTeam('watchdog', watchdog.projectPath, '', WATCHDOG_COLOR, watchdog.conversationId, Number.MAX_SAFE_INTEGER);
-      }),
-    ]);
-    if (lifetime.signal.aborted) return;
-    const candidates: Array<{ path: string; folder: FolderItem }> = [];
-    const ordered = [...folderItems].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-    for (const preferPrimary of [true, false]) for (const folder of ordered) {
-      for (const path of folder.projectPaths || []) {
-        if (seen.has(path) || (preferPrimary && folder.projectPath !== path)) continue;
-        seen.add(path); candidates.push({ path, folder });
+    await discover();
+  }
+
+  async function discover() {
+    if (discoveryRunning) return;
+    discoveryRunning = true; discovering = true; state.error = ''; state.loading = true; onChange();
+    let failed = false;
+    try {
+      // The Global Router and the Watchdog take their desks (and start their reads) as soon as each
+      // answers, without waiting for the folder list that names the project teams.
+      const seen = new Set<string>();
+      const [folderItems] = await Promise.all([
+        folders.list().then(items => items as FolderItem[]).catch((error: { status?: number }) => {
+          if (error?.status !== 404) failed = true; return [] as FolderItem[];
+        }),
+        project.globalRouter(lifetime.signal).catch((error: { status?: number }) => {
+          if (error?.status !== 404) failed = true; return null;
+        }).then(router => {
+          if (lifetime.signal.aborted || router?.availability !== 'available' || !router.conversationId || !router.projectPath) return;
+          seen.add(router.projectPath);
+          addTeam('router', router.projectPath, '', ROUTER_COLOR, router.conversationId, -1);
+        }),
+        project.routerWatchdog(lifetime.signal).catch((error: { status?: number }) => {
+          if (error?.status !== 404) failed = true; return null;
+        }).then(watchdog => {
+          if (lifetime.signal.aborted || watchdog?.availability !== 'available' || !watchdog.conversationId || !watchdog.projectPath) return;
+          seen.add(watchdog.projectPath);
+          addTeam('watchdog', watchdog.projectPath, '', WATCHDOG_COLOR, watchdog.conversationId, Number.MAX_SAFE_INTEGER);
+        }),
+      ]);
+      if (lifetime.signal.aborted) return;
+      const candidates: Array<{ path: string; folder: FolderItem }> = [];
+      const ordered = [...folderItems].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+      for (const preferPrimary of [true, false]) for (const folder of ordered) {
+        for (const path of folder.projectPaths || []) {
+          if (seen.has(path) || (preferPrimary && folder.projectPath !== path)) continue;
+          seen.add(path); candidates.push({ path, folder });
+        }
+      }
+      state.started = true; onChange();
+      await Promise.all(candidates.map(async ({ path, folder }, index) => {
+        const binding = await project.coordination(path, lifetime.signal).catch((error: { status?: number }) => {
+          if (error?.status !== 404) failed = true; return null;
+        });
+        if (lifetime.signal.aborted || binding?.availability !== 'available' || !binding.conversationId) return;
+        addTeam('project', path, folder.name, folder.color || TEAM_COLORS[index % TEAM_COLORS.length], binding.conversationId, index);
+      }));
+      if (!state.teams.length) state.error = failed ? 'load-failed' : 'no-teams';
+    } finally {
+      discoveryRunning = false;
+      if (!lifetime.signal.aborted) {
+        discovering = false;
+        state.loading = factsUnanswered;
+        onChange();
       }
     }
-    state.started = true; onChange();
-    await Promise.all(candidates.map(async ({ path, folder }, index) => {
-      const binding = await project.coordination(path, lifetime.signal).catch(() => null);
-      if (lifetime.signal.aborted || binding?.availability !== 'available' || !binding.conversationId) return;
-      addTeam('project', path, folder.name, folder.color || TEAM_COLORS[index % TEAM_COLORS.length], binding.conversationId, index);
-    }));
-    if (!state.teams.length) state.error = 'no-teams';
-    discovering = false;
-    state.loading = factsUnanswered;
-    onChange();
   }
 
   return {
     state, start,
     refreshAll: () => { for (const team of state.teams) refreshTeam(team); },
+    retryDiscovery: () => { if (!discoveryRunning) void discover(); },
+    cancelFacts: () => {
+      if (!factsFlight) return;
+      factsFlight.abort(); factsFlight = null; factsInFlight = false; factsRecovering = false;
+      factsAgain = false; factsPaused = true; heldFrames.length = 0;
+      factsUnanswered = false; state.loading = discovering;
+      state.facts = store.view(); state.factsStatus = 'cancelled'; state.factsError = '';
+      onChange();
+    },
+    retryFacts: () => {
+      if (factsFlight) return;
+      factsPaused = false; factsStale = false; factsSupported = true;
+      readFacts(true);
+    },
     deliverables: {
       read: (conversationId, projectPath, cursor, signal) =>
         project.leadDeliverables(conversationId, projectPath, cursor ? { cursor } : {}, signal),
@@ -405,7 +482,7 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       },
     },
     stop: () => {
-      lifetime.abort();
+      lifetime.abort(); factsFlight?.abort(); factsFlight = null;
       deliverableListeners.clear();
       for (const release of releases.splice(0)) release();
       for (const entry of hinted.values()) window.clearTimeout(entry.timer);

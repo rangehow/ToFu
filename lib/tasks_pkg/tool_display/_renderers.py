@@ -298,10 +298,10 @@ def _tool_display_project(fn_name, fn_args, tc_id, tc_args_str):
     return display, {'toolName': fn_name}
 
 
-def _tool_display_browser(fn_name, fn_args, tc_id, tc_args_str):
-    """Build display info for browser tool calls (basic + advanced)."""
+def _tool_display_browser(fn_name, fn_args, tc_id, tc_args_str, *, user_id=None):
+    """Build display info with the invocation's explicit browser owner."""
     from lib.browser.display import browser_tool_display
-    display = browser_tool_display(fn_name, fn_args)
+    display = browser_tool_display(fn_name, fn_args, owner_user_id=user_id)
     return display, {'toolName': fn_name}
 
 

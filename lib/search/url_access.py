@@ -8,7 +8,8 @@ disagree about one URL.
 
 Entry points: :func:`blocked_url_message`, :func:`blocked_text_message`,
 :func:`url_argument_blocklist_hook` (registered by ``tool_hooks``).
-Dependencies: ``lib`` (the saved setting), ``lib.search.url_blocklist``.
+Dependencies: ``lib`` (the saved setting), ``lib.search.url_blocklist``;
+refusal display lazily uses the browser URL/credential projection.
 """
 
 from __future__ import annotations
@@ -28,13 +29,27 @@ def _entries():
     return getattr(lib, 'SKIP_DOMAINS', ()) or ()
 
 
-def blocked_url_message(url: str) -> str | None:
-    """The refusal to return for a blocked URL, or ``None`` when it is allowed."""
+def blocked_url_message(url: str, *, owner_user_id=None) -> str | None:
+    """Match the original URL; project only the returned refusal text."""
     entry = blocked_url(url, _entries())
     if entry is None:
         return None
+    return _format_blocked_url(url, entry, owner_user_id=owner_user_id)
+
+
+def _format_blocked_url(url, entry, *, owner_user_id=None):
+    from lib.browser.presentation import BrowserPresentation
+    presentation = BrowserPresentation(owner_user_id)
+    shown_entry = presentation.text(entry)
+    shown_url = presentation.url(url)
+    # The shell URL tokenizer may stop inside an otherwise known credential;
+    # a partial value cannot be recognized by an exact-value redactor. A
+    # refusal needs its host/path and rule, not replayable query arguments.
+    head, query, _tail = shown_url.partition('?')
+    if query:
+        shown_url = head + '?[query withheld]'
     return (
-        f'Error: URL blocked by the search.skip_domains setting (entry {entry!r}): {url}\n'
+        f'Error: URL blocked by the search.skip_domains setting (entry {shown_entry!r}): {shown_url}\n'
         'The operator configured this source as off-limits for Tofu\'s web tools; '
         'do not fetch it by another transport either. Remove the entry in '
         'Settings → Search if the block is unintended. Work without it, or use '
@@ -42,13 +57,20 @@ def blocked_url_message(url: str) -> str | None:
     )
 
 
-def blocked_text_message(text: str) -> str | None:
-    """Refusal for the first blocked absolute URL appearing in free text."""
+def _first_blocked_url(text):
     for match in _URL_TOKEN.finditer(text or ''):
-        refusal = blocked_url_message(match.group(0))
-        if refusal:
-            return refusal
+        original_url = match.group(0)
+        entry = blocked_url(original_url, _entries())
+        if entry is not None:
+            return original_url, entry
     return None
+
+
+def blocked_text_message(text: str, *, owner_user_id=None) -> str | None:
+    """Refusal for the first blocked absolute URL appearing in free text."""
+    blocked = _first_blocked_url(text)
+    return (_format_blocked_url(*blocked, owner_user_id=owner_user_id)
+            if blocked is not None else None)
 
 
 def url_argument_blocklist_hook(tool_name: str, args: dict, task: dict):
@@ -65,10 +87,39 @@ def url_argument_blocklist_hook(tool_name: str, args: dict, task: dict):
     """
     if tool_name not in _GUARDED_TOOLS:
         return None
-    text = ' '.join(str(args.get(key) or '') for key in _GUARDED_TOOLS[tool_name])
-    refusal = blocked_text_message(text)
-    if refusal is None:
+    from lib.llm.llm_errors import AbortedError
+    try:
+        text = ' '.join(str(args.get(key) or '') for key in _GUARDED_TOOLS[tool_name])
+        blocked = _first_blocked_url(text)  # match exactly once on the original
+    except AbortedError:
+        raise
+    except Exception:
+        # Safety enforcement, not an optional observer: unreadable policy is
+        # never permission, and a parser/configuration error is not echoed.
+        from lib.tasks_pkg.tool_hooks import HookResult
+        return HookResult(
+            action='block',
+            message=('Tool blocked: the URL safety policy could not be evaluated. '
+                     'The tool was not executed.'),
+            additional_context=(
+                'The search.skip_domains policy is unreadable or could not be '
+                'evaluated. Do not retry the identical call until the policy is '
+                'readable; independent unblocked work may continue.'),
+        )
+    if blocked is None:
         return None
+    try:
+        from lib.browser.presentation import task_browser_presentation_scope
+        from lib.tasks_pkg.manager import task_user_id
+        with task_browser_presentation_scope(task):
+            refusal = _format_blocked_url(*blocked, owner_user_id=task_user_id(task))
+    except AbortedError:
+        raise
+    except Exception:
+        # The ban remains in force even if its display identity cannot be
+        # proven. Do not echo any part of the untrusted input in that case.
+        refusal = ('Error: URL blocked by the search.skip_domains setting; '
+                   'source details withheld because display protection is unavailable.')
     from lib.tasks_pkg.tool_hooks import HookResult
     return HookResult(action='block', message=refusal,
                       additional_context=(

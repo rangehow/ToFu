@@ -1,0 +1,42 @@
+2026-11-27T10:00:40Z
+a6ff46ec93155332991e34e5b3e4d06c5345900e=a6ff46ec93155332991e34e5b3e4d06c5345900e
+b60c9db=b60c9dbdebfa7ad174dd14752caec10a8103411d
+main=b6c79b251a3119c7ae5ae01c859de2f55efc23b4
+HEAD=b60c9dbdebfa7ad174dd14752caec10a8103411d
+
+revision branch relation
+1	5
+b60c9dbdebfa7ad174dd14752caec10a8103411d
+
+all candidate changed paths vs old
+M	docs/FRONTEND_ARCHITECTURE.md
+M	docs/PROJECT_COORDINATION.md
+M	frontend/src/features/global-router.test.ts
+M	frontend/src/features/global-router.ts
+M	frontend/src/features/project-coordination-entry.test.ts
+M	frontend/src/features/project-coordination-read-join.ts
+A	frontend/src/features/project-coordination-sidebar-read.test.ts
+M	frontend/src/features/project-coordination-surface.test.ts
+M	frontend/src/features/project-coordination-surface.ts
+M	frontend/src/features/project-coordination.test.ts
+M	frontend/src/features/project-coordination.ts
+M	frontend/src/features/world/app.ts
+M	frontend/src/features/world/facts.test.ts
+M	frontend/src/features/world/facts.ts
+M	frontend/src/features/world/journal.test.ts
+M	frontend/src/features/world/journal.ts
+M	frontend/src/features/world/live-office-read.test.ts
+M	frontend/src/features/world/live.ts
+A	frontend/src/features/world/office-reconnect.test.ts
+M	frontend/src/features/world/panel.ts
+M	frontend/src/runtime/sections/presence.js
+
+tracked workspace changes only
+
+local dependencies
+v22.6.0
+jsdom 25.0.1 /mnt/rangehow/github-recovery-2026-11/ToFu/node_modules/jsdom/lib/api.js
+esbuild 0.28.1 /mnt/rangehow/github-recovery-2026-11/ToFu/node_modules/esbuild/lib/main.js
+
+script sha256
+4a5b0b0a4958eaec2aa09e77348fecfb202cac051652e1349482ae57487a3fdf  audit/independent-owner-sidebar/sidebar-audit.cjs

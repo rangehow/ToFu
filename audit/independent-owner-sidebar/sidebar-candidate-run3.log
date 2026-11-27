@@ -1,0 +1,20 @@
+revision=a6ff46ec93155332991e34e5b3e4d06c5345900e kind=candidate
+node=v22.6.0 jsdom=25.0.1 esbuild=0.28.1
+owners=git-tree presence.js, project-coordination-surface.ts, project-coordination-read-join.ts, project endpoint facade, HTTP transport
+boundary=synthetic fetch+DOM; Router and conversation-group neighbors stubbed; no real network
+FAIL ready binding+board paint while report hangs; preserve focus and identity on identical refresh
+AssertionError [ERR_ASSERTION]: identical final data should retain row identity
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:190:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:326:11
+PASS report 500 is explicit while valid binding and progress stay usable
+[ProjectCoordination] Binding read failed: code=generic status=500 requestId=90f9b0-1
+PASS initial binding 500 paints a retry despite hanging progress and reports
+[ProjectCoordination] Binding read failed: code=generic status=401 requestId=b9b5ef-4
+PASS binding HTTP 401 removes old visible and keyboard/click navigation before other reads settle
+[ProjectCoordination] Binding read failed: code=generic status=403 requestId=2a1c86-4
+PASS binding HTTP 403 removes old visible and keyboard/click navigation before other reads settle
+PASS normal empty board differs from failed progress
+PASS cross-project progress and report with same leader/revision are rejected
+PASS fast project switch fences old responses even when fake HTTP ignores abort
+PASS fast conversation switch in same project fences earlier generation
+RESULT revision=candidate total=9 pass=8 fail=1

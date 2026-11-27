@@ -1808,7 +1808,8 @@ def _approval_stops_tool_call(
                     browser_tool_access(
                         fn_name, fn_args,
                         owner_user_id=str(task.get('_userId') or ''),
-                        client_id=str(cfg.get('browserClientId') or ''))
+                        client_id=str(cfg.get('browserClientId') or ''),
+                        cancellation=task.get('abort_event'))
                     _demoted_by_exception = True
                 except Exception as exc:
                     logger.debug(
@@ -1878,7 +1879,8 @@ def _approval_stops_tool_call(
                 browser_tool_access(
                     fn_name, fn_args,
                     owner_user_id=str(task.get('_userId') or ''),
-                    client_id=str(cfg.get('browserClientId') or ''))
+                    client_id=str(cfg.get('browserClientId') or ''),
+                    cancellation=task.get('abort_event'))
                 needs_approval = False
             except Exception as exc:
                 logger.debug(

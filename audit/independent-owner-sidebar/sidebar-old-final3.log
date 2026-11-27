@@ -1,0 +1,112 @@
+revision=b60c9dbdebfa7ad174dd14752caec10a8103411d kind=old
+node=v22.6.0 jsdom=25.0.1 esbuild=0.28.1
+owners=git-tree presence.js, project-coordination-surface.ts, project-coordination-read-join.ts, project endpoint facade, HTTP transport
+boundary=synthetic fetch+DOM; Router and conversation-group neighbors stubbed; no real network
+FAIL ready binding+board paint while report hangs; preserve focus and identity on identical refresh
+AssertionError [ERR_ASSERTION]: actual headline=common.loading
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:200:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+FAIL ready binding is recognized by retained identity bridge while report remains pending
+AssertionError [ERR_ASSERTION]: retained owner identity must match its already-painted binding
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:229:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+PASS retained identity bridge recognizes binding after report settles
+FAIL report 500 is explicit while valid binding and progress stay usable
+AssertionError [ERR_ASSERTION]: report error must be visible: <section class="coordination-leader" data-coordinator-id="synthetic-lead-A" tabindex="0" role="button" title="projectCoordination.openCoordinator · SYNTHETIC-BOARD"><span class="coordination-leader-mark" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><line x1="8" y1="8" x2="8" y2="3" stroke="currentColor" stroke-width="1" opacity="0.45"></line><line x1="8" y1="8" x2="3" y2="12" stroke="currentColor" stroke-width="1" opacity="0.45"></line><line x1="8" y1="8" x2="13" y2="12" stroke="currentColor" stroke-width="1" opacity="0.45"></line><circle cx="8" cy="8" r="2.6" fill="currentColor"></circle><circle cx="8" cy="3" r="1.4" fill="currentColor"></circle><circle cx="3" cy="12" r="1.4" fill="currentColor"></circle><circle cx="13" cy="12" r="1.4" fill="currentColor"></circle></svg></span><span class="coordination-leader-body"><span class="coordination-leader-label">projectCoordination.coordinator</span><span class="coordination-leader-meta">coordinatorProgress.sidebar.active</span></span><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" title="sidebar.copyConvId" aria-label="sidebar.copyConvId" data-i18n-title="sidebar.copyConvId" data-i18n-aria-label="sidebar.copyConvId" data-coordination-focus="copy-coordinator-id">ID</button><span class="coordination-leader-go" aria-hidden="true">›</span></section>
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:249:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+[ProjectCoordination] Binding read failed: code=generic status=500 requestId=cf9e96-1
+PASS initial binding 500 paints a retry despite hanging progress and reports
+[ProjectCoordination] Binding read failed: code=generic status=401 requestId=5fda3e-4
+FAIL binding HTTP 401 removes old visible and keyboard/click navigation before other reads settle
+AssertionError [ERR_ASSERTION]: stale row survives HTTP 401: <section class="coordination-leader" data-coordinator-id="synthetic-lead-A" tabindex="0" role="button" title="projectCoordination.openCoordinator · SYNTHETIC-BOARD"><span class="coordination-leader-mark" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><line x1="8" y1="8" x2="8" y2="3" stroke="currentColor" stroke-width="1" opacity="0.45"></line><line x1="8" y1="8" x2="3" y2="12" stroke="currentColor" stroke-width="1" opacity="0.45"></line><line x1="8" y1="8" x2="13" y2="12" stroke="currentColor" stroke-width="1" opacity="0.45"></line><circle cx="8" cy="8" r="2.6" fill="currentColor"></circle><circle cx="8" cy="3" r="1.4" fill="currentColor"></circle><circle cx="3" cy="12" r="1.4" fill="currentColor"></circle><circle cx="13" cy="12" r="1.4" fill="currentColor"></circle></svg></span><span class="coordination-leader-body"><span class="coordination-leader-label">projectCoordination.coordinator</span><span class="coordination-leader-meta">coordinatorProgress.sidebar.active</span></span><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" title="sidebar.copyConvId" aria-label="sidebar.copyConvId" data-i18n-title="sidebar.copyConvId" data-i18n-aria-label="sidebar.copyConvId" data-coordination-focus="copy-coordinator-id">ID</button><span class="coordination-leader-go" aria-hidden="true">›</span></section><div class="coordination-read-error" role="status"><small>projectCoordination.error · synthetic HTTP 401</small><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">projectCoordination.retry</button></div>
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:284:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+[ProjectCoordination] Binding read failed: code=generic status=403 requestId=1bb96c-4
+FAIL binding HTTP 403 removes old visible and keyboard/click navigation before other reads settle
+AssertionError [ERR_ASSERTION]: stale row survives HTTP 403: <section class="coordination-leader" data-coordinator-id="synthetic-lead-A" tabindex="0" role="button" title="projectCoordination.openCoordinator · SYNTHETIC-BOARD"><span class="coordination-leader-mark" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><line x1="8" y1="8" x2="8" y2="3" stroke="currentColor" stroke-width="1" opacity="0.45"></line><line x1="8" y1="8" x2="3" y2="12" stroke="currentColor" stroke-width="1" opacity="0.45"></line><line x1="8" y1="8" x2="13" y2="12" stroke="currentColor" stroke-width="1" opacity="0.45"></line><circle cx="8" cy="8" r="2.6" fill="currentColor"></circle><circle cx="8" cy="3" r="1.4" fill="currentColor"></circle><circle cx="3" cy="12" r="1.4" fill="currentColor"></circle><circle cx="13" cy="12" r="1.4" fill="currentColor"></circle></svg></span><span class="coordination-leader-body"><span class="coordination-leader-label">projectCoordination.coordinator</span><span class="coordination-leader-meta">coordinatorProgress.sidebar.active</span></span><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" title="sidebar.copyConvId" aria-label="sidebar.copyConvId" data-i18n-title="sidebar.copyConvId" data-i18n-aria-label="sidebar.copyConvId" data-coordination-focus="copy-coordinator-id">ID</button><span class="coordination-leader-go" aria-hidden="true">›</span></section><div class="coordination-read-error" role="status"><small>projectCoordination.error · synthetic HTTP 403</small><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm">projectCoordination.retry</button></div>
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:284:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+[ProjectCoordination] Binding read failed: code=generic status=401 requestId=47fc22-4
+FAIL binding HTTP 401 blocks clicking the currently displayed stale row
+AssertionError [ERR_ASSERTION]: revoked row must not navigate even when clicked
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:306:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+[ProjectCoordination] Binding read failed: code=generic status=403 requestId=943d4c-4
+FAIL binding HTTP 403 blocks clicking the currently displayed stale row
+AssertionError [ERR_ASSERTION]: revoked row must not navigate even when clicked
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:306:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+FAIL report HTTP 401 clears previously visible report even while progress hangs
+AssertionError [ERR_ASSERTION]: denied old report remains visible: <section class="coordination-leader" data-coordinator-id="synthetic-lead-A" tabindex="0" role="button" title="projectCoordination.report.unread · SYNTHETIC-REPORT-SECRET" data-unread="true"><span class="coordination-leader-mark" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><line x1="8" y1="8" x2="8" y2="3" stroke="currentColor" stroke-width="1" opacity="0.45"></line><line x1="8" y1="8" x2="3" y2="12" stroke="currentColor" stroke-width="1" opacity="0.45"></line><line x1="8" y1="8" x2="13" y2="12" stroke="currentColor" stroke-width="1" opacity="0.45"></line><circle cx="8" cy="8" r="2.6" fill="currentColor"></circle><circle cx="8" cy="3" r="1.4" fill="currentColor"></circle><circle cx="3" cy="12" r="1.4" fill="currentColor"></circle><circle cx="13" cy="12" r="1.4" fill="currentColor"></circle></svg></span><span class="coordination-leader-body"><span class="coordination-leader-label">projectCoordination.coordinator<span class="coordination-leader-unread" aria-label="projectCoordination.report.unread">•</span></span><span class="coordination-leader-meta">SYNTHETIC-REPORT-SECRET</span></span><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" title="sidebar.copyConvId" aria-label="sidebar.copyConvId" data-i18n-title="sidebar.copyConvId" data-i18n-aria-label="sidebar.copyConvId" data-coordination-focus="copy-coordinator-id">ID</button><span class="coordination-leader-go" aria-hidden="true">›</span></section>
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:321:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+FAIL report HTTP 403 clears previously visible report even while progress hangs
+AssertionError [ERR_ASSERTION]: denied old report remains visible: <section class="coordination-leader" data-coordinator-id="synthetic-lead-A" tabindex="0" role="button" title="projectCoordination.report.unread · SYNTHETIC-REPORT-SECRET" data-unread="true"><span class="coordination-leader-mark" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><line x1="8" y1="8" x2="8" y2="3" stroke="currentColor" stroke-width="1" opacity="0.45"></line><line x1="8" y1="8" x2="3" y2="12" stroke="currentColor" stroke-width="1" opacity="0.45"></line><line x1="8" y1="8" x2="13" y2="12" stroke="currentColor" stroke-width="1" opacity="0.45"></line><circle cx="8" cy="8" r="2.6" fill="currentColor"></circle><circle cx="8" cy="3" r="1.4" fill="currentColor"></circle><circle cx="3" cy="12" r="1.4" fill="currentColor"></circle><circle cx="13" cy="12" r="1.4" fill="currentColor"></circle></svg></span><span class="coordination-leader-body"><span class="coordination-leader-label">projectCoordination.coordinator<span class="coordination-leader-unread" aria-label="projectCoordination.report.unread">•</span></span><span class="coordination-leader-meta">SYNTHETIC-REPORT-SECRET</span></span><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" title="sidebar.copyConvId" aria-label="sidebar.copyConvId" data-i18n-title="sidebar.copyConvId" data-i18n-aria-label="sidebar.copyConvId" data-coordination-focus="copy-coordinator-id">ID</button><span class="coordination-leader-go" aria-hidden="true">›</span></section>
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:321:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+FAIL report 403 eventually clears old report after stalled progress settles
+AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+
+  assert.ok(!h.host().textContent.includes('SYNTHETIC-REPORT-SECRET'))
+
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:336:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+FAIL progress HTTP 401 hides old board while report hangs
+AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
++ actual - expected
+
++ 'coordinatorProgress.sidebar.active'
+- 'projectCoordination.boardUnavailable'
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:351:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+FAIL progress HTTP 403 hides old board while report hangs
+AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
++ actual - expected
+
++ 'coordinatorProgress.sidebar.active'
+- 'projectCoordination.boardUnavailable'
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:351:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+[ProjectCoordination] Binding read failed: code=generic status=401 requestId=5bbbd8-4
+FAIL binding HTTP 401 hides earlier unread content before authorizing a new owner
+AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+
+  assert.ok(!h.host().textContent.includes('SYNTHETIC-REPORT-SECRET'))
+
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:365:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+[ProjectCoordination] Binding read failed: code=generic status=403 requestId=a1f667-4
+FAIL binding HTTP 403 hides earlier unread content before authorizing a new owner
+AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+
+  assert.ok(!h.host().textContent.includes('SYNTHETIC-REPORT-SECRET'))
+
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:365:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+PASS normal empty board differs from failed progress
+FAIL cross-project progress and report with same leader/revision are rejected
+AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
++ actual - expected
+
++ 'SYNTHETIC-REPORT-SECRET'
+- 'projectCoordination.boardUnavailable'
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:399:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+PASS fast project switch fences old responses even when fake HTTP ignores abort
+PASS fast conversation switch in same project fences earlier generation
+PASS identical completed push retains sidebar node and focus
+FAIL pagehide fences late completions and a fresh mount uses only fresh binding
+AssertionError [ERR_ASSERTION]: late work must not repaint a destroyed surface
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:478:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+PASS pagehide clears host; late completions cannot repopulate it; fresh mount starts fresh
+FAIL reconnect fences a hung same-project generation and late old HTTP responses
+AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
++ actual - expected
+
++ ''
+- 'synthetic-after-reconnect'
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:534:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:547:11
+RESULT revision=old total=24 pass=7 fail=17

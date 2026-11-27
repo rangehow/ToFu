@@ -11,8 +11,8 @@
    tests require the Rust port to reproduce every fixture byte for byte,
    then ``cargo clippy --all-targets -- -D warnings`` and ``cargo fmt --check``.
 
-Exits non-zero on the first failing step. Compilation and Rust tests run
-through ``scripts/remote_cargo.py`` off the production pod; only fmt is local.
+Exits non-zero on the first failing step. Compilation, Rust tests, clippy and
+fmt run locally in the owning crate.
 """
 import os
 import subprocess
@@ -33,10 +33,8 @@ def main():
         ([sys.executable, str(CRATE / 'scripts' / 'gen_tool_schema_golden.py'), '--check'], ROOT),
         ([sys.executable, str(CRATE / 'scripts' / 'gen_tool_search_golden.py'), '--check'], ROOT),
         ([sys.executable, str(CRATE / 'scripts' / 'gen_recorded_golden.py'), '--check'], ROOT),
-        ([sys.executable, str(ROOT / 'scripts' / 'remote_cargo.py'), '-C', str(CRATE),
-          'test', '--locked', '--offline'], ROOT),
-        ([sys.executable, str(ROOT / 'scripts' / 'remote_cargo.py'), '-C', str(CRATE),
-          'clippy', '--locked', '--offline', '--all-targets', '--', '-D', 'warnings'], ROOT),
+        ([cargo, 'test', '--locked', '--offline'], CRATE),
+        ([cargo, 'clippy', '--locked', '--offline', '--all-targets', '--', '-D', 'warnings'], CRATE),
         ([cargo, 'fmt', '--check'], CRATE),
     ]
     for command, cwd in steps:

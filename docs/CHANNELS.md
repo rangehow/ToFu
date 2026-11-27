@@ -1705,6 +1705,17 @@ using them get restricted or banned.
   tick holds; a session that tick registers afterwards is asked as it
   registers), and the background-service stop joins them. The Router Watchdog
   reads each bot channel's bridge state.
+  A poller that ends withdraws its own outbox executor before it signals
+  stopped, rather than advertising a dead bridge until the next scheduler
+  tick. An old session can remove only its own callback, never a replacement's.
+  The supervisor still joins the old session before starting another; a
+  network-route exhaustion is not a credential refusal. *Problem:* the
+  previous callback survived a failed poll until the next reconcile, so
+  `bridge=running` could coexist with a dead session and `status=error`.
+  *Decision:* retire the session's exact executor on exit or stop. Alternatives
+  rejected: treating the durable status as proof of process liveness; blindly
+  removing whichever callback is currently registered; reconnecting or
+  replaying a message on the failing request path.
 - **Stopping ends every wait of the run thread.** `BotSession.request_stop`
   signals the session and closes the transport on a thread of its own, waiting
   for nothing (a WebSocket `close()` waits for the platform's closing

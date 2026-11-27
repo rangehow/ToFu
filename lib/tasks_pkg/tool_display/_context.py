@@ -168,7 +168,9 @@ def _tab_title_hint(fn_args, owner: str, task=None) -> str:
     clients = get_connected_clients(owner_user_id=owner)
     client_ids = [c.get('client_id') for c in clients if c.get('client_id')]
 
-    cfg = (task or {}).get('_cfg') or {}
+    # The executor's config is task['config']; _cfg is kept for older callers
+    # which explicitly supply only the legacy display context.
+    cfg = (task or {}).get('config') or (task or {}).get('_cfg') or {}
     selected = str(cfg.get('browserClientId') or '').strip()
     if selected:
         client_ids = [selected] if selected in client_ids else []

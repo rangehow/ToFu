@@ -1,0 +1,6 @@
+PASS success exit=0 sentinel=unchanged
+PASS python_failure exit=37 sentinel=unchanged
+PASS archive_failure exit=71 sentinel=unchanged
+PASS timeout_failure exit=124 sentinel=unchanged
+PASS concurrent scratch=distinct-and-cleaned sentinel=unchanged
+SUMMARY 5 PASS 0 FAIL 0 SKIP; only synthetic command stubs; no application import

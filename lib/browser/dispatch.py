@@ -482,6 +482,7 @@ def execute_browser_tool(
             normalized_args,
             owner_user_id=caller_owner,
             client_id=runtime.client_id,
+            cancellation=cancellation,
         )
     except BrowserWriteAuthorizationRequired as exc:
         logger.debug('[Browser] write authorization required for %s: %s',

@@ -11,8 +11,9 @@ Two modes (config.filter_mode):
   * 'rewrite' — the LLM regenerates the whole cleaned page (pre-0.6 behaviour):
                 best cleaning quality, but generation time ≈ page length.
 
-Results are cached (config.filter_cache_ttl/max_size) keyed on
-(mode, url, query, user_question, raw_text).
+Filter results are not shared across calls until the host supplies a
+revalidatable principal, model and credential-authority identity. The prior
+URL/text-only cache could replay another owner's result.
 
 Filtering is best-effort: a budget too small for one call skips it (cached
 verdicts still apply), and an elapsed budget serves the raw text at WARNING.
@@ -20,13 +21,11 @@ Unexpected failures also serve the raw text and stay ERROR.
 """
 
 import hashlib
-import threading
 import time
 from concurrent.futures import as_completed
 
 from tofu_search._worker_executor import DemandThreadPoolExecutor as ThreadPoolExecutor
 from tofu_search.config import get_config
-from tofu_search.fetch.utils import _FetchCache
 from tofu_search.log import get_logger
 from tofu_search.passages import select_relevant_passages
 
@@ -122,36 +121,17 @@ When in doubt, output [USEFUL]. Err on the side of keeping content.
 Output the cleaned content directly after [USEFUL] -- no preamble, no wrapper."""
 
 
-# ── Result cache (mirrors fetch/utils.py's _fetch_cache pattern) ──
-# The instance is built lazily from the config in effect at first use, and
-# rebuilt if a reconfigure changes ttl/max_size. filter_cache_ttl <= 0 (or
-# max_size <= 0) disables the cache entirely.
-_filter_cache = None
-_filter_cache_params = (None, None)
-_filter_cache_lock = threading.Lock()
-
-
 def _get_filter_cache(config):
-    """Return the shared result cache, or None when disabled by config."""
-    global _filter_cache, _filter_cache_params
-    ttl = getattr(config, 'filter_cache_ttl', 600)
-    size = getattr(config, 'filter_cache_max_size', 500)
-    if ttl <= 0 or size <= 0:
-        return None
-    if _filter_cache is None or _filter_cache_params != (ttl, size):
-        with _filter_cache_lock:
-            if _filter_cache is None or _filter_cache_params != (ttl, size):
-                _filter_cache = _FetchCache(ttl=ttl, max_size=size, name='Filter')
-                _filter_cache_params = (ttl, size)
-    return _filter_cache
+    """Fail closed: no current principal/credential revision port exists.
+
+    Even one batch can outlive a credential revocation; a callable's object
+    identity or a hash of input text is not evidence of current authority.
+    """
+    return None
 
 
 def _reset_filter_cache():
-    """Drop the shared cache instance (tests, benchmarks)."""
-    global _filter_cache, _filter_cache_params
-    with _filter_cache_lock:
-        _filter_cache = None
-        _filter_cache_params = (None, None)
+    """Compatibility hook: no cross-call filter values are retained."""
 
 
 def _cache_key(mode: str, url: str, query: str, user_question: str, raw_text: str) -> str:
@@ -215,7 +195,7 @@ def filter_web_content(raw_text: str, *, url: str = '', query: str = '',
         mode = 'gate'
 
     cache = _get_filter_cache(config)
-    cache_key = _cache_key(mode, url, query, user_question, raw_text)
+    cache_key = _cache_key(mode, url, query, user_question, raw_text) if cache is not None else None
     if cache is not None:
         hit = cache.get(cache_key)
         if hit is not None:

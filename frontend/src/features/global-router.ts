@@ -71,6 +71,8 @@ function routerMark(): SVGSVGElement {
 export function createGlobalRouterEntry(ports: GlobalRouterPorts, hosts: GlobalRouterHosts) {
   let alive = true, pending = false;
   let state: RouterState | null = null;
+  // A passive snapshot started before an ensured binding cannot overwrite it.
+  let ensuredGeneration = 0;
   // The router home path, known from any read (also while unbound).
   let home = '';
   let workerModel: RouterWorkerModelControl | null = null;
@@ -153,6 +155,7 @@ export function createGlobalRouterEntry(ports: GlobalRouterPorts, hosts: GlobalR
     try {
       const ensured = await ports.ensure();
       if (!alive) return;
+      ensuredGeneration++;
       adopt(ensured);
       if (state) {
         const active = ports.activeConversationId();
@@ -177,7 +180,10 @@ export function createGlobalRouterEntry(ports: GlobalRouterPorts, hosts: GlobalR
 
   // One passive read so the card and header can identify an existing router;
   // failure only means the header stays hidden until the card is used.
-  ports.read(reading.signal).then(adopt, () => undefined);
+  const readGeneration = ensuredGeneration;
+  ports.read(reading.signal).then(next => {
+    if (ensuredGeneration === readGeneration) adopt(next);
+  }, () => undefined);
 
   return {
     refresh,

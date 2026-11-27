@@ -19,6 +19,7 @@ import json
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, as_completed
+from enum import Enum
 from lib.observability import InstrumentedThreadPoolExecutor
 from typing import Any, TypeVar
 
@@ -30,7 +31,16 @@ logger = get_logger(__name__)
 T = TypeVar('T')
 R = TypeVar('R')
 
-__all__ = ['simple_call', 'run_batch_concurrent']
+__all__ = ['BatchItemOutcome', 'simple_call', 'run_batch_concurrent']
+
+
+class BatchItemOutcome(Enum):
+    """What actually happened at the batch runner, independent of result shape."""
+
+    RETURNED = 'returned'
+    WORKER_FAILED = 'worker_failed'
+    SUBMIT_FAILED = 'submit_failed'
+    STOP_SKIPPED = 'stop_skipped'
 
 
 def simple_call(
@@ -172,6 +182,16 @@ def _record_lead_refusal(task, fn_name, tool_content) -> None:
     })
 
 
+def _log_batch_fault(tag: str, index: int, stage: str, error: Exception) -> None:
+    from lib.tasks_pkg.executor._effects import is_tool_cancellation
+
+    if is_tool_cancellation(error):
+        logger.info('[%s] batch %s cancelled at idx=%d', tag, stage, index)
+    else:
+        logger.error('[%s] batch %s failed at idx=%d: %s',
+                     tag, stage, index, error, exc_info=True)
+
+
 def run_batch_concurrent(
     items: list[T],
     worker: Callable[[T], R],
@@ -180,6 +200,7 @@ def run_batch_concurrent(
     tag: str = 'batch',
     abort: Callable[[], bool] | None = None,
     on_item: Callable[[int, T, R | None, bool], None] | None = None,
+    on_item_outcome: Callable[[int, T, R | None, BatchItemOutcome], None] | None = None,
     inherit_context: bool = False,
 ) -> list[R | None]:
     """Run *worker* over *items* concurrently, preserving input order.
@@ -220,6 +241,12 @@ def run_batch_concurrent(
         query look like it is still working. A raising callback is logged and
         swallowed: progress reporting must never fail the batch.
 
+    on_item_outcome
+        Alternative to ``on_item`` with the same timing, position and value,
+        but a ``BatchItemOutcome`` instead of a bool. A rejected submission,
+        a failed future and a worker skipped by the entry Stop guard are
+        distinct receipts. A later Stop cannot change any of them.
+
     ``inherit_context`` explicitly copies the caller context separately for
     each worker. The default retains the existing unbound thread behavior.
 
@@ -229,18 +256,20 @@ def run_batch_concurrent(
         Output aligned with *items* (same length, same order). A worker
         failure (or an abort-skip) puts ``None`` at the corresponding index.
     """
+    if on_item is not None and on_item_outcome is not None:
+        raise ValueError('Choose one batch item observer')
     n = len(items)
     if n == 0:
         return []
 
-    def _guarded(item: T) -> tuple[R | None, bool]:
+    def _guarded(item: T) -> tuple[R | None, BatchItemOutcome]:
         if abort is not None:
             try:
                 if abort():
-                    return None, False
+                    return None, BatchItemOutcome.STOP_SKIPPED
             except Exception as e:  # a broken predicate must not wedge the batch
                 logger.debug('[%s] abort predicate raised: %s', tag, e)
-        return worker(item), True
+        return worker(item), BatchItemOutcome.RETURNED
 
     t0 = time.time()
     ordered: list[R | None] = [None] * n
@@ -255,28 +284,25 @@ def run_batch_concurrent(
             except Exception as error:
                 # No ownership handoff occurred for this item. Retain its
                 # failed position and continue siblings; accepted work joins.
+                _log_batch_fault(tag, i, 'submit', error)
                 future = Future()
-                future.set_exception(error)
+                future.set_result((None, BatchItemOutcome.SUBMIT_FAILED))
             futures[future] = i
         for fut in as_completed(futures):
             idx = futures[fut]
-            _ok = True
             try:
-                ordered[idx], _ok = fut.result()
-            except Exception as e:
-                from lib.tasks_pkg.executor._effects import is_tool_cancellation
-                if is_tool_cancellation(e):
-                    logger.info('[%s] batch worker cancelled at idx=%d', tag, idx)
-                else:
-                    logger.error('[%s] batch worker failed at idx=%d: %s', tag, idx, e, exc_info=True)
-                ordered[idx] = None
-                _ok = False
-            if on_item is not None:
-                try:
-                    on_item(idx, items[idx], ordered[idx], _ok)
-                except Exception as e:
-                    logger.warning('[%s] on_item callback failed at idx=%d '
-                                   '(non-fatal): %s', tag, idx, e)
+                ordered[idx], outcome = fut.result()
+            except Exception as error:
+                _log_batch_fault(tag, idx, 'worker', error)
+                ordered[idx], outcome = None, BatchItemOutcome.WORKER_FAILED
+            try:
+                if on_item_outcome is not None:
+                    on_item_outcome(idx, items[idx], ordered[idx], outcome)
+                elif on_item is not None:
+                    on_item(idx, items[idx], ordered[idx], outcome is BatchItemOutcome.RETURNED)
+            except Exception as error:
+                logger.warning('[%s] batch item observer failed at idx=%d '
+                               '(non-fatal): %s', tag, idx, error)
     elapsed = time.time() - t0
     logger.debug('[%s] batch of %d completed in %.1fs', tag, n, elapsed)
     return ordered

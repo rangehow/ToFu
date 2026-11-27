@@ -3835,6 +3835,42 @@ second timeout wrapper duplicates existing invalidation and transport owners.
 Specs: `project-coordination-surface.test.ts` and
 `api/endpoint-registry/project-coordination-read.test.ts`.
 
+The sidebar work headline is independently paintable once binding and progress
+answer; a slower report cannot keep completed board data labelled loading.
+The report still reads to completion and its unread title replaces the headline
+when it arrives. An identical non-unread completion leaves the row node and
+focus unchanged. A report failure remains visible with Retry; it is not an empty
+report. A 401/403 report removes its previously shown title at once, independent
+of a slower board read, while a retryable 500 keeps the last authorized report
+and exposes the failure. Board and report evidence must match the requested
+project and binding identity/revision. The Coordinator identity for send
+routing comes from the successful binding, not from optional report metadata.
+A 401/403 binding denial withdraws the previously displayed board and cached
+navigation instead of treating it as an offline failure. A push reconnect
+retires one pre-reconnect in-flight read and starts a recovery read; repeated
+reconnects share that recovery and coalesce into one follow-up. The shared
+presence read owner keys every read by a connection/frame epoch, so a read from
+before a frame cannot answer a read after it even when cancellation is ignored.
+An already-cancelled same-task joiner starts no underlying read and does not
+cancel other live callers. No added timer or truncated response is used. Alternatives rejected: waiting
+for report data after the board has answered; trusting a cached binding after a
+permission denial; or reusing an in-flight read across unrelated push frames
+without a server revision witness. Specifications:
+`project-coordination-sidebar-read.test.ts` and
+`project-coordination-surface.test.ts`. The adjacent main-coordinator card
+likewise fences its initial passive read against a later successful ensure: an
+older unbound snapshot cannot erase a newly ensured binding or hide its header
+(`global-router.test.ts`). In the management drawer, a binding failure is
+reported immediately rather than waiting for independent board/assignment
+reads; those reads are cancelled and old completions cannot affect the next
+attempt. A changed binding identity (path, conversation, revision or
+availability) hides and disables the old workspace and discards pre-binding
+work reads; the new rows appear only after a work snapshot requested after the
+new binding settles. Closing the drawer also settles its lifetime even if a
+read ignores cancellation. A 401/403 hides and disables the previously mounted
+workspace until a successful binding read restores it, retaining draft DOM
+across that recovery. Specifications: `project-coordination.test.ts`.
+
 Problem: a failed binding read left a permanent sidebar warning because an
 unchanged list-render signature suppresses reads and the project subscription
 missed reconnects. A later successful binding also left the warning visible
@@ -3896,19 +3932,21 @@ sidebar coalescing): the presence adapter routes the read ports of both surfaces
 `createSameTaskReadJoin` from `project-coordination-read-join.ts`. Identical
 reads issued in the same task share one request. The key is the endpoint plus
 every argument except the signal: path, cursor, `commandId` and
-`assignmentId`. A microtask retires each entry, so a frame in a later task
-always reads again. The earlier rejection held that a joined pre-push request
-could leave one surface stale. A same-task join cannot attach to a read issued
-before a later frame, because each frame is its own task. Each caller keeps its
-own AbortSignal. Aborting rejects only that caller. The shared request aborts
-only when its last caller aborts, and a request that every caller has left is
-never joined again. Joined callers receive one result object, which consumers
-treat as immutable; the specs serve frozen results.
+`assignmentId`. Ordinary entries retire by microtask, so a frame in a later
+task always reads again. The presence owner adds an epoch to the identity for
+each project frame and reconnect and aborts the prior epoch; a synchronous
+reconnect therefore cannot reuse a read issued before it. Reconnect recovery
+entries remain joinable until they settle, so both surfaces share one recovery
+and its one trailing read rather than issuing two generations. A frame in the
+later epoch cannot receive a pre-frame result. Each caller keeps its own
+AbortSignal. Aborting rejects only that caller. The shared request aborts only
+when its last caller aborts, and a request that every caller has left is never
+joined again. Joined callers receive one result object, which consumers treat
+as immutable; the specs serve frozen results.
 
-Each surface still keeps one read in flight plus one trailing refresh.
-Trailing refreshes join only when both start in one task. With a Coordinator
-chat open, the canvas runs its roster and plan reads after the shared reads, so
-its trailing refresh starts later than the sidebar's and the two do not join.
+Each surface still keeps one read in flight plus one trailing refresh. A
+reconnect's recovery reads are joined across surfaces until they settle; a
+later real frame starts a new epoch and a required new read.
 The shipped push.js, presence adapter and surfaces were measured with scripted
 latencies: 3 s for the assignment page and 0.3 s for each other read. With idle
 frames on a Coordinator chat, a frame issued 7 GETs instead of 11, and 1

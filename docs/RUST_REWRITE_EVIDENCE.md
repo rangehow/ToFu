@@ -614,9 +614,10 @@ complete registration, not semantic equivalence. Registration and skipped
 cases never certify operation parity. The retained differential corpus compares
 each exercised step and every durable table
 against the Python authority, with isolated SQLite directories. Build and
-oracle execute together on a Hope CPU node through
-`scripts/remote_cargo.py --after-build`; no local compiler or live authority
-is involved.
+oracle previously executed together on a Hope CPU node through
+`scripts/remote_cargo.py --after-build`, without a local compiler or live
+authority. That entry is now unavailable; the source-bound local replacement
+is pending (`RUST_BUILDS.md`).
 
 **Audit correction:** prior candidate `3a5393ea5b2e` let the supervisor
 replace the Python oracle's absent explicit command with the inherited Rust
@@ -1110,7 +1111,9 @@ native import implementation. Python declarations (`python-pptx>=0.6.21`,
 of exact installed versions. **Stop before executable Rust until a supported
 read-only package/XML boundary and its offline dependency availability exist.**
 
-**No-job availability inspection.** Source inspection of
+**Historical no-job availability inspection.** The remote mechanism described
+below is superseded; the current compatibility entry refuses `--after-build`
+(`RUST_BUILDS.md`). Source inspection at the time of
 `scripts/remote_cargo.py::main`, `run` and `post_build_steps`, and
 [`RUST_BUILDS.md`](RUST_BUILDS.md), establishes a documented off-production
 mechanism, not its current availability. There is no supported availability-only,
@@ -2043,8 +2046,8 @@ The same 75 requests now also run in `tests/recorded_golden.rs` on the
 remote build node. `scripts/gen_recorded_golden.py` records only oracle
 payload digests, lengths, URLs and headers; inputs reference the existing
 normalized replay corpus rather than duplicating transcripts. This check
-is included in `scripts/differential.py`, whose cargo test/clippy steps use
-`scripts/remote_cargo.py` and whose fmt step stays local.
+is included in `scripts/differential.py`, whose cargo test/clippy/fmt steps
+now run locally.
 
 Route corpus (2026-11-18). `scripts/gen_wire_golden.py` runs synthetic
 histories (a plain history, a tool loop ending on tool results, a trailing

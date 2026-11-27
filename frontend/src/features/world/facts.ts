@@ -33,10 +33,14 @@ export function createFactStore() {
   let facts = new Map<string, Fact>();
   return {
     reset(snapshot: RouterOfficeFacts) {
+      // A delayed snapshot from this same stream must not roll back deltas
+      // already applied while it was in flight. A new stream is a restart.
+      if (coverage && snapshot.streamId === streamId && snapshot.seq < seq) return false;
       streamId = snapshot.streamId;
       seq = snapshot.seq;
       coverage = snapshot.coverage;
       facts = new Map(snapshot.facts.map(fact => [fact.key, fact as Fact]));
+      return true;
     },
     apply(frame: FactFrame): FrameOutcome {
       if (!coverage || frame.streamId !== streamId || frame.seq > seq + 1) return { kind: 'resnapshot' };

@@ -1315,7 +1315,12 @@ def _handle_approval(
         # rejection for a task stopped while the approval dialog was open.
         return False, stopped_tool_result(task.get('_abort_reason'))
 
+    if task.get('aborted'):
+        return False, stopped_tool_result(task.get('_abort_reason'))
+
     if not approved:
+        # A decision learned after Stop is not a rejection: Stop owns the
+        # terminal outcome and must not mint a rejection receipt.
         tool_content = f'⚠️ User rejected this {fn_name} operation on {fn_args.get("path", "")}.'
         stamp_tool_rejection(
             round_entry,
@@ -1341,13 +1346,16 @@ def _handle_approval(
     # enforces the grant, so unattended tasks cannot bypass this by skipping
     # the UI gate.
     if fn_name.startswith('browser_'):
+        if task.get('aborted'):
+            return False, stopped_tool_result(task.get('_abort_reason'))
         try:
             from lib.browser.access import browser_tool_access
             browser_tool_access(
                 fn_name, fn_args,
                 owner_user_id=str(task.get('_userId') or ''),
                 client_id=str((cfg or {}).get('browserClientId') or ''),
-                grant_on_success=True)
+                grant_on_success=True,
+                cancellation=task.get('abort_event'))
         except Exception as exc:
             logger.warning('[Task %s] browser domain grant could not be saved: %s',
                            tid, exc)
@@ -1362,4 +1370,8 @@ def _handle_approval(
             from lib.tasks_pkg.tool_dispatch._flags import _tool_receipt_lock
             with _tool_receipt_lock(task):
                 task['_tool_approval_receipts'][tc_id]['fileRecoveryEvidence'] = file_recovery.fingerprint
+    if task.get('aborted'):
+        # Stop observed during the browser grant boundary owns the outcome;
+        # do not hand execution an approval it did not finish.
+        return False, stopped_tool_result(task.get('_abort_reason'))
     return True, None

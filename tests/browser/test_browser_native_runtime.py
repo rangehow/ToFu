@@ -465,7 +465,7 @@ def test_approved_browser_write_is_promoted_to_a_durable_domain_grant(
     assert calls == [(
         'browser_click', {'tab_id': 7, 'selector': '#save'},
         {'owner_user_id': ALICE, 'client_id': 'alice-browser',
-         'grant_on_success': True},
+         'grant_on_success': True, 'cancellation': None},
     )]
 
 
@@ -531,7 +531,8 @@ def test_dispatch_authorizes_and_executes_the_same_remembered_tab(monkeypatch):
             sender=sender,
         )
 
-    def authorize(fn_name, fn_args, *, owner_user_id, client_id):
+    def authorize(fn_name, fn_args, *, owner_user_id, client_id,
+                  grant_on_success=False, cancellation=None):
         seen['access'] = (
             fn_name, dict(fn_args), owner_user_id, client_id)
 
@@ -568,7 +569,7 @@ def test_browser_access_implicitly_selects_only_the_request_users_client(
     _register('bob-browser', BOB, profile='Bob Work')
     selected = {}
 
-    def domain(_name, _args, *, client_id, owner_user_id):
+    def domain(_name, _args, *, client_id, owner_user_id, cancellation=None):
         selected['client_id'] = client_id
         selected['owner_user_id'] = owner_user_id
         return ''

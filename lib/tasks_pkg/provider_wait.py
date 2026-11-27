@@ -1,4 +1,4 @@
-"""A task waiting on a provider-named quota/limit window.
+"""A task waiting on a provider limit or a scheduled capacity check.
 
 Entry points: :func:`provider_wait` (publish for the duration of one hold),
 :func:`live_provider_wait` (the active marker, or ``None`` once its provider
@@ -6,11 +6,9 @@ deadline passed), :func:`provider_wait_snapshot` (bounded public projection) and
 :func:`wait_phase_fields` (the user-visible phase frame).
 
 This module owns the *task state*; the blocking wait stays with the dispatcher
-owner that understands the provider's gate (``_await_gate_openings`` and
-``_wait_for_paced_send``). A wait is published only for a hold the provider
-itself named -- ``Retry-After``, a reset header, ``resets_at``/``resets_in_seconds``
-or the pacing lane's provider hold. ``until`` is therefore never a locally
-chosen threshold.
+owner that understands the provider's gate. In the public projection,
+``until`` is a provider deadline and ``nextCheckAt`` is a dispatch deadline.
+The internal marker has an expiry in either case, not a second retry policy.
 
 Why this is not just a heartbeat: the stuck-task reaper must be able to tell a
 three-hour quota window from a wedged worker before either clock expires. The
@@ -21,9 +19,10 @@ worker that never resumes after its provider window is still reaped after one
 silence threshold.
 
 Cost: one dict per waiting task, one blocked waiter thread (already assigned to
-the task) and no model call, token, timer or polling loop. A phase frame is
-emitted only when the hold could outlive the reaper's own silence threshold,
-reusing that existing contract rather than adding a knob.
+the task) and no model call, token or extra timer/polling loop. The recovery
+gate publishes a phase per check change or refused probe. Unmodified pacing
+waits publish their own phase only when the hold can outlive the reaper's
+existing silence threshold; the ordinary transport HUD covers shorter holds.
 
 Every dispatch wait slice also beats the current task's ordinary liveness clock
 (:func:`note_dispatch_wait`); the marker adds the provider's own deadline on
@@ -44,6 +43,7 @@ logger = get_logger(__name__)
 PROVIDER_WAIT_KEY = '_providerWait'
 QUOTA_WAIT_DETAIL_KEY = 'stream.phase.waitingQuotaReset'
 QUOTA_WAIT_ACTION_DETAIL_KEY = 'stream.phase.waitingQuotaResetAction'
+QUOTA_RECOVERY_DETAIL_KEY = 'stream.phase.waitingQuotaRecovery'
 
 
 def _bounded(value, limit: int = 200) -> str:
@@ -86,7 +86,10 @@ def live_provider_wait(task, now: float | None = None) -> dict | None:
 def provider_wait_detail(marker: dict, *, elapsed: float = 0) -> str:
     """Legacy English fallback for the wait frame (localized clients use the key)."""
     model = _bounded(marker.get('model')) or 'model'
-    clock = format_reset_clock(float(marker['until']))
+    if not marker.get('providerNamed', True):
+        return (f'{model} reached an upstream limit. The provider did not '
+                'report a reset time; waiting and retrying automatically.')
+    clock = format_reset_clock(float(marker.get('providerResetAt') or marker['until']))
     detail = (
         f'{model} reached its upstream usage/quota limit — waiting for the '
         f'provider window to reset at {clock} ({max(0, int(elapsed))}s so far). '
@@ -104,7 +107,10 @@ def provider_wait_detail(marker: dict, *, elapsed: float = 0) -> str:
 
 def wait_phase_fields(marker: dict, *, elapsed: float = 0):
     """``(detail, detailKey, detailArgs)`` for one provider-wait phase frame."""
-    clock = format_reset_clock(float(marker['until']))
+    if not marker.get('providerNamed', True):
+        return (provider_wait_detail(marker), QUOTA_RECOVERY_DETAIL_KEY,
+                {'model': _bounded(marker.get('model')) or 'model'})
+    clock = format_reset_clock(float(marker.get('providerResetAt') or marker['until']))
     fields = {
         'model': _bounded(marker.get('model')) or 'model',
         'elapsed': max(0, int(elapsed)),
@@ -139,14 +145,15 @@ def wait_will_announce(seconds) -> bool:
 @contextmanager
 def provider_wait(task, seconds, *, reason: str = '', model: str = '',
                   provider: str = '', action: str = '',
-                  action_hint: str = '', announce: bool = True):
-    """Publish ``task`` as waiting on a provider-named hold for ``seconds``.
+                  action_hint: str = '', announce: bool = True,
+                  provider_named: bool = True, dispatch_recovery: bool = False,
+                  provider_reset_at: float | None = None):
+    """Publish a provider hold or a scheduled capacity check for ``seconds``.
 
-    ``seconds`` is the provider's reset/hold duration. The marker is removed
-    when the scope exits (the hold opened, or the waiter gave up); a waiter
-    that never resumes leaves it to expire at ``until``, where the ordinary
-    silence judgement applies again. Yields the marker (or ``None`` when the
-    wait is not a positive finite duration).
+    Internal expiry bounds the liveness exemption. Only a provider-named
+    deadline is projected as a reset; local recovery exposes ``nextCheckAt``.
+    Leave the scope on timeout, wake or Stop. A wedged waiter loses the
+    exemption after its published check, so the next sweep can detect it.
     """
     if not _publishable(task):
         yield None
@@ -165,14 +172,18 @@ def provider_wait(task, seconds, *, reason: str = '', model: str = '',
         'provider': _bounded(provider),
         'since': now,
         'until': now + seconds,
+        'providerNamed': provider_named,
         'action': _bounded(action, 32),
         'action_hint': _bounded(action_hint),
     }
+    if provider_named and provider_reset_at is not None:
+        marker['until'] = min(marker['until'], provider_reset_at)
+        marker['providerResetAt'] = provider_reset_at
     task[PROVIDER_WAIT_KEY] = marker
     # Positive liveness evidence at entry, without a periodic beat: the
     # reaper reads the marker itself while the hold is live.
     task['_dispatch_heartbeat'] = now
-    if announce and _should_announce(seconds):
+    if announce and (dispatch_recovery or not provider_named or _should_announce(seconds)):
         _append_wait_phase(task, marker)
     try:
         yield marker
@@ -182,7 +193,7 @@ def provider_wait(task, seconds, *, reason: str = '', model: str = '',
         task['_dispatch_heartbeat'] = time.time()
 
 
-def provider_wait_publisher(task: dict):
+def provider_wait_publisher(task: dict, *, model: str = ''):
     """Return a dispatch-shaped publisher bound to ``task``.
 
     The signature matches ``_provider_wait_scope`` in ``llm_dispatch``; the
@@ -193,11 +204,14 @@ def provider_wait_publisher(task: dict):
         return provider_wait(
             task, seconds,
             reason=cause.get('reason') or reason,
-            model=cause.get('model') or '',
+            model=cause.get('model') or model,
             provider=cause.get('provider') or '',
             action=cause.get('action') or '',
             action_hint=cause.get('action_hint') or '',
             announce=announce,
+            provider_named=bool(cause.get('provider_named', True)),
+            dispatch_recovery=bool(cause.get('dispatch_recovery')),
+            provider_reset_at=cause.get('provider_reset_at'),
         )
 
     return _publish
@@ -250,15 +264,20 @@ def provider_wait_snapshot(task, now: float | None = None) -> dict | None:
         return None
     now = time.time() if now is None else now
     since = float(marker.get('since') or now)
-    until = float(marker['until'])
+    next_check = float(marker['until'])
+    reset = float(marker.get('providerResetAt') or next_check)
+    named = marker.get('providerNamed', True)
     return {
         'reason': marker.get('reason') or '',
         'model': marker.get('model') or '',
         'provider': marker.get('provider') or '',
         'since': since,
-        'until': until,
-        'secondsRemaining': max(0.0, round(until - now, 1)),
-        'requiresUserAction': bool(marker.get('action')),
+        **({'until': reset, 'secondsRemaining': max(0.0, round(reset - now, 1))}
+           if named else {}),
+        **({'nextCheckAt': next_check} if not named or next_check < reset else {}),
+        # An unsignaled quota waiter checks again on its own. A recharge is
+        # a hint about provider capacity, not a Tofu action gate.
+        'requiresUserAction': named and bool(marker.get('action')),
         'action': marker.get('action') or '',
         'detail': provider_wait_detail(marker, elapsed=max(0.0, now - since)),
     }

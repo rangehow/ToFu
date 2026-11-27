@@ -13,12 +13,12 @@ import json
 
 from lib.log import get_logger
 from lib.agent_core.model_context_revision import model_context_revision
+from lib.conversation_sync.model_context_limits import MAX_TURN_WITNESSES
 from lib.storage.model_continuation import ModelContinuationStore, settled_witness
 from lib.tasks_pkg.inbox_delivery import UNVERIFIED_INBOX_DELIVERY
 
 logger = get_logger(__name__)
 VERSION = 1
-MAX_TURN_WITNESSES = 4096
 _POLICY_FIELDS = (
     'model', 'provider_id', 'providerId', 'preset', 'thinkingDepth',
 

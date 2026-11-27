@@ -98,25 +98,14 @@ def _operator_bans_active():
     import lib
     from lib.config_dir import config_path
     from lib.json_store import read_json
-    from lib.search.saved_domain_lists import saved_skip_domains
+    from lib.search.saved_domain_lists import strict_saved_skip_domains
     from lib.search.search_runtime import prepare_search_dependency_import
     prepare_search_dependency_import()
     from tofu_search.config import get_config
 
-    def saved_entries(settings):
-        if not isinstance(settings, dict):
-            raise ValueError('settings store must be an object')
-        search = settings.get('search')
-        if search is not None and not isinstance(search, dict):
-            raise ValueError('search settings must be an object')
-        if isinstance(search, dict) and 'skip_domains' in search:
-            entries = search['skip_domains']
-            if not isinstance(entries, list) or any(not isinstance(entry, str) for entry in entries):
-                raise ValueError('saved search.skip_domains must be a string list')
-        return saved_skip_domains(search)
-
-    persisted = saved_entries(read_json(config_path('server_config.json'), default={}, strict=True))
-    prior = saved_entries(lib._SAVED_CONFIG)
+    persisted = strict_saved_skip_domains(
+        read_json(config_path('server_config.json'), default={}, strict=True))
+    prior = strict_saved_skip_domains(lib._SAVED_CONFIG)
     host = lib.SKIP_DOMAINS
     if not isinstance(host, (set, frozenset, list, tuple)) or any(
             not isinstance(entry, str) for entry in host):

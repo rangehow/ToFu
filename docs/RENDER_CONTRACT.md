@@ -1112,6 +1112,40 @@ shared control. `tests/visual/test_visual_paper_tool_panel_disclosure.py`
 exercises the actual panel and Paper presenters with ordered source CSS in
 network-disabled Chromium, across themes, widths, keyboard, repaint and print.
 
+**Paper repaint continuity.** Problem: a Paper delta rebuilt the grouped
+panel and discarded the reader's fold and focused control. Decision: QA reuses
+message nodes only for the same paper and message identity; report reuses a
+single tool-zone node for the same stream, paper and view, including the
+streaming-to-final transition. Both apply the existing rich-card reconciler to
+current safe presenter HTML. Report invalidation compares the rendered tool
+projection rather than counts, so same-count progress and results still paint;
+a `delta_reset` removes the discarded draft. An unavailable focused descendant
+falls back synchronously to its retained panel button, or the owning view
+container, only if focus has not already moved elsewhere. A new paper, message
+or stream cannot inherit an old disclosure. A grouped batch is retained only if
+its projected group key is unique on both sides and a uniquely addressed round
+object survives. Each direct round slot independently requires the same object,
+unchanged unique round address and compatible presenter key: one surviving
+sibling never authorizes state reuse for a replacement. Missing, duplicated or
+rehydrated member identities remount without discarding provably surviving
+siblings; nested `data-prn` in a tool card is not a round slot. A synthetic
+`S<roundNum>` is a display address, not a durable parent identity: it can only
+retain a singleton group when both slots have that address and refer to the
+same unique surviving round object within the same message/stream. Aggregated,
+replaced, removed/reinserted or owner-switched synthetic groups remount rather
+than borrowing state. This conservative rule can lose a nested fold on a reconstructed
+snapshot; it never invents identity from position. A final report retains its
+tools even without a Markdown renderer. Stop remains read-only and non-persistent,
+but a later authoritative partial snapshot repaints the stopped view, including
+same-length replacements; the existing replay cursor rejects older snapshots.
+Alternatives rejected: positional or label-based carryover can leak a choice to
+another message; saving another disclosure state or replacing the shared panel
+owner would create a competing authority. Offline Chromium exercises real Paper
+push/projection paths, AX state, focus, repeated identities, 101-round
+endpoints and lifecycle transitions in `tests/visual/test_visual_paper_panel_repaint.py`;
+`tests/frontend/test_frontend_paper_repaint_identity.py` specifies per-member
+identity, plain-text fallback, stop/poll and reset focus in synthetic jsdom.
+
 ## Identity and ordering
 
 - `turnId` is the only durable rendered identity.

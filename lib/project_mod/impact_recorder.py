@@ -8,8 +8,11 @@ Responsibility
     program whose reads are unobserved (anything but git run outside the
     repository), forked, read/listed external data or connected to a network,
     its collected and executed node ids and its failing
-    node ids. Functions that run while repository modules are being imported
-    are recorded per importing module: they build state (registries, tables)
+    node ids. Pytest skip reports also retain their reasons (separate from
+    expected failures), so verification can explain incomplete evidence without
+    mistaking an unrelated skip for an unavailable prerequisite. Functions that
+    run while repository modules are being imported are recorded per importing
+    module: they build state (registries, tables)
     that every test using that module observes, whichever test file happened
     to trigger the import in a process. Landing verification turns the
     observations into content-addressed records
@@ -82,7 +85,8 @@ MODULE_UNIT = '<module>'
 
 
 class _Bucket:
-    __slots__ = ('units', 'data', 'dirs', 'opaque', 'failed', 'fixtures', 'collected', 'executed', 'skipped')
+    __slots__ = ('units', 'data', 'dirs', 'opaque', 'failed', 'fixtures', 'collected', 'executed',
+                 'skipped', 'skip_reasons')
 
     def __init__(self):
         self.units: dict[str, set[str]] = {}
@@ -94,6 +98,7 @@ class _Bucket:
         self.collected: set[str] = set()
         self.executed: set[str] = set()
         self.skipped: set[str] = set()
+        self.skip_reasons: dict[str, set[str]] = {}
 
 
 _files: dict[str, _Bucket] = {}
@@ -321,13 +326,28 @@ def pytest_collectstart(collector):
         _stack.append((_file(path), path))
 
 
-def pytest_collectreport(report):
-    if not _state['recording']:
+def _record_skip_reason(bucket: _Bucket, report) -> None:
+    """Keep only pytest's actual skip reason, not node names, tracebacks or xfail reasons."""
+    if not report.skipped or hasattr(report, 'wasxfail'):
         return
-    if _stack and _stack[-1][1] is not None and report.nodeid == _stack[-1][1]:
+    longrepr = report.longrepr
+    if isinstance(longrepr, tuple) and len(longrepr) == 3 and isinstance(longrepr[2], str):
+        reason = longrepr[2]
+        if reason.startswith('Skipped: '):
+            bucket.skip_reasons.setdefault(report.nodeid, set()).add(reason[len('Skipped: '):])
+
+
+def pytest_collectreport(report):
+    if not _OUT:
+        return
+    if _state['recording'] and _stack and _stack[-1][1] is not None and report.nodeid == _stack[-1][1]:
         _stack.pop()
     if report.failed:
         _file(report.nodeid).failed.add(report.nodeid)
+    elif report.skipped:
+        bucket = _file(report.nodeid)
+        bucket.skipped.add(report.nodeid)
+        _record_skip_reason(bucket, report)
 
 
 def pytest_collection_finish(session):
@@ -404,6 +424,7 @@ def pytest_runtest_logreport(report):
         bucket.executed.add(report.nodeid)
     if report.skipped or hasattr(report, 'wasxfail'):
         bucket.skipped.add(report.nodeid)
+        _record_skip_reason(bucket, report)
     if report.failed:
         bucket.failed.add(report.nodeid)
 
@@ -419,6 +440,7 @@ def pytest_sessionfinish(session, exitstatus):
     lines = [{'kind': 'file', 'test': test, **_serialize(bucket),
               'failed': sorted(bucket.failed), 'fixtures': sorted(bucket.fixtures),
               'skipped': sorted(bucket.skipped),
+              'skip_reasons': {node: sorted(reasons) for node, reasons in bucket.skip_reasons.items()},
               'collected': sorted(bucket.collected), 'executed': sorted(bucket.executed)}
              for test, bucket in _files.items()]
     lines += [{'kind': 'fixture', 'key': key, **_serialize(bucket)}
@@ -432,6 +454,7 @@ def pytest_sessionfinish(session, exitstatus):
         # reuse: the impact cache deliberately ignores this receipt-only kind.
         lines = [{'kind': 'selection',
                   'observation_error': _state['observation_error'],
+                  'failed': sorted({node for bucket in _files.values() for node in bucket.failed}),
                   'collected': sorted({node for bucket in _files.values() for node in bucket.collected}),
                   'executed': sorted({node for bucket in _files.values() for node in bucket.executed})}]
     os.makedirs(_OUT, exist_ok=True)

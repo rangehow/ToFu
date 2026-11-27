@@ -134,6 +134,44 @@ def _durability_args() -> list:
     return args
 
 
+def _run_windows_engine(command: list[str]) -> int:
+    """Join the child with the supervisor's original control/log pipes."""
+    import _winapi
+    from contextlib import ExitStack
+    import msvcrt
+
+    from lib.runtime.windows_job import WindowsJob
+
+    # CRT exec cannot carry a Windows byte-range lease into a different
+    # PID. This wrapper keeps it while the job owns the writer's lifetime.
+    _lifetime_job = WindowsJob()
+    current = _winapi.GetCurrentProcess()
+    with ExitStack() as cleanup:
+        streams = {}
+        for name, identifier, flags in (
+            ('stdin', _winapi.STD_INPUT_HANDLE, os.O_RDONLY),
+            ('stdout', _winapi.STD_OUTPUT_HANDLE, os.O_WRONLY),
+            ('stderr', _winapi.STD_ERROR_HANDLE, os.O_WRONLY),
+        ):
+            # Windowed PyInstaller leaves sys.{stdin,stdout,stderr} unset.
+            # An explicit handle list still preserves EOF and readiness when
+            # CREATE_NO_WINDOW starts the engine without a console.
+            inherited = _winapi.GetStdHandle(identifier)
+            if inherited is None:
+                raise OSError(f'Windows storage launch did not inherit {name}')
+            duplicate = _winapi.DuplicateHandle(
+                current, inherited, current, 0, False, _winapi.DUPLICATE_SAME_ACCESS)
+            try:
+                descriptor = msvcrt.open_osfhandle(duplicate, flags | os.O_BINARY)
+            except BaseException:
+                _winapi.CloseHandle(duplicate)
+                raise
+            cleanup.callback(os.close, descriptor)
+            streams[name] = descriptor
+        return subprocess.run(command, creationflags=subprocess.CREATE_NO_WINDOW,
+                              **streams).returncode
+
+
 def main() -> None:
     args = sys.argv[1:]
     if len(args) not in (3, 4):
@@ -226,14 +264,7 @@ def main() -> None:
             })
         lease.publish_storage_locator(locator)
         if os.name == 'nt':
-            # Windows CRT exec spawns another PID and cannot transfer a
-            # byte-range lock. Retain the lease in this wrapper until the
-            # engine exits; a job kills the engine if the wrapper is killed.
-            from lib.runtime.windows_job import WindowsJob
-
-            _lifetime_job = WindowsJob()
-            result = subprocess.run(command, creationflags=subprocess.CREATE_NO_WINDOW)
-            raise SystemExit(result.returncode)
+            raise SystemExit(_run_windows_engine(command))
         lease.inherit_across_exec()
         os.execv(binary, command)
     finally:

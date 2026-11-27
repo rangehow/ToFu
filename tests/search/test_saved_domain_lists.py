@@ -24,9 +24,11 @@ import pytest
 from lib.search.saved_domain_lists import (
     SKIP_DOMAINS_SCHEMA,
     SKIP_DOMAINS_SCHEMA_KEY,
+    SavedDomainListError,
     saved_fetch_skip_domains,
     saved_skip_domains,
     store_skip_domains,
+    strict_saved_skip_domains,
 )
 
 pytestmark = pytest.mark.unit
@@ -51,6 +53,32 @@ def test_schema_2_list_is_honoured_as_written():
 def test_missing_or_malformed_lists_hold_no_entries(section):
     assert saved_skip_domains(section) == set()
     assert saved_fetch_skip_domains(section) == set()
+
+
+@pytest.mark.parametrize('settings', [
+    {},
+    {'search': None},
+    {'search': {}},
+    {'search': {'skip_domains': []}},
+    {'search': {'skip_domains': [], SKIP_DOMAINS_SCHEMA_KEY: SKIP_DOMAINS_SCHEMA}},
+    {'search': {SKIP_DOMAINS_SCHEMA_KEY: SKIP_DOMAINS_SCHEMA}},
+    {'search': {'skip_domains': SEEDED_DEFAULTS}},
+])
+def test_strict_reader_accepts_legal_empty_and_schema1_defaults(settings):
+    assert strict_saved_skip_domains(settings) == set()
+
+
+@pytest.mark.parametrize('settings', [
+    {'search': {'skip_domains': 'x.com'}},
+    {'search': {'skip_domains': None}},
+    {'search': {'skip_domains': [None]}},
+    {'search': {'skip_domains_schema': 3}},
+    {'search': {'skip_domains_schema': '2'}},
+    {'search': {'skip_domains_schema': 3, 'skip_domains': SEEDED_DEFAULTS}},
+])
+def test_strict_reader_rejects_unknown_or_malformed_shapes(settings):
+    with pytest.raises(SavedDomainListError):
+        strict_saved_skip_domains(settings)
 
 
 def test_store_stamps_the_schema_and_keeps_other_keys():

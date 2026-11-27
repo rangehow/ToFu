@@ -282,6 +282,21 @@ def test_schema1_omitted_save_preserves_schema_and_effective_bans(tmp_path):
     assert result['blocked_socket_events'] == {'socket.__new__': 1}
 
 
+def test_schema1_omitted_save_keeps_the_sibling_allowed(tmp_path):
+    result = _run_case(tmp_path, _case(
+        [{'search': {'gateway': GATEWAY}}],
+        seed={'search': {'skip_domains': [SEED_DEFAULT, RULE], 'gateway': GATEWAY}},
+        url='https://audit.example.test/restrictedness/data.json',
+        seed_bans=(RULE,), after_bans=(RULE,)))
+    assert result['saved']['search']['skip_domains'] == [SEED_DEFAULT, RULE]
+    assert 'skip_domains_schema' not in result['saved']['search']
+    assert result['effective'] == [RULE]
+    # The exact operator directory rule still refuses its child, while the
+    # sibling reaches the package guarded transport once before and once after.
+    assert result['before_count'] == result['effective_count'] == 1
+    assert result['effective_refusal'] is False
+
+
 def test_schema1_defaults_only_stay_fetch_quality_skips(tmp_path):
     result = _run_case(tmp_path, _case(
         [{'search': {'gateway': GATEWAY}}],

@@ -211,6 +211,7 @@ def _extract_pptx(file_bytes: bytes, limit: int) -> dict:
     """Extract text from .pptx using python-pptx."""
     try:
         from pptx import Presentation
+        from pptx.enum.shapes import MSO_SHAPE_TYPE
     except ImportError:
         logger.warning('[DocParser] python-pptx not installed, cannot parse .pptx')
         return {
@@ -244,7 +245,18 @@ def _extract_pptx(file_bytes: bytes, limit: int) -> dict:
 
     for si, slide in enumerate(prs.slides, 1):
         slide_parts = [f'## Slide {si}/{n_slides}']
-        for shape in slide.shapes:
+        # Groups are containers, not text frames. Walk their children at the
+        # group's position in the slide, without a recursion-depth cutoff.
+        shape_iterators = [iter(slide.shapes)]
+        while shape_iterators:
+            try:
+                shape = next(shape_iterators[-1])
+            except StopIteration:
+                shape_iterators.pop()
+                continue
+            if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+                shape_iterators.append(iter(shape.shapes))
+                continue
             if getattr(shape, 'has_table', False):
                 table = shape.table
                 table_md = render_markdown_table([

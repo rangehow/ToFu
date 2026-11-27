@@ -5,9 +5,9 @@
 ## 版本与范围
 
 - 候选：`a28afe127bfae8582b83ea88fa9c50225495ffeb`，树 `f1222553626e8025f3ca0513153bfffd21d441db`。
-- 原始审计完成时，共享 canonical 为 `032325d74a543bb2047a75e6e37ab4153f4e51c8`；第 1 轮复核修订开始时为 `1213bf507d1e7640faa80c34dcc1e9d9d80f559a`，随后前进至 `ed177b421982569e77d56d66dad260009fe965bc`，本轮保存前核验为 `a3ea5eb995ba884f8eb074de10a2419f61bacabe`。它与固定候选的共同祖先仍为 `164f69acdda5d5c0c62ae0094561ebc7410bed89`。原始审计起点是 `2445eecfaed02eb23e081938222d22b29eb0f054`。这些比较点均由 Git 对象核验；它们并不证明候选作者曾以哪个版本为基线。
+- 原始审计完成时，共享 canonical 为 `032325d74a543bb2047a75e6e37ab4153f4e51c8`；第 1 轮复核修订开始时为 `1213bf507d1e7640faa80c34dcc1e9d9d80f559a`，随后前进至 `ed177b421982569e77d56d66dad260009fe965bc`、`a3ea5eb995ba884f8eb074de10a2419f61bacabe`；本轮最后核验为 `966fc81f61ae1c7ce7c50caadc9edefee506699f`。它与固定候选的共同祖先仍为 `164f69acdda5d5c0c62ae0094561ebc7410bed89`。原始审计起点是 `2445eecfaed02eb23e081938222d22b29eb0f054`。这些比较点均由 Git 对象核验；它们并不证明候选作者曾以哪个版本为基线。
 - 共同祖先到候选的变更仅五项：`docs/CHANNELS.md`、`lib/channels/bots/session.py`、`lib/channels/bots/supervisor.py`、`lib/channels/outbox.py`、`tests/channels/test_bot_lifecycle_faults.py`。这说明**候选自己的补丁**落在频道实现、文档和测试内。
-- `git diff --name-status a3ea5eb9 a28afe12` 还包括 canonical 领先的七个 `audit/ca3bb2-*` 文件和三个搜索审计文件被标为删除，travel 测试与 prehook 契约/测试被标为修改，以及 context、continuation、storage、paper 和 task 等非频道文件被标为修改或删除。因此**整个固定候选树相对于本次核验的 canonical 的直接差异并非仅限授权范围**。这些是不同分支进度造成的反向差异，不能归因于候选主动编辑这些文件，也不能忽略或将原候选树当成可直接替换 canonical 的树。
+- `git diff --name-status 966fc81f a28afe12` 还包括 canonical 领先的七个 `audit/ca3bb2-*` 文件、八个 `audit/tofudb-sync-e2ec9ec/*` 文件和三个搜索审计文件被标为删除，travel 测试与 prehook 契约/测试被标为修改，以及 context、continuation、storage、paper 和 task 等非频道文件被标为修改或删除。因此**整个固定候选树相对于本次核验的 canonical 的直接差异并非仅限授权范围**。这些是不同分支进度造成的反向差异，不能归因于候选主动编辑这些文件，也不能忽略或将原候选树当成可直接替换 canonical 的树。
 
 ## 第 1 轮独立复核：审计材料本身的修订
 
@@ -32,7 +32,7 @@
 
 ### F3 — 新增终态补写在全局 supervisor 锁下等待存储
 
-**合成复现的新阻塞点；不是已证实生产死锁。** `supervisor.py:105,128-130` 在全局 `_LOCK` 内调用 `retry_unstored_terminal`；后者经 `session.py:314-336` 进入 `ChannelStore.set_status` 的读取/CAS 存储 I/O。全局锁和其他存储访问本来就存在；以核验的共同祖先和 `a3ea5eb9` canonical 比较（两者的 `lib/channels`、`docs/CHANNELS.md`、`tests/channels` 无差异），候选 diff 新增了这条补写调用路径；这不是对作者实际开发基线的推断。当 fake store 的补写被门闩卡住时，锁的非阻塞获取失败，另一 owner 的 `reconcile_owner` 和 `stop_bot_sessions` 在 250ms 观察窗内没有结束；放行后均结束。见 [`retry_global_lock.log`](retry_global_lock.log) 和 [`watchdog/replay-tmpdir.log`](watchdog/replay-tmpdir.log) 用例 03。`stop_timeout` 不能约束先取得 `_LOCK` 的等待；`begin_stopping_bot_sessions` 本身无该锁，仍可先发停止请求。建议将耗时补写移出全局锁，重入锁后按 session 对象身份及 account 条件验证，避免替换/注销错误对象。未证明存储实现中存在必然的锁环。
+**合成复现的新阻塞点；不是已证实生产死锁。** `supervisor.py:105,128-130` 在全局 `_LOCK` 内调用 `retry_unstored_terminal`；后者经 `session.py:314-336` 进入 `ChannelStore.set_status` 的读取/CAS 存储 I/O。全局锁和其他存储访问本来就存在；以核验的共同祖先和 `966fc81f` canonical 比较（两者的 `lib/channels`、`docs/CHANNELS.md`、`tests/channels` 无差异），候选 diff 新增了这条补写调用路径；这不是对作者实际开发基线的推断。当 fake store 的补写被门闩卡住时，锁的非阻塞获取失败，另一 owner 的 `reconcile_owner` 和 `stop_bot_sessions` 在 250ms 观察窗内没有结束；放行后均结束。见 [`retry_global_lock.log`](retry_global_lock.log) 和 [`watchdog/replay-tmpdir.log`](watchdog/replay-tmpdir.log) 用例 03。`stop_timeout` 不能约束先取得 `_LOCK` 的等待；`begin_stopping_bot_sessions` 本身无该锁，仍可先发停止请求。建议将耗时补写移出全局锁，重入锁后按 session 对象身份及 account 条件验证，避免替换/注销错误对象。未证明存储实现中存在必然的锁环。
 
 ### F4 — 不能泛称所有 unknown 会一直保留；存在既有 Watchdog 窗口
 

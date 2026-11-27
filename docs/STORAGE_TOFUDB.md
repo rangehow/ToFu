@@ -794,7 +794,12 @@ restore gains a transport batch that validates every row first but still
 commits each receipt in its own authority transaction, because the live
 receipt family permits one command receipt per transaction. Batches are bounded
 by the declared catalog page row limit and byte budgets; a row larger than the
-batch budget keeps the existing single-row lane. These read-only operations and
+batch budget keeps the existing single-row lane. For a batch-verified domain
+the target catalog pass counts independently enumerated identities instead of
+point-reading and re-materializing every source row: the final source pass
+authenticates every source row against the target, so count equality proves
+the two sets are equal. A missing source row or an extra target row still
+fails closed. These read-only operations and
 the receipt batch restore are excluded from the mapping plan's operation lists
 solely to preserve the prior plan hash, so older checkpoints remain resumable;
 the source mapping and exact-snapshot verification contract are unchanged.

@@ -5460,6 +5460,7 @@ def _import_document_domain(
     verify_document: Callable[[dict[str, Any]], None] | None = None,
     verify_documents: Callable[[Iterable[dict[str, Any]]], None] | None = None,
     verify_catalog: Callable[[], None] | None = None,
+    catalog_by_count: bool = False,
     skip_catalog_check: bool = False,
     catalog_extra_keys: Callable[[], frozenset[tuple[Any, ...]]] | None = None,
     restore_batch: Callable[[list[tuple[dict[str, Any], dict[str, Any]]]], None] | None = None,
@@ -5472,6 +5473,11 @@ def _import_document_domain(
     it in bounded runs (one transaction per run) and every row is still
     verified and accounted individually after each run commits, so resume,
     digest chains and checkpoint publication keep their per-row semantics.
+
+    ``catalog_by_count`` is valid only with a batch ``verify_documents`` that
+    authenticates every source row against the target. The final source scan
+    proves source⊆target; counting the independently enumerated target
+    identities then proves equality without thousands of source point reads.
     """
     # The legacy bulk lane may omit write-time rereads for domains without a
     # batch verifier. Completion and resume still recheck those domains. A
@@ -5616,6 +5622,12 @@ def _import_document_domain(
             nonlocal seen
             for identity in page['rows']:
                 key = point_key(identity_of_row(identity))
+                if catalog_by_count:
+                    if key in extra_keys:
+                        extras_seen.add(key)
+                    else:
+                        seen += 1
+                    continue
                 source_row = (source.point(table['name'], table['columns'],
                                            table['keys'], key)
                               if table['name'] in source.tables else None)
@@ -5794,6 +5806,7 @@ def _import_attempt_events(source, session, checkpoint, *, batch_rows, after_ver
         chain_seed='tofu-db.attempt-event-manifest-chain.v2', precheck=precheck,
         restore_document=restore, verify_document=verify,
         verify_documents=verify_documents,
+        catalog_by_count=True,
         restore_batch=lambda docs: restore_batch([document for _row, document in docs]),
         restore_batchable=lambda manifest: manifest['event_bytes'] <= MAX_SOURCE_CHUNK_BYTES,
     )
@@ -6028,6 +6041,7 @@ def _import_storage_events(source, session, checkpoint, *, batch_rows, after_ver
         restore_batch=lambda docs: _command(
             session, 'migration.storage.event.restore_batch',
             {'rows': [document for _row, document in docs]}),
+        catalog_by_count=True,
         restore_batchable=lambda document: len(document['payload_json_hex']) <= 131072,
     )
 
@@ -6224,6 +6238,7 @@ def _import_conversation_sync_events(source, session, checkpoint, *, batch_rows,
         precheck=lambda row: _sync_change_owner(source, session, row),
         scan_payload_extra={'tenant_id': session.tenant_id, 'owner_user_id': session.owner_id},
         catalog_page_check=_sync_event_catalog_page_checker(session),
+        catalog_by_count=True,
         restore_batch=lambda docs: _command(
             session, 'migration.conversation.sync.event.restore_batch',
             {'rows': [document for _row, document in docs]}),

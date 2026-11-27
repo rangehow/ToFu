@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- `_native_kernels` records its selected backend once per process
+  (`backend=native|python reason=… interpreter=… extension=…`). A source copy
+  without the extension previously fell back to Python silently, so a deployment
+  could not tell which backend a serving process chose. Selection behavior is
+  unchanged.
+
 - `PlaywrightPool.ensure_ready(wait_call=...)` optionally borrows the exact
   readiness probe call so a host can observe Stop, cancel that call and join
   its cleanup. The default call path and its 15 s deadline are unchanged.

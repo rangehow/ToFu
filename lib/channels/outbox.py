@@ -23,7 +23,7 @@ with its own state (channel protocol P4/P5).
 
 Entry points: ``enqueue``, ``approve``, ``discard``, ``execute``,
 ``confirm_echo``, ``sent_message``, ``record_robot_texts``, ``record_robot_posted``, ``robot_echo``,
-``register_executor``/``kick``/``wake_local_executors``,
+``register_executor``/``unregister_executor``/``kick``/``wake_local_executors``,
 ``local_executor``/``local_executor_channels``/``bridge_state``/``require_bridge``. The sender port is the
 running adapter of the item's channel (``send``, ``history_since``); each
 adapter executes only its own channel's items. This module performs no durable
@@ -102,6 +102,16 @@ def register_executor(owner: int, wake: Callable[[], None] | None, *, channel: s
             _EXECUTORS.pop((int(owner), channel), None)
         else:
             _EXECUTORS[(int(owner), channel)] = wake
+
+
+def unregister_executor(owner: int, wake: Callable[[], None], *, channel: str) -> bool:
+    """Retire this exact executor without removing a newer session's registration."""
+    key = (int(owner), channel)
+    with _EXECUTORS_GUARD:
+        if _EXECUTORS.get(key) is not wake:
+            return False
+        del _EXECUTORS[key]
+        return True
 
 
 def local_executor(owner: int, channel: str) -> bool:
@@ -1692,4 +1702,5 @@ def execute(owner: int, sender: OutboxSender, *, channel: str,
 __all__ = ['DEFERRED_SEND_CODES', 'DEFINITE_SEND_FAILURES', 'OutboxSender', 'ROBOT_ECHO', 'approve', 'bridge_state',
            'confirm_echo', 'discard', 'enqueue', 'execute', 'kick', 'local_executor',
            'local_executor_channels', 'part_marker', 'record_robot_posted', 'record_robot_texts',
-           'register_executor', 'require_bridge', 'robot_echo', 'split_marker', 'wake_local_executors']
+           'register_executor', 'require_bridge', 'robot_echo', 'split_marker', 'unregister_executor',
+           'wake_local_executors']

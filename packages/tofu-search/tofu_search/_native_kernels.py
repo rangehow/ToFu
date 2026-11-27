@@ -11,10 +11,18 @@ behaviour (the interpreter that recorded the corpus golden); 3.12.0-3.12.12
 and other minor versions parse malformed documents differently. On those
 interpreters the extension is ignored, so the Python implementation remains
 the safe path even if a wheel was installed for another interpreter.
+
+The selected backend is recorded once per process: a source copy without the
+extension falls back silently, and a deployment cannot otherwise prove which
+backend a serving process chose.
 """
 
 import importlib
+import logging
 import sys
+
+_log = logging.getLogger('tofu_search.native_kernels')
+_native_path = None
 
 
 def supports_python(version_info) -> bool:
@@ -29,5 +37,14 @@ if supports_python(sys.version_info):
         if error.name != 'tofu_search._native':
             raise
         native = None
+        reason = 'extension-absent'
+    else:
+        _native_path = getattr(native, '__file__', None)
+        reason = 'loaded'
 else:
     native = None
+    reason = 'unsupported-interpreter'
+
+_log.info('[NativeKernels] backend=%s reason=%s interpreter=%s extension=%s',
+          'native' if native is not None else 'python',
+          reason, sys.version.split()[0], _native_path)

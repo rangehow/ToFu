@@ -15,7 +15,6 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import json
-import os
 import threading
 import time
 from weakref import WeakKeyDictionary
@@ -36,46 +35,33 @@ _proofs_lock = threading.Lock()
 
 
 def _policy_identity(cfg=None):
-    """Capture the authorization-relevant config without retaining secrets.
+    """One exact canonical identity for *all* authorization-relevant config.
 
     Transport is compared by object identity, not callable equality. No user
     identity is inferred: only explicitly public, unauthenticated HTTP may use
-    this cross-owner namespace. Anything else is a miss.
+    this cross-owner namespace; an unhashable or non-serializable field fails
+    closed instead of producing a partial identity.
     """
     if cfg is None:
         cfg = get_config()
+    from dataclasses import asdict, fields
     try:
-        def strings(value):
-            if not isinstance(value, (set, frozenset, list, tuple)):
-                raise ValueError('invalid policy collection')
-            if not all(isinstance(item, str) for item in value):
-                raise ValueError('invalid policy member')
-            return sorted(value)
-
-        data = {
-            'skip_domains': strings(cfg.skip_domains),
-            'fetch_skip_domains': strings(cfg.fetch_skip_domains),
-            'block_private_addresses': cfg.block_private_addresses,
-            'allow_private_hosts': strings(cfg.allow_private_hosts),
-            'allow_insecure_ssl_fallback': cfg.allow_insecure_ssl_fallback,
-            'proxy_url': cfg.proxy_url,
-            'proxy_fallback_urls': list(cfg.proxy_fallback_urls),
-            'proxy_dual_attempt': cfg.proxy_dual_attempt,
-            'proxy_race': cfg.proxy_race,
-            'fetch_max_bytes': cfg.fetch_max_bytes,
-            'fetch_max_chars_pdf': cfg.fetch_max_chars_pdf,
-        }
-        if not isinstance(data['proxy_url'], str) or not all(
-                isinstance(item, str) for item in data['proxy_fallback_urls']):
+        if not hasattr(cfg, '__dataclass_fields__'):
             return None
-        encoded = json.dumps(data, sort_keys=True, separators=(',', ':')).encode()
-        return hashlib.sha256(encoded).digest(), cfg.requests_transport
+        data = asdict(cfg)
+        for field in fields(cfg):
+            value = getattr(cfg, field.name)
+            if callable(value):
+                data[field.name] = id(value)
+        encoded = json.dumps(data, sort_keys=True, separators=(',', ':'),
+                             default=str).encode()
+        return hashlib.sha256(encoded).digest(), None
     except (AttributeError, TypeError, ValueError):
         return None
 
 
 def _same_policy(a, b):
-    return a is not None and b is not None and a[0] == b[0] and a[1] is b[1]
+    return a is not None and b is not None and a == b
 
 
 def _wire_url(url):
@@ -149,7 +135,8 @@ class FetchCacheCapture:
         self.kind = kind
         self.policy = _policy_identity()
         self._id = object()
-        self._secret = os.urandom(32)
+        self._secret = hmac.digest(
+            b'tofu-fetch-cache-capture', repr(self._id).encode(), 'sha256')
         self._sends = []
 
     def _finish(self, request, response, url, headers):

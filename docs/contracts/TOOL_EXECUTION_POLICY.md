@@ -161,16 +161,19 @@ identity-only certificate minted within the current fetch capture from actual
 adapter-observed HTTP sends and a complete, consistent redirect history. Its
 proof names the original and rewritten URLs, every contributing request
 (including a separately certified declared alternate), the fetch kind and an
-authorization-relevant configuration fingerprint. It must be a complete,
+identity over every current `SearchConfig` field (callable ports contribute
+their object identity). It must be a complete,
 explicitly public response without credentialed request headers, cookies,
 `Set-Cookie`, `Vary`, or a private/no-store/no-cache directive. Private
 browser, authenticated and reader content is not admitted into this
 cross-owner shared cache. On lookup the current fingerprint must match and the
 single existing blocklist matcher checks the current request and every proved
-source URL; unknown or legacy entries miss. A documented byte-range or other
-partial content is not promoted to a complete cache entry. A hit is not
-authority to make a network request: ordinary misses still use the existing
-pre-send guard at every redirect hop.
+source URL; unknown or legacy entries miss. Canonical URL forms and prepared
+send URLs remain part of this single matcher's admission contract, not a
+second cache-local rule. A documented byte-range or other partial content is
+not promoted to a complete cache entry. A hit is not authority to make a
+network request: ordinary misses still use the existing pre-send guard at
+every redirect hop.
 
 The cache owner's certified API is in place, but page and HTML-head consumers
 that do not provide a certificate **miss safely**; anonymous public reuse

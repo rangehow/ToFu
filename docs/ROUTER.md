@@ -1006,8 +1006,11 @@ last activity, open signal IDs, the main lane's newest Turn as `lead_turn`,
 epoch that need their lead (objective, phase, when their result settled, last
 activity, the settled Turn's error) and a count `running_workers`; outbox items
 in `failed`/`unknown`;
-channel account and bridge state; and a page of open signals. Pages follow
-the project dispatch history page. The periodic review is the owner's keyed
+channel account and bridge state; and a page of open signals. A bot in
+`error`, `disconnected` or `starting` without a hosted bridge stays
+unsendable, but its recovery text says the supervisor may reconcile it rather
+than asking the owner to reconnect or resend: a network error alone is not
+proof of expired login. Pages follow the project dispatch history page. The periodic review is the owner's keyed
 task `system-<owner>-router-watchdog-review` (`scheduler.task.ensure`, so
 retries converge), installed on by default (above). The owner changes it by
 asking the Watchdog (`watchdog_configure_review`, admitted only while the

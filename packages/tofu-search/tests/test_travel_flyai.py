@@ -1,9 +1,11 @@
 """FlyAI travel provider tests — signature, wire identity, parsing, latch.
 
-Every test here is offline. The golden signature vector was produced by the
-REFERENCE implementation (the bundled Node CLI's own crypto, run once at
-authoring time), so the Python HMAC construction is checked against an
-independent implementation, not against itself.
+Every test here is offline. The signature golden is a retained redacted
+vector: its upstream package identity and server acceptance are not
+independently established, and an empty ``FLYAI_SIGN_SECRET`` is not an empty
+effective secret (the package falls back to its built-in value). The vector
+is still useful because its six HMAC fields are recomputable with only
+``hashlib``/``hmac``.
 """
 
 import base64
@@ -28,19 +30,64 @@ def _reset_flyai_latch():
 
 # ── signature ──
 
-@pytest.mark.unit
-def test_sign_matches_the_node_cli_golden_vector():
-    """Pinned against Node's crypto (digest('base64url'), padding stripped).
+# Retained redacted vector from an earlier black-box capture of the npm
+# package @fly-ai/flyai-cli@1.0.16. npm metadata names an Alibaba address,
+# but the package's official identity and the server's acceptance are NOT
+# established here; the value is used only as an independent reference for
+# the six-field HMAC construction. _REFERENCE_SECRET is a synthetic test
+# constant, never a real credential.
+#
+# Not asserted: effective empty-secret behavior (an empty FLYAI_SIGN_SECRET
+# falls back to the package's built-in value), Bearer normalization (this
+# module always prepends "Bearer "), and JS String.trim() vs Python
+# str.strip() on BOM/control characters.
+_REFERENCE_BODY = (
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'
+    '{"name":"search_flight","arguments":{"origin":"北京","limit":10,'
+    '"destination":"上海","depDate":"2026-12-01"}}}')
+_REFERENCE_KEY = 'sk-test'
+_REFERENCE_SECRET = 'synthetic-test-secret-0123456789'
+_REFERENCE_TS = '1795755975174'
+_REFERENCE_NONCE = '97789e43284a34177aebfebcc5ed820b'
+_REFERENCE_SIGN = 'pF5L6eKqR3qy1h9zCa0l-agZG3GCeBqkeQgSrYp7zfg'
 
-    Inputs fixed; expected value generated once by running the same payload
-    construction through node:crypto — a cross-language oracle.
+
+@pytest.mark.unit
+def test_sign_matches_retained_reference_vector():
+    """Cross-check the six-field HMAC against a retained redacted vector.
+
+    The vector's upstream identity and online acceptance are unverified;
+    its signature is recomputable with only ``hashlib``/``hmac``.
     """
     hdrs = travel_flyai._sign_headers(
-        '{"jsonrpc":"2.0","id":1}', key='sk-test',
-        secret='',
-        pathname='/mcp', ts='1700000000000',
-        nonce='0123456789abcdef0123456789abcdef')
-    assert hdrs['x-flyai-sign'] == 'ENWunecdaBXD8Qkp4XkxxvfrCMJ87F-G9L_S-JFnu3E'
+        _REFERENCE_BODY, key=_REFERENCE_KEY, secret=_REFERENCE_SECRET,
+        pathname='/mcp', ts=_REFERENCE_TS, nonce=_REFERENCE_NONCE)
+    assert hdrs['x-flyai-sign'] == _REFERENCE_SIGN
+    assert hdrs['x-flyai-sign-ver'] == '7'
+    assert hdrs['x-flyai-sign-alg'] == 'hmac-sha256'
+
+
+@pytest.mark.unit
+def test_sign_is_bound_to_body_key_and_secret():
+    def sign(body=_REFERENCE_BODY, **overrides):
+        kwargs = {'key': _REFERENCE_KEY, 'secret': _REFERENCE_SECRET,
+                  'pathname': '/mcp', 'ts': _REFERENCE_TS,
+                  'nonce': _REFERENCE_NONCE, **overrides}
+        return travel_flyai._sign_headers(body, **kwargs)['x-flyai-sign']
+
+    assert sign(body=_REFERENCE_BODY.replace('北京', '上海')) != _REFERENCE_SIGN
+    assert sign(key='sk-other') != _REFERENCE_SIGN
+    assert sign(secret='wrong-secret') != _REFERENCE_SIGN
+
+
+@pytest.mark.skip(reason='empty effective secret/Bearer normalization await '
+                         'an authoritative upstream contract')
+def test_empty_secret_contract_is_not_asserted():
+    """The repository keeps its existing empty-secret fallback behavior.
+
+    An empty FLYAI_SIGN_SECRET is not an empty effective secret in the npm
+    CLI, so this test does not turn the fallback into an upstream claim.
+    """
 
 
 @pytest.mark.unit

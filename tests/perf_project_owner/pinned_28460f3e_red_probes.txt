@@ -1,0 +1,55 @@
+"""Synthetic regression probes on the pinned 28460f3e tree."""
+import pytest
+from tests.storage.test_coordinator_board_work_evidence import (
+    evidence, _shared_assignment, synthetic_authority_owner,
+    segmented_runtime, runtime, base_runtime, context,
+)
+
+pytest_plugins = ('tests.support.semantic_authorities',)
+pytestmark = [pytest.mark.api, pytest.mark.parametrize('semantic_authority', ['sqlite'], indirect=True)]
+
+
+def test_failed_attempt_is_not_replaced_by_grant_time_or_shared(evidence, monkeypatch):
+    from lib.conversations import coordinator_progress_evidence as module
+    from lib.storage.errors import StorageError
+    r, progress, _, assignment = _shared_assignment(evidence)
+    original = module._last_evidence
+    calls = []
+
+    def first_attempt_fails(repository, row):
+        calls.append(row['id'])
+        if len(calls) != 1:
+            return original(repository, row)
+        previous = repository.get_attempt
+        def unavailable(_):
+            raise StorageError('database_unavailable', 'synthetic unavailable')
+        repository.get_attempt = unavailable
+        try:
+            return original(repository, row)
+        finally:
+            repository.get_attempt = previous
+
+    monkeypatch.setattr(module, '_last_evidence', first_attempt_fails)
+    state = progress.read(principal=r.c.principal)
+    rows = state['progressEvidence']
+    assert 'lastEvidenceAt' not in rows[0]
+    assert len(calls) >= 2  # the failed observation was not shared
+    assert all(row['assignmentId'] == assignment['id'] for row in rows)
+
+
+def test_revocation_between_work_and_progress_is_not_returned_active(evidence, monkeypatch):
+    from lib.conversations import coordinator_progress_evidence as module
+    r, progress, _, assignment = _shared_assignment(evidence)
+    original = module.read_progress_evidence
+    fired = []
+
+    def revoke_then_read(*args, **kwargs):
+        fired.append(True)
+        r.c.repo.revoke(assignment['id'], expected_revision=assignment['grant']['revision'])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, 'read_progress_evidence', revoke_then_read)
+    state = progress.read(principal=r.c.principal)
+    assert fired
+    assert all(row['phase'] != 'active' for row in state['workEvidence']['rows'])
+    assert all(row['phase'] != 'active' for row in state.get('progressEvidence', []))

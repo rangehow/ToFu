@@ -2601,16 +2601,18 @@ with nothing behind it.
 Decision: `CoordinatorTaskProgress.read` also returns `progressEvidence`, one
 row per board task in board order (`progressEvidenceRow` in
 `project_coordination_v1.schema.json`). A task's Worker is linked by, in this
-priority, the assignment's frozen `request.boardTaskKeys` (the existing
-`workEvidence` latest/older request subset), the row's typed `active_dispatch`
-blocker, or the task history's `lastAssignmentId`; the row records which
+priority, the row's typed `active_dispatch` blocker, the assignment's frozen
+`request.boardTaskKeys` (the existing `workEvidence` latest/older request
+subset), or the task history's `lastAssignmentId`; the row records which
 `source` proved it. No title matching and no inferred link: an unlinked row is
 reported as such.
 
 `lastEvidenceAt` is the newest event of the linked Worker's bound Attempt or
 Turn (epoch milliseconds of `createdAt`/`startedAt`/`settledAt` and
-`createdAt`/`updatedAt`), or its grant creation while it is still queued. It is
-never the board's `updatedAt` or a status edit. The phase reuses the existing
+`createdAt`/`updatedAt`), or its grant creation when there is no execution
+association yet. Attempt/Turn identities must match the assignment; a missing,
+failed or mismatched Attempt is unknown, never the grant time in disguise, and
+is not reused for another row. It is never the board's `updatedAt` or a status edit. The phase reuses the existing
 Worker receipt phases (`queued`, `active`, `awaiting_review`, ...) for a linked
 row. An unlinked open row is `ready_to_dispatch` when its typed `next_action`
 can start now, `waiting` for a dependency/external-resource/owner-question
@@ -2621,19 +2623,55 @@ and links no Worker. `stalledTaskKeys` lists the in-progress
 `unverified` keys. They and every phase are read-time facts: no status, blocker
 or assignment is changed, and no row is deleted or restatused.
 
-The read is bounded: the board head is already in hand, task history is one
-read, and only open linked rows are hydrated through their assignments' point
-records (Attempt and Turn metadata; no transcript, no full history scan). The
-same owning `chat`-scoped principal that gates `workEvidence` gates those
-hydrated fields; without it a linked row keeps its board-derived link and reads
-`phase=unknown`, never a phase or time the caller may not see. A
-closed task keeps its `assignmentId` (and a `conversationId` when the existing
+The board head is already in hand and only open linked rows hydrate assignment,
+Attempt and Turn metadata, never full transcript bodies. Task history still pages
+all recorded task identities; it is not a point-only read. The same owning
+`chat`-scoped principal and exact grant tenant that gate `workEvidence` gate
+those hydrated fields; without them a linked row keeps its board-derived link and
+reads `phase=unknown`, never a phase or time the caller may not see. A closed
+task keeps its `assignmentId` (and a `conversationId` when the existing
 work-evidence subset already carries it) so a completed row stays
-reverse-lookupable without hydrating every finished row. When the committed
-head moves during the read, `progressEvidence` is omitted with `workEvidence`,
-never shown against a newer board. Regression:
-`tests/project_mod/test_coordinator_progress_evidence.py` and
-`tests/project_mod/test_coordinator_board_attribution.py`.
+reverse-lookupable without hydrating every finished row.
+
+Problem: one Worker may explicitly cover many tasks, but reading its identical
+assignment and execution once per task multiplied storage exchanges. Decision:
+within a single board read, reuse only successful evidence for that assignment;
+recheck its phase and last-evidence time before publishing a reused observation,
+and re-read its versioned owned/tenant-scoped document in the final batch. When
+`workEvidence` has already validated and selected that exact assignment document,
+progress hydration copies that request-local document instead of doing another
+point read; it still rechecks owner, tenant, project and binding and admits the
+same version to the final witness. History or blocker links without such a
+selected document continue through their own point read. A source witness must
+also name the same owner/project store before any document is adopted; the
+assignment's grant tenant remains an explicit per-row check. A changed or
+unavailable witness makes all dependent open rows unknown. Failed reads are not memoized, so another task can still
+recover within the same response. Nothing is reused across requests, owners,
+projects or binding epochs. Move the existing binding/head fence after both
+projections, so a head that changed during hydration invalidates both sets of
+evidence without an additional board fence round trip. A request-local witness
+keeps the versioned dispatch envelopes used by `workEvidence`, plus the version
+before any other assignment point read, and checks them together after progress
+hydration; older-request source checks also extend through that window. Latest,
+older and progress witnesses keep separate failure domains and share one final
+batched document exchange. Only authorized, actually used documents are admitted:
+a change in an unrelated candidate cannot invalidate the older subset. An
+unchanged value alone is insufficient: these dispatch evidence documents cannot
+be deleted and each update advances its version, so A→B→A is detected. A missing
+or conflicting version, revoked/changed row, changed dispatch head or failed
+witness makes its dependent evidence unknown and omits idle inference; it never
+confers access across owner, tenant, project or binding. A legacy row whose
+generation cannot be proved is not promoted to positive hydrated evidence. If
+the work and progress reads produce conflicting positive phases for the same
+assignment, both are unknown. An assignment absent from these partial pages, or
+present only with unknown phase, never proves an `active_dispatch` is idle. This
+is not a cross-entity atomic snapshot: Attempt, Turn, workspace and credential
+versions are not all covered, nor is a change after the final check. Alternatives
+rejected: per-task reads repeat equivalent work; a cross-request cache would need
+a durable invalidation witness for assignments, attempts, turns and workspaces.
+Regression: `tests/project_mod/test_coordinator_progress_evidence.py`,
+`tests/project_mod/test_coordinator_board_attribution.py`, and
+`tests/storage/test_coordinator_board_work_evidence.py`.
 
 ### One progress source (owner decision 2026-11-08)
 

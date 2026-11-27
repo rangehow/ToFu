@@ -1,0 +1,380 @@
+{
+  "description": "Synthetic scratch pytest summaries only; no runtime logs, content, identities, or credentials. Null exit means exact earlier tool receipt not retained, not a pass. Global gate collection errors and skips remain explicit. See coordinator_progress_rework.md for final command and isolation prelude.",
+  "last_merged_main_before_final_changes": "032325d74a543bb2047a75e6e37ab4153f4e51c8",
+  "final_source_sha256": {
+    "lib/conversations/coordinator_evidence_witness.py": "47ad6217628cdc5bd37811e39cf4e69617f17895ad50a996c8b706921662a61d",
+    "lib/conversations/coordinator_progress_evidence.py": "0e20c68215d159dccd8fefbd0af800f40b948f7fa73b634a89d9d4355732eeef",
+    "tests/project_mod/test_coordinator_evidence_witness.py": "0bddf11f341122ea447586e1571149500a10ed9a70f639b48ccd30f2a855d2c2",
+    "tests/storage/test_coordinator_progress_witness.py": "97fe3ae8fac7dcb372fbb21d6c975098582a29084f7160d9b75a6bb9995544dc",
+    "tests/storage/test_coordinator_board_work_evidence.py": "892f63e1a72f0d5eeb478969a8b352a7a4c4ace477783b483c2e399061f6d246",
+    "tests/storage/test_coordinator_progress_load_measurement.py": "02581afbd0802cd080da70312a6535860f5826690fcd34a70a21f2c1e5acf114",
+    "tests/perf_project_owner/isolation_guard/sitecustomize.py": "c52bc40f6ea3733c189b3edca264732c8a34953b7d0a87f0e6c71a2bf7db5096"
+  },
+  "runs": [
+    {
+      "run": "predecessor-chaos-reconnect",
+      "pytest_exit_code": 1,
+      "summary": "4 errors in 2.89s",
+      "failed_or_error_test_lines": [
+        "ERROR tests/chaos/test_chaos_faults.py::test_api_host_restart_mid_stream_resumes_the_client_stream",
+        "ERROR tests/chaos/test_client_transcript_continuation.py::test_settled_local_tool_result_reconnects_once_in_canonical_order[anthropic]",
+        "ERROR tests/chaos/test_client_transcript_continuation.py::test_settled_local_tool_result_reconnects_once_in_canonical_order[openai]",
+        "ERROR tests/chaos/test_client_transcript_continuation.py::test_settled_local_tool_result_reconnects_once_in_canonical_order[openai_responses]"
+      ],
+      "skip_reason_lines": [],
+      "note": "Prior checkpoint/tree and inherited environment, not this rework's isolated run. Setup failed because compiling synthetic faultfs.so returned 1; compiler stderr was not retained, so underlying cause is unknown. Source exists in current tree. This is not a crash/reconnect pass."
+    },
+    {
+      "run": "benchmark61-final-scope",
+      "pytest_exit_code": 0,
+      "summary": "2 passed in 184.47s (0:03:04)",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": "final source 32 shared/distinct four-arm 61-pair comparison"
+    },
+    {
+      "run": "benchmark61-fourarm",
+      "pytest_exit_code": 0,
+      "summary": "6 passed, 6 deselected in 288.72s (0:04:48)",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": "full 0/1/8/32, shared/distinct pre-scope-fence paired comparison"
+    },
+    {
+      "run": "benchmark61-profile",
+      "pytest_exit_code": 0,
+      "summary": "2 passed in 167.75s (0:02:47)",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "benchmark61-strict",
+      "pytest_exit_code": 0,
+      "summary": "4 passed in 216.15s (0:03:36)",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "benchmark61",
+      "pytest_exit_code": 0,
+      "summary": "4 passed in 194.10s (0:03:14)",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "dedup-green1",
+      "pytest_exit_code": 1,
+      "summary": "3 failed, 32 passed, 20 deselected in 53.51s",
+      "failed_or_error_test_lines": [
+        "FAILED tests/storage/test_coordinator_progress_witness.py::test_unknown_blocker_never_inherits_another_assignment_conversation[sqlite]",
+        "FAILED tests/storage/test_coordinator_board_work_evidence.py::test_shared_assignment_evidence_is_per_read_and_rechecks_its_generation[sqlite]",
+        "FAILED tests/storage/test_coordinator_board_work_evidence.py::test_shared_evidence_failure_is_not_reused_for_other_tasks[sqlite]"
+      ],
+      "skip_reason_lines": [],
+      "note": "three old point-read fault seams required semantic relocation after reuse; not a final pass"
+    },
+    {
+      "run": "dedup-green2",
+      "pytest_exit_code": 0,
+      "summary": "35 passed, 20 deselected in 60.76s (0:01:00)",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": "updated fault injections exercise real phase failure and durable revoke, preserving negative controls"
+    },
+    {
+      "run": "dedup-red",
+      "pytest_exit_code": 1,
+      "summary": "2 failed, 2 deselected in 21.63s",
+      "failed_or_error_test_lines": [
+        "FAILED tests/storage/test_coordinator_progress_witness.py::test_progress_reuses_validated_work_documents_with_final_fence[shared-sqlite]",
+        "FAILED tests/storage/test_coordinator_progress_witness.py::test_progress_reuses_validated_work_documents_with_final_fence[distinct-sqlite]"
+      ],
+      "skip_reason_lines": [],
+      "note": "initial test instrumentation targeted a patched factory, not the structural red"
+    },
+    {
+      "run": "dedup-red2",
+      "pytest_exit_code": 1,
+      "summary": "2 failed, 2 deselected in 10.91s",
+      "failed_or_error_test_lines": [
+        "FAILED tests/storage/test_coordinator_progress_witness.py::test_progress_reuses_validated_work_documents_with_final_fence[shared-sqlite]",
+        "FAILED tests/storage/test_coordinator_progress_witness.py::test_progress_reuses_validated_work_documents_with_final_fence[distinct-sqlite]"
+      ],
+      "skip_reason_lines": [],
+      "note": "corrected structural red: two extra point-read specifications fail"
+    },
+    {
+      "run": "final-owner-strict",
+      "pytest_exit_code": 0,
+      "summary": "289 passed in 173.21s (0:02:53)",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "final-owner2",
+      "pytest_exit_code": 0,
+      "summary": "448 passed, 3 skipped in 129.44s (0:02:09)",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "final-owner3",
+      "pytest_exit_code": 0,
+      "summary": "452 passed, 3 skipped in 134.08s (0:02:14)",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": "final source, owner/neighbor suite; three PostgreSQL cases skipped"
+    },
+    {
+      "run": "final-suite-first",
+      "pytest_exit_code": null,
+      "summary": "276 passed in 130.41s (0:02:10)",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "final-suite-strict",
+      "pytest_exit_code": 1,
+      "summary": "502 passed, 4 errors in 227.98s (0:03:47)",
+      "failed_or_error_test_lines": [
+        "ERROR tests/meta/test_hardware_never_limits_work.py - PermissionError: synthe...",
+        "ERROR tests/meta/test_hardware_never_limits_work.py - PermissionError: synthe...",
+        "ERROR tests/meta/test_hardware_never_limits_work.py - PermissionError: synthe...",
+        "ERROR tests/meta/test_hardware_never_limits_work.py - PermissionError: synthe..."
+      ],
+      "skip_reason_lines": [],
+      "note": "four global hardware test collection errors because guard denies git ls-files; not a pass"
+    },
+    {
+      "run": "focused-rework",
+      "pytest_exit_code": 1,
+      "summary": "2 failed, 51 passed, 15 deselected, 6 warnings in 164.39s (0:02:44)",
+      "failed_or_error_test_lines": [
+        "FAILED tests/storage/test_coordinator_progress_witness.py::test_unknown_blocker_never_inherits_another_assignment_conversation[sqlite]",
+        "FAILED tests/storage/test_coordinator_parallel_evidence_boundary.py::test_post_hydration_fences_reject_stale_additional_receipts[settlement-sqlite]"
+      ],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "green-first",
+      "pytest_exit_code": null,
+      "summary": "1 error in 0.20s",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "green-guard-diagnosis",
+      "pytest_exit_code": null,
+      "summary": "1 error in 0.21s",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "green-second",
+      "pytest_exit_code": 0,
+      "summary": "2 passed, 2 deselected in 10.27s",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "guard-worktree-diagnosis",
+      "pytest_exit_code": null,
+      "summary": "no tests collected, 1 error in 0.17s",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "idle-fixture-final",
+      "pytest_exit_code": 0,
+      "summary": "3 passed in 1.19s",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "idle-fixture-first",
+      "pytest_exit_code": 1,
+      "summary": "3 failed in 1.30s",
+      "failed_or_error_test_lines": [
+        "FAILED tests/project_mod/test_coordinator_progress.py::test_the_read_projection_flags_parked_pending_rows",
+        "FAILED tests/project_mod/test_coordinator_progress.py::test_the_read_projection_flags_a_pending_row_whose_dependency_settled",
+        "FAILED tests/project_mod/test_coordinator_progress.py::test_queued_worker_evidence_is_not_idle"
+      ],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "native-skip-final",
+      "pytest_exit_code": 0,
+      "summary": "13 skipped, 13 deselected in 1.67s",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [
+        "SKIPPED [1] tests/storage/test_coordinator_progress_witness.py:14: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [2] tests/storage/test_coordinator_progress_witness.py:42: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [1] tests/storage/test_coordinator_progress_witness.py:64: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [1] tests/storage/test_coordinator_progress_witness.py:82: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [1] tests/storage/test_coordinator_progress_witness.py:109: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [1] tests/storage/test_coordinator_progress_witness.py:143: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [1] tests/storage/test_coordinator_progress_witness.py:160: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [2] tests/storage/test_coordinator_progress_witness.py:196: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [1] tests/storage/test_coordinator_progress_witness.py:213: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [2] tests/storage/test_coordinator_progress_witness.py:234: Set TOFUDB_BIN to a source-matched native engine"
+      ],
+      "note": "native unavailable; skip is not success"
+    },
+    {
+      "run": "native-unavailable",
+      "pytest_exit_code": 0,
+      "summary": "11 skipped, 11 deselected in 1.65s",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [
+        "SKIPPED [1] tests/storage/test_coordinator_progress_witness.py:14: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [2] tests/storage/test_coordinator_progress_witness.py:42: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [1] tests/storage/test_coordinator_progress_witness.py:64: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [1] tests/storage/test_coordinator_progress_witness.py:82: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [1] tests/storage/test_coordinator_progress_witness.py:109: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [1] tests/storage/test_coordinator_progress_witness.py:134: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [1] tests/storage/test_coordinator_progress_witness.py:151: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [2] tests/storage/test_coordinator_progress_witness.py:187: Set TOFUDB_BIN to a source-matched native engine",
+        "SKIPPED [1] tests/storage/test_coordinator_progress_witness.py:204: Set TOFUDB_BIN to a source-matched native engine"
+      ],
+      "note": ""
+    },
+    {
+      "run": "neighbors-first",
+      "pytest_exit_code": null,
+      "summary": "1 error in 0.17s",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "neighbors-second",
+      "pytest_exit_code": null,
+      "summary": "1 error in 0.17s",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "neighbors-third",
+      "pytest_exit_code": 1,
+      "summary": "13 failed, 123 passed, 94 deselected, 1 error in 427.74s (0:07:07)",
+      "failed_or_error_test_lines": [
+        "FAILED tests/storage/test_coordinator_board_work_evidence.py::test_receipt_hydration_is_one_admission_ordered_storage_batch[1-sqlite]",
+        "FAILED tests/storage/test_coordinator_board_work_evidence.py::test_receipt_hydration_is_one_admission_ordered_storage_batch[65-sqlite]",
+        "FAILED tests/storage/test_coordinator_board_work_evidence.py::test_receipt_hydration_is_one_admission_ordered_storage_batch[193-sqlite]",
+        "FAILED tests/storage/test_coordinator_board_work_evidence.py::test_shared_assignment_evidence_is_per_read_and_rechecks_its_generation[sqlite]",
+        "FAILED tests/storage/test_coordinator_board_work_evidence.py::test_shared_evidence_rechecks_execution_transition_then_reads_new_state[completed-awaiting_review-sqlite]",
+        "FAILED tests/storage/test_coordinator_board_work_evidence.py::test_shared_evidence_rechecks_execution_transition_then_reads_new_state[cancelled-ended-sqlite]",
+        "FAILED tests/project_mod/test_coordinator_progress_evidence.py::test_running_delegation_projects_live_worker_time",
+        "FAILED tests/storage/test_coordinator_parallel_evidence_boundary.py::test_bounded_order_page_discovers_second_open_request_without_supplied_ids[sqlite]",
+        "FAILED tests/storage/test_coordinator_parallel_evidence_boundary.py::test_older_receipts_follow_exact_source_hold_and_current_board[revived_board-sqlite]",
+        "FAILED tests/storage/test_coordinator_parallel_evidence_boundary.py::test_post_hydration_fences_reject_stale_additional_receipts[settlement-sqlite]",
+        "FAILED tests/storage/test_coordinator_parallel_evidence_boundary.py::test_post_hydration_fences_reject_stale_additional_receipts[request-sqlite]",
+        "FAILED tests/storage/test_coordinator_parallel_evidence_boundary.py::test_post_hydration_fences_reject_stale_additional_receipts[assignment-sqlite]",
+        "FAILED tests/storage/test_coordinator_parallel_evidence_boundary.py::test_post_hydration_fences_reject_stale_additional_receipts[attempt-sqlite]",
+        "ERROR tests/storage/test_coordinator_board_work_evidence.py::test_board_http_respects_owner_tenant_and_chat_scope[sqlite]"
+      ],
+      "skip_reason_lines": [],
+      "note": "intermediate product/fixture and guard failures, before subsequent fixes"
+    },
+    {
+      "run": "postgres-skip",
+      "pytest_exit_code": 0,
+      "summary": "3 skipped, 6 deselected in 0.52s",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [
+        "SKIPPED [1] tests/storage/test_storage_query_many.py:78: Install PostgreSQL test binaries to exercise row locks",
+        "SKIPPED [1] tests/storage/test_storage_query_many.py:88: Install PostgreSQL test binaries to exercise row locks",
+        "SKIPPED [1] tests/storage/test_storage_query_many.py:100: Install PostgreSQL test binaries to exercise row locks"
+      ],
+      "note": "three separate PostgreSQL cases skipped because initdb/postgres are absent from isolated PATH"
+    },
+    {
+      "run": "red-first",
+      "pytest_exit_code": null,
+      "summary": null,
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": "early guard realpath strict TypeError, not the product red example"
+    },
+    {
+      "run": "red-second",
+      "pytest_exit_code": 1,
+      "summary": "2 failed in 9.58s",
+      "failed_or_error_test_lines": [
+        "FAILED tests/storage/test_coordinator_rework_red.py::test_failed_attempt_is_not_replaced_by_grant_time_or_shared[sqlite]",
+        "FAILED tests/storage/test_coordinator_rework_red.py::test_revocation_between_work_and_progress_is_not_returned_active[sqlite]"
+      ],
+      "skip_reason_lines": [],
+      "note": "pinned 28460: two intended regression failures"
+    },
+    {
+      "run": "scope-green",
+      "pytest_exit_code": 0,
+      "summary": "19 passed in 0.63s",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": "same witness owner/project, tenant and ABA unit suite after fence"
+    },
+    {
+      "run": "scope-red",
+      "pytest_exit_code": 1,
+      "summary": "2 failed, 2 passed, 15 deselected in 0.69s",
+      "failed_or_error_test_lines": [
+        "FAILED tests/project_mod/test_coordinator_evidence_witness.py::test_source_document_is_never_adopted_across_owner_or_project[8-/synthetic]",
+        "FAILED tests/project_mod/test_coordinator_evidence_witness.py::test_source_document_is_never_adopted_across_owner_or_project[7-/other-synthetic]"
+      ],
+      "skip_reason_lines": [],
+      "note": "two internally mixed source-owner/project witness negatives failed, no external reachability established"
+    },
+    {
+      "run": "security-focused",
+      "pytest_exit_code": 1,
+      "summary": "1 failed, 15 passed, 9 deselected, 9 warnings in 47.75s",
+      "failed_or_error_test_lines": [
+        "FAILED tests/storage/test_coordinator_progress_witness.py::test_unknown_blocker_never_inherits_another_assignment_conversation[sqlite]"
+      ],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "security-second",
+      "pytest_exit_code": 0,
+      "summary": "30 passed, 13 deselected, 240 warnings in 39.44s",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "strict-http",
+      "pytest_exit_code": 0,
+      "summary": "2 passed, 2 deselected in 16.16s",
+      "failed_or_error_test_lines": [],
+      "skip_reason_lines": [],
+      "note": ""
+    },
+    {
+      "run": "strict-smoke",
+      "pytest_exit_code": 1,
+      "summary": "11 passed, 12 deselected, 1 error in 48.43s",
+      "failed_or_error_test_lines": [
+        "ERROR tests/storage/test_coordinator_board_work_evidence.py::test_board_http_respects_owner_tenant_and_chat_scope[sqlite]"
+      ],
+      "skip_reason_lines": [],
+      "note": ""
+    }
+  ]
+}

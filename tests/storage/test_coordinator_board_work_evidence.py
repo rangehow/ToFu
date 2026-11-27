@@ -621,3 +621,20 @@ def test_blocked_board_read_does_not_block_another_read_or_return_stale_evidence
     assert old['workEvidence'] == unknown_evidence()
     assert 'progressEvidence' not in old and 'idleTaskKeys' not in old
     assert progress.read(principal=r.c.principal)['board']['tasks'][0]['progress'] == 'Newer synthetic evidence'
+
+
+def test_assignment_cannot_be_resolved_through_another_project_or_owner(evidence):
+    from lib.conversations.coordinator_progress_evidence import _linked_row
+    r, _, scope, _ = evidence
+    bind(r)
+    assignment = _delegate(r, 'other-project-fence')
+    original = r.c.repo
+    other_project = ProjectDispatchRepository(7, '/other-synthetic-project', client=original.client,
+        conversations=original.conversations, binding_repository=r.c.binding)
+    other_owner = ProjectDispatchRepository(8, '/project', client=original.client,
+        conversations=original.conversations, binding_repository=r.c.binding)
+    assert _linked_row(original, 7, '/project', scope, assignment['id'], r.c.principal.tenant_id) is not None
+    assert _linked_row(other_project, 7, '/other-synthetic-project', scope,
+                       assignment['id'], r.c.principal.tenant_id) is None
+    assert _linked_row(other_owner, 8, '/project', scope,
+                       assignment['id'], r.c.principal.tenant_id) is None

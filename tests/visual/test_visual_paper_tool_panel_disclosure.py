@@ -59,7 +59,7 @@ _SETUP = r"""({mode, reportSource, count}) => {
     icon:()=>'<svg width="16" height="16" aria-hidden="true"></svg>',
     markdown:value=>'<p>'+escapeHtml(value)+'</p>', cleanTranslation:value=>value,
     renderLine:r=>'<div class="ptool-line"><details open><summary>Evidence '+r.roundNum+'</summary>'
-      +'<button type="button" class="fixture-action">Open synthetic evidence</button></details></div>',
+      +'<button type="button" class="fixture-action" aria-label="Open synthetic evidence '+r.roundNum+'">Open synthetic evidence</button></details></div>',
     renderSwarm:()=>null, renderProgram:()=>'', debugEnabled:()=>false,
     taskIdForRound:()=>'', debugLog:()=>{}};
   const ui = createToolGroupPresentation(ports);
@@ -274,6 +274,13 @@ def test_full_paper_projection_is_reachable_after_disclosure(browser, owners, ap
         assert head.get_attribute('aria-expanded') == 'false'
         assert not panel.locator('.ptool-panel-body').is_visible()
         assert panel.get_by_role('button', name='Open synthetic evidence').count() == 0
+        ax = context.new_cdp_session(page)
+        def ax_buttons():
+            nodes = ax.send('Accessibility.getFullAXTree')['nodes']
+            return {node.get('name', {}).get('value') for node in nodes
+                    if not node.get('ignored') and node.get('role', {}).get('value') == 'button'}
+        assert 'Open synthetic evidence 1' not in ax_buttons()
+        assert 'Open synthetic evidence 101' not in ax_buttons()
         for number in (1, 101):
             panel.locator(f'[data-prn="{number}"] .fixture-action').evaluate('(node)=>node.focus()')
             assert not page.evaluate("document.activeElement.classList.contains('fixture-action')")
@@ -281,16 +288,20 @@ def test_full_paper_projection_is_reachable_after_disclosure(browser, owners, ap
         head.press('Enter')
         assert head.get_attribute('aria-expanded') == 'true'
         for number in (1, 101):
-            action = panel.locator(f'[data-prn="{number}"]').get_by_role('button', name='Open synthetic evidence')
+            label = f'Open synthetic evidence {number}'
+            action = panel.locator(f'[data-prn="{number}"]').get_by_role('button', name=label, exact=True)
             action.scroll_into_view_if_needed()
             assert action.is_visible()
             action.focus()
             assert action.evaluate('(node)=>document.activeElement===node')
+            assert label in ax_buttons()
         head.focus()
         head.press('Space')
         assert head.get_attribute('aria-expanded') == 'false'
         assert not panel.locator('.ptool-panel-body').is_visible()
         assert panel.get_by_role('button', name='Open synthetic evidence').count() == 0
+        assert 'Open synthetic evidence 1' not in ax_buttons()
+        assert 'Open synthetic evidence 101' not in ax_buttons()
         assert not errors, errors
         assert not requests, requests
     finally:

@@ -6327,7 +6327,7 @@ def test_native_attempt_event_import_preserves_exact_bytes_gaps_and_resume(tmp_p
         event = json.loads(extra['payload_json']); event['seq'] = 1000
         extra['payload_json'] = json.dumps(event)
         importer._command(session, 'migration.attempt.event.restore', importer._attempt_event_document(extra))
-        with pytest.raises(MigrationImportError, match='source does not'):
+        with pytest.raises(MigrationImportError, match='catalogs differ|source does not'):
             import_sqlite_authority(source, session, checkpoint, authority)
 
 
@@ -7898,3 +7898,43 @@ def test_native_orchestration_import_rebuilds_and_closes_pending_election(tmp_pa
         assert value['status'] == 'error' and value['finished_at'] == 200
         with pytest.raises(StorageV2Error):
             request(session, 'migration.orchestration.run.restore', snapshot)
+
+
+def test_storage_event_catalog_count_rejects_extra_rows_without_point_reads(tmp_path):
+    """Batch verification plus count equality still proves catalog equality."""
+    source = tmp_path / 'source.db'
+    _seed_source(source)
+    connection = sqlite3.connect(source)
+    connection.execute(
+        'CREATE TABLE storage_events ('
+        'task_id TEXT NOT NULL, sequence INTEGER NOT NULL, event_json BLOB NOT NULL,'
+        'created_at_ms INTEGER NOT NULL, stream_kind TEXT, event_type TEXT, event_kind TEXT,'
+        'owner_user_id INTEGER, project_key TEXT, project_sequence INTEGER,'
+        'PRIMARY KEY (task_id, sequence))')
+    for index in range(4):
+        connection.execute(
+            'INSERT INTO storage_events VALUES (?,?,?,?,?,?,?,?,?,?)',
+            (f'task-{index % 2}', index, sqlite3.Binary(json.dumps({'seq': index}).encode()),
+             1000 + index, 'task', 'log', '', 1, '', 0))
+    connection.commit()
+    connection.close()
+    session = FakeSession()
+    checkpoint = tmp_path / 'progress.json'
+    authority = str(uuid4())
+    import_sqlite_authority(source, session, checkpoint, authority, batch_rows=2)
+    assert len(session.storage_events) == 4
+
+    extra = dict(session.storage_events[('task-0', 0)])
+    extra.update({'task_id': 'ghost', 'sequence': 9})
+    session.storage_events[('ghost', 9)] = extra
+    with pytest.raises(MigrationImportError, match='catalogs differ'):
+        import_sqlite_authority(source, session, checkpoint, authority, batch_rows=2)
+
+    # A missing source row cannot be hidden by an equal-count extra target row.
+    del session.storage_events[('ghost', 9)]
+    del session.storage_events[('task-0', 0)]
+    missing = dict(extra)
+    missing.update({'task_id': 'ghost', 'sequence': 8})
+    session.storage_events[('ghost', 8)] = missing
+    with pytest.raises(MigrationImportError, match='snapshots differ|catalogs differ'):
+        import_sqlite_authority(source, session, checkpoint, authority, batch_rows=2)

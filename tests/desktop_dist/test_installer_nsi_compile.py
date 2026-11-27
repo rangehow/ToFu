@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -64,25 +65,22 @@ def makensis():
 
 
 def test_rendered_template_compiles(makensis, tmp_path):
-    target = 'full'
-    tgt = wb._TARGETS[target]
-    # Stub payload: the File /r glob and the exe-existence checks only
-    # need the shape, not the 87-309 MB real thing.
-    payload = _stub_payload(tmp_path, tgt)
-    art_dir = tmp_path / 'art'
-    installer_art.render(str(art_dir),
-                         wb._NSI_TARGETS[target]['app_name'], '0.16.0')
-    out_exe = tmp_path / 'setup.exe'
-    nsi = wb._render_nsi('0.16.0', str(payload), str(out_exe), target,
-                         art_dir=str(art_dir))
-    script = tmp_path / 'installer.nsi'
-    script.write_text(nsi, encoding='utf-8')
-    proc = subprocess.run([makensis, '-V2', str(script)],
-                          capture_output=True, text=True, timeout=600)
-    assert proc.returncode == 0, (
-        f'{target} rendering failed to compile:\n'
-        f'{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}')
-    assert out_exe.is_file() and out_exe.stat().st_size > 0
+    # Exercise the local entry point with real art and compiler, but a stub
+    # payload. Spaces must survive both argv and the rendered NSIS script.
+    payload = _stub_payload(tmp_path / 'frozen app', wb._TARGETS['full'])
+    output = tmp_path / 'local installers'
+    proc = subprocess.run(
+        [sys.executable, '-m', 'lib.desktop_dist.winbuilder',
+         '--payload-dir', str(payload), '--output-dir', str(output)],
+        cwd=_ROOT, env=dict(os.environ, TOFU_MAKENSIS=makensis),
+        capture_output=True, text=True, timeout=600)
+    assert proc.returncode == 0, proc.stderr
+    version = (_ROOT / 'VERSION').read_text().strip()
+    out_exe = output / f'Tofu-Setup-{version}-win64.exe'
+    assert list(output.iterdir()) == [out_exe]
+    with out_exe.open('rb') as f:
+        assert f.read(2) == b'MZ'
+    assert str(out_exe) == proc.stdout.strip()
 
 
 

@@ -101,6 +101,36 @@ Provider-crawled bodies pass through the same candidate owner: snippets-only
 requests remove them, full requests clip them to the page allowance, and valid
 duplicates can enrich a representative without starting another fetch.
 
+**Problem:** cross-engine duplicates previously replaced title and snippet
+independently when another provider supplied longer text. A generic listing for
+the same URL could erase a more useful short listing, and two partial listings
+could be spliced into a subject match neither provider actually supplied.
+
+**Decision:** compare the existing relevance classifier's SERP-only evidence
+classes for each complete received title/snippet pair. Replace the pair, source
+and source rank together only when the incoming class is stronger; retain the
+first observation on a tie. A fetched/provider body cannot decide which SERP
+was received. The same URL's source votes, independent page body and published
+row identity still merge through the existing candidate owner. The raw engine
+breakdown snapshots each received URL/title/source, so replacing the mutable
+representative cannot rewrite a previous engine's history. A lexical class
+is not a judgment of truth or a semantic translation: equal-class translations
+remain uncertain and the tie does not prove which is better. A higher lexical
+class can still favor wording that repeats the query over a more informative
+paraphrase; this rule does not solve semantic ranking.
+
+**Alternatives rejected:** choosing longer fields loses evidence; combining
+fields creates an unobserved listing; retaining all duplicate URLs as independent
+results double-counts source evidence. This adds no fetch, engine, authority,
+network policy, parameter or cutoff. `tests/test_cross_engine_listing_merge.py`
+replays labeled synthetic listings in five English/technical, Chinese, Japanese
+and Spanish cases, each in both arrival orders. On those adversarial inputs,
+fact-at-rank-1 was 0/10 before and 10/10 after; mean reciprocal rank was
+0.000 and 1.000; exact title/snippet/source fidelity was 0/10 and 10/10.
+A competing discussion result is included, and a mere URL in the candidate
+pool is not counted. These are controlled regression measurements, not live
+availability, source truth, or a general search-quality estimate.
+
 ## Waiting only for useful work
 
 Problem: an engine wave waited for its slowest engine. On a host whose only

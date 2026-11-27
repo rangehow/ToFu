@@ -34,6 +34,7 @@ def source(monkeypatch):
         response.request, response.url, response.status_code = request, request.url, 200
         response.headers.update({'Content-Type': 'text/plain', 'Cache-Control': 'public'})
         response._content = seed_body[request.url].encode()
+        response.headers['Content-Length'] = str(len(response._content))
         response._content_consumed = True
         return response
 

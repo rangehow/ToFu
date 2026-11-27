@@ -307,7 +307,21 @@ proof names the original and rewritten URLs, every contributing request
 identity over every current `SearchConfig` field (callable ports contribute
 their object identity). It must be explicitly public and either complete, or
 an HTML-head range whose 206 response has a coherent zero-based interval and
-length matching the request and the actually received bytes. Credentialed
+length matching the request and the actually received representation bytes.
+For the final document and every contributing alternate, cache certification
+requires natural body exhaustion and a coherent `Content-Length`. Requests'
+`iter_content` yields content-decoded bytes, so an unencoded body is checked
+against that count, while a supported gzip/deflate body must also have an
+observed urllib3 wire-representation count matching the header and a finished
+decoder. The adapter snapshot must also establish an unconsumed stream at byte
+zero; a final count alone cannot prove that the extractor received the prefix.
+Unknown decoders, starting offsets or compression state cannot certify completeness.
+Close-delimited and chunked responses also miss: the present transport does
+not expose proof of the final chunk-trailer terminator, even when a normal
+chunked body was fully received. These are cache-only refusals; the existing
+fetch result, errors, byte budgets and pre-send security guards do not change.
+This conservative choice lowers cache hits for those public responses until a
+transport-owned completeness proof exists. Credentialed
 request headers, cookies, `Set-Cookie`, `Vary`, and private/no-store/no-cache
 directives cannot enter the shared cache. Private browser, authenticated and
 reader content is not admitted into this cross-owner shared cache. Any nonempty
@@ -336,7 +350,8 @@ call policy and the deployment policy currently visible in this process.
 As with pooled browser policy above, a settings update in a different process
 is not visible until this process reloads; in-flight sends cannot be undone.
 Verification includes real guarded fake transports in
-`packages/tofu-search/tests/test_fetch_cache_provenance.py` and synthetic
+`packages/tofu-search/tests/test_fetch_cache_provenance.py`,
+`packages/tofu-search/tests/test_fetch_cache_transport_integrity.py` and synthetic
 owner/device/credential cases at the MCP and search entrypoints in
 `tests/search/test_fetch_owner_scope*.py`.
 

@@ -142,6 +142,7 @@ def test_cached_pdf_respects_each_read_budget_and_response_type(monkeypatch, suf
         response.request, response.url, response.status_code = request, request.url, 200
         response.headers.update({'Content-Type': 'application/pdf', 'Cache-Control': 'public'})
         response._content = b'%PDF-synthetic fixture'
+        response.headers['Content-Length'] = str(len(response._content))
         response._content_consumed = True
         return response
 

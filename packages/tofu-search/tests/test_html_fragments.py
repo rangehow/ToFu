@@ -136,6 +136,7 @@ def test_public_fetch_accepts_short_scope_without_browser_and_keeps_cache_identi
         response.request, response.url, response.status_code = request, request.url, 200
         response.headers.update({'Content-Type': 'text/html', 'Cache-Control': 'public'})
         response._content = html.encode()
+        response.headers['Content-Length'] = str(len(response._content))
         response._content_consumed = True
         return response
 

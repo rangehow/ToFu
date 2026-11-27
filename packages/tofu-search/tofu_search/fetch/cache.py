@@ -23,6 +23,7 @@ from weakref import WeakKeyDictionary
 from urllib.parse import urldefrag, urljoin, urlsplit
 
 import requests
+from urllib3.response import HTTPResponse
 
 from tofu_search.config import get_config
 from tofu_search.generated_url_blocklist import blocked_url
@@ -127,7 +128,7 @@ def _directives(response):
         response.headers.get('Cache-Control', '')).items()}
 
 
-def _valid_head_range(response, request, observed_bytes):
+def _valid_head_range(response, request, wire_bytes):
     """Accept only an explicit, coherent zero-based head byte range."""
     requested = re.fullmatch(r'bytes=0-(\d+)', request.headers.get('Range', ''), re.I)
     returned = re.fullmatch(r'bytes 0-(\d+)/(\d+)',
@@ -137,7 +138,59 @@ def _valid_head_range(response, request, observed_bytes):
         return False
     last, total = int(returned.group(1)), int(returned.group(2))
     return (last <= int(requested.group(1)) and total > last
-            and int(length) == last + 1 and observed_bytes == int(length))
+            and int(length) == last + 1 and wire_bytes == int(length))
+
+
+def _complete_body(response, observed_bytes, *, raw_position, consumed_at_send):
+    """Return (proven complete, encoded byte count) for the consumed response.
+
+    Requests yields decoded bytes. Content-Length and Content-Range instead
+    count the encoded representation, so a compressed response also needs a
+    known urllib3 decoder at EOF. Opaque decoders and close-delimited bodies
+    are readable but do not certify a reusable entry.
+    """
+    if response._content_consumed is not True:
+        return False, None
+    length = response.headers.get('Content-Length')
+    if length is not None:
+        if not isinstance(length, str) or not re.fullmatch(r'[0-9]+', length):
+            return False, None
+        length = int(length)
+    transfer = response.headers.get('Transfer-Encoding', '').strip().lower()
+    # urllib3 permits EOF before the final trailer terminator and does not
+    # expose which ending occurred. Its chunk counter also excludes framing.
+    # Close-delimited and chunked bodies therefore remain readable but cannot
+    # currently certify complete cache entries, even when they look normal.
+    if transfer or length is None:
+        return False, None
+    raw = response.raw
+    if observed_bytes is None and isinstance(response._content, bytes):
+        observed_bytes = len(response._content)
+    if type(observed_bytes) is not int or observed_bytes < 0:
+        return False, None
+    encoding = response.headers.get('Content-Encoding', '').strip().lower()
+    if encoding in ('', 'identity'):
+        return observed_bytes == length, observed_bytes
+    if (encoding not in ('gzip', 'deflate') or type(raw) is not HTTPResponse
+            or type(raw_position) is not int or raw_position != 0
+            or consumed_at_send is not False):
+        return False, None
+    if (raw.headers.get('Content-Encoding', '').strip().lower() != encoding
+            or raw.headers.get('Content-Length') != response.headers.get('Content-Length')):
+        return False, None
+    # These decoder details are deliberately optional cache evidence. If a
+    # supported urllib3 release changes them, certify() catches the failure and
+    # skips reuse without breaking package import or the live fetch result.
+    from urllib3.response import DeflateDecoder, GzipDecoder
+    decoder = raw._decoder
+    expected_type = GzipDecoder if encoding == 'gzip' else DeflateDecoder
+    if (type(decoder) is not expected_type or not decoder._obj.eof
+            or decoder._obj.unused_data or decoder.has_unconsumed_tail):
+        return False, None
+    # tell() counts encoded representation bytes for non-chunked reads.
+    # Never compare decoded bytes with an encoded Content-Length.
+    wire_bytes = raw.tell()
+    return type(wire_bytes) is int and wire_bytes == length, wire_bytes
 
 
 def _freshness(response, received_at):
@@ -216,6 +269,9 @@ class _Send:
     response_url: str
     response_status: int
     response_headers: tuple
+    raw: object
+    raw_position: int | None
+    consumed_at_send: bool
     method: str
     body: object
     received_at: float
@@ -235,8 +291,14 @@ class FetchCacheCapture:
 
     def _finish(self, request, response, url, headers, method, body):
         if self._open and isinstance(response, requests.Response):
+            raw = response.raw
+            try:
+                position = raw.tell() if type(raw) is HTTPResponse else None
+            except Exception:
+                position = None
             self._sends.append(_Send(request, response, url, headers, response.url,
                                      response.status_code, tuple(sorted(response.headers.items())),
+                                     raw, position, response._content_consumed,
                                      method, body, time.time()))
 
     def certify(self, response, *, start_url=None, kind=None, observed_bytes=None):
@@ -288,6 +350,14 @@ class FetchCacheCapture:
                 return None
         if _wire_url(start_url) != _wire_url(records[0].url):
             return None
+        # Only the final representation contributes content. Redirect bodies
+        # are not extracted, but every hop remains checked for source/policy.
+        last = records[-1]
+        complete, wire_bytes = _complete_body(
+            response, observed_bytes, raw_position=last.raw_position,
+            consumed_at_send=last.consumed_at_send)
+        if not complete or last.raw is not response.raw:
+            return None
         urls = []
         expiries = []
         for index, (item, record) in enumerate(zip(chain, records)):
@@ -318,7 +388,7 @@ class FetchCacheCapture:
             # head, never a complete page or a different byte interval.
             head_range = (kind == 'head' and index == len(chain) - 1
                           and item.status_code == 206
-                          and _valid_head_range(item, record.request, observed_bytes))
+                          and _valid_head_range(item, record.request, wire_bytes))
             if 'Content-Range' in item.headers and not head_range:
                 return None
             urls.append(record.url)

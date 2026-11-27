@@ -123,7 +123,7 @@ def _read_declared_alternate(alternate_url, timeout, transport):
         return None
     if current_blocked_url(getattr(resp, 'url', None) or alternate_url):
         return None
-    return text, resp
+    return text, resp, len(raw)
 
 
 def _prepare_fetch_source(url, cfg):
@@ -167,8 +167,9 @@ def _try_declared_alternate(html, *, url, response, timeout, transport, capture,
     alternate = _read_declared_alternate(alternate_url, timeout, transport)
     if not alternate:
         return None
-    text, alternate_response = alternate
-    alternate_proof = capture.certify(alternate_response, start_url=alternate_url)
+    text, alternate_response, alternate_bytes = alternate
+    alternate_proof = capture.certify(alternate_response, start_url=alternate_url,
+                                      observed_bytes=alternate_bytes)
     combined_proof = capture.combine(document_proof, alternate_proof)
     logger.info('[Fetch] Declared alternate OK — %s (%d chars)', url[:80], len(text))
     if diag is not None:
@@ -710,7 +711,7 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg, c
 
     # ── Connection succeeded → clear the domain's failure count ──
     _circuit.record_success(url)
-    document_proof = capture.certify(resp)
+    document_proof = capture.certify(resp, observed_bytes=len(raw))
 
     _cache_page = partial(_cache_public_result, capture=capture, max_chars=max_chars,
                           proof=document_proof, diagnostics=diag)
@@ -769,7 +770,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg, c
             html_for_spa_check = html
             head = html[:20480]
             _html_head_cache.put(url, head,
-                                 provenance=capture.bind_result(capture.certify(resp, kind='head'), head))
+                                 provenance=capture.bind_result(
+                                     capture.certify(resp, kind='head', observed_bytes=len(raw)), head))
             result = _extract_html_text(html, extraction_limit, url=url, scope=html_scope)
     except PDFExtractionError as e:
         logger.info('[Fetch] PDF extraction unavailable — %s: %s', url[:80], e)

@@ -54,6 +54,7 @@ def source(monkeypatch):
         response.headers.update(headers)
         response.headers.setdefault('Cache-Control', 'public')
         response._content = body
+        response.headers.setdefault('Content-Length', str(len(body)))
         response._content_consumed = True
         return response
 
@@ -611,6 +612,7 @@ def test_omitted_redirect_cannot_be_hidden_by_mutating_response_history(source):
             response.status_code = 200
             response._content = b'public result'
             response.headers['Content-Type'] = 'text/plain'
+        response.headers['Content-Length'] = str(len(response._content))
         response._content_consumed = True
         return response
     config = replace(config, requests_transport=transport)
@@ -732,6 +734,7 @@ def test_public_query_page_remains_readable_but_never_shared(source):
         response.request, response.url, response.status_code = request, request.url, 200
         response.headers.update({'Content-Type': 'application/json', 'Cache-Control': 'public'})
         response._content = b'{"content":"ordinary public paginated source remains accessible"}'
+        response.headers['Content-Length'] = str(len(response._content))
         response._content_consumed = True
         return response
     config = replace(config, requests_transport=transport)
@@ -752,6 +755,7 @@ def test_signed_query_revocation_is_not_masked_by_public_cache(source):
         response.status_code = 200 if state['permitted'] else 403
         response.headers.update({'Content-Type': 'application/json', 'Cache-Control': 'public'})
         response._content = b'{"private":"synthetic owner A document"}' if state['permitted'] else b'forbidden'
+        response.headers['Content-Length'] = str(len(response._content))
         response._content_consumed = True
         return response
     config = replace(config, requests_transport=transport)
@@ -773,6 +777,7 @@ def test_query_url_cannot_replay_another_owner_even_if_declared_public(source):
         response.request, response.url, response.status_code = request, request.url, 200
         response.headers.update({'Content-Type': 'application/json', 'Cache-Control': 'public'})
         response._content = ('{"private":"synthetic owner ' + state['owner'] + ' document"}').encode()
+        response.headers['Content-Length'] = str(len(response._content))
         response._content_consumed = True
         return response
     config = replace(config, requests_transport=transport)
@@ -802,6 +807,7 @@ def test_query_in_intermediate_redirect_prevents_preview_reuse(source):
             response.status_code = 200
             response.headers['Content-Type'] = 'application/json'
             response._content = b'{"content":"ordinary final source behind a capability"}'
+        response.headers['Content-Length'] = str(len(response._content))
         response._content_consumed = True
         return response
     config = replace(config, requests_transport=transport)

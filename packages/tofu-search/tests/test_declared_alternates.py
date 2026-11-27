@@ -66,6 +66,7 @@ def site(monkeypatch):
             response.headers.update(original.headers)
             response._content = raw
         response.headers['Cache-Control'] = 'public'
+        response.headers['Content-Length'] = str(len(response._content))
         response._content_consumed = True
         return response
 

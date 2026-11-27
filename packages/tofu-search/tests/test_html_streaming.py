@@ -171,6 +171,7 @@ def test_public_fetch_recovers_received_completion_without_browser_or_extra_requ
         response.request, response.url, response.status_code = request, request.url, 200
         response.headers.update({'Content-Type': 'text/html', 'Cache-Control': 'public'})
         response._content = document().encode()
+        response.headers['Content-Length'] = str(len(response._content))
         response._content_consumed = True
         return response
 

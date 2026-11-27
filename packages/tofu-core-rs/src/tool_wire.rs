@@ -1066,13 +1066,13 @@ mod tests {
             ),
             (
                 execute_schema(false),
-                943,
-                "89bc8739de2d28baf431c6a879812f02efd0494979022e4973ee9044437d17c0",
+                1078,
+                "ff7c9b15dffb88080b9683aba54669413a91256f040f45a7b2bf8a4f8fc21c2a",
             ),
             (
                 execute_schema(true),
-                2004,
-                "e149ae0a828b34707062d55569f20cdf676a32b7000eaec0ec2d3ab2033184a5",
+                2139,
+                "c5427ce341006c0c712f8575aafde3944f3f1040eaceb640ae58da2e3dc0f6c0",
             ),
         ] {
             let bytes = compact(&schema);
@@ -1080,10 +1080,12 @@ mod tests {
             assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest);
         }
         let batch_description = concat!(
-            "Execute one JSON batch using calls and optional execution, or pass the ",
-            "same batch as raw JSON in input. Use exact names and arguments; ",
-            "search_tools discovers schemas. Permissions and approvals still apply. ",
-            "Do not combine calls with input; do not repeat completed effects."
+            "Prefer a direct tool for a single action. Execute a JSON calls batch ",
+            "with execution=parallel for independent work, or pass the batch as raw ",
+            "JSON in input. Sequential calls do not substitute prior results: inspect ",
+            "a prerequisite before calling a dependent tool. Use exact names and ",
+            "arguments; search_tools discovers schemas. Permissions and approvals ",
+            "still apply. Do not combine calls with input or repeat completed effects."
         );
         let program_description = concat!(
             "Same permissions/approvals. No imports/timers/files/processes/network; ",
@@ -1135,7 +1137,7 @@ mod tests {
                                     "additionalProperties": false,
                                 },
                             },
-                            "execution": {"type": "string", "enum": ["auto", "sequential", "parallel"], "default": "auto"},
+                            "execution": {"type": "string", "enum": ["auto", "sequential", "parallel"]},
                             "input": {"type": "string", "minLength": 1, "description": input_description},
                         },
                         "additionalProperties": false,

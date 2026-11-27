@@ -47,6 +47,12 @@ logger = get_logger(__name__)
 _DECISION_READS = ContextVar('project_dispatch_decision_reads', default=None)
 
 
+def _library_reader(function, module, name):
+    """Whether ``function`` is the library's own reader, not an injected port."""
+    return (getattr(function, '__module__', None) == module
+            and getattr(function, '__name__', None) == name)
+
+
 @contextmanager
 def one_decision():
     if _DECISION_READS.get() is not None:
@@ -475,9 +481,15 @@ class ProjectDispatchRepository:
         if conversations is None:
             from lib.conversations.repository import ConversationRepository
             conversations = ConversationRepository(client)
+        default_turn_get = turn_get is None
         if turn_get is None:
             from lib.turn_lifecycle import get_turn
             turn_get = get_turn
+        if attempt_get is None:
+            from lib.turn_lifecycle import get_attempt
+            default_attempt_get = _library_reader(get_attempt, 'lib.turn_lifecycle', 'get_attempt')
+        else:
+            default_attempt_get = False
         if binding_repository is None:
             from lib.conversations.project_coordination import ProjectCoordinationRepository
             binding_repository = ProjectCoordinationRepository(
@@ -485,11 +497,18 @@ class ProjectDispatchRepository:
         self.client = client
         self.conversations = conversations
         self.turn_get = turn_get
+        # Batch reads use lib.turn_lifecycle's own readers only. A test or caller
+        # that injected one getter keeps its row-by-row semantics.
+        self.batched_turn_reads = (default_turn_get and _library_reader(
+            turn_get, 'lib.turn_lifecycle', 'get_turn'))
+        self.batched_attempt_reads = default_attempt_get
 
         self.attempt_get = attempt_get
         self.model_lease_open = None
 
         self.workspace_get = workspace_get
+        self.batched_workspace_reads = (workspace_get is None and _library_reader(
+            type(self).get_workspace, 'lib.project_dispatch.repository', 'get_workspace'))
         self.turn_lister = turn_lister
         self.dependency_graph_limit = LIMITS['assignmentsPerProject']
         self.binding_repository = binding_repository

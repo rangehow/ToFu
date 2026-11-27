@@ -83,13 +83,19 @@ def read_evidence(owner, project, scope, head, *, client, bindings, principal, w
                 and row['request'].get('delegation', {}).get('policy', {}).get('requestBudgetId') == request['id']
                 and row['request'].get('profile', {}).get('mode') != 'coordinator']
         service = ProjectDispatchService(repository)
+        try:
+            evidence = service.settlement_evidence(rows)
+        except Exception:
+            logger.debug('Task-board request evidence batch unavailable', exc_info=True)
+            evidence = None
         for row in rows:
             task_keys = list(dict.fromkeys(key for key in row['request'].get('boardTaskKeys', ()) if key in keys))
             if not task_keys:
                 continue
             phase = 'unknown'
             try:
-                phase = _phase(service._view(row, settlement_only=True, diagnostic_receipts=True))
+                phase = _phase(service._view(row, settlement_only=True, diagnostic_receipts=True,
+                                             evidence=evidence))
             except Exception:
                 logger.debug('Task-board Worker receipt unavailable', exc_info=True)
             result['rows'].append({'assignmentId': row['id'], 'conversationId': row['request']['recipientId'],

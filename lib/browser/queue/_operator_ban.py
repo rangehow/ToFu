@@ -57,6 +57,8 @@ def _effective_operator_bans():
 
 def browser_command_policy_refusal(command_type):
     """Return an explicit unavailable reason, never a guessed HTTP status."""
+    if not isinstance(command_type, str):
+        return _REFUSAL
     if command_type in _PASSIVE_COMMANDS:
         return None
     try:

@@ -9,6 +9,60 @@ not select another summary algorithm.
 
 This domain compiles owner-authorized v2 routes, emits canonical requests, and normalizes upstream results. Entity/selection rules live in [`../MODEL_REGISTRATION.md`](../MODEL_REGISTRATION.md); `lib.llm` and `lib.llm_dispatch` are lazy execution facades, not configuration authorities. Provider terminal tool-text classification lives in `lib/llm/terminal_tool_text.py`; the standalone harness reuses it, while task recovery owns retries and never imports the CLI runtime or executes text packets. Historical reasoning continuity: body cleanup retains the settled-Turn label. Messages signatures and redacted thinking are source-private reasoning on Responses, not portable task state: checked conversion reports their omission even for a failed/live retained Turn, without rewriting status or stored history. Native Messages replay remains byte-exact. Chat gateways retain their exact signed-extension contract; ambiguous or collapsed signed sequences still refuse. Native server tools, opaque compaction and unknown execution blocks remain mandatory. `test_protocol_conversion_checked.py`, `test_failed_turn_responses_portability.py` and `test_completed_turn_reasoning.py` verify the builder/adapter boundary and caller immutability.
 
+## Responses freeform `execute`
+
+**Problem.** The canonical unified `execute` tool accepts an object containing
+`input` (raw text), or a structured `calls` batch. A Responses-compatible URL,
+OpenAI branding or a model name alone cannot prove that a particular deployed
+model/gateway supports OpenAI's custom-tool dialect; exposing an unsupported
+wire form can break the whole tool round.
+
+**Decision.** The final canonical function declaration may carry the internal
+`function["x-tofu-freeform"] = true` hint only for `execute`. Responses emits
+OpenAI's `{"type":"custom","name":"execute",...}` declaration only when
+that hint is present *and* the selected route explicitly declares
+`inference_profile.features.responses_custom_tool = "supported"` on its
+**Deployment**. Creator/model, Offering and Connection claims alone do not
+inherit this capability into a Deployment. `unknown`, `unsupported`, absence,
+legacy/no profile, other protocols, and subscription dialects all deny it.
+The marker is never provider JSON. No built-in Deployment is currently asserted
+supported: an owner must first verify the exact model and serving route before
+recording that route fact. The official
+[custom-tool guide](https://developers.openai.com/api/docs/guides/function-calling)
+defines the declaration and free-text `custom_tool_call` input. The official
+SDK's generated [delta](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_custom_tool_call_input_delta_event.py)
+and [done](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_custom_tool_call_input_done_event.py)
+event models define streaming fields.
+
+HTTP/SSE and WebSocket share the same translation: custom text becomes canonical
+`{"input": <exact string>}` arguments. A private, projection-bound occurrence
+witness records which canonical calls originated as custom calls, not a copy of
+executable input. Replay validates that witness, preserves interleaved normal
+function calls and native item order, pairs custom calls with
+`custom_tool_call_output`, and falls back to portable function calls and outputs
+on a destination that does not advertise the hint/capability. Name aliases and
+call ID repair remain request-local. An unsolicited custom call, conflicting
+stream snapshots, changed canonical arguments, or a missing terminal custom item
+fails closed. Nonstream tuple consumers receive the witness in
+`usage['_responses_items']` alongside `usage['_tool_calls']`; they must carry
+both into the next assistant message to replay the original dialect.
+
+The native Rust loop currently implements function calls only. Its tool
+projection explicitly narrows `responses_custom_tool` and removes the hint,
+without changing the selected route's public facts or other wire capabilities.
+Native Responses replay of a custom-witnessed Python history is not implemented:
+the Rust request adapter refuses that unknown sidecar rather than silently
+replaying it incorrectly. Specifications: `tests/llm/test_responses_execute_freeform.py`,
+`tests/tasks_pkg/test_native_tool_projection.py`, and the selected-route
+inference/native-route tests.
+
+**Alternatives rejected.** Inferring support from a provider, model family,
+Responses endpoint or subscription profile can send unsupported protocol
+fields. Treating every historical `execute` function call as custom changes its
+wire type; retaining provider-supplied executable calls would let stale or
+modified history resurrect old arguments. A hidden global flag cannot prove the
+selected Deployment's capability and would change unrelated routes.
+
 ## Ownership
 
 `llm_errors` owns evidence-backed classification of structured provider

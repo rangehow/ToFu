@@ -612,7 +612,10 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
         body, _resp_reverse = openai_body_to_responses(
             body, profile=_profile, stream=True)
         wire_translator = ResponsesSSETranslator(
-            model=body.get('model', ''), reasoning_replay=_reasoning_replay)
+            model=body.get('model', ''), reasoning_replay=_reasoning_replay,
+            allowed_custom_names={tool['name'] for tool in body.get('tools') or ()
+                                  if isinstance(tool, dict) and tool.get('type') == 'custom'
+                                  and isinstance(tool.get('name'), str)})
         # Truncated (64-char) tool names echo back from the model — the
         # per-request reverse map restores them before tool dispatch.
         wire_translator.tool_name_reverse = _resp_reverse
@@ -2291,8 +2294,10 @@ class SSEAccumulator:
             msg['content'] = content
         finalize_native_items = getattr(
             self.wire_translator, 'finalized_response_items', None)
-        if callable(finalize_native_items) and _responses_items:
-            msg['_responses_items'] = finalize_native_items(msg)
+        if callable(finalize_native_items):
+            finalized_items = finalize_native_items(msg)
+            if finalized_items:
+                msg['_responses_items'] = finalized_items
         # Log cache info. Stamp the canonical cache keys onto the raw usage
         # dict FIRST so every downstream raw-dict consumer (api_rounds, the
         # SSE usage payload, persisted metadata, the frontend popover) sees

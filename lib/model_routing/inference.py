@@ -206,6 +206,18 @@ def resolve_inference_profile(*, model=None, offering=None, connection=None, dep
                 result.setdefault('features', {}).update(value)
             else:
                 result[section] = value
+    # A creator/model, offering, or gateway fact alone cannot certify their
+    # combination. Custom-tool support is usable only when this exact
+    # deployment declares it; unlike independent extensions it never inherits.
+    features = result.get('features')
+    deployment_profile = (deployment or {}).get('inference_profile') or {}
+    deployment_features = deployment_profile.get('features') or {}
+    if isinstance(features, dict) and 'responses_custom_tool' in features:
+        declared = deployment_features.get('responses_custom_tool')
+        if declared is None:
+            features.pop('responses_custom_tool')
+        else:
+            features['responses_custom_tool'] = declared
     reasoning = result.get('reasoning', {})
     if ((connection or {}).get('protocol') in {'openai_responses', 'responses'}
             and reasoning.get('support') == 'supported'

@@ -145,6 +145,10 @@ export function createProjectCoordinationSurface(ports: {
    * once: blanking it until every fresh read landed (up to seconds) collapsed
    * the strip above the transcript, which then pushed the reading down again. */
   let settled: { path: string; reads: ProjectReads } | undefined;
+  /* Binding authority for routing and navigation, independent of optional
+   * report metadata. A successful binding read is enough to identify the
+   * Coordinator; a later report must not delay that identity. */
+  let confirmedCoordinator = '';
   /* The task board belongs to the binding, not to one chat, so arriving at the
    * Coordinator paints it at once too; paint() shows it only in that chat. */
   const resumableReads = (scope: ProjectCoordinationPorts | null): ProjectReads | undefined =>
@@ -206,8 +210,12 @@ export function createProjectCoordinationSurface(ports: {
     row.append(mark, body, actions);
     ports.sidebar.replaceChildren(row);
   }
-  function invalidate(reason?: 'reconnect') {
-    if (reason === 'reconnect') {
+  function invalidate(reason?: 'reconnect' | 'frame') {
+    if (reason === 'frame' && flight) {
+      // A snapshot read before a project frame cannot answer that frame,
+      // even if an uncooperative transport ignores abort.
+      generation++; flight.abort(); flight = null; pending = false; recoveringFlight = false;
+    } else if (reason === 'reconnect') {
       if (flight && !recoveringFlight) {
         // A transport left behind by a restart may never answer. Fence it before
         // starting the one recovery read; duplicate reconnects join that read.
@@ -262,7 +270,7 @@ export function createProjectCoordinationSurface(ports: {
         else if (setup) paintSidebarSetup();
         else ports.sidebar.replaceChildren();
         ports.canvas.replaceChildren(); finishedOpen = false; rendered = '';
-        lastReport = undefined; acknowledgedTurnId = ''; settled = undefined;
+        lastReport = undefined; acknowledgedTurnId = ''; settled = undefined; confirmedCoordinator = '';
       } else {
         // The previous conversation's canvas must not remain while the new
         // scope reads are in flight: it is repainted from the settled project
@@ -285,6 +293,10 @@ export function createProjectCoordinationSurface(ports: {
     const valid = () => alive && own === generation && norm(scope.currentPath()) === norm(scope.path)
       && (ports.mode === 'sidebar' || !scope.currentConversation || scope.currentConversation() === scope.currentConversationId);
     const bindingRequest = read(() => scope.binding(scope.path, controller.signal));
+    void bindingRequest.then(binding => {
+      if (!valid()) return;
+      confirmedCoordinator = binding.availability === 'available' ? binding.conversationId : '';
+    }, () => { /* a rejected binding is handled by paint and keep/stale policy */ });
     const projectReads = readProject(scope, bindingRequest, controller.signal);
     const allReads = projectReads.all;
     let reportSettled = false;
@@ -310,7 +322,7 @@ export function createProjectCoordinationSurface(ports: {
           // A denial is evidence against continued visibility, not an offline
           // retry: remove the old board and cached navigation authority.
           coordinatorByPath.delete(norm(scope.path)); settled = undefined; lastReport = undefined;
-          bindingConfirmed = false; unreadInView = null; dropBoardCard(); ports.canvas.replaceChildren();
+          confirmedCoordinator = ''; bindingConfirmed = false; unreadInView = null; dropBoardCard(); ports.canvas.replaceChildren();
           if (ports.mode !== 'canvas' && norm(ports.sidebarPath()) === norm(scope.path)) {
             paintSidebarPending(scope.path);
           }
@@ -562,6 +574,19 @@ export function createProjectCoordinationSurface(ports: {
       }
       if (!resumed) ports.changed?.();
     };
+    // A denied report must not remain visible behind a slower progress read.
+    // Repaint from the last authorized binding/board as soon as both are known.
+    void projectReads.reports.catch(error => {
+      const failure = apiFailure(error);
+      if (failure.status !== 401 && failure.status !== 403) return;
+      void bindingRequest.then(binding => {
+        const last = settled;
+        if (!valid() || last?.path !== scope.path || last.reads[0].status !== 'fulfilled'
+          || last.reads[0].value.conversationId !== binding.conversationId
+          || last.reads[0].value.revision !== binding.revision) return;
+        void paint([last.reads[0], last.reads[1], { status: 'rejected', reason: error }], false, false, false);
+      }, () => undefined);
+    });
     try {
       // A resumed canvas paints synchronously once its board view has been loaded.
       if (resumed) await paint(resumed, false, true);
@@ -598,10 +623,7 @@ export function createProjectCoordinationSurface(ports: {
     }
   }
   /** The shown project's bound Coordinator from its newest settled binding read ('' when none). */
-  const coordinatorId = () => {
-    const read = settled?.reads[0];
-    return read?.status === 'fulfilled' && read.value.availability === 'available' ? read.value.conversationId : '';
-  };
+  const coordinatorId = () => confirmedCoordinator;
   /* Newest board revision a progress round asked this surface to read, per binding. */
   let observed = { binding: '', revision: 0 };
   /** A progress round of the bound Coordinator reached the open conversation. Its
@@ -629,7 +651,7 @@ export function createProjectCoordinationSurface(ports: {
     window.removeEventListener('online', recoverBinding);
     document.removeEventListener('visibilitychange', recoverBinding);
     window.removeEventListener('tofu:language-change', repaintLanguage);
-    unsubscribe?.(); coordinatorByPath.clear(); settled = undefined; boardListeners.clear();
+    unsubscribe?.(); coordinatorByPath.clear(); settled = undefined; confirmedCoordinator = ''; boardListeners.clear();
     ports.sidebar.replaceChildren(); ports.canvas.replaceChildren();
   } };
 }

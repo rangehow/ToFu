@@ -19,9 +19,19 @@ interface JoinedRead {
 
 export function createSameTaskReadJoin() {
   const inFlight = new Map<string, JoinedRead>();
+  const beginEpoch = () => {
+    // A reconnect starts a new read generation. Requests from the old
+    // generation may belong to a dead socket and must not be joined by a
+    // synchronous reconnect callback before the join microtask retires.
+    const reason = typeof DOMException === 'function'
+      ? new DOMException('connection generation changed', 'AbortError')
+      : new Error('connection generation changed');
+    for (const entry of inFlight.values()) entry.shared.abort(reason);
+    inFlight.clear();
+  };
   /** `identity` names the endpoint and every argument except the signal. */
-  return function joinRead<T>(identity: readonly unknown[], signal: AbortSignal | undefined,
-    read: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const joinRead = function joinRead<T>(identity: readonly unknown[], signal: AbortSignal | undefined,
+    read: (signal: AbortSignal) => Promise<T>, retainUntilSettled = false): Promise<T> {
     // A departed caller cannot start or join a flight, nor abort one owned
     // by another live caller.
     if (signal?.aborted) return Promise.reject(signal.reason);
@@ -31,7 +41,14 @@ export function createSameTaskReadJoin() {
       const shared = new AbortController();
       const created: JoinedRead = { shared, callers: 0, result: Promise.resolve(read(shared.signal)) };
       inFlight.set(key, created);
-      queueMicrotask(() => { if (inFlight.get(key) === created) inFlight.delete(key); });
+      if (retainUntilSettled) {
+        // A reconnect recovery is one request set for every surface until it
+        // settles; a real later frame starts a new generation above.
+        const retire = () => { if (inFlight.get(key) === created) inFlight.delete(key); };
+        void created.result.then(retire, retire);
+      } else {
+        queueMicrotask(() => { if (inFlight.get(key) === created) inFlight.delete(key); });
+      }
       entry = created;
     }
     const joined = entry;
@@ -53,5 +70,8 @@ export function createSameTaskReadJoin() {
       if (signal.aborted) leave();
       else signal.addEventListener('abort', leave, { once: true });
     });
-  };
+  } as (<T>(identity: readonly unknown[], signal: AbortSignal | undefined,
+    read: (signal: AbortSignal) => Promise<T>, retainUntilSettled?: boolean) => Promise<T>) & { beginEpoch: () => void };
+  joinRead.beginEpoch = beginEpoch;
+  return joinRead;
 }

@@ -8,6 +8,7 @@
  * and Enter work in the office.
  * Entry point: mountWorld (returns teardown and the route hook). */
 import { t } from '../../i18n';
+import { createButton } from '../../ui';
 import type { ChoicePorts } from '../../rich-response/choices';
 import { projectBrief, type TurnRef } from './brief';
 import { reportEvents } from './events';
@@ -66,6 +67,7 @@ function input(team: LiveTeam, facts: FactsView | null, busy: ReadonlySet<string
     key: team.key, kind: team.kind, name: team.name, color: team.color, leadId: team.leadId,
     team: team.team.value, assignments: team.assignments.value, progress: team.progress.value,
     reports: team.reports.value,
+    reportsDenied: team.reports.denied === true,
     questions: questions && questions.filter(question => !answered.has(answerKey(question.conversationId, question.guidanceId))),
     failed: sources.some(source => source.status === 'error'), held: new Set(),
     ...(busy ? { busy } : {}),
@@ -106,18 +108,30 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     cancel: () => { if (activeJournal) journals.cancel(activeJournal.id, activeJournal.path); },
     confirmDefault: decision => shell.confirmDefault(decision.conversationId, decision.guidanceId),
   });
-  const empty = document.createElement('p');
+  const empty = document.createElement('div');
   empty.className = 'w-empty';
   empty.hidden = true;
-  empty.textContent = t('world.empty');
+  const emptyText = document.createElement('span');
+  emptyText.textContent = t('world.empty');
+  const emptyRetry = createButton({ label: t('world.brief.retry'), size: 'sm', variant: 'secondary',
+    onClick: () => live.retryDiscovery() });
+  emptyRetry.hidden = true;
+  emptyRetry.dataset.officeDiscoveryRetry = '';
+  empty.append(emptyText, emptyRetry);
   // The office's loading card: what share of its first reads has answered, over the already painted floor.
   const loader = document.createElement('div');
   loader.className = 'w-loader';
-  loader.setAttribute('aria-hidden', 'true');
   const loaderTitle = document.createElement('b');
+  loaderTitle.setAttribute('role', 'status');
   loaderTitle.textContent = t('world.loading.title');
   const loaderBar = document.createElement('i');
+  loaderBar.setAttribute('aria-hidden', 'true');
   const loaderCount = document.createElement('span');
+  const factsAction = createButton({ label: t('common.cancel'), size: 'sm', variant: 'secondary', onClick: () => {
+    if (live.state.factsStatus === 'loading') live.cancelFacts(); else live.retryFacts();
+  } });
+  factsAction.classList.add('w-loader-action');
+  factsAction.dataset.officeFactsAction = '';
   loader.append(loaderTitle, loaderBar, loaderCount);
   stage.append(scene.element, empty, loader);
   root.append(hud.element, stage, panel.head, panel.body);
@@ -168,7 +182,12 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     }
     activeJournal = { id: personId, path };
     const journal = journals.get(personId, path);
-    const brief = projectBrief(person, input, now(), panelFocus, journal);
+    // A report denial removes the report projection itself; the separate
+    // deliverables read may still hold its old report row until a fresh read.
+    const visibleJournal = input?.reportsDenied && journal.items.some(item => item.kind === 'report')
+      ? { ...journal, items: journal.items.filter(item => item.kind !== 'report') }
+      : journal;
+    const brief = projectBrief(person, input, now(), panelFocus, visibleJournal);
     const who = identity(person);
     const signature = JSON.stringify([brief, who, Math.floor(now() / 60_000)]);
     if (!force && signature === briefSignature) return true;
@@ -299,9 +318,10 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     inputs = next;
     for (const key of answered) if (!listed.has(key)) answered.delete(key);
     office = projectOffice(time, [...next.values()], labels);
+    const deniedTeams = new Set(live.state.teams.filter(team => team.reports.denied).map(team => team.key));
     const leadDocuments = new Set(office.documents.map(document => document.id));
     office.documents = [...office.documents, ...arrived.filter(document => !leadDocuments.has(document.id))]
-      .filter(document => !opened.has(document.id));
+      .filter(document => !opened.has(document.id) && !deniedTeams.has(document.team));
     // Until every first read answers (a cold office facts baseline takes seconds), the office says so
     // rather than passing an empty or provisional floor off as the truth, and people fade in where they sit.
     const loading = !live.state.error && (live.state.loading
@@ -327,7 +347,24 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
     }
     stage.dataset.ready = live.state.started ? 'true' : 'false';
     stage.setAttribute('aria-busy', String(loading));
-    loader.hidden = !loading;
+    const factsStatus = live.state.factsStatus;
+    const factsActionable = factsStatus !== 'ready';
+    loader.hidden = !loading && !factsActionable;
+    loaderBar.hidden = !loading;
+    loaderCount.hidden = !loading;
+    if (factsActionable) {
+      loaderTitle.dataset.officeFactsStatus = '';
+      const label = factsStatus === 'loading' ? t('projectCoordination.loading')
+        : factsStatus === 'cancelled' ? t('err.k.aborted.chip') : live.state.factsError || t('projectCoordination.error');
+      loaderTitle.textContent = `${t('world.title')} · ${label}`;
+      factsAction.textContent = t(factsStatus === 'loading' ? 'common.cancel' : 'world.brief.retry');
+      if (!factsAction.isConnected) loader.append(factsAction);
+    } else {
+      delete loaderTitle.dataset.officeFactsStatus;
+      loaderTitle.textContent = t('world.loading.title');
+      if (document.activeElement === factsAction) scene.restoreFocus();
+      factsAction.remove();
+    }
     if (loading) {
       // One step for discovering the teams and the office facts, then every source each team reads.
       let total = 1, done = live.state.loading ? 0 : 1;
@@ -341,6 +378,9 @@ export function mountWorld(root: HTMLElement, shell: WorldShell, options: WorldO
       if (loaderCount.textContent !== count) loaderCount.textContent = count;
     }
     empty.hidden = !live.state.error;
+    const loadFailed = live.state.error === 'load-failed';
+    emptyText.textContent = t(loadFailed ? 'leadOffice.readFailed' : 'world.empty');
+    emptyRetry.hidden = !loadFailed;
   }
 
   // The floor plan follows the stage, which spans the workspace under the HUD: a docked panel is an inset over

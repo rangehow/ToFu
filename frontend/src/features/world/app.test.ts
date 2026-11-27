@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import stream from '../../../../tests/fixtures/office_facts/stream_v1.json';
 import { t } from '../../i18n';
 import { mountWorld, type WorldShell } from './app';
+import { createWorldLive, type WorldLive } from './live';
 import { LEAD, PROJECT, RUNNER, memberRunning, teamPage } from './testing/recorded';
 
 vi.mock('./office', () => ({
@@ -133,4 +134,64 @@ it("never flags the Watchdog for its own open signals: the owner sees '需要关
   expect(page.office()!.attention.exceptions).toEqual([]);
   expect(root.querySelector<HTMLElement>('.w-hud .w-chip[data-tone="exception"]')!.hidden).toBe(true);
   page.dispose();
+});
+
+
+it('distinguishes failed team discovery from a successful empty office and can retry it', async () => {
+  const base = fetch as unknown as (url: string, init: RequestInit) => Promise<Response>;
+  let failed = true;
+  vi.stubGlobal('fetch', vi.fn((url: string, init: RequestInit) => {
+    const path = new URL(url, 'http://tofu.invalid').pathname;
+    if (failed && (path === '/api/v4/folders' || path === '/api/v4/router' || path === '/api/v4/router/watchdog')) {
+      return Promise.resolve(answer(null, 503));
+    }
+    if (path === '/api/v4/folders') {
+      return Promise.resolve(answer({ items: [{ id: 'f', name: 'tofu', projectPath: PROJECT, projectPaths: [PROJECT] }] }));
+    }
+    if (path === '/api/v4/router' || path === '/api/v4/router/watchdog') return Promise.resolve(answer(null, 404));
+    return base(url, init);
+  }));
+  const root = document.createElement('div');
+  document.body.append(root);
+  const page = mountWorld(root, SHELL);
+  try {
+    await vi.advanceTimersByTimeAsync(1_000);
+    shown(root);
+    expect(root.querySelector<HTMLElement>('.w-empty')!.hidden).toBe(false);
+    expect(root.querySelector<HTMLElement>('.w-empty')!.textContent).toContain(t('leadOffice.readFailed'));
+    const retry = root.querySelector<HTMLButtonElement>('[data-office-discovery-retry]')!;
+    expect(retry).not.toBeNull();
+    failed = false;
+    retry.click();
+    await vi.advanceTimersByTimeAsync(1_000);
+    shown(root);
+    expect(root.querySelector<HTMLElement>('.w-empty')!.hidden).toBe(true);
+    expect([...page.office()!.people.keys()].sort()).toEqual([LEAD, RUNNER].sort());
+  } finally { page.dispose(); }
+});
+
+
+it('keeps a valid router team when folder discovery alone fails instead of showing an empty office', async () => {
+  const base = fetch as unknown as (url: string, init: RequestInit) => Promise<Response>;
+  vi.stubGlobal('fetch', vi.fn((url: string, init: RequestInit) => {
+    const path = new URL(url, 'http://tofu.invalid').pathname;
+    if (path === '/api/v4/folders') return Promise.resolve(answer(null, 503));
+    if (path === '/api/v4/router') {
+      return Promise.resolve(answer({ availability: 'available', conversationId: 'router-lead', projectPath: '/router' }));
+    }
+    if (path === '/api/v4/router/watchdog') return Promise.resolve(answer(null, 404));
+    return base(url, init);
+  }));
+  const root = document.createElement('div');
+  document.body.append(root);
+  let live!: WorldLive;
+  const page = mountWorld(root, SHELL, { live: onChange => (live = createWorldLive(onChange, null)) });
+  try {
+    await vi.advanceTimersByTimeAsync(1_000);
+    shown(root);
+    expect(live.state.error).toBe('');
+    expect(live.state.teams.map(team => team.kind)).toEqual(['router']);
+    expect(root.querySelector<HTMLElement>('.w-empty')!.hidden).toBe(true);
+    expect(page.office()!.people.has('router-lead')).toBe(true);
+  } finally { page.dispose(); }
 });

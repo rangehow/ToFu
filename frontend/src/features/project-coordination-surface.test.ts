@@ -966,3 +966,38 @@ it('preserves keyboard focus on the leader when independently arriving work data
     expect(document.activeElement).toBe(f.sidebar.querySelector('[role="button"]'));
   } finally { f.surface.destroy(); finish?.(progressState()); report?.(reportState()); }
 });
+
+
+it('withdraws a previously visible report immediately on a denial, without waiting for a slow board', async () => {
+  const f = fixture('sidebar');
+  let finishProgress!: (value: CoordinatorProgressState) => void;
+  const read = vi.fn().mockResolvedValueOnce(reportState())
+    .mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+  f.ports.reports = { read, markRead: vi.fn() };
+  try {
+    await f.surface.refresh();
+    expect(f.sidebar.querySelector('[data-unread="true"]')?.textContent).toContain('Delivered report-A');
+    vi.mocked(f.ports.progress!.read).mockImplementationOnce(() => new Promise(resolve => { finishProgress = resolve; }));
+    const flight = f.surface.refresh(true);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(f.sidebar.querySelector('.coordination-read-error')?.textContent).toContain('Forbidden'));
+    expect(f.sidebar.querySelector('[data-unread="true"]')).toBeNull();
+    expect(f.sidebar.textContent).not.toContain('Delivered report-A');
+    expect(f.sidebar.querySelector('.coordination-leader-meta')?.textContent).toBe('coordinatorProgress.sidebar.active');
+    finishProgress(progressState()); await flight;
+    expect(f.sidebar.querySelector('.coordination-read-error')?.textContent).toContain('Forbidden');
+  } finally { f.surface.destroy(); finishProgress?.(progressState()); }
+});
+
+it('publishes the authorized Coordinator identity while report metadata is still pending', async () => {
+  const f = fixture('sidebar');
+  let finishReport!: (value: CoordinatorReportState) => void;
+  f.ports.reports = { read: vi.fn(() => new Promise<CoordinatorReportState>(resolve => { finishReport = resolve; })), markRead: vi.fn() };
+  const flight = f.surface.refresh();
+  try {
+    await vi.waitFor(() => expect(f.surface.coordinatorId()).toBe('leader'));
+    expect(f.sidebar.querySelector('[data-coordinator-id="leader"]')).not.toBeNull();
+    finishReport(reportState()); await flight;
+    expect(f.surface.coordinatorId()).toBe('leader');
+  } finally { f.surface.destroy(); finishReport?.(reportState()); }
+});

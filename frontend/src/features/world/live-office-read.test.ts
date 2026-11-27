@@ -106,3 +106,21 @@ it('replaces an unanswered pre-restart office snapshot on reconnect and fences i
     expect(live.state.facts?.facts.has('old')).toBe(false);
   } finally { live.stop(); oldResolve(new Response('{}')); recoveryResolve(new Response('{}')); }
 });
+
+
+it('keeps the last authorized office facts on a retryable 500 and exposes the retry state', async () => {
+  const live = createWorldLive(() => {}, null);
+  await live.start();
+  await vi.advanceTimersByTimeAsync(COLD_OFFICE_READ_MS);
+  expect(live.state.facts).not.toBeNull();
+  const previous = [...live.state.facts!.facts.keys()];
+  vi.stubGlobal('fetch', vi.fn((url: string) => new URL(url, 'http://synthetic.invalid').pathname === '/api/v4/router/office'
+    ? Promise.resolve(new Response('{}', { status: 500, headers: { 'content-type': 'application/json' } }))
+    : Promise.resolve(new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } }))));
+  live.retryFacts();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(live.state.factsStatus).toBe('error');
+  expect(live.state.factsError).toContain('HTTP 500');
+  expect([...live.state.facts!.facts.keys()]).toEqual(previous);
+  live.stop();
+});

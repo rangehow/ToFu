@@ -128,9 +128,9 @@ export function fixtureLive(snapshot: FixtureSnapshot, onChange: () => void, opt
         },
       });
     },
-    state: { teams, started: true, error: '', get facts() { return facts.view(); }, loading: false },
+    state: { teams, started: true, error: '', get facts() { return facts.view(); }, loading: false, factsStatus: 'ready', factsError: '' },
     start: async () => { onChange(); },
-    refreshAll: () => onChange(),
+    refreshAll: () => onChange(), cancelFacts: () => {}, retryFacts: () => {}, retryDiscovery: () => onChange(),
     stop: () => {},
     /** Script one real-shaped report: a running Worker's attempt ends and its assignment completes. */
     report(teamKey: string) {

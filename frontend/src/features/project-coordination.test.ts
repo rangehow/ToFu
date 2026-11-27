@@ -391,3 +391,62 @@ it('withdraws the workspace after a binding permission denial, while keeping dra
     expect(document.querySelector('.coordination-refresh-feedback')?.textContent).not.toContain('Forbidden');
   } finally { document.querySelector('dialog')?.close(); await run; }
 });
+
+
+it('hides the previous Coordinator work until the new binding has its own board snapshot', async () => {
+  const p = ports();
+  const A = { projectPath: '/project', conversationId: 'coord-a', revision: 1, availability: 'available' as const,
+    capabilities: { assign: false as const, sendMessage: false as const, steerSubagent: false as const } };
+  const B = { ...A, conversationId: 'coord-b', revision: 2 };
+  let bindingCalls = 0, boardCalls = 0, resolveOldBoard!: (value: Awaited<ReturnType<typeof p.board>>) => void;
+  let resolveNewBoard!: (value: Awaited<ReturnType<typeof p.board>>) => void;
+  p.binding = vi.fn(async () => (++bindingCalls === 1 ? A : B));
+  p.board = vi.fn((): Promise<Awaited<ReturnType<typeof p.board>>> => {
+    boardCalls++;
+    if (boardCalls === 1) return Promise.resolve({ active: [{ id: 'work-a', conversationId: 'conv-a', title: 'A work', status: 'active' }], recentOutcomes: [] });
+    if (boardCalls === 2) return new Promise(resolve => { resolveOldBoard = resolve; }); // pre-binding read
+    return new Promise(resolve => { resolveNewBoard = resolve; });
+  });
+  const run = openProjectCoordination(p);
+  try {
+    await rendered();
+    expect(document.body.textContent).toContain('A work');
+    document.querySelector<HTMLButtonElement>('.coordination-workspace-heading button')!.click();
+    await vi.waitFor(() => expect(bindingCalls).toBe(2));
+    await vi.waitFor(() => expect(document.querySelector<HTMLElement>('.coordination-entry')?.hidden).toBe(true));
+    expect(document.querySelector('.coordination-refresh-feedback')?.textContent).toContain('projectCoordination.loadingTasks');
+    expect(document.querySelector<HTMLElement>('.coordination-entry')?.inert).toBe(true);
+    resolveNewBoard({ active: [{ id: 'work-b', conversationId: 'conv-b', title: 'B work', status: 'active' }], recentOutcomes: [] });
+    await vi.waitFor(() => expect(document.querySelector<HTMLElement>('.coordination-entry')?.hidden).toBe(false));
+    const visible = document.querySelector<HTMLElement>('[role=tabpanel]:not([hidden])')!;
+    expect(visible.textContent).toContain('B work');
+    expect(visible.textContent).not.toContain('A work');
+    resolveOldBoard({ active: [{ id: 'work-a', conversationId: 'conv-a', title: 'A work', status: 'active' }], recentOutcomes: [] });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(visible.textContent).toContain('B work');
+    expect(visible.textContent).not.toContain('A work');
+    const openB = [...visible.querySelectorAll<HTMLButtonElement>('button')]
+      .find(button => button.dataset.coordinationFocus === 'work-open:work:work-b');
+    openB!.click();
+    expect(p.navigate).toHaveBeenCalledWith('conv-b');
+    expect(p.navigate).not.toHaveBeenCalledWith('conv-a');
+  } finally { document.querySelector('dialog')?.close(); await run; }
+});
+
+it('restores the same confirmed workspace and its mounted controls after a 401 retry', async () => {
+  const p = ports();
+  const run = openProjectCoordination(p);
+  try {
+    await rendered();
+    const tabs = document.querySelector<HTMLElement>('[role=tablist]')!;
+    const entry = document.querySelector<HTMLElement>('.coordination-entry')!;
+    vi.mocked(p.binding).mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+    document.querySelector<HTMLButtonElement>('.coordination-workspace-heading button')!.click();
+    await vi.waitFor(() => expect(entry.hidden).toBe(true));
+    document.querySelector<HTMLButtonElement>('.coordination-refresh-feedback button')!.click();
+    await vi.waitFor(() => expect(entry.hidden).toBe(false));
+    expect(document.querySelector('[role=tablist]')).toBe(tabs);
+    expect(document.querySelector('.coordination-entry')).toBe(entry);
+    expect(document.querySelector('[role=tabpanel]:not([hidden])')?.textContent).toContain('unsafe');
+  } finally { document.querySelector('dialog')?.close(); await run; }
+});

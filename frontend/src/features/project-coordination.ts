@@ -37,7 +37,7 @@ export interface ProjectCoordinationPorts {
   sharedFiles?: ProjectSharedFilesPorts;
   conversations?(): CoordinationConversation[];
   workerConversations?(path: string, cursor?: string, signal?: AbortSignal): Promise<CoordinatorConversationPage>;
-  subscribe?(refresh: (reason?: 'reconnect') => void): () => void;
+  subscribe?(refresh: (reason?: 'reconnect' | 'frame') => void): () => void;
   binding(path: string, signal?: AbortSignal): Promise<CoordinationBinding>;
   reports?: { read(path: string, signal?: AbortSignal): Promise<CoordinatorReportState>;
     markRead(request: CoordinatorReportReadRequest): Promise<CoordinatorReportState> };
@@ -69,6 +69,7 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
   drawer.el.classList.add('coordination-workspace'); activeDrawer = drawer; document.body.append(drawer.el);
   let alive = true, generation = 0, activeTab = 'overview', loading = false, refreshPending = false, bindingPending = false;
   let flight: AbortController | null = null;
+  let workFlight: AbortController | null = null;
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   let unsubscribe: (() => void) | undefined;
   let binding: CoordinationBinding | undefined;
@@ -84,11 +85,50 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
   let currentBudget: CoordinatorUsageState | null = null;
   let management: ReturnType<typeof createCoordinationManagement> | undefined;
   const feedback = document.createElement('div'); feedback.className = 'coordination-refresh-feedback'; feedback.setAttribute('role', 'status');
-  const deniedChildren = new Map<HTMLElement, { hidden: boolean; inert: boolean }>();
+  const heldChildren = new Map<HTMLElement, { hidden: boolean; inert: boolean }>();
+  let workspaceHeld = false, heldFocus: HTMLElement | null = null, viewReset = false;
+  const bindingIdentity = (value: CoordinationBinding | undefined) => value
+    ? [value.projectPath, value.conversationId, value.revision, value.availability].join('\u0000') : '';
+  const request = <T>(fn: () => Promise<T>): Promise<T> => {
+    try { return Promise.resolve(fn()); } catch (error) { return Promise.reject(error); }
+  };
+  const holdWorkspace = () => {
+    if (workspaceHeld) return;
+    workspaceHeld = true;
+    if (!feedback.isConnected) root.prepend(feedback);
+    heldFocus = document.activeElement instanceof HTMLElement && root.contains(document.activeElement)
+      ? document.activeElement : null;
+    for (const child of [...root.children]) if (child instanceof HTMLElement && child !== feedback) {
+      heldChildren.set(child, { hidden: child.hidden, inert: child.inert });
+      child.hidden = true; child.inert = true;
+    }
+    feedback.replaceChildren(text(t('projectCoordination.loadingTasks')));
+    root.setAttribute('aria-busy', 'true');
+  };
+  const releaseWorkspace = () => {
+    if (!workspaceHeld) return;
+    for (const [child, previous] of heldChildren) {
+      child.hidden = previous.hidden; child.inert = previous.inert;
+    }
+    heldChildren.clear(); workspaceHeld = false;
+    root.removeAttribute('aria-busy'); feedback.replaceChildren();
+    if (heldFocus?.isConnected) heldFocus.focus({ preventScroll: true });
+    else root.querySelector<HTMLElement>('[role="tab"], .coordination-entry button')?.focus({ preventScroll: true });
+    heldFocus = null;
+  };
+  const readWork = (signal: AbortSignal, background = false) => Promise.allSettled([
+    request(() => ports.board(ports.path, signal)),
+    ports.dispatch && (activeTab === 'overview' || lastHistoryCursor === undefined)
+      ? request(() => {
+        const cursor = background ? lastHistoryCursor : historyCursor;
+        return ports.dispatch!.list(ports.path, undefined, cursor ? { cursor } : undefined, signal);
+      })
+      : Promise.resolve(assignmentPage || { assignments: [], olderCursor: null, newerCursor: null }),
+  ]);
   let loadSecondary: () => Promise<void> = async () => {};
   const closed = drawer.open().then(() => {
-    alive = false; generation++; flight?.abort(); flight = null;
-    unsubscribe?.(); clearTimeout(refreshTimer); management?.destroy(); deniedChildren.clear(); drawer.el.remove();
+    alive = false; generation++; flight?.abort(); flight = null; workFlight?.abort(); workFlight = null;
+    unsubscribe?.(); clearTimeout(refreshTimer); management?.destroy(); heldChildren.clear(); drawer.el.remove();
     if (activeDrawer === drawer) activeDrawer = null;
   });
   root.append(text(t('projectCoordination.loading'), 'p'));
@@ -101,13 +141,11 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
     if (!valid()) return;
     const status = apiFailure(reason).status;
     const denied = status === 401 || status === 403;
-    if (denied) {
-      if (!feedback.isConnected) root.prepend(feedback);
-      for (const child of [...root.children]) if (child instanceof HTMLElement && child !== feedback) {
-        if (!deniedChildren.has(child)) deniedChildren.set(child, { hidden: child.hidden, inert: child.inert });
-        child.hidden = true; child.inert = true;
-      }
-    } else if (!feedback.isConnected) root.replaceChildren(feedback);
+    if (denied) holdWorkspace();
+    else {
+      if (workspaceHeld) releaseWorkspace();
+      if (!feedback.isConnected) root.replaceChildren(feedback);
+    }
     const retry = createButton({ label: t('projectCoordination.retry'), onClick: () => { void load(); } });
     feedback.replaceChildren(createAlert({ variant: 'warning', title: t('projectCoordination.error'),
       body: reason instanceof Error ? reason.message : String(reason) }).el, retry);
@@ -208,6 +246,7 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
       if (activeTab === 'controls') await readSecondary('budget');
     };
     updateView = budget => {
+      if (viewReset) { overviewSignature = ''; teamSignature = ''; entrySignature = ''; viewReset = false; }
       const restore = captureCoordinationView(root);
       if (entrySignature !== JSON.stringify(binding)) {
         entrySignature = JSON.stringify(binding);
@@ -298,25 +337,27 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
     loading = true; refreshPending = false; clearTimeout(refreshTimer); refreshTimer = undefined;
     const own = ++generation;
     const controller = new AbortController(); flight = controller;
+    workFlight?.abort(); workFlight = new AbortController();
+    let workReads = readWork(workFlight.signal, background);
+    const previousBinding = binding, previousIdentity = bindingIdentity(previousBinding);
     drawer.el.setAttribute('aria-busy', 'true');
+    if (workspaceHeld) feedback.replaceChildren(text(t('projectCoordination.loadingTasks')));
     try {
-      const workReads = Promise.allSettled([
-        ports.board(ports.path, controller.signal),
-        ports.dispatch && (activeTab === 'overview' || lastHistoryCursor === undefined)
-          ? ports.dispatch.list(ports.path, undefined, (background ? lastHistoryCursor : historyCursor)
-            ? { cursor: (background ? lastHistoryCursor : historyCursor)! } : undefined, controller.signal)
-          : Promise.resolve(assignmentPage || { assignments: [], olderCursor: null, newerCursor: null }),
-      ]);
       const nextBinding = await ports.binding(ports.path, controller.signal);
       if (own !== generation) return false;
       if (!valid()) { drawer.close(); return false; }
       if (background && activeTab !== 'overview') { refreshPending = true; return false; }
-      binding = nextBinding;
-      for (const [child, previous] of deniedChildren) {
-        child.hidden = previous.hidden; child.inert = previous.inert;
+      const changed = !!previousBinding && previousIdentity !== bindingIdentity(nextBinding);
+      if (changed) {
+        // The previous rows may name another Coordinator. Keep them out of
+        // reach until a work snapshot requested after this binding settles.
+        workFlight.abort(); workFlight = new AbortController(); workReads = readWork(workFlight.signal, background);
+        workLoaded = false; board = null; assignmentPage = null; lastHistoryCursor = undefined;
+        workerPage = null; rosterLoaded = false; rosterUnavailable = false; rosterCursor = undefined;
+        budgetLoaded = false; currentBudget = null; viewReset = true;
+        holdWorkspace();
       }
-      deniedChildren.clear();
-      feedback.replaceChildren();
+      binding = nextBinding;
       if (!updateView) mount();
       updateView!(currentBudget);
       void loadSecondary();
@@ -329,6 +370,7 @@ export async function openProjectCoordination(ports: ProjectCoordinationPorts): 
       lastHistoryCursor = historyCursor;
       workLoaded = true;
       updateView!(currentBudget);
+      releaseWorkspace();
       feedback.replaceChildren();
       return true;
     } catch (reason) {

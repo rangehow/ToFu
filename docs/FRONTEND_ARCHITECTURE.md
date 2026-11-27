@@ -3365,8 +3365,13 @@ This avoids inventing a timeout for a legitimately long read; a server or networ
 produces no disconnect/reconnect signal still requires the person to cancel or retry. The office facts
 baseline has the same reconnect replacement and generation fence; its store refuses an older sequence from
 the same stream, preserving already applied deltas, while a new stream remains a restart. Repeated reconnects
-join the recovery and queue one follow-up. Specifications: `world/office-reconnect.test.ts`,
-`world/journal.test.ts`, `world/live-office-read.test.ts` and `world/facts.test.ts`. When the office facts carry the complete
+join the recovery and queue one follow-up. A 401/403 snapshot withdrawal clears facts; a retryable 500 or
+network failure keeps the last authorized facts and exposes Retry. A 401/403 report read clears that report's prior team value and
+studio documents immediately, including a loaded journal's report rows; a retryable 500 keeps the last
+authorized report. Team discovery distinguishes a failed folder/router/Watchdog discovery from a successful
+empty office, offers a retry, and keeps valid teams when only one endpoint fails. Specifications:
+`world/office-reconnect.test.ts`, `world/journal.test.ts`, `world/live-office-read.test.ts`,
+`world/facts.test.ts`, `world/office-denial.test.ts` and `world/app.test.ts`. When the office facts carry the complete
 decision index, owner questions come from those facts alone and the office starts no per-lead Turn snapshot;
 a server without that coverage falls back to the tail read, and each question's card reads its own Turn when
 the owner opens it. In the office panel the answer control paints the question as written as soon as that

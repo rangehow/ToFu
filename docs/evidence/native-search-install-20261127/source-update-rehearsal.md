@@ -31,12 +31,15 @@ fix. Do not reuse the hashes below as final-release identities.
   unchanged. Verify actual imported file hashes and native identity after every
   future install, and handle version/reinstallation through an authorized
   owner-controlled path rather than inferring success from the lock or exit code.
-- The previous wheel observed at `/tmp/native-wheel/...whl` is **temporary**.
-  A scratch copy and its rollback were verified, but no durable rollback asset
-  was secured by this task. Before a real cutover the release/deployment owner
-  must capture and verify the exact immediately-before package, dependencies,
-  selected interpreter/environment pointer and launch generation in durable,
-  authorized storage. Refuse the cutover if rollback cannot be verified.
+- In the subsequent preservation follow-up, the previous wheel was rechecked
+  against the then-selected installation and delivered through the project
+  attachment pipeline as `att_media_84c163e57deb46a7b0dc8f680081d2e4`.
+  Independent readback verified the original wheel bytes (section 6). This is an
+  **early candidate**, not the future immediately-before state or a complete
+  environment backup. Before a real cutover the release/deployment owner must
+  recheck the package, dependencies, selected interpreter/environment pointer,
+  launch generation and retained artifact. Refuse the cutover if rollback cannot
+  be verified.
 
 ## 1. Observed source, vendor, installation and live generation
 
@@ -436,13 +439,15 @@ Once all patches are accepted, the release owner should:
 
 ## 5. Caveats and tool outcome
 
-The rollback wheel's source pathname is temporary. An attempt to publish the
-`.whl` directly via `publish_response_file` returned
-`PermissionError` because the path was outside verified project roots; the
-response-file schema also does not support `.whl` as a direct attachment
-(`contracts/response_file_v1.schema.json`, `x-policy.extensions`). No artifact
-was published. This was not retried by weakening the root boundary; a durable,
-authorized release artifact/backup remains a pre-cutover requirement.
+The earlier rehearsal's wheel source pathname was temporary. Its attempt to
+publish the `.whl` directly via `publish_response_file` returned `PermissionError`
+because the path was outside verified project roots; the response-file schema
+also does not support `.whl` as a direct attachment
+(`contracts/response_file_v1.schema.json`, `x-policy.extensions`). That earlier
+attempt published no artifact. A later authorized follow-up retained the original
+wheel in a ZIP through the **project message attachment** owner, without
+weakening that boundary; see section 6. A complete immediately-before rollback
+remains a pre-cutover requirement.
 
 ### Confirmed shared uv-cache side effect
 
@@ -496,3 +501,84 @@ No production package installation, service-environment wheel copy,
 interpreter argument change, environment-marker write, service request/restart
 or credential output occurred in this follow-up. The tests and build logs
 above are task-scoped; their scratch paths may disappear after settlement.
+
+
+## 6. Earlier native-wheel rollback candidate: preserved and read back
+
+A separate follow-up on 2026-11-27 rechecked the actual selected environment
+before preservation. It did not install or reconstruct a wheel, write the service
+site-packages or marker, or restart a process. This record describes an
+**observed earlier state**, not permission to deploy or an assertion about the
+state immediately before a future cutover.
+
+The read-only marker and service-interpreter identity were:
+
+```text
+marker SHA-256 2331b78c6692e94988a7e59004aac6ae1c5551f920a94cd054c3a0172fe218b6
+backend=uv; owned_by_tofu_install=true
+selected environment=.tofu-envs/uv.YJliUc; CPython=3.12.16
+tofu-search=0.12.28; installed by uv
+```
+
+The old native wheel remained available. Before making the archive, a
+standard-library-only verifier opened the marker, wheel and installed files
+read-only, compared their file identity before and after the read, and refused
+changed sources. Its result was:
+
+```text
+wheel SHA-256 86d10d66705d84b77a5f75ece1727d26ad34cefd3c021dbc77a4ac2bdbecbb53
+wheel bytes 905934; wheel RECORD 98 entries verified; CRC OK
+installed matches: 91 Python files, 1 native extension, 5 wheel-supplied dist-info files
+native SHA-256 f0991f895bbfe5ace92ff5bec5fc5f30afa0bcbe630e08fbfcb8310a6a4d82de
+```
+
+The installed distribution's `RECORD` differs as expected after installation;
+it additionally records installed scripts and metadata such as `INSTALLER`,
+`REQUESTED`, `direct_url.json` and `uv_cache.json`. Those installed metadata
+files and any environment, user configuration, credentials or data were **not**
+packaged. An independent comparison also matched all 91 wheel Python files to
+tracked source at historical commit `3cbb1139`. The original wheel contains a
+standard software bill of materials with historical temporary build-path
+references, but its inspected SBOM did not contain the user's home path. The
+wheel and its metadata were kept byte-for-byte intact, not rebuilt.
+
+A one-member ZIP was written under a unique task-owned workspace directory. Its
+sole member is the original wheel, with no extraction into site-packages:
+
+```text
+ZIP SHA-256 95a887d94496a82eecf4e8bb45c64833968fb9e909869a6df07918c8d4c49184
+ZIP bytes 906144; member bytes 905934; local round-trip OK
+```
+
+The ZIP was sent to the project coordinator via `send_project_message`'s
+`attachments` parameter. The platform returned attachment id
+`84c163e57deb46a7b0dc8f680081d2e4`, presented as
+`att_media_84c163e57deb46a7b0dc8f680081d2e4`. The recipient acknowledged the
+attachment. `read_files(att_media_...)` resolved its name, but its text
+projection was **not** treated as a binary hash check.
+
+The coordinator supplied the exact source path reported by the official
+owner-scoped attachment pipeline. A read-only `O_NOFOLLOW` open of that source,
+with stat identity checked before and after, verified the stored bytes:
+
+```text
+retrieved ZIP SHA-256 95a887d94496a82eecf4e8bb45c64833968fb9e909869a6df07918c8d4c49184
+retrieved ZIP bytes 906144; stored ZIP equals task-local ZIP byte-for-byte
+outer members 1; outer CRC OK
+retrieved wheel SHA-256 86d10d66705d84b77a5f75ece1727d26ad34cefd3c021dbc77a4ac2bdbecbb53
+retrieved wheel bytes 905934; inner wheel entries 98; inner CRC OK
+```
+
+The worktree's `TMPDIR`, `UV_CACHE_DIR`, `PIP_CACHE_DIR` and `CARGO_HOME` were
+explicitly set to separate task-owned directories for the relevant Python
+commands. No uv, pip or cargo operation was run in this follow-up. The previous
+shared-cache incident in section 5 was not cleaned or modified.
+
+This verifies a retrievable **package candidate** only. It does not back up the
+whole environment, dependency set, marker or running process, and it does not
+prove any process's active native bindings or invocations. Immediately before a
+real switch, the authorized release/deployment owner must re-read the selected
+environment and compare its package and metadata to this candidate, re-verify
+the durable attachment, retain any other required rollback state, and re-run
+applicable candidate tests. A later mismatch requires a new candidate, not an
+assumption that this older one remains the rollback baseline.

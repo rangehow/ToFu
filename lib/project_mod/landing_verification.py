@@ -830,27 +830,84 @@ def _attribute(top: Path, head: str, python: str, selector, merged: _Run, merged
 
 # ─── Recording ahead of landings ───────────────────────────────────────────
 
+# The suite's unambiguous native TofuDB CLI prerequisite skip reasons. These
+# are pytest reasons, not words searched in a node id, traceback or xfail marker.
+# Some other reasons also cover missing private libraries or source pins; those
+# cannot establish which prerequisite failed and stay generic.
+_NATIVE_ENGINE_SKIP_REASONS = frozenset({
+    'set tofudb_bin to a source-matched native engine',
+    'set tofudb_bin to a source-matched engine',
+    'set tofudb_bin to the source-matched pair',
+    'set tofudb_bin to a matched native artifact',
+    'set tofudb_bin to the matched native artifact for backup verification',
+    'set tofudb_bin to the tested native binary for this contract lane',
+    'explicit native test engine unavailable',
+    'native engine unavailable',
+    'native engine binary unavailable',
+    'native tofu-db binary is unavailable',
+    'tofu-db engine binary not built (packages/tofu-db)',
+    'no tofu-db engine binary resolvable',
+    'no tofu-db binary available (set tofudb_differential_bin)',
+    'no tofu-db binary available (set tofudb_differential_bin or install cargo)',
+    'no tofu-db binary available',
+    'native tofudb cli required',
+    'native binary not supplied; no native build is allowed here',
+    'requires an explicitly source-certified tofu_test_tofudb_bin',
+})
+_NATIVE_ENGINE_SKIP_PREFIXES = (
+    'inherited native storage engine cannot serve this checkout:',
+    'explicit native test engine unavailable:',
+    'explicit matching native test engine unavailable:',
+)
+
+
+def _native_engine_skip(reason: str) -> bool:
+    reason = reason.strip().lower()
+    return reason in _NATIVE_ENGINE_SKIP_REASONS or reason.startswith(_NATIVE_ENGINE_SKIP_PREFIXES)
+
+
 def _native_engine_gap(run: _Run, missing: list[str]) -> dict | None:
-    """The cases a run without its native engine skipped in the files it left unrecorded."""
+    """The missing files' real native-prerequisite skips, if no matching engine was admitted."""
     if not run.native_engine_unavailable:
         return None
     cases = sorted({case for line in run.observations
                     if line.get('kind') == 'file' and line.get('test') in missing
-                    for case in line.get('skipped') or ()})
+                    for case, reasons in (line.get('skip_reasons') or {}).items()
+                    if any(_native_engine_skip(reason) for reason in reasons)})
     return {'fingerprint': run.native_engine_unavailable, 'cases': cases} if cases else None
 
 
-def _missing_evidence(missing: list[str], native_gap: dict | None) -> str:
+def _missing_evidence(missing: list[str], native_gap: dict | None, observations=()) -> str:
     """Why MISSING files stayed unrecorded; a missing native engine is named by source identity."""
     counts: dict[str, int] = {}
+    collections = set()
     for case in (native_gap or {}).get('cases', ()):
         test = case.split('::', 1)[0]
-        counts[test] = counts.get(test, 0) + 1
+        if '::' in case:
+            counts[test] = counts.get(test, 0) + 1
+        else:
+            collections.add(test)
     reasons = []
-    if counts:
-        reasons.append(f"native engine unavailable for {native_gap['fingerprint']}: " + ', '.join(
-            f"{test} ({count} case{'' if count == 1 else 's'})" for test, count in sorted(counts.items())))
-    other = [test for test in missing if test not in counts]
+    native_files = set(counts) | collections
+    if native_files:
+        descriptions = []
+        for test in sorted(native_files):
+            details = []
+            if test in counts:
+                count = counts[test]
+                details.append(f"{count} case{'' if count == 1 else 's'}")
+            if test in collections:
+                details.append('collection skipped')
+            descriptions.append(f"{test} ({', '.join(details)})")
+        reasons.append(f"native engine unavailable for {native_gap['fingerprint']}: "
+                       + ', '.join(descriptions))
+    native_cases = set((native_gap or {}).get('cases', ()))
+    other_skipped = {line.get('test') for line in observations if line.get('kind') == 'file'
+                     and (set(line.get('skipped') or ()) - native_cases
+                          or any(not _native_engine_skip(reason)
+                                 for skip_reasons in (line.get('skip_reasons') or {}).values()
+                                 for reason in skip_reasons))}
+    other = [test for test in missing if test not in native_files or test in other_skipped]
     if other:
         reasons.append('some selected files lack complete non-skipped evidence: ' + ', '.join(other))
     return '; '.join(reasons)
@@ -865,16 +922,17 @@ def _record_batch(top: Path, head: str, python: str, selector, chosen: list[str]
         _run(python, checkout, selector, chosen, logs))
     records, record_error = _remember(store, run, chosen, tree, tree_id, index,
                                       _global_inputs(selector))
-    native_gap = None
+    recorded = {record.test for record in records}
+    missing = [test for test in chosen if test not in recorded]
+    native_gap = _native_engine_gap(run, missing) if run.usable else None
     if not run.usable:
         record_error = record_error or 'the test runner did not complete:\n' + _tail(run.output)
     elif not _execution_coverage(run.observations)[1]:
         record_error = record_error or 'no selected test cases executed'
-    elif len(records) != len(chosen):
-        recorded = {record.test for record in records}
-        missing = [test for test in chosen if test not in recorded]
-        native_gap = _native_engine_gap(run, missing)
-        record_error = record_error or _missing_evidence(missing, native_gap)
+        if native_gap:
+            record_error += '; ' + _missing_evidence(missing, native_gap, run.observations)
+    elif missing:
+        record_error = record_error or _missing_evidence(missing, native_gap, run.observations)
     if run.failed:
         # The private log is retired by the caller; keep its diagnostic in the
         # caller's output so a failure does not require a rerun.
@@ -981,9 +1039,15 @@ def record_pending(top) -> dict:
     gap = totals['native_engine_unavailable']
     if gap:
         files = {case.split('::', 1)[0] for case in gap['cases']}
-        cases = len(gap['cases'])
+        cases = sum('::' in case for case in gap['cases'])
+        collections = len(gap['cases']) - cases
+        counts = []
+        if cases:
+            counts.append(f"{cases} case{'' if cases == 1 else 's'}")
+        if collections:
+            counts.append(f"{collections} collection skip{'' if collections == 1 else 's'}")
         totals['error'] = (f"native engine unavailable for {gap['fingerprint']}: "
-                           f"{cases} case{'' if cases == 1 else 's'} in {len(files)} "
+                           f"{' and '.join(counts)} in {len(files)} "
                            f"file{'' if len(files) == 1 else 's'}; " + totals['error'])
     return totals
 

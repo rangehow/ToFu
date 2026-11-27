@@ -26,13 +26,13 @@
 > which the authenticated device-pairing boundary addresses
 > INDEPENDENTLY of this kit.
 >
-> **Kit readiness, checked 2026-10-31** — so a future submitter starts from
-> facts rather than re-deriving them:
-> - `manifest.store.json` = 12 permissions, version 5.9.1, matching the
+> **Kit readiness** — so a future submitter starts from the current manifest
+> and packaging contract rather than re-deriving them:
+> - `manifest.store.json` = 12 permissions, version 5.9.2, matching the
 >   shipped manifest; `downloads`, `webRequest`, and `webNavigation` present,
 >   `activeTab` absent.
 > - `bash scripts/package_extension.sh --store` produces a valid
->   `tofu-browser-bridge-5.9.1-store.zip` (bundled worker modules, `<all_urls>`).
+>   `tofu-browser-bridge-5.9.2-store.zip` (bundled worker modules, `<all_urls>`).
 > - `frame_authority` checks the selected frame URL and pins its Chrome document
 >   ID. It reuses `webNavigation` and `scripting`; no permission is added.
 > - `tests/release/test_chrome_store_manifest_parity.py` — 25/25, and it DERIVES the

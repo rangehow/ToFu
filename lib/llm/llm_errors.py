@@ -965,6 +965,26 @@ def _is_provider_input_policy_error(error) -> bool:
             and 'flagged as potentially violating our usage policy' in message.lower())
 
 
+_PLAIN_INPUT_POLICY_REJECTION = (
+    'invalid_prompt: Invalid prompt: your prompt was flagged as potentially '
+    'violating our usage policy'
+)
+
+
+def _is_plain_provider_input_policy_error(text: str) -> bool:
+    """Recognize only the complete unstructured provider verdict, not quoted input.
+
+    A plain HTTP error body can carry the provider code in its own prefix
+    instead of a JSON field. Do not search within prose or a JSON message: an
+    echoed user string or a differently coded error is not this verdict.
+    """
+    if not isinstance(text, str):
+        return False
+    prefix = _API_HTTP_PREFIX_RE.match(text)
+    payload = text[prefix.end():].strip() if prefix else text.strip()
+    return payload in (_PLAIN_INPUT_POLICY_REJECTION, _PLAIN_INPUT_POLICY_REJECTION + '.')
+
+
 def provider_error_http_status(error) -> int | None:
     """Prefer explicit status, then known code/type or a specific structured verdict."""
     if not isinstance(error, dict):
@@ -1912,7 +1932,8 @@ def _classify_http_error(status_code: int, err_msg: str, model: str,
         raise PromptTooLongError(display_msg)
     if status_code == 400:
         error_object, _ = _provider_error_projection(err_msg)
-        if _is_provider_input_policy_error(error_object):
+        if (_is_provider_input_policy_error(error_object)
+                or (error_object is None and _is_plain_provider_input_policy_error(err_msg))):
             logger.warning('%s Provider flagged the assembled input under its usage policy '
                            '(normalized status 400)', log_prefix)
             raise ProviderInputPolicyError(display_msg, model=model, status_code=400)

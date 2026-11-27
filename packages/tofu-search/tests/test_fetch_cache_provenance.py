@@ -721,3 +721,101 @@ def test_unproven_206_head_interval_is_never_cached(source, content_range, lengt
         assert core.get_publish_date_from_url(url) == '2024-04-03'
         assert core.get_publish_date_from_url(url) == '2024-04-03'
     assert sends == [url, 'https://blocked.example/date'] * 2
+
+
+def test_public_query_page_remains_readable_but_never_shared(source):
+    config, sends = source
+    url = 'https://query.example/list?page=1'
+    def transport(_adapter, _wire_send, request, **_kwargs):
+        sends.append(request.url)
+        response = requests.Response()
+        response.request, response.url, response.status_code = request, request.url, 200
+        response.headers.update({'Content-Type': 'application/json', 'Cache-Control': 'public'})
+        response._content = b'{"content":"ordinary public paginated source remains accessible"}'
+        response._content_consumed = True
+        return response
+    config = replace(config, requests_transport=transport)
+    first, _ = _read(config, url)
+    second, _ = _read(config, url)
+    assert first == second and 'ordinary public paginated' in first
+    assert sends == [url, url], 'even benign query values have no authority proof'
+
+
+def test_signed_query_revocation_is_not_masked_by_public_cache(source):
+    config, sends = source
+    url = 'https://query.example/document?signature=synthetic'
+    state = {'permitted': True}
+    def transport(_adapter, _wire_send, request, **_kwargs):
+        sends.append(request.url)
+        response = requests.Response()
+        response.request, response.url = request, request.url
+        response.status_code = 200 if state['permitted'] else 403
+        response.headers.update({'Content-Type': 'application/json', 'Cache-Control': 'public'})
+        response._content = b'{"private":"synthetic owner A document"}' if state['permitted'] else b'forbidden'
+        response._content_consumed = True
+        return response
+    config = replace(config, requests_transport=transport)
+    first, _ = _read(config, url)
+    assert 'owner A document' in first
+    state['permitted'] = False
+    second, diag = _read(config, url)
+    assert second is None and diag['reason'] == 'http_403'
+    assert sends == [url, url]
+
+
+def test_query_url_cannot_replay_another_owner_even_if_declared_public(source):
+    config, sends = source
+    url = 'https://query.example/document?page=1'
+    state = {'owner': 'A'}
+    def transport(_adapter, _wire_send, request, **_kwargs):
+        sends.append(request.url)
+        response = requests.Response()
+        response.request, response.url, response.status_code = request, request.url, 200
+        response.headers.update({'Content-Type': 'application/json', 'Cache-Control': 'public'})
+        response._content = ('{"private":"synthetic owner ' + state['owner'] + ' document"}').encode()
+        response._content_consumed = True
+        return response
+    config = replace(config, requests_transport=transport)
+    first, _ = _read(config, url)
+    state['owner'] = 'B'
+    second, _ = _read(config, url)
+    assert 'owner A document' in first and 'owner B document' in second
+    assert 'owner A document' not in second and sends == [url, url]
+
+
+def test_query_in_intermediate_redirect_prevents_preview_reuse(source):
+    config, sends = source
+    start = 'https://query.example/start'
+    middle = 'https://query.example/redirect?proof=synthetic'
+    final = 'https://query.example/final'
+    def transport(_adapter, _wire_send, request, **_kwargs):
+        sends.append(request.url)
+        response = requests.Response()
+        response.request, response.url = request, request.url
+        response.headers['Cache-Control'] = 'public'
+        response._content = b''
+        if request.url == start:
+            response.status_code, response.headers['Location'] = 302, middle
+        elif request.url == middle:
+            response.status_code, response.headers['Location'] = 302, final
+        else:
+            response.status_code = 200
+            response.headers['Content-Type'] = 'application/json'
+            response._content = b'{"content":"ordinary final source behind a capability"}'
+        response._content_consumed = True
+        return response
+    config = replace(config, requests_transport=transport)
+    first, _ = _read(config, start)
+    assert first and _read(config, start)[0] == first
+    assert sends == [start, middle, final] * 2
+
+
+def test_query_bearing_gitlab_alias_cannot_reuse_queryless_cache_entry(source):
+    config, sends = source
+    blob = 'https://gitlab.example/g/r/-/blob/main/file.json'
+    raw = 'https://gitlab.example/g/r/-/raw/main/file.json'
+    first, _ = _read(config, blob)
+    assert first and _read(config, blob)[0] == first and sends == [raw]
+    assert _read(config, blob + '?page=1')[0] == first
+    assert sends == [raw, raw], 'the original query cannot be erased to obtain a hit'
+    assert _read(config, blob)[0] == first and sends == [raw, raw]

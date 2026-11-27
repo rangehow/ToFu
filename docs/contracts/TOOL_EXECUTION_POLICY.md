@@ -264,11 +264,13 @@ identity over every current `SearchConfig` field (callable ports contribute
 their object identity). It must be explicitly public and either complete, or
 an HTML-head range whose 206 response has a coherent zero-based interval and
 length matching the request and the actually received bytes. Credentialed
-request headers, cookies,
-`Set-Cookie`, `Vary`, and private/no-store/no-cache directives cannot enter
-the shared cache. Private
-browser, authenticated and reader content is not admitted into this
-cross-owner shared cache. On lookup the current fingerprint must match and the
+request headers, cookies, `Set-Cookie`, `Vary`, and private/no-store/no-cache
+directives cannot enter the shared cache. Private browser, authenticated and
+reader content is not admitted into this cross-owner shared cache. Any nonempty
+query on the original, rewritten or redirect-source URL is also ineligible:
+the query itself may be a revocable bearer capability, regardless of its
+parameter names. Such URLs are still fetched normally; even ordinary public
+pagination queries incur another fetch instead of a shared-cache hit. On lookup the current fingerprint must match and the
 single existing blocklist matcher checks the current request and every proved
 source URL; unknown or legacy entries miss. Canonical URL forms and prepared
 send URLs remain part of this single matcher's admission contract, not a

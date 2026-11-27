@@ -435,6 +435,11 @@ def _admitted(proof, key, request_url, kind):
     urls = (request_url, data.request_url, data.rewrite_url, *data.source_urls)
     if any(not _wire_url(url) for url in urls):
         return False
+    # Any query can itself be a revocable bearer capability, regardless of
+    # its parameter names or an origin's public cache header. The request is
+    # still fetched normally; only process-shared result reuse is refused.
+    if any(urlsplit(url).query for url in urls):
+        return False
     return not any(current_blocked_url(url, cfg) for url in urls)
 
 

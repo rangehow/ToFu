@@ -1,4 +1,4 @@
-"""Opt-in real-Chromium spec for fail-closed browser command dispatch."""
+"""Preserved real-Chromium spec, disabled without verified OS isolation."""
 from http.server import BaseHTTPRequestHandler
 import json
 from pathlib import Path
@@ -19,7 +19,15 @@ pytestmark = pytest.mark.visual
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _require_isolated_chromium():
+    pytest.skip(
+        'Chromium disabled: verified external network and IPC isolation for '
+        'destination IPs, AF_UNIX peers, and inherited/passed descriptors is unavailable'
+    )
+
+
 def test_blocked_policy_never_dispatches_chromium_and_empty_policy_recovers(tmp_path, monkeypatch):
+    _require_isolated_chromium()
     requests = []
 
     class Handler(BaseHTTPRequestHandler):

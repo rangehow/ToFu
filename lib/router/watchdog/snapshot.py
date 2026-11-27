@@ -179,7 +179,7 @@ def channel_health(channel: str, account: dict, bridge: str, *, bridge_scope: st
     ``bridge_scope`` says whether ``bridge`` is owner-wide (checked here and
     in the resident host) or only this process's own view.
     """
-    from lib.channels.model import CHANNEL_TRAITS
+    from lib.channels.model import BOT_CHANNELS, CHANNEL_TRAITS
     status = account.get('status') or {}
     state = status.get('state') or 'disabled'
     enabled = bool(account.get('enabled'))
@@ -190,9 +190,13 @@ def channel_health(channel: str, account: dict, bridge: str, *, bridge_scope: st
                    'recovery': 'Enable the channel in 设置 → 消息平台 before sending.'}
     elif bridge not in ('running', 'unknown'):
         label = CHANNEL_TRAITS[channel]['label'] if channel in CHANNEL_TRAITS else channel
-        refusal = {'code': 'channel_bridge_not_hosted',
-                   'recovery': f'Ask the owner to reconnect {label} in 设置 → 消息平台 → {label}, '
-                               'then send again.'}
+        if channel in BOT_CHANNELS and state in ('error', 'disconnected', 'starting'):
+            recovery = ('If the bot supervisor is running, it can restart the session on its next '
+                        'maintenance tick; inspect the hosting and status. A network error is not '
+                        'proof that the login expired.')
+        else:
+            recovery = (f'Inspect {label} hosting and status in 设置 → 消息平台 → {label}.')
+        refusal = {'code': 'channel_bridge_not_hosted', 'recovery': recovery}
     elif bridge == 'unknown':
         refusal = {'code': 'channel_bridge_unverified',
                    'recovery': 'This process cannot verify a hosted channel bridge; treat the channel as '

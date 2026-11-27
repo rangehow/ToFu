@@ -159,6 +159,8 @@ class BotSession:
         self._stop_requested = False
         self._stop_lock = threading.Lock()
         self._wake = threading.Event()
+        # Keep the callback's identity so an old session cannot unregister a replacement.
+        self._executor_wake = self.tick
         self._transport = transport
         self._transport_lock = threading.Lock()
         self._threads: list[threading.Thread] = []
@@ -176,7 +178,7 @@ class BotSession:
 
     def start(self) -> None:
         self.transport()
-        outbox.register_executor(self.owner, self.tick, channel=self.channel)
+        outbox.register_executor(self.owner, self._executor_wake, channel=self.channel)
         for target, name in ((self._run, 'run'), (self._outbox_loop, 'outbox')):
             thread = threading.Thread(target=target, name=f'{self.channel}-{name}-{self.owner}', daemon=True)
             self._threads.append(thread)
@@ -194,7 +196,7 @@ class BotSession:
             self._stop_requested = True
         self.stopped.set()
         self._wake.set()
-        outbox.register_executor(self.owner, None, channel=self.channel)
+        outbox.unregister_executor(self.owner, self._executor_wake, channel=self.channel)
         transport = self._transport
         if transport is not None:
             closer = threading.Thread(target=self._close, args=(transport,),
@@ -257,6 +259,9 @@ class BotSession:
             logger.warning('[Channels] %s session failed owner=%s', self.channel, self.owner, exc_info=True)
             self._report_end('error', f'session failed: {getattr(error, "code", type(error).__name__)}')
         finally:
+            # A failed/ended poller no longer hosts the bridge, even before the
+            # supervisor's next tick joins it and starts a replacement.
+            outbox.unregister_executor(self.owner, self._executor_wake, channel=self.channel)
             self.stopped.set()
             self._wake.set()
 

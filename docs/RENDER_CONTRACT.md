@@ -1367,6 +1367,30 @@ that disclosure. Producers use supported conditional blocks and native
 returns. Specs: `tool-search-interactions.test.ts` and the isolated app visual
 journey `test_visual_browser_stall_evidence.py`.
 
+### Web-search source diagnostics
+
+**Problem:** zero-result copy inferred a global network outage or that every
+other source had no matches, while successful results hid simultaneous source
+failures. Both inferences exceed the `searchDiag` / per-query `searchDiags`
+receipt. **Decision:** the search presenter displays each reported source's
+candidate, empty, failed, unavailable and coverage-warning observations even
+when another source returned results. Only `engine_error_facts` supplies HTTP
+status or timeout; legacy raw error prose and unknown fact kinds do not supply a
+cause. `recovery_pending`, `recovery_cancelled`, `circuit_open` and ordinary
+cancellation remain distinct as-of-search observations, not a current health
+claim or an estimated recovery time. Missing details remain unknown; empty and
+unusable results do not establish that a subject is absent. Per-query rows,
+localized compact status and source details stay screen-readable independently
+of the result disclosure, which retains its existing keyboard and inspector-link
+behavior. Source/query labels are escaped and credential-shaped labels withheld;
+arbitrary exception text, reason details and unavailable values are never
+shown. Existing source and result limits remain in force. **Alternatives
+rejected:** translating the old aggregate network claim or displaying raw
+exception messages would keep the unsupported inference or leak credentials.
+Specs: `tool-search-diagnostics.test.ts`,
+`tests/frontend/test_frontend_search_receipt_view.py`, and
+`tests/visual/test_visual_web_search_diagnostics.py`.
+
 Checklist and Timer receipts are composed by `conversation/ui/checklist-card/`
 and `conversation/ui/timer-card/`. Problem: the retained rich section still
 mixed checklist state projection, Timer metadata, poll evidence and DOM actions

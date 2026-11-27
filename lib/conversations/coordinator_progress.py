@@ -273,6 +273,8 @@ def validate_board_call(arguments):
         raise ValueError('read does not accept summary or expected_revision')
     if 'tasks' in arguments and 'summary' not in arguments:
         raise ValueError('summary is required for a complete replacement; use changes for a partial update')
+    if 'remove_titles' in arguments and 'tasks' not in arguments:
+        raise ValueError('remove_titles is only for a complete replacement using tasks')
     if arguments.get('changes') == [] and 'summary' not in arguments:
         raise ValueError('send at least one change or supply a summary')
 
@@ -408,6 +410,34 @@ class ProgressWriteUnconfirmed(StorageError):
         super().__init__(code, 'The task board write could not be confirmed; ' + self.recovery)
 
 
+class ProgressPostCommitError(ValueError):
+    """The board outcome is known, but the tool could not finish its follow-up."""
+
+    execution_started = True
+    recovery = ('Read the current board with update_task_progress(read={}) before another update; '
+                'reconcile the checklist and any incomplete follow-up with that board.')
+
+    def __init__(self, revision, *, committed, scope=None):
+        self.code = 'task_board_post_commit_failure' if committed else 'task_board_projection_failure'
+        self.details = {'committed': committed}
+        self.progress_view = ({'coordinatorProgress': _board_hint(scope, {'revision': revision})}
+                              if committed and scope else None)
+        outcome = ('The task board update was committed' if committed else
+                   'The task board was unchanged by this call')
+        super().__init__(outcome + ', but completing its checklist or follow-up failed. ' + self.recovery)
+
+
+def _raise_board_completion_failure(error, revision, *, committed, scope=None):
+    # Cancellation and fatal process failures must keep their normal lifecycle.
+    from concurrent.futures import CancelledError
+    from lib.llm.llm_errors import AbortedError
+    if isinstance(error, (AbortedError, CancelledError, MemoryError, RecursionError)):
+        raise error
+    logger.error('[Coordinator] task board revision %s follow-up failed (committed=%s)',
+                 revision, committed, exc_info=True)
+    raise ProgressPostCommitError(revision, committed=committed, scope=scope) from error
+
+
 class CoordinatorTaskProgress:
     def __init__(self, owner, project, *, client=None, bindings=None, notify=None, clock=time.time,
                  arm=None, dispatch=None, starting_assignments=frozenset()):
@@ -490,8 +520,12 @@ class CoordinatorTaskProgress:
         validate_board_call(request)
         if 'read' in request:
             raise ValueError('a passive board read is not a publication')
-        return self._publish(scope, lambda previous: self._board_request(scope, previous, request),
-                             translation_target, expected_revision=request.get('expected_revision'))
+        from lib.conversations.coordinator_board_rebase import guard_board_build
+        options = {'request': request, 'replacement': 'tasks' in request}
+        if hasattr(self, '_model_observed_board'):
+            options['observed'] = self._model_observed_board
+        build = guard_board_build(lambda previous: self._board_request(scope, previous, request), **options)
+        return self._publish(scope, build, translation_target, expected_revision=request.get('expected_revision'))
 
     def _board_request(self, scope, previous, request):
         """The board this write publishes, refusing a pending wait it cannot verify."""
@@ -567,14 +601,16 @@ class CoordinatorTaskProgress:
         return {**board, 'tasks': [task for task, _ in selected],
                 'taskKeys': [key for _, key in selected]}
 
-    def publish_plan(self, scope, todos, explanation, *, translation_target=None):
+    def publish_plan(self, scope, todos, explanation, *, translation_target=None, expected_revision=None):
         """``publish`` the board a checklist write leaves (``board_from_plan``).
 
         Without a board, an empty checklist writes nothing and returns no board.
         """
+        from lib.conversations.coordinator_board_rebase import guard_board_build
         validate_progress(scope, 'reportScope')
-        return self._publish(scope, lambda previous: self._plan_request(scope, previous, todos, explanation),
-                             translation_target)
+        build = guard_board_build(lambda previous: self._plan_request(scope, previous, todos, explanation),
+                                  replacement=True)
+        return self._publish(scope, build, translation_target, expected_revision=expected_revision)
 
     def ensure_task(self, scope, title, *, translation_target=None):
         """The key of the open row named ``title``, publishing one in-progress row when absent.
@@ -686,8 +722,8 @@ class CoordinatorTaskProgress:
         previous = current['board'] if current else None
         revision = previous['revision'] if previous else 0
         if expected_revision is not None and revision != expected_revision:
-            raise ValueError(f'task board revision is {revision}, not {expected_revision}; '
-                             'read the current board before retrying')
+            from lib.conversations.coordinator_board_rebase import TaskBoardChanged
+            raise TaskBoardChanged()
         request = build(previous)
         if request is None:
             return None, None
@@ -986,18 +1022,68 @@ def _starting_assignment_ids(task, scope):
                      if row['status'] == 'starting')
 
 
-def publish_task_board(task, scope, request):
-    """update_task_progress: publish the board, then hold its plan as the task's checklist."""
-    from lib.tools.todo import adopt_todo_projection, todo_lock
+class _BoardToolProgress(CoordinatorTaskProgress):
+    """Preserve the acknowledged CAS outcome if its post-commit bookkeeping fails."""
+
+    def _published(self, scope, head):
+        try:
+            return super()._published(scope, head)
+        except Exception as error:
+            _raise_board_completion_failure(error, head['board']['revision'], committed=True, scope=scope)
+
+
+def publish_task_board(task, scope, request, *, runtime_context=None):
+    """Publish the model's intent, then adopt the committed board as its checklist."""
+    from lib.conversations.coordinator_board_rebase import (
+        check_replacement_removals, remember_board_snapshot, visible_board_snapshot)
+    from lib.tools.todo import adopt_todo_projection, todo_lock, todo_state_from_task
     starting = _starting_assignment_ids(task, scope)
     with todo_lock(task):
-        published = _translate(task, scope, lambda target: CoordinatorTaskProgress(
-            scope['owner'], scope['projectPath'], starting_assignments=starting).publish(
-                scope, request, translation_target=target))
-        plan = plan_from_board(published['board'])
-        state = adopt_todo_projection(task, plan['todos'], plan['explanation'],
-                                      binding_revision=scope['bindingRevision'],
-                                      revision=published['board']['revision'])
+        # Validate the existing projection before the durable effect.
+        todo_state_from_task(task)
+        snapshot = visible_board_snapshot(task, scope, runtime_context)
+        request = dict(request)
+        validate_board_call(request)
+        if 'tasks' in request:
+            # A replacement can remove unseen tasks. It is safe only on the
+            # complete board the model observed, or when creating a board.
+            check_replacement_removals(snapshot, request)
+            request['expected_revision'] = snapshot['revision'] if snapshot else 0
+        published = None
+
+        def publish(target):
+            nonlocal published
+            progress = _BoardToolProgress(scope['owner'], scope['projectPath'], starting_assignments=starting)
+            if snapshot is not None and 'changes' in request:
+                progress._model_observed_board = snapshot['board']
+            published = progress.publish(scope, request, translation_target=target)
+            return published
+
+        try:
+            published = _translate(task, scope, publish)
+            plan = plan_from_board(published['board'])
+            state = adopt_todo_projection(task, plan['todos'], plan['explanation'],
+                                          binding_revision=scope['bindingRevision'],
+                                          revision=published['board']['revision'])
+            if 'tasks' in request:
+                remember_board_snapshot(task, scope, published['board'], runtime_context)
+            elif snapshot is not None:
+                # The model knows its own patch, but not any unrelated changes
+                # that happened concurrently. Preserve only its observed view.
+                known = board_from_update(snapshot['board'], request)
+                board = published['board']
+                if known['summary'] == board['summary'] and known['tasks'] == board['tasks']:
+                    known = board
+                else:
+                    known['revision'] = snapshot['revision']
+                    known['updatedAt'] = (snapshot['board'] or {}).get('updatedAt', 0)
+                remember_board_snapshot(task, scope, known, runtime_context)
+        except Exception as error:
+            if published is None:
+                # Pre-CAS refusal or an uncertain ACK, not a known commit.
+                raise
+            _raise_board_completion_failure(error, published['board']['revision'],
+                                            committed=published['changed'], scope=scope)
     return published, state
 
 
@@ -1088,35 +1174,52 @@ def assign_delegation_task(task, scope, title, assignment_id, *, client=None, bi
         return False
 
 
-def plan_publication(task):
-    """``publish`` for ``apply_todo_write_to_task`` when the checklist is a task board, else None.
-
-    It writes each accepted checklist as the board; a write the board refuses
-    raises ValueError naming the cause, so the checklist and board stay one.
-    """
+def plan_publication(task, *, round_entry=None):
+    """Publish a Coordinator checklist without replacing an unseen board."""
     scope = coordinator_board_scope(task)
     if scope is None:
         return None
 
     def publish(state):
+        from lib.conversations.coordinator_board_rebase import (
+            check_checklist_removals, remember_board_snapshot, visible_board_snapshot)
         from lib.tools.todo import board_todo_state, todo_state_from_task
         starting = _starting_assignment_ids(task, scope)
-        try:
-            published = _translate(task, scope, lambda target: CoordinatorTaskProgress(
+        snapshot = visible_board_snapshot(task, scope, round_entry)
+        check_checklist_removals(snapshot, state['todos'])
+        expected = snapshot['revision'] if snapshot else 0
+        published = None
+
+        def write(target):
+            nonlocal published
+            published = _BoardToolProgress(
                 scope['owner'], scope['projectPath'], starting_assignments=starting).publish_plan(
-                    scope, state['todos'], state['explanation'], translation_target=target))
-        except PermissionError as error:
-            raise ValueError(f'{error}; start a new authorized turn') from error
-        except StorageError as error:
-            raise ValueError(f'could not confirm the task board update ({error}); read it before retrying') from error
-        except ValueError as error:
-            raise ValueError(f'this checklist is the task board shown to the user, and {error}') from error
-        if published['board'] is None:
-            return {}
-        board = published['board']
-        plan = plan_from_board(board)
-        projected = board_todo_state(todo_state_from_task(task), plan['todos'], plan['explanation'],
-                                     binding_revision=scope['bindingRevision'], revision=board['revision'])
-        return {'note': 'The user sees it as the task board above this chat.',
-                'coordinatorProgress': _board_hint(scope, board), 'projectedState': projected}
+                    scope, state['todos'], state['explanation'], translation_target=target,
+                    expected_revision=expected)
+            return published
+
+        try:
+            published = _translate(task, scope, write)
+            if published['board'] is None:
+                return {}
+            board = published['board']
+            plan = plan_from_board(board)
+            projected = board_todo_state(todo_state_from_task(task), plan['todos'], plan['explanation'],
+                                         binding_revision=scope['bindingRevision'], revision=board['revision'])
+            remember_board_snapshot(task, scope, board, round_entry)
+            return {'note': 'The user sees it as the task board above this chat.',
+                    'coordinatorProgress': _board_hint(scope, board), 'projectedState': projected}
+        except (ProgressWriteUnconfirmed, ProgressPostCommitError):
+            raise
+        except Exception as error:
+            if published is not None and published['board'] is not None:
+                _raise_board_completion_failure(error, published['board']['revision'],
+                                                committed=published['changed'], scope=scope)
+            if isinstance(error, PermissionError):
+                raise ValueError(f'{error}; start a new authorized turn') from error
+            if isinstance(error, StorageError):
+                raise ValueError(f'could not confirm the task board update ({error}); read it before retrying') from error
+            if isinstance(error, ValueError):
+                raise ValueError(f'this checklist is the task board shown to the user, and {error}') from error
+            raise
     return publish

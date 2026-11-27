@@ -307,11 +307,12 @@ def _json_value(value):
 def boards_from_rounds(rounds):
     """Board revisions published by ``rounds`` (tool rounds in transcript order).
 
-    An ``update_task_progress`` round names the revision its write became;
-    a publishing ``todo_write`` round names it in its result and leaves
-    the board ``board_from_plan`` derives from the board before it. Unchanged
-    writes repeat a revision and add nothing. A revision that starts again at 1
-    is a new binding's board, which restarts the sequence.
+    Publishing rounds carry the board revision in ``coordinatorProgress``
+    result metadata. Older ``update_task_progress`` rounds instead named it
+    in ``toolContent``. A publishing ``todo_write`` leaves the board
+    ``board_from_plan`` derives from the board before it. Unchanged writes
+    add nothing. A revision that starts again at 1 is a new binding's board,
+    which restarts the sequence.
     """
     boards = []
     for entry in rounds:
@@ -325,15 +326,17 @@ def boards_from_rounds(rounds):
         if type(at) is not int or at < 0:
             continue
         revision = None
+        for result in entry.get('results') or ():
+            hint = result.get('coordinatorProgress') if isinstance(result, dict) else None
+            if isinstance(hint, dict):
+                revision = hint.get('revision')
         if name == 'update_task_progress':
             content = _json_value(entry.get('toolContent'))
-            if isinstance(content, dict) and content.get('changed') is True:
+            if not isinstance(content, dict) or content.get('changed') is not True:
+                continue
+            if revision is None:
+                # Historical rounds predate the out-of-band progress receipt.
                 revision = content.get('revision')
-        else:
-            for result in entry.get('results') or ():
-                hint = result.get('coordinatorProgress') if isinstance(result, dict) else None
-                if isinstance(hint, dict):
-                    revision = hint.get('revision')
         if type(revision) is not int or revision < 1:
             continue
         if boards and revision <= boards[-1]['revision']:

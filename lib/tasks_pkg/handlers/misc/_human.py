@@ -644,7 +644,7 @@ def _handle_todo_write(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, 
 
     # A board-keeping Coordinator's checklist is its task board: one progress source.
     todos, tool_content, outcome = apply_todo_write_to_task(
-        task, fn_args, publish=plan_publication(task))
+        task, fn_args, publish=plan_publication(task, round_entry=round_entry))
     if project_enabled and project_path:
         try:
             from lib.conversations.project_brain import note_todo_signal

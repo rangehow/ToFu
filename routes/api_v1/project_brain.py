@@ -109,10 +109,35 @@ def project_coordinator_budget_read():
 @api_v1_project_brain_bp.route('/api/v1/project/coordination/progress', methods=['GET'])
 @require_scope('conversations')
 @api_meta(summary="Read the Coordinator's task board for the current binding", tags=['project'], scope='conversations')
-def project_coordinator_progress_read():
+async def project_coordinator_progress_read():
+    import asyncio
+    from threading import Event
+    from lib.project_dispatch.service import HistoryBuildCancelled
+    disconnected = Event()
+    # A client disconnect cancels only this coroutine, never the board thread.
+    # The event stops the read before its next row/exchange; a retry then starts
+    # fresh work instead of leaving the old projection running beside it.
+    build = asyncio.create_task(asyncio.to_thread(_coordinator_progress_response,
+                                                  disconnected.is_set))
     try:
-        from lib.conversations.coordinator_progress import CoordinatorTaskProgress
-        return api_ok(CoordinatorTaskProgress(_owner(), _path()).read(principal=request_principal()))
+        return await asyncio.shield(build)
+    except asyncio.CancelledError:
+        disconnected.set()
+        try:
+            await asyncio.shield(build)
+        except HistoryBuildCancelled:
+            pass
+        raise
+
+
+def _coordinator_progress_response(cancelled):
+    from lib.conversations.coordinator_progress import CoordinatorTaskProgress
+    from lib.project_dispatch.service import HistoryBuildCancelled
+    try:
+        return api_ok(CoordinatorTaskProgress(_owner(), _path()).read(
+            principal=request_principal(), cancelled=cancelled))
+    except HistoryBuildCancelled:
+        raise
     except Exception as exc:
         return _safe_route_error_response(exc)
 

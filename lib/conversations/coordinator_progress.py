@@ -938,22 +938,32 @@ class CoordinatorTaskProgress:
             return True
         raise StorageError('database_conflict', 'Task board changed concurrently; translation not attached')
 
-    def read(self, *, principal=None):
+    def read(self, *, principal=None, cancelled=None):
         from lib.identity import PrincipalContext
+        from lib.project_dispatch.service import HistoryBuildCancelled
         from .coordinator_evidence_witness import EvidenceWitness, verify_witnesses
         from .coordinator_progress_evidence import read_progress_evidence
         from .coordinator_work_evidence import read_evidence, unknown_evidence
+        cancelled = cancelled or (lambda: False)
+
+        def check_cancelled():
+            if cancelled():
+                raise HistoryBuildCancelled('Coordinator board read requester disconnected')
+
+        check_cancelled()
         evidence_allowed = (isinstance(principal, PrincipalContext) and principal.kind == 'user'
                             and principal.owner_user_id == self.owner and principal.has_scope('chat'))
         witness = EvidenceWitness() if evidence_allowed else None
         additional_witness = EvidenceWitness() if evidence_allowed else None
         progress_witness = EvidenceWitness(sources=(witness, additional_witness)) if evidence_allowed else None
         scope, binding = self._scope()
+        check_cancelled()
         result = {'projectPath': self.project, 'conversationId': binding['conversationId'],
                   'bindingRevision': binding['revision'], 'board': None,
                   'workEvidence': unknown_evidence()}
         if scope is not None:
             row = self._head()
+            check_cancelled()
             if row and row['value']['scope'] == scope:
                 result['board'] = deepcopy(row['value']['board'])
                 if 'translation' in row['value']:
@@ -965,18 +975,24 @@ class CoordinatorTaskProgress:
                     result['workEvidence'] = read_evidence(
                         self.owner, self.project, scope, row['value'], client=self.client,
                         bindings=self.bindings, principal=principal, witness=witness,
-                        additional_witness=additional_witness)
+                        additional_witness=additional_witness, cancelled=cancelled)
+                check_cancelled()
                 projected = None
                 try:
                     projected = read_progress_evidence(
                         self.owner, self.project, scope, row['value'], client=self.client,
                         bindings=self.bindings, work_evidence=result['workEvidence'],
                         hydrate=evidence_allowed,
-                        tenant_id=principal.tenant_id if evidence_allowed else None, witness=progress_witness)
+                        tenant_id=principal.tenant_id if evidence_allowed else None,
+                        witness=progress_witness, cancelled=cancelled)
+                except HistoryBuildCancelled:
+                    raise
                 except Exception:
                     logger.debug('Task-board progress evidence unavailable', exc_info=True)
+                check_cancelled()
                 # Fence both sets of evidence after their last storage read.
                 # Moving the original fence here adds no extra binding/head read.
+                check_cancelled()
                 current_scope, _ = self._scope()
                 current_head = self._head()
                 stable = (current_scope == scope and current_head is not None
@@ -985,6 +1001,7 @@ class CoordinatorTaskProgress:
                     result['workEvidence'] = unknown_evidence()
                 else:
                     if witness is not None:
+                        check_cancelled()
                         work = result['workEvidence']
                         additional = work.get('additionalRequests') or []
                         older_rows = [item for group in additional for item in group.get('rows') or ()]

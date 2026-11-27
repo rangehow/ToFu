@@ -148,7 +148,7 @@ def _linked_row(repository, owner, project, scope, assignment_id, tenant_id, *, 
 
 
 def read_progress_evidence(owner, project, scope, head, *, client, bindings, work_evidence=None,
-                           hydrate=True, tenant_id=None, witness=None):
+                           hydrate=True, tenant_id=None, witness=None, cancelled=None):
     """``(rows, stalled_keys, unverified_keys)`` for one committed board head.
 
     ``work_evidence`` is the board read's existing latest/older request
@@ -161,8 +161,15 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
     from lib.conversations.coordinator_progress import board_task_keys
     from lib.conversations.coordinator_task_history import CoordinatorTaskHistory
     from lib.project_dispatch.repository import ProjectDispatchRepository
-    from lib.project_dispatch.service import ProjectDispatchService
+    from lib.project_dispatch.service import HistoryBuildCancelled, ProjectDispatchService
 
+    cancelled = cancelled or (lambda: False)
+
+    def check_cancelled():
+        if cancelled():
+            raise HistoryBuildCancelled('Coordinator board read requester disconnected')
+
+    check_cancelled()
     tasks = head['board']['tasks']
     keys = board_task_keys(head)
     try:
@@ -184,6 +191,7 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
     # size-dependent threshold, and preserves board order.
     links, uses = [], {}
     for task, task_key in zip(tasks, keys):
+        check_cancelled()
         record = history.get(task_key) or {}
         blocker = task.get('blocker') if isinstance(task.get('blocker'), dict) else {}
         blocker_id = blocker.get('assignmentId') if blocker.get('kind') == 'active_dispatch' else None
@@ -203,6 +211,7 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
     resolved = {}
     if hydrate:
         for task, _, assignment_id, _, _ in links:
+            check_cancelled()
             if not assignment_id or task['status'] not in _OPEN or assignment_id in resolved:
                 continue
             row = _linked_row(repository, owner, project, scope, assignment_id, tenant_id, witness=witness)
@@ -210,8 +219,9 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
                 resolved[assignment_id] = row
     batch = None
     if resolved:
+        check_cancelled()
         try:
-            batch = service.settlement_evidence(list(resolved.values()))
+            batch = service.settlement_evidence(list(resolved.values()), cancelled=cancelled)
         except Exception:
             logger.debug('Task-board progress batch unavailable', exc_info=True)
     rows, stalled, unverified = [], [], []
@@ -219,6 +229,7 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
     # failures retry per row. Recheck reused evidence before publishing it.
     observed, reused = {}, set()
     for task, task_key, assignment_id, source, work_row in links:
+        check_cancelled()
         evidence = {'taskKey': task_key, 'status': task['status'], 'phase': _phase_for_unlinked(task)}
         if assignment_id:
             evidence['assignmentId'] = assignment_id
@@ -266,12 +277,14 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
         rows.append(evidence)
     currents, recheck = {}, None
     for assignment_id in reused:
+        check_cancelled()
         current = _linked_row(repository, owner, project, scope, assignment_id, tenant_id, witness=witness)
         if current is not None:
             currents[assignment_id] = current
     if currents:
+        check_cancelled()
         try:
-            recheck = service.settlement_evidence(list(currents.values()))
+            recheck = service.settlement_evidence(list(currents.values()), cancelled=cancelled)
         except Exception:
             logger.debug('Task-board progress recheck batch unavailable', exc_info=True)
     for assignment_id in reused:

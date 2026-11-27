@@ -84,6 +84,11 @@ def _hydrate(store, scope, head, principal, documents, records, candidates):
     records.update(_records(points))
     documents.update(points)
     service = ProjectDispatchService(repository)
+    try:
+        evidence = service.settlement_evidence([row for row, _, _ in candidates])
+    except Exception:
+        logger.debug('Older-request evidence batch unavailable', exc_info=True)
+        evidence = None
     groups, witnesses = {}, []
     for row, budget_id, source in candidates:
         budget = records['requestBudgets', budget_id]
@@ -98,7 +103,8 @@ def _hydrate(store, scope, head, principal, documents, records, candidates):
         try:
             admission = repository._admission(row)
             repository.validate_own(admission, value=value)
-            view = service._view(row, settlement_only=True, diagnostic_receipts=True)
+            view = service._view(row, settlement_only=True, diagnostic_receipts=True,
+                                 evidence=evidence)
             phase = _phase(view)
             repository.validate_own(admission, value=value)
         except Exception:

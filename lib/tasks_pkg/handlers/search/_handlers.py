@@ -213,10 +213,9 @@ def _handle_web_search_batch(task, tc, fn_name, tc_id, fn_args, queries, rn, rou
     freshness = fn_args.get('freshness', '')
     batch_vertical = fn_args.get('vertical', 'auto')
     ui_language = str(cfg.get('uiLang') or '')
-    MAX_BATCH = 5
 
     query_specs = []  # list of (query_str, freshness_str, vertical_str)
-    for spec in queries[:MAX_BATCH]:
+    for spec in queries:
         if isinstance(spec, dict):
             q = spec.get('query', '')
             f = spec.get('freshness', '') or freshness

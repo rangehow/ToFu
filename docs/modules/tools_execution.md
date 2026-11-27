@@ -293,6 +293,8 @@ Tool Search accepts at most 512 query characters plus 128-character namespace an
 
 **A failed first connect is retried (decision 2026-11-17):** Problem—a process's MCP auto-connect (then run by the execution host and each execution shard) failed transiently for some servers, e.g. concurrent npx launches racing on the shared npm cache exited before the handshake, and the keepalive revisits only live servers and servers in reconnect backoff, so such a process lacked the server for its whole life and the late-connect authority refresh had nothing to pick up. Decision—`MCPBridge.connect_all` records a failed server's row and a circuit-breaker failure, so the keepalive retries it with the existing reconnect backoff (`MCP_BREAKER_BASE_BACKOFF`/`MCP_BREAKER_MAX_BACKOFF`); a retry whose stored row is now disabled forgets the server, and a reconcile `disconnect` forgets a server still in backoff. A failed reconcile `connect` (a server added at runtime; measured 2026-11-18 timing out at `initialize` under a 19-shard burst) takes the same path (`lib/mcp/startup.py::_reconcile_one`). Alternatives rejected—a dedicated startup retry loop adds its own count and interval; reconnecting from Turn assembly couples tool assembly to process lifecycle. Specs: `tests/mcp_protocol/test_mcp_initial_connect_recovery.py`.
 
+**web_search batch occurrences:** The model schema declares no batch-count limit. Each valid `queries` entry is a separate search, including repeated queries with different or identical options; the shared demand executor starts eligible entries and restores input order for the response. Ordinary dispatch and streaming prefetch use the shared batch executor with their existing per-query search, cancellation and failure semantics. Successful records retain query/source identities and a failing entry is reported at its own position; existing model-view budgets and owner-scoped canonical-retention policy remain independent of execution. **Problem:** an internal five-entry slice silently skipped otherwise accepted searches in both lanes. **Decision:** traverse the complete declared batch. **Alternative rejected:** an invented admission cap or a local execution window would change the advertised contract rather than execute the request. Verify `tests/tasks_pkg/test_web_search_batch_model_entry.py` and `tests/tasks_pkg/test_batch_abort_outcomes.py`.
+
 **web_search query length (decision 2026-10-27):** Problem—a 3,510-character slide brief sent as a search query (15.9-16.4 KB request URLs) was refused by every engine (HTTP 414/400, a transport failure), and the repeated failures opened every engine's circuit breaker for 120 s. Decision—`WEB_SEARCH_MAX_QUERY_CHARS` in `lib/tools/search.py` (400 characters, surrounding whitespace excluded) is enforced per query by both the serial handler and the streaming prefetch through `oversized_query_refusal` in `lib/tasks_pkg/handlers/search/_presentation.py`. The model receives the query's length and the limit and is asked to shorten it to keywords; a batch's other queries still run. A single-query refusal precedes search-runtime activation and is non-cacheable, so the serial handler settles that exact occurrence. tofu-search's `perform_web_search` refuses the same bound (`query_too_long`) for direct callers such as production research; evidence and measurement live in `packages/tofu-search/docs/free-search.md`. The host keeps its own constant because it must run against the published tofu-search 0.12.25, which lacks it; `tests/tasks_pkg/test_web_search_query_limit.py` pins equal behavior. Alternatives rejected—silent truncation changes what is searched without the model knowing; a schema `maxLength` makes argument admission reject the whole batch and is dropped by the Kimi MFJS projection, so it cannot express a per-query refusal.
 
 Bounded `tool_wire_projection` evidence records ordered final names, tokens, and an opaque fingerprint without full schemas; names or token counts do not prove byte stability.
@@ -670,6 +672,30 @@ Decision: `lib/project_mod/glob_match.py` is the one parser and matcher. It repr
 Measurement (this repository's tracked paths, repeated to 88,844): `*.py`, `*.{ts,js}` and `Dockerfile` take about 0.5 µs per path through the literal prefilters (fnmatch: 0.6 µs); globs that reach the offset program take 1–4 µs per path (`test_*.py` 1.4 µs, `{lib,tests}/**/*.{py,pyi}` 3.1 µs). Verification: `tests/project_mod/test_glob_match.py` compares selections with the real rg, fd and GNU grep binaries (including ripgrep's negated class that crosses `/`), and covers refusals, GNU spellings and their argv budget, and non-backtracking; `tests/project_mod/test_tree_index.py::TestGlobSyntax` runs brace selections, refusals, GNU routing and path scoping through the index, rg, GNU grep, fd and Python backends and through batch entries.
 ## Complete project batch execution
 Problem: `read_files`, `search_files` and `find_files` silently executed only the first 20 batch entries. Private output budgets then clipped reads at 50 MiB and stopped search batches at 100,000 characters. Producer read receipts also dropped entries after 20, concealing which operations actually ran. Decision: execute every batch entry under the existing individual read/search authority, preserve each result/error and every producer receipt, and pass the complete combined result to the shared result-envelope boundary. Tool schemas disclose complete execution. Model previews remain finite views, never execution quotas.
+
+`read_files` occurrences remain distinct as well. Problem: same-file
+ranges were sorted and coalesced within an arbitrary 40-line gap; a real Turn
+requested one document at 1–90 and 124–176 while the model received 1–176, and
+an independent `[{start_line:1,end_line:2},{start_line:4,end_line:5}]` read
+returned 1–5. A second occurrence of `{start_line:4}` could also disappear
+after an earlier bounded range, while an omitted end beside a bounded sibling
+stopped at the sibling's end. Decision: execute every original occurrence in
+request order. Start is 1 when omitted, end is EOF when omitted, and bounds stay
+inclusive; reversed pairs are repaired and announced, empty/out-of-bounds
+ranges error, and one occurrence's result never represents another. This
+removes the gap-coalescing optimization rather than adding a threshold.
+Ordering, path identity, duplicate occurrences, access refusals and failure
+receipts remain visible through the ordinary model projection; a missing
+producer occurrence is `unknown`, never `ok`. Repeated ranges in one call
+intentionally cost repeated reads. Alternatives considered: retain exact-range
+merging while also projecting every original range would make the visible body
+disagree with per-occurrence status and errors; a new dedup/overlap knob would
+violate the no-new-tuning rule. `tests/project_mod/test_read_files_batch_ranges.py`
+verifies separated/adjacent/overlapping/out-of-order/duplicate/open-ended and
+out-of-bounds ranges through both legacy and v2 model receipts, cross-root and
+symlink refusals, malformed partial batches, empty files, artifact cursors and
+source recovery; `test_read_files_reversed_range.py` retains reversed-range
+repair and display parity.
 
 The file-result normalizer retains every identity/status. The existing model view can show up to 64 file previews; summaries explicitly name that window for larger batches instead of claiming that every file is visible. Artifact policy stores the complete raw batch through `ToolResultArtifactRepository`; source policy retains its existing bounded re-read affordance and paired original call. Existing 8k artifact/24k source and aggregate round token accounting, owner checks, per-file range semantics, binary/media handling and real failures remain authoritative. This does not assert constant batch RAM or retire the independent whole-file policies.
 

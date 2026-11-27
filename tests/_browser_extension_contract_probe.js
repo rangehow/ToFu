@@ -1975,6 +1975,11 @@ const probes = {
   navigateGuard: navigateGuardProbe,
   automationOwnership: automationOwnershipProbe,
   fetch: fetchProbe,
+  ...Object.fromEntries(['200', '403', '429', '404', '500', 'redirect', 'missing',
+    'failed', 'redirect-failed', 'same-url-redirect', 'ambiguous',
+    'detached', 'loader-changed', 'document-changed'].map(scenario => [
+    `mainDocument:${scenario}`, () => require('./support/browser_main_document_probe.cjs')(
+      {context, chrome, vm, scenario})])),
   fileTransferCleanup: fileTransferCleanupProbe,
   fileTransferDeadline: fileTransferDeadlineProbe,
   ...Object.fromEntries([

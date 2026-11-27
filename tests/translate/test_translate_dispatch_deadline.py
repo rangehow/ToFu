@@ -393,10 +393,12 @@ def test_translation_owner_abort_propagates_without_outer_retry(monkeypatch):
 @pytest.mark.parametrize('error_type,status_code', [
     ('bad_request', 400),
     ('request_scoped', 404),
+    ('provider_policy', 400),
 ])
 def test_deterministic_dispatch_rejection_has_no_outer_retry(
         monkeypatch, error_type, status_code):
     from lib.llm import BadRequestError, RequestScopedError
+    from lib.llm.llm_errors import ProviderInputPolicyError
     from lib.translate.engine import _engine
 
     calls = {'n': 0}
@@ -405,12 +407,15 @@ def test_deterministic_dispatch_rejection_has_no_outer_retry(
     monkeypatch.setattr(
         'lib.llm_dispatch.factory.get_dispatcher', lambda: object())
     monkeypatch.setattr(
-        _engine.time, 'sleep', lambda seconds: sleeps.append(seconds))
-    error = (
-        BadRequestError('unsupported request body')
-        if error_type == 'bad_request'
-        else RequestScopedError('model not found', status_code=status_code)
-    )
+        _engine._TranslationDeadline, 'sleep',
+        lambda _deadline, seconds: sleeps.append(seconds))
+    errors = {
+        'bad_request': BadRequestError('unsupported request body'),
+        'request_scoped': RequestScopedError('model not found', status_code=status_code),
+        'provider_policy': ProviderInputPolicyError(
+            'provider rejected input', model='translator', status_code=status_code),
+    }
+    error = errors[error_type]
 
     def reject(*_args, **_kwargs):
         calls['n'] += 1

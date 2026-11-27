@@ -19,6 +19,9 @@ from lib.storage_authority_sql.storage_capabilities import describe_mount
 
 logger = get_logger('tofu.storage.sidecar.preflight')
 
+# Read once so the Windows branch is drivable on any host (lib/server_boot/lock.py).
+_IS_WINDOWS = os.name == 'nt'
+
 
 @dataclass(slots=True)
 class PreflightReport:
@@ -78,6 +81,13 @@ class ProjectLease:
         """Reject maintenance/foreign Sidecars while a Web owner is live."""
         if not self._server_lock_path.exists():
             return
+        if _IS_WINDOWS:
+            # A Windows byte-range lock is MANDATORY: while the Web owner holds
+            # the first byte, reading the stamp raises ERROR_LOCK_VIOLATION
+            # (PermissionError), which is why the frozen desktop server could
+            # never start its sidecar. Probe the region instead of its text.
+            self._assert_windows_server_owner()
+            return
         handle = self._server_lock_path.open('rb')
         try:
             entry = handle.readline(512).decode('utf-8', 'replace').strip()
@@ -89,7 +99,7 @@ class ProjectLease:
             if (owner_pid is not None and self._server_owner_verifier is not None
                     and self._server_owner_verifier(owner_pid)):
                 return
-            if os.name == 'nt':  # pragma: no cover - Windows CI
+            if _IS_WINDOWS:  # pragma: no cover - Windows CI
                 if owner_pid is None:
                     raise StorageError(
                         'database_unavailable',
@@ -113,6 +123,36 @@ class ProjectLease:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         finally:
             handle.close()
+
+    def _assert_windows_server_owner(self) -> None:
+        """Refuse only when a region we cannot take is not our own parent.
+
+        ``server.py`` already refuses to start while another instance owns
+        this region, so a held region belongs to the parent that spawned this
+        sidecar. Only an explicit, still-live parent may continue; every other
+        holder is a foreign Web owner. (An owner started with TOFU_SKIP_LOCK=1
+        bypassed that admission check; the sidecar's own project lease in
+        ``acquire`` still fences two engines on one authority.)
+        """
+        import msvcrt
+
+        with self._server_lock_path.open('r+b') as handle:
+            handle.seek(0)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                parent = self._expected_parent_pid
+                import psutil
+
+                if parent and psutil.pid_exists(parent):
+                    return
+                raise StorageError(
+                    'database_unavailable',
+                    'A Web process still owns project storage',
+                    retryable=False,
+                ) from exc
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
     def _write_stamp(self, stamp: dict[str, object]) -> None:
         replacement = self._lease_path.with_suffix('.new')

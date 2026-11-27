@@ -359,3 +359,106 @@ def test_member_reconciliation_boundaries(mode):
     with compiled_typescript(QA, contents=_ENTRY) as bundle:
         run_harness(bundle, _BOUNDARIES, extra_targets=[os.fspath(REPORT), mode],
                     expect_pass=19, label='paper member boundaries '+mode)
+
+
+_LEGACY_NEGATIVE_CONTROLS = _SETUP + r"""
+function legacy(n) { const result=row(n); delete result.llmRound; return result; }
+// S2 is only a derived display address, never sufficient proof by itself.
+// This exact singleton object can move while neighbours disappear and arrive.
+{
+  const a=legacy(1), b=legacy(2), c=legacy(3), f=fixture([a,b,c]);
+  const retained=openAndFocus(f.root,2);
+  f.owner.toolRounds=[b]; f.paint();
+  check('same_object_survives_neighbour_removal',slot(f.root,2)===retained.slot
+    && retained.details.open && document.activeElement===retained.summary);
+  f.owner.toolRounds=[legacy(0),a,c,b,legacy(4)]; f.paint();
+  check('same_object_survives_neighbour_insertion_and_move',slot(f.root,2)===retained.slot
+    && retained.details.open && document.activeElement===retained.summary);
+}
+// Identical S2 and identical markup do not prove occurrence continuity.
+{
+  const a=legacy(1), b=legacy(2), c=legacy(3), f=fixture([a,b,c]);
+  const old=openAndFocus(f.root,2);
+  f.owner.toolRounds=[a,{...b},c]; f.paint();
+  check('new_object_same_synthetic_key_remounts',slot(f.root,2)!==old.slot
+    && !slot(f.root,2).querySelector('details').open && !old.summary.isConnected);
+  check('replacement_does_not_inherit_focus',document.activeElement===f.root
+    && !slot(f.root,2).contains(document.activeElement));
+}
+// Disappearance terminates continuity: later reinserting even the old object
+// cannot resurrect a previously discarded DOM node or disclosure state.
+{
+  const a=legacy(1), b=legacy(2), c=legacy(3), f=fixture([a,b,c]);
+  const old=openAndFocus(f.root,2);
+  f.owner.toolRounds=[a,c]; f.paint();
+  document.getElementById('outside').focus();
+  f.owner.toolRounds=[a,b,c]; f.paint();
+  check('removed_then_reinserted_object_remounts',slot(f.root,2)!==old.slot
+    && !slot(f.root,2).querySelector('details').open);
+  check('reinserted_object_does_not_steal_focus',document.activeElement.id==='outside');
+}
+// The same object reused across distinct messages or streams is not the same
+// reader-owned occurrence, even when paper, number and text are identical.
+{
+  const a=legacy(1), b=legacy(2), f=fixture([a,b]), old=openAndFocus(f.root,2);
+  if(mode==='qa') {
+    featureRegistry._paperQAHistory=[{...f.owner,toolRounds:[a,b]}];
+  } else {
+    f.view.stream={...f.owner,toolRounds:[a,b],segments:[]};
+  }
+  f.paint();
+  check('same_object_new_owner_remounts',slot(f.root,2)!==old.slot
+    && !slot(f.root,2).querySelector('details').open && !old.summary.isConnected);
+  check('same_object_new_owner_focus_safe',document.activeElement===f.root);
+}
+// Switching from a synthetic singleton to an actual LLM group changes the
+// grouping boundary even though the projected round object remains the same.
+{
+  const a=legacy(1), b=legacy(2), f=fixture([a,b]), old=openAndFocus(f.root,2);
+  b.llmRound=7; f.paint();
+  check('synthetic_to_real_group_remounts',slot(f.root,2)!==old.slot
+    && slot(f.root,2).closest('.ptool-turn').dataset.llmRound==='L7');
+  check('synthetic_to_real_group_focus_safe',document.activeElement===f.root);
+}
+// A scoped synthetic label still cannot cross an attempt boundary, even if
+// the very same mutable object is presented by the replacement attempt.
+{
+  const a=legacy(1), b=legacy(2); b.attemptId='synthetic-attempt-A';
+  const f=fixture([a,b]), old=openAndFocus(f.root,2);
+  check('scoped_synthetic_key',old.group.dataset.llmRound==='Asynthetic-attempt-A|S2');
+  b.attemptId='synthetic-attempt-B'; f.paint();
+  check('synthetic_attempt_change_remounts',slot(f.root,2)!==old.slot
+    && !slot(f.root,2).querySelector('details').open && document.activeElement===f.root);
+}
+// A synthetic label is not a durable parent identity: if a prior S2 wrapper
+// contains another member too, it cannot be retained merely because b survives.
+{
+  const a=legacy(1), b=legacy(2), f=fixture([a,b]), old=openAndFocus(f.root,2);
+  old.group.appendChild(slot(f.root,1));
+  a.query='Synthetic neighbour changed'; f.paint();
+  check('synthetic_aggregate_is_not_a_stable_parent',slot(f.root,2).closest('.ptool-turn')!==old.group
+    && slot(f.root,2)!==old.slot && !old.summary.isConnected);
+  check('synthetic_aggregate_focus_safe',document.activeElement===f.root);
+}
+// Repeating exactly the same object makes its task-local address ambiguous;
+// neither resulting occurrence inherits its old slot, while an independent
+// unique neighbour retains its own focus and disclosure state.
+{
+  const a=legacy(1), b=legacy(2), c=legacy(3), f=fixture([a,b,c]);
+  const old=openAndFocus(f.root,2), neighbour=openAndFocus(f.root,3);
+  f.owner.toolRounds=[a,b,b,c]; f.paint();
+  const duplicates=[...f.root.querySelectorAll('.ptool-turn > [data-prn="2"]')];
+  check('same_object_duplicate_fails_closed',duplicates.length===2
+    && duplicates.every(item=>item!==old.slot && !item.querySelector('details').open));
+  check('duplicate_does_not_disturb_unique_neighbour',slot(f.root,3)===neighbour.slot
+    && neighbour.details.open && document.activeElement===neighbour.summary);
+}
+report();
+"""
+
+
+@pytest.mark.parametrize('mode', ['qa', 'report'])
+def test_synthetic_group_identity_negative_controls(mode):
+    with compiled_typescript(QA, contents=_ENTRY) as bundle:
+        run_harness(bundle, _LEGACY_NEGATIVE_CONTROLS, extra_targets=[os.fspath(REPORT), mode],
+                    expect_pass=16, label='synthetic group identity '+mode)

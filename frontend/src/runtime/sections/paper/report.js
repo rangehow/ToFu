@@ -538,8 +538,9 @@ function _teardownReadingTracker(silent) {
   }
 }
 
-/* Reuse a batch only when its real group key is unique on both sides and a
- * unique round survives. Missing or ambiguous identities fail closed. */
+/* Reuse a uniquely keyed batch only with a surviving unique round. A derived
+ * S<roundNum> is no batch identity: only a matching singleton address and the
+ * same surviving object can justify reuse. Ambiguous identities fail closed. */
 function _reconcilePaperReportTools(root, html, rounds) {
   var template = document.createElement('template');
   template.innerHTML = html;
@@ -562,7 +563,10 @@ function _reconcilePaperReportTools(root, html, rounds) {
     entries.forEach(function (entry) { entry.ids.forEach(function (id) { counts.set(id, (counts.get(id) || 0) + 1); }); });
     entries.forEach(function (entry) {
       function unique(id) { return !!id && counts.get(id) === 1; }
-      entry.valid = !!entry.key && !/#\d+$/.test(entry.key) && entry.ids.some(unique);
+      var synthetic = /(?:^|\|)S(\d+)$/.exec(entry.key);
+      var syntheticSingleton = !synthetic || (entry.slots.length === 1
+        && entry.slots[0].dataset.prn === synthetic[1]);
+      entry.valid = !!entry.key && !/#\d+$/.test(entry.key) && syntheticSingleton && entry.ids.some(unique);
       entry.ambiguous = !entry.valid || !entry.ids.every(unique);
     });
     return entries;

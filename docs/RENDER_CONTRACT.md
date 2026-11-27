@@ -1128,9 +1128,12 @@ object survives. Each direct round slot independently requires the same object,
 unchanged unique round address and compatible presenter key: one surviving
 sibling never authorizes state reuse for a replacement. Missing, duplicated or
 rehydrated member identities remount without discarding provably surviving
-siblings; nested `data-prn` in a tool card is not a round slot. Synthetic group
-keys for rounds without an LLM-round value are still scoped by the surviving
-object. This conservative rule can lose a nested fold on a reconstructed
+siblings; nested `data-prn` in a tool card is not a round slot. A synthetic
+`S<roundNum>` is a display address, not a durable parent identity: it can only
+retain a singleton group when both slots have that address and refer to the
+same unique surviving round object within the same message/stream. Aggregated,
+replaced, removed/reinserted or owner-switched synthetic groups remount rather
+than borrowing state. This conservative rule can lose a nested fold on a reconstructed
 snapshot; it never invents identity from position. A final report retains its
 tools even without a Markdown renderer. Stop remains read-only and non-persistent,
 but a later authoritative partial snapshot repaints the stopped view, including

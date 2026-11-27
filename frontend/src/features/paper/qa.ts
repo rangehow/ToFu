@@ -182,9 +182,10 @@ export function qaMsgInnerHtml(message: QAMessage): string {
   return inner;
 }
 
-/* A batch key is usable only when it is unique on BOTH sides and the same
- * unique round survives. Missing/repeated identities deliberately remount;
- * no position or changing first child is treated as a durable identity. */
+/* An actual batch key is only one fence: it must be unique on both sides and
+ * contain a surviving uniquely addressed round. A synthetic S<roundNum> is
+ * not a batch identity: it is usable only as a singleton address coupled to
+ * that exact surviving object. Missing/repeated identities fail closed. */
 function reconcilePaperQAMessage(root: QAElement, html: string, rounds: QAToolRound[]): void {
   const template = document.createElement('template');
   template.innerHTML = html;
@@ -210,7 +211,11 @@ function reconcilePaperQAMessage(root: QAElement, html: string, rounds: QAToolRo
     for (const entry of entries) for (const id of entry.ids) counts.set(id, (counts.get(id) ?? 0) + 1);
     for (const entry of entries) {
       const unique = (id: QAToolRound | undefined) => Boolean(id) && counts.get(id) === 1;
-      entry.valid = Boolean(entry.key) && !/#\d+$/.test(entry.key) && entry.ids.some(unique);
+      const synthetic = /(?:^|\|)S(\d+)$/.exec(entry.key);
+      const syntheticSingleton = !synthetic || (entry.slots.length === 1
+        && entry.slots[0].dataset.prn === synthetic[1]);
+      entry.valid = Boolean(entry.key) && !/#\d+$/.test(entry.key)
+        && syntheticSingleton && entry.ids.some(unique);
       entry.ambiguous = !entry.valid || !entry.ids.every(unique);
     }
     return entries;

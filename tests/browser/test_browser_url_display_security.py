@@ -34,6 +34,7 @@ def browser_world(tmp_path, monkeypatch):
     import lib.browser.tab_titles as titles
     import lib.browser.tool_runtime as runtime_module
     import lib.tasks_pkg.executor._finalize as finalize
+    import lib.tasks_pkg.compaction._budget as budget
     import lib.tasks_pkg.tool_dispatch._heartbeat as heartbeat
     import lib.tasks_pkg.tool_dispatch._pipeline as pipeline
     from lib.tool_results.credential_redaction import KnownCredentialRedactor
@@ -44,6 +45,9 @@ def browser_world(tmp_path, monkeypatch):
         raise AssertionError('network forbidden in synthetic browser test')
     monkeypatch.setattr(socket.socket, 'connect', no_network)
     monkeypatch.setattr(socket, 'create_connection', no_network)
+    def no_storage(*args, **kwargs):
+        raise RuntimeError('synthetic canonical retention unavailable')
+    monkeypatch.setattr(budget, 'persist_result', no_storage)
     monkeypatch.setattr(resolve, '_work_tabs', OrderedDict())
     monkeypatch.setattr(titles, 'ingest_tab_list', lambda *args: None)
 
@@ -57,8 +61,8 @@ def browser_world(tmp_path, monkeypatch):
             {'domain': 'a.test', 'client_id': DEVICE, 'profile': 'synthetic'}]})
     monkeypatch.setattr(access, 'grant_write', lambda *a, **kw: pytest.fail('unexpected permission change'))
     monkeypatch.setattr(queue, 'get_connected_clients', lambda owner_user_id: (
-        [{'client_id': DEVICE}] if str(owner_user_id) == OWNER else []))
-    monkeypatch.setattr(queue, 'client_owner_user_id', lambda client_id: OWNER)
+        [{'client_id': world['device']}] if str(owner_user_id) == world['owner'] else []))
+    monkeypatch.setattr(queue, 'client_owner_user_id', lambda client_id: world['owner'])
     monkeypatch.setattr(queue, 'wait_for_connected_clients', lambda **kwargs: [])
     monkeypatch.setattr(protocol, 'client_protocol', lambda client_id: {
         'client_id': client_id, 'profile': 'synthetic'})
@@ -71,11 +75,15 @@ def browser_world(tmp_path, monkeypatch):
         monkeypatch.setattr(module, 'append_event', record, raising=False)
 
     world = {'tabs': [{'id': 7, 'title': 'T 示例', 'url': URL}],
-             'calls': [], 'events': events}
+             'calls': [], 'events': events, 'owner': OWNER, 'device': DEVICE,
+             'script': {}}
 
     def send(command, params=None, timeout=None, **route):
         world['calls'].append((command, params, route))
-        assert route['owner_user_id'] == OWNER and route['client_id'] == DEVICE
+        assert route['owner_user_id'] == world['owner'] and route['client_id'] == world['device']
+        if command in world['script']:
+            entry = world['script'][command]
+            return entry(params) if callable(entry) else entry
         if command == 'list_tabs':
             if 'raw_tabs' in world:
                 return world['raw_tabs'], None
@@ -114,13 +122,14 @@ def _run(world, name='browser_list_tabs', args=None, envelope='legacy', owner=OW
 
     args = args or {}
     call_id = uuid.uuid4().hex
-    _, row, _ = _build_tool_round_entry(name, args, call_id, '{}', 1, False)
-    assert tool_registry.lookup(name, row) is not None, 'real browser handler must be registered'
     task = {'id': 'synthetic-' + call_id, 'convId': '', '_userId': int(owner),
             'status': 'running', 'aborted': False, '_transientRuntime': True,
             'model': 'test-model', 'events': [], 'events_lock': threading.Lock(),
             '_dispatch_heartbeat': 0.0, '_t_last_event': 0.0, '_attended': False,
             'config': {'tools': {'resultEnvelope': envelope}}}
+    _, row, world['start_event'] = _build_tool_round_entry(
+        name, args, call_id, '{}', 1, False, task=task)
+    assert tool_registry.lookup(name, row) is not None, 'real browser handler must be registered'
     call = {'id': call_id, 'type': 'function', 'function': {
         'name': name, 'arguments': json.dumps(args)}}
     parsed = (call, name, call_id, args, row['roundNum'], row, None)

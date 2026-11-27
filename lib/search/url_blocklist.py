@@ -154,7 +154,9 @@ def _entry_parts(entry: str):
         text = text.split('://', 1)[1]
     elif '://' in text:
         return None
-    text = text.split('?', 1)[0].split('#', 1)[0].strip('/')
+    # Leading separators are accepted for compatibility; trailing separators
+    # belong to the operator's path prefix and must not be discarded.
+    text = text.split('?', 1)[0].split('#', 1)[0].lstrip('/')
     if not text:
         return None
     authority, _, path = text.partition('/')
@@ -208,19 +210,27 @@ def _segment_matches(pattern: str, segment: str) -> bool:
     return re.fullmatch('.*'.join(parts), segment) is not None
 
 
-def _segments_match(pattern: list[str], segments: list[str]) -> bool:
+def _segments_match(pattern: list[str], segments: list[str], *, require_separator: bool = False) -> bool:
     if not pattern:
-        return True
+        return bool(segments) if require_separator else True
     head, rest = pattern[0], pattern[1:]
     if head == '**':
-        return any(_segments_match(rest, segments[start:]) for start in range(len(segments) + 1))
-    return bool(segments) and _segment_matches(head, segments[0]) and _segments_match(rest, segments[1:])
+        return any(_segments_match(rest, segments[start:], require_separator=require_separator)
+                   for start in range(len(segments) + 1))
+    return (bool(segments) and _segment_matches(head, segments[0])
+            and _segments_match(rest, segments[1:], require_separator=require_separator))
 
 
 def _path_matches(path: str, prefix: str, wildcard: bool) -> bool:
     if not wildcard:
         return path.startswith(prefix.replace(_LITERAL_STAR, '*'))
-    return _segments_match(prefix.split('/')[1:], path.split('/')[1:])
+    # A terminal slash requires a separator after the matched segment. It is
+    # not an empty final segment: both /name/ and /name/child must match.
+    require_separator = prefix.endswith('/')
+    if require_separator:
+        prefix = prefix[:-1]
+    return _segments_match(prefix.split('/')[1:], path.split('/')[1:],
+                           require_separator=require_separator)
 
 
 def blocked_url(url: str, entries) -> str | None:

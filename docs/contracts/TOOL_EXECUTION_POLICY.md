@@ -29,7 +29,15 @@ to the standalone package as `tofu_search/generated_url_blocklist.py` by
 
 * ``example.com`` — host rule: exact host and subdomains, any port.
 * ``example.com/private`` — URL-prefix rule: the path must start with this
-  prefix (prefix semantics, not whole-segment equality).
+  prefix (prefix semantics, not whole-segment equality), so it also matches
+  ``/private-more``. A configured trailing separator is part of the prefix:
+  ``example.com/private/`` matches ``/private/`` and ``/private/file`` but not
+  ``/private``, ``/private-more`` or ``/privateness/file``. Root ``/`` covers
+  the host's paths. Repeated slashes participate in the same raw and normalized
+  path variants; matching an ambiguous decoded or normalized variant still
+  refuses the request. A trailing slash on a glob similarly requires a path
+  separator after its final matched segment. Unblocking one scope does not
+  remove the otherwise identical rule with the other trailing-slash scope.
 * ``example.com/*/name`` — ``*`` matches exactly one path segment, so one
   entry can cover the same repository or directory under every owner.
 * ``example.com/**/name`` — ``**`` matches any number of segments (none
@@ -72,7 +80,11 @@ default ports could evade a literal comparison. **Decision:** compare both
 sides in this one policy before each actual request; when several server path
 interpretations are possible, refuse if any matches. **Alternatives rejected:**
 rejecting all IDNs or ports, relying only on the final response (already sent),
-or duplicating browser-specific matching rules.
+or duplicating browser-specific matching rules. **Trailing separator:**
+stripping the operator's final slash widened a directory-only ban into a
+sibling-prefix ban, and made distinct saved rules indistinguishable on unblock.
+Keeping the separator in the single authority preserves explicit scope;
+stripping it or adding a second matcher was rejected.
 
 The glob forms exist because a benchmark copy is often nested deep inside an
 unrelated repository or proxied through another host
@@ -203,6 +215,9 @@ writes fetch-quality skips only), `tests/evaluations/test_tb_source_guard.py`
 `packages/tofu-search/tests/test_url_blocklist_canonical.py` (original,
 Requests-prepared and WHATWG URL forms, ambiguous-path refusals, scoped
 configurations and a controlled transport),
+`packages/tofu-search/tests/test_url_blocklist_trailing_slash.py` and
+`tests/search/test_operator_ban_trailing_slash.py` (explicit separator scope,
+redirects, actual scratch settings persistence and socket-prohibited fetch),
 `tests/search/test_operator_ban_roundtrip.py` (scratch Settings API and tool
 round-trip), `tests/tasks_pkg/test_operator_ban_real_tool.py` (actual search
 and fetch handlers, including relative redirects), and the

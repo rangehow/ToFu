@@ -1,0 +1,724 @@
+{
+  "metric": "synthetic-jsdom-real-presence-api-transport-fake-fetch",
+  "units": "ms",
+  "limitations": "no OS-wide network/IPC sandbox; fake fetch + JS-level guard only; no browser/layout/production/network",
+  "clock": "node:perf_hooks monotonic performance.now; T0 immediately before retained presence invocation",
+  "work_definition": "real sidebar row meta is coordinatorProgress.sidebar.active, not loading/placeholder",
+  "final_definition": "real sidebar refresh promise fulfilled after report response and work meta visible (report is read/no unread override)",
+  "quantile": "nearest-rank ceil(p*N), excluding null; observed coverage explicit",
+  "samples_per_scenario_per_version": 2,
+  "warmups_per_scenario_per_version": 2,
+  "node": "v22.6.0",
+  "jsdom": "25.0.1",
+  "esbuild": "0.28.1",
+  "scenarios": [
+    {
+      "name": "report_slow",
+      "delays": {
+        "binding": 3,
+        "progress": 7,
+        "reports": 80,
+        "workers": 1
+      }
+    },
+    {
+      "name": "all_fast",
+      "delays": {
+        "binding": 3,
+        "progress": 7,
+        "reports": 25,
+        "workers": 1
+      }
+    }
+  ],
+  "blobs": {
+    "main": {
+      "frontend/src/runtime/sections/presence.js": "a833740bad1927c52c2b3b85f930b64281d02cd3",
+      "frontend/src/features/project-coordination-surface.ts": "c49a42840ff2a4d179aada8688c9091169d4167d",
+      "frontend/src/features/project-coordination-read-join.ts": "aa433988641e45a1f8adc40364dd44ad662e208a",
+      "frontend/src/api/endpoint-registry/project.ts": "7b9ac7ec474093727cf81dddf6e6700008e12e5c",
+      "frontend/src/api/endpoint-registry/ports.ts": "02790f20b1498b71ac02b538d56750afb22326de",
+      "frontend/src/api/transport.ts": "3734bdb999ea24d7de887281838f3e18e6a64693"
+    },
+    "candidate": {
+      "frontend/src/runtime/sections/presence.js": "7f401e94d66d4dbb796cd3d07e33743f56eba904",
+      "frontend/src/features/project-coordination-surface.ts": "459b1fc0d140e3aa13031ec2a67753bab4256f0f",
+      "frontend/src/features/project-coordination-read-join.ts": "9c2ab0b09db8d68b7b578c03fcb8e13859197441",
+      "frontend/src/api/endpoint-registry/project.ts": "7b9ac7ec474093727cf81dddf6e6700008e12e5c",
+      "frontend/src/api/endpoint-registry/ports.ts": "02790f20b1498b71ac02b538d56750afb22326de",
+      "frontend/src/api/transport.ts": "3734bdb999ea24d7de887281838f3e18e6a64693"
+    }
+  },
+  "summaries": [
+    {
+      "version": "main",
+      "sha": "b60c9dbdebfa7ad174dd14752caec10a8103411d",
+      "scenario": "report_slow",
+      "n": 2,
+      "completed": 2,
+      "navigation_ms": {
+        "observed": 2,
+        "p50": 5.579,
+        "p95": 9.586,
+        "min": 5.579,
+        "max": 9.586
+      },
+      "work_ms": {
+        "observed": 2,
+        "p50": 85.07,
+        "p95": 87.649,
+        "min": 85.07,
+        "max": 87.649
+      },
+      "final_ms": {
+        "observed": 2,
+        "p50": 85.182,
+        "p95": 87.803,
+        "min": 85.182,
+        "max": 87.803
+      },
+      "http_count": {
+        "observed": 2,
+        "p50": 3,
+        "p95": 3,
+        "min": 3,
+        "max": 3
+      }
+    },
+    {
+      "version": "candidate",
+      "sha": "a6ff46ec93155332991e34e5b3e4d06c5345900e",
+      "scenario": "report_slow",
+      "n": 2,
+      "completed": 2,
+      "navigation_ms": {
+        "observed": 2,
+        "p50": 6.073,
+        "p95": 15.162,
+        "min": 6.073,
+        "max": 15.162
+      },
+      "work_ms": {
+        "observed": 2,
+        "p50": 10.205,
+        "p95": 17.223,
+        "min": 10.205,
+        "max": 17.223
+      },
+      "final_ms": {
+        "observed": 2,
+        "p50": 84.936,
+        "p95": 86.141,
+        "min": 84.936,
+        "max": 86.141
+      },
+      "http_count": {
+        "observed": 2,
+        "p50": 3,
+        "p95": 3,
+        "min": 3,
+        "max": 3
+      }
+    },
+    {
+      "version": "main",
+      "sha": "b60c9dbdebfa7ad174dd14752caec10a8103411d",
+      "scenario": "all_fast",
+      "n": 2,
+      "completed": 2,
+      "navigation_ms": {
+        "observed": 2,
+        "p50": 4.664,
+        "p95": 4.738,
+        "min": 4.664,
+        "max": 4.738
+      },
+      "work_ms": {
+        "observed": 2,
+        "p50": 27.022,
+        "p95": 27.234,
+        "min": 27.022,
+        "max": 27.234
+      },
+      "final_ms": {
+        "observed": 2,
+        "p50": 27.065,
+        "p95": 27.278,
+        "min": 27.065,
+        "max": 27.278
+      },
+      "http_count": {
+        "observed": 2,
+        "p50": 3,
+        "p95": 3,
+        "min": 3,
+        "max": 3
+      }
+    },
+    {
+      "version": "candidate",
+      "sha": "a6ff46ec93155332991e34e5b3e4d06c5345900e",
+      "scenario": "all_fast",
+      "n": 2,
+      "completed": 2,
+      "navigation_ms": {
+        "observed": 2,
+        "p50": 4.609,
+        "p95": 4.9,
+        "min": 4.609,
+        "max": 4.9
+      },
+      "work_ms": {
+        "observed": 2,
+        "p50": 9.147,
+        "p95": 9.41,
+        "min": 9.147,
+        "max": 9.41
+      },
+      "final_ms": {
+        "observed": 2,
+        "p50": 28.297,
+        "p95": 28.538,
+        "min": 28.297,
+        "max": 28.538
+      },
+      "http_count": {
+        "observed": 2,
+        "p50": 3,
+        "p95": 3,
+        "min": 3,
+        "max": 3
+      }
+    }
+  ],
+  "rows": [
+    {
+      "version": "main",
+      "sha": "b60c9dbdebfa7ad174dd14752caec10a8103411d",
+      "scenario": "report_slow",
+      "iteration": -2,
+      "warmup": true,
+      "navigation_ms": 44.549,
+      "work_ms": 92.281,
+      "final_ms": 92.448,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 7.674,
+          "ended_ms": 24.374,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 8.11,
+          "ended_ms": 44.593,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 8.303,
+          "ended_ms": 88.258,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "version": "candidate",
+      "sha": "a6ff46ec93155332991e34e5b3e4d06c5345900e",
+      "scenario": "report_slow",
+      "iteration": -2,
+      "warmup": true,
+      "navigation_ms": 10.644,
+      "work_ms": 13.029,
+      "final_ms": 88.451,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 3.054,
+          "ended_ms": 6.953,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 3.279,
+          "ended_ms": 10.886,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 3.408,
+          "ended_ms": 83.972,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "version": "candidate",
+      "sha": "a6ff46ec93155332991e34e5b3e4d06c5345900e",
+      "scenario": "report_slow",
+      "iteration": -1,
+      "warmup": true,
+      "navigation_ms": 12.797,
+      "work_ms": 16.976,
+      "final_ms": 90.922,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 3.313,
+          "ended_ms": 8.491,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 3.484,
+          "ended_ms": 14.088,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 3.749,
+          "ended_ms": 83.295,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "version": "main",
+      "sha": "b60c9dbdebfa7ad174dd14752caec10a8103411d",
+      "scenario": "report_slow",
+      "iteration": -1,
+      "warmup": true,
+      "navigation_ms": 20.913,
+      "work_ms": 86.819,
+      "final_ms": 86.942,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 1.813,
+          "ended_ms": 17.731,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 1.963,
+          "ended_ms": 21.001,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 2.081,
+          "ended_ms": 82.532,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "version": "main",
+      "sha": "b60c9dbdebfa7ad174dd14752caec10a8103411d",
+      "scenario": "report_slow",
+      "iteration": 0,
+      "warmup": false,
+      "navigation_ms": 9.586,
+      "work_ms": 87.649,
+      "final_ms": 87.803,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 1.819,
+          "ended_ms": 5.505,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 1.987,
+          "ended_ms": 9.733,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 2.109,
+          "ended_ms": 82.691,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "version": "candidate",
+      "sha": "a6ff46ec93155332991e34e5b3e4d06c5345900e",
+      "scenario": "report_slow",
+      "iteration": 0,
+      "warmup": false,
+      "navigation_ms": 6.073,
+      "work_ms": 10.205,
+      "final_ms": 84.936,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 1.16,
+          "ended_ms": 3.796,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 1.262,
+          "ended_ms": 8.376,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 1.353,
+          "ended_ms": 81.061,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "version": "candidate",
+      "sha": "a6ff46ec93155332991e34e5b3e4d06c5345900e",
+      "scenario": "report_slow",
+      "iteration": 1,
+      "warmup": false,
+      "navigation_ms": 15.162,
+      "work_ms": 17.223,
+      "final_ms": 86.141,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 1.361,
+          "ended_ms": 12.677,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 1.488,
+          "ended_ms": 15.257,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 1.59,
+          "ended_ms": 81.88,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "version": "main",
+      "sha": "b60c9dbdebfa7ad174dd14752caec10a8103411d",
+      "scenario": "report_slow",
+      "iteration": 1,
+      "warmup": false,
+      "navigation_ms": 5.579,
+      "work_ms": 85.07,
+      "final_ms": 85.182,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 1.263,
+          "ended_ms": 3.918,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 1.381,
+          "ended_ms": 7.896,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 1.467,
+          "ended_ms": 81.11,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "version": "main",
+      "sha": "b60c9dbdebfa7ad174dd14752caec10a8103411d",
+      "scenario": "all_fast",
+      "iteration": -2,
+      "warmup": true,
+      "navigation_ms": 6.274,
+      "work_ms": 28.665,
+      "final_ms": 28.761,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 1.186,
+          "ended_ms": 4.136,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 1.419,
+          "ended_ms": 8.711,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 1.533,
+          "ended_ms": 26.424,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "version": "candidate",
+      "sha": "a6ff46ec93155332991e34e5b3e4d06c5345900e",
+      "scenario": "all_fast",
+      "iteration": -2,
+      "warmup": true,
+      "navigation_ms": 4.973,
+      "work_ms": 8.414,
+      "final_ms": 29.198,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 0.813,
+          "ended_ms": 3.642,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 0.894,
+          "ended_ms": 7.29,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 0.955,
+          "ended_ms": 26.166,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "version": "candidate",
+      "sha": "a6ff46ec93155332991e34e5b3e4d06c5345900e",
+      "scenario": "all_fast",
+      "iteration": -1,
+      "warmup": true,
+      "navigation_ms": 11.983,
+      "work_ms": 13.281,
+      "final_ms": 27.963,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 1.279,
+          "ended_ms": 10.032,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 1.387,
+          "ended_ms": 12.082,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 1.463,
+          "ended_ms": 26.585,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "version": "main",
+      "sha": "b60c9dbdebfa7ad174dd14752caec10a8103411d",
+      "scenario": "all_fast",
+      "iteration": -1,
+      "warmup": true,
+      "navigation_ms": 5.333,
+      "work_ms": 28.589,
+      "final_ms": 28.638,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 0.982,
+          "ended_ms": 3.995,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 1.087,
+          "ended_ms": 8.689,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 1.158,
+          "ended_ms": 26.937,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "version": "main",
+      "sha": "b60c9dbdebfa7ad174dd14752caec10a8103411d",
+      "scenario": "all_fast",
+      "iteration": 0,
+      "warmup": false,
+      "navigation_ms": 4.738,
+      "work_ms": 27.234,
+      "final_ms": 27.278,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 0.822,
+          "ended_ms": 3.514,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 0.913,
+          "ended_ms": 8.063,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 0.972,
+          "ended_ms": 25.739,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "version": "candidate",
+      "sha": "a6ff46ec93155332991e34e5b3e4d06c5345900e",
+      "scenario": "all_fast",
+      "iteration": 0,
+      "warmup": false,
+      "navigation_ms": 4.9,
+      "work_ms": 9.41,
+      "final_ms": 28.297,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 0.719,
+          "ended_ms": 3.438,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 0.802,
+          "ended_ms": 8.262,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 0.857,
+          "ended_ms": 26.797,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "version": "candidate",
+      "sha": "a6ff46ec93155332991e34e5b3e4d06c5345900e",
+      "scenario": "all_fast",
+      "iteration": 1,
+      "warmup": false,
+      "navigation_ms": 4.609,
+      "work_ms": 9.147,
+      "final_ms": 28.538,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 0.73,
+          "ended_ms": 3.285,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 0.818,
+          "ended_ms": 8.048,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 0.875,
+          "ended_ms": 26.937,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "version": "main",
+      "sha": "b60c9dbdebfa7ad174dd14752caec10a8103411d",
+      "scenario": "all_fast",
+      "iteration": 1,
+      "warmup": false,
+      "navigation_ms": 4.664,
+      "work_ms": 27.022,
+      "final_ms": 27.065,
+      "completed": true,
+      "final_state": "sidebar_refresh_settled_report_received_work_visible",
+      "http_count": 3,
+      "http": [
+        {
+          "name": "binding",
+          "at_ms": 0.824,
+          "ended_ms": 3.483,
+          "aborted": false
+        },
+        {
+          "name": "progress",
+          "at_ms": 0.898,
+          "ended_ms": 7.989,
+          "aborted": false
+        },
+        {
+          "name": "reports",
+          "at_ms": 0.953,
+          "ended_ms": 25.748,
+          "aborted": false
+        }
+      ]
+    }
+  ]
+}

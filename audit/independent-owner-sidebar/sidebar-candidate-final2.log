@@ -1,0 +1,47 @@
+revision=a6ff46ec93155332991e34e5b3e4d06c5345900e kind=candidate
+node=v22.6.0 jsdom=25.0.1 esbuild=0.28.1
+owners=git-tree presence.js, project-coordination-surface.ts, project-coordination-read-join.ts, project endpoint facade, HTTP transport
+boundary=synthetic fetch+DOM; Router and conversation-group neighbors stubbed; no real network
+OBS silent report completion: {"sameNode":false,"sameMarkup":true,"focusOnCurrentRow":true}
+FAIL ready binding+board paint while report hangs; preserve focus and identity on identical refresh
+AssertionError [ERR_ASSERTION]: identical visible projection should retain row identity
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:213:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:522:11
+PASS report 500 is explicit while valid binding and progress stay usable
+[ProjectCoordination] Binding read failed: code=generic status=500 requestId=76e16d-1
+PASS initial binding 500 paints a retry despite hanging progress and reports
+[ProjectCoordination] Binding read failed: code=generic status=401 requestId=cabb7c-4
+PASS binding HTTP 401 removes old visible and keyboard/click navigation before other reads settle
+[ProjectCoordination] Binding read failed: code=generic status=403 requestId=f3e117-4
+PASS binding HTTP 403 removes old visible and keyboard/click navigation before other reads settle
+[ProjectCoordination] Binding read failed: code=generic status=401 requestId=fe0c69-4
+PASS binding HTTP 401 blocks clicking the currently displayed stale row
+[ProjectCoordination] Binding read failed: code=generic status=403 requestId=140857-4
+PASS binding HTTP 403 blocks clicking the currently displayed stale row
+FAIL report HTTP 401 clears previously visible report even while progress hangs
+AssertionError [ERR_ASSERTION]: denied old report remains visible: <section class="coordination-leader" data-coordinator-id="synthetic-lead-A" tabindex="0" role="button" title="projectCoordination.report.unread · SYNTHETIC-REPORT-SECRET" data-unread="true"><span class="coordination-leader-mark" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><line x1="8" y1="8" x2="8" y2="3" stroke="currentColor" stroke-width="1" opacity="0.45"></line><line x1="8" y1="8" x2="3" y2="12" stroke="currentColor" stroke-width="1" opacity="0.45"></line><line x1="8" y1="8" x2="13" y2="12" stroke="currentColor" stroke-width="1" opacity="0.45"></line><circle cx="8" cy="8" r="2.6" fill="currentColor"></circle><circle cx="8" cy="3" r="1.4" fill="currentColor"></circle><circle cx="3" cy="12" r="1.4" fill="currentColor"></circle><circle cx="13" cy="12" r="1.4" fill="currentColor"></circle></svg></span><span class="coordination-leader-body"><span class="coordination-leader-label">projectCoordination.coordinator<span class="coordination-leader-unread" aria-label="projectCoordination.report.unread">•</span></span><span class="coordination-leader-meta">SYNTHETIC-REPORT-SECRET</span></span><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" title="sidebar.copyConvId" aria-label="sidebar.copyConvId" data-i18n-title="sidebar.copyConvId" data-i18n-aria-label="sidebar.copyConvId" data-coordination-focus="copy-coordinator-id">ID</button><span class="coordination-leader-go" aria-hidden="true">›</span></section>
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:296:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:522:11
+FAIL report HTTP 403 clears previously visible report even while progress hangs
+AssertionError [ERR_ASSERTION]: denied old report remains visible: <section class="coordination-leader" data-coordinator-id="synthetic-lead-A" tabindex="0" role="button" title="projectCoordination.report.unread · SYNTHETIC-REPORT-SECRET" data-unread="true"><span class="coordination-leader-mark" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><line x1="8" y1="8" x2="8" y2="3" stroke="currentColor" stroke-width="1" opacity="0.45"></line><line x1="8" y1="8" x2="3" y2="12" stroke="currentColor" stroke-width="1" opacity="0.45"></line><line x1="8" y1="8" x2="13" y2="12" stroke="currentColor" stroke-width="1" opacity="0.45"></line><circle cx="8" cy="8" r="2.6" fill="currentColor"></circle><circle cx="8" cy="3" r="1.4" fill="currentColor"></circle><circle cx="3" cy="12" r="1.4" fill="currentColor"></circle><circle cx="13" cy="12" r="1.4" fill="currentColor"></circle></svg></span><span class="coordination-leader-body"><span class="coordination-leader-label">projectCoordination.coordinator<span class="coordination-leader-unread" aria-label="projectCoordination.report.unread">•</span></span><span class="coordination-leader-meta">SYNTHETIC-REPORT-SECRET</span></span><button type="button" class="ui-btn ui-btn--ghost ui-btn--sm" title="sidebar.copyConvId" aria-label="sidebar.copyConvId" data-i18n-title="sidebar.copyConvId" data-i18n-aria-label="sidebar.copyConvId" data-coordination-focus="copy-coordinator-id">ID</button><span class="coordination-leader-go" aria-hidden="true">›</span></section>
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:296:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:522:11
+PASS report 403 eventually clears old report after stalled progress settles
+PASS progress HTTP 401 hides old board while report hangs
+PASS progress HTTP 403 hides old board while report hangs
+[ProjectCoordination] Binding read failed: code=generic status=401 requestId=0e44bd-4
+PASS binding HTTP 401 hides earlier unread content before authorizing a new owner
+[ProjectCoordination] Binding read failed: code=generic status=403 requestId=1fa018-4
+PASS binding HTTP 403 hides earlier unread content before authorizing a new owner
+PASS normal empty board differs from failed progress
+PASS cross-project progress and report with same leader/revision are rejected
+PASS fast project switch fences old responses even when fake HTTP ignores abort
+PASS fast conversation switch in same project fences earlier generation
+PASS identical completed push retains sidebar node and focus
+FAIL pagehide fences late completions and a fresh mount uses only fresh binding
+AssertionError [ERR_ASSERTION]: late work must not repaint a destroyed surface
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:453:12
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:522:11
+PASS pagehide clears host; late completions cannot repopulate it; fresh mount starts fresh
+PASS reconnect fences a hung same-project generation and late old HTTP responses
+RESULT revision=candidate total=22 pass=18 fail=4

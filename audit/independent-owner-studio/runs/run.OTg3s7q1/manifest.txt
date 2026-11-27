@@ -1,0 +1,35 @@
+candidate commit a6ff46ec93155332991e34e5b3e4d06c5345900e
+old commit b60c9dbdebfa7ad174dd14752caec10a8103411d
+v22.23.5
+
+== a6ff46ec93155332991e34e5b3e4d06c5345900e production blobs ==
+100644 blob 10e92e0a193bfbea25757707e297b8d3f74be61a	frontend/src/api/endpoint-registry/folders.ts
+100644 blob 02790f20b1498b71ac02b538d56750afb22326de	frontend/src/api/endpoint-registry/ports.ts
+100644 blob 7b9ac7ec474093727cf81dddf6e6700008e12e5c	frontend/src/api/endpoint-registry/project.ts
+100644 blob a672ef664120a6fcb07a624fd1930b0702fea14c	frontend/src/api/errors.ts
+100644 blob 3734bdb999ea24d7de887281838f3e18e6a64693	frontend/src/api/transport.ts
+100644 blob 83e5ada7e415d4883a1cf5b8a9662275d2d7d290	frontend/src/features/world/app.ts
+100644 blob 63d006c15d0b4eed98cbcb37dabba3813ed7bfda	frontend/src/features/world/brief.ts
+100644 blob b7ef58477061990e714f6ccaffbf6709fd9a69b9	frontend/src/features/world/facts.ts
+100644 blob 165b5a53145dccb47e5d05fa6eb026385671b11a	frontend/src/features/world/journal.ts
+100644 blob e832b5c2c3059eb0abf28ed05d6d9632fb21e11d	frontend/src/features/world/live.ts
+100644 blob 7a5d82b9cbc91734458d61e13cc7bd4d0137aea9	frontend/src/features/world/model.ts
+100644 blob 42c691072d8f8dece44e375530d8c2de05985258	frontend/src/features/world/office.ts
+100644 blob 62062221716c12a1473adda3f3d4e230946698f4	frontend/src/features/world/panel.ts
+100644 blob 8f34dbcf1f2a7c3c562678176609901dcfdb61f5	frontend/src/features/world/scene.ts
+
+== b60c9dbdebfa7ad174dd14752caec10a8103411d production blobs ==
+100644 blob 10e92e0a193bfbea25757707e297b8d3f74be61a	frontend/src/api/endpoint-registry/folders.ts
+100644 blob 02790f20b1498b71ac02b538d56750afb22326de	frontend/src/api/endpoint-registry/ports.ts
+100644 blob 7b9ac7ec474093727cf81dddf6e6700008e12e5c	frontend/src/api/endpoint-registry/project.ts
+100644 blob a672ef664120a6fcb07a624fd1930b0702fea14c	frontend/src/api/errors.ts
+100644 blob 3734bdb999ea24d7de887281838f3e18e6a64693	frontend/src/api/transport.ts
+100644 blob 4f7c2a25e07da77e810584159d2d2b3fa7f167a7	frontend/src/features/world/app.ts
+100644 blob 63d006c15d0b4eed98cbcb37dabba3813ed7bfda	frontend/src/features/world/brief.ts
+100644 blob fe4e0c073e65d39a393decf65b9d5633389c8339	frontend/src/features/world/facts.ts
+100644 blob 7614ae034cc2739c9ad88f5e94be6a65a6b2482a	frontend/src/features/world/journal.ts
+100644 blob 9b0eb6c625ff31b960d9ae62f1707c5daef6571c	frontend/src/features/world/live.ts
+100644 blob 7a5d82b9cbc91734458d61e13cc7bd4d0137aea9	frontend/src/features/world/model.ts
+100644 blob 42c691072d8f8dece44e375530d8c2de05985258	frontend/src/features/world/office.ts
+100644 blob b5884eb49c2d729f7ff47ceb4387360a0aa262b7	frontend/src/features/world/panel.ts
+100644 blob 8f34dbcf1f2a7c3c562678176609901dcfdb61f5	frontend/src/features/world/scene.ts

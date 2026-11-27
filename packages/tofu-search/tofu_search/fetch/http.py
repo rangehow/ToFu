@@ -309,7 +309,7 @@ def _browser_result(value, max_chars, url=''):
         # owns that response.
         return BrowserFetchResult('unavailable', reason='file_handoff')
     return BrowserFetchResult(
-        result.kind, None, result.http_status, result.retry_after,
+        result.kind, result.text, result.http_status, result.retry_after,
         result.url, result.reason)
 
 

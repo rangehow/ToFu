@@ -26,8 +26,9 @@ from lib.tasks_pkg.handlers.search._display import (
 )
 
 from lib.tasks_pkg.handlers.search._presentation import (
-    failed_search_observation, fetch_failure_text, format_search_observations,
-    join_fetch_results, oversized_query_refusal, search_observation,
+    failed_search_observation, fetch_failure_text, fetch_result_with_images,
+    format_search_observations, join_fetch_results, oversized_query_refusal,
+    retain_fetch_sources, search_observation,
 )
 
 logger = get_logger(__name__)
@@ -437,25 +438,9 @@ def _handle_fetch_url(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
     # dispatcher's multimodal protocol can project the images to the model.
     item_images = tuple(item.get('image_contents') or ())
 
-    def _with_images(text):
-        if not item_images:
-            return text
-        from lib.mcp.result_content import MCPToolResult
-        return MCPToolResult(text, image_contents=item_images)
-
-    def _retain_fetched_source(text):
-        original = item.get('fetched_source')
-        if not original or item_images:
-            return _with_images(text)
-        from lib.tools.result_value import (CapturedToolResult, ResultPart,
-                                            TrustedResultText)
-        coverage = ('unknown' if browser_status_unknown else
-                    'partial' if item.get('source_truncated') else 'complete')
-        return TrustedResultText(
-            text, source_omitted=True, canonical=CapturedToolResult(
-                (ResultPart('text', f'Content from {target_url} '
-                            f'({len(original):,} chars):\n\n{original}'),),
-                source_coverage=coverage))
+    def _retain_fetched_source(text, *, force=False):
+        captured = retain_fetch_sources(text, [(target_url, item, text)], force=force)
+        return fetch_result_with_images(captured, item_images)
 
     extract_q = str(fn_args.get('extract') or '').strip()
     if page_content and extract_q:
@@ -476,19 +461,7 @@ def _handle_fetch_url(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
             # The answer is a preview, never the sole retained observation.
             # Keep the fetched source in canonical evidence for artifact
             # continuation (the model need not pay for it inline).
-            from lib.tools.result_value import (CapturedToolResult, ResultPart,
-                                                TrustedResultText)
-            source_for_retention = item.get('fetched_source') or page_content
-            if not item_images:
-                coverage = ('unknown' if browser_status_unknown else
-                            'partial' if item.get('source_truncated') else 'complete')
-                raw = CapturedToolResult(
-                    (ResultPart('text', f'Content from {target_url} '
-                                f'({len(source_for_retention):,} chars):\n\n'
-                                f'{source_for_retention}'),),
-                    source_coverage=coverage)
-                return tc_id, TrustedResultText(tool_content, canonical=raw, source_omitted=True), True
-            return tc_id, _retain_fetched_source(tool_content), True
+            return tc_id, _retain_fetched_source(tool_content, force=True), True
         except Exception as _exc:
             # Fail-soft: the page was already paid for — never lose it.
             logger.warning('[Fetch] extract mode failed, returning raw '
@@ -697,7 +670,9 @@ def _handle_fetch_url_batch(task, tc, fn_name, tc_id, fn_args, urls_specs, rn, r
     all_display_results = []
     all_parts = []
     all_image_contents = []
+    source_entries = []
     source_truncated = False
+    browser_unknown = False
 
     for idx, item in enumerate(ordered):
         target_url = url_list[idx]
@@ -712,12 +687,17 @@ def _handle_fetch_url_batch(task, tc, fn_name, tc_id, fn_args, urls_specs, rn, r
         dr = _format_fetch_display(item, _short_url)
         all_display_results.append(dr)
         source_truncated |= bool(item.get('source_truncated'))
+        browser_unknown |= bool(item.get('browser_status_unknown'))
 
         # Build text content for LLM
         page_content = item['page_content']
         filtered_chars = item['filtered_chars']
         if page_content:
-            part = f"Content from {target_url} ({filtered_chars:,} chars):\n\n{page_content}"
+            note = (' [HTTP status unknown: the browser did not report the final '
+                    'document status; content is unverified.]'
+                    if item.get('browser_status_unknown') else '')
+            part = (f"Content from {target_url} ({filtered_chars:,} chars):\n\n"
+                    f"{page_content}{note}")
         else:
             part = fetch_failure_text(item, task=task, round_entry=round_entry)
 
@@ -725,22 +705,23 @@ def _handle_fetch_url_batch(task, tc, fn_name, tc_id, fn_args, urls_specs, rn, r
         if part_images:
             all_image_contents.extend(part_images)
         all_parts.append(part)
+        source_entries.append((target_url, item, part))
 
     # Finalize the round
     round_entry['_cacheableResult'] = bool(all_display_results) and all(
         bool(row.get('fetched')) for row in all_display_results)
-    if source_truncated:
+    if source_truncated or browser_unknown:
         from lib.tools.result_projection import TOOL_RESULT_PRODUCER_METADATA_KEY
-        round_entry[TOOL_RESULT_PRODUCER_METADATA_KEY] = {'truncated': True}
-    tool_content = join_fetch_results(all_parts)
+        metadata = {'truncated': True} if source_truncated else {}
+        if browser_unknown:
+            metadata['browserHttpStatusUnknown'] = True
+        round_entry[TOOL_RESULT_PRODUCER_METADATA_KEY] = metadata
+    tool_content = retain_fetch_sources(join_fetch_results(all_parts), source_entries)
     from lib.tools.result_value import tool_result_failure_verdict
     _finalize_tool_round(task, rn, round_entry, all_display_results,
                         query_override=f'📄 {n} URLs',
                         status=tool_result_failure_verdict(tool_content) or 'done')
-    if all_image_contents:
-        from lib.mcp.result_content import MCPToolResult
-        tool_content = MCPToolResult(
-            tool_content, image_contents=tuple(all_image_contents))
+    tool_content = fetch_result_with_images(tool_content, all_image_contents)
     handler_elapsed = _time.time() - handler_t0
     fetched_ok = sum(1 for dr in all_display_results if dr.get('fetched'))
     logger.info('[Fetch] fetch_url BATCH: %d URLs (%d OK) in %.1fs  content_chars=%d',

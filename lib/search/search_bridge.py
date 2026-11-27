@@ -335,9 +335,49 @@ class _ChatuiBrowserProvider(_BoundSearchBrowser, tofu_search.BrowserProvider):
 
     def fetch_url(self, url, *, max_chars=None, timeout=15):
         """Historical text-only seam; keep its exact success contract."""
-        outcome = self.fetch_url_outcome(
-            url, max_chars=max_chars, timeout=timeout)
-        return outcome.content if outcome is not None and outcome.kind == 'ok' else None
+        # A PDF/binary URL opened in a real Chrome tab downloads to the user's
+        # machine and yields no text — refuse the tab path. If server HTTP also
+        # fails, _stage_binary_asset uses the separate file_export transport.
+        if _is_browser_unrenderable(url):
+            logger.info('[Bridge] browser fetch_url SKIP (binary/PDF, would '
+                        'download to client) — %s', url_for_log(url))
+            return None
+        if not self.is_connected():
+            return None
+        if self._blocked_url(url):
+            logger.info('[Bridge] browser fetch_url refused by source ban — %s',
+                        url_for_log(url))
+            return None
+        try:
+            from lib.browser.fetch import fetch_url_via_browser
+            accepted_handoff = []
+            handoff_enabled = browser_file_handoff_enabled()
+
+            def remember_file(source_url, transfer_id):
+                accepted = _remember_bound_browser_file(
+                    source_url, transfer_id)
+                if accepted:
+                    accepted_handoff.append((source_url, transfer_id))
+                return accepted
+
+            result = fetch_url_via_browser(
+                url,
+                max_chars=max_chars or 50000,
+                max_bytes=tofu_search.get_config().fetch_max_bytes,
+                timeout=max(timeout, 35),
+                on_file_transfer=remember_file if handoff_enabled else None,
+                **self._route(),
+            )
+            if accepted_handoff and handoff_enabled:
+                source_url, transfer_id = accepted_handoff[-1]
+                raise BrowserFileHandoffReady(source_url, transfer_id)
+            return result
+        except BrowserFileHandoffReady:
+            raise
+        except Exception as e:
+            logger.warning('[Bridge] browser fetch_url failed for %s: %s',
+                           url_for_log(url), text_for_log(e))
+            return None
 
     def fetch_url_outcome(self, url, *, max_chars=None, timeout=15):
         """Return the browser's final-document status with its content.
@@ -362,7 +402,10 @@ class _ChatuiBrowserProvider(_BoundSearchBrowser, tofu_search.BrowserProvider):
         if banned:
             logger.info('[Bridge] browser fetch_url refused by source ban %r — %s',
                         banned, url_for_log(url))
-            return BrowserFetchOutcome('denied', reason='skip_domain')
+            return BrowserFetchOutcome(
+                'denied',
+                reason=('policy_unavailable' if banned == 'policy_unavailable'
+                        else 'skip_domain'))
         try:
             accepted_handoff = []
             handoff_enabled = browser_file_handoff_enabled()
@@ -428,7 +471,10 @@ class _ChatuiBrowserProvider(_BoundSearchBrowser, tofu_search.BrowserProvider):
         if banned:
             logger.info('[Bridge] browser fetch_html refused by source ban %r — %s',
                         banned, url_for_log(url))
-            return BrowserFetchOutcome('denied', reason='skip_domain')
+            return BrowserFetchOutcome(
+                'denied',
+                reason=('policy_unavailable' if banned == 'policy_unavailable'
+                        else 'skip_domain'))
         try:
             from lib.browser.protocol import (
                 BrowserCapability,
@@ -445,10 +491,14 @@ class _ChatuiBrowserProvider(_BoundSearchBrowser, tofu_search.BrowserProvider):
                 'timeoutMs': max(timeout, 20) * 1000,
             }, timeout=max(timeout, 25), **self._route())
             if error or not isinstance(result, dict):
+                error_text = str(error or '')
+                reason = ('browser_policy_unenforceable'
+                          if error_text.startswith('browser_policy_unenforceable')
+                          else 'command_failed')
                 logger.warning('[Bridge] browser fetch_html failed for %s: %s',
                                url_for_log(url),
                                text_for_log(error, max_chars=200))
-                return BrowserFetchOutcome('unavailable', reason='command_failed')
+                return BrowserFetchOutcome('unavailable', reason=reason)
             final_url = str(result.get('url') or url)
             if self._bound:
                 from lib.browser.access import require_access
@@ -459,7 +509,11 @@ class _ChatuiBrowserProvider(_BoundSearchBrowser, tofu_search.BrowserProvider):
                 logger.info('[Bridge] browser fetch_html final URL refused by '
                             'source ban %r after transport — %s', final_banned,
                             url_for_log(final_url))
-                return BrowserFetchOutcome('denied', reason='skip_domain_post_response')
+                return BrowserFetchOutcome(
+                    'denied',
+                    reason=('policy_unavailable'
+                            if final_banned == 'policy_unavailable'
+                            else 'skip_domain_post_response'))
             status, retry_after = browser_fetch_document_http(result)
             html = result.get('html', '') or result.get('text', '')
             kind = ('unknown' if status is None else

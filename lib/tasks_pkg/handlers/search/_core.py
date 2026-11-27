@@ -866,7 +866,10 @@ def _fetch_url_one(target_url: str, user_question: str, fetch_reason: str = ''):
         browser_body = _fetch_diag.get('browser_body')
         if browser_body:
             detail = f"{detail} Browser response body: {text_for_log(browser_body)}"
-        http_failure = {'status': status, 'retry_after': _fetch_diag.get('retry_after'),
+        retry_after = _fetch_diag.get('retry_after')
+        if retry_after is not None:
+            detail = f"{detail} Retry-After: {text_for_log(retry_after, max_chars=64)}"
+        http_failure = {'status': status, 'retry_after': retry_after,
                         'detail': detail}
         reason = f'fetch_failed:http_{status}'
         error_msg = http_failure['detail']

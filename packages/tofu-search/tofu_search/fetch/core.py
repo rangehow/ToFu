@@ -281,14 +281,29 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                     diag['browser_body'] = result.text
                 if result.url:
                     diag['browser_url'] = result.url
-            return _diag('http_%d' % result.http_status,
-                         'Browser returned HTTP %d.' % result.http_status)
+            _diag('http_%d' % result.http_status,
+                  'Browser returned HTTP %d.' % result.http_status)
+            return True
         if result.kind == 'denied' and result.reason in {
                 'skip_domain', 'skip_domain_post_response', 'policy_unavailable'}:
             reason = ('browser_policy_unavailable'
                       if result.reason == 'policy_unavailable' else 'skip_domain')
-            return _diag(reason, 'Browser policy refused the target before publishing content.')
-        return None
+            _diag(reason, 'Browser policy refused the target before publishing content.')
+            return True
+        if result.kind == 'unavailable' and result.reason in {
+                'browser_policy_unenforceable', 'policy_unavailable'}:
+            _diag(
+                'browser_policy_unenforceable',
+                'Browser fallback is unavailable because its source-ban policy '
+                'cannot be enforced safely; direct HTTP remains a separate path. '
+                'No unguarded browser request will be attempted.')
+            return True
+        if result.kind == 'denied':
+            _diag(
+                'browser_access_denied',
+                'The browser refused this read under the current owner/device policy.')
+            return True
+        return False
 
     domain = urlparse(url).netloc.lower()
 
@@ -404,8 +419,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
             return text
         if _browser_failure_result is not None:
             failure = _browser_failure(_browser_failure_result)
-            if failure is not None:
-                return failure
+            if failure:
+                return None
         logger.info('[Fetch] auth-source fetch yielded nothing, falling back '
                     'to anonymous pipeline — %s', url[:80])
         # An unrescued wall here means neither identity path could take over.
@@ -451,8 +466,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
             if browser_text:
                 return browser_text
             failure = _browser_failure(browser)
-            if failure is not None:
-                return failure
+            if failure:
+                return None
         return _diag(_gate.get('reason', 'refused'),
                      _gate.get('detail', 'URL refused before any request was made.'))
 
@@ -469,7 +484,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
         browser_text = _browser_text(browser)
         if browser_text:
             return browser_text
-        return _browser_failure(browser)
+        _browser_failure(browser)
+        return None
 
     result = None
     is_pdf = False
@@ -497,8 +513,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                 if browser_text:
                     return browser_text
                 failure = _browser_failure(browser)
-                if failure is not None:
-                    return failure
+                if failure:
+                    return None
             return _http_diag(e, 'Server returned HTTP %d (%s).' % (e.status_code, label))
         else:
             _circuit.record_failure(url)
@@ -512,8 +528,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                                 e.status_code, url[:80], len(browser_text))
                     return browser_text
                 failure = _browser_failure(browser)
-                if failure is not None:
-                    return failure
+                if failure:
+                    return None
         return _http_diag(e, 'Server returned HTTP %d.' % e.status_code)
     except requests.exceptions.SSLError as e:
         is_legacy_renegotiation = 'UNSAFE_LEGACY_RENEGOTIATION' in str(e)
@@ -565,8 +581,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                         url[:80], len(browser_text))
             return browser_text
         failure = _browser_failure(browser)
-        if failure is not None:
-            return failure
+        if failure:
+            return None
         return _diag('timeout', 'Host did not respond within %ds.' % timeout)
     except requests.exceptions.ConnectionError as e:
         err_str = str(e).lower()
@@ -588,8 +604,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                         url[:80], len(browser_text))
             return browser_text
         failure = _browser_failure(browser)
-        if failure is not None:
-            return failure
+        if failure:
+            return None
         return _diag('connection_error', 'Could not connect to the host: %s' % str(e)[:200])
     except requests.exceptions.ContentDecodingError as e:
         _circuit.record_failure(url)
@@ -601,7 +617,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
             logger.info('[Fetch] Browser fallback OK after ContentDecodingError — %s (%d chars)',
                         url[:80], len(browser_text))
             return browser_text
-        return _browser_failure(browser)
+        _browser_failure(browser)
+        return None
     except Exception as e:
         _circuit.record_failure(url)
         logger.warning('%s — %s: %s', type(e).__name__, url[:80], e, exc_info=True)
@@ -612,7 +629,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
             logger.info('[Fetch] Browser fallback OK after %s — %s (%d chars)',
                         type(e).__name__, url[:80], len(browser_text))
             return browser_text
-        return _browser_failure(browser)
+        _browser_failure(browser)
+        return None
 
     # A custom request seam must not publish a banned final destination either.
     banned_final = blocked_url(getattr(resp, 'url', None) or url, cfg.skip_domains)
@@ -690,8 +708,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                 if browser_text:
                     return browser_text
                 failure = _browser_failure(browser)
-                if failure is not None:
-                    return failure
+                if failure:
+                    return None
                 return _diag('bot_wall', 'Browser fallback could not read the bot-wall page.')
             html_for_spa_check = html
             _html_head_cache.put(url, html[:20480])
@@ -724,8 +742,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
         if browser_text:
             return browser_text
         failure = _browser_failure(browser)
-        if failure is not None:
-            return failure
+        if failure:
+            return None
         logger.debug('Playwright also failed for bot page — %s', url[:80])
         return _diag('bot_wall',
                      'Blocked by bot protection / a login wall; JS rendering and the '
@@ -754,8 +772,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                         url[:80], len(browser_text))
             return browser_text
         failure = _browser_failure(browser)
-        if failure is not None:
-            return failure
+        if failure:
+            return None
         if result and len(result) > 50 and not empty_application_main(html_scope.get('rendering')):
             if max_chars: _fetch_cache.put(url, result)
             if max_chars and len(result) > max_chars:

@@ -52,11 +52,24 @@ def search_via_browser(query, max_results=8):
         serp_url = _DDG_HTML_URL + quote_plus(query)
         html = None
         status = None
+        structured = False
         outcome_method = getattr(provider, 'fetch_html_outcome', None)
         try:
             outcome = (outcome_method(serp_url, timeout=25)
                        if callable(outcome_method) else None)
             if outcome is not None:
+                structured = True
+                kind = str(getattr(outcome, 'kind', '') or '')
+                reason = str(getattr(outcome, 'reason', '') or '')
+                if reason in ('browser_policy_unenforceable', 'policy_unavailable'):
+                    logger.warning('[Search] Browser fetch refused: %s; '
+                                   'no unguarded browser fallback will run', reason)
+                    return []
+                if kind in ('denied', 'unavailable', 'file_handoff', 'empty'):
+                    logger.warning('[Search] Browser fetch_html returned %s; '
+                                   'not falling through to another browser search',
+                                   kind or 'unknown failure')
+                    return []
                 html = getattr(outcome, 'content', None)
                 if html is None:
                     html = getattr(outcome, 'html', None)
@@ -70,11 +83,12 @@ def search_via_browser(query, max_results=8):
             html = None
             status = None
         if html and (status is None or 200 <= status < 300):
-            source = ('DuckDuckGo (via browser)' if status is not None else
+            source = ('DuckDuckGo (via browser)'
+                      if not structured or status is not None else
                       'DuckDuckGo (via browser; HTTP status unknown)')
             results = ddg.parse_ddg_html_text(html, max_results=max_results,
                                               source=source)
-            if status is None:
+            if structured and status is None:
                 for row in results:
                     metadata = dict(row.get('metadata') or {})
                     metadata['browserHttpStatusUnknown'] = True
@@ -89,7 +103,9 @@ def search_via_browser(query, max_results=8):
                         'falling back to host search()')
         elif status is not None:
             logger.warning('[Search] Browser fetch_html returned HTTP %s; refusing to '
-                           'parse it as a search result', status)
+                           'parse it as a search result and not falling through to '
+                           'another browser search', status)
+            return []
 
         # ── Mode 2: host performs the whole search (legacy) ──
         results = provider.search(query, max_results=max_results) or []

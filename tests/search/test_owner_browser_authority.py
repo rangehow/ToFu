@@ -139,8 +139,15 @@ def owner_browser(monkeypatch):
     page = f'<html><body><p>{PAGE_TEXT}</p><p>{COOKIE}</p></body></html>'
     monkeypatch.setattr(queue, 'send_browser_command', record(
         'send_browser_command', ({'url': URL, 'html': page * 3}, None)))
+    def record_outcome(*args, **kwargs):
+        bridge.append('fetch_url_via_browser')
+        from lib.browser.fetch import BrowserFetchOutcome
+        return BrowserFetchOutcome(
+            'ok', 200, None, f'{PAGE_TEXT} ({COOKIE})', URL)
+
     monkeypatch.setattr(fetch, 'fetch_url_via_browser', record(
         'fetch_url_via_browser', f'{PAGE_TEXT} ({COOKIE})'))
+    monkeypatch.setattr(fetch, 'fetch_url_via_browser_outcome', record_outcome)
     monkeypatch.setattr(file_transfer, 'fetch_file_via_browser', record(
         'fetch_file_via_browser', {'transferId': 'transfer-1', 'location': 'server_staging',
                                    'path': '/nonexistent/browser-transfer-1.zip'}))

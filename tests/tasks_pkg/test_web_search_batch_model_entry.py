@@ -24,13 +24,14 @@ pytestmark = pytest.mark.unit
 pytest_plugins = ['tests._artifact_sidecar']
 
 
-def _task(owner=41):
+def _task(owner=41, language=''):
     schema = build_search_tool()
     return {
         'id': f'batch-model-entry-{owner}', 'convId': f'batch-chat-{owner}',
         '_userId': owner, 'model': 'fixture-model', 'status': 'running',
         'aborted': False, 'lastUserQuery': f'owner-question-{owner}',
-        '_invocationStorageFree': True, 'config': {'autoApply': True},
+        '_invocationStorageFree': True,
+        'config': {'autoApply': True, **({'uiLang': language} if language else {})},
         '_tool_schema': [schema],
         '_executable_tool_catalog': [schema],
         '_toolContractDocumentsByName': {
@@ -70,13 +71,14 @@ def offline_backend(monkeypatch):
     def search(query, user_question, freshness, vertical='auto', **kwargs):
         binding = current_browser_identity()
         with lock:
-            calls.append((query, user_question, freshness, vertical, binding.user_id))
+            calls.append((query, user_question, freshness, vertical, binding.user_id,
+                          kwargs.get('ui_language', '')))
         if query == 'failing-query':
             raise RuntimeError('injected search failure')
         identity = f'{query}-{freshness or "default"}'
         return ([{'id': identity, 'title': f'title-{identity}',
                   'url': f'https://example.invalid/{identity}',
-                  'snippet': f'body-{identity} {user_question}',
+                  'snippet': f'body-{identity} {user_question} {kwargs.get("ui_language", "")}',
                   'source': f'source-{identity}', 'owner': user_question}],
                 None, None, None)
 
@@ -127,7 +129,7 @@ def test_model_entry_processes_every_declared_occurrence(offline_backend, lane, 
         assert 'Error' in str(content) or 'error' in str(content).lower()
         return
     assert Counter(call[0] for call in offline_backend) == Counter(s['query'] for s in specs)
-    assert all(call[1:] == ('owner-question-41', 'day', 'off', '41')
+    assert all(call[1:] == ('owner-question-41', 'day', 'off', '41', '')
                for call in offline_backend)
     rows = row['results']
     assert [(r['_q'], r['id'], r['source']) for r in rows] == [
@@ -147,8 +149,9 @@ def test_model_entry_processes_every_declared_occurrence(offline_backend, lane, 
 
 @pytest.mark.parametrize('lane', ['serial', 'stream'])
 def test_duplicate_query_occurrences_and_failure_keep_order_and_identity(offline_backend, lane):
-    specs = [{'query': 'duplicate', 'freshness': 'day'}]
-    specs += [{'query': f'other-{i}'} for i in range(4)]
+    specs = [{'query': 'duplicate', 'freshness': 'day'},
+             {'query': 'duplicate', 'freshness': 'day'}]
+    specs += [{'query': f'other-{i}'} for i in range(3)]
     specs += [{'query': 'failing-query'}, {'query': 'duplicate', 'freshness': 'week'},
               {'query': 'after-failure'}]
     row, content, _ = _run(_task(), {'queries': specs}, lane)
@@ -161,22 +164,26 @@ def test_duplicate_query_occurrences_and_failure_keep_order_and_identity(offline
         for s, identity in zip(successful, identities)]
     text = str(content)
     assert text.index('title-duplicate-day') < text.index('Search failed for') < text.index('title-duplicate-week')
+    assert text.count('title-duplicate-day') == 2
     assert 'failing-query' in text and 'title-after-failure-default' in text
 
 
 def test_two_owners_are_isolated_through_the_real_search_binding(offline_backend):
     args = {'queries': [{'query': f'owner-item-{i}'} for i in range(8)]}
     with ThreadPoolExecutor(max_workers=2) as pool:
-        one = pool.submit(_run, _task(41), args, 'stream')
-        two = pool.submit(_run, _task(42), args, 'serial')
+        one = pool.submit(_run, _task(41, 'zh-CN'), args, 'stream')
+        two = pool.submit(_run, _task(42, 'en-US'), args, 'serial')
         first_row, first, _ = one.result()
         second_row, second, _ = two.result()
-    assert Counter((call[1], call[4]) for call in offline_backend) == {
-        ('owner-question-41', '41'): 8, ('owner-question-42', '42'): 8}
+    assert Counter((call[1], call[4], call[5]) for call in offline_backend) == {
+        ('owner-question-41', '41', 'zh-CN'): 8,
+        ('owner-question-42', '42', 'en-US'): 8}
     assert [r['owner'] for r in first_row['results']] == ['owner-question-41'] * 8
     assert [r['owner'] for r in second_row['results']] == ['owner-question-42'] * 8
     assert 'owner-question-41' in str(first) and 'owner-question-42' not in str(first)
     assert 'owner-question-42' in str(second) and 'owner-question-41' not in str(second)
+    assert 'zh-CN' in str(first) and 'en-US' not in str(first)
+    assert 'en-US' in str(second) and 'zh-CN' not in str(second)
 
 
 @pytest.mark.parametrize('lane', ['serial', 'stream'])
@@ -196,7 +203,7 @@ def test_existing_single_query_form_stays_supported(offline_backend, lane):
     row, content, injected = _run(_task(), {
         'query': 'legacy-single', 'freshness': 'week', 'vertical': 'off'}, lane)
     assert len(offline_backend) == 1
-    assert offline_backend[0] == ('legacy-single', 'owner-question-41', 'week', 'off', '41')
+    assert offline_backend[0] == ('legacy-single', 'owner-question-41', 'week', 'off', '41', '')
     assert row['results'][0]['id'] == 'legacy-single-week'
     assert 'title-legacy-single-week' in str(content)
     if lane == 'stream':
@@ -251,3 +258,55 @@ def test_mid_batch_stop_preserves_finished_work_and_skips_unstarted(
         assert len(progress) == 8
         assert all(not event['batchOk'] for event in progress
                    if event['batchItem'] in {f'stop-{i}' for i in range(2, 8)})
+
+
+@pytest.mark.parametrize('lane', ['serial', 'stream'])
+def test_eight_original_records_survive_owner_scoped_canonical_retention(offline_backend, lane):
+    from lib.tool_results.tool_result_artifacts import ToolResultArtifactRepository
+
+    task = _task()
+    specs = [{'query': f'retained-{i}', 'freshness': 'day'} for i in range(8)]
+    row, _content, _ = _run(task, {'queries': specs}, lane)
+    evidence = row['toolResultEvidence']
+    assert evidence['retentionCoverage'] == 'complete'
+    repository = ToolResultArtifactRepository()
+    record = repository.read_range(user_id=41, artifact_ref=evidence['artifactRef'], limit=8192)
+    observations = json.loads(record['content'])['observations']
+    assert [item['query'] for item in observations] == [s['query'] for s in specs]
+    assert [(item['results'][0]['id'], item['results'][0]['source'])
+            for item in observations] == [
+        (s['query'] + '-day', 'source-' + s['query'] + '-day') for s in specs]
+    assert repository.read_range(user_id=42, artifact_ref=evidence['artifactRef']) is None
+
+
+@pytest.mark.parametrize('lane', ['serial', 'stream'])
+def test_completion_order_does_not_change_model_or_display_order(offline_backend, monkeypatch, lane):
+    from lib.tasks_pkg.handlers.search import _handlers
+
+    original_backend = _handlers._load_search_backend
+    last_completed = threading.Event()
+    completed = []
+    lock = threading.Lock()
+
+    def load():
+        backend, formatter = original_backend()
+
+        def reordered(query, *args, **kwargs):
+            if query == 'ordered-0':
+                assert last_completed.wait(10), 'eligible last occurrence never started'
+            result = backend._web_search_one(query, *args, **kwargs)
+            with lock:
+                completed.append(query)
+            if query == 'ordered-7':
+                last_completed.set()
+            return result
+
+        return SimpleNamespace(_web_search_one=reordered), formatter
+
+    monkeypatch.setattr(_handlers, '_load_search_backend', load)
+    specs = [{'query': f'ordered-{i}'} for i in range(8)]
+    row, content, _ = _run(_task(), {'queries': specs}, lane)
+    assert completed.index('ordered-7') < completed.index('ordered-0')
+    assert [result['_q'] for result in row['results']] == [s['query'] for s in specs]
+    positions = [str(content).index('title-' + s['query'] + '-default') for s in specs]
+    assert positions == sorted(positions)

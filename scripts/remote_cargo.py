@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from typing import NoReturn
 
 
 class Refused(Exception):
@@ -57,6 +58,9 @@ def parse(argv: list[str]) -> tuple[Path, list[str]]:
 
 def checked_clippy_plugin(directory: Path) -> None:
     """Reject aliases; dispatch the plugin directly so a later alias change cannot run it."""
+    # Cargo executes this environment alias even when `cargo --list` omits it.
+    if 'CARGO_ALIAS_CLIPPY' in os.environ:
+        raise Refused('CARGO_ALIAS_CLIPPY defines or overrides a clippy alias')
     try:
         listed = subprocess.run(['cargo', '--list', '--color=never'], cwd=directory,
                                 text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -70,31 +74,33 @@ def checked_clippy_plugin(directory: Path) -> None:
                       'the legacy wrapper will not execute it')
 
 
-def run(directory: Path, args: list[str]) -> int:
+def run(directory: Path, args: list[str]) -> NoReturn:
     command = ['cargo', *args]
-    environment = None
     if args[0] == 'clippy':
         checked_clippy_plugin(directory)
         # Cargo's external-subcommand protocol is `cargo-clippy clippy ...`.
         # Use it directly after inspection: unlike a second `cargo clippy`, it
         # cannot be redirected by a racing edit to a user-defined Cargo alias.
         command = ['cargo-clippy', *args]
-        environment = dict(os.environ)
-        environment['CARGO'] = shutil.which('cargo') or 'cargo'
         print('remote-cargo: invoking the local cargo-clippy plugin directly '
-              'after rejecting aliases', file=sys.stderr)
+              'after rejecting aliases', file=sys.stderr, flush=True)
     else:
-        print('remote-cargo: executing local Cargo; no Hope job is submitted', file=sys.stderr)
+        print('remote-cargo: executing local Cargo; no Hope job is submitted', file=sys.stderr, flush=True)
     try:
-        result = subprocess.run(command, cwd=directory, env=environment, check=False)
+        os.chdir(directory)
+        environment = dict(os.environ)
+        if args[0] == 'clippy':
+            environment['CARGO'] = shutil.which('cargo') or 'cargo'
+        # No intermediary remains to lose a signal or leave an orphaned Cargo.
+        os.execvpe(command[0], command, environment)
     except OSError as error:
         raise Refused(f'could not start {command[0]} in {directory}: {error}') from error
-    return result.returncode if result.returncode >= 0 else 128 - result.returncode
 
 
 def main(argv: list[str] | None = None) -> int:
     supplied = list(sys.argv[1:] if argv is None else argv)
-    if supplied in (['--help'], ['-h']):
+    before_separator = supplied[:supplied.index('--')] if '--' in supplied else supplied
+    if any(arg in ('--help', '-h') for arg in before_separator):
         print('usage: remote_cargo.py [-C DIR] [--] build|test|check|clippy [CARGO ARGS...]')
         print('Local-only compatibility; see docs/RUST_BUILDS.md for refused legacy operations.')
         return 0

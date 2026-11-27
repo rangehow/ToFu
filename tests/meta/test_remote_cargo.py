@@ -40,6 +40,8 @@ def harness(tmp_path: Path):
         ' print("Installed Commands:")\n'
         ' print(os.environ.get("CLIPPY_ROW", "    clippy   Formats the crate"))\n'
         ' sys.exit(int(os.environ.get("LIST_STATUS", "0")))\n'
+        'if os.environ.get("CARGO_SELF_SIGNAL"):\n'
+        ' os.kill(os.getpid(), int(os.environ["CARGO_SELF_SIGNAL"]))\n'
         'sys.exit(int(os.environ.get("CARGO_STATUS", "0")))\n'
     )
     (binary / 'cargo').chmod(0o755)
@@ -58,7 +60,7 @@ def harness(tmp_path: Path):
                HOPE_CALLED=str(tmp_path / 'hope-called'), TEST_MARKER='value with spaces',
                CARGO_TARGET_DIR=str(target), HOME=str(tmp_path / 'home'),
                CARGO_HOME=str(tmp_path / 'cargo-home'), HOPE_HOME_DIR=str(tmp_path / 'hope-home'))
-    for name in ('CARGO_STATUS', 'LIST_STATUS', 'CLIPPY_ROW'):
+    for name in ('CARGO_STATUS', 'LIST_STATUS', 'CLIPPY_ROW', 'CARGO_ALIAS_CLIPPY', 'CARGO_SELF_SIGNAL'):
         env.pop(name, None)
 
     def run(args, **updates):
@@ -160,3 +162,38 @@ def test_legacy_joined_directory_option_is_honored(harness):
     assert result.returncode == 0
     assert calls == [{'executable': 'cargo', 'argv': ['check', '--offline'], 'cwd': str(other),
                       'target': str(target), 'marker': 'value with spaces'}]
+
+
+@pytest.mark.parametrize('verb', ['build', 'clippy'])
+def test_local_command_signal_status_is_not_translated_to_a_normal_exit(harness, verb):
+    import signal
+    _, _, run = harness
+    result, _ = run([verb, '--offline'], CARGO_SELF_SIGNAL=str(signal.SIGTERM))
+    assert result.returncode == -signal.SIGTERM
+
+
+def test_legacy_help_before_separator_never_starts_cargo(harness):
+    _, _, run = harness
+    result, calls = run(['test', '--help'])
+    assert result.returncode == 0
+    assert 'usage:' in result.stdout
+    assert calls == []
+
+
+def test_help_after_separator_goes_to_cargo(harness):
+    crate, target, run = harness
+    args = ['test', '--', '--help']
+    result, calls = run(args)
+    assert result.returncode == 0
+    assert calls == [{'executable': 'cargo', 'argv': args, 'cwd': str(crate),
+                      'target': str(target), 'marker': 'value with spaces'}]
+
+
+def test_environment_clippy_alias_is_refused_even_when_cargo_list_omits_it(harness):
+    _, _, run = harness
+    # Real Cargo can execute CARGO_ALIAS_CLIPPY even though --list reports
+    # the installed plugin instead.  Never silently replace that alias.
+    result, calls = run(['clippy', '--offline'], CARGO_ALIAS_CLIPPY='wipe')
+    assert result.returncode == 125
+    assert not any(call['argv'][:1] == ['clippy'] for call in calls)
+    assert 'alias' in result.stderr.lower()

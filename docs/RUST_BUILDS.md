@@ -32,9 +32,12 @@ storage, authentication, and test isolation requirements.
 `scripts/remote_cargo.py` never submits Hope jobs. It accepts literal `build`,
 `test` and `check` with the legacy `-C DIR` option and optional `--`, executing
 local Cargo with the original Cargo arguments, working directory, environment and exit
-status. As in the old entry, `-C` before `--` selects the directory even when
-it follows the verb; arguments after `--` are left to Cargo. For `clippy`, it inspects `cargo --list` first, refuses configured
-aliases or an ambiguous result, then calls the local `cargo-clippy clippy ...`
+status. Once admitted, Cargo replaces the wrapper process so signals are not
+converted to normal exit codes. As in the old entry, `-C` before `--` selects the directory even when
+it follows the verb; arguments after `--` are left to Cargo. For `clippy`, it
+refuses `CARGO_ALIAS_CLIPPY` explicitly (Cargo's command list omits this
+alias), inspects `cargo --list`, refuses configured aliases or an ambiguous
+result, then calls the local `cargo-clippy clippy ...`
 plugin directly: this prevents a later alias change from redirecting execution.
 The plugin receives the same arguments; Cargo supplies its own `CARGO` path to
 plugins, and this compatibility path sets it to the local Cargo executable.
@@ -58,7 +61,18 @@ original `build ...` locally in its crate and explicitly supply the resulting
 binary to a suitable test; this does **not** prove snapshot provenance,
 identity continuity or parity. The parity/SQL post-build gates remain pending
 until a separately reviewed local source-bound runner provides those properties
-without claiming host OS isolation. Do not rewrite historic remote receipts.
+without claiming host OS isolation. For engine-parity debugging with the
+crate's default target directory, from the repository root:
+
+```sh
+(cd packages/tofu-core-rs && cargo build --locked --offline --release --bin tofu-engine)
+PYTHONPATH=$PWD .venv/bin/python3 -m tests.rust_parity_engine.shared_harness \
+  --rust "$PWD/packages/tofu-core-rs/target/release/tofu-engine" --report "$TMPDIR/engine-parity.json"
+```
+
+This alternative has not established the former gate's source provenance; use
+the actual configured Cargo target path if it differs. Do not rewrite historic
+remote receipts.
 
 ## Historical remote design (superseded 2026-11-27)
 

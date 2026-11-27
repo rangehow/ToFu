@@ -23,7 +23,15 @@ held one completed record: `outcome=spawned`, `source=application-restart`,
 `workerPid=3716106`, requested `07:42:51Z`, started `07:42:52Z`, settled
 `07:43:14Z`, and **one** `uncleanCloses` entry naming the `execution` service.
 No recovery sub-record was present. That is a manager-authored account of an
-abnormal execution handover followed by a replacement worker.
+abnormal execution handover followed by a replacement worker. The project's own
+read-only control independently agreed (selected fields only):
+
+```text
+commandOk=True health=True applicationReachable=True
+desired=running externalOwner=supervisor
+executionService_pid=3716075 state=ready
+lastRestart={'outcome': 'spawned', 'source': 'application-restart', 'workerPid': 3716106}
+```
 
 It says nothing about user data: neither loss nor preservation is established
 here, and this task did not read any user store or conversation. The
@@ -140,7 +148,10 @@ why they are reported separately rather than merged into a deployment claim.
   loaded modules (`docs/modules/task_engine.md:418-425`); no tool for it is
   exposed to this Worker and no credential was read.
 - `serverctl.py status --json` yields manager-observed API/execution PIDs and
-  health, but no import or binding fields.
+  health (section 1), but no import or binding fields. Running it under `-I`
+  fails on root imports (`ModuleNotFoundError: tofu_db`); `-B` with
+  `PYTHONPATH` is the working read-only form, and only selected fields were
+  printed.
 - Search logs corroborate that search was handled at some point; they carry
   query/URL payloads and were therefore not copied. They cannot prove native
   binding.

@@ -249,6 +249,11 @@ def _handle_read_page(fn_args, runtime):
             f'--- Extracted text (sparse) ---\n{body}'
         )
         return diagnostic + islands_report
+    # Keep the verified original only as an internal filter/cache identity;
+    # display metadata publishes neither this private key nor its raw value.
+    if (isinstance(result, dict) and isinstance(result.get('elements'), list)
+            and runtime.display_metadata is not None):
+        runtime.display_metadata['_filterOriginalUrl'] = result.get('url')
     return _render_read_result(result, tab_id, owner_user_id=runtime.owner_user_id)
 
 

@@ -624,7 +624,14 @@ not an authorization for a new read. Ordinary titles and query bytes remain
 intact when safe. This is a **display value, not a navigable credential**:
 authorization, navigation, tab selection and change comparison use the original
 URL. A changed URL is not published as a source link or suggested as a redacted
-navigation target. Preview/screenshot presentation is a separate owner.
+navigation target. The legacy element-read content filter rechecks the original
+owner/domain/operator policy and receives only projected text; it uses the
+original source URL only when that URL is unchanged by projection. If the URL
+is sensitive or cannot be proved, filtering is skipped and the result explicitly
+says it is not relevance-filtered. No projected URL becomes a cache key. The
+filter's existing API returns identical raw text for several outcomes, including
+budget exhaustion, so the browser cannot distinguish those individual outcomes.
+Preview/screenshot presentation is a separate owner.
 
 Alternatives rejected: relying on known values misses freshly issued OAuth
 values and runs too late for early events; redacting all ordinary queries loses

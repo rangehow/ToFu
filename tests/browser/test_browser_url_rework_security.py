@@ -748,3 +748,108 @@ def test_known_marker_with_spaces_and_brackets_cannot_split_fragment_projection(
     row, events, messages, canonical = _run(world)
     for text in _surfaces(row, events, messages, canonical).values():
         assert KNOWN not in text and 'FRAGMENT_AFTER_MARKER' not in text
+
+
+@pytest.mark.parametrize('sensitive_source', [False, True])
+def test_content_filter_never_receives_credential_url_or_raw_browser_text(
+        browser_world, monkeypatch, sensitive_source):
+    from lib.search import search_runtime
+    from tofu_search.fetch import content_filter
+    world, _ = browser_world
+    observed = []
+    def fake_filter(text, **kwargs):
+        observed.append((text, kwargs))
+        return text
+    monkeypatch.setattr(search_runtime, 'ensure_search_runtime', lambda: None)
+    monkeypatch.setattr(content_filter, 'filter_web_content', fake_filter)
+    source = URL if sensitive_source else 'https://a.test/read?page=2'
+    world['script']['read_tab'] = ({
+        'url': source, 'title': 'Ordinary title',
+        'elements': [{'tag': 'p', 'text': 'A' * 1600 + f' {URL}'}]}, None)
+    row, events, messages, canonical = _run(world, 'browser_read_page',
+                                           {'tab_id': 7, 'mode': 'text'})
+    if sensitive_source:
+        # A display projection is not a safe cache/source identity.
+        assert not observed
+        assert 'filter skipped' in canonical.text().lower()
+    else:
+        assert observed and observed[0][1]['url'] == source
+        assert CODE not in observed[0][0] and STATE not in observed[0][0]
+    for text in _surfaces(row, events, messages, canonical).values():
+        assert CODE not in text and STATE not in text
+
+
+def test_signed_filter_source_is_never_reused_for_two_owners_or_repeated_reads(
+        browser_world, monkeypatch):
+    from lib.search import search_runtime
+    from tofu_search.fetch import content_filter
+    world, _ = browser_world
+    called = []
+    monkeypatch.setattr(search_runtime, 'ensure_search_runtime', lambda: None)
+    monkeypatch.setattr(content_filter, 'filter_web_content',
+                        lambda *a, **kw: called.append((a, kw)))
+    source = 'https://a.test/read?X-Amz-Signature=SIGNED_FILTER_SYNTHETIC&page=2'
+    world['script']['read_tab'] = ({'url': source, 'title': 'Page',
+                                    'elements': [{'tag': 'p', 'text': 'A' * 1601}]}, None)
+    for owner, device in [(OWNER, DEVICE), (OWNER, DEVICE), ('4199', 'device-two')]:
+        world.update(owner=owner, device=device)
+        row, events, messages, canonical = _run(
+            world, 'browser_read_page', {'tab_id': 7, 'mode': 'text'},
+            owner=owner, device=device)
+        assert 'filter skipped' in canonical.text().lower()
+        assert 'SIGNED_FILTER_SYNTHETIC' not in canonical.text()
+        assert 'A' * 100 in canonical.text()
+    assert not called
+
+
+@pytest.mark.parametrize('deny_kind', ['policy_revoked', 'operator_ban'])
+def test_filter_rechecks_original_url_and_withholds_on_denial(browser_world, monkeypatch, deny_kind):
+    import lib.browser.access as access
+    from lib.search import search_runtime, url_access
+    from tofu_search.fetch import content_filter
+    world, _ = browser_world
+    source = 'https://a.test/unique-filter?page=2'
+    calls = []
+    monkeypatch.setattr(search_runtime, 'ensure_search_runtime', lambda: None)
+    monkeypatch.setattr(content_filter, 'filter_web_content', lambda *a, **kw: calls.append((a, kw)))
+    real = access.is_read_allowed
+    checks = []
+    def policy(owner, raw):
+        if raw == source:
+            checks.append(raw)
+            if deny_kind == 'policy_revoked' and len(checks) > 1:
+                return False
+        return real(owner, raw)
+    monkeypatch.setattr(access, 'is_read_allowed', policy)
+    if deny_kind == 'operator_ban':
+        monkeypatch.setattr(url_access, 'blocked_url_message',
+                            lambda raw, **kw: 'synthetic ban' if raw == source else None)
+    world['script']['read_tab'] = ({'url': source, 'title': 'Page',
+                                    'elements': [{'tag': 'p', 'text': 'A' * 1601}]}, None)
+    row, events, messages, canonical = _run(world, 'browser_read_page',
+                                           {'tab_id': 7, 'mode': 'text'})
+    assert source in checks
+    assert not calls and 'browser_access_denied' in canonical.text()
+    assert 'A' * 100 not in canonical.text()
+
+
+def test_filter_budget_exhaustion_preserves_accepted_content_without_model_call(
+        browser_world, monkeypatch):
+    from types import SimpleNamespace
+    from lib.search import search_runtime
+    from tofu_search import llm_adapter
+    from tofu_search.fetch import content_filter
+    world, _ = browser_world
+    calls = []
+    monkeypatch.setattr(search_runtime, 'ensure_search_runtime', lambda: None)
+    config = SimpleNamespace(filter_min_chars=0, filter_enabled=True,
+                             has_llm=lambda: True, filter_mode='gate', filter_timeout=0.001)
+    monkeypatch.setattr(content_filter, 'get_config', lambda: config)
+    monkeypatch.setattr(content_filter, '_get_filter_cache', lambda _config: None)
+    monkeypatch.setattr(llm_adapter, 'call_llm', lambda *a, **kw: calls.append((a, kw)))
+    world['script']['read_tab'] = ({'url': 'https://a.test/normal', 'title': 'Page',
+                                    'elements': [{'tag': 'p', 'text': 'A' * 1601}]}, None)
+    row, events, messages, canonical = _run(world, 'browser_read_page',
+                                           {'tab_id': 7, 'mode': 'text'})
+    assert not calls and 'A' * 100 in canonical.text()
+    assert 'LLM-filtered' not in canonical.text()

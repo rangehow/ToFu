@@ -120,6 +120,60 @@ _BROWSER_BADGE_DISPATCH = {
 }
 
 
+def _unfiltered_browser_result(content, text, reason):
+    """Retain the accepted evidence while making a skipped filter explicit."""
+    from lib.tools.result_value import TrustedResultText
+    shown = f'{text}\n\nContent filter skipped: {reason}; result is not relevance-filtered.'
+    if isinstance(content, TrustedResultText):
+        return TrustedResultText(shown, canonical=content.canonical, envelope=content.envelope), shown
+    return shown, shown
+
+
+def _filter_browser_read(task, content, text, metadata, presentation):
+    """Filter only under the verified original source identity, never a display URL."""
+    from lib.browser.access import is_read_allowed
+    from lib.search.url_access import blocked_url_message
+    from lib.tasks_pkg.manager import task_user_id
+    from lib.tools.result_envelope import typed_tool_error
+    from lib.tools.result_value import posthook_result
+
+    original_url = (metadata or {}).get('_filterOriginalUrl')
+    if not isinstance(original_url, str) or not original_url:
+        return _unfiltered_browser_result(content, text, 'source URL was not verified')
+    try:
+        owner = task_user_id(task)
+        allowed = (is_read_allowed(str(owner), original_url)
+                   and not blocked_url_message(original_url, owner_user_id=owner))
+    except Exception:
+        allowed = False
+    if not allowed:
+        denied = typed_tool_error(
+            'browser_access_denied', retryable=False,
+            message='Browser read was denied by the current domain policy.',
+            next_action='Use an allowed source or update the access policy.',
+        ).to_envelope_text()
+        return denied, str(denied)
+    if presentation.url(original_url) != original_url:
+        return _unfiltered_browser_result(content, text, 'source URL contains sensitive data')
+    content = posthook_result(content, presentation.content)
+    text = str(content)
+    try:
+        from lib.search.search_runtime import ensure_search_runtime
+        ensure_search_runtime()
+        from tofu_search.fetch.content_filter import IRRELEVANT_SENTINEL, filter_web_content
+        filtered = filter_web_content(
+            text, url=original_url, query='', user_question=task.get('lastUserQuery', ''))
+        if filtered == IRRELEVANT_SENTINEL:
+            logger.info('[Browser:read_tab] LLM deemed page irrelevant')
+        elif filtered and filtered != text:
+            logger.info('[Browser:read_tab] LLM-filtered %d → %d chars', len(text), len(filtered))
+            return filtered, filtered
+    except Exception as exc:
+        logger.warning('[Browser:read_tab] Content filter failed (%s)', type(exc).__name__)
+        return _unfiltered_browser_result(content, text, 'filter was unavailable')
+    return content, text
+
+
 @tool_registry.tool_set(BROWSER_TOOL_NAMES | ADVANCED_BROWSER_TOOL_NAMES | PAGE_PREVIEW_TOOL_NAMES, category='browser',
                         description='Execute a browser automation tool')
 def _handle_browser_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, project_path, project_enabled, all_tools=None):
@@ -204,30 +258,9 @@ def _handle_browser_tool_scoped(task, tc, fn_name, tc_id, fn_args, rn, round_ent
                    and typed_error is None
                    and not tool_content.startswith('Error'))
     if is_read_tab and not display_text.startswith('Browser content:') and len(display_text) > 1500:
-        tab_url = ''
-        for line in display_text.split('\n', 5):
-            if line.startswith('URL: '):
-                tab_url = line[5:].strip()
-                break
-        user_question = task.get('lastUserQuery', '')
-        try:
-            from lib.search.search_runtime import ensure_search_runtime
-            ensure_search_runtime()
-            from tofu_search.fetch.content_filter import IRRELEVANT_SENTINEL, filter_web_content
-            raw_chars = len(display_text)
-            filtered = filter_web_content(
-                display_text, url=tab_url,
-                query='', user_question=user_question,
-            )
-            if filtered == IRRELEVANT_SENTINEL:
-                logger.info('[Browser:read_tab] LLM deemed page irrelevant: %s', tab_url[:100])
-            elif filtered and filtered != display_text:
-                tool_content = filtered
-                display_text = filtered
-                logger.info('[Browser:read_tab] LLM-filtered %d → %d chars, url=%s',
-                            raw_chars, len(filtered), tab_url[:80])
-        except Exception as e:
-            logger.warning('[Browser:read_tab] Content filter failed, using raw text: %s', e, exc_info=True)
+        tool_content, display_text = _filter_browser_read(
+            task, tool_content, display_text, display_metadata, presentation)
+        typed_error = tool_result_error(tool_content)
 
     # Project complete browser output before clipping or publishing the early
     # result event.  The shared hook also transforms an independent canonical

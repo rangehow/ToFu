@@ -582,3 +582,42 @@ def test_missing_tenant_is_not_an_implicit_personal_grant(semantic_authority):
     repository = SimpleNamespace(read_point=lambda _: row)
     assert _linked_row(repository, 7, '/synthetic',
                        {'coordinatorId': 'synthetic-lead', 'bindingRevision': 3}, 'missing-tenant', None) is None
+
+
+def test_blocked_board_read_does_not_block_another_read_or_return_stale_evidence(evidence, monkeypatch):
+    """A suspended synthetic storage exchange is isolated; a concurrent head write wins."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, get_ident
+    r, progress, scope, keys = evidence
+    bind(r)
+    _delegate(r, 'held-read')
+    client = r.c.repo.client()
+    original = client.query
+    entered, release = Event(), Event()
+    blocked_thread = []
+
+    def held(operation, payload, **kwargs):
+        if blocked_thread and get_ident() == blocked_thread[0] and operation == 'project.dispatch.get':
+            entered.set()
+            assert release.wait(30), 'synthetic exchange was not released'
+        return original(operation, payload, **kwargs)
+
+    def read_suspended():
+        blocked_thread.append(get_ident())
+        return progress.read(principal=r.c.principal)
+
+    monkeypatch.setattr(client, 'query', held)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(read_suspended)
+        try:
+            assert entered.wait(30), 'synthetic storage exchange was not reached'
+            assert not pending.done()
+            current = progress.read(principal=r.c.principal)
+            assert current['workEvidence']['rows'][0]['phase'] == 'active'
+            progress.publish(scope, {'changes': [{'title': 'First outcome', 'progress': 'Newer synthetic evidence'}]})
+        finally:
+            release.set()
+        old = pending.result(timeout=30)
+    assert old['workEvidence'] == unknown_evidence()
+    assert 'progressEvidence' not in old and 'idleTaskKeys' not in old
+    assert progress.read(principal=r.c.principal)['board']['tasks'][0]['progress'] == 'Newer synthetic evidence'

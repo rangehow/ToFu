@@ -1745,6 +1745,8 @@ ordinals with explicit `batchOk: false`. The total is never capped or replaced
 by a conflicting later total. Repeated and out-of-order receipts cannot regress
 or duplicate failures; an absent `batchOk` supplies no outcome. The existing
 round status and terminal result remain authoritative, even at `done == total`.
+A stopped task or settled round ignores a late item frame, including one that
+also carries a status transition; legacy completed rounds retain their result.
 There is no new event type, subscription, authorization, or client requirement.
 Item receipts are structural updates, but capture reuses the prior immutable
 round graph when no lifecycle status changes; it freezes the current Stop flag

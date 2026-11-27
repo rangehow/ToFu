@@ -1560,6 +1560,12 @@ def _merge_batch_progress(rows, previous_rows, task, event):
         index = positions[0]
         previous = old[key][0]
         if not any(field in previous for field in _BATCH_PROGRESS_FIELDS):
+            # Old rounds have no batch fields, but a stale status-bearing
+            # item must still never replace their already settled result.
+            if (event and _is_batch_item_progress(event)
+                    and previous.get('status') in _BATCH_TERMINAL_ROUND_STATUSES
+                    and result[index].get('status') not in _BATCH_TERMINAL_ROUND_STATUSES):
+                result[index] = dict(previous)
             continue
         row = dict(result[index])
         # Preserve the actual tool result if a late frame carries an older
@@ -2186,12 +2192,24 @@ def _frame_projection(
 ) -> tuple[bool, dict[str, Any], dict[str, Any]]:
     """Return ``(slim, patch baseline, projection)`` for one Turn event frame."""
     if _is_batch_item_progress(raw_event):
+        if source.get('aborted'):
+            if not segments_stable:
+                previous = projection_with_stable_segments(
+                    previous, actor=actor, status='running')
+            # Cancellation wins even if a late producer includes a status
+            # transition in the same frame. Never reopen its tool result.
+            return False, previous, previous
         # Item receipts must not be coalesced or made text-only, even while
         # the existing oversized-full-projection circuit is open. Patch the
         # already committed occurrence rather than re-sending a large history.
         rows = previous.get('toolRounds') or []
-        if (not raw_event.get('status')
-                and _batch_progress_target(rows, source, raw_event) is not None):
+        target = _batch_progress_target(rows, source, raw_event)
+        if target is not None and rows[target].get('status') in _BATCH_TERMINAL_ROUND_STATUSES:
+            if not segments_stable:
+                previous = projection_with_stable_segments(
+                    previous, actor=actor, status='running')
+            return False, previous, previous
+        if not raw_event.get('status') and target is not None:
             if not segments_stable:
                 previous = projection_with_stable_segments(
                     previous, actor=actor, status='running')

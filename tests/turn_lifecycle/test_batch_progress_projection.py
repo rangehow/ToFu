@@ -484,3 +484,38 @@ def test_unambiguous_round_ordinal_can_address_a_legacy_call_without_id():
     projection = _project(task, {}, _progress(1, 2, call='', round_num=3, ok=False))
     row, = projection['toolRounds']
     assert (row['_batchDone'], row['_batchTotal'], row['_batchFailed']) == (1, 2, 1)
+
+
+def test_late_status_bearing_item_never_reopens_a_finished_legacy_round():
+    from lib.turn_lifecycle import _frame_projection
+    task = {'id': 'task-a', '_attemptId': 'attempt-a', 'status': 'running',
+            'content': '', 'thinking': '', 'config': {},
+            'toolRounds': [{'roundNum': 1, 'toolCallId': 'call-a', 'status': 'done',
+                            'results': [{'title': 'settled result'}]}]}
+    previous = _project(task, {}, build_event(EventType.ROUND_START, roundNum=1))
+    task['toolRounds'] = [{'roundNum': 1, 'toolCallId': 'call-a', 'status': 'searching'}]
+    event = _progress(1, 3, ok=False)
+    event['status'] = 'searching'
+    _, _, projection = _frame_projection(task, previous, event, slim=False,
+        oversize_circuit_open=False, segments_stable=True, actor='assistant')
+    row = projection['toolRounds'][0]
+    assert row['status'] == 'done' and row['results'] == [{'title': 'settled result'}]
+    assert '_batchDone' not in row
+    assert projection == previous  # no stale segment or timeline may be restored either
+    direct = _project(task, previous, event)['toolRounds'][0]
+    assert direct['status'] == 'done' and direct['results'] == [{'title': 'settled result'}]
+
+
+def test_stopped_task_ignores_a_status_bearing_batch_frame():
+    from lib.turn_lifecycle import _frame_projection
+    task = {'id': 'task-a', '_attemptId': 'attempt-a', 'status': 'running',
+            'content': '', 'thinking': '', 'config': {},
+            'toolRounds': [{'roundNum': 1, 'toolCallId': 'call-a', 'status': 'queued'}]}
+    previous = _project(task, {}, build_event(EventType.ROUND_START, roundNum=1))
+    task.update(aborted=True, toolRounds=[{'roundNum': 1, 'toolCallId': 'call-a',
+                                          'status': 'searching'}])
+    event = _progress(1, 3, ok=False)
+    event['status'] = 'searching'
+    _, _, projection = _frame_projection(task, previous, event, slim=False,
+        oversize_circuit_open=False, segments_stable=True, actor='assistant')
+    assert projection == previous

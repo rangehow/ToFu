@@ -96,6 +96,16 @@ def _bind(cwd: Path, checkout: Path, branch: str,
         return None
 
 
+def _clear_path(cwd: Path, checkout: Path, lanes: Any, repo=None) -> int:
+    """Drop older conversation records for a lane path before it is rebound."""
+    from lib.project_mod import workspace_binding
+    try:
+        repository = repo or lanes.repository(cwd)
+        return workspace_binding.clear_path_bindings(repository.top, checkout)
+    except Exception:
+        return 0
+
+
 def _bound_root(cwd: Path, environ: Mapping[str, str], lanes: Any) -> str:
     conversation = _conversation(environ)
     if not conversation:
@@ -117,12 +127,14 @@ def _dispatch(args: argparse.Namespace, cwd: Path, lanes: Any,
         repo = lanes.repository(cwd)
         checkout, _recycled = lanes.create_lane(
             repo.top, args.branch, base=args.base, repo=repo)
+        _clear_path(cwd, checkout, lanes, repo)
         _bind(cwd, checkout, args.branch, environ, lanes)
         lanes.ensure_next_spare(repo.top, repo=repo)
         print(checkout)
         return 0
     if args.command == 'restore':
         checkout, outcome = lanes.restore_lane(cwd, args.branch)
+        _clear_path(cwd, checkout, lanes)
         _bind(cwd, checkout, args.branch, environ, lanes)
         lanes.ensure_next_spare(cwd)
         print(checkout)
@@ -153,6 +165,7 @@ def _dispatch(args: argparse.Namespace, cwd: Path, lanes: Any,
         if not lanes.is_lane(repo, checkout):
             raise lanes.LaneError(
                 f'{checkout} is not a lane of {repo.top}; use `lane.py new` first')
+        _clear_path(cwd, checkout, lanes, repo)
         _bind(cwd, checkout, branch, environ, lanes)
         print(checkout)
         return 0
@@ -182,6 +195,7 @@ def _dispatch(args: argparse.Namespace, cwd: Path, lanes: Any,
         return 0
     if args.command == 'remove':
         checkout, outcome = lanes.remove_lane(cwd, args.branch)
+        _clear_path(cwd, checkout, lanes)
         conversation = _conversation(environ)
         if conversation:
             from lib.project_mod import workspace_binding

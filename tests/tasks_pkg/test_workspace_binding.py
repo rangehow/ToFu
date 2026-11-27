@@ -174,6 +174,18 @@ def test_run_command_children_receive_the_conversation_identity():
     assert env['TOFU_TASK_ID'] == 'task-env'
 
 
+def test_missing_lane_root_clears_the_record_and_releases(tmp_path):
+    repo, lane, task = _bound(tmp_path, 'conv-missing')
+    restore_task_binding(task, force=True)
+    shutil.rmtree(lane)
+
+    cfg = restore_task_binding(task, force=True)
+
+    assert Path(cfg['projectPath']) == repo.resolve()
+    assert task.get('_workspaceBinding') is None
+    assert records.record_path(repo, 'conv-missing').exists() is False
+
+
 def test_stale_record_releases_a_bound_task(tmp_path):
     repo, lane, task = _bound(tmp_path, 'conv-stale')
     restore_task_binding(task, force=True)

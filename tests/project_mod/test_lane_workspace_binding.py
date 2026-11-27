@@ -85,6 +85,23 @@ def test_record_is_scoped_and_refuses_a_missing_root(tmp_path):
     assert workspace_binding.clear_binding(repo, 'conv-a') is False
 
 
+def test_new_lane_clears_a_stale_path_binding(monkeypatch, tmp_path):
+    repo = _repo(tmp_path)
+    _no_spare(monkeypatch)
+    monkeypatch.setattr(
+        lanes, 'lane_root', lambda repo: repo.top / '.tofu' / 'worktrees')
+    stale = repo / '.tofu' / 'worktrees' / 'feat-reuse'
+    stale.mkdir(parents=True)
+    workspace_binding.write_binding(repo, 'conv-old', stale, 'feat/old')
+    stale.rmdir()
+
+    assert lane_cli.main(['new', 'feat/reuse'], cwd=repo,
+                         environ={'TOFU_CONV_ID': 'conv-new'}) == 0
+
+    assert workspace_binding.read_binding(repo, 'conv-old') is None
+    assert workspace_binding.read_binding(repo, 'conv-new') is not None
+
+
 def test_status_reports_the_bound_lane(monkeypatch, tmp_path, capsys):
     repo = _repo(tmp_path)
     _no_spare(monkeypatch)

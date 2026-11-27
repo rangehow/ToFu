@@ -2047,7 +2047,10 @@ canonical absolute paths to the lane. `run_command` starts in the lane and its e
 environment builder selects the lane's `.venv`/current directory; `lane.py release` clears
 the record and returns to canonical. `lane.py status`/`list` show the binding (the list marks
 it with `*`). A platform Worker's own task checkout is never rebound, and task completion
-never settles a conversation lane as a managed workspace. Alternatives rejected: requiring
+never settles a conversation lane as a managed workspace. `lane.py new`/`restore`/`use`
+clear older records for a reused checkout path, and a record whose lane root disappeared is
+retired on the next restore, so a recycled spare never inherits another conversation's
+binding. Alternatives rejected: requiring
 every tool call to name the lane (the status quo; one omission writes canonical); a new
 model-facing `workspace` tool (a new schema/tool epoch and another call, when `lane.py` is
 already the documented entry point); indexing `.tofu/worktrees` from the canonical root

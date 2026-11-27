@@ -8,7 +8,7 @@ the shared checkout.
 
 Entry points
     ``Binding``, ``record_path``, ``read_binding``, ``write_binding``,
-    ``clear_binding``.
+    ``clear_binding``, ``clear_path_bindings``.
 
 Dependencies: standard library. Lane identity/validation stays with
 ``lib.project_mod.lanes``; this module only owns the durable record.
@@ -145,3 +145,26 @@ def clear_binding(canonical, conversation: str) -> bool:
         return False
     except OSError:
         return False
+
+
+def clear_path_bindings(canonical, root) -> int:
+    """Remove every record pointing at ROOT, so a reused lane path starts clean."""
+    common = common_dir(canonical)
+    if common is None:
+        return 0
+    target = Path(root).expanduser().resolve()
+    removed = 0
+    for path in (common / RECORD_DIR).glob(f'*{_RECORD_SUFFIX}'):
+        try:
+            payload = json.loads(path.read_text(encoding='utf-8'))
+            recorded = Path(str(payload.get('root') or '')).expanduser().resolve()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if recorded != target:
+            continue
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed

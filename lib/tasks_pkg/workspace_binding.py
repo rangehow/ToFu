@@ -166,6 +166,11 @@ def restore_task_binding(task: dict, cfg: dict | None = None, *,
     task[_SIGNATURE_KEY] = signature
     binding = read_binding(canonical, conversation)
     if binding is None:
+        # A malformed record, or one whose lane root disappeared, must not
+        # linger: a later lane may reuse the same path and inherit it.
+        if path is not None and path.exists():
+            clear_binding(canonical, conversation)
+            task[_SIGNATURE_KEY] = _signature(path)
         if task.get(_BINDING_KEY):
             return _apply_canonical(task, cfg)
         return cfg

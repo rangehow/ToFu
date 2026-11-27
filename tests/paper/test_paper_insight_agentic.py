@@ -147,7 +147,8 @@ class _Patched:
             return ({'role': 'assistant', 'content': body, 'tool_calls': None},
                     'stop', {'prompt_tokens': 1, 'completion_tokens': 1})
 
-        def _fakeexecute_paper_tool(name, args_str, user_question='', abort=None):
+        def _fakeexecute_paper_tool(name, args_str, user_question='', abort=None,
+                                    **_kwargs):
             rec.executed_tools.append(name)
             return ('RESULT: the current frontier is long-context attention.',
                     [{'title': 'x'}], None, None, None)

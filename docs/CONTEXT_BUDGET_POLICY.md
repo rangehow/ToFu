@@ -33,7 +33,11 @@ role policy, not the retired configurable economic target: it has no request
 field, environment variable or setting, and it never raises a physical limit.
 A Coordinator's mandatory admission, manual, reactive and dispatch-guard paths
 are unchanged; the earlier and the safety trigger are both recorded on the
-receipt.
+receipt. The L2 summary prompt carries a dispatch-only addendum: it preserves
+the current owner request, open board rows with typed blockers, unanswered
+owner questions and actionable Worker states, and drops old tool receipts and
+polling snapshots. The working-set bound and the state-first summary are one
+policy.
 
 **Timing, not just break-even.** Positive savings against “never compact” do not
 prove that now is cheaper than waiting. Compare equal future work, including:

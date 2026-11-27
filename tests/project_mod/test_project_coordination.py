@@ -126,6 +126,8 @@ def test_bound_coordinator_role_is_ordinary_root_guidance(setup, monkeypatch):
     # and a yielded Turn; never a 500-round drain of the whole backlog.
     assert 'Pass every pending assignment id to one poll call' in role
     assert 'one message per Worker per batch' in role
+    assert 'emit independent sends, board updates and polls together in one round' in role
+    assert 'do not call get_conversation_status per Worker' in role
     assert 'yield even if more work remains' in role
     assert 'default summary view' in role
     # Independent paper outcomes must not collapse into one main-paper lane.

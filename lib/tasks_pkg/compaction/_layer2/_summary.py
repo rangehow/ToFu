@@ -35,6 +35,7 @@ _SUMMARY_RECEIPT_MAX_CHARS = _SUMMARY_MAX_TOKENS * 4
 from lib.tasks_pkg.compaction._layer2._prompt import (
     _SUMMARY_SYSTEM_PROMPT,
     _build_summary_user_content,
+    summary_system_prompt,
     _ensure_summary_objective,
     _extract_latest_assistant_conclusions,
     _extract_prior_receipt,
@@ -247,14 +248,14 @@ def _summary_authority_evidence(task: dict | None) -> str:
     return json.dumps(fields, sort_keys=True)
 
 
-def _summary_input_ports() -> SummaryInputPorts:
+def _summary_input_ports(task: dict | None = None) -> SummaryInputPorts:
     """Bind input policy at call time; quote pricing and dispatch share it."""
     return SummaryInputPorts(
         input_char_budget=_summary_input_char_budget,
         prior_receipt=_extract_prior_receipt, archived_receipt=_archived_prior_receipt,
         latest_assistant=_extract_latest_assistant_conclusions,
         format_history=_format_messages_for_summary,
-        user_content=_build_summary_user_content, system_prompt=_SUMMARY_SYSTEM_PROMPT,
+        user_content=_build_summary_user_content, system_prompt=summary_system_prompt(task),
     )
 
 
@@ -267,7 +268,7 @@ def _summary_request_input_tokens(
     from lib.tasks_pkg.compaction._tokens import _estimate_total_tokens
     return _estimate_total_tokens(compose_summary_input(
         messages, current_query, task=task, source_messages=source_messages,
-        anchor_text=anchor_text, ports=_summary_input_ports(),
+        anchor_text=anchor_text, ports=_summary_input_ports(task),
         continuity_fold=continuity_fold).prompt)
 
 
@@ -394,7 +395,7 @@ def _generate_rolling_summary(messages: list, current_query: str, log_prefix: st
     logger.info('%s Summary input %d tokens exceeds the summarizer window capacity '
                 '%d; summarizing in rolling window-sized passes',
                 tag, input_tokens, capacity_tokens)
-    ports = _summary_input_ports()
+    ports = _summary_input_ports(task)
     receipt = resolve_prior_receipt(
         messages, task=task, source_messages=source_messages, ports=ports)[0]
     remaining = list(messages)
@@ -512,7 +513,7 @@ def _generate_query_aware_summary(messages: list, current_query: str,
         SummaryBudget, bounded_summary_task)
     _summary_messages = build_summary_input(
         messages, current_query, task=task, source_messages=source_messages,
-        anchor_text=anchor_text, log_prefix=tag, ports=_summary_input_ports(),
+        anchor_text=anchor_text, log_prefix=tag, ports=_summary_input_ports(task),
         prior_receipt=prior_receipt, continuity_fold=continuity_fold)
     from lib.tasks_pkg.compaction._tokens import _estimate_total_tokens
     composed_input_tokens = _estimate_total_tokens(_summary_messages)

@@ -43,7 +43,9 @@ from lib.tool_results.tool_round_identity import (
 
 SUPERSEDED_PROVIDER_ATTEMPT_FIELD = "_providerAttemptDiscarded"
 _MAX_REPLAY_TOOL_NAME_CHARS = 512
-TOOL_REPLAY_PROJECTION_VERSION = 2
+# v3 retains receipt provenance when rebuilding from segments. A previously
+# accepted model view may have promoted delegated receipts to provider calls.
+TOOL_REPLAY_PROJECTION_VERSION = 3
 _DELEGATED_EXECUTION_SOURCES = frozenset({'execute_calls', 'execute_program'})
 
 #: Model-visible receipt of a call its provider response announced but whose

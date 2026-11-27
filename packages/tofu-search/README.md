@@ -358,6 +358,9 @@ contexts on one async browser; no task-count slot or serial execution queue
 limits them. `submit_task(kind, payload)` returns an owned call with `result`,
 `cancel_and_join` and completion callbacks. A timeout caller cancels and joins
 actual page/context and blocking-helper cleanup before returning.
+`ensure_ready(wait_call=...)` optionally lends the caller that same readiness
+probe call; the callable receives `(call, deadline)` and must preserve the
+ordinary timeout/cancellation semantics. Omit it and readiness stays unchanged.
 
 Hosts register async callbacks with `register_async_task_kind`. Existing
 `register_task_kind` synchronous callbacks keep their sync browser API in a

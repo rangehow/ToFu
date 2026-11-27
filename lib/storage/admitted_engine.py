@@ -30,6 +30,8 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import stat
+import sys
 import tempfile
 import threading
 import time
@@ -62,6 +64,50 @@ def private_root() -> Path:
         _ROOT_NAME if uid is None else f'{_ROOT_NAME}-{uid}')
     ensure_private_directory(root)
     return root
+
+
+def _windows_cache_parent() -> Path:
+    """Get the current user's Local AppData from Windows, not an env override."""
+    import ctypes
+    from ctypes import wintypes
+
+    shell = ctypes.WinDLL('shell32')
+    get_folder = shell.SHGetFolderPathW
+    get_folder.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.HANDLE,
+                           wintypes.DWORD, wintypes.LPWSTR)
+    folder = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
+    CSIDL_LOCAL_APPDATA = 0x001c
+    if get_folder(None, CSIDL_LOCAL_APPDATA, None, 0, folder) != 0:
+        raise OSError('Windows could not locate the current user’s Local AppData')
+    return Path(folder.value).resolve(strict=True)
+
+
+def _windows_private_root() -> tempfile.TemporaryDirectory:
+    """Atomically ACL-protect a new directory; never adopt a pre-existing one."""
+    import ctypes
+    from ctypes import wintypes
+
+    # mkdtemp uses mkdir(mode=0700); older CPython ignored it on Windows.
+    if sys.version_info < (3, 12, 4):
+        raise RuntimeError('Windows storage admission requires CPython 3.12.4 or later')
+    parent = _windows_cache_parent()
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    get_volume_path = kernel.GetVolumePathNameW
+    get_volume_path.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+    get_volume_info = kernel.GetVolumeInformationW
+    get_volume_info.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+                                wintypes.LPDWORD, wintypes.LPDWORD, wintypes.LPDWORD,
+                                wintypes.LPWSTR, wintypes.DWORD)
+    volume = ctypes.create_unicode_buffer(32768)  # Windows extended path limit
+    flags = wintypes.DWORD()
+    if not get_volume_path(str(parent), volume, len(volume)) or not get_volume_info(
+            volume.value, None, 0, None, None, ctypes.byref(flags), None, 0):
+        raise ctypes.WinError(ctypes.get_last_error())
+    FILE_PERSISTENT_ACLS = 0x00000008
+    if not (flags.value & FILE_PERSISTENT_ACLS):
+        raise PermissionError(f'storage engine cache volume does not support ACLs: {parent}')
+    return tempfile.TemporaryDirectory(dir=parent, prefix=f'{_ROOT_NAME}-',
+                                       ignore_cleanup_errors=True)
 
 
 def _identity(status: os.stat_result) -> tuple[int, int, int, int]:
@@ -182,7 +228,8 @@ class AdmittedEngine:
     """One admitted engine: its configured path, digest and private copy."""
 
     def __init__(self, path: str, sha256: str, copy: Path, handle: BinaryIO,
-                 lease: int | None, max_bytes: int) -> None:
+                 lease: int | None, max_bytes: int, *,
+                 windows_root: tempfile.TemporaryDirectory | None = None) -> None:
         self.path = path
         self.sha256 = sha256
         self._copy = copy
@@ -190,11 +237,15 @@ class AdmittedEngine:
         self._lease = lease
         self._max_bytes = max_bytes
         self._lock = threading.Lock()
+        self._windows_root = windows_root
+        self._windows_root_stat = copy.parent.lstat() if windows_root else None
 
     @classmethod
     def admit(cls, path: str, verify: Callable[[str], None], *,
               max_bytes: int) -> 'AdmittedEngine':
         """Stage ``path`` once, let ``verify`` judge its digest, then publish it."""
+        if os.name == 'nt':
+            return cls._admit_windows(path, verify, max_bytes)
         root = private_root()
         with open(path, 'rb') as source:
             before = os.fstat(source.fileno())
@@ -222,6 +273,32 @@ class AdmittedEngine:
         _collect(root, keep=sha256)
         return cls(path, sha256, copy, handle, lease, max_bytes)
 
+    @classmethod
+    def _admit_windows(cls, path: str, verify: Callable[[str], None],
+                       max_bytes: int) -> 'AdmittedEngine':
+        root = _windows_private_root()
+        directory = Path(root.name)
+        try:
+            with open(path, 'rb') as source:
+                before = os.fstat(source.fileno())
+                staged, sha256 = _stage(source, directory, max_bytes)
+                if (_identity(before) != _identity(os.fstat(source.fileno()))
+                        or _identity(before) != _identity(os.stat(path))):
+                    raise RuntimeError(f'storage engine {path} changed during admission')
+            verify(sha256)
+            copy = directory / Path(path).name
+            os.replace(staged, copy)
+            handle = open(copy, 'rb')
+            try:
+                return cls(path, sha256, copy, handle, None, max_bytes,
+                           windows_root=root)
+            except BaseException:
+                handle.close()
+                raise
+        except BaseException:
+            root.cleanup()
+            raise
+
     @staticmethod
     def _open_verified(copy: Path, sha256: str, max_bytes: int) -> BinaryIO | None:
         """Open an already published copy when it holds exactly ``sha256``."""
@@ -237,16 +314,24 @@ class AdmittedEngine:
     def launch_path(self) -> str:
         """An executable path holding exactly the admitted bytes, verified now."""
         with self._lock:
+            if self._windows_root_stat is not None:
+                directory = self._copy.parent.lstat()
+                if (not stat.S_ISDIR(directory.st_mode)
+                        or directory.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        or not _same_file(directory, self._windows_root_stat)):
+                    raise AdmittedEngineLost('Windows storage engine directory was replaced')
             if not _lease_is_current(self._copy.parent, self._lease):
                 # A cleaner removed the copy's directory under its lease.
                 if self._lease is not None:
                     os.close(self._lease)
                 self._lease = _lease(self._copy.parent)
             try:
-                published = os.stat(self._copy)
+                published = self._copy.lstat() if self._windows_root else os.stat(self._copy)
             except FileNotFoundError:
                 published = None
             if published is None or not _same_file(published, os.fstat(self._handle.fileno())):
+                if self._windows_root:
+                    raise AdmittedEngineLost('Windows storage engine copy was removed or replaced')
                 adopted = self._open_verified(self._copy, self.sha256, self._max_bytes)
                 if adopted is None:
                     self._republish()
@@ -282,3 +367,5 @@ class AdmittedEngine:
             if self._lease is not None:
                 os.close(self._lease)
                 self._lease = None
+            if self._windows_root is not None:
+                self._windows_root.cleanup()

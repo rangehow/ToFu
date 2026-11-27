@@ -314,9 +314,8 @@ def apply_todo_operation(current_state: dict | None, fn_args: dict | None) -> di
 
 def render_todo_snapshot(state: dict, *, explanation_label: str = 'Explanation') -> str:
     """Render model context; a canonical board is recoverable without echoing every row."""
-    if reference := state.get('boardRef'):
-        return (f"Task board revision {reference['revision']} (binding {reference['bindingRevision']}), "
-                f"{len(state['todos'])} checklist items. Read the current state with "
+    if state.get('boardRef'):
+        return (f"Task board with {len(state['todos'])} checklist items. Read the current state with "
                 'update_task_progress(read={}); use changes to leave unrelated tasks intact.')
     body = render_todo_list(state.get('todos')) or 'The accepted todo list is empty.'
     explanation = state.get('explanation') or ''
@@ -363,7 +362,12 @@ def apply_todo_write_to_task(task: dict, fn_args: dict | None, *,
     with todo_lock(task):
         before = todo_state_from_task(task)
         outcome = apply_todo_operation(before, fn_args)
-        if publish is not None and not outcome['rejected'] and not outcome['no_op']:
+        # A board may have changed since this mirror was shown. Even an
+        # identical submitted checklist must be checked by its durable owner;
+        # passive load/lookup commands remain read-only.
+        passive = (isinstance(fn_args, dict) and _todo_list_command_name(fn_args) in ('load', 'lookup')
+                   and ('todos' not in fn_args or fn_args.get('_todo_list_command')))
+        if publish is not None and not outcome['rejected'] and not passive:
             try:
                 publication = publish(copy.deepcopy(outcome['state']))
                 projected = publication.pop('projectedState', None)
@@ -371,6 +375,8 @@ def apply_todo_write_to_task(task: dict, fn_args: dict | None, *,
                     outcome = _outcome(projected, no_op=projected == before)
                 outcome['publication'] = publication
             except ValueError as exc:
+                if getattr(exc, 'execution_started', False) is not False:
+                    raise
                 outcome = _outcome(before, reason=str(exc))
         if not outcome['rejected']:
             task['_todoState'] = copy.deepcopy(outcome['state'])

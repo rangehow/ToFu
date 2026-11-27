@@ -409,10 +409,14 @@ order. The library, host and MCP share this projection and its existing bounds.
 product name. Testing only whether the body introduces a new script misses an
 English document whose script is already present in that query. The common
 `classify_relevance` owner therefore recognizes unequal query/body script sets
-in either direction, requiring an actual body. Its existing fetched cross-language
-path keeps the document accessible while preserving `weak_match`/`unverified`;
-it does not grant lexical or factual support. Same-script misses and snippet-only
-listings retain their existing candidate boundary. Lowering the lexical coverage
+in either direction, requiring an actual body. For queries without quoted or
+structured identifiers, the existing fetched cross-language path keeps the
+document accessible while preserving `weak_match`/`unverified`; it does not
+grant lexical or factual support. For a quoted or structured subject, a weak
+or absent lexical match stays in the unverified candidate sidecar, even when a
+fetched body uses another script: language and successful fetching cannot
+establish the requested literal or identifier. Same-script misses
+and snippet-only listings retain their existing candidate boundary. Lowering the lexical coverage
 threshold instead would mislabel unrelated same-script pages. The public pipeline
 tests in `test_search_evidence_recovery.py` exercise both directions and retain
 the uncertainty assertions.
@@ -837,12 +841,26 @@ links, a US market produced unrelated local pages). The old parser accepted
 every `li.b_algo` block, so the fallback rows entered ranking as candidates.
 
 **Decision:** `search/quality.py::unrelated_serp_evidence` rejects a whole
-engine batch when the query contains at least one distinctive identifier
-(composite name, version/model token, camel-case name, quoted literal or
-non-generic acronym) and **no** row's title, snippet, destination URL or
-already received provider body contains any of them. (The URL/body exception
-is only engine-health evidence; per-row relevance still does not treat URLs
-as subject evidence.)
+engine batch when the query contains at least one structured distinctive
+identifier (composite name, version/model token, camel-case name, symbolic code
+name, absolute URL/path or non-generic acronym) and **no** row's title, snippet,
+destination URL or already received provider body contains any of them. The
+URL/body exception is only engine-health evidence; per-row relevance still does
+not treat URLs as subject evidence. A quotation alone does not establish that a
+natural-language phrase is an identifier. In multiword quotations, ambiguous
+hyphenated prose is not promoted to an identifier, while embedded digit,
+underscore, camel-case or symbolic identifiers remain eligible. OR alternatives
+are not batch-rejected when any branch lacks its own distinctive identifier.
+Ambiguous grouped expressions can therefore retain noise, never as proof of
+relevance. The original query, operators and quotes still go to the engines.
+
+A quoted subject remains a literal lexical constraint: absent or reordered
+quoted text cannot be upgraded to a lexical match by generic term coverage.
+Simple OR alternatives are evaluated separately. When a phrase's translation or
+paraphrase lacks the literal, the result is an explicitly unverified candidate,
+not a verified match or evidence for a claim; a completely unrelated page can be
+indistinguishable and gets the same cautious label. Quote-aware site parsing
+also prevents an `OR` inside a literal from disabling a global `site:` scope.
 The orchestrator records the batch under
 `_search_diag['unrelated_serps']` (engine, exact query, identifiers, sampled
 titles) and submits none of its rows for fetching. Existing recovery then runs
@@ -858,14 +876,16 @@ market (Chinese CJK share, else `en-US`). The query itself is never
 translated, token-extracted or trimmed; identifiers are sent byte-for-byte.
 
 **Alternatives rejected:** translating or keyword-extracting the query would
-change provider semantics and can drop the identifier; trusting a per-result
-lexical score alone lets a whole fallback SERP look like weak-but-plausible
-candidates; hard-coding one market reproduces the locale-dependent junk; and
-retrying the same engine without removing its rows would return the same page.
-The check is lexical and does not establish that the subject is absent.
-`tests/test_bing_request_fidelity.py` and
-`tests/test_unrelated_serp_fallback.py` specify the request and rejection
-contracts.
+change provider semantics and can drop the identifier; assuming every quoted
+phrase must appear verbatim in an engine's translated snippet falsely rejects
+potentially relevant results; treating a lexical miss as proof of semantic
+relevance is equally unsupported. Removing the whole-batch gate lets a regional
+fallback masquerade as a query response; hard-coding one market reproduces the
+locale-dependent junk. The check is lexical and does not establish that the
+subject is absent. `tests/test_bing_request_fidelity.py`,
+`tests/test_unrelated_serp_fallback.py` and
+`tests/test_quoted_natural_serp_uncertainty.py` specify the request, rejection,
+quoted-literal, uncertainty and scope contracts.
 
 ### Offline measurements
 

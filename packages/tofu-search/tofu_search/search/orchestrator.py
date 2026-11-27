@@ -28,6 +28,7 @@ from tofu_search._worker_executor import DemandThreadPoolExecutor as ThreadPoolE
 from tofu_search.config import bind_call_config, get_config
 from tofu_search.fetch import fetch_page_content
 from tofu_search.fetch.content_filter import IRRELEVANT_SENTINEL, filter_web_contents_batch
+from tofu_search.generated_url_blocklist import url_is_blocked
 from tofu_search.log import get_logger
 from tofu_search.providers import (
     get_site_search_provider,
@@ -202,7 +203,7 @@ def _expire_engine_futures(engine_futs, processed, consume, unavailable, errors,
 
 def _consume_engine_future(fut, *, engine_futs, processed, wave_t0, query,
                            engine_counts, engine_unrelated, engine_timings,
-                           engine_warnings, engine_unavailable, engine_empty,
+                           engine_blocklist_rejected, engine_warnings, engine_unavailable, engine_empty,
                            engine_errors, engine_error_facts, submit):
     """Record one completed engine observation exactly once in this search."""
     processed.add(fut)
@@ -220,7 +221,8 @@ def _consume_engine_future(fut, *, engine_futs, processed, wave_t0, query,
             engine_timings[tag] = elapsed
         elif result:
             _accept_engine_batch(tag, result, query, elapsed, engine_counts,
-                                 engine_unrelated, engine_timings, submit)
+                                 engine_unrelated, engine_timings,
+                                 engine_blocklist_rejected, submit)
         else:
             engine_empty.append(tag)
             engine_timings[tag] = elapsed
@@ -241,7 +243,7 @@ def _counts_toward_target(result, query):
 
 
 def _accept_engine_batch(tag, batch, query, elapsed, engine_counts,
-                         engine_unrelated, engine_timings, submit):
+                         engine_unrelated, engine_timings, engine_blocklist_rejected, submit):
     """Admit one engine SERP or record why none of it may enter ranking.
 
     Bing (and some other engines) answer a no-match/anti-bot request with a
@@ -249,19 +251,39 @@ def _accept_engine_batch(tag, batch, query, elapsed, engine_counts,
     that contains no distinctive query identifier so the existing recovery
     wave/browser fallback can find a real source; never deliver the noise.
     """
-    unrelated = unrelated_serp_evidence(query, batch)
+    # Banned listings cannot establish engine health for other candidates.
+    # Use the same call-bound operator policy as CandidateAccumulator, and
+    # retain non-dict inputs so the existing malformed-row error path is not
+    # silently converted into an empty or successful batch.
+    allowed = []
+    blocked = 0
+    for row in batch:
+        # The accumulator checks dict(row), not a provider-overridden .get().
+        # Give the gate that same representation so a mapping subclass cannot
+        # make it and candidate admission disagree about the source or content.
+        observed = dict(row) if isinstance(row, dict) else row
+        if (isinstance(observed, dict)
+                and url_is_blocked(observed.get('url') or '', get_config().skip_domains)):
+            blocked += 1
+        else:
+            allowed.append(observed)
+    if blocked:
+        engine_blocklist_rejected[tag] = engine_blocklist_rejected.get(tag, 0) + blocked
+    unrelated = unrelated_serp_evidence(query, allowed)
     engine_timings[tag] = elapsed
     if unrelated is not None:
         engine_unrelated[tag] = unrelated
         logger.warning(
             '[Search] %s returned %d results with none of the query identifiers '
             '%s — rejecting the SERP as unrelated. query=%r titles=%s',
-            tag, len(batch), unrelated['identifiers'], query[:80],
+            tag, unrelated['result_count'], unrelated['identifiers'], query[:80],
             ' | '.join(unrelated['titles'][:3]))
         return False
     engine_counts[tag] = len(batch)
     logger.info('[Search] %s returned %d results in %.1fs -> submitting fetches',
                 tag, len(batch), elapsed)
+    # Pass the original batch, not the filtered view: the accumulator rechecks
+    # the policy and preserves the provider's original ranks and observations.
     submit(batch, tag)
     return True
 
@@ -333,6 +355,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
     engine_warnings = {}
     engine_unavailable = {}
     engine_unrelated = {}
+    engine_blocklist_rejected = {}
     engine_empty = []
 
     query_chars = len(query.strip())
@@ -487,6 +510,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
             _consume_engine_future, engine_futs=engine_futs, processed=processed,
             wave_t0=wave_t0, query=query, engine_counts=engine_counts,
             engine_unrelated=engine_unrelated, engine_timings=engine_timings,
+            engine_blocklist_rejected=engine_blocklist_rejected,
             engine_warnings=engine_warnings, engine_unavailable=engine_unavailable,
             engine_empty=engine_empty, engine_errors=engine_errors, engine_error_facts=engine_error_facts,
             submit=_submit_fetches_for_batch)
@@ -566,7 +590,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
         if retry:
             _accept_engine_batch('DDG-HTML', retry, query, time.monotonic() - step1_t0,
                                  engine_counts, engine_unrelated, engine_timings,
-                                 _submit_fetches_for_batch)
+                                 engine_blocklist_rejected, _submit_fetches_for_batch)
         if not _has_useful_candidates():
             _left = _budget_left()
             if _left is None or _left > 11:
@@ -581,7 +605,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
                 if retry_brave:
                     _accept_engine_batch('Brave', retry_brave, query, time.monotonic() - step1_t0,
                                          engine_counts, engine_unrelated, engine_timings,
-                                         _submit_fetches_for_batch)
+                                         engine_blocklist_rejected, _submit_fetches_for_batch)
 
     # ── Browser fallback: server network may be down but user browser works ──
     # The provider contract permits a 25s browser fetch, so do not start one
@@ -595,7 +619,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
         if browser_results:
             _accept_engine_batch('Browser', browser_results, query, time.monotonic() - step1_t0,
                                  engine_counts, engine_unrelated, engine_timings,
-                                 _submit_fetches_for_batch)
+                                 engine_blocklist_rejected, _submit_fetches_for_batch)
 
     # ── Build engine breakdown for diagnostics (before dedup) ──
     engine_breakdown = {}
@@ -916,4 +940,13 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
         constraint_scopes=constraint_scopes, constraint_rejected=candidates.constraint_rejected,
         unverified=unverified, unverified_preview=unverified_preview,
         irrelevant_urls=irrelevant_urls, fallback_attempts=fallback_attempts)
+    diag = final_results._search_diag
+    # Counts are source observations, including duplicates and rows also
+    # outside site constraints. Never expose blocked URLs, titles or snippets.
+    diag['engine_blocklist_rejected'] = engine_blocklist_rejected
+    if not final_results and engine_blocklist_rejected and diag.get('reason') == 'no_matches':
+        diag['reason'] = 'no_usable_evidence'
+        diag['reason_detail'] = (
+            'Some engine listings were excluded by the operator blocklist; no usable '
+            'evidence was returned. This does not prove absence.')
     return final_results

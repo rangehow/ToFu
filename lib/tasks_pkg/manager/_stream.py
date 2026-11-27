@@ -605,11 +605,9 @@ def _waiting_phase_fields(status, status_kind, *, label, secs, idle_secs):
                     else 'stream.phase.waitingQuotaReset',
                     detail,
                     {'model': label, 'elapsed': secs, 'until': clock})
-        return (Phase.WAITING_MODEL, 'stream.phase.waitingForResponse',
-                f'{label} is waiting for its upstream quota window '
-                f'({secs}s so far); the task keeps waiting and will continue '
-                f'automatically.',
-                {'model': label, 'elapsed': secs})
+        from lib.tasks_pkg.provider_wait import wait_phase_fields
+        detail, key, args = wait_phase_fields({'model': label, 'providerNamed': False})
+        return Phase.WAITING_MODEL, key, detail, args
     if status_kind == 'waiting_headers':
         # No HTTP response yet: the provider has not answered the request.
         # Once headers arrive the model is connected but still silent, which
@@ -651,6 +649,31 @@ class _TransportWaitBeats:
             model=model,
             **({'toolCallId': tool_call_id} if tool_call and tool_call_id else {}),
         ))
+
+
+def _retire_attempt(task, text_deltas, tool_callback, base_content, base_thinking, log_prefix,
+                    reason=''):
+    """Discard a failed physical response without touching earlier rounds.
+
+    FloorRetry does not enter here: its first response remains the candidate
+    until the replacement is adopted.
+    """
+    text_deltas.discard_held_content()
+    # Tool-only responses can carry early work even without any prose.
+    callback_owner = getattr(tool_callback, '__self__', None)
+    retire_tools = getattr(callback_owner, 'on_provider_attempt_restart', None)
+    if callable(retire_tools):
+        retire_tools(reason=reason)
+
+    with task['content_lock']:
+        content, thinking = task['content'], task['thinking']
+        if (content, thinking) == (base_content, base_thinking):
+            return
+        task['content'], task['thinking'] = base_content, base_thinking
+    logger.info('%s conv=%s attempt-restart (%s): truncated discarded '
+                'partial attempt text content %d→%d, thinking %d→%d chars',
+                log_prefix, task.get('convId', ''), reason,
+                len(content), len(base_content), len(thinking), len(base_thinking))
 
 
 def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
@@ -948,34 +971,8 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
         _on_request_diagnostic)
 
     def _on_attempt_restart(reason=''):
-        """A transport/dispatch-level retry discarded an in-flight attempt:
-        truncate the task's text accumulators back to this round's base so the
-        re-streamed attempt doesn't stack on the abandoned one's partial tail.
-        No-op when nothing was streamed this attempt (pure cooldown waits).
-        Deliberately NOT passed to the FloorRetry resend call — during resends
-        the first attempt's text is still the fallback content and must
-        survive unless a resend is adopted."""
-        _text_deltas.discard_held_content()
-        # Tool callbacks own execution-bearing state too. A discarded provider
-        # response must retire its early rows and quarantine its prefetch
-        # futures even when it emitted no prose (tool-only responses are common).
-        callback_owner = getattr(on_tool_call_ready, '__self__', None)
-        retire_tool_attempt = getattr(
-            callback_owner, 'on_provider_attempt_restart', None)
-        if callable(retire_tool_attempt):
-            retire_tool_attempt(reason=reason)
-
-        with task['content_lock']:
-            _c, _t = task['content'], task['thinking']
-            if _c == _round_base_content and _t == _round_base_thinking:
-                return
-            task['content'] = _round_base_content
-            task['thinking'] = _round_base_thinking
-        logger.info('%s conv=%s attempt-restart (%s): truncated discarded '
-                    'partial attempt text content %d→%d, thinking %d→%d chars',
-                    pfx, task.get('convId', ''), reason,
-                    len(_c), len(_round_base_content),
-                    len(_t), len(_round_base_thinking))
+        _retire_attempt(task, _text_deltas, on_tool_call_ready,
+                        _round_base_content, _round_base_thinking, pfx, reason)
 
     def _on_retry(attempt, reason='', status_code=0, *, attempt_model='',
                   provider_id='', strict_model=True):
@@ -1049,24 +1046,8 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
             status, _status_kind, label=_label, secs=_secs, idle_secs=_idle_secs),
             model=_attempt_model or model)
 
-    def _begin_provider_wait(seconds, *, reason='', cause=None, announce=True):
-        """Publish a provider-named hold as this task's waiting state.
-
-        Dispatch owns the blocking wait; this factory only binds it to the
-        task so the reaper can tell a multi-hour quota window from a wedge and
-        the user sees what is being waited on (and until when).
-        """
-        from lib.tasks_pkg.provider_wait import provider_wait
-        cause = cause if isinstance(cause, dict) else {}
-        return provider_wait(
-            task, seconds,
-            reason=cause.get('reason') or reason,
-            model=cause.get('model') or model,
-            provider=cause.get('provider') or '',
-            action=cause.get('action') or '',
-            action_hint=cause.get('action_hint') or '',
-            announce=announce,
-        )
+    from lib.tasks_pkg.provider_wait import provider_wait_publisher
+    _begin_provider_wait = provider_wait_publisher(task, model=model)
 
     # ── Consume unusable-stream force-rotate signal ──
     # If the previous round returned an empty/truncated stream,

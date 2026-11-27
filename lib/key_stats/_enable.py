@@ -22,6 +22,7 @@ from lib.key_stats._state import (
     _last_resort_logged,
     _list_siblings,
     _lock,
+    _managed_billing_stop,
     _observe_store,
     _pair_key,
 )
@@ -166,7 +167,8 @@ def is_key_refused_for_optional_work(provider_id: str, key_name: str,
         # policy; only the ambiguous per-model stop honors the override.
         if entry.get('exhausted'):
             return True
-        if honor_override and _cache['overrides'].get(pk) is True:
+        if (honor_override and _cache['overrides'].get(pk) is True
+                and not _managed_billing_stop(entry, model)):
             return False
         return _billing_stop_recorded(entry, model)
 
@@ -191,7 +193,8 @@ def billing_stop_probe_due(provider_id: str, key_name: str) -> bool:
         if _has_explicit_false_override_unlocked(pk):
             return False
         entry = _cache['stats'].get(pk) or {}
-        return bool(entry.get('exhausted') and entry.get('probe_due'))
+        return bool(entry.get('exhausted') and entry.get('probe_due')
+                    and not _managed_billing_stop(entry, ''))
 
 
 def _rank_for_last_resort_unlocked(pk: str) -> tuple:
@@ -345,9 +348,11 @@ def is_key_enabled(provider_id: str, key_name: str, model: str = '') -> bool:
         # :func:`_raw_enabled_unlocked`).
         if entry.get('exhausted'):
             return False
-        # Per-model billing-stop gate. Skip when an override exists — the
-        # raw check below already lets the override win, and consulting it
-        # twice would double the precedence paths.
+        # An issued recovery stop is newer than any manual ON in the store.
+        # A fresh re-enable clears this record; stale ON cannot buy a probe.
+        if model and _managed_billing_stop(entry, model):
+            return False
+        # Legacy ambiguous stops retain the manual-ON precedence.
         if model and pk not in _cache['overrides']:
             if model in (entry.get('exhausted_models') or {}):
                 return False

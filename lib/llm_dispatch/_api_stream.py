@@ -22,7 +22,12 @@ from lib.llm_dispatch._api_budget import (
     _gateway_outage_budget_secs, _raise_dispatch_exhausted, _saturation_budget_secs,
     _saturation_escalate, _unix_time_ns, _validate_429_attempt_budget,
 )
-from lib.llm_dispatch._api_contention import _admit_or_defer_shared_contention, _admit_or_defer_shared_contention_async, _current_provider_hold, _note_dispatch_wait, _paced_acall, _paced_call, _provider_hold_scope
+from lib.llm_dispatch._api_contention import (
+    _admit_or_defer_shared_contention, _admit_or_defer_shared_contention_async,
+    _current_provider_hold, _find_quota_wait, _note_dispatch_wait, _paced_acall,
+    _paced_call, _provider_hold_scope, _wait_for_quota, _wait_for_quota_async,
+)
+from ._quota_recovery import quota_request
 from ._api_retry_state import DispatchRetryState as _StreamRetryState, _cycling_can_ever_serve, responses_state_bound_pairs
 from lib.llm_dispatch._api_stream_state import _adapt_stream_body_for_slot, _first_output_callbacks, _settle_stream_result, _sleep_and_record_queue_wait
 
@@ -415,6 +420,8 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
             dispatcher, body_or_messages, prefer_model=prefer_model,
             log_prefix=log_prefix),
         provider_wait_scope=provider_wait_scope)
+    state.quota = quota_request(dispatcher, owner_user_id, max_429_attempts,
+                                defer=defer_on_shared_contention)
     # Fruit 2 (E2): at most ONE forced OAuth token refresh-retry per
     # request (see dispatch_chat).
     failure_policy = DispatchFailurePolicy(
@@ -494,10 +501,16 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
             exclude_keys=state.eff_exclude_keys(),
             exclude_pairs=state.eff_exclude_pairs(),
             strict_model=strict_model,
+            **({'quota': state.active_quota} if state.active_quota is not None else {}),
             **({'prefer_fast': True} if prefer_fast else {}),
             **({'rotate_models': rotation} if rotation else {}))
         state.record_route_selection(pick_started)
         if slot is None:
+            wait = _find_quota_wait(state, dispatcher, capability,
+                                    prefer_model=prefer_model, strict_model=strict_model)
+            if wait is not None:
+                _wait_for_quota(state, wait, abort_check)
+                continue
             if _handle_empty_slot_pick(
                     state, dispatcher, capability=capability,
                     prefer_model=prefer_model, strict_model=strict_model,
@@ -527,7 +540,7 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
                     effort=effort, thinking_depth=thinking_depth,
                     model_budget_admit=model_budget_admit)
         except BaseException:
-            slot.release()
+            state.release_unentered_slot(slot)
             raise
 
         # Prefix size is needed only by the same-conversation cache-write
@@ -581,9 +594,11 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
                 wait_tick=_wait_tick,
             )
         except BaseException:
-            slot.release()
+            state.release_unentered_slot(slot)
             raise
 
+        if not state.check_quota_probe(slot, abort_check):
+            continue
         # Only attempt failures enter provider retry and health policy.
         try:
             attempt_started_ns = _unix_time_ns()
@@ -653,17 +668,21 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
             continue
 
         if _provider_reported_network_failure(stream_result, msg, finish):
+            state.settle_quota_probe()
             _rotate_slot_for_provider_network_failure(
                 state, slot, log_prefix, max_retries, on_retry,
                 strict_model, _fire_attempt_restart)
             continue
         latency = (time.time() - t0) * 1000
-        _settle_stream_result(
-            slot, usage, latency=latency, ttft=ttft_value[0],
-            state=state, cache_conv_id=_cache_conv_id, tag=tag,
-            dispatcher=dispatcher, admitted_at=admitted_at,
-            stream_result=stream_result,
-            route_trace=attempt_observer.route_trace, attempt_started_ns=attempt_started_ns)
+        try:
+            _settle_stream_result(
+                slot, usage, latency=latency, ttft=ttft_value[0],
+                state=state, cache_conv_id=_cache_conv_id, tag=tag,
+                dispatcher=dispatcher, admitted_at=admitted_at,
+                stream_result=stream_result,
+                route_trace=attempt_observer.route_trace, attempt_started_ns=attempt_started_ns)
+        finally:
+            state.settle_quota_probe()
         if stream_result.is_verified_complete:
             state.credential_outage.note_success(slot)
         state.route_unavailable.note_success(slot)
@@ -691,9 +710,11 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
                               what='dispatch_stream')
 
 
-def _release_unclaimed_pick(pick) -> None:
+def _release_unclaimed_pick(pick, quota=None) -> None:
     if not pick.cancelled() and pick.exception() is None and pick.result()[0] is not None:
         pick.result()[0].release()
+    if quota is not None:
+        quota.settle()
 
 
 def _pick_with_affinity(dispatcher, conv_id, selection):
@@ -727,7 +748,8 @@ async def _pick_off_loop(dispatcher, **selection):
     try:
         slot, decision = await asyncio.shield(pick)
     except asyncio.CancelledError:
-        pick.add_done_callback(_release_unclaimed_pick)
+        pick.add_done_callback(lambda future: _release_unclaimed_pick(
+            future, selection.get('quota')))
         raise
     if decision is not None:
         conv_affinity.set_pick_decision(decision)
@@ -798,6 +820,8 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
             dispatcher, body_or_messages, prefer_model=prefer_model,
             log_prefix=log_prefix),
         provider_wait_scope=provider_wait_scope)
+    state.quota = quota_request(dispatcher, owner_user_id, max_429_attempts,
+                                defer=defer_on_shared_contention)
 
     def _wait_tick(cause: str) -> None:
         """Async twin of the sync pre-transport liveness beat."""
@@ -919,9 +943,17 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
             exclude_keys=state.eff_exclude_keys(),
             exclude_pairs=state.eff_exclude_pairs(),
             strict_model=strict_model,
+            **({'quota': state.active_quota} if state.active_quota is not None else {}),
             **({'rotate_models': rotation} if rotation else {}))
         state.record_route_selection(pick_started)
         if slot is None:
+            if state.active_quota is not None:
+                wait = await asyncio.to_thread(
+                    _find_quota_wait, state, dispatcher, capability,
+                    prefer_model=prefer_model, strict_model=strict_model)
+                if wait is not None:
+                    await _wait_for_quota_async(state, wait, abort_check)
+                    continue
             if state.relax_avoid_if_exhausted():
                 continue
             _held_routes = state.held_pairs
@@ -1005,7 +1037,7 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
                     effort=effort, thinking_depth=thinking_depth,
                     model_budget_admit=model_budget_admit)
         except BaseException:
-            slot.release()
+            state.release_unentered_slot(slot)
             raise
 
         # ── Cache write-visibility settle gate (async path) — see the sync
@@ -1043,9 +1075,11 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
                 wait_tick=_wait_tick,
             )
         except BaseException:
-            slot.release()
+            state.release_unentered_slot(slot)
             raise
 
+        if not state.check_quota_probe(slot, abort_check):
+            continue
         # Only attempt failures enter provider retry and health policy.
         try:
             attempt_started_ns = _unix_time_ns()
@@ -1095,16 +1129,20 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
             continue
 
         if _provider_reported_network_failure(stream_result, msg, finish):
+            state.settle_quota_probe()
             _rotate_slot_for_provider_network_failure(
                 state, slot, log_prefix, max_retries, on_retry,
                 strict_model, _fire_attempt_restart)
             continue
         latency = (time.time() - t0) * 1000
-        _settle_stream_result(
-            slot, usage, latency=latency, ttft=ttft_value[0], state=state,
-            cache_conv_id=_cache_conv_id, tag=tag, dispatcher=dispatcher,
-            admitted_at=admitted_at, stream_result=stream_result,
-            route_trace=attempt_observer.route_trace, attempt_started_ns=attempt_started_ns)
+        try:
+            _settle_stream_result(
+                slot, usage, latency=latency, ttft=ttft_value[0], state=state,
+                cache_conv_id=_cache_conv_id, tag=tag, dispatcher=dispatcher,
+                admitted_at=admitted_at, stream_result=stream_result,
+                route_trace=attempt_observer.route_trace, attempt_started_ns=attempt_started_ns)
+        finally:
+            state.settle_quota_probe()
         if stream_result.is_verified_complete:
             state.credential_outage.note_success(slot)
         state.route_unavailable.note_success(slot)

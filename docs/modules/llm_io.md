@@ -1133,7 +1133,57 @@ capacity-recovery, post-settlement ownership and budget contracts instead.
 
 ### Subscription route recovery
 
-Account-scoped rotation — Problem: every Codex slot bound the single default account, and the bound-invocation terminal guard surfaced any failure without restarting selection, so a second linked account could never serve; a subscription-quota 429 had no account scope, so cooling it penalized the whole Deployment. Decision: the compiler expands a scoped grant into one candidate per authorized account generation (`candidate_compiler._eligible_accounts`: grant fingerprints ∩ inventory, sign-in expiry and `subscription_account` health hard-filter, default first). `dispatch_adapter` binds the selected generation and marks it router-selected (`subscription_account_rotation`); caller-pinned bindings keep the terminal guard. `_api_failures` records `subscription_quota_exhausted` / `subscription_account_rejected` at `subscription_account` scope in the requesting owner's table, honoring the provider-named reset window (`RateLimitError.retry_after_s`) as the cooldown. A timed quota parks only that generation for the window (the slot's own cooldown) so the same dispatch waits and resumes; an untimed quota or an auth rejection is the case that durably excludes that generation's slots (`note_account_exclusion`); `_credential_outage` shares a credential source only between slots bound to the same account (bound × unbound are different sources). Sibling accounts and API-key candidates serve the unchanged request; a cooled account is skipped at the next compilation until its window elapses, and a verified success clears only its own account fact. Quota projections also rank proactively: the transport records each bound generation's windows under `oauth_codex:<account_id>` (`subscription_quota.scoped_quota_cache_key`), and the compiler consumes the latest per-account snapshots (`account_quota` port) — a window at 100% with a future reset excludes that account, 90%+ demotes it below fresher siblings, and rolled or stale projections (older than their window, or 6h without window metadata) are ignored; the provider's own 429 remains the authoritative exhaustion signal. Plan-key coding subscriptions that state the window as prose (`OpenCode Go usage limit reached (5-hour, resets in 3h 9m)`) are the same class; the reset parser reads the prose duration. The provider-named reset is a prediction: a fresh owner message or Retry clears process-local quota holds for one probe (`LLMDispatcher.probe_quota_holds`), so a top-up works immediately while a still-spent window parks again; background wakes and internal rounds never probe. Dispatch wait loops read the same fact through `LLMDispatcher.provider_hold` (earliest provider-named reset among capable cooling slots) and publish it as the owning task's `_providerWait`, so a call that merely queues behind another request's parked account has the same waitable, visible state. Specs: `tests/model_routing/test_subscription_account_rotation.py`, `tests/llm_errors/test_subscription_quota_cooldown.py`, `tests/llm_dispatch/test_subscription_quota_phase.py`, `tests/llm_dispatch/test_provider_wait_task_scope.py`.
+Account-scoped rotation — Problem: every Codex slot bound the single default account, and the bound-invocation terminal guard surfaced any failure without restarting selection, so a second linked account could never serve; a subscription-quota 429 had no account scope, so cooling it penalized the whole Deployment. Decision: the compiler expands a scoped grant into one candidate per authorized account generation (`candidate_compiler._eligible_accounts`: grant fingerprints ∩ inventory, sign-in expiry and `subscription_account` health hard-filter, default first). `dispatch_adapter` binds the selected generation and marks it router-selected (`subscription_account_rotation`); caller-pinned bindings keep the terminal guard. `_api_failures` records `subscription_quota_exhausted` / `subscription_account_rejected` at `subscription_account` scope in the requesting owner's table, honoring the provider-named reset window (`RateLimitError.retry_after_s`) as the cooldown. A timed quota parks only that generation for the window (the slot's own cooldown) so the same dispatch waits and resumes; auth rejections stay durably excluded (`note_account_exclusion`); a wait-qualified invocation handles untimed quota in the recovery gate below (finite or other non-qualifying requests keep the bounded exclusion policy); `_credential_outage` shares a credential source only between slots bound to the same account (bound × unbound are different sources). Sibling accounts and API-key candidates serve the unchanged request; a cooled account is skipped at the next compilation until its window elapses, and a verified success clears only its own account fact. Quota projections also rank proactively: the transport records each bound generation's windows under `oauth_codex:<account_id>` (`subscription_quota.scoped_quota_cache_key`), and the compiler consumes the latest per-account snapshots (`account_quota` port) — a window at 100% with a future reset excludes that account, 90%+ demotes it below fresher siblings, and rolled or stale projections (older than their window, or 6h without window metadata) are ignored; the provider's own 429 remains the authoritative exhaustion signal. Plan-key coding subscriptions that state the window as prose (`OpenCode Go usage limit reached (5-hour, resets in 3h 9m)`) are the same class; the reset parser reads the prose duration. The legacy subscription-cooldown path may recheck its process-local slot hold on an attended first round (`LLMDispatcher.probe_quota_holds`); it does not override an active recovery-gate deadline. Dispatch wait loops read the same fact through `LLMDispatcher.provider_hold` (earliest provider-named reset among capable cooling slots) and publish it as the owning task's `_providerWait`, so a call that merely queues behind another request's parked account has the same waitable, visible state. Specs: `tests/model_routing/test_subscription_account_rotation.py`, `tests/llm_errors/test_subscription_quota_cooldown.py`, `tests/llm_dispatch/test_subscription_quota_phase.py`, `tests/llm_dispatch/test_provider_wait_task_scope.py`.
+
+#### Waitable quota in an admitted Python invocation
+
+**Problem:** An untimed billing or subscription rejection either excluded the
+last usable slot or cycled it at transport retry speed. Silence in a named
+hold could also be mistaken for a wedged task. Neither is proof that the
+owner's request failed.
+
+**Decision:** The sync and async stream and non-stream dispatchers retain an
+already admitted, owner-bound invocation with no finite 429 budget. They
+continue the same model round with the existing payload, tool receipts and
+caller cancellation. Only already eligible routes are considered. A healthy
+sibling can serve sooner. A known `Retry-After`/exhausted provider reset takes
+precedence over local backoff for that route. Unclassified 401/403, unsupported
+routes and deterministic payload/policy errors are not quota-wait candidates;
+optional/finite-attempt callers keep their original admission and budgets.
+
+When the provider gives neither a reset nor an authorized replenishment
+signal, `_quota_recovery.py` reuses the existing
+`ROUTE_UNAVAILABLE_BACKOFF_S` recovery cadence (2, 5, 10, 20, 30, then 60 seconds
+per unchanged lane). The probe is one real attempt of the waiting model
+request, not a synthetic paid ping. In-process waiters share a gate per owned
+credential/account, and the existing identity flight serializes due probes
+for a matching credential across local POSIX processes. A verified response
+can retire only the evidence its probe observed. The durable billing evidence
+lives in the existing key stats store; ordinary 429 and subscription holds
+remain in-process. No independent probe, background polling job, credential
+rotation, new setting or time constant is added. The existing `PLAN_READERS`
+are Settings usage readers, not a universal recovery event: some need a
+separate control-plane credential, and neither a routing stamp nor a vendor
+without a usable balance reader signals a cash top-up. A changed authorization
+stamp on a pinned probe fails closed rather than reusing a superseded binding.
+
+In a five-hour persistent unsignaled limit, the synthetic single-lane trace
+had 304 rejected requests including the first refusal, zero extra requests
+from a follower, and one successful request at 18,007 s after the first refusal.
+A five-hour named hold sent zero requests during the wait; one continuation
+request succeeded at opening. Idle sleep itself is free of model calls. A
+rejected response without usage is **unreported**, not proof of zero provider
+cost. At steady state the check cadence is one scheduled probe per minute per continuously rejected
+quota scope with a live waiter. Different model-scoped limits on one account
+can each have a due check (but not simultaneous probes on that account).
+This is not a recovery SLA: a probe can wait for slot admission, take time,
+be cancelled, or fail again.
+There is no finite total number of checks for an indefinite outage.
+
+**Alternatives rejected:** retrying every wait tick, letting every waiter send
+its own probe, inferring provider recovery from a timer without observing it,
+or broadening a pin to reach a healthier credential. Specs: `tests/llm_dispatch/test_quota_recovery.py`
+and `tests/llm/test_untimed_quota_invocation.py`.
 
 Connect recovery ownership — Problem: exhausting the subscription route plan raised an endpoint failure, adding a 30-second model cooldown and a dispatch pair exclusion even when a sibling restored the shared proxy seconds later. Decision: connect-only exhaustion preserves typed evidence through the shared HTTP client and becomes `SubscriptionConnectionError`, handled by the existing bounded transport retry loop (at most `1 + MAX_STREAM_RETRIES` attempts, each trying eligible routes sequentially). Each retry re-enters owner-scoped route admission; the route manager supplies the only recovery delay, so a successful sibling can release the wait immediately. Persistent exhaustion and the recovery-wait deadline stay request-scoped and never penalize model/credential health. Sync, async (including proxy negotiation), and nonstream calls share this behavior. An ambiguous sync disconnect before headers is terminal request-transport failure, not replay-safe connection evidence. Alternatives rejected: disabling route circuits hammers unavailable proxies; another dispatch retry loop duplicates policy; model/key rotation cannot repair the shared path. No worker, cache or durable state is added. Controlled measurement: a route recovered at 2 seconds completes with two connection attempts, one dispatcher selection, zero model errors/cooldowns, and a paired wait/recovery notification; cancellation sends no second request. Specs: `tests/llm/test_subscription_connect_recovery.py`, `test_egress_recovery.py`.
 

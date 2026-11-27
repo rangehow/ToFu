@@ -1061,7 +1061,7 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
 
         # Build (query, freshness, vertical) specs — mirrors chat's batch path.
         query_specs = []
-        for qobj in queries[:5]:
+        for qobj in queries:
             if isinstance(qobj, dict):
                 q = qobj.get('query', '')
                 f = qobj.get('freshness', '') or freshness

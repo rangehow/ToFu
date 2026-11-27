@@ -7073,6 +7073,25 @@
     "settings.oauthAntigravityPromptAccountHint": "f4c46a91da00d5bb",
     "settings.oauthAntigravityQuotaCliOnly": "a42b811f38c362c0",
     "settings.subscriptionAccountMethodCli": "75f187ceeba7adc6",
-    "settings.oauthQuotaReasonCliUsageOnly": "6ccb8828f6908085"
+    "settings.oauthQuotaReasonCliUsageOnly": "6ccb8828f6908085",
+    "webSearch.results": "d3e566b514291928",
+    "webSearch.sourceIssues": "8518468deb88b424",
+    "webSearch.noEvidenceLabel": "2404be44666babcf",
+    "webSearch.noResults": "cad28825663eedac",
+    "webSearch.unknown": "e05cead053bd5047",
+    "webSearch.noEvidence": "25fc4be385891942",
+    "webSearch.partial": "464956d2c40bfbf0",
+    "webSearch.failed": "e7f8a21b2ebbd09c",
+    "webSearch.deadline": "ef6def0c1eebe7b2",
+    "webSearch.internalError": "9bf30d23c6f9bdcb",
+    "webSearch.candidates": "b97c626c3d8bf7ae",
+    "webSearch.unknownFailure": "21334318ceabcda1",
+    "webSearch.sourceUnknown": "8dc02d1da8e6c217",
+    "webSearch.circuitOpen": "ac26377d041c32bf",
+    "webSearch.recoveryPending": "67e83cfe03adafec",
+    "webSearch.recoveryCancelled": "72f265ae3a109e6d",
+    "webSearch.notConfigured": "f7e9c159ee66c257",
+    "webSearch.warning": "6e4d3d01181b181c",
+    "webSearch.query": "074ba365ee211442"
   }
 }

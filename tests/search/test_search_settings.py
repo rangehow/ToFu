@@ -3,9 +3,8 @@
 
 Pins the contract of the one saved search behaviour, the operator URL blocklist:
 
-  * block_domain/unblock_domain edit skip_domains with the SAME normaliser
-    the optimizer's block_search_domain action uses, then persist, hot-reload
-    and audit-log.
+  * block_domain/unblock_domain preserve operator rule scope, then persist,
+    hot-reload and audit-log. Optimizer fetch-quality skips remain separate.
   * A no-change call is a PURE READ (no file write, no reload, no audit).
   * Search limits are fixed tofu-search defaults: retired tuning keys are
     rejected with a reason and nothing is written.
@@ -83,36 +82,45 @@ class TestToolSchema:
 
 
 class TestBlocklistWrites:
-    def test_block_domain_normalises_persists_reloads_and_dedupes(self, cfg_file):
-        res = ss.apply_updates({'block_domain': 'https://www.Spam.com:8080/x'})
+    def test_block_domain_preserves_scope_persists_reloads_and_dedupes(self, cfg_file):
+        rule = 'https://www.Spam.com:8080/x'
+        res = ss.apply_updates({'block_domain': rule})
         assert res['ok'] is True
-        # A path in the entry is a URL-PREFIX rule and is preserved: stripping
-        # it would silently widen "block one repository/directory" into
-        # "block the whole host". Host-only entries still drop scheme/www/port.
-        assert res['applied']['block_domain'] == ['spam.com/x']
-        assert 'spam.com/x' in _saved(cfg_file['path'])['search']['skip_domains']
+        assert res['applied']['block_domain'] == [rule]
+        assert rule in _saved(cfg_file['path'])['search']['skip_domains']
         cfg_file['reload'].assert_called_once()
         assert cfg_file['audit'].call_args[0][0] == 'search_settings_update'
-        ss.apply_updates({'block_domain': 'spam.com/x'})
-        assert _saved(cfg_file['path'])['search']['skip_domains'].count('spam.com/x') == 1
+        ss.apply_updates({'block_domain': rule})
+        assert _saved(cfg_file['path'])['search']['skip_domains'].count(rule) == 1
 
-    def test_block_host_entry_still_strips_scheme_www_and_port(self, cfg_file):
-        res = ss.apply_updates({'block_domain': 'https://www.Spam.com:8080'})
-        assert res['applied']['block_domain'] == ['spam.com']
+    def test_host_rule_preserves_www_and_explicit_port(self, cfg_file):
+        rule = 'https://www.Spam.com:8080'
+        res = ss.apply_updates({'block_domain': rule})
+        assert res['applied']['block_domain'] == [rule]
         ss.apply_updates({'block_domain': 'spam.com'})
-        assert _saved(cfg_file['path'])['search']['skip_domains'].count('spam.com') == 1
+        assert set(_saved(cfg_file['path'])['search']['skip_domains']) == {rule, 'spam.com'}
 
     def test_block_domain_invalid_rejected(self, cfg_file):
-        res = ss.apply_updates({'block_domain': 'not-a-domain'})
+        res = ss.apply_updates({'block_domain': 'ftp://not-a-domain'})
         assert res['ok'] is False and 'block_domain' in res['errors']
         assert not cfg_file['path'].exists()
 
     def test_unblock_removes(self, cfg_file):
         cfg_file['path'].write_text(json.dumps({'search': {
             'skip_domains': ['drop.com', 'keep.com'], 'skip_domains_schema': 2}}))
-        res = ss.apply_updates({'unblock_domain': 'www.drop.com'})
+        res = ss.apply_updates({'unblock_domain': 'drop.com'})
         assert res['applied']['unblock_domain'] == ['drop.com']
         assert _saved(cfg_file['path'])['search']['skip_domains'] == ['keep.com']
+
+    def test_unblock_only_equivalent_scope_case_insensitive(self, cfg_file):
+        cfg_file['path'].write_text(json.dumps({'search': {
+            'skip_domains': ['https://www.Example.com:8080/Private',
+                             'example.com:8080/private',
+                             'www.example.com:9090/private'],
+            'skip_domains_schema': 2}}))
+        ss.apply_updates({'unblock_domain': 'www.example.com:8080/private'})
+        assert set(_saved(cfg_file['path'])['search']['skip_domains']) == {
+            'example.com:8080/private', 'www.example.com:9090/private'}
 
     def test_missing_list_holds_no_bans_and_nothing_is_seeded(self, cfg_file,
                                                               monkeypatch):

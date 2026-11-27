@@ -282,9 +282,11 @@ def test_receipt_hydration_is_one_admission_ordered_storage_batch(evidence, monk
     observed = []
     original = ProjectDispatchService._view
     def view(service, row, **kwargs):
+        evidence = kwargs.pop('evidence', None)
         assert kwargs == {'settlement_only': True, 'diagnostic_receipts': True}
         observed.append(row['id'])
-        return original(service, row, **kwargs)
+        return original(service, row, evidence=evidence)
+
     monkeypatch.setattr(ProjectDispatchService, '_view', view)
     result = progress.read(principal=r.c.principal)['workEvidence']
     eligible = rows[:SPEC['limits']['pageRows']]

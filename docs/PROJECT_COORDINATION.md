@@ -806,9 +806,12 @@ an excerpt ("A lead reads each result once" below). A
 timeout preserves running workers. The same ordinary Coordinator loop then
 reviews evidence and arranges further work under the original request. The
 role guidance requires one poll carrying every pending assignment id, one
-message and one board update per Worker per batch, and a yield after that batch;
-an unbounded one-call-at-a-time drain of the whole backlog is not a supported
-shape.
+message and one board update per Worker per batch, independent sends and board
+updates in one round, and a yield after that batch; an unbounded
+one-call-at-a-time drain of the whole backlog is not a supported shape.
+`get_conversation_status` serves an owner-provided Session; a Worker's status
+and delivery already arrive through `poll`, so the role guidance never reads it
+per Worker.
 Problem: a valid 1,800 s wait could outlast the task's silent-progress window
 and be force-failed as `worker_lost`. Decision: each completed durable status
 poll refreshes the waiter's existing dispatch heartbeat. A responsive wait
@@ -2632,8 +2635,14 @@ and links no Worker. `stalledTaskKeys` lists the in-progress
 or assignment is changed, and no row is deleted or restatused.
 
 The board head is already in hand and only open linked rows hydrate assignment,
-Attempt and Turn metadata, never full transcript bodies. Task history still pages
-all recorded task identities; it is not a point-only read. The same owning
+Attempt and Turn metadata, never full transcript bodies. Those Attempt, Turn and
+delivery-workspace reads are batched kind by kind for the whole board read (the
+same `service._HistoryEvidence` batch a history page uses), not issued once per
+task; a repository with injected single-read ports keeps its row-by-row reads.
+A requester that disconnects stops the read before its next row or exchange, so
+a frontend retry starts fresh work instead of leaving the old projection running
+beside it. Task history still pages all recorded task identities; it is not a
+point-only read. The same owning
 `chat`-scoped principal and exact grant tenant that gate `workEvidence` gate
 those hydrated fields; without them a linked row keeps its board-derived link and
 reads `phase=unknown`, never a phase or time the caller may not see. A closed

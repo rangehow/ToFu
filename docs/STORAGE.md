@@ -1174,20 +1174,24 @@ reimplement the fence, restart and validation rules.
   herd that was 0.1-0.9 s even with coalesced page runs, and
   `worker_job.complete` still moved with where the crossing landed
   ([Checkpoint page runs](STORAGE_PERFORMANCE_CHARTER.md#checkpoint-page-runs-the-two-regressions-2026-11-17)).
-  Decision (`adapters/sqlite_checkpointer.py`): with the coalescing VFS
-  loaded the writer runs `wal_autocheckpoint=0` and `WalCheckpointer`
-  keeps SQLite's rule on its own connection: after each writer commit,
-  while the WAL holds 4,096 frames or more and some are not backfilled, it
-  runs one `PASSIVE` checkpoint, which takes no write lock, so commits
-  continue while it copies (at coalesced speed, see the shim above). SQLite
+  Decision (`adapters/sqlite_checkpointer.py`): the writer always runs
+  `wal_autocheckpoint=0` and `WalCheckpointer` keeps SQLite's rule on its
+  own connection: after each writer commit, while the WAL holds 4,096
+  frames or more and some are not backfilled, it runs one `PASSIVE`
+  checkpoint, which takes no write lock, so commits continue while it
+  copies (at coalesced speed with the shim, see above). SQLite
   restarts the WAL only at a write transaction that begins with the WAL
   fully backfilled, and a writer committing back to back always begins
   while the checkpointer copies its previous commit, so between batches the
   writer finishes a due checkpoint itself when less than 4,096 frames are
-  left to copy; a larger backlog stays with the checkpointer. The shim's
-  SQL functions `tofu_wal_frames()` and `tofu_wal_backfilled()` read the
-  wal-index for both decisions. Without the shim the inline checkpoint
-  stays. 4,096 remains the existing checkpoint size; nothing new is tuned.
+  left to copy; a larger backlog stays with the checkpointer. With the shim
+  its SQL functions `tofu_wal_frames()` and `tofu_wal_backfilled()` read the
+  wal-index for both decisions. Without the shim the checkpointer still
+  runs: one `PASSIVE` commit pass reports and applies the same 4,096-frame
+  rule, so an unavailable optional C build can never move the copy back
+  inside a writer COMMIT. Only the writer-side remainder and the coalesced
+  page runs require the shim. 4,096 remains the existing checkpoint size;
+  nothing new is tuned.
   Why the WAL must restart: on DolphinFS the first touch of each 32 KiB
   wal-index region a growing WAL needs costs about 1 s on the writer
   (measured: commits that crossed into a new region took 1.08-1.18 s, all

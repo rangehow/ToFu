@@ -26,6 +26,7 @@ from lib.tasks_pkg.compaction._history import (
     history_entries, is_request_message, user_text,
 )
 from lib.tasks_pkg.compaction._tokens import (
+    _coordinator_working_set,
     _get_context_limit,
     _usable_context,
 )
@@ -155,6 +156,31 @@ Rules:
 - Output in the same language as the conversation.
 - Target 800-1,600 tokens; use at most 2,200 tokens for complex state.
 """
+
+
+_COORDINATOR_SUMMARY_ADDENDUM = """
+
+Coordinator state (dispatch-only role):
+This conversation is a long-lived Coordinator, not the Worker that performed
+the work. Preserve the current owner request; every open task-board row with
+its exact title, status and typed blocker; the owner's unanswered questions;
+and every Worker state that still needs the Coordinator (running, needs review,
+held or publishing delivery, a restart-cut call to decide, a failure new since
+the previous Turn). Drop old tool receipts, polling snapshots and repeated
+status text: the task board and continuation brief carry that state. Never
+invent a Worker result, owner answer or authorization.
+"""
+
+
+def summary_system_prompt(task: dict | None = None) -> str:
+    """The summary system prompt for this task's role.
+
+    A dispatch-only Coordinator's summary is a state receipt for the next
+    coordination decision, not a coding transcript digest.
+    """
+    if _coordinator_working_set(task):
+        return _SUMMARY_SYSTEM_PROMPT + _COORDINATOR_SUMMARY_ADDENDUM
+    return _SUMMARY_SYSTEM_PROMPT
 
 
 _LATEST_ASSISTANT_MAX_CHARS = 8_000

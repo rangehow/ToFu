@@ -46,6 +46,17 @@ def resolve_admission_budget(task, *, round_num=0, input_tokens=None):
 
     routed = task_context_profile(task)
     window = int(routed['window']) if routed else _get_context_limit(task)
+    # A task's working window never grows mid-flight. A fallback or model
+    # switch to a larger route keeps the window this task already built its
+    # context for; a new conversation adopts the larger route. The cap only
+    # lowers the admission window and never raises a physical limit.
+    previous = (task or {}).get('_contextBudgetDecision')
+    previous_window = (previous.get('contextWindowTokens')
+                       if isinstance(previous, dict) else None)
+    if type(previous_window) is int and 0 < previous_window < window:
+        window = previous_window
+        routed = ({**routed, 'window': window, 'source': 'continuity_window_cap'}
+                  if routed else {'window': window, 'source': 'continuity_window_cap'})
     effective, window_threshold, working_set = _compaction_trigger_threshold(
         task, context_limit=window)
     if working_set:

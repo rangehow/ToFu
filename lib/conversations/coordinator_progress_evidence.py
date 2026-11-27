@@ -53,30 +53,34 @@ def _phase_for_unlinked(task):
     return 'idle'
 
 
-def _assignment_phase(service, row):
+def _assignment_phase(service, row, *, evidence=None):
     """The existing Worker receipt's phase, or ``unknown`` when it cannot be read now."""
     from .coordinator_work_evidence import _phase
     try:
-        return _phase(service._view(row, settlement_only=True, diagnostic_receipts=True))
+        return _phase(service._view(row, settlement_only=True, diagnostic_receipts=True,
+                                    evidence=evidence))
     except Exception:
         logger.debug('Task-board progress evidence unavailable for %s', row.get('id'), exc_info=True)
         return 'unknown'
 
 
-def _last_evidence(repository, row):
+def _last_evidence(repository, row, *, evidence=None):
     """Epoch milliseconds of the newest real event of ``row``'s Attempt and Turn.
 
     The immutable association names the Attempt; a queued assignment without
     one falls back to its grant creation (a dispatch event, not a board write).
+    ``evidence`` answers the same reads from the board read's batch.
     """
     execution = row.get('execution') or {}
     attempt_id = execution.get('attemptId')
+    owner = (row.get('grant') or {}).get('owner') if evidence is not None else getattr(repository, 'owner', None)
     stamps = []
     if attempt_id:
         if not isinstance(execution.get('turnId'), str) or not execution['turnId']:
             return None
         try:
-            attempt = repository.get_attempt(attempt_id)
+            attempt = (evidence.attempt(owner, attempt_id) if evidence is not None
+                       else repository.get_attempt(attempt_id))
         except Exception:
             return None
         if (not isinstance(attempt, dict) or attempt.get('attemptId') != attempt_id
@@ -95,8 +99,10 @@ def _last_evidence(repository, row):
         turn_id = attempt.get('turnId')
         if turn_id:
             try:
-                turn = repository.turn_get(row['request']['recipientId'], turn_id,
-                                           user_id=repository.owner, include_projection=False)
+                turn = (evidence.metadata_turn(owner, row['request']['recipientId'], turn_id)
+                        if evidence is not None else
+                        repository.turn_get(row['request']['recipientId'], turn_id,
+                                            user_id=repository.owner, include_projection=False))
             except Exception:
                 turn = None
             if (not isinstance(turn, dict) or turn.get('turnId') != execution.get('turnId')
@@ -142,7 +148,7 @@ def _linked_row(repository, owner, project, scope, assignment_id, tenant_id, *, 
 
 
 def read_progress_evidence(owner, project, scope, head, *, client, bindings, work_evidence=None,
-                           hydrate=True, tenant_id=None, witness=None):
+                           hydrate=True, tenant_id=None, witness=None, cancelled=None):
     """``(rows, stalled_keys, unverified_keys)`` for one committed board head.
 
     ``work_evidence`` is the board read's existing latest/older request
@@ -155,8 +161,15 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
     from lib.conversations.coordinator_progress import board_task_keys
     from lib.conversations.coordinator_task_history import CoordinatorTaskHistory
     from lib.project_dispatch.repository import ProjectDispatchRepository
-    from lib.project_dispatch.service import ProjectDispatchService
+    from lib.project_dispatch.service import HistoryBuildCancelled, ProjectDispatchService
 
+    cancelled = cancelled or (lambda: False)
+
+    def check_cancelled():
+        if cancelled():
+            raise HistoryBuildCancelled('Coordinator board read requester disconnected')
+
+    check_cancelled()
     tasks = head['board']['tasks']
     keys = board_task_keys(head)
     try:
@@ -178,6 +191,7 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
     # size-dependent threshold, and preserves board order.
     links, uses = [], {}
     for task, task_key in zip(tasks, keys):
+        check_cancelled()
         record = history.get(task_key) or {}
         blocker = task.get('blocker') if isinstance(task.get('blocker'), dict) else {}
         blocker_id = blocker.get('assignmentId') if blocker.get('kind') == 'active_dispatch' else None
@@ -192,11 +206,30 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
 
     repository = ProjectDispatchRepository(owner, project, client=client, binding_repository=bindings)
     service = ProjectDispatchService(repository)
+    # Resolve each open link once. Successful documents also seed one batched
+    # Attempt/Turn/workspace read; failures are not memoized and retry per row.
+    resolved = {}
+    if hydrate:
+        for task, _, assignment_id, _, _ in links:
+            check_cancelled()
+            if not assignment_id or task['status'] not in _OPEN or assignment_id in resolved:
+                continue
+            row = _linked_row(repository, owner, project, scope, assignment_id, tenant_id, witness=witness)
+            if row is not None:
+                resolved[assignment_id] = row
+    batch = None
+    if resolved:
+        check_cancelled()
+        try:
+            batch = service.settlement_evidence(list(resolved.values()), cancelled=cancelled)
+        except Exception:
+            logger.debug('Task-board progress batch unavailable', exc_info=True)
     rows, stalled, unverified = [], [], []
     # Share successful evidence only for links actually repeated in this read;
     # failures retry per row. Recheck reused evidence before publishing it.
     observed, reused = {}, set()
     for task, task_key, assignment_id, source, work_row in links:
+        check_cancelled()
         evidence = {'taskKey': task_key, 'status': task['status'], 'phase': _phase_for_unlinked(task)}
         if assignment_id:
             evidence['assignmentId'] = assignment_id
@@ -214,10 +247,15 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
                     row, phase, last = observed[assignment_id]
                     reused.add(assignment_id)
                 else:
-                    row = _linked_row(repository, owner, project, scope, assignment_id, tenant_id, witness=witness)
+                    row = resolved.get(assignment_id)
+                    if row is None and assignment_id not in resolved:
+                        row = _linked_row(repository, owner, project, scope, assignment_id, tenant_id,
+                                          witness=witness)
                     if row is not None:
-                        phase = _assignment_phase(service, row)
-                        last = (_last_evidence(repository, row)
+                        phase = (_assignment_phase(service, row, evidence=batch) if batch is not None
+                                 else _assignment_phase(service, row))
+                        last = ((_last_evidence(repository, row, evidence=batch) if batch is not None
+                                 else _last_evidence(repository, row))
                                 if phase != 'unknown' or not row.get('execution') else None)
                         if uses.get(assignment_id, 0) > 1 and phase != 'unknown' and last is not None:
                             observed[assignment_id] = (row, phase, last)
@@ -237,11 +275,28 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
             elif evidence['phase'] == 'unverified':
                 unverified.append(task_key)
         rows.append(evidence)
+    currents, recheck = {}, None
+    for assignment_id in reused:
+        check_cancelled()
+        current = _linked_row(repository, owner, project, scope, assignment_id, tenant_id, witness=witness)
+        if current is not None:
+            currents[assignment_id] = current
+    if currents:
+        check_cancelled()
+        try:
+            recheck = service.settlement_evidence(list(currents.values()), cancelled=cancelled)
+        except Exception:
+            logger.debug('Task-board progress recheck batch unavailable', exc_info=True)
     for assignment_id in reused:
         row, phase, last = observed[assignment_id]
-        current = _linked_row(repository, owner, project, scope, assignment_id, tenant_id, witness=witness)
-        if (current != row or _assignment_phase(service, current) != phase
-                or _last_evidence(repository, current) != last):
+        current = currents.get(assignment_id)
+        current_phase = ((_assignment_phase(service, current, evidence=recheck)
+                          if recheck is not None else _assignment_phase(service, current))
+                         if current is not None else None)
+        current_last = ((_last_evidence(repository, current, evidence=recheck)
+                         if recheck is not None else _last_evidence(repository, current))
+                        if current is not None else None)
+        if current is None or current != row or current_phase != phase or current_last != last:
             for evidence in rows:
                 if evidence.get('assignmentId') == assignment_id and evidence['status'] in _OPEN:
                     evidence['phase'] = 'unknown'

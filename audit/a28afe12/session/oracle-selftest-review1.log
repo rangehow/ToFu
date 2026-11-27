@@ -1,0 +1,19 @@
+oracle_selftest=synthetic-only; no candidate application import
+isolation=env-i+scratch+pre-import-Python-guard; OS namespace not used
+probe_sha256=d368cda639ce7816baba2936c755f7979af16bdfed9ad01468faaafdd7e14ac5
+guard_sha256=40758e5b67c33c4482a417cc9ca65b3c1c3bb5cab46ebc3818abd0f93584d17a
+test_conditionally_rejected_write_is_not_a_success (__main__.TerminalRetryOracleTest.test_conditionally_rejected_write_is_not_a_success) ... ok
+test_failed_retry_rejects_stopping_without_the_owned_pending (__main__.TerminalRetryOracleTest.test_failed_retry_rejects_stopping_without_the_owned_pending) ... ok
+test_failure_requires_an_actual_failed_retry_ownership_and_stopping (__main__.TerminalRetryOracleTest.test_failure_requires_an_actual_failed_retry_ownership_and_stopping) ... ok
+test_guard_is_active_without_candidate_import (__main__.TerminalRetryOracleTest.test_guard_is_active_without_candidate_import) ... ok
+test_lost_pending_and_replacement_fails_both_schedules (__main__.TerminalRetryOracleTest.test_lost_pending_and_replacement_fails_both_schedules) ... ok
+test_retained_and_failed_retry_stays_stopping (__main__.TerminalRetryOracleTest.test_retained_and_failed_retry_stays_stopping) ... ok
+test_retained_and_successful_retry_can_return_kicked (__main__.TerminalRetryOracleTest.test_retained_and_successful_retry_can_return_kicked) ... ok
+test_success_rejects_error_and_stopping_after_join (__main__.TerminalRetryOracleTest.test_success_rejects_error_and_stopping_after_join) ... ok
+test_success_requires_commit_cleared_pending_and_no_replacement (__main__.TerminalRetryOracleTest.test_success_requires_commit_cleared_pending_and_no_replacement) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 0.003s
+
+OK
+python_exit=0

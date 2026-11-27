@@ -4,13 +4,33 @@ Entry: attach_search_diagnostics. Consumes received engine and candidate facts
 without starting work, changing evidence, or treating missing matches as proof
 of absence. Public SearchResultList identity remains with the orchestrator.
 """
+import requests
+
 from tofu_search.log import get_logger
 
 logger = get_logger(__name__)
 
 
+def engine_error_fact(name, error):
+    """Project safe typed facts; keep raw exception text out of model formatting."""
+    if isinstance(error, (requests.Timeout, TimeoutError)):
+        return {'kind': 'timeout'}
+    if isinstance(error, requests.HTTPError):
+        status = getattr(getattr(error, 'response', None), 'status_code', None)
+        if type(status) is not int:
+            # The common engine envelope raises this exact local message when
+            # no Response object is attached. Do not parse arbitrary errors.
+            prefix = f'{name} returned HTTP '
+            detail = str(error)
+            suffix = detail[len(prefix):] if detail.startswith(prefix) else ''
+            status = int(suffix) if suffix.isascii() and suffix.isdigit() else None
+        if type(status) is int and 100 <= status <= 599:
+            return {'kind': 'http_status', 'status': status}
+    return {'kind': 'error'}
+
+
 def attach_search_diagnostics(final_results, *, query, engines_run, engine_counts,
-                               engine_errors, engine_empty, engine_unavailable,
+                               engine_errors, engine_error_facts, engine_empty, engine_unavailable,
                                engine_warnings, engine_unrelated, deadline_hit,
                                deadline_secs,
                                constraint_scopes, constraint_rejected, unverified,
@@ -21,13 +41,14 @@ def attach_search_diagnostics(final_results, *, query, engines_run, engine_count
         empty = len(engine_empty)
         if errored == total_engines:
             reason = 'network_error'
-            reason_detail = 'All %d search engines failed due to network errors.' % total_engines
+            reason_detail = ('All %d search engines reported errors; this does not establish '
+                             'a general Internet connectivity failure.' % total_engines)
         elif errored > 0 and errored >= empty:
             reason = 'partial_network_error'
             failed_names = ', '.join(sorted(engine_errors.keys()))
             reason_detail = (
-                '%d/%d engines had network errors (%s); the rest returned no matches.'
-                % (errored, total_engines, failed_names)
+                '%d/%d engines reported errors (%s); other engines did not provide '
+                'usable evidence.' % (errored, total_engines, failed_names)
             )
         else:
             reason = 'no_matches'
@@ -68,7 +89,8 @@ def attach_search_diagnostics(final_results, *, query, engines_run, engine_count
     diag = dict(getattr(final_results, '_search_diag', None) or {})
     diag.update({
         'engine_ok': list(engine_counts), 'engine_empty': engine_empty,
-        'engine_errors': engine_errors, 'engine_unavailable': engine_unavailable,
+        'engine_errors': engine_errors, 'engine_error_facts': engine_error_facts,
+        'engine_unavailable': engine_unavailable,
         'engine_warnings': engine_warnings,
         'unrelated_serps': engine_unrelated,
         'deadline_hit': deadline_hit,

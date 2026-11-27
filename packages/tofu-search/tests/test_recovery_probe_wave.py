@@ -80,7 +80,7 @@ def test_unreachable_recovery_probe_does_not_delay_search(probing_circuit, engin
 
     assert len(out) == 2
     assert elapsed < 2.0, f'search waited for the recovery probe: {elapsed:.2f}s'
-    assert out._search_diag['engine_unavailable'].get('Marginalia') == 'circuit_open'
+    assert out._search_diag['engine_unavailable'].get('Marginalia') == 'recovery_pending'
 
 
 def test_recovery_probe_that_answers_in_time_contributes(probing_circuit, engines):

@@ -23,6 +23,7 @@ from lib.log import get_logger
 from lib.tasks_pkg.compaction._constants import (
     _AUTO_COMPACT_MIN_PAYBACK_ROUNDS,
     _COMPACTION_RESERVE,
+    _COORDINATOR_WORKING_SET_TOKENS,
     _cooldown_lock,
     _DEFAULT_CONTEXT_LIMIT,
     _IMAGE_TOKENS_DEFAULT,
@@ -802,6 +803,24 @@ def _observed_compaction_cadence_payback_horizon(
     return horizon
 
 
+def _coordinator_working_set(task: dict | None) -> int:
+    """The role-scoped L2 target, or 0 for an ordinary conversation.
+
+    The pinned dispatch scope is the authoritative role witness. The provision
+    marker covers the first model round of a coordinator conversation, before
+    any tool admission has pinned that scope. A conversation name is never a
+    role test.
+    """
+    if not isinstance(task, dict):
+        return 0
+    if task.get('_coordinatorDispatchScope'):
+        return _COORDINATOR_WORKING_SET_TOKENS
+    config = task.get('config')
+    if isinstance(config, dict) and config.get('_coordinatorProvision'):
+        return _COORDINATOR_WORKING_SET_TOKENS
+    return 0
+
+
 def _compaction_trigger_threshold(
     task: dict | None = None,
     *,
@@ -812,7 +831,11 @@ def _compaction_trigger_threshold(
         context_limit = _get_context_limit(task)
     usable = _usable_context(context_limit)
     window_threshold = int(usable * _SUMMARY_TRIGGER_RATIO)
-    # Preserve the existing budget/receipt tuple; automatic L2 has one trigger.
+    working_set = _coordinator_working_set(task)
+    if working_set:
+        # A Coordinator keeps its physical safety ceiling but compacts at its
+        # smaller state working set; ordinary tasks keep the one window trigger.
+        return min(window_threshold, working_set), window_threshold, working_set
     return window_threshold, window_threshold, 0
 
 

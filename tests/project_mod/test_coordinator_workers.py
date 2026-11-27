@@ -1197,7 +1197,7 @@ def test_cancelled_worker_background_completion_preserves_evidence_without_model
         assert model_starts == []
         assert not [call for call in queued
                     if call[1].get('kind') == message_queue.KIND_WORKFLOW]
-        evidence = r.call('get_project_assignment', assignment_id=assignment['id'])
+        evidence = r.call('get_project_assignment', assignment_id=assignment['id'], view='full')
         assert evidence['revoked'] is True
         assert evidence['execution']['attemptId'] == execution['attemptId']
         assert evidence['execution']['status'] == 'interrupted'
@@ -1208,10 +1208,14 @@ def test_cancelled_worker_background_completion_preserves_evidence_without_model
         assert 'cancelled-attempt-result' in preview['text']
         assert preview['backgroundCommand']['resultPreview'] == (
             'cancelled-attempt-result\n[exit code: 0]')
+        summary = r.call('get_project_assignment', assignment_id=assignment['id'])
+        assert summary['execution']['attemptId'] == execution['attemptId']
+        assert summary['execution']['status'] == 'interrupted'
+        assert '_bgCommandInjects' not in summary['execution']['result']
 
         assert message_queue.dispatch_completed_background_batch(
             worker['conversation_id'], user_id=7) is None
-        replayed = r.call('get_project_assignment', assignment_id=assignment['id'])
+        replayed = r.call('get_project_assignment', assignment_id=assignment['id'], view='full')
         assert replayed['execution']['result']['_bgCommandInjects'] == injections
 
         retired = []
@@ -1300,7 +1304,7 @@ def test_unbound_worker_completion_after_cancel_preserves_evidence_without_model
     assert message_queue.dispatch_completed_background_batch(conversation, user_id=7) is None
     assert model_starts == []
     assert not [call for call in queued if call[1].get('kind') == message_queue.KIND_WORKFLOW]
-    evidence = r.call('get_project_assignment', assignment_id=assignment['id'])
+    evidence = r.call('get_project_assignment', assignment_id=assignment['id'], view='full')
     assert evidence['execution']['attemptId'] == execution['attemptId']
     injections = evidence['execution']['result']['_bgCommandInjects']
     assert [preview['commandId'] for preview in injections[0]['previews']] == ['bg_unbound']

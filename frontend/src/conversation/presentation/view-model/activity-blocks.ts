@@ -22,6 +22,8 @@ import {
   recordValue,
   boundedActivityText,
 } from './projection-values';
+import { isBatchGatewayName } from '../execution-gateway';
+import { isNativeProgramGateway } from '../program-gateway-presentation';
 
 function legacyGatewayValidationEntries(
   entry: TurnActivityEntry,
@@ -36,7 +38,7 @@ function legacyGatewayValidationEntries(
   }));
   const index = resolveActivityOccurrence(candidates, entry);
   const round = index == null ? undefined : toolRounds[index];
-  if (round?.toolName !== 'execute_tools') return [entry];
+  if (!round || !isBatchGatewayName(round.toolName) || isNativeProgramGateway(round)) return [entry];
   const envelope = recordValue(round?.toolContent);
   const items = Array.isArray(envelope?.items) ? envelope.items : [];
   const payload = recordValue(items[0]) ?? envelope;
@@ -80,7 +82,7 @@ function legacyGatewayValidationEntries(
 }
 
 function gatewayResultReceipt(round: TurnToolRound | undefined, callId: string): string {
-  if (round?.toolName !== 'execute_tools') return '';
+  if (!round || !isBatchGatewayName(round.toolName) || isNativeProgramGateway(round)) return '';
   const envelope = recordValue(round.toolContent);
   const items = Array.isArray(envelope?.items) ? envelope.items : [];
   const payload = recordValue(items[0]) ?? envelope;
@@ -273,7 +275,10 @@ export function visibleActivityEntries(
         || (entry.anchorToolRoundNum != null && round.roundNum !== entry.anchorToolRoundNum)) {
       return undefined;
     }
-    return round;
+    // The ordered segment can hold input before its rich round does. Classify
+    // the unified gateway using the same occurrence evidence as its card.
+    return block.name === 'execute'
+      ? { ...round, toolName: block.name, toolArgs: block.input ?? round.toolArgs } : round;
   };
   /* A failed round likewise owns its terminal error inline (badge + the full
    * tool content), while the timeline's `failed` row repeats a log-policy-
@@ -285,7 +290,8 @@ export function visibleActivityEntries(
   const gatewayFallbackOwner = (entry: TurnActivityEntry): TurnToolRound | undefined => {
     if (!entry.id.includes(':gateway-') || entry.anchorToolRoundNum == null
         || !entry.toolCallId) return undefined;
-    const parents = toolRounds.filter(round => round.toolName === 'execute_tools'
+    const parents = toolRounds.filter(round => isBatchGatewayName(round.toolName)
+      && !isNativeProgramGateway(round)
       && round.roundNum === entry.anchorToolRoundNum
       && (!entry.taskId || round.taskId === entry.taskId)
       && (!entry.attemptId || round.attemptId === entry.attemptId));
@@ -308,13 +314,14 @@ export function visibleActivityEntries(
     if (!activityEntryIsVisible(entry)) return [];
 
     const owner = renderedRound(entry);
+    const batchGateway = isBatchGatewayName(entry.toolName) && !isNativeProgramGateway(owner);
     if ((entry.summaryKey === 'activity.tool.blocked'
         || entry.summaryKey === 'activity.tool.unavailable')
         && owner && toolRoundHasRejection(owner)) {
       return [];
     }
     if (entry.summaryKey === 'activity.tool.failed'
-        && entry.toolName !== 'execute_tools'
+        && !batchGateway
         && (owner?.status === 'error' || gatewayFallbackOwner(entry))) {
       return [];
     }
@@ -323,11 +330,11 @@ export function visibleActivityEntries(
      * so it repeats the card with a stale "started" summary. A running round
      * keeps the row: it is then the only evidence that the call stopped. */
     if (entry.kind === 'tool' && entry.status === 'aborted'
-        && entry.toolName !== 'execute_tools'
+        && !batchGateway
         && owner && owner.status !== 'running') {
       return [];
     }
-    if (entry.toolName !== 'execute_tools') return [entry];
+    if (!batchGateway) return [entry];
     return legacyGatewayValidationEntries(entry, toolRounds);
   });
   return foldRecoveredFailureChain(visible);

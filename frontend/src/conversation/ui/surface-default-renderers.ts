@@ -55,9 +55,9 @@ export function renderDefaultBlock(
   }
   if (block.kind === 'tool') {
 
-    if (isNativeProgramGateway(block.round ?? { toolName: block.name })) {
+    if (isNativeProgramGateway({ ...block.round, toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs })) {
       renderProgramExecutionCard(node, { ...block.round, toolName: block.name,
-        toolArgs: block.input, status: block.round?.status ?? block.result?.status, result: block.result });
+        toolArgs: block.input ?? block.round?.toolArgs, status: block.round?.status ?? block.result?.status, result: block.result });
       return;
     }
 

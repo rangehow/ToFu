@@ -1,4 +1,4 @@
-/** Read-only compatibility projection for exact native execute_program history.
+/** Read-only projection for unified JavaScript and historical execute_program gateways.
  * Synthetic metadata remains primary; no stats are derived from code/results.
  * Parsing is bounded and call-local. Durable records are never changed.
  * Only a synthetic parent records that a program started, so an in-flight
@@ -6,6 +6,7 @@
  * settled Turns, which become incomplete.
  */
 import { isActiveToolStatus } from './tool-execution-groups';
+import { executionGatewayMode } from './execution-gateway';
 import { resolveToolResultText } from './tool-result-surfaces';
 
 type Row = Readonly<Record<string, unknown>>;
@@ -13,7 +14,7 @@ function record(value: unknown): Row {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Row : {};
 }
 export function isNativeProgramGateway(value: unknown): boolean {
-  return record(value).toolName === 'execute_program';
+  return executionGatewayMode(value) === 'program';
 }
 export function normalizeProgramPresentation(value: unknown): Row {
   const row = record(value);
@@ -23,7 +24,7 @@ export function normalizeProgramPresentation(value: unknown): Row {
     if (args.length > 65_536) args = undefined;
     else { try { args = JSON.parse(args) as unknown; } catch { args = undefined; } }
   }
-  const source = record(args).code;
+  const source = row.toolName === 'execute' ? record(args).input : record(args).code;
   const reference = record(row._snapshotToolResult);
   const authoritative = resolveToolResultText(row);
   const snapshot = typeof reference.preview === 'string' ? reference.preview : undefined;

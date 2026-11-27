@@ -269,6 +269,10 @@ def _run_migration(job: dict[str, Any], binary: str) -> None:
         from lib.storage.supervisor import _tofudb_scope_ids
 
         owner_id, tenant_id = _tofudb_scope_ids()
+        from lib.storage_authority_sql.migration.generated_tofudb_migration import (
+            OPERATOR_SESSION,
+        )
+
         command = [
             sys.executable, '-m',
             'lib.storage_authority_sql.migration.tofudb_migration_import',
@@ -278,12 +282,19 @@ def _run_migration(job: dict[str, Any], binary: str) -> None:
             '--target', str(authority),
             '--owner-id', str(owner_id),
             '--tenant-id', str(tenant_id or 1),
+            '--batch-rows', str(OPERATOR_SESSION['maximumCatalogPageRows']),
         ]
         if authority_uuid:
             command += ['--authority-uuid', authority_uuid]
+        # The documented cutover bulk lane: write-time re-reads are redundant
+        # with completion/resume verification. Domains with a batch verifier
+        # (events, receipts) still authenticate every committed run before any
+        # checkpoint advances.
+        environment = dict(os.environ)
+        environment.setdefault('TOFU_MIGRATION_SKIP_ROW_VERIFY', '1')
         result = subprocess.run(
             command, cwd=str(_REPO_ROOT), capture_output=True, text=True,
-            timeout=_IMPORT_TIMEOUT_S)
+            timeout=_IMPORT_TIMEOUT_S, env=environment)
         if result.returncode != 0:
             with _lock:
                 job['resumeSupported'] = checkpoint.is_file()

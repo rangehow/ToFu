@@ -7,6 +7,7 @@
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io;
 
@@ -76,6 +77,32 @@ struct Scan {
     owner_user_id: u64,
     task_id: Option<String>,
     cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Verify {
+    tenant_id: u64,
+    owner_user_id: u64,
+    task_id: String,
+    sequence: u64,
+    payload_bytes: u64,
+    payload_sha256: String,
+}
+
+fn validate_sha256(value: &str) -> io::Result<()> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(invalid_input("invalid storage event payload digest"));
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 fn scope(tx: &AuthorityTransaction, tenant: u64, owner: u64) -> io::Result<()> {
@@ -327,6 +354,46 @@ pub(crate) fn execute(
                 database.commit(tx)?;
             }
             Ok(json!({"results":inserted}))
+        }
+        "migration.storage.event.verify_batch" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Batch {
+                rows: Vec<Verify>,
+            }
+            let batch: Batch = serde_json::from_value(payload)
+                .map_err(|_| invalid_input("invalid storage event verification request"))?;
+            if batch.rows.is_empty() || batch.rows.len() > MIGRATION_SESSION_MAX_PAGE_ROWS {
+                return Err(invalid_input(
+                    "storage event verification row bound exceeded",
+                ));
+            }
+            // Admit every scope, identity and digest before reading any row.
+            for row in &batch.rows {
+                scope(&tx, row.tenant_id, row.owner_user_id)?;
+                validate_task_id(&row.task_id)?;
+                validate_sha256(&row.payload_sha256)?;
+                if row.payload_bytes > MAX_MIGRATION_DOCUMENT_BYTES as u64 {
+                    return Err(invalid_input("storage event payload bound exceeded"));
+                }
+            }
+            let mut rows = Vec::with_capacity(batch.rows.len());
+            for row in batch.rows {
+                let matches = read(database, &mut tx, &row.task_id, row.sequence)?.is_some_and(
+                    |(_, payload)| {
+                        payload.len() as u64 == row.payload_bytes
+                            && sha256_hex(&payload) == row.payload_sha256
+                    },
+                );
+                rows.push(json!({
+                    "tenant_id": row.tenant_id,
+                    "owner_user_id": row.owner_user_id,
+                    "task_id": row.task_id,
+                    "sequence": row.sequence,
+                    "matches": matches,
+                }));
+            }
+            Ok(json!({"rows": rows}))
         }
         "migration.storage.event.get" => {
             let input: Identity = serde_json::from_value(payload)

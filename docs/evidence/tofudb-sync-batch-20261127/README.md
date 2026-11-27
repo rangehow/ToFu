@@ -1,7 +1,10 @@
 # TofuDB cutover: batch conversation-sync-event restore
 
-Status: measured 2026-11-27 on the untouched 11.76 GB production-shaped
-snapshot from `docs/evidence/tofudb-cutover-measurement-20261126`.
+Status: historical 2026-11-27 measurement on the then-current snapshot.
+The 72-domain window figures below were projections for that workload, not a
+current production cutover qualification. Current workload, complete window,
+and readiness are **unknown** without a separately authorized new rehearsal.
+The snapshot came from `docs/evidence/tofudb-cutover-measurement-20261126`.
 
 Scope: the snapshot and a fresh target authority under
 `/mnt/rangehow/github-recovery-2026-11/tofudb-sync-batch-bench-20261127`.
@@ -113,19 +116,18 @@ the 2026-11-26 domains below are directly measured.
 Before the batch lane, the same table was ~29.7 h because the sync domain alone
 projected to ~21 h (17.9 h restore + 3.1 h verification).
 
-**Verdict:** the sync-event restore is no longer the blocker. A clean full
-import now projects to **~12.9 h**, so it can enter a single maintenance
-window of **14 h or more** (for example an overnight plus early-morning
-window), but it does not yet fit an 8–12 h night. The remaining gap is not
-sync restore; it is:
+**Historical projection, not a current cutover verdict:** for that snapshot,
+a clean full import was estimated at **~12.9 h**. The remaining projected
+costs at the time were:
 
 1. per-row verification: 3.13 h of `get` round trips for this domain alone.
    A batched `get`/content page would remove most of it;
 2. the 131,678 single-row `command_receipts_v2` rows (~2.2 h at the measured
    single-row rate), which have no batch operation.
 
-With those two lanes batched, the same projection falls below 8 h without
-weakening any verification.
+A sub-8-hour result after batching both lanes was only a hypothesis, not a
+measured full import. The later synthetic verification-component benchmark in
+`docs/STORAGE_TOFUDB.md` does not establish a current maintenance window.
 
 ## 6. Commands and artifacts
 
@@ -138,3 +140,37 @@ weakening any verification.
 - Rust remote wrapper: exits 125 with the missing Hope prerequisites
   (`docs/RUST_BUILDS.md`, "When remote builds are unavailable"); the local
   single-crate fallback ran the focused tests.
+
+## 7. Later isolated synthetic verification-component comparison
+
+This is a separate 2026-11-27 local scratch experiment, not another run on the
+historical snapshot above and not a migration-window measurement. It used two
+release binaries, disposable synthetic authorities, the same generated 2,048
+rows twice, and alternated 32 logical groups of 128. The old `get` did not
+check the physical document clock, so the candidate performed a stronger check.
+Both arms verified exact event bytes. Fixture generation, calls and percentile
+method are retained in `benchmarks/tofudb_sync_verify.py` and its meta test.
+In an isolated scratch environment the benchmark invocation was
+`PYTHONPATH=$PWD .venv/bin/python3 benchmarks/tofudb_sync_verify.py --before <baseline-binary> --after <candidate-binary>`;
+stdout below is its complete result, including the independently calculated raw
+samples in milliseconds per 128-row group. Only the synthetic fixture hash and
+binary hashes are identifiers; no production content is included.
+
+```json
+{"after":{"calls":{"migration.conversation.sync.event.verify_batch":36},"p50_group_ms":10.59102,"p95_group_ms":12.500592,"rows_per_min":730864.5202095236,"samples":32,"samples_ms":[9.742865,7.630152,8.200053,8.465372,9.3786,10.530396,10.742125,12.301197,10.556856,10.526428,10.632038,10.541998,10.794583,10.858684,10.554001,10.631627,12.500592,10.37315,10.598014,10.59102,11.523754,10.948062,10.50013,12.874896,10.666412,10.61737,10.619304,10.217848,10.509107,10.708221,10.329829,10.594627]},"after_binary_sha256":"3f804863311ef748ce817aeb8d13b80b1c9339ade0de2518e1f211ce673e6efe","before":{"calls":{"migration.conversation.sync.event.get":4096},"p50_group_ms":39.082479,"p95_group_ms":44.831072,"rows_per_min":195518.2633179364,"samples":32,"samples_ms":[31.21957,33.136135,34.909931,38.810007,38.294498,39.421487,39.237761,44.831072,38.892071,38.963856,38.530842,38.804616,46.300746,39.212433,38.655556,39.038637,44.088194,39.540601,39.450381,40.400729,38.983854,39.559206,39.656169,43.968569,39.442737,39.241227,39.466,39.082479,38.98224,39.267417,38.650537,38.927417]},"before_binary_sha256":"c30db4793e9c6b511a647577d294e7c44b9c5ce53d73cae3deced61ca7a03714","fixture":{"group_rows":128,"kind":"synthetic","large_rows":[128,1024],"passes":2,"rows":2048,"sha256":"33ad778d0c6ce245be36ca33beada9a0e306ddeb55bd99516d9dbd1bc724fcc4"},"scope":"verification component only; before lacks physical-clock comparison"}
+```
+
+The 36 batch calls include split groups for the two large events. This sample
+excludes source scanning, restores, both catalog walks, checkpoint and
+whole-authority `tofu-db verify`. Extrapolating these component rates to the
+current 1,099,442-row domain or all 72 domains would not establish elapsed
+migration time; current maintenance-window eligibility remains unknown.
+
+The same benchmark was repeated after building the final changed native source;
+its stdout (exit 0) follows. This is still component-only evidence, not a
+whole-import timing. The earlier run above remains visible rather than being
+replaced by a favorable sample.
+
+```json
+{"after":{"calls":{"migration.conversation.sync.event.verify_batch":36},"p50_group_ms":10.94997,"p95_group_ms":12.637024,"rows_per_min":696934.2781050332,"samples":32,"samples_ms":[11.203026,8.236225,11.065207,10.820828,10.663471,11.110141,10.936475,12.637024,11.076819,9.04734,10.94997,10.675303,10.963536,10.931967,10.776033,10.789959,12.444482,10.741929,11.919674,12.471983,10.983844,11.007268,10.988673,13.042868,11.014422,10.824053,11.115612,10.69955,11.044708,10.862165,10.736669,10.84887]},"after_binary_sha256":"caef0e204451c93eb2ef341572b0fa84b5a01c0d39ad978d27aef564821773d7","before":{"calls":{"migration.conversation.sync.event.get":4096},"p50_group_ms":39.340422,"p95_group_ms":47.707963,"rows_per_min":191763.6650658198,"samples":32,"samples_ms":[31.018285,32.460979,36.363831,39.640095,38.137288,39.455779,39.135526,47.707963,45.113593,38.168798,45.729241,39.340422,46.643862,39.551178,39.38202,39.293734,50.508141,39.38732,39.712953,39.256243,38.819612,39.152638,39.436562,44.004175,39.515712,39.576536,39.04181,39.033244,39.277093,39.629285,39.099218,38.984372]},"before_binary_sha256":"c30db4793e9c6b511a647577d294e7c44b9c5ce53d73cae3deced61ca7a03714","fixture":{"group_rows":128,"kind":"synthetic","large_rows":[128,1024],"passes":2,"rows":2048,"sha256":"33ad778d0c6ce245be36ca33beada9a0e306ddeb55bd99516d9dbd1bc724fcc4"},"scope":"verification component only; before lacks physical-clock comparison"}
+```

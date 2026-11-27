@@ -104,7 +104,9 @@
       ],
       "commandReceiptOperations": [
         "migration.command.receipt.restore",
+        "migration.command.receipt.restore_batch",
         "migration.command.receipt.get",
+        "migration.command.receipt.verify_batch",
         "migration.command.receipt.scan",
         "migration.legacy.receipt.restore",
         "migration.legacy.receipt.get",
@@ -418,6 +420,7 @@
         "migration.storage.event.restore",
         "migration.storage.event.restore_batch",
         "migration.storage.event.get",
+        "migration.storage.event.verify_batch",
         "migration.storage.event.scan"
       ],
       "storageEventSnapshot": "caller-explicit-application-sequence-and-payload-bytes;insert-or-match;atomic-sparse-index-and-physical-stream;no-sequence-recomputation;independent-task-catalog",
@@ -425,6 +428,7 @@
         "migration.conversation.sync.event.restore",
         "migration.conversation.sync.event.restore_batch",
         "migration.conversation.sync.event.get",
+        "migration.conversation.sync.event.verify_batch",
         "migration.conversation.sync.event.scan"
       ],
       "conversationSyncEventSnapshot": "caller-explicit-sync-sequence-and-envelope-payload;insert-or-match;exact-event-contract-and-timestamps;retention-indexes-preserved;head-restored-separately",
@@ -438,6 +442,7 @@
         "migration.attempt.event.restore",
         "migration.attempt.event.restore_batch",
         "migration.attempt.event.get",
+        "migration.attempt.event.verify_batch",
         "migration.attempt.event.scan",
         "migration.attempt.event.chunk"
       ],

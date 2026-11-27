@@ -754,6 +754,66 @@ reconstruct message counts without advancing that revision or timestamp;
 importing old content is not a new conversation event (plan v17 binds the
 source revision).
 
+**Offline sync-event verification.** Problem: independent catalog and source
+checks each fetched every event through a separate private-pipe request. A
+matching event body alone also failed to prove the source clock: the stored
+versioned-document clock contributes to the native replay-lineage digest.
+Decision: `migration.conversation.sync.event.verify_batch` checks each expected
+logical event's exact bytes, explicit tenant/owner, source `created_at_ms` and
+initial version under the same offline authority transaction, and returns one
+ordered identity/match result per input. The importer refuses missing,
+reordered, duplicate, foreign or malformed results, and validates the native
+catalog's physical ordering and cursor. A restored batch is verified before
+checkpoint advancement, including with the legacy write-reread skip enabled;
+resume rechecks the entire saved prefix and completion still checks both the
+independent target catalog and the source scan. Old incomplete checkpoints made
+with the skip setting were not verified when written and are rechecked before
+reuse. Identical replay must also match version and clock; a difference is a
+conflict, not a successful no-op. Existing `get` keeps its old response shape
+and is not by itself proof of the clock. The new read-only operation is excluded
+from the mapping plan's operation list solely to preserve the prior plan hash;
+the existing exact-timestamp verification contract remains bound to that hash.
+Alternatives rejected: trust a digest instead of exact bytes, remove a complete
+verification pass, or accept a partial response.
+
+**Offline high-volume domain verification.** Problem: the task-event,
+Attempt-event and command-receipt domains each fetched every stored document
+through its own private-pipe request during catalog and source checks, so a
+multi-million-row cutover spent hours in verification round trips. Decision:
+the existing catalog/source passes use bounded `verify_batch` operations that
+compare exact stored state without re-sending the body:
+`migration.storage.event.verify_batch` checks the payload byte length and
+SHA-256, `migration.attempt.event.verify_batch` checks the full snapshot
+metadata plus the event byte length and SHA-256, and
+`migration.command.receipt.verify_batch` checks the operation, request digest,
+response byte length and SHA-256, and commit clock. Every operation admits all
+scopes and identities before reading any row, returns one ordered
+identity/match result per input, and the importer refuses any missing,
+reordered, duplicate, foreign, malformed or mismatching result. Command-receipt
+restore gains a transport batch that validates every row first but still
+commits each receipt in its own authority transaction, because the live
+receipt family permits one command receipt per transaction. Batches are bounded
+by the declared catalog page row limit and byte budgets; a row larger than the
+batch budget keeps the existing single-row lane. These read-only operations and
+the receipt batch restore are excluded from the mapping plan's operation lists
+solely to preserve the prior plan hash, so older checkpoints remain resumable;
+the source mapping and exact-snapshot verification contract are unchanged.
+Alternatives rejected: raising the plan digest (forcing every existing
+checkpoint to restart), removing a verification pass, or weakening exact bytes
+to a request-only receipt.
+
+A local release-build component comparison (`benchmarks/tofudb_sync_verify.py`,
+Linux task scratch, offline, two copies of one synthetic 2,048-event fixture,
+two passes, 32 alternating 128-row samples) measured p50/p95 **39.34/47.71 ms**
+for 128 individual gets versus **10.95/12.64 ms** for batch verification;
+throughput was **191,764 versus 696,934 rows/min**. Two 38 KB synthetic events
+used the existing one-row frame lane. The old `get` did not check the physical
+clock, so the candidate checks strictly more than the baseline; those timings
+are not equal-proof evidence. The component excludes SQLite enumeration,
+restore, catalog pagination, checkpoint sync and whole-authority verify. It
+uses no current production data and does not establish any 72-domain cutover
+window or deployment readiness.
+
 Private `migration.command.receipt.restore/get/scan` operations preserve a receipt's explicit tenant/owner, hashed command key, request digest, exact encoded response and original commit time. Restore uses the live atomic receipt/blob/family publisher: identical retries perform no commit, divergence fails, and ordinary command lookup returns the historical response without repeating its mutation. Receipt bounds are 4 MiB stored and 4 MiB decoded and 7 KiB inline; catalog pages contain only bounded identities. These operations require an explicitly established source scope. They do not infer ownership from an operator's identity or rewrite request digests. Live replay accepts both the exact v2 digest and the historical ownerless spelling: the storage.v2 client injects the session owner into every payload while the v1 authority hashed the payload exactly as received, so a migrated receipt written for a caller that omitted `user_id` still resolves instead of reporting command-ID reuse. Acceptance stays fenced by the (tenant, owner, command ID) receipt key and the operation name; new receipts store only the v2 spelling. Native snapshot support alone does not certify the source-wide receipt mapping, which remains outside the admitted v27 import domains.
 
 Native legacy-global receipt primitives use the distinct reserved identity in `offlineMigration.legacyReceiptImport`, separate from existing tenant-global operations and user receipt scopes. One source UUID, receipt count and stored byte total publish atomically with the existing receipt/blob family. The profile bounds this historical state at one million receipts and 1 GiB of encoded responses per tenant; identical restores preserve counters, while source identity changes, divergent rows and quota overflow fail closed. Before ordinary command replay or mutation, an existing legacy identity requires an identical operation/digest and an explicit numeric `user_id` in the exact hashed request payload matching the authenticated owner. Missing ownership, changed payloads and reserved-system callers receive conflict with no historical response or mutation. The guard also applies to commands that now use receipt-free natural idempotency. The private operator operations `migration.legacy.receipt.restore/get/scan/stats` require an explicit tenant and source authority UUID. The custodian is not assigned as historical owner. Catalogs enumerate sorted 32-byte keys in pages of 128 with source-bound cursors; get preserves exact stored snapshots and stats exposes atomic row/byte accounting. The source importer does not yet map these tables, so operator support alone does not make legacy source receipt tables eligible for cutover.

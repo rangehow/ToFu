@@ -14,7 +14,7 @@ enumerated.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 import argparse
 import base64
 import hashlib
@@ -168,7 +168,11 @@ PLAN: dict[str, Any] = {
                 'columns': ['attempt_id', 'sequence', 'conversation_id', 'turn_id',
                             'projection_revision', 'type', 'payload_json', 'payload_bytes', 'created_at'],
             }],
-            'operations': (OPERATOR_SESSION['attemptEventOperations']
+            # Read-only batch verification is a transport optimization, not a
+            # new source mapping; keep the established plan digest so older
+            # checkpoints remain resumable.
+            'operations': ([operation for operation in OPERATOR_SESSION['attemptEventOperations']
+                           if operation != 'migration.attempt.event.verify_batch']
                            + OPERATOR_SESSION['attemptEventUploadOperations']),
             'verification': OPERATOR_SESSION['attemptEventSnapshot'],
         },
@@ -183,7 +187,10 @@ PLAN: dict[str, Any] = {
                             'response_json', 'committed_at_ms'],
             }],
             'operations': [operation for operation in OPERATOR_SESSION['commandReceiptOperations']
-                           if operation.startswith('migration.command.receipt.')],
+                           if operation.startswith('migration.command.receipt.')
+                           and operation not in {
+                               'migration.command.receipt.restore_batch',
+                               'migration.command.receipt.verify_batch'}],
             'verification': OPERATOR_SESSION['commandReceiptSnapshot'],
         },
         {
@@ -227,7 +234,8 @@ PLAN: dict[str, Any] = {
                             'stream_kind', 'event_type', 'event_kind', 'owner_user_id',
                             'project_key', 'project_sequence'],
             }],
-            'operations': OPERATOR_SESSION['storageEventOperations'],
+            'operations': [operation for operation in OPERATOR_SESSION['storageEventOperations']
+                           if operation != 'migration.storage.event.verify_batch'],
             'verification': OPERATOR_SESSION['storageEventSnapshot'],
         },
         {
@@ -242,7 +250,11 @@ PLAN: dict[str, Any] = {
                             'change_type', 'turn_id', 'attempt_id', 'event_json',
                             'created_at', 'attempt_sequence'],
             }],
-            'operations': OPERATOR_SESSION['conversationSyncEventOperations'],
+            # The read-only batch verifier is a transport optimization, not
+            # a new source mapping. Keep the established plan digest so old
+            # checkpoints can resume after revalidating their entire prefix.
+            'operations': [operation for operation in OPERATOR_SESSION['conversationSyncEventOperations']
+                           if operation != 'migration.conversation.sync.event.verify_batch'],
             'verification': OPERATOR_SESSION['conversationSyncEventSnapshot'],
         },
         {
@@ -1247,7 +1259,9 @@ def _query(session: OfflineMigrationSession, operation: str, payload: dict[str, 
         try:
             response.raise_for_error()
         except StorageV2Error as exc:
-            if exc.status == 9 and attempt < 2:
+            # The private operator wrapper reports every native failure as
+            # status 9; only the native unavailable code is retryable.
+            if exc.status == 9 and exc.code == 'database_unavailable' and attempt < 2:
                 time.sleep(1.0 + attempt)
                 continue
             exc.add_note(f'migration op={operation}')
@@ -5441,8 +5455,10 @@ def _import_document_domain(
     precheck: Callable[[dict[str, Any]], None] | None = None,
     restore_payload: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     scan_payload_extra: dict[str, Any] | None = None,
+    catalog_page_check: Callable[[dict[str, Any]], None] | None = None,
     restore_document: Callable[[dict[str, Any]], None] | None = None,
     verify_document: Callable[[dict[str, Any]], None] | None = None,
+    verify_documents: Callable[[Iterable[dict[str, Any]]], None] | None = None,
     verify_catalog: Callable[[], None] | None = None,
     skip_catalog_check: bool = False,
     catalog_extra_keys: Callable[[], frozenset[tuple[Any, ...]]] | None = None,
@@ -5457,11 +5473,10 @@ def _import_document_domain(
     verified and accounted individually after each run commits, so resume,
     digest chains and checkpoint publication keep their per-row semantics.
     """
-    # Operator cutover knob (default OFF): skip the write-time per-row verify
-    # get. Every restored row is still byte-exact verified at domain
-    # completion (independent catalog enumeration) and at every resume
-    # (prefix re-verification), so the end-to-end certification guarantee is
-    # unchanged; only the redundant write-time re-read is elided.
+    # The legacy bulk lane may omit write-time rereads for domains without a
+    # batch verifier. Completion and resume still recheck those domains. A
+    # domain with verify_documents always verifies before checkpoint progress;
+    # an unverified prefix is never described as verified by the new lane.
     skip_row_verify = os.environ.get('TOFU_MIGRATION_SKIP_ROW_VERIFY', '') == '1'
     progress = _resume_or_empty(checkpoint, domain)
 
@@ -5473,17 +5488,29 @@ def _import_document_domain(
         if observed != document:
             raise MigrationImportError(f'{domain} source and target snapshots differ')
 
+    def verify_stream(documents: Iterable[dict[str, Any]]) -> None:
+        if verify_documents is not None:
+            verify_documents(documents)
+        else:
+            for document in documents:
+                verify(document)
+
     def scan_source(*, until, complete):
         digest = hashlib.sha256(chain_seed.encode()).hexdigest()
         rows = 0
-        if table['name'] in source.tables:
-            for row in _scan(source, table, until=until, complete=complete):
-                if precheck is not None:
-                    precheck(row)
-                document = build_document(row)
-                verify(document)
-                digest = _record_chain(digest, document)
-                rows += 1
+
+        def documents():
+            nonlocal rows, digest
+            if table['name'] in source.tables:
+                for row in _scan(source, table, until=until, complete=complete):
+                    if precheck is not None:
+                        precheck(row)
+                    document = build_document(row)
+                    digest = _record_chain(digest, document)
+                    rows += 1
+                    yield document
+
+        verify_stream(documents())
         return rows, digest
 
     after = None
@@ -5531,10 +5558,18 @@ def _import_document_domain(
         if not batch:
             return
         restore_batch(batch)
-        for batch_row, batch_document in batch:
-            if not skip_row_verify:
-                verify(batch_document)
-            account(batch_row, batch_document)
+        if verify_documents is not None:
+            # Establish the whole committed run before publishing any covering
+            # checkpoint, including under the historical reread skip setting.
+            verify_documents(document for _row, document in batch)
+            for batch_row, batch_document in batch:
+                account(batch_row, batch_document)
+        else:
+            # Other domains retain their existing per-row progress semantics.
+            for batch_row, batch_document in batch:
+                if not skip_row_verify:
+                    verify(batch_document)
+                account(batch_row, batch_document)
         batch.clear()
 
     for row in iterator:
@@ -5554,8 +5589,8 @@ def _import_document_domain(
         else:
             _command(session, restore_operation,
                      document if restore_payload is None else restore_payload(document))
-        if not skip_row_verify:
-            verify(document)
+        if not skip_row_verify or verify_documents is not None:
+            verify_stream((document,))
         account(row, document)
     flush_batch()
     # Independent owner-scoped catalog enumeration before completion. Receipt
@@ -5574,21 +5609,28 @@ def _import_document_domain(
         if (not isinstance(page, dict) or not isinstance(page.get('rows'), list)
                 or len(page['rows']) > OPERATOR_SESSION['maximumCatalogPageRows']):
             raise MigrationImportError(f'invalid {domain} catalog page')
-        for identity in page['rows']:
-            key = point_key(identity_of_row(identity))
-            source_row = (source.point(table['name'], table['columns'],
-                                       table['keys'], key)
-                          if table['name'] in source.tables else None)
-            if source_row is None:
-                if key in extra_keys:
-                    # A fold-owned occupant this domain declared ahead of time;
-                    # the fold already verified it point-by-point.
-                    extras_seen.add(key)
-                    continue
-                raise MigrationImportError(
-                    f'{domain} target holds a row the source does not')
-            verify(build_document(source_row))
-            seen += 1
+        if catalog_page_check is not None:
+            catalog_page_check(page)
+
+        def catalog_documents():
+            nonlocal seen
+            for identity in page['rows']:
+                key = point_key(identity_of_row(identity))
+                source_row = (source.point(table['name'], table['columns'],
+                                           table['keys'], key)
+                              if table['name'] in source.tables else None)
+                if source_row is None:
+                    if key in extra_keys:
+                        # A fold-owned occupant this domain declared ahead of time;
+                        # the fold already verified it point-by-point.
+                        extras_seen.add(key)
+                        continue
+                    raise MigrationImportError(
+                        f'{domain} target holds a row the source does not')
+                yield build_document(source_row)
+                seen += 1
+
+        verify_stream(catalog_documents())
         following = page.get('cursor')
         if following is None:
             break
@@ -5705,6 +5747,34 @@ def _import_attempt_events(source, session, checkpoint, *, batch_rows, after_ver
                 or observed.get('sha256') != manifest['sha256']):
             raise MigrationImportError('attempt event bytes or metadata differ')
 
+    def verify_documents(manifests: Iterable[dict[str, Any]]) -> None:
+        batch: list[dict[str, Any]] = []
+
+        def flush() -> None:
+            if not batch:
+                return
+            result = _query(session, 'migration.attempt.event.verify_batch', {'rows': batch})
+            expected = [{'attempt_id': row['attempt_id'], 'sequence': row['sequence'],
+                         'matches': True} for row in batch]
+            if (not isinstance(result, dict) or set(result) != {'rows'}
+                    or not isinstance(result['rows'], list)
+                    or len(result['rows']) != len(expected)
+                    or any(not isinstance(row, dict) or row != wanted
+                           or type(row.get('matches')) is not bool
+                           or type(row.get('sequence')) is not int
+                           for row, wanted in zip(result['rows'], expected))):
+                raise MigrationImportError('attempt event bytes or metadata differ')
+            batch.clear()
+
+        for manifest in manifests:
+            metadata = {key: value for key, value in manifest['snapshot'].items()
+                        if key != 'event_json'}
+            batch.append({**metadata, 'event_bytes': manifest['event_bytes'],
+                          'sha256': manifest['sha256']})
+            if len(batch) == _STORAGE_EVENT_BATCH_MAX_ROWS:
+                flush()
+        flush()
+
     def restore_batch(manifests):
         rows = []
         for manifest in manifests:
@@ -5723,6 +5793,7 @@ def _import_attempt_events(source, session, checkpoint, *, batch_rows, after_ver
         identity_of_row=lambda row: row, point_key=lambda row: (_text(row['attempt_id']), _nonneg_int(row['sequence'])),
         chain_seed='tofu-db.attempt-event-manifest-chain.v2', precheck=precheck,
         restore_document=restore, verify_document=verify,
+        verify_documents=verify_documents,
         restore_batch=lambda docs: restore_batch([document for _row, document in docs]),
         restore_batchable=lambda manifest: manifest['event_bytes'] <= MAX_SOURCE_CHUNK_BYTES,
     )
@@ -5770,6 +5841,74 @@ def _command_receipt_v2_document(session, row: dict[str, Any]) -> dict[str, Any]
     }
 
 
+_RECEIPT_BATCH_MAX_ROWS = OPERATOR_SESSION['maximumCatalogPageRows']
+_RECEIPT_BATCH_BYTES = OPERATOR_SESSION['maximumCatalogPageBytes']
+
+
+def _receipt_restore_batch(session, documents: Sequence[dict[str, Any]]) -> None:
+    """Restore receipts in bounded native transactions, splitting by bytes."""
+    def command(rows: list[dict[str, Any]]) -> None:
+        if len(rows) == 1 and len(rows[0]['response_hex']) // 2 > _RECEIPT_BATCH_BYTES:
+            _command(session, 'migration.command.receipt.restore', rows[0])
+            return
+        result = _command(session, 'migration.command.receipt.restore_batch', {'rows': rows})
+        if (not isinstance(result, dict) or set(result) != {'inserted'}
+                or not isinstance(result['inserted'], list)
+                or len(result['inserted']) != len(rows)
+                or any(type(value) is not bool for value in result['inserted'])):
+            raise MigrationImportError('command receipt batch restore result differs')
+
+    rows: list[dict[str, Any]] = []
+    total = 0
+    for document in documents:
+        size = len(document['response_hex']) // 2
+        if rows and (len(rows) == _RECEIPT_BATCH_MAX_ROWS
+                     or total + size > _RECEIPT_BATCH_BYTES):
+            command(rows)
+            rows, total = [], 0
+        rows.append(document)
+        total += size
+    command(rows)
+
+
+def _verify_command_receipts_v2(session, documents: Iterable[dict[str, Any]]) -> None:
+    batch: list[dict[str, Any]] = []
+
+    def flush() -> None:
+        if not batch:
+            return
+        result = _query(session, 'migration.command.receipt.verify_batch', {'rows': batch})
+        expected = [{key: row[key] for key in (
+            'tenant_id', 'owner_user_id', 'command_key')} | {'matches': True}
+            for row in batch]
+        if (not isinstance(result, dict) or set(result) != {'rows'}
+                or not isinstance(result['rows'], list)
+                or len(result['rows']) != len(expected)
+                or any(not isinstance(row, dict) or row != wanted
+                       or type(row.get('matches')) is not bool
+                       or type(row.get('tenant_id')) is not int
+                       or type(row.get('owner_user_id')) is not int
+                       for row, wanted in zip(result['rows'], expected))):
+            raise MigrationImportError('command receipt source and target snapshots differ')
+        batch.clear()
+
+    for document in documents:
+        encoded = bytes.fromhex(document['response_hex'])
+        batch.append({
+            'tenant_id': document['tenant_id'],
+            'owner_user_id': document['owner_user_id'],
+            'command_key': document['command_key'],
+            'operation': document['operation'],
+            'request_digest': document['request_digest'],
+            'response_bytes': len(encoded),
+            'response_sha256': hashlib.sha256(encoded).hexdigest(),
+            'committed_at_ms': document['committed_at_ms'],
+        })
+        if len(batch) == _RECEIPT_BATCH_MAX_ROWS:
+            flush()
+    flush()
+
+
 def _import_command_receipts_v2(source, session, checkpoint, *, batch_rows, after_verified_prefix):
     _import_document_domain(
         source, session, checkpoint, 'command_receipts_v2', batch_rows=batch_rows,
@@ -5786,6 +5925,10 @@ def _import_command_receipts_v2(source, session, checkpoint, *, batch_rows, afte
         point_key=lambda row: (bytes.fromhex(_text(row['command_key'])),),
         chain_seed='tofu-db.command-receipt-v2-chain.v1',
         scan_payload_extra={'tenant_id': session.tenant_id, 'owner_user_id': session.owner_id},
+        verify_documents=lambda documents: _verify_command_receipts_v2(session, documents),
+        restore_batch=lambda docs: _receipt_restore_batch(
+            session, [document for _row, document in docs]),
+        restore_batch_max_rows=_RECEIPT_BATCH_MAX_ROWS,
         skip_catalog_check=True,
     )
 
@@ -5815,6 +5958,47 @@ def _storage_event_document(session, row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_STORAGE_EVENT_BATCH_MAX_ROWS = OPERATOR_SESSION['maximumCatalogPageRows']
+
+
+def _verify_storage_events(session, documents: Iterable[dict[str, Any]]) -> None:
+    """Compare exact payload bytes and identity in bounded native batches."""
+    batch: list[dict[str, Any]] = []
+
+    def flush() -> None:
+        if not batch:
+            return
+        result = _query(session, 'migration.storage.event.verify_batch', {'rows': batch})
+        expected = [{key: row[key] for key in (
+            'tenant_id', 'owner_user_id', 'task_id', 'sequence')} | {'matches': True}
+            for row in batch]
+        if (not isinstance(result, dict) or set(result) != {'rows'}
+                or not isinstance(result['rows'], list)
+                or len(result['rows']) != len(expected)
+                or any(not isinstance(row, dict) or row != wanted
+                       or type(row.get('matches')) is not bool
+                       or type(row.get('tenant_id')) is not int
+                       or type(row.get('owner_user_id')) is not int
+                       or type(row.get('sequence')) is not int
+                       for row, wanted in zip(result['rows'], expected))):
+            raise MigrationImportError('storage_events source and target snapshots differ')
+        batch.clear()
+
+    for document in documents:
+        payload = bytes.fromhex(document['payload_json_hex'])
+        batch.append({
+            'tenant_id': document['tenant_id'],
+            'owner_user_id': document['owner_user_id'],
+            'task_id': document['task_id'],
+            'sequence': document['sequence'],
+            'payload_bytes': len(payload),
+            'payload_sha256': hashlib.sha256(payload).hexdigest(),
+        })
+        if len(batch) == _STORAGE_EVENT_BATCH_MAX_ROWS:
+            flush()
+    flush()
+
+
 def _import_storage_events(source, session, checkpoint, *, batch_rows, after_verified_prefix):
     def verify(document):
         observed = _query(session, 'migration.storage.event.get', {
@@ -5840,6 +6024,7 @@ def _import_storage_events(source, session, checkpoint, *, batch_rows, after_ver
         chain_seed='tofu-db.storage-event-chain.v1',
         scan_payload_extra={'tenant_id': session.tenant_id, 'owner_user_id': session.owner_id},
         verify_document=verify,
+        verify_documents=lambda documents: _verify_storage_events(session, documents),
         restore_batch=lambda docs: _command(
             session, 'migration.storage.event.restore_batch',
             {'rows': [document for _row, document in docs]}),
@@ -5931,12 +6116,92 @@ def _verify_conversation_sync_event(session, document: dict[str, Any]) -> None:
             'conversation_sync_events source and target snapshots differ')
 
 
+def _verify_conversation_sync_events(session, documents: Iterable[dict[str, Any]]) -> None:
+    """Compare every expected byte and source clock inside the native snapshot.
+
+    Responses echo every identity in order; an absent, repeated, reordered,
+    foreign, malformed or mismatching result refuses the entire run.
+    """
+    batch: list[dict[str, Any]] = []
+
+    def flush() -> None:
+        if not batch:
+            return
+        result = _query(session, 'migration.conversation.sync.event.verify_batch',
+                        {'rows': batch})
+        expected = [{key: row[key] for key in _SYNC_EVENT_GET_FIELDS[:4]}
+                    | {'matches': True} for row in batch]
+        if (not isinstance(result, dict) or set(result) != {'rows'}
+                or not isinstance(result['rows'], list)
+                or len(result['rows']) != len(expected)
+                or any(not isinstance(row, dict) or row != wanted
+                       or type(row.get('matches')) is not bool
+                       or type(row.get('tenant_id')) is not int
+                       or type(row.get('owner_user_id')) is not int
+                       or type(row.get('sync_sequence')) is not int
+                       for row, wanted in zip(result['rows'], expected))):
+            raise MigrationImportError(
+                'conversation_sync_events source and target snapshots differ')
+        batch.clear()
+
+    for document in documents:
+        row = {key: document[key] for key in (*_SYNC_EVENT_GET_FIELDS, 'created_at_ms')}
+        if len(row['event_json_hex']) > _SYNC_EVENT_BATCH_HEX_BYTES:
+            # The existing single-row transport frame also admits the larger
+            # source event; use its own one-row verification request.
+            flush()
+            batch.append(row)
+            flush()
+            continue
+        batch.append(row)
+        if len(batch) == _SYNC_EVENT_BATCH_MAX_ROWS:
+            flush()
+    flush()
+
+
 # The operator frame is 16 MiB. Reserve half of it for the per-row JSON
 # envelope fields; a batch row may then carry at most this many hex bytes.
 # Larger events keep the single-row restore.
 _SYNC_EVENT_BATCH_MAX_ROWS = 128
 _SYNC_EVENT_BATCH_HEX_BYTES = (
     OPERATOR_SESSION['maximumFrameBytes'] // (2 * _SYNC_EVENT_BATCH_MAX_ROWS))
+
+
+def _sync_event_catalog_page_checker(session):
+    # Native keys are length-prefixed UTF-8 conversation IDs followed by the
+    # big-endian u64 sequence; the returned cursor names the last exact key.
+    previous: bytes | None = None
+
+    def check(page):
+        nonlocal previous
+        for identity in page['rows']:
+            if (not isinstance(identity, dict)
+                    or set(identity) != set(_SYNC_EVENT_GET_FIELDS[:4])
+                    or type(identity['tenant_id']) is not int
+                    or type(identity['owner_user_id']) is not int
+                    or identity['tenant_id'] != session.tenant_id
+                    or identity['owner_user_id'] != session.owner_id
+                    or not isinstance(identity['conversation_id'], str)
+                    or not identity['conversation_id']
+                    or type(identity['sync_sequence']) is not int
+                    or not 0 < identity['sync_sequence'] < 2**64):
+                raise MigrationImportError('invalid conversation_sync_events catalog identity')
+            encoded = identity['conversation_id'].encode('utf-8')
+            if len(encoded) > 65535:
+                raise MigrationImportError('invalid conversation_sync_events catalog identity')
+            key = (len(encoded).to_bytes(2, 'big') + encoded
+                   + identity['sync_sequence'].to_bytes(8, 'big'))
+            if previous is not None and key <= previous:
+                raise MigrationImportError('conversation_sync_events catalog is not strictly ordered')
+            previous = key
+        cursor = page.get('cursor')
+        if len(page['rows']) == OPERATOR_SESSION['maximumCatalogPageRows']:
+            if cursor != 'sync-events:' + previous.hex():
+                raise MigrationImportError('conversation_sync_events catalog cursor differs')
+        elif cursor is not None:
+            raise MigrationImportError('conversation_sync_events catalog cursor differs')
+
+    return check
 
 
 def _import_conversation_sync_events(source, session, checkpoint, *, batch_rows, after_verified_prefix):
@@ -5955,8 +6220,10 @@ def _import_conversation_sync_events(source, session, checkpoint, *, batch_rows,
         point_key=lambda row: (_text(row['conversation_id']), _nonneg_int(row['owner_user_id']), _nonneg_int(row['sync_sequence'])),
         chain_seed='tofu-db.conversation-sync-event-chain.v1',
         verify_document=lambda document: _verify_conversation_sync_event(session, document),
+        verify_documents=lambda documents: _verify_conversation_sync_events(session, documents),
         precheck=lambda row: _sync_change_owner(source, session, row),
         scan_payload_extra={'tenant_id': session.tenant_id, 'owner_user_id': session.owner_id},
+        catalog_page_check=_sync_event_catalog_page_checker(session),
         restore_batch=lambda docs: _command(
             session, 'migration.conversation.sync.event.restore_batch',
             {'rows': [document for _row, document in docs]}),

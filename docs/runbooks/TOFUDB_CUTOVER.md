@@ -197,8 +197,12 @@ step 9; keep `data/tofudb-authority` and the checkpoint as evidence.
 
 The four environment values above are the cutover's documented bulk lane
 (`cutover_tofudb.sh`); they bound transfer buffers, not correctness.
-`TOFU_MIGRATION_SKIP_ROW_VERIFY=1` elides only the per-write row re-read;
-domain-completion and resume verification remain.
+`TOFU_MIGRATION_SKIP_ROW_VERIFY=1` elides the per-write row re-read for
+eligible domains; conversation sync events now always receive their batched
+body/version/clock check before checkpoint progress. Domain-completion and
+resume verification remain for every domain. An older incomplete checkpoint
+written with the skip setting is not evidence that its prefix was already
+verified; resume rechecks it.
 
 ---
 

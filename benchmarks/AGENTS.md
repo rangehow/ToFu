@@ -6,6 +6,13 @@ This directory contains retained, executable measurement contracts. Local run
 outputs and candidate result payloads are reconstructible artifacts and remain
 untracked according to `.gitignore`.
 
+`tofudb_sync_verify.py` compares the old single-get and current batch verifier
+on two copies of one disposable synthetic authority, alternating their calls.
+It reports per-group raw samples, p50/p95, row throughput and operation counts;
+the old get lacks the candidate's physical-clock check, and neither arm measures
+an import or cutover window. Verify `tests/meta/test_tofudb_sync_verify_measure.py`;
+method and observations are in `docs/STORAGE_TOFUDB.md`.
+
 `tofudb_key_paths.py` measures the four interactive storage key paths in one
 reproducible command on a disposable authority: Turn write/point/list,
 conversation open/list/`turn.sync.snapshot`, one swarm round plus its roster

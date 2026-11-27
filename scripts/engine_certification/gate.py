@@ -462,7 +462,7 @@ class Certification:
             except (OSError, ElementTree.ParseError, ValueError) as exc:
                 ok = False
                 summary['rerun_report_error'] = str(exc)
-        summary['classification'] = ('load/timing flake: passed serially' if ok
+        summary['classification'] = ('load/timing flake: passed serially; dynamic parameter identity not proven' if ok
                                      else 'failed serially or recovery unproven: original failure retained')
         # A JUnit [case0] can name different parametrized cases when collection
         # changes; retain exact case identities as evidence, and never claim

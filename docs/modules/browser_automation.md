@@ -79,6 +79,54 @@ and [frame metadata API](https://developer.chrome.com/docs/extensions/reference/
 provide the required identity without new permissions, caches or tuning knobs.
 Verify the frame authority/extension contracts and packaged Chromium journeys.
 
+### Interactive-element document receipt
+
+Problem: `get_interactive_elements` used `tabs.get` before a load wait or SPA
+re-enumeration, then labelled the injected collector's result with that earlier
+tab URL/title. A navigation could therefore attribute one document's elements
+to another document. The tab snapshot is still used for the existing protected-
+page check; it is not evidence of the document that executed later.
+
+Decision: extension 5.9.2 samples `location.href` and `document.title` at the
+start of the synchronous collector in its own page realm. The worker binds the
+final enumeration to the same `executeScript` envelope's Chrome `frameId` and
+`documentId`, adding `documentIdentity: {tabId, frameId, documentId}`. It
+requires exactly one main-frame result and a nonempty document ID; missing
+results/IDs are an explicit error, not an empty page or a fabricated identity.
+The retry's own result supplies the identity; neither the initial tab nor a
+post-execution tab lookup labels it. This command is main-frame-only and
+rejects explicit subframe or document-pinning requests rather than ignoring
+them. The page metadata is an execution-time sample, not a promise that the
+URL/title cannot subsequently change within the same document.
+
+`lib/browser/element_receipt.py` is the single result acceptance owner, called
+at the public local/relay command boundary for all consumers, including element
+reads, text resolution and compound operations. It checks the requested tab,
+main frame, document ID and result shape, then applies the exact owner's live
+browser read policy to the raw sampled URL. A denied or unverifiable result is
+withheld with a content-free error. The existing pre-dispatch and pre-claim
+operator/skip-domain checks remain in place; this additional acceptance check
+is not a replacement for them and does not prevent execution that already
+occurred during a navigation. The receipt relies on an authenticated extension
+and Chrome API behavior, not cryptographic attestation of a hostile extension.
+
+Older extensions or Chromium variants that do not supply this identity cannot
+prove it: only this command returns an explicit unknown/upgrade error; unrelated
+commands keep their existing behavior. New workers add fields that old servers
+can ignore. Both manifests remain MV3 without a declared Chrome-version floor,
+and no new permission or capability is requested. The project's existing
+[Chrome scripting API reference](https://developer.chrome.com/docs/extensions/reference/api/scripting#type-InjectionTarget)
+documents document targeting; offline synthetic probes alone do not establish
+the first supported Chrome version or prove API behavior across browsers. Real
+Chromium/platform and old-extension verification require a separately authorized
+isolated browser test. Tests: `test_browser_interactive_identity.py`, adjacent
+frame/poll/auth/ban contracts, and extension/store packaging parity.
+
+Alternatives rejected: using `tabs.get` before or after injection races
+navigation; matching only the URL or frame ID cannot distinguish same-URL
+replacement documents; assuming old receipts are current fabricates evidence;
+a new debugger session or permission is unnecessary for this result contract.
+
 ### Research origin continuity
 
 Problem: research checked the initial and final tab origins but could collect a

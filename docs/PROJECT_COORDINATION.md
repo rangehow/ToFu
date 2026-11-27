@@ -806,9 +806,12 @@ an excerpt ("A lead reads each result once" below). A
 timeout preserves running workers. The same ordinary Coordinator loop then
 reviews evidence and arranges further work under the original request. The
 role guidance requires one poll carrying every pending assignment id, one
-message and one board update per Worker per batch, and a yield after that batch;
-an unbounded one-call-at-a-time drain of the whole backlog is not a supported
-shape.
+message and one board update per Worker per batch, independent sends and board
+updates in one round, and a yield after that batch; an unbounded
+one-call-at-a-time drain of the whole backlog is not a supported shape.
+`get_conversation_status` serves an owner-provided Session; a Worker's status
+and delivery already arrive through `poll`, so the role guidance never reads it
+per Worker.
 Problem: a valid 1,800 s wait could outlast the task's silent-progress window
 and be force-failed as `worker_lost`. Decision: each completed durable status
 poll refreshes the waiter's existing dispatch heartbeat. A responsive wait

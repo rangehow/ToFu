@@ -763,17 +763,26 @@ def extract(
     result = extract_document_text(
         raw, canonical_name, max_chars=limit, robust=True)
     text = str(result.get('text') or '')
-    if not text.strip() or result.get('method') in ('error', 'unavailable', 'unsupported'):
+    method = str(result.get('method') or 'text')
+    if (method in ('error', 'unavailable', 'unsupported')
+            or (not text.strip() and kind != '.pptx')):
         detail = '; '.join(str(w) for w in (result.get('warnings') or []))
         raise KnowledgeIngestError(detail or 'No searchable text could be extracted')
     assets: list[dict] = []
     visual_warnings: list[str] = []
     if kind in ('.docx', '.xlsx', '.pptx'):
         assets, visual_warnings = extract_package_assets(raw)
+    if not text.strip():
+        if not assets:
+            close_extracted_assets({'assets': assets})
+            detail = '; '.join(str(w) for w in (
+                list(result.get('warnings') or []) + visual_warnings))
+            raise KnowledgeIngestError(detail or 'No searchable text or visuals could be extracted')
+        method = 'pptx-visual-local'
     return {
         'text': text,
         'kind': kind,
-        'method': str(result.get('method') or 'text'),
+        'method': method,
         'warnings': [str(w) for w in (result.get('warnings') or [])]
                     + visual_warnings,
         'pages': int(result.get('totalPages') or 0),

@@ -981,44 +981,38 @@ def _paper_batch_aborted(abort):
         return False
 
 
-def _paper_batch_reason(value):
-    """Keep a canonical lowercase reason code; never echo arbitrary text."""
-    if (isinstance(value, str) and 0 < len(value) <= 32
-            and value.isascii() and value[0].islower()
-            and all(ch.islower() or ch.isdigit() or ch == '_' for ch in value)):
-        return value
-    return 'search_failed'
+_BATCH_PROGRESS_STATUSES = frozenset({'ok', 'failed', 'invalid', 'cancelled'})
 
 
 def _paper_batch_outcome(result, runner_ok, *, kind, aborted):
-    """Map one shared-runner slot to a truthful ``(ok, reason)`` pair.
+    """Map one shared-runner slot to a truthful ``(ok, controlled status)``.
 
-    A worker exception or an accepted-but-unstarted slot arrives as ``None``.
-    A search diagnostic other than ``no_matches`` is a failure even though the
-    worker returned normally; a fetch row without delivered page content is a
-    failure even though the helper returned. Unknown shapes never claim
-    success.
+    The progress status vocabulary is closed: ``ok``, ``failed``,
+    ``cancelled``. A worker exception or an accepted-but-unstarted slot arrives
+    as ``None``. A search diagnostic other than ``no_matches`` is a failure
+    even though the worker returned normally; a fetch row without delivered
+    page content is a failure even though the helper returned. Unknown shapes
+    never claim success. Provider diagnostics, queries and URLs stay out of
+    this progress surface.
     """
     if not runner_ok or result is None:
-        if aborted:
-            return False, 'cancelled'
-        return False, 'search_failed' if kind == 'search' else 'fetch_failed'
+        return False, 'cancelled' if aborted else 'failed'
     if kind == 'search':
         if not isinstance(result, tuple) or len(result) != 5:
-            return False, 'search_failed'
+            return False, 'failed'
         diagnostic = result[2]
         if isinstance(diagnostic, dict):
             reason = diagnostic.get('reason')
             if reason == 'no_matches' and diagnostic.get('engine_errors'):
-                reason = 'partial_network_error'
+                return False, 'failed'
             if isinstance(reason, str) and reason and reason != 'no_matches':
-                return False, _paper_batch_reason(reason)
-        return True, ''
+                return False, 'failed'
+        return True, 'ok'
     if not isinstance(result, dict):
-        return False, 'fetch_failed'
+        return False, 'failed'
     if result.get('error_msg') or not result.get('page_content'):
-        return False, 'fetch_failed'
-    return True, ''
+        return False, 'failed'
+    return True, 'ok'
 
 
 class _PaperBatchProgress:
@@ -1026,10 +1020,10 @@ class _PaperBatchProgress:
 
     ``done`` is the unique 1-based completion ordinal (not the input index),
     incremented and published under one lock so concurrent completions cannot
-    publish a decreasing counter. The input index stays in ``detail`` and the
-    item label in ``batchItem``; duplicate labels therefore remain distinct.
-    Progress is non-fatal: a failing event sink is logged, never allowed to
-    fail the tool batch.
+    publish a decreasing counter. Only the original input index (rendered as
+    ``item N``) and a closed status cross this port; raw queries, URLs and
+    provider diagnostics never do. Progress is non-fatal: a failing event sink
+    is logged, never allowed to fail the tool batch.
     """
 
     def __init__(self, total, emit):
@@ -1038,14 +1032,13 @@ class _PaperBatchProgress:
         self._done = 0
         self._lock = threading.Lock()
 
-    def report(self, index, label, ok, reason=''):
+    def report(self, index, ok, status):
         if self._emit is None:
             return
         with self._lock:
             self._done += 1
             try:
-                self._emit(index, self._total, label, self._done, bool(ok),
-                           reason)
+                self._emit(index, self._total, self._done, bool(ok), status)
             except Exception as exc:
                 logger.warning(
                     '[Paper:Report:Tool] batch progress emit failed at item %d '
@@ -1058,14 +1051,15 @@ def _paper_batch_item_emitter(on_tool_event, *, round_num, tool_name,
     if on_tool_event is None:
         return None
 
-    def emit(index, total, label, done, ok, reason):
+    def emit(index, total, done, ok, status):
         from lib.agent_core.events import EventType, build_event
-        detail = f'{done}/{total} · [item {index + 1}] {label}'
-        if reason:
-            detail += f' ({reason})'
+        if status not in _BATCH_PROGRESS_STATUSES:
+            status = 'failed'
+        item = f'item {index + 1}'
+        detail = f'{done}/{total} · {item} · {status}'
         event = build_event(
             EventType.TOOL_PROGRESS, roundNum=round_num, toolName=tool_name,
-            toolCallId=tool_call_id, detail=detail, batchItem=label,
+            toolCallId=tool_call_id, detail=detail, batchItem=item,
             batchDone=done, batchTotal=total, batchOk=bool(ok))
         start = (round_entry or {}).get('tStart')
         if start is not None:
@@ -1110,10 +1104,12 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
         round_entry: the caller's chat-shaped round entry dict. The shared
             handler finalizes it in place (``results`` + ``status``), and the
             adapter returns those results as the display payload.
-        on_batch_item: optional ``(index, total, label, done, ok, reason)``
+        on_batch_item: optional ``(index, total, done, ok, status)``
             callback for search/fetch batches. Only the paper adapters pass
             it; the callback turns each settled ORIGINAL occurrence into the
             shared ``tool_progress`` frame while the batch is still running.
+            It receives the original input index and a closed status only —
+            never the query, URL or provider diagnostic.
 
     Returns:
         tuple: (tool_content_str, display_results, search_diag, engine_breakdown, verticals)
@@ -1201,7 +1197,7 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
         batch_progress = _PaperBatchProgress(len(query_slots), on_batch_item)
         for index, spec in enumerate(query_slots):
             if spec is None:
-                batch_progress.report(index, '', False, 'invalid_query')
+                batch_progress.report(index, False, 'invalid')
 
         def _search_one(spec):
             q, f, v = spec
@@ -1219,7 +1215,7 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
 
         def _on_search_item(runnable_index, spec, result, runner_ok):
             batch_progress.report(
-                runnable_positions[runnable_index], spec[0],
+                runnable_positions[runnable_index],
                 *_paper_batch_outcome(
                     result, runner_ok, kind='search',
                     aborted=_paper_batch_aborted(abort)))
@@ -1331,7 +1327,7 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
         batch_progress = _PaperBatchProgress(len(url_slots), on_batch_item)
         for index, url in enumerate(url_slots):
             if url is None:
-                batch_progress.report(index, '', False, 'invalid_url')
+                batch_progress.report(index, False, 'invalid')
         if not url_list:
             return 'Error: no valid url provided', [], None, None, None
 
@@ -1344,7 +1340,7 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
 
         def _on_fetch_item(runnable_index, url, result, runner_ok):
             batch_progress.report(
-                runnable_positions[runnable_index], url,
+                runnable_positions[runnable_index],
                 *_paper_batch_outcome(
                     result, runner_ok, kind='fetch',
                     aborted=_paper_batch_aborted(abort)))

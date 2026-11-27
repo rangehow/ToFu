@@ -165,13 +165,12 @@ def test_partial_failure_emits_one_truthful_frame_per_original_occurrence(monkey
                for event in frames)
     assert all(event['toolName'] == 'web_search' for event in frames)
     outcomes = {event['batchItem']: event['batchOk'] for event in frames}
-    assert outcomes == {'alpha': True, 'beta': False}
-    assert '[item 1] alpha' in next(
-        event for event in frames if event['batchItem'] == 'alpha')['detail']
-    assert '[item 2] beta' in next(
-        event for event in frames if event['batchItem'] == 'beta')['detail']
-    assert 'failed' in next(
-        event for event in frames if event['batchItem'] == 'beta')['detail']
+    assert outcomes == {'item 1': True, 'item 2': False}
+    assert 'item 1' in next(
+        event for event in frames if event['batchItem'] == 'item 1')['detail']
+    failed_detail = next(
+        event for event in frames if event['batchItem'] == 'item 2')['detail']
+    assert 'item 2' in failed_detail and 'failed' in failed_detail
     assert events.index(done) > max(events.index(event) for event in frames)
     assert [row['_q'] for row in done['results']] == ['alpha']
     assert 'beta' in done['toolContent'] and 'failed' in done['toolContent']
@@ -195,11 +194,13 @@ def test_duplicate_labels_and_one_failure_keep_distinct_ordinals(monkeypatch):
     assert sorted(event['batchDone'] for event in frames) == [1, 2, 3]
     assert all(event['batchTotal'] == 3 for event in frames)
     details = sorted(event['detail'] for event in frames)
-    assert any('[item 1] same' in detail for detail in details)
-    assert any('[item 3] same' in detail for detail in details)
+    assert any('item 1' in detail for detail in details)
+    assert any('item 3' in detail for detail in details)
+    assert {event['batchItem'] for event in frames} == {
+        'item 1', 'item 2', 'item 3'}
     failed = [event for event in frames if not event['batchOk']]
-    assert len(failed) == 1 and failed[0]['batchItem'] == 'same'
-    assert '[item 3] same' in failed[0]['detail']
+    assert len(failed) == 1 and failed[0]['batchItem'] == 'item 3'
+    assert 'item 3' in failed[0]['detail'] and 'failed' in failed[0]['detail']
     done = next(event for event in events if event['type'] == 'tool_done')
     assert [(row['_queryIndex'], row['_q']) for row in done['results']] == [
         (0, 'same'), (1, 'repeat')]
@@ -222,8 +223,9 @@ def test_refused_occurrences_count_toward_total_without_fake_success(monkeypatch
     assert all(event['batchTotal'] == 4 for event in frames)
     assert sorted(event['batchDone'] for event in frames) == [1, 2, 3, 4]
     refused = [event for event in frames
-               if '[item 2]' in event['detail'] or '[item 3]' in event['detail']]
+               if event['batchItem'] in {'item 2', 'item 3'}]
     assert len(refused) == 2 and all(event['batchOk'] is False for event in refused)
+    assert all('invalid' in event['detail'] for event in refused)
     assert all(event['batchOk'] is True for event in frames
                if event not in refused)
     assert [query for query, *_ in fake.calls] == ['ok', 'ok2']
@@ -250,10 +252,11 @@ def test_search_diagnostic_refuses_fake_success_but_no_matches_stays_ok(monkeypa
 
     outcomes = {event['batchItem']: event['batchOk']
                 for event in progress(events)}
-    assert outcomes == {'network': False, 'empty': True, 'partial': False}
+    assert outcomes == {'item 1': False, 'item 2': True, 'item 3': False}
     by_item = {event['batchItem']: event for event in progress(events)}
-    assert 'network_error' in by_item['network']['detail']
-    assert 'partial_network_error' in by_item['partial']['detail']
+    assert 'failed' in by_item['item 1']['detail']
+    assert 'failed' in by_item['item 3']['detail']
+    assert 'network_error' not in json.dumps(progress(events))
 
 
 def test_schema_rejected_batch_never_emits_progress_or_calls_backend(monkeypatch):
@@ -315,7 +318,7 @@ def test_mid_batch_stop_marks_unstarted_items_without_calling_backend(monkeypatc
     frames = progress(events)
     assert len(frames) == 3
     assert sorted(event['batchDone'] for event in frames) == [1, 2, 3]
-    gamma = next(event for event in frames if event['batchItem'] == 'gamma')
+    gamma = next(event for event in frames if event['batchItem'] == 'item 3')
     assert gamma['batchOk'] is False
     assert 'cancelled' in gamma['detail']
     assert not any(event['type'] == 'tool_done' for event in events)
@@ -334,9 +337,9 @@ def test_more_than_one_hundred_occurrences_are_all_reported(monkeypatch):
     assert all(event['batchTotal'] == 101 for event in frames)
     assert sorted(event['batchDone'] for event in frames) == list(range(1, 102))
     assert {event['batchItem'] for event in frames} == {
-        f'q-{index}' for index in range(101)}
-    assert '[item 101] q-100' in next(
-        event for event in frames if event['batchItem'] == 'q-100')['detail']
+        f'item {index}' for index in range(1, 102)}
+    last = next(event for event in frames if event['batchItem'] == 'item 101')
+    assert 'item 101' in last['detail'] and 'ok' in last['detail']
     done = next(event for event in events if event['type'] == 'tool_done')
     assert len(done['results']) == 101
     assert len(fake.calls) == 101
@@ -356,8 +359,8 @@ def test_fetch_batch_emits_shared_progress_and_preserves_results(monkeypatch):
     assert all(event['batchTotal'] == 2 for event in frames)
     assert all(event['toolName'] == 'fetch_url' for event in frames)
     assert {event['batchItem']: event['batchOk'] for event in frames} == {
-        'https://example.test/a': True,
-        'https://example.test/b': False,
+        'item 1': True,
+        'item 2': False,
     }
     done = next(event for event in events if event['type'] == 'tool_done')
     assert len(done['results']) == 2
@@ -383,9 +386,10 @@ def test_fetch_invalid_occurrences_count_toward_total(monkeypatch):
     assert all(event['batchTotal'] == 4 for event in frames)
     assert sorted(event['batchDone'] for event in frames) == [1, 2, 3, 4]
     invalid = [event for event in frames
-               if '[item 2]' in event['detail'] or '[item 3]' in event['detail']]
+               if event['batchItem'] in {'item 2', 'item 3'}]
     assert len(invalid) == 2
     assert all(event['batchOk'] is False for event in invalid)
+    assert all('invalid' in event['detail'] for event in invalid)
     assert sorted(fake.calls) == [
         'https://example.test/a', 'https://example.test/b']
 
@@ -460,9 +464,7 @@ def test_two_owners_keep_independent_counters_and_call_identity(monkeypatch):
         assert all(event['batchTotal'] == 2 for event in frames)
         assert sorted(event['batchDone'] for event in frames) == [1, 2]
         assert {event['batchItem'] for event in frames} == {
-            f'{owner}-1', f'{owner}-2'}
-        assert all(not event['batchItem'].startswith(
-            'b-' if owner == 'a' else 'a-') for event in frames)
+            'item 1', 'item 2'}
 
 
 def test_handled_fetch_failure_is_not_reported_as_success(monkeypatch):
@@ -477,8 +479,8 @@ def test_handled_fetch_failure_is_not_reported_as_success(monkeypatch):
     outcomes = {event['batchItem']: event['batchOk']
                 for event in progress(events)}
     assert outcomes == {
-        'https://example.test/ok': True,
-        'https://example.test/handled': False,
+        'item 1': True,
+        'item 2': False,
     }
     done = next(event for event in events if event['type'] == 'tool_done')
     assert 'Failed to fetch https://example.test/handled' in done['toolContent']

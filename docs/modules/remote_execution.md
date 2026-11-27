@@ -442,6 +442,14 @@ Alternatives considered:
   a node joining several servers covers the multi-server need without a
   trust relationship between servers.
 
+The desktop control panel places **Copy diagnostics** above the live cards:
+server errors and long joined-server lists can push a footer off-screen on
+high-DPI displays. The Windows app uses its native Unicode clipboard backend
+so copied text remains available after the panel closes. Source installs
+without that backend and other platforms use Tk. Localized feedback beside
+the button distinguishes report-generation failures from clipboard failures;
+the same button always remains available to retry.
+
 Distribution: the Settings desktop card offers only the full desktop app, for the
 visitor's OS and architecture; an empty `downloads` list keeps the release
 link. Remote node builds no longer exist. Stable registry/install-directory,

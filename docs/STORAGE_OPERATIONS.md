@@ -563,6 +563,11 @@ The daemon keeps its listener nonblocking but puts accepted Winsock streams
 back in blocking mode with read/write deadlines before handling the first
 handshake byte. Otherwise Winsock can reject a connection before the client
 has sent anything.
+The sidecar's owner check probes the Web owner's instance-lock region instead
+of reading its stamp: a Windows byte-range lock is mandatory, so the stamp is
+unreadable while the server holds it, and a region that cannot be taken names
+a live owner. Only the spawning parent, still alive, may continue; the
+sidecar's own project lease still fences two engines on one authority.
 Frozen Windows build smoke requires an authenticated ready reply from a
 scratch native authority, not just successful Python imports.
 

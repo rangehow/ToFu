@@ -425,3 +425,62 @@ def test_item_capture_shares_structural_graph_but_freezes_stop_per_frame():
                                           previous_source=first)
     assert first['toolRounds'] is before['toolRounds'] is late['toolRounds']
     assert first['aborted'] is False and late['aborted'] is True
+
+
+@pytest.mark.parametrize('storage', ['sqlite'], indirect=True)
+def test_two_owners_with_identical_call_and_round_keep_independent_counts(
+        turn_service, storage, owner):
+    import uuid
+    from lib.identity import PrincipalContext
+    from lib.tasks_pkg.manager.runtime import chat_task_runtime
+
+    created_a, task_a = _task(turn_service, storage, 'batch-owner-a')
+    token = uuid.uuid4().hex[:10]
+    conv_b, task_id_b = 'batch-owner-b-' + token, 'batch-task-b-' + token
+    created_b = turn_service.create_turn_pair(
+        conv_b, command_id='pair-' + token, input_projection={'content': 'q'},
+        config={'model': 'test'}, user_id=2,
+        conversation_defaults={'allowCreate': True, 'title': 'synthetic', 'settings': {}},
+    )
+    attempt_b = created_b['attempt']['attemptId']
+    turn_service.bind_task(attempt_b, task_id_b, user_id=2)
+    task_b = chat_task_runtime.create(user_id=2, task_id=task_id_b)
+    task_b.update({
+        '_attemptId': attempt_b, '_userId': 2, 'convId': conv_b,
+        '_turnId': created_b['turn']['turnId'], 'status': 'running',
+        '_principalContext': PrincipalContext.user(subject_id='test-user:2', owner_user_id=2).to_payload(),
+        'content': '', 'thinking': '', 'config': {'model': 'test'},
+    })
+    try:
+        for task in (task_a, task_b):
+            task['toolRounds'] = [{'roundNum': 1, 'toolCallId': 'call-a',
+                                   'toolName': 'web_search', 'query': 'synthetic',
+                                   'status': 'searching'}]
+            manager.append_event(task, build_event(EventType.TOOL_START, roundNum=1,
+                                 toolCallId='call-a', toolName='web_search', query='synthetic'))
+            event_delivery.flush_task_events(task)
+        manager.append_event(task_a, _progress(1, 3, ok=False))
+        manager.append_event(task_b, _progress(2, 5, ok=True))
+        event_delivery.flush_task_events(task_a)
+        event_delivery.flush_task_events(task_b)
+        a = turn_service.get_turn(task_a['convId'], created_a['turn']['turnId'], user_id=1)
+        b = turn_service.get_turn(conv_b, created_b['turn']['turnId'], user_id=2)
+        a, b = a['projection']['toolRounds'][0], b['projection']['toolRounds'][0]
+        assert (a['_batchDone'], a['_batchTotal'], a['_batchFailed']) == (1, 3, 1)
+        assert (b['_batchDone'], b['_batchTotal']) == (2, 5) and '_batchFailed' not in b
+        with pytest.raises(turn_service.LifecycleNotFound):
+            turn_service.get_turn(conv_b, created_b['turn']['turnId'], user_id=1)
+        with pytest.raises(turn_service.LifecycleNotFound):
+            turn_service.get_turn(task_a['convId'], created_a['turn']['turnId'], user_id=2)
+    finally:
+        _discard(task_a)
+        _discard(task_b)
+
+
+def test_unambiguous_round_ordinal_can_address_a_legacy_call_without_id():
+    task = {'id': 'task-a', '_attemptId': 'attempt-a', 'status': 'running',
+            'content': '', 'thinking': '', 'config': {},
+            'toolRounds': [{'roundNum': 3, 'status': 'searching'}]}
+    projection = _project(task, {}, _progress(1, 2, call='', round_num=3, ok=False))
+    row, = projection['toolRounds']
+    assert (row['_batchDone'], row['_batchTotal'], row['_batchFailed']) == (1, 2, 1)

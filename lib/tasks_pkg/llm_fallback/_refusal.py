@@ -135,10 +135,15 @@ def gateway_block_envelope(error: BaseException, *, model: str) -> dict[str, Any
             detail=str(error), model=model, context='provider-input-policy',
             source='llm-stream', raw=str(error),
             hint=('请先查看已保存的工作和请求详情。若认为此判定有误，可联系服务商；'
-                  '与该请求无关的工作仍可根据已保存的证据继续。\n\n'
+                  '与该请求无关的工作仍可根据已保存的证据继续。查看会话状态中的 '
+                  'resumeOptions，若其中提供 checkpoint_resume，仅在符合服务商策略及'
+                  '现有授权时使用；会话模型变更是单独的已审计操作，不会自动重发请求。\n\n'
                   'Review earlier saved work and the request details. If you believe '
                   'the verdict is an error, contact the provider; unrelated work '
-                  'can continue using saved evidence.'),
+                  'can continue using saved evidence. Inspect the session status and '
+                  'its resumeOptions; use checkpoint_resume only if offered and '
+                  'consistent with provider policy and existing authority. A session '
+                  'model change is a separate audited action, not an automatic resend.'),
             extensions={'providerErrorCode': 'invalid_prompt'},
         )
     return make_envelope(

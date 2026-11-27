@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+import time
 import types
 
 import pytest
@@ -228,6 +229,37 @@ def _fail_after_admission(monkeypatch):
     return reached
 
 
+def test_stop_during_policy_read_is_rechecked_before_claim(queue_policy, monkeypatch):
+    _, _ = queue_policy
+    cancel = threading.Event()
+    command_id = 'synthetic-stop-during-policy-read'
+    command = {
+        'id': command_id, 'type': 'fetch_url', 'params': {},
+        'event': threading.Event(), 'result': None, 'error': None,
+        'created_at': time.time(), 'picked_up': False,
+        'target_client': 'device-a', 'claimed_client_id': '',
+        'claimed_owner_user_id': '', 'timeout': 30, 'cancelled': False,
+        'cancel_event': cancel, 'owner_user_id': '41',
+    }
+    with _dispatch._commands_lock:
+        _dispatch._commands[command_id] = command
+    calls = []
+
+    def read_policy(_command):
+        calls.append(True)
+        cancel.set()  # Stop arrives while the policy read is in progress.
+        return None
+
+    monkeypatch.setattr(_dispatch, 'browser_command_policy_refusal', read_policy)
+    assert _dispatch.get_pending_commands(
+        client_id='device-a', owner_user_id='41') == []
+    assert calls == [True]
+    assert command['picked_up'] is False
+    assert command['cancelled'] is True
+    assert command['error'] == 'Browser command cancelled'
+    assert command['event'].is_set()
+
+
 def test_legacy_extension_never_dispatches_a_banned_destination(queue_policy, monkeypatch):
     _, set_bans = queue_policy
     set_bans(['blocked.example'])
@@ -270,6 +302,7 @@ def test_removing_the_refusal_fails_at_mapping_insertion(queue_policy, monkeypat
     {'search': {}},
     {'search': {'skip_domains': []}},
     {'search': {'skip_domains': [], 'skip_domains_schema': 2}},
+    {'search': {'skip_domains_schema': 2}},
     {'search': {'skip_domains': SCHEMA_1_SEEDED}},
 ])
 def test_legal_absent_empty_and_schema1_defaults_still_dispatch(
@@ -307,6 +340,9 @@ def test_schema1_operator_entry_survives_migration_and_refuses(queue_policy, mon
     {'search': {'skip_domains': [], 'skip_domains_schema': True}},
     {'search': {'skip_domains': [], 'skip_domains_schema': 1}},
     {'search': {'skip_domains': [], 'skip_domains_schema': 3}},
+    {'search': {'skip_domains_schema': 3}},
+    {'search': {'skip_domains_schema': '2'}},
+    {'search': {'skip_domains_schema': 3, 'skip_domains': SCHEMA_1_SEEDED}},
 ])
 def test_uninterpretable_saved_policy_refuses_before_side_effects(
         queue_policy, monkeypatch, document):
@@ -484,6 +520,63 @@ def test_page_preview_allows_passive_local_document_under_ban(
     kind, payload = pool.submitted[0]
     assert kind == 'page_preview'
     assert payload['offline_static_content'] == document
+
+
+@pytest.mark.parametrize('document', [
+    {},
+    {'search': None},
+    {'search': {}},
+    {'search': {'skip_domains': []}},
+    {'search': {'skip_domains': [], 'skip_domains_schema': 2}},
+    {'search': {'skip_domains_schema': 2}},
+    {'search': {'skip_domains': SCHEMA_1_SEEDED}},
+])
+def test_page_preview_legal_policies_still_render(preview_policy, monkeypatch, document):
+    import lib.browser.preview as preview
+    preview_policy.write_text(json.dumps(document))
+    pool = _install_preview_pool(monkeypatch)
+    with bind_call_config(SearchConfig(skip_domains=set())):
+        result = preview.render_page_preview(url='https://allowed.example/')
+    assert result.get('__screenshot__') is True
+    assert len(pool.submitted) == 1
+
+
+@pytest.mark.parametrize('document', [
+    {'search': {'skip_domains_schema': 3}},
+    {'search': {'skip_domains_schema': '2'}},
+    {'search': {'skip_domains_schema': True}},
+    {'search': {'skip_domains_schema': 3, 'skip_domains': SCHEMA_1_SEEDED}},
+    {'search': {'skip_domains_schema': 2, 'skip_domains': 'blocked.example'}},
+])
+def test_page_preview_refuses_unsupported_or_malformed_policy_schema(
+        preview_policy, monkeypatch, document):
+    import lib.browser.preview as preview
+    from lib.tools.result_envelope import tool_result_error
+    preview_policy.write_text(json.dumps(document))
+    pool = _install_preview_pool(monkeypatch)
+    monkeypatch.setattr(preview, '_register_once',
+                        lambda: pytest.fail('preview pool started for corrupt policy'))
+    with bind_call_config(SearchConfig(skip_domains=set())):
+        result = preview.render_page_preview(url='https://allowed.example/')
+    error = tool_result_error(result)
+    assert error and error.code == 'browser_policy_unenforceable'
+    assert not error.retryable
+    assert pool.submitted == []
+
+
+def test_page_preview_schema1_operator_entry_refuses(preview_policy, monkeypatch):
+    import lib.browser.preview as preview
+    from lib.tools.result_envelope import tool_result_error
+    preview_policy.write_text(json.dumps({'search': {
+        'skip_domains': SCHEMA_1_SEEDED + ['blocked.example']}}))
+    pool = _install_preview_pool(monkeypatch)
+    monkeypatch.setattr(preview, '_register_once',
+                        lambda: pytest.fail('preview pool started for schema-1 ban'))
+    with bind_call_config(SearchConfig(skip_domains=set())):
+        result = preview.render_page_preview(url='https://allowed.example/')
+    error = tool_result_error(result)
+    assert error and error.code == 'browser_policy_unenforceable'
+    assert pool.submitted == []
 
 
 @pytest.mark.parametrize('mode', ['url', 'script'])

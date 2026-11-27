@@ -70,13 +70,29 @@ admission; they must enforce their own policy, and no new permission is added
 here. A non-string command type is treated as unknown and refused rather than
 raising a queue error.
 
-At the queue boundary the persisted policy shape is validated before use.
-Absent `search`/`skip_domains` and an explicit `[]` are legal empty policies; a
-schema-1 list without a schema key keeps its documented seeded-host migration;
-non-list or non-string `skip_domains`, or an unsupported schema field, are
-uninterpretable and produce the typed refusal before mapping insertion, notify,
-wake or wait. The generic package reader still maps malformed lists to empty
-for non-security consumers; the queue does not treat that result as permission.
+The single strict persisted-policy reader lives in
+`lib/search/saved_domain_lists.py` (`strict_saved_skip_domains`); the browser
+queue and `page_preview` both call it. Absent `search`/`skip_domains` and an
+explicit `[]` are legal empty policies; a schema-1 list without a schema key
+keeps its documented seeded-host migration; schema 2 without a list is an
+empty policy. Non-list or non-string `skip_domains`, an unknown or malformed
+schema field, and a schema field with no list are uninterpretable and produce
+the typed refusal before queue mapping/notify/wake/wait and before preview pool
+submission. The generic package reader still maps malformed lists to empty for
+non-security consumers; neither security entry point treats that as permission.
+Tests cover legal absence/empty/schema-1 defaults, schema-1 operator entries,
+unsupported/malformed schemas with and without a list, and the passive-local
+preview exception.
+
+Claim re-checks caller Stop after the policy read under the same queue lock; a
+forced interleaving test sets the Stop event during that read and proves no
+claim, notify, delivery or wait. A Stop after that final check is ordered after
+the claim and cannot retract an external action already claimed, matching the
+existing queue contract. The policy read is under the queue lock, but there is
+no shared configuration generation or cross-process lock with the Settings
+writer: atomic file replacement makes a read see a complete old or new document,
+and a write committing after that read is ordered after this claim's policy
+decision. No cross-process global lock or new authorization default was added.
 
 The tests themselves only replace Python socket names; that is not an OS or
 process isolation boundary. The recorded run additionally used an external,
@@ -86,17 +102,17 @@ canaries. That guard is a run condition, not shipped with the test, and this
 document does not claim that the test enforces it.
 
 Revision provenance: the original candidate `0bb00e12` has parent
-`9f88ca21`; its merge `b17413f`, `bd1daa56`, and `106e3efe` are private
-checkpoint-branch commits, not commits on the shared `main`. This worktree
-merged shared `main` at `ed177b42` for verification only. The identifier
-`98a9ea2` from the earlier task text is not a Git object in this repository
-and is not a valid reference for this work.
+`9f88ca21`; its merge `b17413f`, `bd1daa56`, `106e3efe`, `4fc35276`, and
+`0c9dd72e` are private checkpoint-branch commits, not commits on the shared
+`main`. This worktree merged shared `main` at `940babe9` for verification only.
+The identifier `98a9ea2` from the earlier task text is not a Git object in this
+repository and is not a valid reference for this work.
 
-Verification at this rework: the focused isolated run passed 224 tests with
-zero non-loopback socket/DNS guard events; the broader adjacent run had 497
+Verification at this rework: the focused isolated run passed 264 tests with
+zero non-loopback socket/DNS guard events; the broader adjacent run had 537
 passed, 11 skipped, 4 deselected and one pre-existing failure,
 `test_browser_task_queue_stop.py::test_success_and_extension_failure_without_stop`,
-reproduced unchanged in a clean checkout of shared `main` at `ed177b42` (the
+reproduced unchanged in a clean checkout of shared `main` at `940babe9` (the
 test still expects the raw extension error text while the handler now returns
 a redacted typed error). The old false-positive baseline was reproduced from
 `0bb00e12`: with a plugin removing `browser_command_policy_refusal`, the old
@@ -104,8 +120,11 @@ a redacted typed error). The old false-positive baseline was reproduced from
 The reworked test fails at the mapping insertion itself under the same removal,
 before notify, wake or wait. Replacing the strict persisted-policy reader with
 the generic empty-set reader made the malformed-policy case fail at mapping
-insertion (`exit 1`), so that control is not vacuous. No real browser was
-launched; visual browser coverage remains unknown.
+insertion (`exit 1`), so that control is not vacuous. Disabling the second Stop
+recheck made the forced policy-read interleaving return the command (`exit 1`).
+Replacing preview's strict reader with the generic reader let an unsupported
+schema start the fake pool (`exit 1`). No real browser was launched; visual
+browser coverage remains unknown.
 
 ## Observations
 

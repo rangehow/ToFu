@@ -50,20 +50,62 @@ def search_via_browser(query, max_results=8):
 
         # ── Mode 1: host fetches raw HTML, library parses (preferred) ──
         serp_url = _DDG_HTML_URL + quote_plus(query)
+        html = None
+        status = None
+        structured = False
+        outcome_method = getattr(provider, 'fetch_html_outcome', None)
         try:
-            html = provider.fetch_html(serp_url, timeout=25)
+            outcome = (outcome_method(serp_url, timeout=25)
+                       if callable(outcome_method) else None)
+            if outcome is not None:
+                structured = True
+                kind = str(getattr(outcome, 'kind', '') or '')
+                reason = str(getattr(outcome, 'reason', '') or '')
+                if reason in ('browser_policy_unenforceable', 'policy_unavailable'):
+                    logger.warning('[Search] Browser fetch refused: %s; '
+                                   'no unguarded browser fallback will run', reason)
+                    return []
+                if kind in ('denied', 'unavailable', 'file_handoff', 'empty'):
+                    logger.warning('[Search] Browser fetch_html returned %s; '
+                                   'not falling through to another browser search',
+                                   kind or 'unknown failure')
+                    return []
+                html = getattr(outcome, 'content', None)
+                if html is None:
+                    html = getattr(outcome, 'html', None)
+                status = getattr(outcome, 'http_status', None)
+                if type(status) is not int:
+                    status = None
+            else:
+                html = provider.fetch_html(serp_url, timeout=25)
         except Exception as e:
             logger.warning('[Search] Browser fetch_html failed (%s) — trying host search()', e)
             html = None
-        if html:
+            status = None
+        if html and (status is None or 200 <= status < 300):
+            source = ('DuckDuckGo (via browser)'
+                      if not structured or status is not None else
+                      'DuckDuckGo (via browser; HTTP status unknown)')
             results = ddg.parse_ddg_html_text(html, max_results=max_results,
-                                              source='DuckDuckGo (via browser)')
-            logger.info('[Search] Browser fetch_html -> parsed %d results (%d HTML chars)',
-                        len(results), len(html))
+                                              source=source)
+            if structured and status is None:
+                for row in results:
+                    metadata = dict(row.get('metadata') or {})
+                    metadata['browserHttpStatusUnknown'] = True
+                    row['metadata'] = metadata
+                logger.info('[Search] Browser fetch_html status unknown; '
+                            'parsed %d explicitly unverified results', len(results))
+            logger.info('[Search] Browser fetch_html (%s) -> parsed %d results '
+                        '(%d HTML chars)', status, len(results), len(html))
             if results:
                 return results
             logger.info('[Search] Browser fetch_html returned HTML but 0 parseable results — '
                         'falling back to host search()')
+        elif status is not None:
+            logger.warning('[Search] Browser fetch_html returned HTTP %s; refusing to '
+                           'parse it as a search result and not falling through to '
+                           'another browser search', status)
+            return []
 
         # ── Mode 2: host performs the whole search (legacy) ──
         results = provider.search(query, max_results=max_results) or []

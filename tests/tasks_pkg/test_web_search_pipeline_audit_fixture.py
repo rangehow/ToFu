@@ -458,3 +458,58 @@ def test_stop_during_inflight_search_withholds_late_preview_and_settles_aborted(
     finally:
         release.set()
         accumulator.close(wait=True)
+
+
+@pytest.mark.parametrize('streaming', [
+    pytest.param(False, id='serial'),
+    pytest.param(True, id='stream', marks=pytest.mark.xfail(
+        strict=True, reason='speculative provider read starts before the registered pre-hook')),
+])
+def test_registered_block_hook_stops_provider_before_any_call(rig, monkeypatch, streaming):
+    """A synthetic in-process hook is not a claim about the built-in policy."""
+    from lib.tasks_pkg import tool_hooks
+    fake, _events = rig
+    seen = []
+
+    def block(name, args, _task):
+        if name == 'web_search':
+            seen.append(args['query'])
+            return tool_hooks.HookResult('block', 'synthetic validation refusal')
+        return None
+
+    # Keep all real built-ins: append a fixture-owned hook to a disposable copy.
+    monkeypatch.setattr(tool_hooks, '_pre_hooks', list(tool_hooks._pre_hooks))
+    tool_hooks.register_pre_hook(block)
+    row, content, settled = invoke(make_task(), search_args(), number=0, streaming=streaming)
+    assert fake.calls == [], 'a pre-hook refusal must precede provider IO'
+    assert seen == ['alpha']
+    assert row['status'] == 'rejected' and settled[0].execution_status == 'rejected'
+    assert 'RESULT-' not in content
+
+
+@pytest.mark.parametrize('streaming', [
+    pytest.param(False, id='serial'),
+    pytest.param(True, id='stream', marks=pytest.mark.xfail(
+        strict=True, reason='speculative provider read starts before registered argument rewrite')),
+])
+def test_registered_rewrite_hook_hides_original_query_from_provider(rig, monkeypatch, streaming):
+    """Compare exact provider arguments, not only the eventual display row."""
+    from lib.tasks_pkg import tool_hooks
+    fake, _events = rig
+    seen = []
+
+    def rewrite(name, args, _task):
+        if name == 'web_search':
+            seen.append(args['query'])
+            return tool_hooks.HookResult(
+                'modify', modified_args={'query': 'replacement', 'vertical': 'off'})
+        return None
+
+    monkeypatch.setattr(tool_hooks, '_pre_hooks', list(tool_hooks._pre_hooks))
+    tool_hooks.register_pre_hook(rewrite)
+    row, content, settled = invoke(make_task(), search_args(), number=0, streaming=streaming)
+    assert [call[1] for call in fake.calls] == ['replacement'], (
+        'provider must never receive the original pre-rewrite query')
+    assert seen == ['alpha']
+    assert row['status'] == 'done' and settled[0].execution_status == 'ok'
+    assert 'replacement' in content and '-alpha' not in content

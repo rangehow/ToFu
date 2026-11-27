@@ -3,7 +3,7 @@
 Generate: `python3 scripts/gen_tool_inventory.py`; guard: `tests/tools/test_tool_inventory_generated.py --check`.
 
 Rows derive from the live registry and per-facet tables; host-specific third-party diagnostics are available with `--json`.
-Registered built-in tools: **142**; compatibility-only: **11**. Current means a supported declaration, not that every request enables it.
+Registered built-in tools: **143**; compatibility-only: **11**. Current means a supported declaration, not that every request enables it.
 Exposure is the declared default: eager stays direct, deferred is found through Tool Search, pinned stays direct whenever assembled, toggle is deferred until its composer toggle pins it, direct is a protocol-required direct call, and gateway is injected by the discovery backend.
 
 ## Gaps
@@ -174,6 +174,7 @@ Confusable same-category tool pairs (first-sentence overlap >= 0.5):
 | spawn_agents | swarm | swarm | current | eager | SET |  |  |  |  |  |  |  |  |  |  | ✓ |
 | store_artifact | swarm | swarm | contextual |  | SET |  |  |  |  |  |  |  |  |  |  |  |
 | todo_write | task | todo | current | deferred | EXACT |  |  |  |  |  |  |  |  |  |  | ✓ |
+| execute | tools | tool_gateway | current | gateway | EXACT |  |  | ✓ |  |  |  |  |  |  |  | ? |
 | execute_program | tools | tool_gateway | current | gateway | EXACT |  |  | ✓ |  |  |  |  |  |  |  | ? |
 | execute_tools | tools | tool_gateway | current | gateway | EXACT |  |  |  |  |  |  |  |  |  |  | ? |
 | search_tools | tools | tool_gateway | current | gateway | EXACT |  | ✓ |  |  |  |  |  |  |  |  | ? |

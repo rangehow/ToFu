@@ -367,7 +367,8 @@ def test_final_admission_does_not_revive_old_or_forged_auth_causes(
             messages, [], task, round_num=3, model='main-model')
     assert raised.value.__cause__ is None
     envelope = from_exception(raised.value)
-    assert envelope['kind'] == 'internal' and 'authIssue' not in envelope
+    assert envelope['kind'] == 'context_compaction' and 'authIssue' not in envelope
+    assert envelope['retryable'] is True
     assert messages == original and [id(message) for message in messages] == original_ids
     main_provider.assert_not_called()
 
@@ -459,7 +460,7 @@ def test_current_generic_pipeline_error_outranks_even_an_issued_credential_proje
         admission.enforce_dispatch_prompt_limit(
             messages, [], task, round_num=3, model='main-model')
     assert raised.value.__cause__ is None
-    assert from_exception(raised.value)['kind'] == 'internal'
+    assert from_exception(raised.value)['kind'] == 'context_compaction'
     assert messages == original
     main_provider.assert_not_called()
 

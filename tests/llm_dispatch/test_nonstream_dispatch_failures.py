@@ -52,6 +52,22 @@ def test_control_signals_release_exactly_once(monkeypatch, phase, exception_type
     assert dispatcher.picks == 1 and unused.total_requests == 0
 
 
+def test_provider_input_policy_error_does_not_rotate_or_damage_slot_health(monkeypatch):
+    from lib.llm_dispatch import api
+    from lib.llm.llm_errors import ProviderInputPolicyError
+    slot, unused = _make_slot(), _make_slot(key='unused')
+    dispatcher = _queued(monkeypatch, [slot, unused])
+    slot.logical_model = 'logical-fixture-model'
+    error = ProviderInputPolicyError('flagged input', model=slot.model)
+    monkeypatch.setattr('lib.llm.chat', lambda **kwargs: (_ for _ in ()).throw(error))
+    with pytest.raises(ProviderInputPolicyError) as caught:
+        api.dispatch_chat(MESSAGES)
+    assert caught.value is error
+    assert error.logical_model == 'logical-fixture-model'
+    assert dispatcher.picks == 1 and unused.total_requests == 0
+    assert slot.inflight == 0 and slot.total_errors == 0
+
+
 def test_admission_failure_releases_without_provider_health_damage(monkeypatch):
     from lib.llm_dispatch import api
     slot = _make_slot()

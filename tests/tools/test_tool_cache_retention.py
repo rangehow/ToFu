@@ -149,11 +149,25 @@ def test_discoverable_pip_failure_does_not_fall_back(cache_root, tmp_path, monke
     assert run['detail'] == f'{sys.executable}: No module named pip'
 
 
-def test_invalid_pip_cache_failure_is_visible(cache_root, monkeypatch):
+def test_invalid_pip_cache_failure_is_visible(cache_root, tmp_path, monkeypatch):
     (cache_root / 'pip').mkdir(parents=True)
+    # This contract is the visibility of pip's own refusal, not whether the
+    # host's project venv happens to carry pip. A deterministic fake keeps the
+    # selected interpreter and PIP_NO_CACHE_DIR handling in the test.
+    fake_python = tmp_path / 'python-with-pip'
+    fake_python.write_text(
+        '#!/bin/sh\n'
+        'if [ "$PIP_NO_CACHE_DIR" = "1" ]; then\n'
+        '  printf "%s\\n" "ERROR: pip cache commands can not function since cache is disabled." >&2\n'
+        '  exit 1\n'
+        'fi\n'
+        'exit 0\n')
+    fake_python.chmod(0o755)
+    monkeypatch.setattr(retention.sys, 'executable', str(fake_python))
+    monkeypatch.setattr(retention.sys, '_base_executable', str(fake_python), raising=False)
     monkeypatch.setenv('PIP_NO_CACHE_DIR', '1')
     [run] = retention.prune(str(cache_root))
-    assert run['argv'][0] == sys.executable
+    assert run['argv'][0] == str(fake_python)
     assert run['exit'] != 0
     assert 'cache is disabled' in run['detail']
 

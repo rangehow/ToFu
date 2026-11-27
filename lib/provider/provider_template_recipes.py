@@ -18,7 +18,7 @@ import copy
 import json
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import urlparse
 
 from lib.log import get_logger
@@ -83,6 +83,56 @@ def offering_recipes(template: Any, *, allow_legacy: bool = True) -> list[dict]:
         seen.add(model_id)
         normalized.append(entry)
     return normalized
+
+
+def probe_supply_recipes(template: dict, probed_models) -> list[dict]:
+    """The template's roster as one authenticated model listing reported it.
+
+    A subscription template is a cold-start baseline, so a successful listing
+    decides membership: a recipe survives only for the wire ids the provider
+    listed, narrowed to exactly those wire ids.
+
+    A listed row no recipe authors becomes a fact-less recipe only when the
+    row *declares* chat supply (``catalog_supply.declares_chat_supply``):
+    discovery capabilities inferred from an id are not a declaration, so an
+    undeclared or non-chat row never joins chat supply by staying silent.
+    Shared admission then decides whether the identity is a ready Model or a
+    non-callable draft, and the template supplies no facts for it.
+    """
+    from lib.model_info.catalog_supply import declares_chat_supply
+
+    rows = [row for row in probed_models or () if isinstance(row, dict)]
+    probed = {str(row.get('model_id') or '').strip() for row in rows} - {''}
+    recipes: list[dict] = []
+    authored: set[str] = set()
+    for recipe in template.get('offering_recipes') or []:
+        model_id = str(recipe.get('model_id') or '').strip()
+        if not model_id:
+            continue
+        wires = [str(wire).strip()
+                 for wire in (recipe.get('request_ids') or [model_id])
+                 if str(wire).strip()]
+        authored.add(model_id)
+        authored.update(wires)
+        listed = [wire for wire in wires if wire in probed]
+        if not listed:
+            continue
+        kept = copy.deepcopy(recipe)
+        if kept.get('request_ids'):
+            kept['request_ids'] = listed
+        faces = kept.get('request_faces')
+        if isinstance(faces, dict):
+            kept['request_faces'] = {
+                wire: face for wire, face in faces.items() if wire in listed}
+            if not kept['request_faces']:
+                kept.pop('request_faces')
+        recipes.append(kept)
+    recipes.extend(
+        {'model_id': str(row['model_id']).strip()}
+        for row in rows
+        if str(row.get('model_id') or '').strip() not in authored
+        and declares_chat_supply(row))
+    return recipes
 
 
 def _apply_contract_inference(recipes: list[dict], contract: Any) -> None:
@@ -314,9 +364,15 @@ def compile_provider_template_bundle(
     *,
     selected_model_ids: list[str] | None = None,
     official_directory: list[dict] | None = None,
+    probed_models: Iterable[dict] | None = None,
     _templates: list[dict] | None = None,
 ) -> dict:
-    """Compile one onboarding recipe into a secret-free v2 access bundle."""
+    """Compile one onboarding recipe into a secret-free v2 access bundle.
+
+    ``probed_models`` restricts a subscription roster to the rows one
+    authenticated ``/models`` listing returned (``probe_supply_recipes``);
+    omitted, the authored roster is the cold-start fallback.
+    """
     key = str(template_key or '').strip()
     templates = _templates if _templates is not None else load_provider_templates()
     from lib.model_routing.model_defaults import official_model_directory
@@ -331,7 +387,9 @@ def compile_provider_template_bundle(
         raise ProviderTemplateRecipeError(
             f'unknown provider template {key!r}')
 
-    recipes = copy.deepcopy(template['offering_recipes'])
+    recipes = (copy.deepcopy(probe_supply_recipes(template, probed_models))
+               if probed_models is not None
+               else copy.deepcopy(template['offering_recipes']))
     from lib.model_catalog._creator_identity import creator_family, strip_routing_decoration
     from lib.model_routing.model_defaults import index_spelling_identities, unique_spelling_row
     spelling = index_spelling_identities(directory_by_ref.values())
@@ -421,6 +479,18 @@ def compile_provider_template_bundle(
         raise ProviderTemplateRecipeError('; '.join(
             issue.message for issue in plan.blocking_issues))
     document = plan.document
+    if template.get('category') == 'subscription':
+        # A plan with no per-token price admits no price tier, including tiers
+        # inherited from an official Model's capabilities through the
+        # directory join; otherwise a plan model would join the 'cheap'
+        # background pools its terms exclude.
+        for offering in document['offerings']:
+            capabilities = [cap for cap in offering.get('capabilities') or []
+                            if cap not in MANAGED_TIER_TAGS]
+            if capabilities:
+                offering['capabilities'] = capabilities
+            else:
+                offering.pop('capabilities', None)
 
     # Legacy imports can preserve a previously used route; a fresh template
     # cannot. Identity recognition is not evidence of account entitlement or
@@ -472,5 +542,6 @@ __all__ = [
     'load_provider_templates',
     'normalize_provider_template',
     'offering_recipes',
+    'probe_supply_recipes',
     'provider_from_template',
 ]

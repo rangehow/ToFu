@@ -10,7 +10,7 @@
  * - waits: GET /api/v4/desktop/device-waits (contracts/device_waits_v1.schema.json);
  * - Home facts: GET /api/health.
  * A source the Home does not serve or that failed is carried as such; nothing is guessed in its place.
- * Entry points: projectFleet, tierChipState, summarizeFleet. Dependencies: none.
+ * Entry points: projectFleet, tierChipState, capabilityAvailability, summarizeFleet. Dependencies: none.
  */
 
 export const TIERS = ['read', 'write', 'exec', 'gui', 'egress', 'codex_login'] as const;
@@ -121,6 +121,40 @@ export type DeviceState = 'online' | 'offline' | 'never' | 'pending' | 'conflict
 
 /** How a capability chip reads: effective on, allowed here but off on the device, or off on this Home. */
 export type ChipState = 'on' | 'device-off' | 'home-off' | 'unknown-home';
+
+/** Why a capability is unavailable: this Tofu's limit, the device's own switch, or no support at all. */
+export type CapabilityReason = 'home' | 'device' | 'unsupported';
+export interface CapabilityAvailability {
+  on: Tier[];
+  off: Array<{ tier: Tier; reason: CapabilityReason }>;
+}
+
+/** One device's usable and unusable capabilities, with the side that blocked each one. */
+export function capabilityAvailability(row: DeviceRow): CapabilityAvailability {
+  const on: Tier[] = [];
+  const off: CapabilityAvailability['off'] = [];
+  for (const tier of TIERS) {
+    const state = tierChipState(row, tier);
+    if (state === 'on' || state === 'unknown-home') {
+      on.push(tier);
+      continue;
+    }
+    // Reading shared folders is the paired-device floor; only an offline device loses it.
+    if (tier === 'read' && state !== null && row.state === 'online') {
+      on.push(tier);
+      continue;
+    }
+    if (state === 'home-off') off.push({ tier, reason: 'home' });
+    else if (state === 'device-off') off.push({ tier, reason: row.declared[tier] === undefined ? 'unsupported' : 'device' });
+    else off.push({ tier, reason: 'unsupported' });
+  }
+  return { on, off };
+}
+
+/** Names minted by the installer carry no owner meaning; the page shows the device's role instead. */
+export function isGeneratedName(name: string): boolean {
+  return /^(?:browser-ext-preseed|tofu-desktop|tofu-node|desktop-node)[-_]/i.test(name);
+}
 
 export interface DeviceRow {
   key: string;

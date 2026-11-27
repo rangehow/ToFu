@@ -496,7 +496,8 @@ fn process(
         }
         operation
             if MIGRATION_SESSION_SWARM_SESSION_OPERATIONS.contains(&operation)
-                || MIGRATION_SESSION_SWARM_AGENT_OPERATIONS.contains(&operation) =>
+                || MIGRATION_SESSION_SWARM_AGENT_OPERATIONS.contains(&operation)
+                || MIGRATION_SESSION_SWARM_RUN_LIFECYCLE_OPERATIONS.contains(&operation) =>
         {
             if operation.ends_with(".restore") && request.command_id.is_none() {
                 return Err(invalid("swarm restore requires a command identity"));

@@ -1,0 +1,1122 @@
+candidate=a28afe127bfae8582b83ea88fa9c50225495ffeb
+probe=candidate_pytest_bootstrap.py
+guard_sha256=71190d5a3d28254d4293acff9ade7bcdcac4f28f0e02f842ec6530e024dfa5bf
+isolation=env-i+scratch+pre-import-Python-guard; OS namespace not used
+network=no real traffic; guard canary only emulates loopback connect, DNS and external-file attempts
+python=/mnt/rangehow/miniconda3/bin/python3.12
+GUARD_CANARIES=PASS; LIB_FILE=/tmp/tofu-1000-tmp/b029ddb2884d/channel-a28-retry.S0FMV7fZ/isolated/candidate/lib/__init__.py
+SYNTHETIC_CONFIG=['features.json', 'server_config.json']
+PYTHON=3.12.2 | packaged by conda-forge | (main, Feb 16 2024, 20:50:58) [GCC 12.3.0]
+PYTEST_ARGS=['-q', '-s', '-rs', '--tb=short', '-p', 'no:cacheprovider', '-o', 'addopts=', '--confcutdir=tests/channels', '--basetemp=/tmp/tofu-1000-tmp/b029ddb2884d/channel-a28-retry.S0FMV7fZ/isolated/tmp/pytest', '-o', 'log_file=/tmp/tofu-1000-tmp/b029ddb2884d/channel-a28-retry.S0FMV7fZ/isolated/tmp/pytest.log', 'tests/channels/test_bot_lifecycle_faults.py', 'tests/channels/test_outbox.py', 'tests/channels/test_bot_channels.py::test_supervisor_starts_ticks_restarts_and_stops_sessions', 'tests/channels/test_bot_channels.py::test_sessions_asked_to_stop_as_the_drain_begins_are_joined_by_the_stop', 'tests/channels/test_bot_channels.py::test_a_session_that_outlives_its_join_stays_registered_until_it_is_joined', 'tests/channels/test_bot_channels.py::test_a_replacement_never_starts_beside_an_unjoined_session', 'tests/channels/test_bot_channels.py::test_a_session_a_tick_registers_after_the_drain_began_is_asked_to_stop_too', 'tests/channels/test_bot_channels.py::test_outbox_items_go_out_through_the_transport_with_the_reply_context']
+FFFFF.FFFFFFFFFFFFFFFFFFFFFFFFF..........EEEEEEEEEEEEEEEEEEEEEEEEEEEE..FFFFFE
+==================================== ERRORS ====================================
+___________ ERROR at setup of test_policy_is_decided_once_at_enqueue ___________
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_____ ERROR at setup of test_disclosure_label_only_in_third_party_threads ______
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+__ ERROR at setup of test_idempotency_key_replays_or_refuses_changed_content ___
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_executor_sends_per_thread_in_order_and_records_echo_ids _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_drafts_and_failures_do_not_block_but_unknown_blocks_only_its_thread _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+____ ERROR at setup of test_unknown_result_found_in_history_is_never_resent ____
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_unknown_result_missing_from_history_is_resent_with_the_same_marker _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_a_deferred_send_holds_its_thread_until_the_platforms_time_then_goes_once _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_a_deferral_without_a_time_is_tried_again_at_the_next_pass _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+___ ERROR at setup of test_definite_provider_refusal_fails_without_blocking ____
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_______ ERROR at setup of test_draft_approval_queues_and_discard_removes _______
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_________ ERROR at setup of test_echo_of_an_in_flight_item_confirms_it _________
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_router_text_is_translated_in_queue_order_and_saved_before_send _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_____ ERROR at setup of test_router_translation_failure_sends_the_original _____
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_translated_unknown_send_retries_the_same_durable_text _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_router_text_in_a_labelled_thread_keeps_exactly_one_label[translated-None] _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_router_text_in_a_labelled_thread_keeps_exactly_one_label[translated-dx:gid:500/7000000000000000001] _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_router_text_in_a_labelled_thread_keeps_exactly_one_label[untranslated-None] _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_router_text_in_a_labelled_thread_keeps_exactly_one_label[untranslated-dx:gid:500/7000000000000000001] _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_router_text_in_a_labelled_thread_keeps_exactly_one_label[labelled-translation-None] _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_router_text_in_a_labelled_thread_keeps_exactly_one_label[labelled-translation-dx:gid:500/7000000000000000001] _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+__________ ERROR at setup of test_manual_channel_send_keeps_its_text ___________
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_____ ERROR at setup of test_reply_to_must_be_an_event_of_the_same_thread ______
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_text_beyond_the_senders_limit_goes_out_as_chunks_each_its_own_intent _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_a_failure_at_chunk_k_never_sends_an_earlier_chunk_again[unknown-then-sent-again] _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_a_failure_at_chunk_k_never_sends_an_earlier_chunk_again[unknown-then-found-by-marker] _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_a_failure_at_chunk_k_never_sends_an_earlier_chunk_again[deferred] _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_a_refused_chunk_fails_the_item_and_the_rest_is_never_sent _
+tests/channels/test_outbox.py:38: in channel
+    enabled(command_chat=COMMAND)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ ERROR at setup of test_outbox_items_go_out_through_the_transport_with_the_reply_context _
+tests/channels/conftest.py:160: in dispatch
+    monkeypatch.setattr('lib.scheduler.conversation_dispatch.dispatch_scheduled_turn', recorder)
+/mnt/rangehow/miniconda3/lib/python3.12/importlib/__init__.py:90: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/scheduler/conversation_dispatch.py:10: in <module>
+    from lib.conversation_sync.command_service import AttemptStartFailure
+lib/conversation_sync/command_service.py:46: in <module>
+    from lib.turn_lifecycle import (
+lib/turn_lifecycle.py:165: in <module>
+    _ATTEMPT_DISPATCH_OWNER_ID = uuid.uuid4().hex
+                                 ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+../guard/sitecustomize.py:78: in _audit
+    _check(path, write=bool(writes))
+../guard/sitecustomize.py:44: in _check
+    raise PermissionError('audit guard refused path outside allowlist')
+E   PermissionError: audit guard refused path outside allowlist
+=================================== FAILURES ===================================
+_ test_blocked_end_report_withdraws_bridge_and_fences_replacement[ending0-needs_login] _
+tests/channels/test_bot_lifecycle_faults.py:75: in test_blocked_end_report_withdraws_bridge_and_fences_replacement
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+../guard/sitecustomize.py:78: in _audit
+    _check(path, write=bool(writes))
+../guard/sitecustomize.py:44: in _check
+    raise PermissionError('audit guard refused path outside allowlist')
+E   PermissionError: audit guard refused path outside allowlist
+_ test_blocked_end_report_withdraws_bridge_and_fences_replacement[ending1-kicked] _
+tests/channels/test_bot_lifecycle_faults.py:75: in test_blocked_end_report_withdraws_bridge_and_fences_replacement
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ test_blocked_end_report_withdraws_bridge_and_fences_replacement[ending2-error] _
+tests/channels/test_bot_lifecycle_faults.py:75: in test_blocked_end_report_withdraws_bridge_and_fences_replacement
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+____ test_retirement_between_pending_and_alive_checks_keeps_terminal_report ____
+tests/channels/test_bot_lifecycle_faults.py:124: in test_retirement_between_pending_and_alive_checks_keeps_terminal_report
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+________ test_failed_terminal_report_is_recovered_before_a_replacement _________
+tests/channels/test_bot_lifecycle_faults.py:178: in test_failed_terminal_report_is_recovered_before_a_replacement
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_______ test_disable_before_start_status_does_not_start_a_stale_session ________
+tests/channels/test_bot_lifecycle_faults.py:227: in test_disable_before_start_status_does_not_start_a_stale_session
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+______________ test_supervisor_rereads_terminal_status_after_join ______________
+tests/channels/test_bot_lifecycle_faults.py:259: in test_supervisor_rereads_terminal_status_after_join
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+___ test_disable_during_blocked_report_stops_without_starting_a_replacement ____
+tests/channels/test_bot_lifecycle_faults.py:285: in test_disable_during_blocked_report_stops_without_starting_a_replacement
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+___ test_explicit_binding_change_waits_for_old_blocked_report_then_recovers ____
+tests/channels/test_bot_lifecycle_faults.py:322: in test_explicit_binding_change_waits_for_old_blocked_report_then_recovers
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_____________ test_blocked_report_does_not_block_a_different_owner _____________
+tests/channels/test_bot_lifecycle_faults.py:365: in test_blocked_report_does_not_block_a_different_owner
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ test_partial_start_keeps_ownership_until_every_started_thread_joins[False-run] _
+tests/channels/test_bot_lifecycle_faults.py:407: in test_partial_start_keeps_ownership_until_every_started_thread_joins
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ test_partial_start_keeps_ownership_until_every_started_thread_joins[False-outbox] _
+tests/channels/test_bot_lifecycle_faults.py:407: in test_partial_start_keeps_ownership_until_every_started_thread_joins
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ test_partial_start_keeps_ownership_until_every_started_thread_joins[True-run] _
+tests/channels/test_bot_lifecycle_faults.py:407: in test_partial_start_keeps_ownership_until_every_started_thread_joins
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ test_partial_start_keeps_ownership_until_every_started_thread_joins[True-outbox] _
+tests/channels/test_bot_lifecycle_faults.py:407: in test_partial_start_keeps_ownership_until_every_started_thread_joins
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_______ test_drain_sees_the_session_while_its_second_thread_is_starting ________
+tests/channels/test_bot_lifecycle_faults.py:449: in test_drain_sees_the_session_while_its_second_thread_is_starting
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+________ test_interrupted_partial_start_keeps_session_owned_until_join _________
+tests/channels/test_bot_lifecycle_faults.py:489: in test_interrupted_partial_start_keeps_session_owned_until_join
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ test_interrupted_start_retains_a_thread_launched_before_its_identity_is_visible[KeyboardInterrupt] _
+tests/channels/test_bot_lifecycle_faults.py:533: in test_interrupted_start_retains_a_thread_launched_before_its_identity_is_visible
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_ test_interrupted_start_retains_a_thread_launched_before_its_identity_is_visible[RuntimeError] _
+tests/channels/test_bot_lifecycle_faults.py:533: in test_interrupted_start_retains_a_thread_launched_before_its_identity_is_visible
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+____________ test_start_failure_cannot_overwrite_a_terminal_outcome ____________
+tests/channels/test_bot_lifecycle_faults.py:594: in test_start_failure_cannot_overwrite_a_terminal_outcome
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+__________ test_concurrent_stop_cannot_join_a_closer_not_started_yet ___________
+tests/channels/test_bot_lifecycle_faults.py:635: in test_concurrent_stop_cannot_join_a_closer_not_started_yet
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_________ test_failed_closer_start_keeps_obligation_until_a_later_stop _________
+tests/channels/test_bot_lifecycle_faults.py:671: in test_failed_closer_start_keeps_obligation_until_a_later_stop
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_____ test_closer_start_raising_after_spawn_does_not_start_a_second_close ______
+tests/channels/test_bot_lifecycle_faults.py:700: in test_closer_start_raising_after_spawn_does_not_start_a_second_close
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+______ test_interrupted_closer_before_identity_does_not_schedule_another _______
+tests/channels/test_bot_lifecycle_faults.py:731: in test_interrupted_closer_before_identity_does_not_schedule_another
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+___________ test_stop_cannot_complete_while_a_run_thread_is_starting ___________
+tests/channels/test_bot_lifecycle_faults.py:777: in test_stop_cannot_complete_while_a_run_thread_is_starting
+    _enable(store)
+tests/channels/test_bot_lifecycle_faults.py:35: in _enable
+    store.update_account('wechat', lambda account: {**account, 'enabled': True})
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+__ test_bridge_refusal_preserves_prior_idempotent_outcome[not_hosted-queued] ___
+tests/channels/test_bot_lifecycle_faults.py:816: in test_bridge_refusal_preserves_prior_idempotent_outcome
+    enabled(command_chat=thread)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+___ test_bridge_refusal_preserves_prior_idempotent_outcome[not_hosted-sent] ____
+tests/channels/test_bot_lifecycle_faults.py:816: in test_bridge_refusal_preserves_prior_idempotent_outcome
+    enabled(command_chat=thread)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+__ test_bridge_refusal_preserves_prior_idempotent_outcome[not_hosted-unknown] __
+tests/channels/test_bot_lifecycle_faults.py:816: in test_bridge_refusal_preserves_prior_idempotent_outcome
+    enabled(command_chat=thread)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+____ test_bridge_refusal_preserves_prior_idempotent_outcome[unknown-queued] ____
+tests/channels/test_bot_lifecycle_faults.py:816: in test_bridge_refusal_preserves_prior_idempotent_outcome
+    enabled(command_chat=thread)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+_____ test_bridge_refusal_preserves_prior_idempotent_outcome[unknown-sent] _____
+tests/channels/test_bot_lifecycle_faults.py:816: in test_bridge_refusal_preserves_prior_idempotent_outcome
+    enabled(command_chat=thread)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+___ test_bridge_refusal_preserves_prior_idempotent_outcome[unknown-unknown] ____
+tests/channels/test_bot_lifecycle_faults.py:816: in test_bridge_refusal_preserves_prior_idempotent_outcome
+    enabled(command_chat=thread)
+tests/channels/conftest.py:202: in configure
+    store.update_account('dx', lambda account: {
+lib/channels/store.py:172: in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+lib/channels/store.py:114: in _update
+    self._put(key, value, version)
+lib/channels/store.py:72: in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/uuid.py:725: in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+___________ test_supervisor_starts_ticks_restarts_and_stops_sessions ___________
+tests/channels/test_bot_channels.py:314: in test_supervisor_starts_ticks_restarts_and_stops_sessions
+    vault.set_entry(f'channel.u{OWNER}.wecom.secret', 's')
+lib/credentials_vault.py:233: in set_entry
+    ciphertext = _encrypt(v)
+                 ^^^^^^^^^^^
+lib/credentials_vault.py:183: in _encrypt
+    return _load_fernet().encrypt(value.encode('utf-8')).decode('ascii')
+           ^^^^^^^^^^^^^^
+lib/credentials_vault.py:166: in _load_fernet
+    key = Fernet.generate_key()
+          ^^^^^^^^^^^^^^^^^^^^^
+/mnt/rangehow/github-recovery-2026-11/ToFu/.venv/lib/python3.12/site-packages/cryptography/fernet.py:55: in generate_key
+    return base64.urlsafe_b64encode(os.urandom(32))
+                                    ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+____ test_sessions_asked_to_stop_as_the_drain_begins_are_joined_by_the_stop ____
+tests/channels/test_bot_channels.py:457: in test_sessions_asked_to_stop_as_the_drain_begins_are_joined_by_the_stop
+    _enable(store, vault)
+tests/channels/test_bot_channels.py:408: in _enable
+    vault.set_entry(entry, 's')
+lib/credentials_vault.py:233: in set_entry
+    ciphertext = _encrypt(v)
+                 ^^^^^^^^^^^
+lib/credentials_vault.py:183: in _encrypt
+    return _load_fernet().encrypt(value.encode('utf-8')).decode('ascii')
+           ^^^^^^^^^^^^^^
+lib/credentials_vault.py:166: in _load_fernet
+    key = Fernet.generate_key()
+          ^^^^^^^^^^^^^^^^^^^^^
+/mnt/rangehow/github-recovery-2026-11/ToFu/.venv/lib/python3.12/site-packages/cryptography/fernet.py:55: in generate_key
+    return base64.urlsafe_b64encode(os.urandom(32))
+                                    ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+__ test_a_session_that_outlives_its_join_stays_registered_until_it_is_joined ___
+tests/channels/test_bot_channels.py:479: in test_a_session_that_outlives_its_join_stays_registered_until_it_is_joined
+    _enable(store, vault)
+tests/channels/test_bot_channels.py:408: in _enable
+    vault.set_entry(entry, 's')
+lib/credentials_vault.py:233: in set_entry
+    ciphertext = _encrypt(v)
+                 ^^^^^^^^^^^
+lib/credentials_vault.py:183: in _encrypt
+    return _load_fernet().encrypt(value.encode('utf-8')).decode('ascii')
+           ^^^^^^^^^^^^^^
+lib/credentials_vault.py:166: in _load_fernet
+    key = Fernet.generate_key()
+          ^^^^^^^^^^^^^^^^^^^^^
+/mnt/rangehow/github-recovery-2026-11/ToFu/.venv/lib/python3.12/site-packages/cryptography/fernet.py:55: in generate_key
+    return base64.urlsafe_b64encode(os.urandom(32))
+                                    ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+__________ test_a_replacement_never_starts_beside_an_unjoined_session __________
+tests/channels/test_bot_channels.py:503: in test_a_replacement_never_starts_beside_an_unjoined_session
+    _enable(store, vault)
+tests/channels/test_bot_channels.py:408: in _enable
+    vault.set_entry(entry, 's')
+lib/credentials_vault.py:233: in set_entry
+    ciphertext = _encrypt(v)
+                 ^^^^^^^^^^^
+lib/credentials_vault.py:183: in _encrypt
+    return _load_fernet().encrypt(value.encode('utf-8')).decode('ascii')
+           ^^^^^^^^^^^^^^
+lib/credentials_vault.py:166: in _load_fernet
+    key = Fernet.generate_key()
+          ^^^^^^^^^^^^^^^^^^^^^
+/mnt/rangehow/github-recovery-2026-11/ToFu/.venv/lib/python3.12/site-packages/cryptography/fernet.py:55: in generate_key
+    return base64.urlsafe_b64encode(os.urandom(32))
+                                    ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+__ test_a_session_a_tick_registers_after_the_drain_began_is_asked_to_stop_too __
+tests/channels/test_bot_channels.py:531: in test_a_session_a_tick_registers_after_the_drain_began_is_asked_to_stop_too
+    _enable(store, vault)
+tests/channels/test_bot_channels.py:408: in _enable
+    vault.set_entry(entry, 's')
+lib/credentials_vault.py:233: in set_entry
+    ciphertext = _encrypt(v)
+                 ^^^^^^^^^^^
+lib/credentials_vault.py:183: in _encrypt
+    return _load_fernet().encrypt(value.encode('utf-8')).decode('ascii')
+           ^^^^^^^^^^^^^^
+lib/credentials_vault.py:166: in _load_fernet
+    key = Fernet.generate_key()
+          ^^^^^^^^^^^^^^^^^^^^^
+/mnt/rangehow/github-recovery-2026-11/ToFu/.venv/lib/python3.12/site-packages/cryptography/fernet.py:55: in generate_key
+    return base64.urlsafe_b64encode(os.urandom(32))
+                                    ^^^^^^^^^^^^^^
+E   NotImplementedError: /dev/urandom (or equivalent) not found
+=============================== warnings summary ===============================
+../../../../../../mnt/rangehow/github-recovery-2026-11/ToFu/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:1464
+  /mnt/rangehow/github-recovery-2026-11/ToFu/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:1464: PytestConfigWarning: Unknown config option: timeout
+  
+    self._warn_or_fail_if_strict(f"Unknown config option: {key}\n")
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+35 failed, 13 passed, 1 warning, 29 errors in 3.98s
+PYTEST_EXIT=1
+python_exit=1

@@ -510,10 +510,9 @@ def test_tofudb_ir_contract_is_generated_bounded_and_default_deny():
     )
     operations = document["executableOperations"]
     names = [operation["name"] for operation in operations]
-    # SQL exact-run Swarm lifecycle is intentionally refused by native admission.
-    sql_only = {"swarm.session.delete_exact", "swarm.session.lifecycle.get"}
-    assert sql_only <= build_registry().keys()
-    assert names == sorted(build_registry().keys() - sql_only)
+    # Exact-run Swarm lifecycle is executable natively; the native executable
+    # inventory matches the full application catalog.
+    assert names == sorted(build_registry().keys())
     catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
     catalog_by_name = {
         operation["name"]: operation for operation in catalog["operations"]

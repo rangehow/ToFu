@@ -1,28 +1,46 @@
-        <div class="settings-tab-panel" id="settingsTab_oauth">
+<div class="settings-tab-panel" id="settingsTab_oauth">
           <p id="oauthStatusFeedback" class="oauth-provider-desc" role="status"></p>
           <div id="oauthSubscriptionOverview">
             <header class="oauth-subscription-intro">
               <h2 data-i18n="settings.oauthTitle">订阅登录</h2>
-              <p data-i18n="settings.oauthPageDesc">选择一个订阅，查看连接状态、用量和账号。</p>
+              <p data-i18n="settings.oauthPageDesc">连接一个订阅，管理它的账号、额度与用量。</p>
+              <p id="oauthDirectorySummary" class="oauth-directory-summary" role="status"></p>
             </header>
-            <section class="oauth-subscription-group" aria-labelledby="oauthSignInHeading">
-              <h3 id="oauthSignInHeading" data-i18n="settings.oauthSignInGroup">账号连接</h3>
-              <div id="oauthSignInTiles" class="oauth-subscription-grid"></div>
+            <section id="oauthSubscriptionValue" class="oauth-value" hidden>
+              <header class="oauth-value-head">
+                <h3 class="oauth-value-title" data-i18n="settings.subscriptionValueTitle">性价比排名</h3>
+                <details class="oauth-value-method">
+                  <summary class="ui-disclosure" data-i18n="settings.subscriptionValueMethod">计算口径</summary>
+                  <p data-i18n="settings.subscriptionValueDefinition">单位成本 = 已连接账号的总月费 ÷ 近 30 天本地用量。单位成本越低，按实际用量计算越划算。</p>
+                  <p id="oauthSubscriptionValueRate"></p>
+                </details>
+              </header>
+              <ol id="oauthSubscriptionValueRanked" class="oauth-value-list" role="list"></ol>
+              <div id="oauthSubscriptionValueZero" class="oauth-value-group" hidden>
+                <h4 class="oauth-value-group-title" data-i18n="settings.subscriptionValueZeroTitle">已定价，但本期未使用</h4>
+                <ul id="oauthSubscriptionValueZeroList" class="oauth-value-list" role="list"></ul>
+              </div>
+              <div id="oauthSubscriptionValueUnranked" class="oauth-value-group" hidden>
+                <h4 class="oauth-value-group-title" data-i18n="settings.subscriptionValueUnrankedTitle">未参与排名（缺少可核对的价格）</h4>
+                <ul id="oauthSubscriptionValueUnrankedList" class="oauth-value-list" role="list"></ul>
+              </div>
+              <div id="oauthSubscriptionUsageStatus" class="oauth-value-status" role="status" hidden></div>
+              <div id="oauthSubscriptionValueStatus" class="oauth-value-status" role="status" hidden></div>
             </section>
-            <section class="oauth-subscription-group" aria-labelledby="oauthPlanHeading">
-              <h3 id="oauthPlanHeading" data-i18n="settings.subscriptionPlansTitle">编程套餐（套餐 API Key）</h3>
-              <p data-i18n="settings.subscriptionPlansDesc">粘贴套餐专属 API Key 即可接入。多数套餐条款只允许在编程工具中交互使用，请勿把这些模型设为后台任务的默认模型。</p>
-              <p id="oauthPlanFeedback" class="oauth-provider-desc" role="status"></p>
-              <div id="oauthPlanTiles" class="oauth-subscription-grid"></div>
-            </section>
+            <div class="oauth-subscription-grid oauth-subscription-directory">
+              <div id="oauthSignInTiles" class="oauth-subscription-cell-group"></div>
+              <div id="oauthPlanTiles" class="oauth-subscription-cell-group"></div>
+            </div>
+            <p id="oauthPlanFeedback" class="oauth-provider-desc" role="status"></p>
           </div>
           <div id="oauthSubscriptionDetail" hidden>
             <div id="oauthSubscriptionBack" class="oauth-subscription-back"></div>
-            <section id="oauthDetailClaude" data-subscription-brand="claude" hidden>
+            <section id="oauthDetailClaude" data-subscription-brand="claude" data-subscription-method="oauth" hidden>
               <div class="oauth-provider-card" id="oauthClaudeCard">
                 <div class="oauth-provider-header">
-                  <img src="static/icons/claude.svg" width="20" height="20" style="vertical-align:-3px" alt="Claude">
+                  <span class="oauth-provider-icon" aria-hidden="true" data-subscription-detail-icon></span>
                   <h3 class="oauth-provider-name" tabindex="-1" data-i18n="settings.oauthProviderClaude">Claude</h3>
+                  <span class="oauth-account-method" data-i18n="settings.subscriptionAccountMethodOauth">账号登录</span>
                   <span class="oauth-status-badge" id="oauthClaudeStatus" data-i18n="settings.notLoggedIn">未连接</span>
                   <div class="oauth-provider-actions">
                     <button class="btn-small btn-primary" id="oauthClaudeLoginBtn" data-tofu-action="_oauthLogin('claude')" data-i18n="settings.loginClaude">连接 Claude</button>
@@ -38,28 +56,29 @@
                 </div>
                 <div class="oauth-manual-fallback" id="oauthClaudeManual" style="display:none">
                   <p class="oauth-manual-hint" data-i18n="settings.oauthManualAction">需要你继续操作：打开下面的官方授权页。</p>
-                  <div style="display:flex;gap:8px;margin-bottom:8px">
-                    <input type="text" class="oauth-manual-input" id="oauthClaudeAuthUrl" readonly style="color:#888;font-size:12px">
-                    <button class="btn-small" data-tofu-action="_oauthCopyAuthLink(this,'claude')" style="white-space:nowrap" data-i18n="settings.oauthCopyLink">复制链接</button>
+                  <div class="oauth-inline-row">
+                    <input type="text" class="oauth-manual-input" id="oauthClaudeAuthUrl" readonly>
+                    <button class="btn-small" data-tofu-action="_oauthCopyAuthLink(this,'claude')" data-i18n="settings.oauthCopyLink">复制链接</button>
                   </div>
                   <p class="oauth-manual-hint" id="oauthClaudeCodeHint" data-i18n-html="settings.oauthClaudeCodeHint">官方页面显示授权码后，将它粘贴到下方：</p>
-                  <div style="display:flex;gap:8px" id="oauthClaudePasteRow">
+                  <div class="oauth-inline-row" id="oauthClaudePasteRow">
                     <input type="text" class="oauth-manual-input" id="oauthClaudeManualUrl" placeholder="粘贴授权结果" data-i18n-placeholder="settings.oauthClaudePh">
                     <button class="btn-small btn-primary" data-tofu-action="_oauthManualSubmit('claude')" data-i18n="settings.oauthSubmit">继续</button>
                   </div>
                   <p class="oauth-manual-hint" id="oauthClaudeLoopbackNote" style="display:none" data-i18n="settings.oauthLoopbackNote">授权结果会自动返回 Tofu，无需复制粘贴。</p>
-                  <div id="oauthClaudeConsoleFallbackRow" style="display:none;margin-top:8px">
+                  <div id="oauthClaudeConsoleFallbackRow" class="oauth-inline-row" style="display:none">
                     <button type="button" class="btn-small" id="oauthClaudeConsoleFallbackBtn" data-i18n="settings.oauthUseConsole">授权页提示失败？换一种官方授权方式</button>
                   </div>
                 </div>
               </div>
             </section>
 
-            <section id="oauthDetailCodex" data-subscription-brand="openai" hidden>
+            <section id="oauthDetailCodex" data-subscription-brand="openai" data-subscription-method="oauth" hidden>
               <div class="oauth-provider-card" id="oauthCodexCard">
                 <div class="oauth-provider-header">
-                  <img src="static/icons/openai.svg" width="20" height="20" style="vertical-align:-3px" alt="OpenAI">
+                  <span class="oauth-provider-icon" aria-hidden="true" data-subscription-detail-icon></span>
                   <h3 class="oauth-provider-name" tabindex="-1" data-i18n="settings.oauthProviderCodex">Codex subscription</h3>
+                  <span class="oauth-account-method" data-i18n="settings.subscriptionAccountMethodOauth">账号登录</span>
                   <span class="oauth-status-badge" id="oauthCodexStatus" data-i18n="settings.notLoggedIn">未连接</span>
                   <div class="oauth-provider-actions">
                     <button class="btn-small btn-primary" id="oauthCodexLoginBtn" data-tofu-action="_oauthLogin('codex')" data-i18n="settings.loginChatGPT">连接 ChatGPT</button>
@@ -78,37 +97,38 @@
                 <div class="oauth-reset-offer" id="oauthCodexResetOffer" aria-live="polite" style="display:none"></div>
                 <div class="oauth-manual-fallback" id="oauthCodexDevice" style="display:none">
                   <p class="oauth-manual-hint" data-i18n="settings.oauthDeviceHint">远程服务器推荐：在任意设备（含手机）的浏览器打开授权页，输入下面的码完成连接，15 分钟内有效：</p>
-                  <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
-                    <code id="oauthCodexDeviceCode" style="font-size:20px;letter-spacing:2px;font-weight:600;padding:6px 14px;border-radius:6px;background:var(--code-bg,#1a1a2e);border:1px solid var(--border-color,#333)"></code>
+                  <div class="oauth-inline-row oauth-device-code-row">
+                    <code id="oauthCodexDeviceCode" class="oauth-device-code"></code>
                     <button class="btn-small" data-tofu-action="_oauthCopyDeviceCode(this)" data-i18n="settings.oauthCopyCode">复制</button>
                   </div>
-                  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                    <a href="https://auth.openai.com/codex/device" id="oauthCodexDeviceLink" target="_blank" rel="noopener" class="btn-small btn-primary" style="text-decoration:none" data-i18n="settings.oauthDeviceOpenPage">打开授权页</a>
+                  <div class="oauth-inline-row">
+                    <a href="https://auth.openai.com/codex/device" id="oauthCodexDeviceLink" target="_blank" rel="noopener" class="btn-small btn-primary oauth-link-button" data-i18n="settings.oauthDeviceOpenPage">打开授权页</a>
                     <span class="oauth-manual-hint" data-i18n="settings.oauthDeviceWaiting">等待授权中，完成后会自动连接…</span>
                   </div>
                 </div>
                 <div class="oauth-manual-fallback" id="oauthCodexManual" style="display:none">
                   <p class="oauth-manual-hint" data-i18n="settings.oauthManualAction">需要你继续操作：打开下面的官方授权页。</p>
-                  <div style="display:flex;gap:8px;margin-bottom:8px">
-                    <input type="text" class="oauth-manual-input" id="oauthCodexAuthUrl" readonly style="color:#888;font-size:12px">
-                    <button class="btn-small" data-tofu-action="_oauthCopyAuthLink(this,'codex')" style="white-space:nowrap" data-i18n="settings.oauthCopyLink">复制链接</button>
+                  <div class="oauth-inline-row">
+                    <input type="text" class="oauth-manual-input" id="oauthCodexAuthUrl" readonly>
+                    <button class="btn-small" data-tofu-action="_oauthCopyAuthLink(this,'codex')" data-i18n="settings.oauthCopyLink">复制链接</button>
                   </div>
                   <p class="oauth-manual-hint" data-i18n="settings.oauthCodexCbHint">完成授权后，若浏览器停在 localhost:1455，请复制地址栏中的完整网址并粘贴到下方：</p>
-                  <div style="display:flex;gap:8px">
+                  <div class="oauth-inline-row">
                     <input type="text" class="oauth-manual-input" id="oauthCodexManualUrl" placeholder="粘贴完整的 localhost:1455 回调网址" data-i18n-placeholder="settings.oauthCodexPh">
                     <button class="btn-small btn-primary" data-tofu-action="_oauthManualSubmit('codex')" data-i18n="settings.oauthSubmit">继续</button>
                   </div>
                 </div>
               </div>
 
-              <section class="oauth-provider-card" id="oauthCodexAccounts"></section>
+              <section class="oauth-provider-card oauth-account-panel" id="oauthCodexAccounts"></section>
             </section>
 
-            <section id="oauthDetailCatpaw" data-subscription-brand="catpaw" hidden>
+            <section id="oauthDetailCatpaw" data-subscription-brand="catpaw" data-subscription-method="local" hidden>
               <div class="oauth-provider-card" id="oauthCatpawCard">
                 <div class="oauth-provider-header">
-                  <span data-subscription-detail-icon aria-hidden="true"></span>
+                  <span class="oauth-provider-icon" aria-hidden="true" data-subscription-detail-icon></span>
                   <h3 class="oauth-provider-name" tabindex="-1" data-i18n="settings.oauthProviderCatpaw">CatPaw (Credit Hub)</h3>
+                  <span class="oauth-account-method" data-i18n="settings.subscriptionAccountMethodLocal">本机</span>
                   <span class="oauth-status-badge" id="oauthCatpawStatus" data-i18n="settings.oauthCatpawChecking">检测中…</span>
                   <div class="oauth-provider-actions">
                     <button class="btn-small btn-primary" id="oauthCatpawImportBtn" data-tofu-action="_catpawImport()" data-i18n="settings.oauthCatpawImport">从本机一键接入</button>
@@ -120,11 +140,12 @@
               </div>
             </section>
 
-            <section id="oauthDetailKimi" data-subscription-brand="kimi" hidden>
+            <section id="oauthDetailKimi" data-subscription-brand="kimi" data-subscription-method="oauth" hidden>
               <div class="oauth-provider-card" id="oauthKimiCard">
                 <div class="oauth-provider-header">
-                  <span id="oauthKimiIcon" aria-hidden="true"></span>
+                  <span class="oauth-provider-icon" id="oauthKimiIcon" aria-hidden="true" data-subscription-detail-icon></span>
                   <h3 class="oauth-provider-name" tabindex="-1" data-i18n="settings.oauthProviderKimi">Kimi Code</h3>
+                  <span class="oauth-account-method" data-i18n="settings.subscriptionAccountMethodOauth">账号登录</span>
                   <span class="oauth-status-badge" id="oauthKimiStatus" data-i18n="settings.notLoggedIn">未连接</span>
                   <div class="oauth-provider-actions">
                     <button class="btn-small btn-primary" id="oauthKimiLoginBtn" data-tofu-action="_kimiDeviceLogin()" data-i18n="settings.oauthDeviceLogin">设备码登录</button>
@@ -139,18 +160,18 @@
                 </div>
                 <div class="oauth-manual-fallback" id="oauthKimiDevice" style="display:none">
                   <p class="oauth-manual-hint" data-i18n="settings.oauthKimiDeviceHint">在任意设备（含手机）的浏览器打开 Kimi 授权页，确认下面的设备码后会自动连接：</p>
-                  <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
-                    <code id="oauthKimiDeviceCode" style="font-size:20px;letter-spacing:2px;font-weight:600;padding:6px 14px;border-radius:6px;background:var(--code-bg,#1a1a2e);border:1px solid var(--border-color,#333)"></code>
+                  <div class="oauth-inline-row oauth-device-code-row">
+                    <code id="oauthKimiDeviceCode" class="oauth-device-code"></code>
                     <button class="btn-small" data-tofu-action="_kimiCopyDeviceCode(this)" data-i18n="settings.oauthCopyCode">复制</button>
                   </div>
-                  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                    <a href="https://www.kimi.com/code" id="oauthKimiDeviceLink" target="_blank" rel="noopener" class="btn-small btn-primary" style="text-decoration:none" data-i18n="settings.oauthDeviceOpenPage">打开授权页</a>
+                  <div class="oauth-inline-row">
+                    <a href="https://www.kimi.com/code" id="oauthKimiDeviceLink" target="_blank" rel="noopener" class="btn-small btn-primary oauth-link-button" data-i18n="settings.oauthDeviceOpenPage">打开授权页</a>
                     <span class="oauth-manual-hint" data-i18n="settings.oauthDeviceWaiting">等待授权中，完成后会自动连接…</span>
                   </div>
                 </div>
               </div>
             </section>
-            <section id="oauthDetailAntigravity" data-subscription-brand="generic" hidden></section>
+            <section id="oauthDetailAntigravity" data-subscription-brand="antigravity" data-subscription-method="local_cli" hidden></section>
             <div id="oauthPlanKeyCards"></div>
           </div>
         </div>

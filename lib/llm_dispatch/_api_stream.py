@@ -22,7 +22,12 @@ from lib.llm_dispatch._api_budget import (
     _gateway_outage_budget_secs, _raise_dispatch_exhausted, _saturation_budget_secs,
     _saturation_escalate, _unix_time_ns, _validate_429_attempt_budget,
 )
-from lib.llm_dispatch._api_contention import _admit_or_defer_shared_contention, _admit_or_defer_shared_contention_async, _paced_acall, _paced_call
+from lib.llm_dispatch._api_contention import (
+    _admit_or_defer_shared_contention, _admit_or_defer_shared_contention_async,
+    _current_provider_hold, _find_quota_wait, _note_dispatch_wait, _paced_acall,
+    _paced_call, _provider_hold_scope, _wait_for_quota, _wait_for_quota_async,
+)
+from ._quota_recovery import quota_request
 from ._api_retry_state import DispatchRetryState as _StreamRetryState, _cycling_can_ever_serve, responses_state_bound_pairs
 from lib.llm_dispatch._api_stream_state import _adapt_stream_body_for_slot, _first_output_callbacks, _settle_stream_result, _sleep_and_record_queue_wait
 
@@ -290,12 +295,26 @@ def _handle_empty_slot_pick(state, dispatcher, *, capability, prefer_model,
             # probe them again on the fixed backoff instead of polling.
             if state.credential_outage.retry_cooled():
                 return True
+            _note_dispatch_wait()
             _sleep_and_record_queue_wait(
                 state, state.held_probe_delay_s(),
                 abort_check=abort_check)
             return True
-        _sleep_and_record_queue_wait(
-            state, 0.3, abort_check=abort_check)
+        hold = _current_provider_hold(
+            state, dispatcher, capability,
+            exclude_models=state.exclude,
+            exclude_keys=(state.exclude_keys | state.exclude_keys_durable
+                          | state.credential_outage.keys),
+            exclude_pairs=(state.exclude_pairs | state.exclude_pairs_durable
+                           | _held_routes),
+            prefer_model=prefer_model if strict_model else None)
+        announced = bool(getattr(state, 'provider_wait_announced', False))
+        with _provider_hold_scope(
+                state, hold, announce=not announced) as announced_now:
+            _sleep_and_record_queue_wait(
+                state, 0.3, abort_check=abort_check)
+        if announced_now:
+            state.provider_wait_announced = True
         state.note_cooldown_cycle()
         # Notify the caller the FIRST time we enter the cooldown
         #   wait and then sparsely (every 20 cycles ≈ 6s). Under
@@ -355,6 +374,8 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
                     attempt_timeout=None,
                     first_byte_timeout=None,
                     prefer_fast: bool = False,
+                    probe_quota_reset: bool = False,
+                    provider_wait_scope=None,
                     ) -> ProviderStreamResult:
     """Stream through the provider pool and return ``ProviderStreamResult``.
 
@@ -372,7 +393,9 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
     to ``max_retries`` rotation and keep a silent slot from consuming a
     bounded caller's entire budget. ``prefer_fast`` prefers Artificial
     Analysis fast Models without narrowing eligibility (see
-    ``LLMDispatcher.pick_slot``).
+    ``LLMDispatcher.pick_slot``). ``provider_wait_scope`` is an optional
+    task-owned publisher for a provider-named hold (see
+    ``tasks_pkg.provider_wait``); it changes no wait or retry policy.
     """
     from lib.llm import (
         stream_chat,
@@ -385,12 +408,20 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
     attempt_observer = AttemptObserver(on_provider_attempt)
     max_429_attempts = _validate_429_attempt_budget(max_429_attempts)
     dispatcher = timed_call('route_resolution', get_dispatcher)
+    if probe_quota_reset:
+        try:
+            dispatcher.probe_quota_holds(owner_user_id=owner_user_id)
+        except Exception as exc:
+            logger.debug('%s quota-hold probe failed: %s', log_prefix, exc)
     state = _StreamRetryState(
         exclude_models=exclude_models, avoid_pairs=avoid_pairs,
         dispatcher=dispatcher, owner_user_id=owner_user_id,
         state_bound_pairs=responses_state_bound_pairs(
             dispatcher, body_or_messages, prefer_model=prefer_model,
-            log_prefix=log_prefix))
+            log_prefix=log_prefix),
+        provider_wait_scope=provider_wait_scope)
+    state.quota = quota_request(dispatcher, owner_user_id, max_429_attempts,
+                                defer=defer_on_shared_contention)
     # Fruit 2 (E2): at most ONE forced OAuth token refresh-retry per
     # request (see dispatch_chat).
     failure_policy = DispatchFailurePolicy(
@@ -401,6 +432,29 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
         keep_model_on_app_minute_limit=(keep_model_on_app_minute_limit
                                         and callable(abort_check)
                                         and not defer_on_shared_contention))
+
+    def _wait_tick(cause: str) -> None:
+        """Keep a long pre-transport hold live and visible.
+
+        Provider pacing and family gates can hold a send for the reset the
+        provider itself named. Without this beat both task liveness clocks
+        went stale and the stuck-task reaper force-failed a turn that was
+        legitimately waiting for quota.
+        """
+        if on_waiting is None:
+            return
+        try:
+            on_waiting(status=state.wait_status(
+                cooldown_cause=cause or 'rate_limit'), slot=None)
+        except Exception as exc:
+            logger.debug('%s wait tick callback raised: %s',
+                         log_prefix, exc)
+
+    if abort_check is None:
+        # Direct dispatch callers (research/paper engines, fallback) still
+        # honor the owning task's Stop during a multi-hour provider wait.
+        from lib.tasks_pkg.task_scope import current_task_abort_check
+        abort_check = current_task_abort_check()
 
     # Detect if it's a pre-built body or raw messages
     is_body = isinstance(body_or_messages, dict) and 'messages' in body_or_messages
@@ -447,10 +501,16 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
             exclude_keys=state.eff_exclude_keys(),
             exclude_pairs=state.eff_exclude_pairs(),
             strict_model=strict_model,
+            **({'quota': state.active_quota} if state.active_quota is not None else {}),
             **({'prefer_fast': True} if prefer_fast else {}),
             **({'rotate_models': rotation} if rotation else {}))
         state.record_route_selection(pick_started)
         if slot is None:
+            wait = _find_quota_wait(state, dispatcher, capability,
+                                    prefer_model=prefer_model, strict_model=strict_model)
+            if wait is not None:
+                _wait_for_quota(state, wait, abort_check)
+                continue
             if _handle_empty_slot_pick(
                     state, dispatcher, capability=capability,
                     prefer_model=prefer_model, strict_model=strict_model,
@@ -480,7 +540,7 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
                     effort=effort, thinking_depth=thinking_depth,
                     model_budget_admit=model_budget_admit)
         except BaseException:
-            slot.release()
+            state.release_unentered_slot(slot)
             raise
 
         # Prefix size is needed only by the same-conversation cache-write
@@ -531,11 +591,14 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
                 defer=defer_on_shared_contention,
                 state=state,
                 abort_check=abort_check,
+                wait_tick=_wait_tick,
             )
         except BaseException:
-            slot.release()
+            state.release_unentered_slot(slot)
             raise
 
+        if not state.check_quota_probe(slot, abort_check):
+            continue
         # Only attempt failures enter provider retry and health policy.
         try:
             attempt_started_ns = _unix_time_ns()
@@ -588,21 +651,38 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
         except BaseException as error:
             retry_delay = failure_policy.handle(error, slot, tag=tag)
             if retry_delay > 0:
-                _sleep_and_record_queue_wait(state, retry_delay, abort_check=abort_check)
+                hold = _current_provider_hold(
+                    state, dispatcher, capability,
+                    exclude_models=state.eff_exclude_models(),
+                    exclude_keys=state.eff_exclude_keys(),
+                    exclude_pairs=state.eff_exclude_pairs(),
+                    prefer_model=prefer_model if strict_model else None)
+                announced = bool(getattr(
+                    state, 'provider_wait_announced', False))
+                with _provider_hold_scope(
+                        state, hold, announce=not announced) as announced_now:
+                    _sleep_and_record_queue_wait(
+                        state, retry_delay, abort_check=abort_check)
+                if announced_now:
+                    state.provider_wait_announced = True
             continue
 
         if _provider_reported_network_failure(stream_result, msg, finish):
+            state.settle_quota_probe()
             _rotate_slot_for_provider_network_failure(
                 state, slot, log_prefix, max_retries, on_retry,
                 strict_model, _fire_attempt_restart)
             continue
         latency = (time.time() - t0) * 1000
-        _settle_stream_result(
-            slot, usage, latency=latency, ttft=ttft_value[0],
-            state=state, cache_conv_id=_cache_conv_id, tag=tag,
-            dispatcher=dispatcher, admitted_at=admitted_at,
-            stream_result=stream_result,
-            route_trace=attempt_observer.route_trace, attempt_started_ns=attempt_started_ns)
+        try:
+            _settle_stream_result(
+                slot, usage, latency=latency, ttft=ttft_value[0],
+                state=state, cache_conv_id=_cache_conv_id, tag=tag,
+                dispatcher=dispatcher, admitted_at=admitted_at,
+                stream_result=stream_result,
+                route_trace=attempt_observer.route_trace, attempt_started_ns=attempt_started_ns)
+        finally:
+            state.settle_quota_probe()
         if stream_result.is_verified_complete:
             state.credential_outage.note_success(slot)
         state.route_unavailable.note_success(slot)
@@ -630,9 +710,11 @@ def dispatch_stream(body_or_messages, *, on_thinking=None, on_content=None,
                               what='dispatch_stream')
 
 
-def _release_unclaimed_pick(pick) -> None:
+def _release_unclaimed_pick(pick, quota=None) -> None:
     if not pick.cancelled() and pick.exception() is None and pick.result()[0] is not None:
         pick.result()[0].release()
+    if quota is not None:
+        quota.settle()
 
 
 def _pick_with_affinity(dispatcher, conv_id, selection):
@@ -666,7 +748,8 @@ async def _pick_off_loop(dispatcher, **selection):
     try:
         slot, decision = await asyncio.shield(pick)
     except asyncio.CancelledError:
-        pick.add_done_callback(_release_unclaimed_pick)
+        pick.add_done_callback(lambda future: _release_unclaimed_pick(
+            future, selection.get('quota')))
         raise
     if decision is not None:
         conv_affinity.set_pick_decision(decision)
@@ -688,6 +771,8 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
                                 defer_on_shared_contention: bool = False,
                                 owner_user_id: int | None = None,
                                 model_budget_admit=None,
+                                probe_quota_reset: bool = False,
+                                provider_wait_scope=None,
                                 ) -> ProviderStreamResult:
     """Native-async streaming dispatch — non-blocking on the event loop.
 
@@ -723,12 +808,32 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
     attempt_observer = AttemptObserver(on_provider_attempt)
     max_429_attempts = _validate_429_attempt_budget(max_429_attempts)
     dispatcher = timed_call('route_resolution', get_dispatcher)
+    if probe_quota_reset:
+        try:
+            dispatcher.probe_quota_holds(owner_user_id=owner_user_id)
+        except Exception as exc:
+            logger.debug('%s quota-hold probe failed: %s', log_prefix, exc)
     state = _StreamRetryState(
         exclude_models=exclude_models, avoid_pairs=avoid_pairs,
         dispatcher=dispatcher, owner_user_id=owner_user_id,
         state_bound_pairs=responses_state_bound_pairs(
             dispatcher, body_or_messages, prefer_model=prefer_model,
-            log_prefix=log_prefix))
+            log_prefix=log_prefix),
+        provider_wait_scope=provider_wait_scope)
+    state.quota = quota_request(dispatcher, owner_user_id, max_429_attempts,
+                                defer=defer_on_shared_contention)
+
+    def _wait_tick(cause: str) -> None:
+        """Async twin of the sync pre-transport liveness beat."""
+        if on_waiting is None:
+            return
+        try:
+            on_waiting(status=state.wait_status(
+                cooldown_cause=cause or 'rate_limit'), slot=None)
+        except Exception as exc:
+            logger.debug('%s wait tick callback raised: %s',
+                         log_prefix, exc)
+
     # Fruit 2 (E2): at most ONE forced OAuth token refresh-retry per
     # request (see dispatch_chat).
     failure_policy = DispatchFailurePolicy(
@@ -736,6 +841,9 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
         max_429_attempts=max_429_attempts, owner_user_id=owner_user_id,
         log_prefix=log_prefix, on_retry=on_retry, restart=_fire_attempt_restart,
         attempt_observer=attempt_observer)
+    if abort_check is None:
+        from lib.tasks_pkg.task_scope import current_task_abort_check
+        abort_check = current_task_abort_check()
     is_body = isinstance(body_or_messages, dict) and 'messages' in body_or_messages
 
     while state.hard_attempts < max_retries:
@@ -835,9 +943,17 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
             exclude_keys=state.eff_exclude_keys(),
             exclude_pairs=state.eff_exclude_pairs(),
             strict_model=strict_model,
+            **({'quota': state.active_quota} if state.active_quota is not None else {}),
             **({'rotate_models': rotation} if rotation else {}))
         state.record_route_selection(pick_started)
         if slot is None:
+            if state.active_quota is not None:
+                wait = await asyncio.to_thread(
+                    _find_quota_wait, state, dispatcher, capability,
+                    prefer_model=prefer_model, strict_model=strict_model)
+                if wait is not None:
+                    await _wait_for_quota_async(state, wait, abort_check)
+                    continue
             if state.relax_avoid_if_exhausted():
                 continue
             _held_routes = state.held_pairs
@@ -864,9 +980,23 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
                         state.held_probe_delay_s(), abort_check)
                     state.record_queue_wait(_wait_started)
                     continue
-                _wait_started = time.monotonic()
-                await async_abortable_sleep(0.3, abort_check)
-                state.record_queue_wait(_wait_started)
+                hold = _current_provider_hold(
+                    state, dispatcher, capability,
+                    exclude_models=state.exclude,
+                    exclude_keys=(state.exclude_keys | state.exclude_keys_durable
+                                  | state.credential_outage.keys),
+                    exclude_pairs=(state.exclude_pairs | state.exclude_pairs_durable
+                                   | _held_routes),
+                    prefer_model=prefer_model if strict_model else None)
+                announced = bool(getattr(
+                    state, 'provider_wait_announced', False))
+                with _provider_hold_scope(
+                        state, hold, announce=not announced) as announced_now:
+                    _wait_started = time.monotonic()
+                    await async_abortable_sleep(0.3, abort_check)
+                    state.record_queue_wait(_wait_started)
+                if announced_now:
+                    state.provider_wait_announced = True
                 state.note_cooldown_cycle()
                 if on_waiting and (
                         state._cooldown_cycles == 1
@@ -907,7 +1037,7 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
                     effort=effort, thinking_depth=thinking_depth,
                     model_budget_admit=model_budget_admit)
         except BaseException:
-            slot.release()
+            state.release_unentered_slot(slot)
             raise
 
         # ── Cache write-visibility settle gate (async path) — see the sync
@@ -942,11 +1072,14 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
                 async_sleep_fn=async_abortable_sleep,
                 log_prefix=tag,
                 defer=defer_on_shared_contention,
+                wait_tick=_wait_tick,
             )
         except BaseException:
-            slot.release()
+            state.release_unentered_slot(slot)
             raise
 
+        if not state.check_quota_probe(slot, abort_check):
+            continue
         # Only attempt failures enter provider retry and health policy.
         try:
             attempt_started_ns = _unix_time_ns()
@@ -978,22 +1111,38 @@ async def async_dispatch_stream(body_or_messages, *, on_thinking=None,
         except BaseException as error:
             retry_delay = failure_policy.handle(error, slot, tag=tag)
             if retry_delay > 0:
-                wait_started = time.monotonic()
-                await async_abortable_sleep(retry_delay, abort_check)
-                state.record_queue_wait(wait_started)
+                hold = _current_provider_hold(
+                    state, dispatcher, capability,
+                    exclude_models=state.eff_exclude_models(),
+                    exclude_keys=state.eff_exclude_keys(),
+                    exclude_pairs=state.eff_exclude_pairs(),
+                    prefer_model=prefer_model if strict_model else None)
+                announced = bool(getattr(
+                    state, 'provider_wait_announced', False))
+                with _provider_hold_scope(
+                        state, hold, announce=not announced) as announced_now:
+                    wait_started = time.monotonic()
+                    await async_abortable_sleep(retry_delay, abort_check)
+                    state.record_queue_wait(wait_started)
+                if announced_now:
+                    state.provider_wait_announced = True
             continue
 
         if _provider_reported_network_failure(stream_result, msg, finish):
+            state.settle_quota_probe()
             _rotate_slot_for_provider_network_failure(
                 state, slot, log_prefix, max_retries, on_retry,
                 strict_model, _fire_attempt_restart)
             continue
         latency = (time.time() - t0) * 1000
-        _settle_stream_result(
-            slot, usage, latency=latency, ttft=ttft_value[0], state=state,
-            cache_conv_id=_cache_conv_id, tag=tag, dispatcher=dispatcher,
-            admitted_at=admitted_at, stream_result=stream_result,
-            route_trace=attempt_observer.route_trace, attempt_started_ns=attempt_started_ns)
+        try:
+            _settle_stream_result(
+                slot, usage, latency=latency, ttft=ttft_value[0], state=state,
+                cache_conv_id=_cache_conv_id, tag=tag, dispatcher=dispatcher,
+                admitted_at=admitted_at, stream_result=stream_result,
+                route_trace=attempt_observer.route_trace, attempt_started_ns=attempt_started_ns)
+        finally:
+            state.settle_quota_probe()
         if stream_result.is_verified_complete:
             state.credential_outage.note_success(slot)
         state.route_unavailable.note_success(slot)

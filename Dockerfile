@@ -45,6 +45,16 @@ RUN uv build --wheel --out-dir /wheelhouse \
     && uv pip install --python /opt/tofu-agent/bin/python --no-deps \
        /wheelhouse/tofu_agent-*.whl
 
+# Default storage engine. The runtime image carries no compiler, so build the
+# tofu-db engine from the same committed source the runtime COPY lays down;
+# its embedded source identity then matches `source_fingerprint` at boot. This
+# is what lets TOFU_PERSONAL_STORAGE_BACKEND keep its tofu-db default with no
+# toolchain, prebuilt download or certification step on the user's host.
+FROM python-dependencies AS engine-builder
+COPY . .
+RUN cargo build --release --locked --features embedded-mimalloc \
+      --manifest-path packages/tofu-db/Cargo.toml
+
 FROM ${PYTHON_IMAGE} AS runtime-base
 ARG TOFU_UID=10001
 ARG TOFU_GID=10001
@@ -56,6 +66,12 @@ RUN apt-get update \
        --create-home --shell /usr/sbin/nologin tofu
 WORKDIR /app
 COPY --chown=tofu:tofu . .
+COPY --from=engine-builder --chown=tofu:tofu \
+    /build/packages/tofu-db/target/release/tofu-db \
+    /app/packages/tofu-db/target/release/tofu-db
+COPY --from=engine-builder --chown=tofu:tofu \
+    /build/packages/tofu-db/target/release/libtofu_db.so \
+    /app/packages/tofu-db/target/release/libtofu_db.so
 RUN mkdir -p /app/data/backups /app/logs /app/uploads \
     && chown -R tofu:tofu /app/data /app/logs /app/uploads
 ENV PORT=15000 \

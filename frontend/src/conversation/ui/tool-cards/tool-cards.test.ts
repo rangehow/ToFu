@@ -491,7 +491,7 @@ describe('poll', () => {
   it('lists finished and running work by task title', () => {
     const host = render(round);
     const running = workers.filter((worker) => worker.status === 'running').length;
-    expect(host.querySelector('.ptool-coord-title')!.textContent).toBe('等待工作者结果');
+    expect(host.querySelector('.ptool-coord-title')!.textContent).toBe('查看工作者进展');
     expect(host.querySelector('summary .ptool-coord-summary')!.textContent)
       .toBe(`${workers.length - running} 个已完成 · ${running} 个进行中`);
     const headings = [...host.querySelectorAll('.ptool-coord-heading')].map((node) => node.textContent);
@@ -503,11 +503,148 @@ describe('poll', () => {
     expect(primaryText(host)).not.toMatch(UUID);
   });
 
+  it('uses the poll title and count translation keys with the exact worker counts', () => {
+    const host = render(round, 'marker');
+    const running = workers.filter((worker) => worker.status === 'running').length;
+    expect(host.querySelector('.ptool-coord-title')!.textContent).toBe('⟦toolCard.poll.title⟧');
+    expect(host.querySelector('summary .ptool-coord-summary')!.textContent)
+      .toBe(`⟦toolCard.poll.counts${JSON.stringify({ done: workers.length - running, running })}⟧`);
+  });
+
+  it('counts queued and starting Workers as active, alongside running Workers', () => {
+    const statuses = ['queued', 'starting', 'running', 'completed', 'failed'];
+    const polled = statuses.map((status, index) => ({ ...workers[index], status }));
+    const host = render({ ...round, toolContent: JSON.stringify({ workers: polled }) });
+    expect(host.querySelector('summary .ptool-coord-summary')).toBeNull();
+    expect(primaryText(host)).toContain('排队中'); expect(primaryText(host)).toContain('正在启动');
+    expect(host.querySelectorAll('.ptool-coord-worker')).toHaveLength(statuses.length);
+  });
+
+  it('shows newly settled news alongside pending execution and delivery from a current poll', () => {
+    const [finished, running, delivering] = workers;
+    const current = { ...round, toolArgs: JSON.stringify({ ids: [finished.assignment_id, running.assignment_id, delivering.assignment_id] }),
+      toolContent: JSON.stringify({ workers: [{ ...finished, status: 'completed' }],
+        pending: { running: [running.assignment_id], delivering: [delivering.assignment_id] }, wait: 'progress' }) };
+    const host = render(current);
+    expect(host.querySelector('summary .ptool-coord-summary')!.textContent).toBe('等待 2 个任务');
+    expect([...host.querySelectorAll('.ptool-coord-heading')].map((node) => node.textContent))
+      .toEqual(['已完成（1）', '正在等待（1）', '合并中']);
+    const rows = [...host.querySelectorAll('.ptool-coord-worker')];
+    expect(rows).toHaveLength(3);
+    expect(rows[1].querySelector('.ptool-coord-chip')).toBeNull();
+    expect(rows[2].textContent).toContain('合并中');
+    expect(primaryText(host)).not.toMatch(UUID);
+    expect(primaryText(render(current, 'en'))).not.toContain('still running');
+  });
+
+  it('keeps pending input, unchanged and held evidence distinct from running work', () => {
+    const [running, unchanged, held] = workers;
+    const current = { ...round, toolArgs: JSON.stringify({ ids: [running.assignment_id, unchanged.assignment_id, held.assignment_id] }),
+      toolContent: JSON.stringify({ workers: [], pending: { running: [running.assignment_id], delivering: [] },
+        unchanged: [unchanged.assignment_id], held: [held.assignment_id], wait: 'pending_input',
+        waiting: [{ preview: 'New owner input' }] }) };
+    const host = render(current);
+    expect(host.querySelector('summary .ptool-coord-summary')!.textContent).toBe('等待 1 个任务');
+    expect([...host.querySelectorAll('summary .ptool-coord-chip')].map((node) => node.textContent))
+      .toEqual(['有新消息', '已暂停']);
+    expect(primaryText(host)).toContain('New owner input');
+    expect(primaryText(host)).toContain('已暂停');
+    expect(primaryText(host)).not.toContain('等待 3 个任务');
+    expect(host.querySelectorAll('.ptool-coord-worker')).toHaveLength(3);
+    expect(primaryText(host)).not.toMatch(UUID);
+  });
+
+  it('does not present unchanged settled assignments as still waiting', () => {
+    const [unchanged] = workers;
+    const current = { ...round, toolArgs: JSON.stringify({ id: unchanged.assignment_id }),
+      toolContent: JSON.stringify({ workers: [], pending: { running: [], delivering: [] },
+        unchanged: [unchanged.assignment_id], wait: 'settled' }) };
+    const host = render(current);
+    expect(host.querySelector('[data-tool-card="poll"]')).not.toBeNull();
+    expect(host.querySelector('summary .ptool-coord-summary')).toBeNull();
+    expect(primaryText(host)).not.toContain('等待');
+    expect(host.querySelectorAll('.ptool-coord-worker')).toHaveLength(1);
+    expect(primaryText(host)).not.toMatch(UUID);
+  });
+
+  it('does not infer waiting or totals when a settled response lacks complete pending evidence', () => {
+    for (const result of [
+      { workers: [], wait: 'settled' },
+      { workers: [], pending: { running: [] }, wait: 'timeout' },
+      { workers: [{ ...workers[0], status: 'completed' }], pending: { running: [] }, wait: 'progress' },
+    ]) {
+      const host = render({ ...round, toolContent: JSON.stringify(result) });
+      expect(host.querySelector('summary .ptool-coord-summary')).toBeNull();
+      expect(primaryText(host)).not.toContain('等待 14 个任务');
+    }
+  });
+
+  it('keeps known pending IDs visible without claiming missing fields are empty', () => {
+    const known = workers[0].assignment_id;
+    const current = { ...round, toolContent: JSON.stringify({ workers: [], pending: { running: [known] }, wait: 'timeout' }) };
+    const host = render(current, 'en');
+    expect(host.querySelector('summary .ptool-coord-summary')).toBeNull();
+    expect(primaryText(host)).toContain('Not verified');
+    expect(host.querySelectorAll('.ptool-coord-worker')).toHaveLength(1);
+    expect(primaryText(host)).not.toContain('still running');
+    expect(primaryText(host)).not.toMatch(UUID);
+  });
+
+  it('does not infer zero finished when the workers field is missing', () => {
+    const current = { ...round, toolContent: JSON.stringify({ pending: { running: [workers[0].assignment_id], delivering: [] }, wait: 'progress' }) };
+    const host = render(current, 'en');
+    expect(primaryText(host)).not.toContain('0 finished');
+    expect(primaryText(host)).toContain('Not verified');
+    expect(host.querySelectorAll('.ptool-coord-worker')).toHaveLength(1);
+  });
+
+  it('does not count held, pending or unknown dashboard rows as finished', () => {
+    const dashboard = { ...round, toolArgs: '{}', toolContent: JSON.stringify({ workers: [
+      { ...workers[0], status: 'held' }, { ...workers[1], status: 'pending' }, { ...workers[2], status: 'unknown' },
+    ] }) };
+    const host = render(dashboard, 'en');
+    expect(host.querySelector('summary .ptool-coord-summary')).toBeNull();
+    expect(primaryText(host)).not.toContain('Finished (');
+    expect(primaryText(host)).toContain('Held');
+    expect(host.querySelectorAll('.ptool-coord-worker')).toHaveLength(3);
+  });
+
+  it('does not infer complete totals from a spilled partial poll result', () => {
+    const partial = { ...round,
+      toolContent: `${JSON.stringify({ status: 'partial', artifactRef: 'tr:poll' })}\nsummary (text; partial):\n${JSON.stringify({ workers: [] })}` };
+    const host = render(partial);
+    expect(host.querySelector('summary .ptool-coord-summary')).toBeNull();
+    expect(primaryText(host)).toContain('完整记录较长，这里只显示开头部分。');
+    expect(primaryText(host)).not.toContain('等待 14 个任务');
+  });
+
+  it('keeps an unknown Coordinator assignment partial while leaving review-loop polls alone', () => {
+    const result = `${JSON.stringify({ status: 'partial', artifactRef: 'tr:poll' })}\nsummary (text; partial):\n${JSON.stringify({ workers: [] })}`;
+    const current = { ...round, toolArgs: JSON.stringify({ id: 'unseen-assignment' }), toolContent: result };
+    expect(primaryText(render(current, 'en'))).toContain('only its beginning is shown');
+    const lazy = { ...current, toolContent: undefined, _snapshotToolResult: { preview: '{"workers":', chars: 200 } };
+    const lazyHtml = presentation('en').renderCardHtml(lazy, chrome);
+    expect(lazyHtml).toContain('data-lazy-tool-result');
+    expect(lazyHtml).toContain('Not verified');
+    expect(lazyHtml).not.toContain('Waiting on 1 tasks');
+    const reviewLoop = { ...current, toolArgs: JSON.stringify({ id: 'review-loop-example' }) };
+    expect(presentation().renderCardHtml(reviewLoop, chrome)).toBe('');
+  });
+
   it('leaves non-Coordinator polls to their own renderer', () => {
     const cards = presentation();
     const background = { ...round, toolArgs: JSON.stringify({ ids: ['bg_123'] }), toolContent: '{"commands": []}' };
     expect(cards.renderCardHtml(background, chrome)).toBe('');
     expect(cards.headerHtml(background)).toBe('');
+    const known = { ...round, toolArgs: JSON.stringify({ id: workers[0].assignment_id }),
+      results: [{ source: 'Poll' }], toolContent: `Unknown handle(s): ${workers[0].assignment_id}.` };
+    expect(cards.renderCardHtml(known, chrome)).toBe('');
+    expect(cards.headerHtml(known)).toBe('');
+    for (const toolContent of ['Worker lookup unavailable', '{"error":"Worker lookup unavailable"}']) {
+      const diagnostic = { ...round, toolArgs: JSON.stringify({ id: workers[0].assignment_id }), toolContent };
+      expect(cards.renderCardHtml(diagnostic, chrome)).toBe('');
+      expect(cards.headerHtml(diagnostic)).toBe('');
+    }
   });
 });
 

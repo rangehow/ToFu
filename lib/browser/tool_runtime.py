@@ -56,13 +56,12 @@ class BrowserToolRuntime:
 
     def send(self, command, params=None, timeout=30):
         """Send one command with this runtime's immutable authority route."""
-        result, error = self.sender(
-            command,
-            params,
-            timeout=timeout,
-            client_id=self.client_id,
-            owner_user_id=self.owner_user_id,
-        )
+        route = {'client_id': self.client_id, 'owner_user_id': self.owner_user_id}
+        if self.cancel_event is not None:
+            # Preserve the task's one Stop authority through the queue facade,
+            # including the remote bridge owner. No new cancellation token.
+            route['cancel_event'] = self.cancel_event
+        result, error = self.sender(command, params, timeout=timeout, **route)
         if command == 'list_tabs' and not error and isinstance(result, list):
             # Feed the display-side title cache so later tool-round labels can
             # name the page instead of the opaque tab id. Purely advisory.

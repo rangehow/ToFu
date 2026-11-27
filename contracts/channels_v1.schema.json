@@ -79,7 +79,7 @@
     }
   },
   "x-wechat": {
-    "description": "微信 ClawBot (iLink) facts used by lib/channels/wechat (docs/CHANNELS.md C12), from Tencent's protocol reference for its MIT-licensed client (https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol.md): the API base, the QR login bot type, the application ID header value, the long-poll hold the server documents when it sends no longpolling_timeout_ms, the session-expired return code, and trustedHostSuffix, the only hosts a returned baseurl or redirect_host may name.",
+    "description": "微信 ClawBot (iLink) facts used by lib/channels/wechat (docs/CHANNELS.md C12), from Tencent's protocol reference for its MIT-licensed client (https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol.md): the API base, the QR login bot type, the application ID header value, the long-poll hold the server documents when it sends no longpolling_timeout_ms, the session-expired return code, iLink's send refusal whose reason means the chat's context_token is stale (contextExpiredCode with contextExpiredReason; `-2` is also used for other refusals, so the reason matters), and trustedHostSuffix, the only hosts a returned baseurl or redirect_host may name.",
     "apiBase": "https://ilinkai.weixin.qq.com",
     "cdnBase": "https://novac2c.cdn.weixin.qq.com/c2c",
     "botType": 3,
@@ -87,6 +87,8 @@
     "channelVersion": "2.4.8",
     "longPollMs": 35000,
     "sessionExpiredCode": -14,
+    "contextExpiredCode": -2,
+    "contextExpiredReason": "prepare failed",
     "trustedHostSuffix": ".weixin.qq.com"
   },
   "x-github": {
@@ -353,7 +355,10 @@
         "createdAtMs": {"type": "integer", "minimum": 0},
         "updatedAtMs": {"type": "integer", "minimum": 0},
         "externalId": {"type": ["string", "null"]},
-        "error": {"type": ["string", "null"]},
+        "error": {"type": ["string", "null"],
+                 "description": "The typed refusal code. `invalid_input` is the provider refusing this message; `context_expired` is the provider refusing the chat's stale reply context (the peer must write again, not the owner log in again); a missing bridge is never reported as either code."},
+        "errorDetail": {"type": ["string", "null"],
+                        "description": "The sender's or platform's own reason text for `error`, for example `iLink sendmessage returned -2: prepare failed`. Null when the sender gave none."},
         "attachments": {"type": "array", "items": {"$ref": "#/$defs/OutboxAttachmentView"},
                         "description": "Files sent with the text, originals in the order given and each original's preview copies after it."},
         "approvalCode": {"type": "string", "pattern": "^[0-9A-F]+$",

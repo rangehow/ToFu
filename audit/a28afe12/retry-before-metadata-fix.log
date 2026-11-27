@@ -1,0 +1,15 @@
+candidate=a28afe127bfae8582b83ea88fa9c50225495ffeb
+guard_sha256=71190d5a3d28254d4293acff9ade7bcdcac4f28f0e02f842ec6530e024dfa5bf
+isolation=env-i+scratch+pre-import-Python-guard; OS namespace not used
+network=no real traffic; guard canary only emulates loopback connect, DNS and external-file attempts
+python=/mnt/rangehow/miniconda3/bin/python3.12
+[Channels] wechat status kicked not stored owner=9101: OSError
+GUARD PASS: external synthetic canary open/stat and fake loopback/DNS denied
+GUARD PASS: synthetic configuration read before application imports: ['features.json', 'server_config.json']
+CANDIDATE LIB: /tmp/tofu-1000-tmp/b029ddb2884d/channel-a28-retry.g6NwsHHe/isolated/candidate/lib/__init__.py
+OBSERVED first terminal write failed; second write entered fake store
+OBSERVED supervisor global lock held during blocked retry
+OBSERVED different-owner reconcile and stop_bot_sessions did not finish before release
+OBSERVED releasing fake store allowed retry and control threads to finish
+RESULT PASS: synthetic cross-owner global-lock stall reproduced; this does not prove a production deadlock
+python_exit=0

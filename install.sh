@@ -71,15 +71,18 @@
 #    3. Clones the repo if needed (conda can supply git)
 #    4. Creates a fresh conda env with Python 3.12
 #    5. Installs Python dependencies from conda-forge (a few via pip)
-#    6. Installs ripgrep, fd-find, and Chromium shared libs from conda-forge
+#    6. Installs Chromium shared libs from conda-forge
 #    7. Installs the Playwright Chromium browser binary
 #    8. Writes .tofu_env.json marker so server.py/bootstrap.py auto-activate
 #    9. Joins the personal-mode configure/verify/launch tail
 #
-#  BOTH paths (shared tail, Step 8.45) also install the modern text tools
-#  sd / goawk / miller into the env's bin/ — a standard part of every
-#  install, since the model-facing run_command guidance relies on them
-#  being on PATH (server.py/bootstrap.py prepend env bin on every boot).
+#  BOTH paths (shared tail, Step 8.45) provision the search + text CLI set
+#  — ripgrep (rg), fd, sd, goawk and miller — into the env's bin/, which
+#  server.py/bootstrap.py prepend to PATH on every boot. conda-forge supplies
+#  them on the conda path; the uv path uses pinned static release binaries.
+#  ripgrep and fd are REQUIRED, not accelerants: search_files/find_files and
+#  the model-facing run_command guidance resolve them by name, so an install
+#  that cannot provision them fails instead of silently degrading.
 #
 #  For Windows, download the .exe installer from the GitHub release page.
 # ═══════════════════════════════════════════════════════════════
@@ -1015,16 +1018,10 @@ PYEOF
         return 1
     fi
 
-    # rg / fd are performance optimizations, NOT hard deps (search_files degrades
-    # rg → grep → pure-Python). Detect system copies; never build from source.
-    if ! command -v rg &>/dev/null; then
-        warn "ripgrep (rg) not found — search falls back to grep/Python (slower, still works)."
-        warn "  For best speed install it from your OS: apt install ripgrep  /  yum install ripgrep"
-    fi
-    if ! command -v fd &>/dev/null && ! command -v fdfind &>/dev/null; then
-        warn "fd not found — file search falls back to a Python walker (slower, still works)."
-        warn "  Optional: apt install fd-find  /  yum install fd-find"
-    fi
+    # ripgrep and fd are provisioned by the shared Step 8.45 below (conda-
+    # forge on the conda path, pinned static releases on this uv path). They
+    # are required there, not warned about here: search_files/find_files and
+    # the model-facing run_command guidance resolve them by name.
 
     # Playwright Chromium — best-effort, never blocks (browser tools degrade).
     if [[ "$SKIP_PLAYWRIGHT" -eq 0 ]]; then
@@ -2743,38 +2740,48 @@ ok "Prebuilt frontend ${_FRONTEND_VERSION} installed (Node/npm not required)"
 fi
 
 # ═══════════════════════════════════════════════════════════════
-#  Step 8.45: Modern text tools — sd / goawk / miller (BOTH paths)
+#  Step 8.45: Search + text CLI set — rg / fd / sd / goawk / miller
+#              (BOTH paths)
 #
-#  The run_command tool description (lib/tools/project.py) tells the model
-#  to prefer `sd` over sed for substitutions, `mlr` over hand-rolled awk
-#  for CSV/TSV/JSON column work, and `goawk -i csv` for awk-with-CSV — so
-#  these binaries are a standard part of every install, not optional
-#  extras. They land in the env's bin/, which server.py / bootstrap.py
-#  prepend to PATH on every boot, so run_command subprocesses always
-#  resolve them.
+#  These binaries are part of the product, not optional extras:
+#    • `rg` backs search_files (index prefilter and live search), the
+#      run_command grep splice and `find` translation; `fd` backs
+#      find_files glob traversal.
+#    • The run_command tool description (lib/tools/project.py) tells the
+#      model to prefer `sd` over sed for substitutions, `mlr` over
+#      hand-rolled awk for CSV/TSV/JSON column work, and `goawk -i csv`
+#      for awk-with-CSV.
+#  They land in the env's bin/, which server.py / bootstrap.py prepend to
+#  PATH on every boot, so the launched product and its subprocesses always
+#  resolve them even from an unactivated shell.
 #
 #  Two sources, one result: conda-forge when this env is conda-managed
 #  (the legacy path — also the only route that works through corp conda
 #  mirrors on air-gapped hosts), otherwise pinned static release archives
-#  (single self-contained binaries — sd is musl-linked, goawk/miller are
-#  Go — so they run on any glibc, CentOS-7-era hosts included). A tool
-#  that cannot be installed from either source is warned about once;
-#  GNU sed/awk remain the universal fallback the model can use.
+#  (self-contained binaries — ripgrep/sd are musl-linked, fd and
+#  goawk/miller are Rust/Go — so they run on any glibc, CentOS-7-era hosts
+#  included). ripgrep and fd are REQUIRED on every platform with a published
+#  archive: a missing one stops the install below, because a silent
+#  grep/Python fallback is a permanent quality loss the user never chose.
+#  The text tools keep GNU sed/awk as their documented fallback.
 # ═══════════════════════════════════════════════════════════════
-step "Installing modern text tools (sd, goawk, miller)"
+step "Installing search + text tools (ripgrep, fd, sd, goawk, miller)"
 
+_RG_VER="16.0.0"      # BurntSushi/ripgrep (release tag has no leading 'v')
+_FD_VER="10.5.2"      # sharkdp/fd (release tag is v10.5.2)
 _SD_VER="1.0.0"        # chmln/sd
 _GOAWK_VER="1.29.0"    # benhoyt/goawk
 _MILLER_VER="6.13.0"   # johnkerl/miller
-_TEXT_TOOL_DIR="${ENV_PREFIX}/bin"
+_TOOL_BIN_DIR="${ENV_PREFIX}/bin"
 # Prefix-style mirror override for ALL GitHub release fetches below
 # (e.g. "https://ghproxy.net/https://github.com"). Empty = upstream.
 _GH_REL="${TOFU_GH_RELEASE_BASE:-https://github.com}"
 
-# conda-forge carries all three and integrates with the env's solver —
-# use it whenever this env is conda-managed. A missing feedstock or a
-# solver failure just drops through to the static-binary fallback per
-# tool (the presence checks below decide).
+# conda-forge carries every tool in this set and integrates with the env's
+# solver — use it whenever this env is conda-managed. ripgrep/fd-find are
+# already installed by Step 7 on that path; sd/goawk/miller are added here.
+# A missing feedstock or a solver failure just drops through to the pinned
+# static-binary fallback per tool (the presence checks below decide).
 if [[ "$_FAST_PATH_DONE" -ne 1 ]]; then
     if _install_run 300 "$CONDA_BIN" install -p "$CONDA_ENV_PREFIX" -c conda-forge --override-channels -y sd goawk miller; then
         ok "sd + goawk + miller installed from conda-forge"
@@ -2794,17 +2801,19 @@ _tofu_dl() {
     fi
 }
 
-# Fetch+install ONE tool from a release tarball unless it already
-# resolves. $1=display name, $2=binary name, rest=candidate URLs tried
-# in order (archive layouts differ between projects — locate the binary
-# after extraction rather than assuming a fixed path inside the tar).
-_tofu_install_text_tool() {
+# Fetch+install ONE tool from a pinned release tarball.
+# $1=display name, $2=binary name, rest=candidate URLs tried in order
+# (archive layouts differ between projects — locate the binary after
+# extraction rather than assuming a fixed path inside the tar).
+#
+# The env's own copy is authoritative: the launch PATH prepends this
+# directory, so a pinned copy here is what the running product resolves
+# even when Tofu is started from a systemd unit or a minimal shell. A
+# system copy is accepted only when no archive could be installed.
+_tofu_install_release_tool() {
     local name="$1" bin="$2"; shift 2
-    if command -v "$bin" &>/dev/null; then
-        ok "$name already present ($(command -v "$bin"))"
-        return 0
-    fi
-    if [[ -x "${_TEXT_TOOL_DIR}/${bin}" ]]; then
+    if [[ -x "${_TOOL_BIN_DIR}/${bin}" ]] \
+            && "${_TOOL_BIN_DIR}/${bin}" --version >/dev/null 2>&1; then
         ok "$name already installed in the env"
         return 0
     fi
@@ -2816,49 +2825,94 @@ _tofu_install_text_tool() {
             found=""
             found="$(find "$tmp" -type f -name "$bin" 2>/dev/null | head -1 || true)"
             if [[ -n "$found" ]]; then
-                mkdir -p "$_TEXT_TOOL_DIR"
-                cp "$found" "${_TEXT_TOOL_DIR}/${bin}"
-                chmod 0755 "${_TEXT_TOOL_DIR}/${bin}"
-                if "${_TEXT_TOOL_DIR}/${bin}" --version >/dev/null 2>&1; then
-                    ok "$name installed → ${_TEXT_TOOL_DIR}/${bin}"
+                mkdir -p "$_TOOL_BIN_DIR"
+                cp "$found" "${_TOOL_BIN_DIR}/${bin}"
+                chmod 0755 "${_TOOL_BIN_DIR}/${bin}"
+                if "${_TOOL_BIN_DIR}/${bin}" --version >/dev/null 2>&1; then
+                    ok "$name installed → ${_TOOL_BIN_DIR}/${bin}"
                     rm -rf "$tmp"
                     return 0
                 fi
                 warn "$name binary failed its --version smoke test"
-                rm -f "${_TEXT_TOOL_DIR}/${bin}"
+                rm -f "${_TOOL_BIN_DIR}/${bin}"
             fi
         fi
         # Drop the failed/partial archive before the next candidate.
         rm -f "${tmp}/pkg.tgz"
     done
     rm -rf "$tmp"
-    warn "$name could not be installed (no reachable source) — GNU sed/awk fallback remains"
-    return 0   # an accelerant never aborts the install
+    local system_bin=""
+    system_bin="$(command -v "$bin" 2>/dev/null || true)"
+    # Debian/Ubuntu package fd-find as `fdfind`; the product accepts both.
+    if [[ -z "$system_bin" && "$bin" == "fd" ]]; then
+        system_bin="$(command -v fdfind 2>/dev/null || true)"
+    fi
+    if [[ -n "$system_bin" ]]; then
+        ok "$name: using the system copy (${system_bin})"
+        return 0
+    fi
+    warn "$name could not be installed (no reachable source, no system copy)"
+    return 1   # the caller decides whether this tool is required
 }
 
 # Release-asset naming differs per project and arch — encode the matrix
 # once. Miller's macOS archives have shipped under both 'macos' and
 # 'darwin' spellings across releases; both are listed as candidates.
 case "${OS}/${ARCH}" in
-    Linux/x86_64)   _SD_T="x86_64-unknown-linux-musl";  _GA_T="linux_amd64";  _ML_T=("linux-amd64") ;;
-    Linux/aarch64)  _SD_T="aarch64-unknown-linux-musl"; _GA_T="linux_arm64";  _ML_T=("linux-arm64") ;;
-    Darwin/x86_64)  _SD_T="x86_64-apple-darwin";        _GA_T="darwin_amd64"; _ML_T=("macos-amd64" "darwin-amd64") ;;
-    Darwin/aarch64) _SD_T="aarch64-apple-darwin";       _GA_T="darwin_arm64"; _ML_T=("macos-arm64" "darwin-arm64") ;;
-    *)              _SD_T=""; _GA_T=""; _ML_T=() ;;
+    Linux/x86_64)   _RG_T="x86_64-unknown-linux-musl";  _FD_T="x86_64-unknown-linux-musl";  _SD_T="x86_64-unknown-linux-musl";  _GA_T="linux_amd64";  _ML_T=("linux-amd64") ;;
+    Linux/aarch64)  _RG_T="aarch64-unknown-linux-musl"; _FD_T="aarch64-unknown-linux-musl"; _SD_T="aarch64-unknown-linux-musl"; _GA_T="linux_arm64";  _ML_T=("linux-arm64") ;;
+    Darwin/x86_64)  _RG_T="x86_64-apple-darwin";        _FD_T="x86_64-apple-darwin";        _SD_T="x86_64-apple-darwin";        _GA_T="darwin_amd64"; _ML_T=("macos-amd64" "darwin-amd64") ;;
+    Darwin/aarch64) _RG_T="aarch64-apple-darwin";       _FD_T="aarch64-apple-darwin";       _SD_T="aarch64-apple-darwin";       _GA_T="darwin_arm64"; _ML_T=("macos-arm64" "darwin-arm64") ;;
+    *)              _RG_T=""; _FD_T=""; _SD_T=""; _GA_T=""; _ML_T=() ;;
 esac
 
 if [[ -n "$_SD_T" ]]; then
-    _tofu_install_text_tool "sd" "sd" \
-        "${_GH_REL}/chmln/sd/releases/download/v${_SD_VER}/sd-v${_SD_VER}-${_SD_T}.tar.gz"
-    _tofu_install_text_tool "goawk" "goawk" \
-        "${_GH_REL}/benhoyt/goawk/releases/download/v${_GOAWK_VER}/goawk_v${_GOAWK_VER}_${_GA_T}.tar.gz"
+    _tofu_install_release_tool "ripgrep" "rg" \
+        "${_GH_REL}/BurntSushi/ripgrep/releases/download/${_RG_VER}/ripgrep-${_RG_VER}-${_RG_T}.tar.gz" || true
+    _tofu_install_release_tool "fd" "fd" \
+        "${_GH_REL}/sharkdp/fd/releases/download/v${_FD_VER}/fd-v${_FD_VER}-${_FD_T}.tar.gz" || true
+    _tofu_install_release_tool "sd" "sd" \
+        "${_GH_REL}/chmln/sd/releases/download/v${_SD_VER}/sd-v${_SD_VER}-${_SD_T}.tar.gz" || true
+    _tofu_install_release_tool "goawk" "goawk" \
+        "${_GH_REL}/benhoyt/goawk/releases/download/v${_GOAWK_VER}/goawk_v${_GOAWK_VER}_${_GA_T}.tar.gz" || true
     _ml_urls=()
     for _t in "${_ML_T[@]}"; do
         _ml_urls+=("${_GH_REL}/johnkerl/miller/releases/download/v${_MILLER_VER}/miller-${_MILLER_VER}-${_t}.tar.gz")
     done
-    _tofu_install_text_tool "miller" "mlr" "${_ml_urls[@]}"
+    _tofu_install_release_tool "miller" "mlr" "${_ml_urls[@]}" || true
 else
-    warn "No prebuilt text-tool archives for ${OS}/${ARCH} — GNU sed/awk remain"
+    warn "No prebuilt search/text-tool archives for ${OS}/${ARCH} — install ripgrep and fd from your OS; GNU sed/awk remain"
+fi
+
+# ── Required search tools ──────────────────────────────────
+# `rg` and `fd` are resolved by search_files/find_files and named by the
+# model-facing run_command guidance. On every platform with a published
+# archive their absence is an incomplete install, not a slower one: stop
+# with the exact remedies instead of letting the product degrade silently
+# for the life of the installation.
+_search_missing=()
+for _search_tool in rg fd; do
+    _search_path=""
+    if [[ -x "${_TOOL_BIN_DIR}/${_search_tool}" ]]; then
+        _search_path="${_TOOL_BIN_DIR}/${_search_tool}"
+    elif command -v "$_search_tool" &>/dev/null; then
+        _search_path="$(command -v "$_search_tool")"
+    elif [[ "$_search_tool" == "fd" ]] && command -v fdfind &>/dev/null; then
+        _search_path="$(command -v fdfind)"
+    fi
+    if [[ -n "$_search_path" ]] \
+            && "$_search_path" --version >/dev/null 2>&1; then
+        ok "$_search_tool ready → ${_search_path}"
+    else
+        _search_missing+=("$_search_tool")
+    fi
+done
+if (( ${#_search_missing[@]} )); then
+    if [[ -n "$_RG_T" ]]; then
+        fail "Required search tool(s) missing: ${_search_missing[*]}. The pinned releases could not be downloaded: set TOFU_GH_RELEASE_BASE to a reachable GitHub mirror (for example https://ghproxy.net/https://github.com) and re-run, or install them from your OS (apt install ripgrep fd-find / brew install ripgrep fd) and re-run."
+    else
+        warn "No prebuilt ripgrep/fd archive for ${OS}/${ARCH}; install them from your OS so search uses rg/fd instead of the slower fallbacks."
+    fi
 fi
 
 
@@ -2880,11 +2934,12 @@ fi
 #       ``lib.storage.supervisor._resolve_tofudb_binary`` looks for a source
 #       checkout (after TOFUDB_BIN and any bundled binary).
 #
-#  This is an ACCELERANT, never a gate: tofu-db is not yet the default
-#  storage backend, so a host with no reachable prebuilt AND no cargo — or a
-#  failed build — leaves the install fully working on SQLite and is only
-#  warned about. Skip the whole step with --no-tofudb; skip only the
-#  download with TOFU_TOFUDB_NO_DOWNLOAD=1 (e.g. to force a local build).
+#  tofu-db is the default storage backend for every user. A fresh install
+#  therefore needs this engine; a host with no reachable prebuilt AND no
+#  cargo (or a failed build) leaves an existing SQLite installation readable
+#  but cannot satisfy a fresh native-default install. Select SQLite
+#  explicitly with --no-tofudb (persisted as a deliberate override); skip
+#  only the download with TOFU_TOFUDB_NO_DOWNLOAD=1 (e.g. to force a build).
 # ═══════════════════════════════════════════════════════════════
 if [[ "${NO_TOFUDB:-0}" == '1' || "${TOFU_NO_TOFUDB:-0}" == '1' ]]; then
     info "tofu-db engine install skipped (--no-tofudb / TOFU_NO_TOFUDB=1)"
@@ -2931,9 +2986,9 @@ else
             _CARGO="${HOME}/.cargo/bin/cargo"
         fi
         if [[ -z "$_CARGO" ]]; then
-            warn "No Rust toolchain (cargo) found — skipping the optional tofu-db engine build."
-            warn "  Install rustup (https://rustup.rs) and re-run ./install.sh to build it, or use a"
-            warn "  pre-built desktop package, which bundles tofu-db inside the installer."
+            warn "No Rust toolchain (cargo) found — the default tofu-db storage engine was not built."
+            warn "  Install rustup (https://rustup.rs) and re-run ./install.sh, use a pre-built desktop"
+            warn "  package (it bundles tofu-db), or select SQLite explicitly with --no-tofudb."
         else
             step "Building the tofu-db storage engine (cargo build --release)"
             # .cargo/config.toml may pin a newer C toolchain for old base images;
@@ -2946,8 +3001,9 @@ else
                     warn "tofu-db build reported success but no binary was produced — engine not installed"
                 fi
             else
-                warn "tofu-db engine build failed (see ${TOFU_INSTALL_LOG}) — continuing on SQLite."
-                warn "  This is optional until tofu-db becomes the default backend."
+                warn "tofu-db engine build failed (see ${TOFU_INSTALL_LOG}) — no native engine installed."
+                warn "  A fresh install cannot start on the default backend without it; select SQLite"
+                warn "  explicitly with --no-tofudb, or fix the build and re-run ./install.sh."
             fi
         fi
     fi
@@ -2956,16 +3012,32 @@ fi
 
 # ═══════════════════════════════════════════════════════════════
 #  Step 8.5: Select the standalone personal storage topology
+#
+#  One resolver owns the default (runtime_guards.load_deployment_configuration):
+#  a fresh installation selects tofudb, an existing SQLite authority keeps
+#  serving so its data stays readable until the certified import runs, and an
+#  explicit TOFU_PERSONAL_STORAGE_BACKEND always wins.
 # ═══════════════════════════════════════════════════════════════
-step "Preserving personal storage authority (SQLite for fresh installs)"
-DB_BACKEND_CHOICE="sqlite"
-_SELECTED_STORAGE="$("$ENV_PYTHON" - "$INSTALL_DIR/.env" <<'PYEOF'
+step "Selecting the personal storage authority"
+if [[ "${NO_TOFUDB:-0}" == '1' || "${TOFU_NO_TOFUDB:-0}" == '1' ]]; then
+    _SELECTED_STORAGE="sqlite"
+    _MIGRATION_REQUIRED=0
+else
+    _SELECTION="$("$ENV_PYTHON" - "$INSTALL_DIR/.env" <<'PYEOF'
 import os, sys
 from runtime_guards import load_deployment_configuration
 from tofu_dotenv import read_dotenv_values
-print(load_deployment_configuration({**read_dotenv_values(sys.argv[1]), **os.environ}).storage_backend)
+config = load_deployment_configuration({**read_dotenv_values(sys.argv[1]), **os.environ})
+print(config.storage_backend, 1 if config.storage_migration_required else 0)
 PYEOF
-)"
+    )"
+    read -r _SELECTED_STORAGE _MIGRATION_REQUIRED <<< "$_SELECTION"
+fi
+if [[ "$_SELECTED_STORAGE" == "sqlite" && "${_MIGRATION_REQUIRED:-0}" == '1' ]]; then
+    warn "Existing SQLite data detected. It stays readable on SQLite; the default is now tofu-db."
+    warn "  Migrate from Settings → Database (certified sqlite→tofudb import), then restart."
+    warn "  This installer never writes a native authority over the existing database."
+fi
 if [[ "$_SELECTED_STORAGE" == "tofudb" ]]; then
     # Restarts deploy only certified engines (docs/NATIVE_STORAGE_LIFECYCLE.md,
     # "Engine certification gate"). With no engine deployed yet, the operator
@@ -3103,6 +3175,12 @@ done < <(sed -nE \
     "$ENV_FILE")
 _set_env_var "TOFU_DEPLOYMENT_MODE" "personal" "$ENV_FILE"
 _set_env_var "TOFU_PROCESS_ROLE" "all" "$ENV_FILE"
+if [[ "${NO_TOFUDB:-0}" == '1' || "${TOFU_NO_TOFUDB:-0}" == '1' ]]; then
+    # A deliberate operator choice, persisted as an explicit override so the
+    # native default never replaces it on a later restart.
+    _set_env_var "TOFU_PERSONAL_STORAGE_BACKEND" "sqlite" "$ENV_FILE"
+    info "TOFU_PERSONAL_STORAGE_BACKEND=sqlite pinned in .env (--no-tofudb)"
+fi
 info "TOFU_DEPLOYMENT_MODE=personal and TOFU_PROCESS_ROLE=all pinned in .env"
 
 ok ".env ready (PORT=${PORT})"

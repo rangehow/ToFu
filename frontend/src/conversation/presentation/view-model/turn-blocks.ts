@@ -30,6 +30,7 @@ import {
   addProjectionSidecarBlocks,
 } from './projection-sidecars';
 import { integrateContextProvenance } from '../context-provenance';
+import { isBatchExecutionGateway } from '../execution-gateway';
 
 import { isDuplicatedInboxDeliveryNote } from '../context-note-grouping';
 
@@ -103,8 +104,11 @@ export function selectTurnBlocks(
         && (segment.terminal || segment.deliverable)) return [];
     if (segment.type === 'system_note'
         && isDuplicatedInboxDeliveryNote(segment, inboxReceipts, peerReceipts)) return [];
-    // Preserve the no-parent fast path for long historical execute_tools logs.
-    if (!hasPrograms && segment.type === 'tool_use' && segment.name === 'execute_tools') return [];
+    // Batches are protocol containers; their child cards and failure activity
+    // remain visible. Keep unknown unified arguments rather than guessing.
+    if (!hasPrograms && segment.type === 'tool_use' && isBatchExecutionGateway({
+      toolName: segment.name, toolArgs: segment.input ?? richRoundsBySegment[index]?.toolArgs,
+    })) return [];
     const block = blockFromSegment(
       turn, segment, index, claims, diagnostics, translationMode,
       translationActivity, richRoundsBySegment,

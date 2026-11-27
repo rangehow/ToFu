@@ -29,9 +29,10 @@ folder; Worker delegation prepares a root on first use, as before.
 
 ``router_project`` is the Global Router's tool. ``list`` and ``get`` are
 passive. ``create``, ``register``, ``update_defaults`` and ``configure_router``
-act under the owner's delegation (R9, scope ``project_lifecycle``): the grant,
-the owner's trigger and one audit record precede the effect, and a retry with
-the same idempotency key reads the state back instead of acting again.
+act under the owner's standing delegation (R9, scope ``project_lifecycle``):
+the delegation, the owner's trigger and one audit record precede the effect,
+and a retry with the same idempotency key reads the state back instead of
+acting again.
 
 Entry points: ProjectLifecycle, router_project, router_setting_keys,
 DELEGATION_SCOPE.

@@ -15,6 +15,9 @@ from lib.storage_authority_sql.operations_pkg._common import (
     _required_text,
 )
 from lib.storage_authority_sql.turn_projection_head import projection_from_turn_row
+from lib.storage_authority_sql.migration.generated_tofudb_migration import (
+    MAX_TURN_PRESENTATION_ID_CHARACTERS,
+)
 from lib.storage_authority_sql.turn_projection_write import (
     advance_unchanged_projection_revision,
     delete_turn_projection_checkpoint,
@@ -31,7 +34,7 @@ from lib.tool_results.tool_round_identity import projection_history_with_executi
 from lib.tool_results.tool_round_replay import canonical_resume_anchor
 import time
 import uuid
-from lib.storage_authority_sql.operations_pkg._turns_core import _attempt_public, _projection_change, _turn_identity, _turn_public, _upsert_turn_search_row, _optional_row_value
+from lib.storage_authority_sql.operations_pkg._turns_core import _attempt_public, _finished_attempt_sql, _projection_change, _turn_identity, _turn_public, _upsert_turn_search_row, _optional_row_value
 from lib.storage_authority_sql.operations_pkg._turns_events import _insert_attempt_event, _turn_event_append
 from lib.storage_authority_sql.operations_pkg._turns_lifecycle import _delete_turn_row_set, _turn_deletion_closure
 from lib.storage_authority_sql.operations_pkg._turns_read import _prune_turn_tombstones, _turn_revision
@@ -214,14 +217,16 @@ def _turn_create_pair(session: Session, payload: Mapping[str, Any]) -> Any:
         if int(parent['projection_revision']) != expected_parent:
             raise StorageError('turn_lane_advanced', 'The recovery source changed.')
     if (input_actor == "human" and not queue_id) or bool(payload.get('require_lane_idle')):
+        finished_sql, finished_states = _finished_attempt_sql('a')
         live = session.fetch_one(
             "SELECT t.* FROM storage_conversation_turns AS t "
             "JOIN storage_generation_attempts AS a "
             "ON a.attempt_id=t.current_attempt_id "
             "WHERE t.conversation_id=? AND t.user_id=? AND t.lane_id=? "
             "AND a.status IN ('pending','running') AND a.queue_state='' "
+            f"AND NOT {finished_sql} "
             "ORDER BY t.ordinal DESC LIMIT 1",
-            (conv_id, user_id, lane_id),
+            (conv_id, user_id, lane_id, *finished_states),
         )
         if live is not None:
             raise StorageError(
@@ -313,7 +318,8 @@ def _turn_create_pair(session: Session, payload: Mapping[str, Any]) -> Any:
         raise StorageError("database_integrity", "Turn ordinal is unavailable")
     if row is None:
         row = {"ordinal": -1}
-    if len(input_presentation_id) > 512 or len(output_presentation_id) > 512:
+    if (len(input_presentation_id) > MAX_TURN_PRESENTATION_ID_CHARACTERS
+            or len(output_presentation_id) > MAX_TURN_PRESENTATION_ID_CHARACTERS):
         raise StorageError("database_protocol_error", "Invalid presentation identity")
     submitted_settlement = {
         "outcome": "completed",
@@ -577,12 +583,14 @@ def _turn_queue_activate(session: Session, payload: Mapping[str, Any]) -> Any:
     )
     if output_row is None or input_row is None:
         raise StorageError("database_integrity", "Queued turn pair is incomplete")
+    finished_sql, finished_states = _finished_attempt_sql('a')
     live = session.fetch_one(
         "SELECT a.attempt_id FROM storage_generation_attempts AS a "
         "JOIN storage_conversation_turns AS t ON t.current_attempt_id=a.attempt_id "
         "WHERE t.conversation_id=? AND t.user_id=? AND t.lane_id=? "
-        "AND a.status IN ('pending','running') AND a.queue_state='' LIMIT 1",
-        (conv_id, user_id, output_row["lane_id"]),
+        "AND a.status IN ('pending','running') AND a.queue_state='' "
+        f"AND NOT {finished_sql} LIMIT 1",
+        (conv_id, user_id, output_row["lane_id"], *finished_states),
     )
     if live is not None:
         raise StorageError(

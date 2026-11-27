@@ -1,0 +1,349 @@
+{
+  "test": "reauthorization-new-owner-stalled-work",
+  "results": [
+    {
+      "sha": "b60c9dbdebfa7ad174dd14752caec10a8103411d",
+      "denyStatus": 401,
+      "checks": {
+        "initial_fixture_visible": true,
+        "denial_hides_previous_work": false,
+        "denial_focuses_retry": false,
+        "reauth_does_not_expose_previous_owner_work": false,
+        "reauth_old_owner_action_cannot_navigate": false
+      },
+      "events": [
+        {
+          "stage": "initial",
+          "at_ms": 152.972,
+          "oldVisible": true,
+          "oldConnected": true
+        },
+        {
+          "stage": "denied",
+          "at_ms": 157.615,
+          "oldVisible": true,
+          "oldConnected": true,
+          "retryFocused": false
+        },
+        {
+          "stage": "reauthorized-new-owner-work-pending",
+          "at_ms": 169.451,
+          "oldVisible": true,
+          "oldConnected": true,
+          "oldIdentityRetained": false,
+          "freshWorkStillPending": true
+        },
+        {
+          "stage": "old-work-action",
+          "at_ms": 170.28,
+          "navigated": [
+            "fixture-worker-A"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "phase": "initial",
+          "path": "/api/v4/project/board",
+          "at_ms": 101.862,
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "phase": "initial",
+          "path": "/api/v4/project/coordination",
+          "at_ms": 119.337,
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "phase": "denied",
+          "path": "/api/v4/project/board",
+          "at_ms": 154.477,
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "phase": "denied",
+          "path": "/api/v4/project/coordination",
+          "at_ms": 154.807,
+          "status": 401,
+          "aborted": false
+        },
+        {
+          "phase": "recovery",
+          "path": "/api/v4/project/board",
+          "at_ms": 158.316,
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "phase": "recovery",
+          "path": "/api/v4/project/coordination",
+          "at_ms": 158.447,
+          "status": 200,
+          "aborted": false
+        }
+      ],
+      "note": "Structural hidden/inert and synthetic jsdom click only; no browser, accessibility tree, or backend authorization evidence."
+    },
+    {
+      "sha": "b60c9dbdebfa7ad174dd14752caec10a8103411d",
+      "denyStatus": 403,
+      "checks": {
+        "initial_fixture_visible": true,
+        "denial_hides_previous_work": false,
+        "denial_focuses_retry": false,
+        "reauth_does_not_expose_previous_owner_work": false,
+        "reauth_old_owner_action_cannot_navigate": false
+      },
+      "events": [
+        {
+          "stage": "initial",
+          "at_ms": 33.381,
+          "oldVisible": true,
+          "oldConnected": true
+        },
+        {
+          "stage": "denied",
+          "at_ms": 36.877,
+          "oldVisible": true,
+          "oldConnected": true,
+          "retryFocused": false
+        },
+        {
+          "stage": "reauthorized-new-owner-work-pending",
+          "at_ms": 48.294,
+          "oldVisible": true,
+          "oldConnected": true,
+          "oldIdentityRetained": false,
+          "freshWorkStillPending": true
+        },
+        {
+          "stage": "old-work-action",
+          "at_ms": 48.615,
+          "navigated": [
+            "fixture-worker-A"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "phase": "initial",
+          "path": "/api/v4/project/board",
+          "at_ms": 21.634,
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "phase": "initial",
+          "path": "/api/v4/project/coordination",
+          "at_ms": 21.863,
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "phase": "denied",
+          "path": "/api/v4/project/board",
+          "at_ms": 33.962,
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "phase": "denied",
+          "path": "/api/v4/project/coordination",
+          "at_ms": 34.257,
+          "status": 403,
+          "aborted": false
+        },
+        {
+          "phase": "recovery",
+          "path": "/api/v4/project/board",
+          "at_ms": 37.288,
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "phase": "recovery",
+          "path": "/api/v4/project/coordination",
+          "at_ms": 37.345,
+          "status": 200,
+          "aborted": false
+        }
+      ],
+      "note": "Structural hidden/inert and synthetic jsdom click only; no browser, accessibility tree, or backend authorization evidence."
+    },
+    {
+      "sha": "a6ff46ec93155332991e34e5b3e4d06c5345900e",
+      "denyStatus": 401,
+      "checks": {
+        "initial_fixture_visible": true,
+        "denial_hides_previous_work": true,
+        "denial_focuses_retry": true,
+        "reauth_does_not_expose_previous_owner_work": false,
+        "reauth_old_owner_action_cannot_navigate": false
+      },
+      "events": [
+        {
+          "stage": "initial",
+          "at_ms": 121.577,
+          "oldVisible": true,
+          "oldConnected": true
+        },
+        {
+          "stage": "denied",
+          "at_ms": 128.29,
+          "oldVisible": false,
+          "oldConnected": true,
+          "retryFocused": true
+        },
+        {
+          "stage": "reauthorized-new-owner-work-pending",
+          "at_ms": 139.351,
+          "oldVisible": true,
+          "oldConnected": true,
+          "oldIdentityRetained": false,
+          "freshWorkStillPending": true
+        },
+        {
+          "stage": "old-work-action",
+          "at_ms": 139.993,
+          "navigated": [
+            "fixture-worker-A"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "phase": "initial",
+          "path": "/api/v4/project/board",
+          "at_ms": 85.299,
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "phase": "initial",
+          "path": "/api/v4/project/coordination",
+          "at_ms": 85.555,
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "phase": "denied",
+          "path": "/api/v4/project/board",
+          "at_ms": 122.936,
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "phase": "denied",
+          "path": "/api/v4/project/coordination",
+          "at_ms": 123.612,
+          "status": 401,
+          "aborted": false
+        },
+        {
+          "phase": "recovery",
+          "path": "/api/v4/project/board",
+          "at_ms": 128.868,
+          "status": 200,
+          "aborted": true
+        },
+        {
+          "phase": "recovery",
+          "path": "/api/v4/project/coordination",
+          "at_ms": 128.976,
+          "status": 200,
+          "aborted": false
+        }
+      ],
+      "note": "Structural hidden/inert and synthetic jsdom click only; no browser, accessibility tree, or backend authorization evidence."
+    },
+    {
+      "sha": "a6ff46ec93155332991e34e5b3e4d06c5345900e",
+      "denyStatus": 403,
+      "checks": {
+        "initial_fixture_visible": true,
+        "denial_hides_previous_work": true,
+        "denial_focuses_retry": true,
+        "reauth_does_not_expose_previous_owner_work": false,
+        "reauth_old_owner_action_cannot_navigate": false
+      },
+      "events": [
+        {
+          "stage": "initial",
+          "at_ms": 57.95,
+          "oldVisible": true,
+          "oldConnected": true
+        },
+        {
+          "stage": "denied",
+          "at_ms": 61.972,
+          "oldVisible": false,
+          "oldConnected": true,
+          "retryFocused": true
+        },
+        {
+          "stage": "reauthorized-new-owner-work-pending",
+          "at_ms": 72.738,
+          "oldVisible": true,
+          "oldConnected": true,
+          "oldIdentityRetained": false,
+          "freshWorkStillPending": true
+        },
+        {
+          "stage": "old-work-action",
+          "at_ms": 73.01,
+          "navigated": [
+            "fixture-worker-A"
+          ]
+        }
+      ],
+      "calls": [
+        {
+          "phase": "initial",
+          "path": "/api/v4/project/board",
+          "at_ms": 33.693,
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "phase": "initial",
+          "path": "/api/v4/project/coordination",
+          "at_ms": 33.864,
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "phase": "denied",
+          "path": "/api/v4/project/board",
+          "at_ms": 58.693,
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "phase": "denied",
+          "path": "/api/v4/project/coordination",
+          "at_ms": 59.245,
+          "status": 403,
+          "aborted": false
+        },
+        {
+          "phase": "recovery",
+          "path": "/api/v4/project/board",
+          "at_ms": 62.462,
+          "status": 200,
+          "aborted": true
+        },
+        {
+          "phase": "recovery",
+          "path": "/api/v4/project/coordination",
+          "at_ms": 62.545,
+          "status": 200,
+          "aborted": false
+        }
+      ],
+      "note": "Structural hidden/inert and synthetic jsdom click only; no browser, accessibility tree, or backend authorization evidence."
+    }
+  ]
+}

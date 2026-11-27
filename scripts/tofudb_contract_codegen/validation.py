@@ -72,8 +72,9 @@ def load_ir(inputs: ContractInputs) -> dict:
         raise ValueError('inconsistent command receipt admission')
     validate_migration(document)
     catalog = inputs.contract("storage_operations_v1.json")
-    # Registered for SQL receipt/dispatch, deliberately refused by native admission.
-    sql_only = {"swarm.session.delete_exact", "swarm.session.lifecycle.get"}
+    # Exact-run Swarm lifecycle is executable natively; the catalog and the
+    # native executable inventory share one owner.
+    sql_only: set[str] = set()
     catalog_names = sorted(operation["name"] for operation in catalog["operations"]
                            if operation["name"] not in sql_only)
     validate_engine(document, catalog_names)

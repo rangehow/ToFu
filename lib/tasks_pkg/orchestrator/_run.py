@@ -373,10 +373,6 @@ def _execute_task_invocation(
                 from lib.tools.registry import settle_stream_starts
                 settle_stream_starts(task)
             round_num = loop_result.last_round_num
-        # A deferred input translation that completed during the last request
-        # reaches the final view and its replay proof before the Turn settles.
-        from lib.tasks_pkg.input_translation import apply_input_translation
-        apply_input_translation(task, messages, final=True)
         # ── Post-loop success tail (slice 6 → _post_loop.finalize_after_loop).
         finalize_after_loop(
             task,

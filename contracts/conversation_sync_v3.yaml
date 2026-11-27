@@ -1730,6 +1730,16 @@ components:
         # of its user-steer record, whose TurnSteerAuthor is the authority.
         steerId: {type: string}
         instructionId: {type: string}
+        # The owner question this forwarded message answers, and its one-line
+        # restatement read from the durable question index. Display provenance
+        # only: it never adds authority (docs/ROUTER.md R2).
+        questionId: {type: string, maxLength: 256}
+        question: {type: string}
+        # Set when this forward carries one verbatim, contiguous excerpt of the
+        # source owner message instead of the whole text; sha256 of the
+        # forwarded words. Verification still requires a byte-identical
+        # substring of the human source Turn (docs/ROUTER.md R2).
+        excerpt: {type: string, maxLength: 64}
     TurnContextSnapshot:
       type: object
       additionalProperties: false

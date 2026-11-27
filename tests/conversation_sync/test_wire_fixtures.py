@@ -45,10 +45,12 @@ from lib.agent_core.events import (
 from lib.conversation_sync.service import (
     TURN_READ_ADAPTERS,
     _backfill_legacy_observation_attempt_ids,
+    _drop_legacy_last_round_usage_attribution,
     adapt_turn_read,
 )
 from lib.conversation_sync.validation import ContractViolation, decode
 from scripts.gen_wire_fixtures import (
+    LEGACY_LAST_ROUND_USAGE_ATTRIBUTION_SUFFIX,
     LEGACY_OBSERVATION_SUFFIX,
     SYNC_DECODE_BOUNDARIES,
     SYNC_LEGACY_BOUNDARIES,
@@ -191,6 +193,45 @@ def test_legacy_observation_fixtures_fail_closed_then_adapt():
         assert all("attemptId" in item for item in observations)
 
 
+def test_legacy_last_round_usage_attribution_fails_closed_then_adapts():
+    assert _drop_legacy_last_round_usage_attribution in TURN_READ_ADAPTERS
+    for schema_name in SYNC_LEGACY_BOUNDARIES:
+        legacy = _load(
+            FIXTURES
+            / "sync_v3"
+            / f"{schema_name}{LEGACY_LAST_ROUND_USAGE_ATTRIBUTION_SUFFIX}.json"
+        )
+        with pytest.raises(ContractViolation) as raw:
+            decode(schema_name, legacy)
+        assert "lastRoundUsage.subscriptionProvider: undeclared field" in str(
+            raw.value)
+        adapted = {
+            **legacy,
+            "turns": [adapt_turn_read(turn) for turn in legacy["turns"]],
+        }
+        assert decode(schema_name, adapted) is adapted, schema_name
+        usage = adapted["turns"][0]["projection"]["lastRoundUsage"]
+        assert "subscriptionProvider" not in usage
+        assert "accountId" not in usage
+
+
+def test_read_adapters_do_not_hide_other_undeclared_projection_fields():
+    payload = _load(FIXTURES / "sync_v3" / "ConversationSyncSnapshot.json")
+    usage = payload["turns"][0]["projection"]["lastRoundUsage"]
+    usage["unexpectedProvider"] = "codex"
+    adapted = {
+        **payload,
+        "turns": [adapt_turn_read(turn) for turn in payload["turns"]],
+    }
+    with pytest.raises(ContractViolation) as exc:
+        decode("ConversationSyncSnapshot", adapted)
+    assert any(
+        problem.startswith(
+            "$.turns[0].projection.lastRoundUsage.unexpectedProvider:")
+        for problem in exc.value.violations
+    )
+
+
 def test_read_adapters_are_copy_on_write():
     legacy = _load(
         FIXTURES
@@ -201,3 +242,13 @@ def test_read_adapters_are_copy_on_write():
     for turn in legacy["turns"]:
         adapt_turn_read(turn)
     assert json.dumps(legacy, sort_keys=True) == before
+
+    attributed = _load(
+        FIXTURES
+        / "sync_v3"
+        / f"ConversationSyncSnapshot{LEGACY_LAST_ROUND_USAGE_ATTRIBUTION_SUFFIX}.json"
+    )
+    before = json.dumps(attributed, sort_keys=True)
+    for turn in attributed["turns"]:
+        adapt_turn_read(turn)
+    assert json.dumps(attributed, sort_keys=True) == before

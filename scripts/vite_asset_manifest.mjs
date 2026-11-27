@@ -1,9 +1,42 @@
 /** Own candidate admission and snapshots of previously published asset graphs.
- * Entry points: createViteArtifactValidator, safeViteAsset. Dependencies: filesystem, paths,
- * and the explicit current entry contract; no publication or retention policy.
+ * Entry points: createViteArtifactValidator, portableViteManifest, safeViteAsset.
+ * Dependencies: filesystem, paths, and the explicit current entry contract; no
+ * publication or retention policy.
  */
 import { readFile, stat } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
+
+/** Rewrite checkout-local module ids to one repository-relative form.
+ *
+ * Rollup resolves the checkout's node_modules symlinks to the shared install's
+ * real path, so the same source produces ``../../../node_modules/x`` in the
+ * canonical checkout and ``../../../../../../node_modules/x`` in a task
+ * worktree. The manifest is a generated delivery artifact; keep its module ids
+ * independent of where the build ran so a worktree build cannot smuggle a
+ * checkout-local path into the landed graph.
+ */
+export function portableViteManifest(manifest) {
+  const portable = (value) => {
+    if (typeof value !== 'string') return value;
+    const marker = 'node_modules/';
+    const index = value.lastIndexOf(marker);
+    return index > 0 ? value.slice(index) : value;
+  };
+  const output = {};
+  for (const [key, row] of Object.entries(manifest)) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) {
+      output[portable(key)] = row;
+      continue;
+    }
+    const next = { ...row };
+    if (typeof next.src === 'string') next.src = portable(next.src);
+    for (const field of ['imports', 'dynamicImports']) {
+      if (Array.isArray(next[field])) next[field] = next[field].map(portable);
+    }
+    output[portable(key)] = next;
+  }
+  return output;
+}
 
 export function safeViteAsset(baseDir, value) {
   if (typeof value !== 'string' || !value.startsWith('assets/') || value.includes('\\')) return '';

@@ -94,13 +94,18 @@ def _reap(parent, prefix):
 
 
 @contextmanager
-def identity_flight(cache_path: str, cache_key: str):
+def identity_flight(cache_path: str, cache_key: str, *, wait: bool = True):
+    """Yield whether acquired. Nonwaiting callers never queue behind provider I/O."""
     if re.fullmatch('[0-9a-f]{24}', cache_key) is None:
         raise ValueError('account identity flight key must be an opaque fingerprint')
     scope = os.path.abspath(cache_path)
-    with _identity_locks.lock_for((scope, cache_key)):
+    lock = _identity_locks.lock_for((scope, cache_key))
+    if not lock.acquire(blocking=wait):
+        yield False
+        return
+    try:
         if fcntl is None:
-            yield
+            yield True
             return
         parent = os.path.dirname(scope)
         os.makedirs(parent, exist_ok=True)
@@ -119,13 +124,18 @@ def identity_flight(cache_path: str, cache_key: str):
                     _close(fd)
                     raise
             if acquired is None:
+                if not wait:
+                    yield False
+                    return
                 time.sleep(0.01)  # waits only for this exact identity's owner
         owner_pid = os.getpid()
         try:
-            yield
+            yield True
         finally:
             if os.getpid() == owner_pid:
                 try:
                     with _registry(guard):
                         os.unlink(path)
                 finally:_close(acquired)
+    finally:
+        lock.release()

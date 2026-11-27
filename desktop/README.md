@@ -73,6 +73,18 @@ resolves an explicit per-platform font stack (the tk default fell through to
 SimSun serif on Chinese-locale Windows) and `detect_lang()` understands
 Windows display-name locales (`Chinese (Simplified)_China` → zh).
 
+**High-DPI (Windows).** The packaged `Tofu.exe` declares `PerMonitorV2` in
+`desktop/windows.manifest` (wired through `tofu.spec`), so Windows renders the
+window at the monitor's device scale instead of bitmap-stretching a DPI-unaware
+process at 125%/150%/200%. Tk 8.6 freezes `tk scaling` when its interpreter
+starts, so `_tk_theme.apply_dpi_scale()` re-anchors it from `GetDpiForWindow`
+before any widget is built; the result is recorded in `desktop.log` as
+`dpi: awareness=per-monitor-v2 monitor_dpi=… tk_dpi_before=… tk_dpi=… scale=…`. The launcher
+opens the system browser for the web UI, so the page's CSS pixels/DPR are the
+browser's responsibility (no WebView device-scale setting exists here). Tk 8.6
+has no live `WM_DPICHANGED` relayout: a window dragged between monitors with
+different scaling stays crisp at its launch scale until it is reopened.
+
 The **installer only ships files and launches the app** — it never shells out to
 download components (a PyInstaller `--onedir` bundle has no standalone
 `python.exe`, so the old installer `[Run]` step that called
@@ -156,6 +168,32 @@ not provision those services.
 `tofu-agent` is the distinct AI runtime SDK. Windows keeps the existing install
 directory and uninstall identity, and macOS keeps its bundle identifier, so
 upgrades retain settings and replace the existing installation.
+
+## Local Windows installer design builds (NSIS)
+
+To iterate on `desktop/installer.nsi.tmpl` or the wizard art, reuse a trusted
+frozen Windows payload (`Tofu.exe` and `_internal/` together), such as the
+server builder's extracted payload or an existing Windows `dist/Tofu` for the
+same `VERSION`. Rewrap it from a source checkout on Linux with Pillow and
+`makensis` installed (`TOFU_MAKENSIS` can point to an existing compiler):
+
+```sh
+.venv/bin/python3 -m lib.desktop_dist.winbuilder \
+  --payload-dir /path/to/frozen/Tofu --output-dir output/windows-installer
+sha256sum output/windows-installer/Tofu-Setup-"$(cat VERSION)"-win64.exe
+```
+
+This uses the same template and art as the server's NSIS build, including the
+explicit initialization of the wizard's temporary directory before extracting
+its bitmaps. It does not rebuild the application, provision the Wine toolchain,
+write the distribution store, or trigger GitHub CI. The GitHub release installer
+uses Inno Setup and is not a substitute for testing this wizard. The executable
+printed by the command is unsigned; test on a disposable Windows VM as a
+standard user. Verify that the welcome page opens without a bitmap error, step
+through install and launch, compare the app diagnostics' `build revision:` with
+the frozen payload's revision, then check interactive uninstall. The installed
+app reports the **payload** revision; the installer SHA-256 distinguishes
+rewraps that use the same payload.
 
 ## CI / Automated Builds
 

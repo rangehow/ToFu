@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+- `_native_kernels` records its selected backend once per process
+  (`backend=native|python reason=… interpreter=… extension=…`). A source copy
+  without the extension previously fell back to Python silently, so a deployment
+  could not tell which backend a serving process chose. Selection behavior is
+  unchanged.
+
+- `PlaywrightPool.ensure_ready(wait_call=...)` optionally borrows the exact
+  readiness probe call so a host can observe Stop, cancel that call and join
+  its cleanup. The default call path and its 15 s deadline are unchanged.
+- Page-preview task Stop now reaches the server renderer: dispatch checks it
+  before entry and after return, readiness and render calls are cancelled and
+  joined (including the legacy plain `Event` path), and a stopped preview
+  cannot publish screenshot or `imageDataUris` through browser-handler
+  presentation. Timeout and task Stop remain distinct outcomes.
+- Optional `BrowserProvider.fetch_url_outcome` and `fetch_html_outcome`
+  preserve the final main-document HTTP status separately from extracted
+  content. `try_browser_fetch_outcome` returns `ok`, `http_error`, `unknown`
+  or a typed refusal; the compatibility `try_browser_fetch` wrapper keeps its
+  historical text return. A legacy text-only provider is explicitly `unknown`, while 4xx/5xx
+  and `Retry-After` remain failure evidence. Raw HTML search fallback parses
+  only a known 2xx, or labels old-extension HTML as HTTP-status-unknown; a
+  browser policy refusal never falls through to another unprotected browser
+  search.
+- The native extension is admitted only on CPython 3.12.13-3.12.x, the
+  interpreter whose patched `html.parser`/`urllib.parse` behavior the Rust
+  kernels reproduce. On other interpreters the Python implementation runs
+  even if the abi3 wheel is installed. The corpus golden recorder now binds
+  the Python oracle before recording, so a native defect cannot become the
+  fixture.
+- A whole engine SERP is rejected as unrelated when the query names a
+  distinctive identifier and no result title/snippet contains any of them.
+  Bing answers automation/no-match requests with a locale-dependent regional
+  or trending page (Japanese travel guides for a technical query was the
+  reported case) while `q` is sent verbatim; the orchestrator now records it
+  under `_search_diag['unrelated_serps']` and lets the existing DDG/Brave and
+  browser recovery find a real source instead of delivering the noise. Each
+  delivered result's `relevance_evidence` records its provider, exact query
+  and lexical terms.
+- `SearchConfig.search_language` carries the user's UI language to engines
+  with market/UI-language parameters. Bing's `mkt`, `setlang` and
+  `Accept-Language` follow it (query-script fallback only when unset); the
+  query itself is never translated, token-extracted or trimmed.
+
 - Native text kernels: an optional Rust extension `tofu_search._native`
   (`rust/`, built with `rust/scripts/build_wheel.py`) replaces `lexical`
   tokenization, `select_relevant_passages`, snippet/full-content dedup
@@ -28,6 +71,15 @@
   deepening, but search listings keep its rows and the reader tier and
   connected auth sources still read it. A `skip_domains` ban now also refuses
   before the fetch cache, the reader tier and auth sources.
+- Anonymous and cookie-replay Playwright renders re-read the deployment's
+  current `skip_domains` at admission and again before creating a page. A task
+  accepted under an empty list therefore refuses a ban applied later in the
+  same process with `PlaywrightPolicyRefusal`
+  (`browser_policy_unenforceable`) and makes no page request; unblocking
+  applies to new calls, while a pending call's explicitly captured ban stays
+  conservative. The check reads this process's current configuration only, not
+  another process's persisted Settings write, and does not cancel a render
+  whose network activity already started.
 - Public `SearchConfig.requests_transport` and `httpx_client_factory` ports let
   the host own outbound routing for prepared Requests calls and HTTP/2 search.
   Search and fetch use one host-managed attempt while retaining response budgets,

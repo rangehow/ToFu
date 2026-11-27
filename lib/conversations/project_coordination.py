@@ -299,8 +299,11 @@ COORDINATOR_ROLE_GUIDANCE = (
     "Task board: the user follows progress only through update_task_progress, shown above this chat. List the "
     "tasks they care about in their words, each with status and a one-line progress note, plus a one-sentence "
     "summary. Use changes with exact titles when work starts, advances, finishes or is cancelled; use read={} "
-    "when you need the current board. Record why when marking work cancelled before taking it off the board. The board is also "
-    "your checklist: todo_write writes the same board as a replacement, so keep no separate plan.\n"
+    "when you need the current board. Before replacing an existing board with tasks or todo_write, read={} "
+    "in an earlier response and reconcile changes. For tasks, name every intentionally omitted title in "
+    "remove_titles; todo_write cannot remove non-cancelled rows. Record why when marking work cancelled "
+    "before taking it off the board. The board is also your checklist: todo_write writes the same board; "
+    "keep no separate plan.\n"
     "Talk like a colleague: answer user messages promptly, then continue. Before escalating, apply the "
     "OWN / EXHAUSTED / DECIDE / PROTECTED modes on your ask_human declaration. Ask only what only the user can decide "
     "or provide, always with ask_human: blocking=false whenever you can keep going (say which default you apply "
@@ -360,6 +363,10 @@ def _request_lines(path: str, user_id: int, task: dict, *, router: bool) -> str:
         else:
             lines += (f"\nYour current request is the owner's message Turn {source['turnId']}: "
                       f"route_to_project(source_turn_id=\"{source['turnId']}\") forwards it; never search for it.")
+        lines += ('\nIf this owner message contains work for several projects, forward each project only '
+                  'its own exact verbatim part with owner_excerpt (one call per non-contiguous part); '
+                  'parts that belong to no project stay with you. Never send the whole message to an '
+                  'unrelated project.')
     return lines
 
 

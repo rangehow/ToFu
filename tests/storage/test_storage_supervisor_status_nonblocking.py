@@ -47,7 +47,11 @@ def test_configuration_read_does_not_hold_the_supervisor_lock(tmp_path, monkeypa
         thread = threading.Thread(target=acquire)
         thread.start()
         thread.join()
-        return type('Configuration', (), {'storage_backend': 'tofudb'})()
+        return type('Configuration', (), {
+            'storage_backend': 'tofudb',
+            'storage_backend_source': 'explicit',
+            'storage_migration_required': False,
+        })()
 
     monkeypatch.setattr(runtime_guards, 'load_deployment_configuration', read_configuration)
     snapshot = supervisor.status()

@@ -50,7 +50,7 @@ def call_configured_fallback(
         _fb_envelope = _from_exc(
             e, model=original_model, context='fallback-trigger', source='llm-stream'
         )
-        _fb_kind = _fb_envelope.get('kind', 'generic')
+        _fb_kind = _errors.fallback_reason_kind(e, _fb_envelope)
         _fb_detail = (_fb_envelope.get('detail') or err_str).strip()
         _fb_reason = f'{_fb_kind}: {_fb_detail}' if _fb_detail else _fb_kind
 
@@ -281,6 +281,34 @@ def call_configured_fallback(
                     blocked_error=e2,
                 )
 
+            if isinstance(e2, ModelRefusalError):
+                e2.model = fallback_model
+                # Some providers report a refusal in an error frame rather than
+                # as a verified finish. It is still the fallback's terminal
+                # evidence; do not hide it behind the first availability error.
+                if not getattr(e2, '_round_attempt_retired', False):
+                    from lib.tasks_pkg.round_retry import retire_round_attempt
+                    retire_round_attempt(task, round_num, on_tool_call_ready,
+                                         reason='model refusal')
+                _errors._clear_failed_fallback_stamp(task)
+                return _refusal._settle_model_refusal(
+                    task, e2, messages=messages,
+                    fallback_note=f'The fallback after {original_model} failed also declined.',
+                    preset='medium', thinking_enabled=True, round_num=round_num,
+                )
+
+            # A policy or invalid-image rejection from the fallback is the
+            # terminal evidence, not permission to replay it through the pool.
+            # Apply the same classifier/settlement as the primary attempt.
+            settled = _errors.settle_content_rejection(
+                task, e2, model=fallback_model, round_num=round_num,
+                preset='medium', thinking_enabled=True,
+                on_tool_call_ready=on_tool_call_ready,
+            )
+            if settled is not None:
+                _errors._clear_failed_fallback_stamp(task)
+                return settled
+
             # Availability failures may use the remaining pool. Gateway outages and
             # deterministic local/request defects cannot authorize model rotation.
             from lib.llm.llm_errors import (
@@ -299,6 +327,11 @@ def call_configured_fallback(
                 and not _rescue_blocked
                 and not _errors._is_request_payload_error(e2)
             ):
+                # A failed fallback may have emitted a provisional prefix.
+                # Restore its base before admitting another provider attempt.
+                from lib.tasks_pkg.round_retry import retire_round_attempt
+                retire_round_attempt(task, round_num, on_tool_call_ready,
+                                     reason='fallback attempt failed')
                 _rescue = _pool._attempt_pool_rescue(
                     task,
                     fallback_body,

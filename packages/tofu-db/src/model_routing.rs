@@ -336,7 +336,37 @@ pub(crate) fn commit(
         let accounts = accounts
             .as_array()
             .ok_or_else(|| invalid_input("invalid subscription accounts"))?;
+        let credential_ids: BTreeSet<&str> = request
+            .document
+            .get("credentials")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row.get("credential_id").and_then(Value::as_str))
+            .collect();
         for account in accounts {
+            if account.get("method").and_then(Value::as_str) == Some("api_key") {
+                // A plan-key account owns no token generation; its routing
+                // credential owns the key and must exist in the same commit.
+                if account
+                    .get("secret_reference")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.is_empty())
+                {
+                    return Err(invalid_input(
+                        "plan-key subscription account must not carry a secret reference",
+                    ));
+                }
+                let credential_id = account
+                    .get("credential_id")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| invalid_input("invalid plan-key subscription credential"))?;
+                if !credential_ids.contains(credential_id) {
+                    return Err(conflict("plan-key subscription credential unavailable"));
+                }
+                continue;
+            }
             let reference = account
                 .get("secret_reference")
                 .and_then(Value::as_str)
@@ -1048,6 +1078,76 @@ mod tests {
             serde_json::to_vec(&restored).unwrap().len(),
             DOCUMENT_BYTES_BEYOND_FORMER_LIMIT
         );
+    }
+
+    #[test]
+    fn plan_key_account_links_a_credential_without_a_secret_generation() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let account = json!({
+            "provider": "opencode_go",
+            "account_id": format!("oa_{}", "b".repeat(32)),
+            "subject_fingerprint": "c".repeat(64),
+            "secret_reference": "",
+            "alias": "",
+            "is_default": true,
+            "expires_at": 0,
+            "method": "api_key",
+            "credential_id": "cred-a",
+        });
+        let document = json!({
+            "contract_version": "tofu.model-routing/v2",
+            "revision": 1,
+            "credentials": [{"credential_id": "cred-a"}],
+            "subscription_accounts": [account],
+        });
+        let mut create = database.begin(7, 11).unwrap();
+        commit(
+            &database,
+            &mut create,
+            CommitRequest {
+                tenant_label: "workspace".to_owned(),
+                expected_revision: 0,
+                document,
+                migration_receipt: None,
+                updated_at: 1.0,
+            },
+        )
+        .unwrap();
+        database.commit(create).unwrap();
+
+        let mut missing = database.begin(7, 11).unwrap();
+        let error = commit(
+            &database,
+            &mut missing,
+            CommitRequest {
+                tenant_label: "workspace".to_owned(),
+                expected_revision: 1,
+                document: json!({
+                    "contract_version": "tofu.model-routing/v2",
+                    "revision": 2,
+                    "credentials": [],
+                    "subscription_accounts": [{
+                        "provider": "opencode_go",
+                        "account_id": format!("oa_{}", "b".repeat(32)),
+                        "subject_fingerprint": "c".repeat(64),
+                        "secret_reference": "",
+                        "alias": "",
+                        "is_default": true,
+                        "expires_at": 0,
+                        "method": "api_key",
+                        "credential_id": "cred-a",
+                    }],
+                }),
+                migration_receipt: None,
+                updated_at: 2.0,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(error
+            .to_string()
+            .contains("plan-key subscription credential unavailable"));
     }
 
     #[test]

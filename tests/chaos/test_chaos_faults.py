@@ -327,6 +327,60 @@ def test_execution_host_restarted_during_a_tool_drains_and_continues_once(chaos_
                           final_text='Continued after the restart.', effects={nonce: 1})
 
 
+@pytest.fixture
+def chaos_quota_restart(tmp_path):
+    # This case changes only execution lifetime and provider capacity, not
+    # the storage medium. No optional faultfs injector is needed.
+    with _running_chaos(tmp_path / 'quota-restart', faultfs=False) as harness:
+        yield harness
+
+
+@pytest.mark.parametrize('stop_kind', ['drain', 'kill'])
+@pytest.mark.timeout(180)
+def test_execution_host_restart_during_quota_wait_keeps_committed_tool(chaos_quota_restart, stop_kind):
+    """Replace the real executor while its next model round is quota-waiting."""
+    chaos = chaos_quota_restart
+    answer = 'Resumed after capacity returned; the completed effect was kept.'
+    conversation, nonce, user_text, accepted = _scripted(chaos, lambda n: [
+        fp.tool('run_command', {'command': chaos.effect_command(n)}),
+        fp.http_error(429, error_type='insufficient_quota'),
+    ])
+    stream = EventStream(chaos.instance.base_url, conversation)
+    try:
+        for _, _, data in stream.events():
+            if 'stream.phase.waitingQuotaRecovery' in str(data):
+                break
+        else:
+            pytest.fail('source did not publish an active quota wait')
+    finally:
+        stream.close()
+    before = chaos.provider.requests(nonce)
+    assert [row['step'] for row in before[:2]] == ['tool', 'http_error']
+    assert chaos.effect_count(nonce) == 1
+    original_host = chaos.instance._execution._process
+    if stop_kind == 'kill':
+        chaos.instance.kill_execution_host()
+    # Exercise the explicit replacement path, including the lease-close wait.
+    chaos.instance.recover_execution_host()
+    assert original_host.poll() == (0 if stop_kind == 'drain' else -signal.SIGKILL)
+    with chaos.provider._lock:
+        # Keep refusing until the old worker is gone. Then simulate top-up.
+        seen = chaos.provider._requests[nonce]
+        steps = chaos.provider._scripts[nonce]
+        steps.extend([steps[-1]] * max(0, len(seen) - len(steps)))
+        steps.append(fp.text(answer))
+    final = chaos.assert_contract(conversation, user_text, outcomes={'completed'},
+                                  final_text=answer, effects={nonce: 1})
+    assert final['turnId'] == accepted['turn']['turnId']
+    assert final['currentAttemptId'] != accepted['attempt']['attemptId']
+    calls = chaos.provider.requests(nonce)
+    assert sum(row['step'] == 'tool' for row in calls) == 1
+    assert sum(row['step'] == 'text' for row in calls) == 1
+    assert any('effect-recorded' in str(row['tool_results']) for row in calls if row['step'] == 'text')
+    print('RESTART_QUOTA', stop_kind, 'same_turn=True new_attempt=True',
+          'requests=', len(calls), 'tool_effects=1')
+
+
 def test_execution_host_restart_hands_a_background_command_to_the_next_generation(chaos_restart):
     """A background command still running at an explicit restart does not hold
     the old host past its stop budget; it survives the drain by design

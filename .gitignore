@@ -138,6 +138,7 @@ __pycache__/
 !/benchmarks/mcp_live_schema_projection.py
 !/benchmarks/verification_bundle_reuse.py
 !/benchmarks/sse_text_accumulation.py
+!/benchmarks/preset_prompt_moderation.py
 !/benchmarks/project_assignment_page_reads.py
 !/benchmarks/catalog_origin_reads.py
 !/benchmarks/wake_drain_contention.py
@@ -154,6 +155,8 @@ __pycache__/
 !/benchmarks/tool_result_projection.py
 !/benchmarks/search_relevance.py
 !/benchmarks/search_html_reference.py
+# Retained local-reranker holdout: frozen manifest, harness and decision evidence.
+!/benchmarks/reranker_holdout/
 !/benchmarks/desktop_runtime.py
 !/benchmarks/conversation_concurrency.py
 !/benchmarks/conversation_concurrency_contract.json
@@ -167,6 +170,7 @@ __pycache__/
 !/benchmarks/harness_perf/
 !/benchmarks/tofudb_cached_read.py
 !/benchmarks/tofudb_context_controls.py
+!/benchmarks/tofudb_key_paths.py
 !/benchmarks/harness_sqlite_reference.rs
 !/benchmarks/harness_graph_controls.py
 !/benchmarks/harness_graph/
@@ -238,6 +242,7 @@ __pycache__/
 # belong beside their owning docs or in the canonical static asset tree.
 /propaganda/
 /scripts/*
+!/scripts/measure_board_wiring.py
 !/scripts/check_agent_wheel_run.py
 !/scripts/document_pipeline.py
 !/scripts/research_loop.py
@@ -259,10 +264,12 @@ __pycache__/
 !/scripts/verify.py
 !/scripts/analyze_agent_load.py
 !/scripts/harness_metrics.py
+!/scripts/cost_latency_spine.py
 !/scripts/tofudb_load_test.py
 !/scripts/agent_loop_load_test.py
 !/scripts/restart_interruptions.py
 !/scripts/tofudb_prestop_check.py
+!/scripts/tofudb_settle_source.py
 !/scripts/tofudb_restore_selectors.py
 !/scripts/gen_packaged_search_runtime.py
 !/scripts/gen_packaged_local_models.py
@@ -297,9 +304,11 @@ __pycache__/
 !/scripts/vite_asset_retention.mjs
 !/scripts/vite_asset_manifest.mjs
 !/scripts/vite_asset_publication.mjs
+!/scripts/gen_vite_conflict_outputs.mjs
 !/scripts/frontend_vendor_assets.mjs
 !/scripts/release_sign.py
 !/scripts/migrate_checkout_path.py
+!/scripts/drop_stale_residue.py
 !/scripts/git_hygiene.py
 !/scripts/git_land.py
 !/scripts/lane.py
@@ -1209,7 +1218,10 @@ designs/ui-gallery/ui-kit.bundle.js
 !/scripts/vite_asset_manifest.mjs
 !/scripts/vite_asset_publication.mjs
 !/scripts/vite_asset_retention.mjs
+!/scripts/gen_vite_conflict_outputs.mjs
 !/scripts/vite_test_bundle.mjs
 
-# BEGIN tofu prebuilt frontend
-!/static/vite/
+# A published export tree may commit its prebuilt frontend; export.py appends
+# that unignore there after building the graph from the exported sources. It
+# must never appear in this source tree: a task worktree's manifest keys carry
+# its own `../node_modules` depth and cannot merge into the canonical checkout.

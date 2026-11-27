@@ -41,7 +41,7 @@ from lib.config_dir import config_path as _config_path
 from lib.error_envelope import from_exception
 from lib.json_store import locked_path, write_json_atomic
 from lib.llm.request import strip_internal_request_fields
-from lib.llm.llm_errors import ROUTE_MISSING_MARKERS as _ROUTE_MISSING_MARKERS
+from lib.llm.llm_errors import _is_route_missing_error
 from lib.log import get_logger
 from lib.model_info.capability_taxonomy import is_chat_model as _is_chat_model
 from lib.provider.provider_probe_policy import resolve_provider_probe_budget
@@ -395,8 +395,7 @@ def _classify_status(code: int, body: str):
     read as available.
     """
     body = _redact_probe_text(body)
-    lower = body.lower()
-    if any(m in lower for m in _ROUTE_MISSING_MARKERS):
+    if _is_route_missing_error(body):
         return 'not_found', 'HTTP %d %.120s' % (code, body)
     if 200 <= code < 300:
         return 'ok', 'HTTP %d' % code

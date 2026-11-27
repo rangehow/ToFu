@@ -27,9 +27,9 @@ from lib.error_envelope import BadRequest, make_envelope, task_start_failure_cau
 from lib.conversation_sync.dispatch_contract import (
     ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
     CONVERSATION_EXECUTOR_DISPATCH_MODE,
+    DEFERRED_INPUT_TRANSLATION_CONFIG_KEY,
 )
 from lib.conversation_sync.dispatch_contract import (
-    DEFERRED_INPUT_TRANSLATION_CONFIG_KEY,
     RESUME_MODEL_SWITCH_FROM_CONFIG_KEY,
 )
 from lib.log import get_logger
@@ -112,7 +112,7 @@ def _bind_accepted_dispatch(result, user_id, *, trusted_dispatch=None, recovered
 def _owes_input_translation(
     projection: Any, config: Mapping[str, Any],
 ) -> bool:
-    """Whether an authored input still needs send-path translation."""
+    """Whether an authored input built by this command still needs translation."""
     if not isinstance(projection, Mapping) or projection.get("_translateDone"):
         return False
     content = projection.get("content")
@@ -442,6 +442,23 @@ def executor_start_error_envelope(exc, config):
                       "The model's identity is not yet confirmed on any provider. Confirm the "
                       "model identity / provider mapping in Model settings, then retry."),
             )
+        elif exc.kind == "model_not_found":
+            envelope = make_envelope(
+                "task_start_failed",
+                detail=("model_not_found: the selected model is not registered in this "
+                        "installation's model catalogue (it may have been renamed to a "
+                        "dated checkpoint or retired), so no route was compiled."),
+                model=model,
+                context="turn-start",
+                source="conversation-turn-command",
+                raw=str(exc),
+                hint=("该会话固定的模型已不在当前模型目录中（可能已改名或退役），"
+                      "因此无法生成路由。请在模型选择器中改选当前已注册的模型后重试。\n"
+                      "The model this conversation pins is not registered in this "
+                      "installation's model catalogue (it may have been renamed to a "
+                      "dated checkpoint or retired). Pick the currently registered model "
+                      "in the model picker, then retry."),
+            )
         else:
             envelope = attempt_start_error_envelope(exc)
             if model and not envelope.get("model"):
@@ -647,13 +664,13 @@ class ConversationTurnCommandService:
         raw_message = data.get("message")
         command_identity = {'conversation_id': conversation_id, 'user_id': user_id}
         if input_projection is None and isinstance(raw_message, Mapping):
+            # Persist authored text; the accepted attempt translates it at
+            # worker entry, before its first model request. Nothing on the
+            # HTTP path waits for the translator.
             with measure_task_startup('input_build', identity=command_identity):
                 input_projection = self._build_user_message(
                     raw_message, config, conversation_id, user_id
                 )
-            # Acceptance never waits on a translator. The accepted attempt's
-            # start translates the authored text and no model request waits
-            # for it (lib.tasks_pkg.input_translation).
             if _owes_input_translation(input_projection, config):
                 config[DEFERRED_INPUT_TRANSLATION_CONFIG_KEY] = True
         if input_projection is None:
@@ -838,17 +855,6 @@ class ConversationTurnCommandService:
             if (exc.code != "lane_busy" or trusted_dispatch is not None
                     or trusted_usage_recovery_revision is not None):
                 raise
-            if (config.get(DEFERRED_INPUT_TRANSLATION_CONFIG_KEY)
-                    and str(data.get("injectMode") or "").strip().lower() == "steer"):
-                # A steer enters the live model at once and has no attempt
-                # start to own its translation; a queued input keeps the
-                # deferral and translates when its own attempt starts.
-                from lib.chat.turn_builder import translate_input_projection
-
-                input_projection = translate_input_projection(
-                    input_projection, config, user_id=user_id,
-                    conv_id=conversation_id)
-                config.pop(DEFERRED_INPUT_TRANSLATION_CONFIG_KEY, None)
             delivered = self._deliver_while_running(
                 conversation_id,
                 user_id,
@@ -1228,6 +1234,14 @@ class ConversationTurnCommandService:
         config.pop(
             ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY, None,
         )
+        # A Continue/checkpoint-resume can be the first attempt to reach the
+        # worker (the prior one stopped before entry), leaving the input Turn
+        # authored. Let the worker settle any owed translation before its
+        # first model request; an already-settled input is a no-op there.
+        config.pop(DEFERRED_INPUT_TRANSLATION_CONFIG_KEY, None)
+        from lib.conv_config import resolve_auto_translate
+        if resolve_auto_translate(config):
+            config[DEFERRED_INPUT_TRANSLATION_CONFIG_KEY] = True
         input_update = data.get("inputUpdate")
         if operation in _RESUME_MODEL_SWITCH_OPERATIONS:
             switch_from = _resume_model_switch_from(

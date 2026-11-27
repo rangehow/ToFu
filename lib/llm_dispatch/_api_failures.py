@@ -7,6 +7,7 @@ returns the already-established wait duration; callers own cancellable waiting,
 queue timing, transport execution and attempt observation.
 """
 
+import math
 import time
 
 from lib.log import get_logger
@@ -25,6 +26,7 @@ from lib.llm.llm_errors import (
     RequestScopedError,
     RequestTransportError,
     StreamOnlyError,
+    billing_action_required,
     is_subscription_quota_error,
     parse_subscription_retry_after,
 )
@@ -175,6 +177,13 @@ class DispatchFailurePolicy:
 
     def handle(self, error, slot, *, tag):
         """Settle one failed reservation; retry with a delay or raise unchanged."""
+        try:
+            return self._handle(error, slot, tag=tag)
+        finally:
+            if getattr(self.state, 'quota', None) is not None:
+                self.state.settle_quota_probe()
+
+    def _handle(self, error, slot, *, tag):
         if (getattr(slot, 'subscription_account', None) is not None
                 and not getattr(slot, 'subscription_account_rotation', False)):
             # A caller-pinned invocation may not restart selection on any failure.
@@ -320,6 +329,29 @@ class DispatchFailurePolicy:
             'observedAtMs': int(time.time() * 1000),
         }
 
+    def _hold_quota(self, error, slot, *, seconds, billing, account_wide, subscription):
+        """Settle a quota refusal without leaving this admitted model round."""
+        recovery = self.state.quota.recovery
+        evidence = recovery.reject(slot, billing=billing, account_wide=account_wide,
+                                   subscription=subscription, seconds=seconds)
+        try:
+            slot.record_error(is_rate_limit=True, is_quota_exhausted=billing,
+                              is_account_quota=account_wide,
+                              quota_recovery=evidence,
+                              error='provider quota exhausted' if billing else '')
+        finally:
+            if evidence is not None:
+                recovery.recorded(slot, evidence)
+        observe_rejection(slot, error, queue_wait_ms=self.state.queue_wait_ms)
+        self._remember_failure(error)
+        # This request is on a scheduled recovery gate, not saturation
+        # cycling. Even an unknown reset may outlast the old fast-cycle cap.
+        self.state.note_free_429(is_gateway=False, quota_hold=True)
+        if not billing:
+            self.state.note_rate_limited_model(slot)
+        self._restart('provider limit — waiting for recovery or another eligible route')
+        return 0.0
+
     def _rate_limit(self, error, slot, tag):
         """Preserve quota, gateway and shared-contention accounting and existing waits."""
         _is_quota = bool(getattr(error, 'is_quota', False))
@@ -332,6 +364,36 @@ class DispatchFailurePolicy:
             error.billing_stop = self._billing_stop_evidence(
                 error, slot, account_quota=_is_account_quota)
         _err_str = str(error)[:200]
+        # Preserve the provider's own recovery facts for the wait publisher and
+        # HUD. The blocking wait is still the dispatcher's; this only records
+        # what the provider said (reset clock + whether a top-up resumes it).
+        _provider_hold_s = _provider_hold_seconds(error)
+        quota = getattr(self.state, 'active_quota', None)
+        if (quota is not None and quota.permits(slot)
+                and not _is_gateway and (not _is_contention or _provider_hold_s > 0)
+                and not getattr(error, 'is_credential_delivery_anomaly', False)
+                and (_is_quota or _is_subscription or error.status_code == 429)):
+            # A subscription connection can mint multiple bound generations
+            # on one credential row. Do not bill-stop that shared credential
+            # for an OAuth account's own refusal.
+            oauth_quota = _is_quota and bool(slot.oauth)
+            return self._hold_quota(
+                error, slot, seconds=_provider_hold_s, billing=_is_quota and not oauth_quota,
+                account_wide=_is_account_quota and not oauth_quota,
+                subscription=_is_subscription or oauth_quota)
+        self.state.provider_retry_at = (
+            time.time() + _provider_hold_s if _provider_hold_s > 0 else 0.0)
+        self.state.provider_wait_announced = False
+        self.state.provider_wait_cause = {
+            'reason': 'quota' if (_is_quota or _is_subscription) else 'rate_limit',
+            'model': str(slot.model or ''),
+            'provider': str(getattr(slot, 'routing_provider_id', '')
+                            or slot.provider_id or ''),
+            'action': ('recharge' if (_is_quota or _is_subscription
+                                      or billing_action_required(str(error)))
+                       else ''),
+            'action_hint': str(getattr(error, 'reason', '') or '')[:200],
+        }
         slot.record_error(
             is_rate_limit=True,
             is_quota_exhausted=_is_quota,
@@ -443,7 +505,18 @@ class DispatchFailurePolicy:
             self._record_account_health(
                 slot, kind='subscription_quota_exhausted', reason='429',
                 cooldown_seconds=getattr(error, 'retry_after_s', None))
-            self.state.note_account_exclusion(slot, self.dispatcher)
+            # A provider-named reset is a wait, not a dead generation: the slot
+            # is already parked for that exact window and stays capable, so the
+            # dispatch waits and resumes instead of exhausting the request and
+            # relying on a whole-turn retry. Without a reset the account is
+            # durably excluded so rotation cannot cycle back.
+            try:
+                _timed_reset = float(
+                    getattr(error, 'retry_after_s', 0) or 0) > 0
+            except (TypeError, ValueError):
+                _timed_reset = False
+            if not _timed_reset:
+                self.state.note_account_exclusion(slot, self.dispatcher)
             self._retry_notice(
                 slot,
                 attempt=self.state._429_count,
@@ -557,8 +630,11 @@ class DispatchFailurePolicy:
         raise error
 
     def _content_filter(self, error, slot, tag):
+        # Transport reports the wire alias; only dispatch knows the selected
+        # logical identity needed to attribute a non-strict pool rejection.
+        error.logical_model = str(getattr(slot, 'logical_model', '') or slot.model or '')
         slot.release()
-        logger.warning('%s Content filter (HTTP 450) — not retrying', tag, exc_info=True)
+        logger.warning('%s Provider content rejection — not retrying', tag, exc_info=True)
         raise error
 
     def _prompt_too_long(self, error, slot, tag):
@@ -581,7 +657,12 @@ class DispatchFailurePolicy:
         return self._unexpected(error, slot, tag)
 
     def _transport(self, error, slot, tag):
-        """Only response-read failure is pair evidence; upload/ambiguous delivery surfaces."""
+        """Only response-read failure is pair evidence.
+
+        Upload stalls are retried by the transport while the request is still
+        pre-delivery; arriving here means that bounded budget is exhausted, so
+        the unchanged body surfaces instead of re-uploading it across slots.
+        """
         if error.failure_stage != 'read':
             slot.release()
             logger.warning(
@@ -726,6 +807,23 @@ class DispatchFailurePolicy:
         """Explicit cancellation releases a reservation without a health failure."""
         slot.release()
         raise error
+
+
+def _provider_hold_seconds(error):
+    """Wait for the latest finite positive deadline the provider supplied."""
+    signals = getattr(error, 'provider_rate_signals', None)
+    stated = [getattr(error, 'retry_after_s', None), getattr(signals, 'retry_after_s', None)]
+    if getattr(signals, 'remaining', None) == 0:
+        stated.append(getattr(signals, 'reset_s', None))
+    seconds = 0.0
+    for value in stated:
+        try:
+            value = float(value or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(value) and value > seconds:
+            seconds = value
+    return seconds
 
 
 class ChatFailurePolicy(DispatchFailurePolicy):

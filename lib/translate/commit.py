@@ -8,9 +8,6 @@ blobs, and process-local serialization are deliberately outside this module.
 The turn projection revision is the concurrency boundary.  A stale writer
 re-reads the latest projection and reapplies only its translation-owned fields,
 so unrelated terminal metadata and sibling enrichment cannot be clobbered.
-An accepted input's send verdict is first-verdict-wins instead
-(``record_input_translation_verdict``): it never rewrites a settled verdict or
-edited text.
 """
 
 from __future__ import annotations
@@ -300,6 +297,36 @@ def content_guard_refusal_recorded(projection: Mapping[str, Any]) -> bool:
     return False
 
 
+#: Provider/route availability verdicts. A turn that reached one waited out a
+#: full translation deadline without a provider; re-spawning it on every boot
+#: or conversation open only repeats that wait. The 2026-11-26 outage left 30
+#: translation, 104 provider and 75 sync carriers active while ordinary reads
+#: timed out behind them.
+TRANSLATION_UNAVAILABLE_REASONS = frozenset({'timeout', 'no_slot'})
+
+
+def translation_unavailable_recorded(projection: Mapping[str, Any]) -> bool:
+    """Whether this turn's last terminal verdict was provider unavailability.
+
+    Unlike a content refusal, this says nothing about the text; it says the
+    provider could not answer that attempt. The marker stays visible and a
+    later attempt (a new Turn or an operator retry) may still succeed, but the
+    boot/open sweep must not fan the same unavailable provider out again.
+    """
+    from lib.turn_projection_patch import normalize_projection_document
+
+    normalized = normalize_projection_document(projection)
+    translation = normalized.get('translation')
+    markers = [normalized.get('_translateFailed')]
+    if isinstance(translation, Mapping):
+        markers.extend((translation.get('sendFailure'), translation.get('failure')))
+    return any(
+        isinstance(marker, Mapping)
+        and marker.get('reason') in TRANSLATION_UNAVAILABLE_REASONS
+        for marker in markers
+    )
+
+
 def mark_turn_translation_failed(
     conversation_id: str,
     turn_id: str,
@@ -457,14 +484,11 @@ def record_input_translation_verdict(
 ) -> dict[str, Any]:
     """Record an accepted input's first send-translation verdict; return its Turn.
 
-    The attempt records it at worker entry when the translation already
-    finished, otherwise when the translation completes; an attempt whose
-    Coordinator request account pinned the authored revision first records
-    none, so authority pinned to the input Turn's projection revision never
-    sees it move (``lib.tasks_pkg.input_translation``). First verdict wins: a Turn
-    that already carries a verdict, or whose content is no longer
-    ``authored_text`` (a human edit), is returned unchanged rather than
-    overwritten with a translation of superseded text.
+    The accepted attempt's worker records it before the first model request;
+    later Turns read the settled projection. First verdict wins: a Turn that
+    already carries a verdict, or whose content is no longer ``authored_text``
+    (a human edit), is returned unchanged rather than overwritten with a
+    translation of superseded text.
     """
     if (translated_text is None) == (failure_reason is None):
         raise ValueError("Exactly one of translated_text or failure_reason is required")

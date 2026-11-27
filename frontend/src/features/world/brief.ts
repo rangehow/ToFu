@@ -51,6 +51,7 @@ export interface BriefJournal {
   days: Array<{ start: number; entries: BriefEntry[] }>;
   files: BriefFile[];
   more: boolean; loadingMore: boolean;
+  error: string;
 }
 export interface Brief {
   person: Person;
@@ -146,11 +147,11 @@ export function projectJournal(journal: Journal): BriefJournal {
   return {
     status: journal.status,
     days: deliverableDays(timeline).map(day => ({ start: day.start, entries: day.items.map(item => entries.get(item.id)!) })),
-    files, more: Boolean(journal.nextCursor), loadingMore: journal.loadingMore,
+    files, more: Boolean(journal.nextCursor), loadingMore: journal.loadingMore, error: journal.error,
   };
 }
 
-const NO_JOURNAL: Journal = { status: 'unavailable', items: [], taskTitles: new Map(), nextCursor: null, loadingMore: false };
+const NO_JOURNAL: Journal = { status: 'unavailable', items: [], taskTitles: new Map(), nextCursor: null, loadingMore: false, error: '' };
 
 export function projectBrief(person: Person, input: TeamInput | undefined, now: number, focus?: DocumentRef, journal: Journal = NO_JOURNAL): Brief {
   const brief: Brief = {

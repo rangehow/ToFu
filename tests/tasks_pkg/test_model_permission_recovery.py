@@ -201,3 +201,155 @@ def test_content_filter_is_not_treated_as_permission(harness):
     assert [model for model, _tag in harness['streams']] == ['kimi-k3.1-pro']
     assert result['finish_reason'] == 'content_filter'
     assert harness['rescues'] == 0
+
+@pytest.mark.parametrize('status_code', [0, 404])
+def test_proven_model_route_missing_uses_configured_fallback(harness, status_code):
+    from lib.llm.llm_errors import ModelRouteMissingError
+    harness['fallback'] = 'glm-5.3'
+    harness['script'] = [
+        ModelRouteMissingError('no route for selected model', 'kimi-k3.1-pro',
+                               status_code=status_code),
+        _result('continued after model route failure'),
+    ]
+    task = _task()
+    result = _call(task)
+    assert [model for model, _tag in harness['streams']] == ['kimi-k3.1-pro', 'glm-5.3']
+    assert result['assistant_msg']['content'] == 'continued after model route failure'
+    assert result['model'] == 'glm-5.3'
+    assert task['_fallback_from'] == 'kimi-k3.1-pro'
+    assert task['_fallback_model'] == 'glm-5.3'
+    assert task['_fallback_kind'] == 'upstream_error'
+    assert 'no route for selected model' in task['_fallback_reason']
+    assert harness['rescues'] == 0
+
+
+def test_model_route_missing_respects_explicit_no_fallback(harness, monkeypatch):
+    from lib.llm.llm_errors import ModelRouteMissingError
+    harness['fallback'] = 'glm-5.3'
+    harness['script'] = [ModelRouteMissingError('no route for selected model', 'kimi-k3.1-pro')]
+    monkeypatch.setattr(_retry, '_get_fallback_model',
+                        lambda task: '' if task['config'].get('disableModelFallback') else harness['fallback'])
+    task = _task()
+    task['config']['disableModelFallback'] = True
+    with pytest.raises(ModelRouteMissingError):
+        _call(task)
+    assert len(harness['streams']) == 1
+    assert harness['rescues'] == 0
+    assert '_fallback_model' not in task
+
+
+def test_generic_invalid_prompt_never_gets_model_route_recovery(harness):
+    from lib.llm.llm_errors import BadRequestError
+    harness['fallback'] = 'glm-5.3'
+    harness['script'] = [BadRequestError('invalid_prompt: invalid message history')]
+    with pytest.raises(BadRequestError):
+        _call(_task())
+    assert len(harness['streams']) == 1
+    assert harness['rescues'] == 0
+
+
+@pytest.mark.parametrize('error_kind', ['route-missing', 'permission'])
+def test_availability_failure_discards_only_unverified_round_before_fallback(harness, monkeypatch, error_kind):
+    from lib.llm.llm_errors import ModelRouteMissingError
+    calls, restarts = [], []
+    task = _task()
+    task['content'] = 'Saved earlier work.'
+    task['_round_base_content'] = task['content']
+
+    class SpeculativeTools:
+        def on_ready(self, *_args, **_kwargs):
+            pass
+        def on_provider_attempt_restart(self, *, reason=''):
+            restarts.append(reason)
+
+    def stream(current, body, **kwargs):
+        calls.append(body['model'])
+        if len(calls) == 1:
+            current['content'] += 'Unverified partial.'
+            if error_kind == 'permission':
+                raise PermissionError_('primary model unavailable')
+            raise ModelRouteMissingError('no route for selected model', 'kimi-k3.1-pro')
+        assert current['content'] == 'Saved earlier work.'
+        return _result('fallback answer')
+
+    harness['fallback'] = 'glm-5.3'
+    monkeypatch.setattr(_transport, 'stream_llm_response', stream)
+    result = call_mod._llm_call_with_fallback(
+        task, {'model': 'kimi-k3.1-pro'}, 'kimi-k3.1-pro', 1, 512, True, None,
+        [{'role': 'user', 'content': 'continue'}], 'medium', True, {}, [],
+        on_tool_call_ready=SpeculativeTools().on_ready)
+    assert result['assistant_msg']['content'] == 'fallback answer'
+    assert calls == ['kimi-k3.1-pro', 'glm-5.3']
+    assert restarts == ['provider attempt failed']
+    assert task['content'] == 'Saved earlier work.'
+
+
+@pytest.mark.parametrize('message', ['Conversation does not exist', 'Tool result does not exist'])
+def test_ambiguous_does_not_exist_never_authorizes_model_fallback(harness, message):
+    from lib.llm.llm_errors import BadRequestError, ModelRouteMissingError, _classify_http_error
+    import json
+    try:
+        _classify_http_error(400, json.dumps({'error': {'message': message}}),
+                             'kimi-k3.1-pro', '[test]')
+    except BadRequestError as error:
+        assert not isinstance(error, ModelRouteMissingError)
+        rejection = error
+    else:
+        raise AssertionError('expected a request-scoped error')
+    harness['fallback'] = 'glm-5.3'
+    harness['script'] = [rejection]
+    with pytest.raises(BadRequestError):
+        _call(_task())
+    assert len(harness['streams']) == 1
+    assert harness['rescues'] == 0
+
+
+def test_structured_model_not_found_code_remains_model_recoverable(harness):
+    from lib.llm.llm_errors import ModelRouteMissingError, _classify_http_error
+    raw = '{"error":{"code":"model_not_found","message":"Resource does not exist"}}'
+    try:
+        _classify_http_error(400, raw, 'kimi-k3.1-pro', '[test]')
+    except ModelRouteMissingError as error:
+        rejection = error
+    else:
+        raise AssertionError('expected the model route error')
+    harness['fallback'] = 'glm-5.3'
+    harness['script'] = [rejection, _result('continued')]
+    result = _call(_task())
+    assert result['assistant_msg']['content'] == 'continued'
+    assert len(harness['streams']) == 2
+
+
+def test_retire_before_any_stream_entry_needs_no_round_lock_or_base():
+    from lib.tasks_pkg.round_retry import retire_round_attempt
+    calls = []
+    class ToolOwner:
+        def on_ready(self):
+            pass
+        def on_provider_attempt_restart(self, *, reason):
+            calls.append(reason)
+    task = {'content': 'previously accepted work'}
+    retire_round_attempt(task, 4, ToolOwner().on_ready, reason='provider attempt failed')
+    assert task['content'] == 'previously accepted work'
+    assert calls == ['provider attempt failed']
+
+
+def test_failure_before_stream_entry_cannot_restore_a_stale_prior_round_base(harness, monkeypatch):
+    from lib.llm import PermissionError_
+    task = _task()
+    task['content'] = 'accepted previous answer'
+    task['_round_base_content'] = 'older history'
+    task['_round_base_thinking'] = ''
+    calls = []
+    def stream(current, body, **kwargs):
+        calls.append(body['model'])
+        if len(calls) == 1:
+            raise PermissionError_('before provider stream')
+        assert current['content'] == 'accepted previous answer'
+        return _result('continued')
+    harness['fallback'] = 'glm-5.3'
+    monkeypatch.setattr(_transport, 'stream_llm_response', stream)
+    result = _call(task)
+    assert result['assistant_msg']['content'] == 'continued'
+    assert task['content'] == 'accepted previous answer'
+    assert calls == ['kimi-k3.1-pro', 'glm-5.3']

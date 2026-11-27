@@ -8,7 +8,9 @@ not a local estimate — a request without a covered key answers ``401``/``403``
 and is reported as unavailable rather than converted into a zero.
 
 The API key never leaves this module except as the upstream ``Authorization``
-header: callers receive meter values and a secret-free ``reason`` only.
+header: callers receive meter values and a secret-free ``reason`` only.  The
+plan-provider registry itself (which plans publish a usage API at all) is owned
+by ``lib.provider.plan_quota``.
 """
 
 from __future__ import annotations
@@ -97,50 +99,8 @@ def _unavailable(reason: str) -> dict:
     return {'source': 'provider_api', 'status': 'unavailable', 'reason': reason}
 
 
-def _plan_secret_reference(document: Mapping) -> str:
-    """The connected plan's enabled API-key secret reference, or ``''``."""
-    access_ids = {
-        row.get('provider_access_id')
-        for row in document.get('provider_accesses') or ()
-        if isinstance(row, Mapping) and row.get('provider_id') == PLAN_KEY
-    }
-    for row in document.get('credentials') or ():
-        if not isinstance(row, Mapping):
-            continue
-        if row.get('provider_access_id') not in access_ids:
-            continue
-        if not row.get('enabled') or row.get('kind') != 'api_key':
-            continue
-        reference = str(row.get('secret_reference') or '')
-        if reference:
-            return reference
-    return ''
-
-
-def read_opencode_go_usage(repository, boundary) -> dict:
-    """One authenticated read of the connected plan's meters; never raises.
-
-    ``repository`` is the owner-bound model-routing repository: provider
-    identity and the secret reference are read from the caller's own
-    authority snapshot, and the plaintext key is resolved only for this one
-    outbound request.
-    """
-    try:
-        authority = repository.get(boundary)
-        reference = _plan_secret_reference(authority.document)
-        if not reference:
-            return _unavailable('not_connected')
-        from lib.model_routing.dispatch_adapter import decode_credential_secret
-
-        api_key, _oauth, _headers = decode_credential_secret(
-            repository.resolve_secret(boundary, reference), kind='api_key')
-        if not api_key:
-            return _unavailable('credential_unavailable')
-    except Exception as error:
-        # Repository/credential failures stay a typed absence, never a zero.
-        logger.debug('[OpenCodeGoUsage] plan credential unavailable: %s', error)
-        return _unavailable('credential_unavailable')
-
+def _read_one(api_key: str, *, now: float | None = None) -> dict:
+    """One authenticated read of one plan key's meters; never raises."""
     from lib.http_transport.client import http_get
 
     try:
@@ -158,7 +118,7 @@ def read_opencode_go_usage(repository, boundary) -> dict:
         content = getattr(response, 'content', b'') or b''
         if len(content) > _MAX_RESPONSE_BYTES:
             return _unavailable('response_too_large')
-        snapshot = parse_opencode_go_usage(response.json())
+        snapshot = parse_opencode_go_usage(response.json(), now=now)
     except Exception as error:
         logger.debug('[OpenCodeGoUsage] usage read failed: %s', error)
         return _unavailable('network_failed')
@@ -167,28 +127,91 @@ def read_opencode_go_usage(repository, boundary) -> dict:
     return {'status': 'ok', **snapshot}
 
 
-#: Plan key → provider-usage reader. A plan without an entry keeps its local
-#: record only; this is where a provider with a documented usage API joins.
-PLAN_READERS = {PLAN_KEY: read_opencode_go_usage}
+def read_opencode_go_usage(repository, boundary) -> dict:
+    """Read every connected Go account's meters; never raises.
 
+    ``repository`` is the owner-bound model-routing repository: provider
+    identity and secret references are read from the caller's own authority
+    snapshot, and each plaintext key is resolved only for its own outbound
+    request. One key's failure never hides a sibling account's reading.
+    """
+    from lib.oauth.plan_accounts import account_id_for_credential, plan_credentials
+    from lib.subscription_quota import account_quota_cache_key, record_subscription_quota
 
-def load_plan_quotas(repository, boundary, plan_provider_ids) -> dict:
-    """Provider usage for each connected plan that publishes an API."""
-    quotas = {}
-    for provider_id in plan_provider_ids:
-        reader = PLAN_READERS.get(provider_id)
-        if reader is None:
+    try:
+        authority = repository.get(boundary)
+    except Exception as error:
+        logger.debug('[OpenCodeGoUsage] authority unavailable: %s', error)
+        return _unavailable('credential_unavailable')
+    credentials = [row for row in plan_credentials(authority.document, PLAN_KEY)
+                   if row.get('enabled', True)]
+    if not credentials:
+        return _unavailable('not_connected')
+    from lib.model_routing.dispatch_adapter import decode_credential_secret
+
+    accounts: dict[str, dict] = {}
+    default_account_id = None
+    account_rows = {
+        row.get('credential_id'): row
+        for row in authority.document.get('subscription_accounts') or ()
+        if row.get('provider') == PLAN_KEY and row.get('credential_id')
+    }
+    for credential in credentials:
+        credential_id = str(credential.get('credential_id') or '')
+        if not credential_id:
             continue
-        quotas[provider_id] = reader(repository, boundary)
-    return quotas
+        account_id = account_id_for_credential(PLAN_KEY, credential_id)
+        row = account_rows.get(credential_id) or {}
+        if row.get('is_default'):
+            default_account_id = account_id
+        reference = str(credential.get('secret_reference') or '')
+        if not reference:
+            accounts[account_id] = _unavailable('credential_unavailable')
+            continue
+        try:
+            api_key, _oauth, _headers = decode_credential_secret(
+                repository.resolve_secret(boundary, reference), kind='api_key')
+        except Exception as error:
+            logger.debug('[OpenCodeGoUsage] account credential unavailable: %s', error)
+            accounts[account_id] = _unavailable('credential_unavailable')
+            continue
+        if not api_key:
+            accounts[account_id] = _unavailable('credential_unavailable')
+            continue
+        reading = _read_one(api_key)
+        accounts[account_id] = reading
+        if reading.get('status') == 'ok':
+            record_subscription_quota(
+                {'provider': PLAN_KEY, 'source': 'usage_api',
+                 'captured_at': reading.get('captured_at'),
+                 'windows': reading.get('windows') or []},
+                cache_key=account_quota_cache_key(PLAN_KEY, account_id))
+    if not accounts:
+        return _unavailable('credential_unavailable')
+    if len(accounts) == 1 and next(iter(accounts.values())).get('status') != 'ok':
+        # An unavailable single reading keeps its historical exact shape.
+        return next(iter(accounts.values()))
+    summary = {
+        'source': 'provider_api',
+        'status': 'ok',
+        'captured_at': int(time.time()),
+        'accounts': accounts,
+    }
+    if default_account_id:
+        summary['default_account_id'] = default_account_id
+    # Preserve the single-account top-level projection consumed by earlier
+    # clients while the per-account map serves the unified inventory.
+    if len(accounts) == 1:
+        only = next(iter(accounts.values()))
+        summary.update({key: value for key, value in only.items()
+                        if key != 'status'})
+    return summary
 
 
 __all__ = [
     'METER_ORDER',
     'PLAN_KEY',
-    'PLAN_READERS',
     'USAGE_URL',
-    'load_plan_quotas',
     'parse_opencode_go_usage',
     'read_opencode_go_usage',
 ]

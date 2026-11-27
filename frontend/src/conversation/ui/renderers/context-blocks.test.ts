@@ -26,6 +26,38 @@ describe('renderOriginBlock', () => {
       expect(node.hidden).toBe(true);
     });
 
+  it('names a forwarded owner answer and restates its question', () => {
+    const node = render({
+      blockId: 'origin', initiator: 'human',
+      forwardedFrom: {
+        conversationId: 'router-conversation-123456', turnId: 'router-turn',
+        questionId: 'hg_9c30b4894d4c',
+        question: '是否给百炼 Token Plan 一个只读 RAM AccessKey？',
+      },
+    });
+    expect(node.hidden).toBe(false);
+    expect(node.querySelector('.forwarded-msg-banner')).not.toBeNull();
+    expect(node.querySelector('.forwarded-msg-label')?.textContent)
+      .toContain('Forwarded from the Global Router');
+    expect(node.querySelector('.forwarded-msg-answer')?.textContent)
+      .toContain('hg_9c30b4894d4c');
+    expect(node.querySelector('.forwarded-msg-question')?.textContent)
+      .toContain('只读 RAM AccessKey');
+    expect(node.querySelector('.forwarded-msg-banner .conversation-origin-link')
+      ?.getAttribute('data-operation')).toBe('router-conversation-123456');
+  });
+
+  it('still marks a forward that answers no question as a forward', () => {
+    const node = render({
+      blockId: 'origin', initiator: 'human',
+      forwardedFrom: { conversationId: 'router-conversation', turnId: 'router-turn' },
+    });
+    expect(node.querySelector('.forwarded-msg-label')?.textContent)
+      .toContain('Forwarded from the Global Router');
+    expect(node.querySelector('.forwarded-msg-answer')).toBeNull();
+    expect(node.querySelector('.forwarded-msg-question')).toBeNull();
+  });
+
   it('keeps the peer source and Brain dispatch facts', () => {
     expect(render({ blockId: 'origin', initiator: 'peer', sourceConversationId: 'conv-1234567890' })
       .querySelector('.peer-msg-from')?.textContent).toBe('conv conv-123');

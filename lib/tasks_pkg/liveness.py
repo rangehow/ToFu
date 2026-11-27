@@ -29,7 +29,10 @@ Silence never counts before ``silence_origin``: the end of the task's last
 explained wait (the reaper stamps ``EXPLAINED_AT_KEY`` while it observes one) or
 the last host filesystem recovery. I/O blocked on a stale mount cannot be
 interrupted, so a verdict issued during a freeze could only destroy work at the
-moment it resumes.
+moment it resumes. A provider quota/limit hold is an explained wait owned by
+``tasks_pkg.provider_wait``: the dispatcher blocks on the provider's own reset
+signal, and the marker expires at that deadline, so a worker that never resumes
+after its provider window is still reaped.
 
 Ladder: a live foreground command whose own output has been silent past the
 threshold is interrupted (partial output returns to the model and the agent

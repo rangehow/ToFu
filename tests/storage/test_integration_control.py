@@ -1371,3 +1371,54 @@ def test_stable_gate_cannot_bypass_new_head_divergence_acknowledgement(
     with pytest.raises(control.IntegrationError, match='explicitly acknowledge'):
         control.promote_stable(str(repository), user_id=1)
     assert _run(repository, 'git', 'rev-parse', control._STABLE_REF) == stable
+
+
+def test_checkpoint_captures_a_shell_heredoc_append_before_any_file_tool(
+        repository: Path, tmp_path: Path) -> None:
+    """A Worker that only used the shell still has its bytes in the checkpoint.
+
+    No checkpoint exists at write time: the minting call is the settlement
+    receiver or this explicit tool, never a tool handler. Once capture runs it
+    observes the whole checkout, so a shell-only append is not lost.
+    """
+    writer = _worktree(repository, tmp_path / 'shell-append-writer')
+    subprocess.run(
+        ['/bin/sh', '-c', "mkdir -p docs && cat >> docs/notes.md <<'EOF'\nshell only\nEOF\n"],
+        cwd=writer, check=True)
+    subprocess.run(
+        ['/bin/sh', '-c', "cat >> shared.txt <<'EOF'\nappended\nEOF\n"],
+        cwd=writer, check=True)
+    assert _run(repository, 'git', 'for-each-ref', 'refs/tofu/checkpoints') == ''
+
+    control.register_workspace(str(repository), 'shell-append', str(writer), user_id=1)
+    result = control.checkpoint_workspace(str(repository), 'shell-append', user_id=1)
+
+    assert _run(repository, 'git', 'show',
+                f"{result['checkpointSha']}:docs/notes.md") == 'shell only'
+    assert _run(repository, 'git', 'show',
+                f"{result['checkpointSha']}:shared.txt") == 'base\nappended'
+
+
+def test_recapture_mints_a_new_checkpoint_only_when_bytes_changed(
+        repository: Path, tmp_path: Path) -> None:
+    """A re-capture of unchanged bytes returns the existing checkpoint.
+
+    This is why "no new checkpoint appeared" is not by itself a missing
+    checkpoint: the capture reports the commit that already holds those bytes,
+    and only changed bytes mint a new one.
+    """
+    writer = _worktree(repository, tmp_path / 'recapture-writer')
+    control.register_workspace(str(repository), 'recapture', str(writer), user_id=1)
+    head = _run(repository, 'git', 'rev-parse', 'HEAD')
+
+    clean = control.checkpoint_workspace(str(repository), 'recapture', user_id=1)
+    assert clean['checkpointSha'] == head
+
+    (writer / 'work.txt').write_text('work\n', encoding='utf-8')
+    changed = control.checkpoint_workspace(str(repository), 'recapture', user_id=1)
+    assert changed['checkpointSha'] != head
+    assert _run(repository, 'git', 'show',
+                f"{changed['checkpointSha']}:work.txt") == 'work'
+
+    reused = control.checkpoint_workspace(str(repository), 'recapture', user_id=1)
+    assert reused['checkpointSha'] == changed['checkpointSha']

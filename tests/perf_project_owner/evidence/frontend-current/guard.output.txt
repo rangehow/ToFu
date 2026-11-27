@@ -1,0 +1,5 @@
+seccomp verified: all socket() families denied; only unnamed AF_UNIX socketpair allowed
+descendant socket-creation guard verified
+seccomp verified: all socket() families denied; only unnamed AF_UNIX socketpair allowed
+inherited high fd closed
+scratch environment and exec-target socket guard verified

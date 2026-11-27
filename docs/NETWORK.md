@@ -46,6 +46,54 @@ boundary, with request-scoped policy and typed failures. Alternatives rejected:
 per-channel retries; changing timeout numbers; probing with business requests;
 global monkeypatching of requests/httpx; treating every timeout as replay-safe.
 
+## Upstream proxy node rotation
+
+A configured proxy can be healthy while the node it selected is not.
+`lib/http_transport/proxy_rotation.py` is an action on the proxy layer, not
+another route selector: it repairs the node *behind* the configured proxy, so
+every existing route heals without a per-destination decision.
+
+It discovers the running local mihomo (process arguments plus the read-only
+`external-controller`/`secret` fields), probes every leaf member of the
+Selector that the target's rule uses through `GET /proxies/{name}/delay` (a
+real HTTP request through that node, not a TCP ping), selects the first node
+whose probe passed, verifies the target once through the same shared route
+construction (`lib.proxy.network_route_specs` +
+`lib.network_routes.probe_route`), and rolls back before trying the next
+probed candidate when that verification fails. The current selection is probed
+first, so a working node is never moved. Only runtime selection changes go
+through the controller; the mihomo configuration file is never modified, and
+the controller is restricted to loopback so a secret cannot be sent elsewhere.
+Dry-run is the default (`--apply` changes a selection), and every run writes a
+`proxy_node_rotation` audit record with the current-node verdict, each
+candidate's probe result, the chosen node, the end-to-end result and rollback
+state. All candidates failing returns a report naming each one and its
+failure; a successful switch is not escalated.
+
+Problem: the shared route layer could only choose among configured proxy
+routes, so a dead upstream node made every request on that route fail —
+`chatgpt.com` failed with `SSL_ERROR_SYSCALL` while another destination worked
+through the same local proxy. Decision: repair the upstream node at the proxy
+layer, using the provider's runtime API, and keep route admission unchanged.
+Alternatives rejected: a second domain-local route selector; replaying the
+business request against each node; writing `config.yaml`; treating a TCP
+connect as proof that a node works; switching to a node whose probe failed.
+
+```sh
+# Dry-run (default): probe the current node and its siblings, report only.
+python3 -m lib.http_transport.proxy_rotation --target https://chatgpt.com/
+# Apply the first node that passes the probe, then verify end to end.
+python3 -m lib.http_transport.proxy_rotation --target https://chatgpt.com/ --apply
+```
+
+The delay endpoint's `timeout` field is the provider's probe budget (named
+`MIHOMO_DELAY_TIMEOUT_MS`, not a product knob); the controller client's read
+bound is derived from it. Verification:
+`tests/proxy/test_proxy_node_rotation.py` covers probe, choice, apply,
+post-switch verification, rollback, all-candidates-failed, dry-run, rule-based
+group discovery, loopback/secret constraints, and a real loopback HTTP
+controller exercising the actual PUT/DELAY client.
+
 ## Provider pacing
 
 A provider that limits requests per window states the limit only in its
@@ -132,6 +180,10 @@ The executable contract is `tests/proxy/test_unified_network.py`, plus route,
 proxy, HTTP-client, subscription-stream and channel suites. Fault injection
 covers unavailable routes, one delivered body, multipart preparation, ambiguous
 delivery, bypass rules, origin isolation and both async response modes.
+`tests/proxy/test_search_route_recovery_boundary.py` also exercises the actual
+search host transport with a controlled loopback origin and proxy: origin
+isolation, route and engine recovery, concurrent probe sharing, partial search
+results, and source-ban admission. It does not measure Internet availability.
 Provider pacing is specified by `tests/proxy/test_provider_pacing.py` (fake
 clock), `tests/llm_dispatch/test_provider_pacing_admission.py` (dispatch
 admission and lane choice) and
@@ -144,9 +196,9 @@ managed transports on a scaled clock.
 
 OAuth helpers in `lib/oauth/http.py` and model request preparation carry explicit
 subscription scope, including future provider hosts. The public
-`lib.http_transport` facade serves optional plugins. Search 0.12.27 exposes
-prepared-Requests, HTTPX-client and anonymous-browser proxy ports; its host
-binding uses this same authority, without an independent HTTP failover chain.
+`lib.http_transport` facade serves optional plugins. The search package exposes prepared-Requests, HTTPX-client and
+anonymous-browser proxy ports; its host binding uses this same authority,
+without an independent HTTP failover chain.
 Browser contexts select their initial destination's route; their subresources
 and redirects retain the browser's context-wide proxy semantics. Command
 transport probes reuse the route specifications with their credential policy.
@@ -167,6 +219,27 @@ a successful one, so restarts follow the shared circuit schedule
 A library that would fetch an asset on first use does not run on a request
 path: tokenizer vocabularies ship with the install, so token counting opens no
 connection ([context engineering](modules/context_engineering.md)).
+
+### Interpreting search and route health
+
+Search engine health and outbound route health are separate, process-local
+observations. `tofu_search.search._common` owns the per-engine breaker; its
+orchestrator can also report an unfinished recovery probe as `circuit_open`
+even while that probe is still running. The fetch package owns a separate
+per-domain breaker. Neither label identifies a shared route failure by itself.
+The host's `lib.network_routes.RouteManager` scores each origin and concrete
+route: a generic HTTP response proves route reachability, while its status or
+content can still be rejected by the engine. A failed origin does not open
+another origin's route circuit even when both use the same configured proxy.
+An actual shared proxy or egress failure can nevertheless affect several
+origins independently and needs independent route or transport evidence.
+
+Route probes reopen an eligible path; a successful real request clears its
+connection backoff debt. Route status is in-memory and belongs to the process
+that made the request. The status projection does not expose a last-success
+time, and a successful reachability probe is not proof that a search engine
+returned usable results. A new process or a different host's status cannot
+reconstruct the execution process's earlier breaker state.
 
 Connection pools retain idle connections without limiting active requests.
 Configuration generations retire idle proxy pools; active response streams

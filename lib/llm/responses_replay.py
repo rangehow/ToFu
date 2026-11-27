@@ -17,6 +17,12 @@ import json
 from lib.llm.responses_state_origin import STATE_ORIGIN_TYPE
 
 REPLAY_ORDER_TYPE = 'tofu_replay_order'
+CUSTOM_CALLS_TYPE = 'tofu_custom_call_projection'
+
+
+def custom_arguments(raw):
+    """Represent a Responses freeform string in the canonical JSON-object IR."""
+    return json.dumps({'input': raw}, ensure_ascii=False, separators=(',', ':'))
 MAX_REPLAY_ORDER_ENTRIES = 4096  # The existing Responses output-index vocabulary.
 MAX_REPLAY_MESSAGE_TEXT_BYTES = 256 * 1024  # Existing phase replay text boundary.
 
@@ -65,7 +71,9 @@ def _projection(message):
 def _native_call_projection(item, reverse):
     projected = {'id': item.get('call_id', ''), 'type': 'function',
                  'name': reverse.get(item.get('name', ''), item.get('name', '')),
-                 'arguments': item.get('arguments') or ''}
+                 'arguments': (custom_arguments(item.get('input', ''))
+                               if item.get('type') == 'custom_tool_call'
+                               else item.get('arguments') or '')}
     caller = deepcopy(item.get('caller'))
     agent = item.get('agent')
     if isinstance(agent, dict) and agent.get('agent_name'):
@@ -76,6 +84,50 @@ def _native_call_projection(item, reverse):
     if caller is not None:
         projected['caller'] = caller
     return projected
+
+
+def capture_custom_calls(output, message, *, tool_name_reverse=None):
+    """Bind only occurrence indices to canonical calls, never retain executable input."""
+    native = [item for item in output or ()
+              if isinstance(item, dict) and item.get('type') in
+              ('function_call', 'custom_tool_call')]
+    indices = [index for index, item in enumerate(native)
+               if item.get('type') == 'custom_tool_call']
+    if not indices:
+        return None
+    calls = message.get('tool_calls') or []
+    reverse = tool_name_reverse or {}
+    try:
+        if (len(native) != len(calls) or any(
+                _native_call_projection(item, reverse) != _call_projection(call)
+                for item, call in zip(native, calls))):
+            raise ReplayOrderError()
+        return {'type': CUSTOM_CALLS_TYPE, 'version': 1, 'indices': indices,
+                'indices_digest': _digest(indices),
+                'projection_digest': _digest([_call_projection(call) for call in calls])}
+    except (ReplayOrderError, AttributeError, TypeError):
+        return {'type': CUSTOM_CALLS_TYPE, 'version': 1, 'error': True}
+
+
+def custom_call_indices(message):
+    """Validate the occurrence witness against the current canonical calls."""
+    markers = [item for item in message.get('_responses_items') or ()
+               if isinstance(item, dict) and item.get('type') == CUSTOM_CALLS_TYPE]
+    if not markers:
+        return frozenset()
+    if len(markers) != 1:
+        raise ReplayOrderError()
+    marker = markers[0]
+    indices = marker.get('indices')
+    calls = message.get('tool_calls') or []
+    if (marker.get('version') != 1 or marker.get('error')
+            or not isinstance(indices, list) or not indices
+            or any(type(i) is not int or i < 0 or i >= len(calls) for i in indices)
+            or len(set(indices)) != len(indices)
+            or marker.get('indices_digest') != _digest(indices)
+            or marker.get('projection_digest') != _digest([_call_projection(call) for call in calls])):
+        raise ReplayOrderError()
+    return frozenset(indices)
 
 
 def _message_item(item):
@@ -109,12 +161,13 @@ def capture_replay_order(output, message, native_items, *, tool_name_reverse=Non
     saved = list(native_items or [])
     opaque_indices = [index for index, item in enumerate(saved)
                       if item.get('type') != 'message']
-    if not opaque_indices:
+    if not opaque_indices and not any(
+            item.get('type') == 'custom_tool_call' for item in output or ()):
         return saved
     # Canonical opaque -> prose -> calls already preserves the native order.
     # Historical sidecars need no new marker or duplicated phase text there.
     kinds = [item.get('type') for item in output or []]
-    ranks = [2 if kind == 'function_call' else 1 if kind == 'message' else 0
+    ranks = [2 if kind in ('function_call', 'custom_tool_call') else 1 if kind == 'message' else 0
              for kind in kinds]
     if ranks == sorted(ranks):
         return saved
@@ -136,7 +189,7 @@ def capture_replay_order(output, message, native_items, *, tool_name_reverse=Non
         reverse = tool_name_reverse or {}
         for item in output:
             kind = item.get('type')
-            if kind == 'function_call':
+            if kind in ('function_call', 'custom_tool_call'):
                 positions = call_positions[_digest(_native_call_projection(item, reverse))]
                 if not positions:
                     raise ReplayOrderError()
@@ -175,7 +228,8 @@ def capture_replay_order(output, message, native_items, *, tool_name_reverse=Non
     return [*saved, marker]
 
 
-def ordered_replay(message, function_calls, *, allowed_types):
+def ordered_replay(message, function_calls, *, allowed_types,
+                   omit_unencrypted_reasoning=False):
     """Return proven order, or None for historical sidecars without a witness.
 
     Function references select current, already-validated canonical wire calls;
@@ -192,7 +246,7 @@ def ordered_replay(message, function_calls, *, allowed_types):
     # Dispatch appends the state-origin marker after this witness was
     # captured; it is provenance, not native output, so the digests skip it.
     native = [item for item in stored
-              if item.get('type') not in (REPLAY_ORDER_TYPE, STATE_ORIGIN_TYPE)]
+              if item.get('type') not in (REPLAY_ORDER_TYPE, STATE_ORIGIN_TYPE, CUSTOM_CALLS_TYPE)]
     if len(native) > MAX_REPLAY_ORDER_ENTRIES:
         raise ReplayOrderError()
     if marker.get('error'):
@@ -224,6 +278,9 @@ def ordered_replay(message, function_calls, *, allowed_types):
             seen_items.add(index)
             item = native[index]
             kind = item.get('type')
+            if (omit_unencrypted_reasoning and kind == 'reasoning'
+                    and not item.get('encrypted_content')):
+                continue
             if kind != 'message' and kind not in allowed_types:
                 raise ReplayOrderError('mandatory_continuity_unrepresentable')
             correlation = item.get('call_id') if 'call_id' in item else item.get('id')
@@ -236,6 +293,46 @@ def ordered_replay(message, function_calls, *, allowed_types):
             or seen_calls != set(range(len(function_calls)))):
         raise ReplayOrderError()
     return out
+
+
+def _retired_custom_order(message, kept):
+    """Filter a proven custom ordering witness when optional reasoning retires.
+
+    Invalid witnesses are retained unchanged so the next checked conversion
+    refuses; retirement may never launder changed canonical arguments or text.
+    """
+    stored = message.get('_responses_items') or []
+    markers = [item for item in stored if isinstance(item, dict)
+               and item.get('type') == REPLAY_ORDER_TYPE]
+    if not markers or not any(isinstance(item, dict) and item.get('type') == CUSTOM_CALLS_TYPE
+                              for item in stored):
+        return []
+    if len(markers) != 1:
+        return markers
+    marker = markers[0]
+    native = [item for item in stored if item.get('type') not in
+              (REPLAY_ORDER_TYPE, STATE_ORIGIN_TYPE, CUSTOM_CALLS_TYPE)]
+    try:
+        custom_call_indices(message)
+        ordered_replay(message, [{} for _ in message.get('tool_calls') or ()],
+                       allowed_types={item.get('type') for item in native})
+        kept_ids = {id(item) for item in kept}
+        indices = {}
+        for index, item in enumerate(native):
+            if id(item) in kept_ids:
+                indices[index] = len(indices)
+        sequence = []
+        for lane, index in marker['sequence']:
+            if lane == 'call':
+                sequence.append([lane, index])
+            elif index in indices:
+                sequence.append([lane, indices[index]])
+        remaining = [item for index, item in enumerate(native) if index in indices]
+        replacement = dict(marker, sequence=sequence, sequence_digest=_digest(sequence),
+                           native_digest=_digest(remaining))
+        return [replacement]
+    except (ReplayOrderError, AttributeError, TypeError, KeyError):
+        return markers
 
 
 def retire_foreign_lineage_state(messages, lineage: str) -> int:
@@ -267,8 +364,10 @@ def retire_foreign_lineage_state(messages, lineage: str) -> int:
         if len(kept) == len(items):
             continue
         retired += len(items) - len(kept)
+        retained_order = _retired_custom_order(message, kept)
         kept = [item for item in kept
                 if not (isinstance(item, dict) and item.get('type') == REPLAY_ORDER_TYPE)]
+        kept.extend(retained_order)
         if not _carries_encrypted_state(kept):
             kept = [item for item in kept if not _is_marker(item)]
         if kept:
@@ -299,8 +398,10 @@ def retire_rejected_reasoning_state(messages) -> int:
         if len(kept) == len(items):
             continue
         retired += len(items) - len(kept)
+        retained_order = _retired_custom_order(message, kept)
         kept = [item for item in kept
                 if not (isinstance(item, dict) and item.get('type') == REPLAY_ORDER_TYPE)]
+        kept.extend(retained_order)
         if not any(isinstance(item, dict) and item.get('encrypted_content') for item in kept):
             kept = [item for item in kept
                     if not (isinstance(item, dict) and item.get('type') == STATE_ORIGIN_TYPE)]

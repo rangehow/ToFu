@@ -106,6 +106,33 @@ class TestSubscriptionQuotaClassification:
         assert e.is_subscription_quota is True
         assert e.retry_after_s == pytest.approx(120, abs=1)
 
+    def test_coding_plan_prose_reset_is_subscription_quota(self):
+        """OpenCode Go states its 5-hour/weekly window as prose, not
+        resets_at: the slot must park for that window instead of cycling as a
+        generic 429 and leaving the conversation waiting."""
+        from lib.llm.llm_errors import RateLimitError
+        body = ('API HTTP 429: OpenCode Go usage limit reached (5-hour, '
+                'resets in 3h 9m). To keep going now, turn on Extra Usage.')
+        with pytest.raises(RateLimitError) as ei:
+            _classify(429, body)
+        e = ei.value
+        assert e.is_subscription_quota is True
+        assert e.is_quota is False
+        assert e.is_shared_contention is False
+        assert e.retry_after_s == pytest.approx(3 * 3600 + 9 * 60, abs=2)
+
+    def test_prose_weekly_reset_uses_existing_day_cap(self):
+        from lib.llm.llm_errors import parse_subscription_retry_after
+        assert parse_subscription_retry_after(
+            'OpenCode Go usage limit reached (weekly, resets in 3d 16h)'
+        ) == pytest.approx(86400.0)
+
+    def test_try_again_prose_reset(self):
+        from lib.llm.llm_errors import parse_subscription_retry_after
+        assert parse_subscription_retry_after(
+            'usage limit reached; try again in 20 minutes'
+        ) == pytest.approx(1200, abs=1)
+
 
 @pytest.mark.unit
 class TestSlotExplicitCooldown:

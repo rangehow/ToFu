@@ -80,13 +80,15 @@ def owner_process(tmp_path):
 def test_execution_role_sees_and_drives_extension_owned_by_another_process(
         tmp_path, owner_process, isolated_registry):
     from lib.browser import bridge_relay
-    from lib.browser.availability import browser_extension_availability
+    from lib.browser.availability import (
+        browser_capability_available, browser_extension_availability)
     from lib.browser.protocol import client_protocol
     from lib.browser.queue import (
         get_connected_clients, is_extension_connected, send_browser_command)
 
     # This process never saw a poll: locally the extension is absent.
     assert browser_extension_availability(int(OWNER))['available'] is False
+    assert browser_capability_available(int(OWNER)) is False
     record = json.loads((tmp_path / 'data' / 'browser-bridge-relay.json').read_text())
     assert record['host'] == '127.0.0.1' and record['pid'] == owner_process.pid
     assert oct(os.stat(tmp_path / 'data' / 'browser-bridge-relay.json').st_mode & 0o777) == '0o600'
@@ -95,6 +97,9 @@ def test_execution_role_sees_and_drives_extension_owned_by_another_process(
         process_role='execution', environ={'TOFU_PROJECT_PATH': str(tmp_path)}) == 'relay'
     assert browser_extension_availability(int(OWNER))['available'] is True
     assert browser_extension_availability(8)['available'] is False  # owner-scoped
+    # Capability visibility reads the same owner's devices through the relay.
+    assert browser_capability_available(int(OWNER)) is True
+    assert browser_capability_available(8) is False
     assert [c['client_id'] for c in get_connected_clients(owner_user_id=OWNER)] == [CLIENT]
     assert is_extension_connected(CLIENT, owner_user_id=OWNER) is True
     assert client_protocol(CLIENT)['client_id'] == CLIENT

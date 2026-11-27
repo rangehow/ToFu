@@ -108,7 +108,9 @@ class SegmentedDispatch:
         if not documents:
             return {}
         answers = query_many(self.repo.client(), [
-            ('project.dispatch.get', {**self.scope, 'collection': FIELDS[field], 'id': key(ident)})
+            ('project.dispatch.get', {**self.scope,
+                'collection': 'head' if field == 'head' and ident == 'root' else FIELDS[field],
+                'id': 'root' if field == 'head' and ident == 'root' else key(ident)})
             for field, ident in documents])
         return dict(zip(documents, answers))
 
@@ -149,8 +151,8 @@ class SegmentedDispatch:
                 after = row['key']
             yield [row['value'] for row in page]
 
-    def latest_request_page(self):
-        """Passive first budget-index page; never a complete allowance cohort."""
+    def latest_request_page(self, *, evidence_documents=None):
+        """Passive first budget-index page; optionally retain its exact document envelopes."""
         head = self.head()
         if head is None or head['value']['state']['phase'] != 'ready':
             return None, []
@@ -159,6 +161,7 @@ class SegmentedDispatch:
         if not ident:
             return None, []
         document = self.get_many([('requestBudgets', ident)])['requestBudgets', ident]
+        budget_document = document
         if isinstance(document, StorageError):
             raise document
         envelope = (document or {}).get('value') or {}
@@ -202,6 +205,10 @@ class SegmentedDispatch:
                 raise StorageError('database_integrity', 'Dispatch index belongs to another request')
             value['assignments'].append(deepcopy(record))
         self.repo._check_record(value, segmented=True, decoded=True)
+        if evidence_documents is not None:
+            evidence_documents['head', 'root'] = head
+            evidence_documents['requestBudgets', ident] = budget_document
+            evidence_documents.update(documents)
         return budget, value['assignments']
 
     def _legacy(self):

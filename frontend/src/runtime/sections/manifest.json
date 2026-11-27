@@ -96,6 +96,12 @@
       "createReportEventProjection",
       "reportSegmentsForRender"
      ]
+    },
+    {
+     "source": "frontend/src/conversation/ui/rich-card-reconciliation.ts",
+     "bindings": [
+      "reconcileRichCardHtml"
+     ]
     }
    ],
    "registryImports": [],

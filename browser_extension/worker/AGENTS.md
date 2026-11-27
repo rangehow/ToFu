@@ -6,6 +6,8 @@
   and public connection status. Every post-await action verifies request ownership.
 - `command-execution.js`: scoped in-flight deduplication, command deadline,
   temporary-resource cleanup, counters and result enqueue.
+- `main-document.js`: one captured navigation's Document request/response identities
+  and extraction-bracketed main-frame status; it creates no network request.
 - `server-url.js`: the only server-address authority. Every path that accepts
   or restores a server URL (popup, storage, preseed, tab detection, repair
   reaper) normalizes through it; resolve probes `<base>/api/health`.

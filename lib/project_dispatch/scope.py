@@ -149,6 +149,11 @@ def granted_tools(profile, *, assignment=None):
         from lib.tasks_pkg.coordinator_policy import coordinator_tool_ceiling
         tools |= coordinator_tool_ceiling(coordinator_grant_scope(assignment))
     elif profile.get('mode') == 'project':
+        # Older immutable grants named the two execution lanes separately.
+        # Expose the unified carrier, but admit_call still checks the exact
+        # submitted lane against that frozen original grant before any effect.
+        if tools & {'execute_tools', 'execute_program'}:
+            tools |= {'execute'}
         # Agents schedule recurring work themselves (docs/modules/scheduling_ops.md,
         # "Agent-created schedules"). lib.scheduler.authority bounds every call by
         # the actor's own grant (code rows need run_command in this profile), so the
@@ -474,6 +479,15 @@ def admit_call(task, name, args, project_path=None, *, admission=None):
     if profile['mode'] == 'project':
         if name not in granted_tools(profile):
             raise ToolAdmissionRefused('Worker tool is outside its original Coordinator capability ceiling', tool_name=name)
+        if name == 'execute' and 'execute' not in profile['tools']:
+            from lib.tools.gateway import normalize_unified_execute_payload
+            try:
+                lane = normalize_unified_execute_payload(args)
+            except ValueError as error:
+                raise ToolAdmissionRefused('Invalid unified execution input', tool_name=name) from error
+            old_name = 'execute_program' if 'program' in lane else 'execute_tools'
+            if old_name not in profile['tools']:
+                raise ToolAdmissionRefused('Execution lane is outside the frozen Worker grant', tool_name=name)
         row = admission.registered_workspace(task)
         if project_path is not None and project_path != row['workspace_path']:
             raise ToolAdmissionRefused(

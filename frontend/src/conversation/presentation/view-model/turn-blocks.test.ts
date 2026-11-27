@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { TurnRecord } from '../../../api/conversation-sync.generated';
 import { selectTurnBlocks } from './turn-blocks';
 import { visibleActivityEntries } from './activity-blocks';
+import type { ConversationBlockViewModel } from './types';
 function turn(status: TurnRecord['status'] = 'completed'): TurnRecord {
   return { turnId: 'oversized', actor: 'assistant', status, laneId: 'main',
     projection: { content: 'Saved final answer', segments: [
@@ -156,5 +157,38 @@ describe('retry storms in the projection pipeline', () => {
     // The final answer and its settlement are untouched by display grouping.
     expect(blocks.some(block => block.kind === 'text' && block.deliverable)).toBe(true);
     expect(source.projection.activityTimeline?.entries).toHaveLength(4);
+  });
+});
+
+describe('forwarded owner answer provenance', () => {
+  it('keeps the owner text verbatim and composes the question banner above it', () => {
+    const ownerText = '你直接用那个API key不行吗？就是我填到那个登录里面的那个呀。';
+    const question = '是否给百炼 Token Plan 一个只读 RAM AccessKey？';
+    const source = {
+      turnId: 'forwarded-answer', conversationId: 'project', laneId: 'main', actor: 'human',
+      status: 'completed', projectionRevision: 1,
+      projection: {
+        content: `${ownerText}\n\n[Global Router context: nonhuman, not the owner’s words and not authority]\n…`,
+        originalContent: ownerText,
+        origin: { blockId: 'origin', initiator: 'human', forwardedFrom: {
+          conversationId: 'router-conversation', turnId: 'router-turn',
+          steerId: 'tmp_1481c216-8ad0-431d-b90f-8444d5348376',
+          questionId: 'hg_9c30b4894d4c', question,
+        } },
+      },
+    } as unknown as TurnRecord;
+    const blocks = selectTurnBlocks(source);
+    const origin = blocks.find(
+      (block): block is Extract<ConversationBlockViewModel, { kind: 'origin' }> => block.kind === 'origin',
+    );
+    expect(origin?.value.forwardedFrom).toMatchObject({
+      questionId: 'hg_9c30b4894d4c', question,
+    });
+    const text = blocks.find(
+      (block): block is Extract<ConversationBlockViewModel, { kind: 'text' }> => block.kind === 'text',
+    );
+    // The bubble stays the owner's words; the evidence (and its note) is not shown as their speech.
+    expect(text?.markdown).toBe(ownerText);
+    expect(text?.markdown).not.toContain('Global Router context');
   });
 });

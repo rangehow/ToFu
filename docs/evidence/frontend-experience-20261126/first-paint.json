@@ -1,0 +1,11 @@
+{
+  "appReady": 1088.6000000238419,
+  "fcp": 656,
+  "domContentLoaded": 658.2000000476837,
+  "load": 736,
+  "resources": 57,
+  "transferBytes": 1328983,
+  "appReadyWallSeconds": 1.102,
+  "firstTranscriptWallSeconds": 1.889,
+  "pageErrors": []
+}

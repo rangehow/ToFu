@@ -311,6 +311,7 @@ class FakeSession:
             'migration.storage.event.get': self._storage_event_get,
             'migration.storage.event.scan': self._storage_event_scan,
             'migration.conversation.sync.event.restore': self._sync_event_restore,
+            'migration.conversation.sync.event.restore_batch': self._sync_event_restore_batch,
             'migration.conversation.sync.event.get': self._sync_event_get,
             'migration.conversation.sync.event.scan': self._sync_event_scan,
             'migration.conversation.sync.head.restore': self._sync_head_restore,
@@ -411,7 +412,7 @@ class FakeSession:
                           ('tenant_id', 'owner_user_id', 'task_id', 'sequence', 'payload_json_hex')})
 
     def _storage_event_scan(self, payload):
-        prefix = 'storage_events:'
+        prefix = 'storage-events:'
         after = (payload.get('cursor') or prefix).removeprefix(prefix)
         rows = sorted(self.storage_events)
         rows = [key for key in rows
@@ -427,12 +428,27 @@ class FakeSession:
         self.sync_events.setdefault(key, dict(payload))
         return _Response({'inserted': inserted})
 
+    def _sync_event_restore_batch(self, payload):
+        inserted = []
+        for row in payload.get('rows', ()):
+            key = (row['conversation_id'], row['sync_sequence'])
+            inserted.append(key not in self.sync_events)
+            self.sync_events.setdefault(key, dict(row))
+        return _Response({'inserted': inserted})
+
     def _sync_event_get(self, payload):
-        return _Response(self.sync_events.get(
-            (payload['conversation_id'], payload['sync_sequence'])))
+        # The native get returns the stored exact bytes, not the restore-only
+        # change/clock columns the request carries.
+        stored = self.sync_events.get(
+            (payload['conversation_id'], payload['sync_sequence']))
+        if stored is None:
+            return _Response(None)
+        return _Response({key: stored[key] for key in (
+            'tenant_id', 'owner_user_id', 'conversation_id', 'sync_sequence',
+            'event_json_hex')})
 
     def _sync_event_scan(self, payload):
-        prefix = 'conversation_sync_events:'
+        prefix = 'sync-events:'
         after = (payload.get('cursor') or prefix).removeprefix(prefix)
         rows = sorted(self.sync_events)
         rows = [key for key in rows if (key[0] + ':' + str(key[1])) > after][:128]
@@ -448,10 +464,14 @@ class FakeSession:
         return _Response({'inserted': inserted})
 
     def _sync_head_get(self, payload):
-        return _Response(self.sync_heads.get(payload['conversation_id']))
+        stored = self.sync_heads.get(payload['conversation_id'])
+        if stored is None:
+            return _Response(None)
+        return _Response({key: stored[key] for key in (
+            'tenant_id', 'owner_user_id', 'conversation_id', 'sync_sequence')})
 
     def _sync_head_scan(self, payload):
-        prefix = 'conversation_sync_heads:'
+        prefix = 'sync-heads:'
         after = (payload.get('cursor') or prefix).removeprefix(prefix)
         rows = [key for key in sorted(self.sync_heads) if key > after][:128]
         cursor = prefix + rows[-1] if len(rows) == 128 else None
@@ -3003,7 +3023,7 @@ def _seed_source(
             'conversation_id TEXT NOT NULL, user_id INTEGER NOT NULL,'
             'sync_sequence INTEGER NOT NULL, change_type TEXT NOT NULL,'
             'turn_id TEXT, attempt_id TEXT, event_json TEXT NOT NULL,'
-            'created_at INTEGER NOT NULL, attempt_sequence INTEGER NOT NULL,'
+            'created_at INTEGER NOT NULL, attempt_sequence INTEGER,'
             'PRIMARY KEY (conversation_id, user_id, sync_sequence))')
         for row in sync_events:
             connection.execute(
@@ -3012,7 +3032,7 @@ def _seed_source(
                     row['conversation_id'], row['user_id'], row['sync_sequence'],
                     row['change_type'], row.get('turn_id'), row.get('attempt_id'),
                     json.dumps(row.get('event') or {}), row['created_at'],
-                    row.get('attempt_sequence', 0),
+                    row.get('attempt_sequence'),
                 ),
             )
     if sync_heads is not None:
@@ -3542,10 +3562,23 @@ def test_offline_child_import_preserves_identity_and_resumes(tmp_path):
     binary = _resolve_tofudb_binary()
     source = tmp_path / 'source.db'
     wallets, ledger = _sample_billing()
+    sync_events = [
+        {'conversation_id': 'conv-alpha', 'user_id': 11, 'sync_sequence': sequence,
+         'change_type': 'message.append',
+         'event': {'contract': 'tofu.conversation-sync.event/v1',
+                   'type': 'message.append', 'conversationId': 'conv-alpha',
+                   'syncSeq': sequence, 'occurredAt': 1_700_000_000_000 + sequence,
+                   'payload': {'text': f'batch-{sequence}'}},
+         'created_at': 1_700_000_000_000 + sequence}
+        for sequence in (1, 2)
+    ]
     _seed_source(source, users=_sample_users(), conversations=_sample_conversations(),
                  turns=_sample_turns(),
                  credentials=_sample_credentials(), providers=_sample_providers(),
-                 records=_sample_records(), wallets=wallets, ledger=ledger)
+                 records=_sample_records(), wallets=wallets, ledger=ledger,
+                 sync_events=sync_events,
+                 sync_heads=[{'conversation_id': 'conv-alpha', 'user_id': 11,
+                              'sync_sequence': 2, 'updated_at': 1_700_000_000_002}])
     data_dir = tmp_path / 'target'
     authority = _initialize(binary, data_dir)
     checkpoint = tmp_path / 'progress.json'
@@ -3681,6 +3714,87 @@ def test_offline_child_import_preserves_identity_and_resumes(tmp_path):
             {'user_id': 11, 'conv_id': 'conv-alpha', 'derive_messages': True},
             command_id=None, deadline_unix_ms=deadline)
         transcript.raise_for_error()
+        sync_event = session.request(
+            'migration.conversation.sync.event.get',
+            {'tenant_id': 7, 'owner_user_id': 11,
+             'conversation_id': 'conv-alpha', 'sync_sequence': 2},
+            command_id=None, deadline_unix_ms=deadline)
+        sync_event.raise_for_error()
+        assert json.loads(bytes.fromhex(sync_event.json()['event_json_hex'])) == (
+            sync_events[1]['event'])
+        sync_catalog = session.request(
+            'migration.conversation.sync.event.scan',
+            {'tenant_id': 7, 'owner_user_id': 11, 'cursor': None},
+            command_id=None, deadline_unix_ms=deadline)
+        sync_catalog.raise_for_error()
+        assert [(row['conversation_id'], row['sync_sequence'])
+                for row in sync_catalog.json()['rows']] == [
+                    ('conv-alpha', 1), ('conv-alpha', 2)]
+        assert binding.target_authority_uuid == authority
+
+
+def test_offline_child_sync_event_batch_resumes_after_verified_prefix(tmp_path):
+    binary = _resolve_tofudb_binary()
+    source = tmp_path / 'source.db'
+    sync_events = [
+        {'conversation_id': 'conv-resume', 'user_id': 11, 'sync_sequence': sequence,
+         'change_type': 'message.append',
+         'event': {'contract': 'tofu.conversation-sync.event/v1',
+                   'type': 'message.append', 'conversationId': 'conv-resume',
+                   'syncSeq': sequence, 'occurredAt': 1_700_000_000_000 + sequence,
+                   'payload': {'text': f'row-{sequence}'}},
+         'created_at': 1_700_000_000_000 + sequence}
+        for sequence in range(1, 301)
+    ]
+    _seed_source(
+        source,
+        conversations=[{'id': 'conv-resume', 'user_id': 11, 'title': 'resume',
+                        'created_at_ms': 1_700_000_000_000,
+                        'updated_at_ms': 1_700_000_000_300}],
+        sync_events=sync_events)
+    target = tmp_path / 'target'
+    authority = _initialize(binary, target)
+    checkpoint = tmp_path / 'progress.json'
+
+    def crash(domain, entry):
+        if (domain == 'conversation_sync_events' and entry['rows'] == 64
+                and not entry['complete']):
+            raise _Crash(domain)
+
+    with OfflineMigrationSession(
+            binary, target, authority, owner_id=11, tenant_id=7) as session:
+        with pytest.raises(_Crash):
+            import_sqlite_authority(
+                source, session, checkpoint, authority, batch_rows=16,
+                after_verified_prefix=crash)
+    with OfflineMigrationSession(
+            binary, target, authority, owner_id=11, tenant_id=7) as session:
+        binding = import_sqlite_authority(
+            source, session, checkpoint, authority, batch_rows=16)
+        deadline = int(time.time() * 1000) + 15_000
+        seen = []
+        cursor = None
+        while True:
+            page = session.request(
+                'migration.conversation.sync.event.scan',
+                {'tenant_id': 7, 'owner_user_id': 11, 'cursor': cursor},
+                command_id=None, deadline_unix_ms=deadline)
+            page.raise_for_error()
+            body = page.json()
+            seen.extend((row['conversation_id'], row['sync_sequence'])
+                        for row in body['rows'])
+            cursor = body['cursor']
+            if cursor is None:
+                break
+        assert seen == [('conv-resume', sequence) for sequence in range(1, 301)]
+        last = session.request(
+            'migration.conversation.sync.event.get',
+            {'tenant_id': 7, 'owner_user_id': 11,
+             'conversation_id': 'conv-resume', 'sync_sequence': 300},
+            command_id=None, deadline_unix_ms=deadline)
+        last.raise_for_error()
+        assert json.loads(bytes.fromhex(last.json()['event_json_hex']))['payload'] == {
+            'text': 'row-300'}
         assert binding.target_authority_uuid == authority
 
 
@@ -4347,6 +4461,62 @@ def test_import_replays_turns_with_exact_snapshots(tmp_path):
         source, session, tmp_path / 'progress.json', authority,
     )
     assert binding_again.source_sha256 == binding.source_sha256
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_import_turns_applies_the_live_presentation_identity_bound(tmp_path, native):
+    production = ('steer-requeue:injection:user-steer:router-watchdog-review:'
+                  + '0123456789abcdef' * 4 + ':output')
+    assert len(production) == 129
+    base = _sample_turns()[0]
+    turns = [
+        {**base, 'turn_id': f'turn-presentation-{length}', 'ordinal': ordinal,
+         'presentation_id': value}
+        for ordinal, (length, value) in enumerate(
+            [(128, 'p' * 128), (129, production), (512, 'p' * 512)])
+    ]
+    source = tmp_path / 'source.db'
+    _seed_source(source, conversations=_sample_conversations(), turns=turns)
+    if native:
+        binary = _resolve_tofudb_binary()
+        target = tmp_path / 'target'
+        authority = _initialize(binary, target)
+        with OfflineMigrationSession(binary, target, authority, owner_id=_OWNER_ID,
+                                     tenant_id=_TENANT_ID) as session:
+            import_sqlite_authority(source, session, tmp_path / 'progress.json', authority)
+            for row in turns:
+                observed = importer._query(session, 'migration.turn.get', {
+                    'id': row['turn_id'], 'conversation_id': row['conversation_id'],
+                })
+                assert observed['presentation_id'] == row['presentation_id']
+            # The engine's own restore validator still refuses one character
+            # past the bound, even when the importer's guard is bypassed.
+            too_long = importer._query(session, 'migration.turn.get', {
+                'id': 'turn-presentation-129', 'conversation_id': 'conv-alpha',
+            })
+            too_long.update(turn_id='turn-presentation-513', ordinal=3,
+                            presentation_id='p' * 513)
+            with pytest.raises(StorageV2Error):
+                importer._command(session, 'migration.turn.restore', too_long)
+            assert importer._query(session, 'migration.turn.get', {
+                'id': 'turn-presentation-513', 'conversation_id': 'conv-alpha',
+            }) is None
+    else:
+        session = FakeSession()
+        import_sqlite_authority(source, session, tmp_path / 'progress.json', str(uuid4()))
+        for row in turns:
+            assert session.turns[row['turn_id']]['presentation_id'] == row['presentation_id']
+        assert len(session.turns) == 3
+
+    rejected_source = tmp_path / 'too-long.db'
+    rejected = {**base, 'turn_id': 'turn-presentation-513', 'ordinal': 0,
+                'presentation_id': 'p' * 513}
+    _seed_source(rejected_source, conversations=_sample_conversations(), turns=[rejected])
+    empty = FakeSession()
+    with pytest.raises(MigrationImportError, match='turn snapshot is invalid'):
+        import_sqlite_authority(rejected_source, empty, tmp_path / 'too-long.json',
+                                str(uuid4()))
+    assert not empty.turns
 
 
 def test_import_turns_resumes_after_verified_prefix_crash(tmp_path):
@@ -6935,12 +7105,18 @@ def test_conversation_sync_state_imports_events_and_heads_with_owner_scoping(tmp
         'id': 'conv-sync', 'user_id': _OWNER_ID, 'title': 'sync',
         'created_at_ms': 1_700_000_000_000, 'updated_at_ms': 1_700_000_000_100,
     }
+    def envelope(sequence, role, text):
+        return {'contract': 'tofu.conversation-sync.event/v1', 'type': 'message.append',
+                'conversationId': 'conv-sync', 'syncSeq': sequence,
+                'occurredAt': 1_700_000_000_000 + sequence,
+                'payload': {'role': role, 'text': text}}
+
     sync_events = [
         {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': 1,
-         'change_type': 'message.append', 'event': {'role': 'user', 'text': 'hello'},
+         'change_type': 'message.append', 'event': envelope(1, 'user', 'hello'),
          'created_at': 1_700_000_000_001},
         {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': 2,
-         'change_type': 'message.append', 'event': {'role': 'assistant', 'text': 'world'},
+         'change_type': 'message.append', 'event': envelope(2, 'assistant', 'world'),
          'created_at': 1_700_000_000_002},
     ]
     sync_heads = [
@@ -6954,30 +7130,167 @@ def test_conversation_sync_state_imports_events_and_heads_with_owner_scoping(tmp
 
     # Heads import only after every event has landed; verify both snapshots.
     assert session.sync_events == {
-        ('conv-sync', 1): {
+        ('conv-sync', sequence): {
             'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
-            'conversation_id': 'conv-sync', 'sync_sequence': 1,
-            'change_type': 'message.append',
-            'occurred_at_ms': 1_700_000_000_001, 'committed_at_ms': 1_700_000_000_001,
-            'payload_json': json.dumps({'role': 'user', 'text': 'hello'},
-                                       separators=(',', ':'), sort_keys=True),
-        },
-        ('conv-sync', 2): {
-            'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
-            'conversation_id': 'conv-sync', 'sync_sequence': 2,
-            'change_type': 'message.append',
-            'occurred_at_ms': 1_700_000_000_002, 'committed_at_ms': 1_700_000_000_002,
-            'payload_json': json.dumps({'role': 'assistant', 'text': 'world'},
-                                       separators=(',', ':'), sort_keys=True),
-        },
+            'conversation_id': 'conv-sync', 'sync_sequence': sequence,
+            'change_type': 'message.append', 'created_at_ms': 1_700_000_000_000 + sequence,
+            'event_json_hex': json.dumps(event).encode('utf-8').hex(),
+        }
+        for sequence, event in ((1, envelope(1, 'user', 'hello')),
+                                (2, envelope(2, 'assistant', 'world')))
     }
     assert session.sync_heads == {
         'conv-sync': {
             'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
             'conversation_id': 'conv-sync', 'sync_sequence': 2,
+            'updated_at_ms': 1_700_000_000_002,
         },
     }
     assert binding.target_authority_uuid is not None
+
+
+def test_conversation_sync_events_use_batch_and_fall_back_for_a_large_row(tmp_path):
+    source = tmp_path / 'source.db'
+    conversation = {
+        'id': 'conv-sync', 'user_id': _OWNER_ID, 'title': 'sync',
+        'created_at_ms': 1_700_000_000_000, 'updated_at_ms': 1_700_000_000_100,
+    }
+
+    def envelope(sequence, text):
+        return {'contract': 'tofu.conversation-sync.event/v1', 'type': 'message.append',
+                'conversationId': 'conv-sync', 'syncSeq': sequence,
+                'occurredAt': 1_700_000_000_000 + sequence,
+                'payload': {'text': text}}
+
+    sync_events = [
+        {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': sequence,
+         'change_type': 'message.append', 'event': envelope(sequence, 'small'),
+         'created_at': 1_700_000_000_000 + sequence}
+        for sequence in (1, 2, 3)
+    ] + [
+        {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': 4,
+         'change_type': 'message.append', 'event': envelope(4, 'x' * 40_000),
+         'created_at': 1_700_000_000_004},
+    ]
+    _seed_source(source, conversations=[conversation], sync_events=sync_events)
+
+    class RecordingSession(FakeSession):
+        def __init__(self):
+            super().__init__()
+            self.operations: list[str] = []
+
+        def request(self, operation, payload, *, command_id, deadline_unix_ms):
+            self.operations.append(operation)
+            return super().request(
+                operation, payload, command_id=command_id,
+                deadline_unix_ms=deadline_unix_ms)
+
+    session = RecordingSession()
+    import_sqlite_authority(source, session, tmp_path / 'checkpoint', str(uuid4()))
+    assert session.operations.count(
+        'migration.conversation.sync.event.restore_batch') == 1
+    # The 40 KB event exceeds the frame-derived batch row bound and keeps the
+    # single-row path; nothing is skipped.
+    assert session.operations.count(
+        'migration.conversation.sync.event.restore') == 1
+    assert set(session.sync_events) == {
+        ('conv-sync', sequence) for sequence in (1, 2, 3, 4)}
+    assert json.loads(bytes.fromhex(
+        session.sync_events[('conv-sync', 4)]['event_json_hex'])) == envelope(4, 'x' * 40_000)
+
+
+def test_conversation_sync_events_resume_after_verified_prefix_crash(tmp_path):
+    source = tmp_path / 'source.db'
+    conversation = {
+        'id': 'conv-sync', 'user_id': _OWNER_ID, 'title': 'sync',
+        'created_at_ms': 1_700_000_000_000, 'updated_at_ms': 1_700_000_000_100,
+    }
+
+    def envelope(sequence):
+        return {'contract': 'tofu.conversation-sync.event/v1', 'type': 'message.append',
+                'conversationId': 'conv-sync', 'syncSeq': sequence,
+                'occurredAt': 1_700_000_000_000 + sequence,
+                'payload': {'text': 'row'}}
+
+    sync_events = [
+        {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': sequence,
+         'change_type': 'message.append', 'event': envelope(sequence),
+         'created_at': 1_700_000_000_000 + sequence}
+        for sequence in range(1, 6)
+    ]
+    _seed_source(source, conversations=[conversation], sync_events=sync_events)
+    session = FakeSession()
+    authority = str(uuid4())
+    checkpoint = tmp_path / 'checkpoint'
+
+    def crash(domain, entry):
+        if (domain == 'conversation_sync_events' and entry['rows'] == 2
+                and not entry['complete']):
+            raise _Crash(domain)
+
+    with pytest.raises(_Crash):
+        import_sqlite_authority(
+            source, session, checkpoint, authority, batch_rows=2,
+            after_verified_prefix=crash)
+    # The batch committed all five rows before the checkpoint advanced only to
+    # two; resume re-verifies that prefix and replays the rest idempotently.
+    assert set(session.sync_events) == {
+        ('conv-sync', sequence) for sequence in range(1, 6)}
+    before = {key: dict(value) for key, value in session.sync_events.items()}
+    binding = import_sqlite_authority(
+        source, session, checkpoint, authority, batch_rows=2)
+    assert binding.target_authority_uuid == authority
+    assert session.sync_events == before
+
+
+def test_conversation_sync_event_document_uses_the_native_restore_shape():
+    class _Session:
+        tenant_id = _TENANT_ID
+        owner_id = _OWNER_ID
+
+    event = {'conversationId': 'conversation', 'syncSeq': 3,
+             'contract': 'tofu.conversation-sync.event/v1'}
+    document = importer._conversation_sync_event_document(None, _Session(), {
+        'conversation_id': 'conversation', 'user_id': _OWNER_ID, 'sync_sequence': 3,
+        'change_type': 'turn.upsert', 'turn_id': 'turn', 'attempt_id': '',
+        'attempt_sequence': None, 'event_json': json.dumps(event),
+        'created_at': 1700000000000,
+    })
+    # deny_unknown_fields on the native Restore: exactly these keys, and the
+    # canonical envelope bytes the SQL authority returns.
+    assert document == {
+        'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
+        'conversation_id': 'conversation', 'sync_sequence': 3,
+        'change_type': 'turn.upsert', 'created_at_ms': 1700000000000,
+        'event_json_hex': json.dumps(event).encode('utf-8').hex(), 'turn_id': 'turn',
+    }
+
+
+def test_attempt_event_reference_document_rebuilds_the_reader_envelope():
+    attempt_event = {'seq': 1, 'conversationId': 'conversation', 'turnId': 'turn',
+                     'attemptId': 'attempt', 'payload': {'projectionPatch': {}}}
+
+    class _Source:
+        def point(self, table, columns, key_columns, key):
+            assert (table, tuple(columns), tuple(key_columns), tuple(key)) == (
+                'storage_attempt_events', ('payload_json',),
+                ('attempt_id', 'sequence'), ('attempt', 1))
+            return {'payload_json': json.dumps(attempt_event)}
+
+    class _Session:
+        tenant_id = _TENANT_ID
+        owner_id = _OWNER_ID
+
+    document = importer._conversation_sync_event_document(_Source(), _Session(), {
+        'conversation_id': 'conversation', 'user_id': _OWNER_ID, 'sync_sequence': 7,
+        'change_type': 'attempt.event', 'turn_id': 'turn', 'attempt_id': 'attempt',
+        'attempt_sequence': 1, 'event_json': '{}', 'created_at': 1700000000000,
+    })
+    envelope = json.loads(bytes.fromhex(document['event_json_hex']))
+    assert envelope['conversationId'] == 'conversation' and envelope['syncSeq'] == 7
+    assert envelope['type'] == 'attempt.event' and envelope['payload'] == {
+        'event': attempt_event}
+    assert document['attempt_sequence'] == 1
 
 
 def test_conversation_sync_event_owner_outside_operator_scope_fails_closed(tmp_path):
@@ -7104,6 +7417,43 @@ def test_import_storage_events_round_trip_and_resume(tmp_path):
     # Idempotent resume: nothing new, nothing changes.
     import_sqlite_authority(source, session, checkpoint, authority, batch_rows=1)
     assert len(session.storage_events) == 5
+
+
+def test_import_storage_events_decodes_compressed_task_payload(tmp_path):
+    """The SQL authority's private zlib envelope restores as decoded JSON."""
+    from lib.storage_authority_sql.task_event_codec import (
+        COMPRESSED_TASK_EVENT_MAGIC,
+        encode_task_event_payload,
+    )
+
+    source = tmp_path / 'source.db'
+    _seed_source(source)
+    connection = sqlite3.connect(source)
+    connection.execute(
+        'CREATE TABLE storage_events ('
+        'task_id TEXT NOT NULL, sequence INTEGER NOT NULL, event_json BLOB NOT NULL,'
+        'created_at_ms INTEGER NOT NULL, stream_kind TEXT, event_type TEXT, event_kind TEXT,'
+        'owner_user_id INTEGER, project_key TEXT, project_sequence INTEGER,'
+        'PRIMARY KEY (task_id, sequence))')
+    payload = json.dumps({
+        'seq': 0, 'messages': ['large task-event evidence ' * 4096],
+    }).encode('utf-8')
+    encoded = encode_task_event_payload(payload)
+    assert encoded.startswith(COMPRESSED_TASK_EVENT_MAGIC)
+    assert len(encoded) < len(payload)
+    connection.execute(
+        'INSERT INTO storage_events VALUES (?,?,?,?,?,?,?,?,?,?)',
+        ('task-compressed', 0, sqlite3.Binary(encoded), 1000, 'task', 'log', '',
+         1, '', 0))
+    connection.commit()
+    connection.close()
+
+    session = FakeSession()
+    import_sqlite_authority(
+        source, session, tmp_path / 'progress.json', str(uuid4()))
+
+    assert (session.storage_events[('task-compressed', 0)]['payload_json_hex']
+            == payload.hex())
 
 
 def test_import_worker_wake_observation_preserves_nonzero_and_legacy_default(tmp_path):

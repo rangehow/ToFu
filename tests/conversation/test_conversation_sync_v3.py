@@ -1808,6 +1808,39 @@ def test_v3_route_start_identity_pending_names_model_and_cause(
     assert "identity" in error["hint"].lower()
 
 
+def test_v3_route_start_unregistered_model_names_the_pin_and_recovery(
+    worker_attempts,    flask_client, conversation_sync_db, monkeypatch,
+):
+    """A conversation pinned to a Model identity the owner authority no longer
+    registers (a renamed checkpoint, a retired id) previously surfaced only the
+    compiler's bare string, with no cause code and no recovery hint.
+    """
+    from lib.model_routing.domain import ModelRoutingError
+    import lib.conversation_sync.task_start as task_start_runtime
+
+    def fail_start(*args, **kwargs):
+        raise ModelRoutingError(
+            "official model is not registered", kind="model_not_found")
+
+    monkeypatch.setattr(task_start_runtime, "start_conversation_attempt_executor", fail_start)
+    response = flask_client.post(
+        "/api/v4/conversations/conv-sync-a/turns", json={
+            "commandId": "route-unregistered-model",
+            "inputTurn": {"content": "hello"},
+            "config": {"modelRef": {"creator_id": "deepseek",
+                                    "model_id": "deepseek-v4.1-flash"}},
+        })
+    assert response.status_code == 200
+    latest = worker_attempts.run(response.get_json()["attempt"]["attemptId"])
+    error = latest["settlement"]["error"]
+    assert error["kind"] == "task_start_failed"
+    assert error["model"] == "deepseek-v4.1-flash"
+    assert "model_not_found" in error["detail"]
+    assert "not registered" in error["hint"]
+    assert "retry" in error["hint"].lower()
+    assert "official model is not registered" in error["raw"]
+
+
 def test_v3_route_start_provider_scoped_selection_names_its_request_name(
     worker_attempts,    flask_client, conversation_sync_db, monkeypatch,
 ):

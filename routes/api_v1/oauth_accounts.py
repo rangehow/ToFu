@@ -1,5 +1,12 @@
-"""Authenticated versioned direct subscription account adapter."""
+"""Authenticated subscription account and directory adapter.
+
+One API surface serves every subscription: OAuth account generations and
+plan-key accounts share inventory, alias, default and removal commands. The
+connection method selects how an account is authorized, never which semantics
+apply.
+"""
 import re
+import time
 
 from quart import request
 
@@ -9,8 +16,11 @@ from lib.log import get_logger
 from lib.model_routing.domain import ModelRoutingError
 from lib.model_routing.repository import ModelRoutingRepository, OwnerBoundary
 from lib.oauth.accounts import SubscriptionAccounts
-from lib.oauth.generated_accounts_http import COMMAND_FIELDS, COMMAND_REQUEST
+from lib.oauth.generated_accounts_http import (
+    COMMAND_FIELDS, COMMAND_OPTIONAL, COMMAND_REQUEST)
 from lib.oauth.manager import account_flow
+from lib.oauth.subscriptions import (
+    is_subscription_provider, oauth_subscription, plan_subscription)
 from lib.openapi import api_meta
 from lib.request_parser import BadRequest, parse_body, require_str
 from .auth import request_principal, require_scope
@@ -29,18 +39,30 @@ def _service():
 
 
 def _identifier(data, field, pattern):
-    value = require_str(data, field, max_len=35, strip=False)
+    value = require_str(data, field, max_len=256, strip=False)
     if not re.fullmatch(pattern, value):
         raise BadRequest('Invalid subscription identifier', field=field)
     return value
 
 
+def _provider(data):
+    value = require_str(data, 'provider', max_len=64, strip=False)
+    if not is_subscription_provider(value):
+        raise BadRequest('Unknown subscription', field='provider')
+    return value
+
+
 def _error(error):
-    if error.kind in {'model_routing_revision_conflict', 'subscription_account_exists', 'subscription_account_supply_exists'}:
+    kind = str(getattr(error, 'kind', '') or '')
+    if kind in {'model_routing_revision_conflict', 'subscription_account_exists',
+                'subscription_account_supply_exists'}:
         return api_conflict(str(error))
-    if error.kind == 'subscription_account_supply_unavailable':
+    if kind in {'subscription_account_supply_unavailable',
+                'subscription_account_key_rejected',
+                'subscription_account_alias_invalid',
+                'subscription_tier_invalid'}:
         return api_bad_request(str(error))
-    if error.kind in {'subscription_account_unavailable', 'subscription_account_flow_unavailable'}:
+    if kind in {'subscription_account_unavailable', 'subscription_account_flow_unavailable'}:
         return api_not_found('Subscription account or flow unavailable')
     raise error
 
@@ -56,24 +78,38 @@ def _plan_provider_ids(boundary):
 
 
 def register_accounts(blueprint):
+    @blueprint.route('/api/v1/oauth/subscriptions', methods=['GET'])
+    @require_scope('admin')
+    @api_meta(summary='List every subscription with account and connection status',
+              tags=['capabilities'], scope='admin')
+    def oauth_subscription_directory():
+        if request.args:
+            return api_bad_request('Unexpected subscription parameters')
+        return api_ok(_service().directory(_identity()))
+
     @blueprint.route('/api/v1/oauth/accounts', methods=['GET'])
     @require_scope('admin')
-    @api_meta(summary='List direct Codex subscription accounts', tags=['capabilities'], scope='admin')
+    @api_meta(summary='List one subscription’s accounts', tags=['capabilities'], scope='admin')
     def oauth_accounts_inventory():
-        if set(request.args) != {'provider'} or request.args.getlist('provider') != ['codex']:
-            return api_bad_request('Expected provider=codex', field='provider')
-        boundary = _identity()
-        inventory = _service().inventory(boundary, 'codex')
-        account_ids = [row['account_id'] for row in inventory['accounts']]
+        if set(request.args) != {'provider'} or len(request.args.getlist('provider')) != 1:
+            return api_bad_request('Expected one provider', field='provider')
         try:
-            from lib.oauth.account_usage import load_account_usage
+            provider = _provider(request.args)
+        except BadRequest as error:
+            return api_bad_request(str(error), field='provider')
+        boundary = _identity()
+        inventory = _service().inventory(boundary, provider)
+        if oauth_subscription(provider) is not None:
+            account_ids = [row['account_id'] for row in inventory['accounts']]
+            try:
+                from lib.oauth.account_usage import load_account_usage
 
-            inventory['usage'] = load_account_usage(
-                boundary.owner_user_id, provider='codex', account_ids=account_ids)
-        except (StorageError, RuntimeError) as error:  # local analytics must not hide account management
-            logger.warning('[OAuth] local account usage unavailable: %s', error)
-            inventory['usage'] = {'source': 'local_record', 'provider': 'codex',
-                                  'status': 'unavailable'}
+                inventory['usage'] = load_account_usage(
+                    boundary.owner_user_id, provider=provider, account_ids=account_ids)
+            except (StorageError, RuntimeError) as error:  # local analytics must not hide account management
+                logger.warning('[OAuth] local account usage unavailable: %s', error)
+                inventory['usage'] = {'source': 'local_record', 'provider': provider,
+                                      'status': 'unavailable'}
         return api_ok(inventory)
 
     @blueprint.route('/api/v1/oauth/usage', methods=['GET'])
@@ -93,32 +129,80 @@ def register_accounts(blueprint):
         except (StorageError, RuntimeError, ModelRoutingError) as error:  # local analytics must not hide account management
             logger.warning('[OAuth] local subscription usage unavailable: %s', error)
             usage = {'source': 'local_record', 'status': 'unavailable'}
-        # A plan that publishes a usage API reports the provider's own meters;
-        # any failure stays an explicit unavailable entry beside the local
-        # record and never hides it.
+        # Provider meters are read by their own route: a vendor network call
+        # can take seconds and must never delay the local record above.
+        # Published plan prices are provider facts, kept separate from the
+        # local record. A missing or ambiguous price stays explicit and never
+        # removes the usage projection above.
         try:
-            from lib.provider.opencode_go_usage import load_plan_quotas
+            from lib.oauth.subscription_pricing import build_subscription_pricing
+            from lib.oauth.subscription_tiers import detect_tiers
 
-            usage['planQuotas'] = load_plan_quotas(
-                _service().repository, boundary, plan_ids)
+            directory = _service().directory(boundary)
+            subscriptions = directory.get('subscriptions') or []
+            selections = directory.get('tierSelections') or {}
+            usage['subscriptionPricing'] = build_subscription_pricing(
+                subscriptions, selections=selections,
+                detected=detect_tiers([
+                    row for row in subscriptions
+                    if row.get('provider') not in selections]))
+            usage['subscriptionPricing']['revision'] = directory.get(
+                'revision', 0)
         except Exception as error:
-            logger.warning('[OAuth] plan provider usage unavailable: %s', error)
-            usage['planQuotas'] = {}
+            logger.warning('[OAuth] subscription pricing unavailable: %s', error)
+            usage['subscriptionPricing'] = {
+                'exchangeRate': {'usdToCny': None, 'source': 'unavailable',
+                                 'updatedAt': 0},
+                'providers': {},
+                'revision': 0,
+            }
         return api_ok(usage)
+
+    @blueprint.route('/api/v1/oauth/usage/quotas', methods=['GET'])
+    @require_scope('admin')
+    @api_meta(summary='Provider-reported plan quota meters', tags=['capabilities'], scope='admin')
+    def oauth_subscription_plan_quotas():
+        if request.args:
+            return api_bad_request('Unexpected quota parameters')
+        boundary = _identity()
+        try:
+            plan_ids = _plan_provider_ids(boundary)
+            from lib.provider.plan_quota import load_plan_quotas
+
+            quotas = load_plan_quotas(_service().repository, boundary, plan_ids)
+        except (StorageError, RuntimeError, ModelRoutingError) as error:
+            # A whole-read failure is explicit and retryable; an individual
+            # plan's missing reading stays inside its own entry.
+            logger.warning('[OAuth] plan provider usage unavailable: %s', error)
+            return api_ok({'status': 'unavailable', 'reason': 'read_failed',
+                           'readAt': int(time.time()), 'planQuotas': {}})
+        return api_ok({'status': 'ok', 'readAt': int(time.time()),
+                       'planQuotas': quotas})
 
     @blueprint.route('/api/v1/oauth/accounts/commands', methods=['POST'])
     @require_scope('admin')
-    @api_meta(summary='Manage a direct Codex account or authorization flow', tags=['capabilities'], scope='admin',
+    @api_meta(summary='Manage a subscription account or authorization flow', tags=['capabilities'], scope='admin',
               request_body=COMMAND_REQUEST)
     def oauth_accounts_command():
         body = parse_body(strict=True)
         action = require_str(body, 'action', max_len=16, strip=False)
-        fields = COMMAND_FIELDS.get(action)
-        if fields is None or body.keys() != {'action', 'provider', *fields} or body['provider'] != 'codex' or request.args:
+        required = COMMAND_FIELDS.get(action)
+        if required is None or request.args:
             return api_bad_request('Invalid subscription account command')
+        optional = COMMAND_OPTIONAL.get(action, ())
+        allowed = {'action', 'provider', *required, *optional}
+        if not set(required).issubset(body) or not set(body).issubset(allowed):
+            return api_bad_request('Invalid subscription account command')
+        try:
+            provider = _provider(body)
+        except BadRequest as error:
+            return api_bad_request(str(error), field='provider')
         boundary, service = _identity(), _service()
         try:
             if action in {'complete', 'poll'}:
+                if oauth_subscription(provider) is None:
+                    return api_bad_request('Only OAuth subscriptions use authorization flows',
+                                           field='provider')
                 flow_id = _identifier(body, 'flow_id', r'[a-f0-9]{32}')
                 completion = {'code': require_str(body, 'code', max_len=16384, strip=False),
                               'state': require_str(body, 'state', max_len=4096, strip=False)} if action == 'complete' else {}
@@ -126,25 +210,61 @@ def register_accounts(blueprint):
             revision = body['expected_revision']
             if type(revision) is not int or revision < 0:
                 return api_bad_request('Expected a nonnegative JSON integer', field='expected_revision')
-            account = _identifier(body, 'account_id', r'oa_[a-f0-9]{32}') if 'account_id' in fields else None
+            if action in {'select_tier', 'clear_tier'}:
+                if action == 'select_tier':
+                    tier = require_str(body, 'tier', max_len=128, strip=False)
+                    return api_ok(revision=service.select_tier(
+                        boundary, provider, tier, revision))
+                return api_ok(revision=service.clear_tier(
+                    boundary, provider, revision))
+            account = _identifier(body, 'account_id', r'oa_[a-f0-9]{32}') if 'account_id' in required else None
+            alias = (require_str(body, 'alias', max_len=128, allow_empty=True)
+                     if 'alias' in body else None)
             if action in {'add', 'reauth'}:
                 method = require_str(body, 'method', max_len=16)
+                if method == 'api_key':
+                    spec = plan_subscription(provider)
+                    if spec is None:
+                        return api_bad_request(
+                            'This subscription uses account sign-in, not an API key; '
+                            'start a browser or device login instead', field='method')
+                    api_key = require_str(body, 'api_key', max_len=16384)
+                    if action == 'add':
+                        return api_ok(service.add_plan(
+                            boundary, provider, revision, api_key=api_key,
+                            alias=alias or ''))
+                    return api_ok(revision=service.rekey_plan(
+                        boundary, provider, account, revision, api_key=api_key,
+                        alias=alias))
                 if method not in {'browser', 'device'}:
                     return api_bad_request('Invalid account login method', field='method')
-                return api_ok(account_flow.start(service, boundary, 'codex', revision, method=method, account_id=account))
+                if 'api_key' in body:
+                    return api_bad_request('An OAuth account does not use a plan key',
+                                           field='api_key')
+                if alias:
+                    return api_bad_request('An alias is set after OAuth sign-in', field='alias')
+                spec = oauth_subscription(provider)
+                if spec is None or not spec.multi_account:
+                    return api_bad_request('This subscription has one managed sign-in',
+                                           field='provider')
+                return api_ok(account_flow.start(
+                    service, boundary, provider, revision, method=method,
+                    account_id=account))
             if action == 'admit_supply':
+                if provider != 'codex':
+                    return api_bad_request('Initial supply admission is Codex-only',
+                                           field='provider')
                 from lib.oauth.scoped_catalog import admit_initial_codex_supply
-                return api_ok(revision=admit_initial_codex_supply(service.repository, boundary, account, revision))
-            alias = require_str(body, 'alias', max_len=128, allow_empty=True) if action == 'rename' else None
-            if alias and not alias.isprintable():
-                return api_bad_request('Invalid account alias', field='alias')
-            return api_ok(revision=service.update(boundary, 'codex', account, revision, action=action, alias=alias))
+                return api_ok(revision=admit_initial_codex_supply(
+                    service.repository, boundary, account, revision))
+            return api_ok(revision=service.update(
+                boundary, provider, account, revision, action=action, alias=alias))
         except ModelRoutingError as error:
             return _error(error)
 
     @blueprint.route('/api/v1/oauth/accounts/flows/<flow_id>', methods=['GET'])
     @require_scope('admin')
-    @api_meta(summary='Read an exact direct Codex authorization flow', tags=['capabilities'], scope='admin')
+    @api_meta(summary='Read an exact subscription authorization flow', tags=['capabilities'], scope='admin')
     def oauth_accounts_flow(flow_id):
         if request.args:
             return api_bad_request('Unexpected OAuth flow parameters')

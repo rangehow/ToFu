@@ -1,11 +1,17 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BotAccountView, ChannelThreadPage, OutboxPage } from '../../api/channels.generated';
+import zh from '../../i18n/locales/zh.json';
 
 const runtime = vi.hoisted(() => ({ Api: undefined as unknown }));
+const { WECHAT_HINT } = vi.hoisted(() => ({
+  WECHAT_HINT: '微信 ClawBot 不能先开口：Tofu 只能回复你发给它的消息。你较长时间没发消息后，主动发送会失败；'
+    + '在微信里给 ClawBot 发任意一条消息即可恢复，不需要重新扫码。定时提醒/告警请用企业微信。',
+}));
 vi.mock('../../feature-registry', () => ({ featureRegistry: runtime }));
 vi.mock('../../i18n', () => ({
-  t: (key: string, params?: Record<string, string>) => (params ? `${key}:${JSON.stringify(params)}` : key),
+  t: (key: string, params?: Record<string, string>) => key === 'settings.bots.wechat.replyOnlyHint' ? WECHAT_HINT
+    : (params ? `${key}:${JSON.stringify(params)}` : key),
 }));
 
 import { destroyBotTab, populateBotTab } from './bot-channel';
@@ -97,6 +103,15 @@ describe('bot platform settings panels', () => {
     for (const channel of ['wecom', 'qq', 'wechat'] as const) destroyBotTab(channel);
   });
 
+  it('ships a WeChat hint that names the reply-only limit and the WeCom alternative', () => {
+    const copy = zh['settings.bots.wechat.replyOnlyHint'];
+    expect(copy).toContain('不能先开口');
+    expect(copy).toContain('只能回复');
+    expect(copy).toContain('主动发送会失败');
+    expect(copy).toContain('不需要重新扫码');
+    expect(copy).toContain('企业微信');
+  });
+
   it('renders status, bot, owner, credential hint, setup steps, chats and only its own outbox', async () => {
     const api = fakeApi();
     runtime.Api = api;
@@ -112,6 +127,7 @@ describe('bot platform settings panels', () => {
     expect(text).toContain('项目群');
     expect(text).toContain('[Tofu 代发] 周报已发出。');
     expect(text).not.toContain('qq only');
+    expect(text).not.toContain(WECHAT_HINT);
     expect(api.channels.botAccount).toHaveBeenCalledWith('wecom', expect.anything());
     expect(api.channels.outbox).toHaveBeenCalledWith('wecom', expect.anything());
     // The command chat's mode is fixed; other chats get a mode and a reply policy select.
@@ -235,6 +251,9 @@ describe('bot platform settings panels', () => {
     expect(api.credentials.list).not.toHaveBeenCalled();
     const code = root('wechat').querySelector('img.channel-login-qr') as HTMLImageElement;
     expect(code.src).toBe('data:image/png;base64,iVBORw0KGgo=');
+    expect(root('wechat').textContent).toContain(WECHAT_HINT);
+    expect(root('wechat').textContent).toContain('不需要重新扫码');
+    expect(root('wechat').textContent).toContain('企业微信');
     button('settings.bots.wechat.loginCancel', root('wechat')).click();
     await settle();
     expect(api.channels.updateBotAccount).toHaveBeenCalledWith('wechat', { login: false });
@@ -244,6 +263,7 @@ describe('bot platform settings panels', () => {
     populateBotTab('wechat');
     await settle();
     expect(root('wechat').textContent).toContain('settings.bots.wechat.loginFailed:{"detail":"expired"}');
+    expect(root('wechat').textContent).toContain(WECHAT_HINT);
     expect(root('wechat').querySelector('img')).toBeNull();
     button('settings.bots.wechat.loginRefresh', root('wechat')).click();
     await settle();

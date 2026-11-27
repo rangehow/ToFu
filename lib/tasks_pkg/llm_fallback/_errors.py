@@ -48,19 +48,31 @@ def _is_permission_error(exc: BaseException) -> bool:
 
 
 def _is_request_payload_error(exc: BaseException) -> bool:
-    """True when changing models cannot repair the rejected request.
+    """True when the error does not establish model-route unavailability.
 
-    These errors describe this request's wire shape or semantics, not model
-    availability. Replaying the same payload on a configured fallback (and
-    possibly stripping unsupported inputs such as images) only hides the
-    producer defect and violates strict model selection.
+    Generic payload and request-scoped failures do not by themselves justify
+    replaying the request on a different model. The explicit model-route
+    verdict is classified separately and follows the existing fallback policy.
     """
     try:
         from lib.llm import BadRequestError, RequestScopedError
+        from lib.llm.llm_errors import ModelRouteMissingError
     except Exception as import_error:
         logger.debug('lib.llm import failed in request-error check: %s', import_error)
         return False
-    return isinstance(exc, (BadRequestError, RequestScopedError))
+    # The explicit model/route verdict is a BadRequestError subclass for
+    # wire compatibility, but it identifies a failed route, not malformed
+    # conversation input. Existing authorized model fallback can repair it.
+    return (not isinstance(exc, ModelRouteMissingError)
+            and isinstance(exc, (BadRequestError, RequestScopedError)))
+
+
+def fallback_reason_kind(exc: BaseException, envelope: dict) -> str:
+    """Keep a route-missing fallback distinct from malformed input."""
+    from lib.llm.llm_errors import ModelRouteMissingError
+    if isinstance(exc, ModelRouteMissingError):
+        return 'upstream_error'
+    return envelope.get('kind', 'generic')
 
 
 def _is_local_request_preparation_error(exc: BaseException) -> bool:
@@ -190,8 +202,9 @@ def _settle_failed_fallback(
     }
 
 
-def settle_content_rejection(task, e, *, model, round_num, preset, thinking_enabled):
-    """Settle invalid images or HTTP 450 without authorizing a model switch."""
+def settle_content_rejection(task, e, *, model, round_num, preset, thinking_enabled,
+                             on_tool_call_ready=None):
+    """Settle an input or gateway rejection without authorizing a model switch."""
     from lib.llm import ContentFilterError
 
     tid = task_log_tag(task['id'])
@@ -250,19 +263,24 @@ def settle_content_rejection(task, e, *, model, round_num, preset, thinking_enab
             '_loop_exit_reason': f'invalid_image_round_{round_num}',
         }
 
-    # ContentFilterError (HTTP 450) — content policy violation.
-    # Fallback to another model won't help (same content = same filter).
-    # A ModelRefusalError is the model's own refusal and falls through.
+    # Gateway/input policy is not availability or permission. A model's own
+    # ModelRefusalError is classified separately and falls through.
     if isinstance(e, ContentFilterError) and not isinstance(e, ModelRefusalError):
         err_str = str(e)[:_ERR_BODY_LIMIT]
         logger.warning(
-            '[%s] 🚫 CONTENT_FILTER (HTTP 450) at round %d model=%s: %s',
+            '[%s] 🚫 PROVIDER CONTENT REJECTION at round %d model=%s: %s',
             tid,
             round_num,
             model,
             err_str,
             exc_info=True,
         )
+        # An error frame can follow partial text or speculative read-only tool
+        # work. Retire this attempt without inventing missing provider usage;
+        # the already accepted round base remains intact.
+        from lib.tasks_pkg.round_retry import retire_round_attempt
+        retire_round_attempt(task, round_num, on_tool_call_ready,
+                             reason='provider content rejection')
         _refusal.stamp_content_filter_settlement(
             task,
             cause=GATEWAY_CONTENT_FILTER_CAUSE,
@@ -276,7 +294,7 @@ def settle_content_rejection(task, e, *, model, round_num, preset, thinking_enab
             'preset': preset,
             'thinking_enabled': thinking_enabled,
             '_loop_action': 'break',
-            '_loop_exit_reason': f'content_filter_http450_round_{round_num}',
+            '_loop_exit_reason': f'content_filter_provider_round_{round_num}',
         }
 
     return None

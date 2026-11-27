@@ -26,6 +26,7 @@ from functools import lru_cache
 import json
 import re
 
+from .display_names import resolve_display_name
 from .domain import ModelRef
 from .generated_inference_defaults import DEFAULTS_JSON
 from .inference import profile_from_metadata, resolve_inference_profile, validate_inference_profile
@@ -228,7 +229,7 @@ def maintained_media_directory() -> list[dict]:
         row = {
             'creator_id': creator_id,
             'model_id': model_id,
-            'display_name': model_id,
+            'display_name': resolve_display_name(model_id),
             'capabilities': task_capabilities[kind],
             'context_window': (context['window'] if context.get('source') == 'vendor_official'
                                else _DEFAULT_CONTEXT_WINDOW),

@@ -116,6 +116,10 @@ def _thread_main(q, log) -> None:
     try:
         import tkinter as tk
         root = tk.Tk()
+        # Anchor tk's point->pixel scale to the real monitor DPI before any
+        # Toplevel is built on this interpreter (Windows; no-op elsewhere).
+        from desktop import _tk_theme as theme
+        theme.apply_dpi_scale(root, log)
         root.withdraw()
     except Exception as e:
         log('tk host unavailable (%s) — windows fall back to inline' % e)

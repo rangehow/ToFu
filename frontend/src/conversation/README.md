@@ -106,6 +106,7 @@ settled tool round + first-result metadata + trusted header slots
 
 tool-catalog/web/fetch round + projected results + trusted header slots
   -> presentation/tool-search-presentation.ts
+  -> presentation/tool-search-diagnostics.ts (safe, source-level search facts)
   -> retained ordered dispatcher (temporary, no search grouping/deduplication/bounds policy)
 
 read/inspect/preview/generate image round + first result + trusted header slots

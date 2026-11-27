@@ -116,13 +116,16 @@ def _build_per_model_context_policy() -> dict:
 # ══════════════════════════════════════════════════════
 
 def _get_feishu_config(saved_config: dict) -> dict:
-    """Build Feishu config for the settings UI."""
+    """Build Feishu config for the settings UI.
+
+    Only the bot app credentials and admission are settings. The bridge has no
+    project binding: a saved ``default_project``/``workspace_root`` from an
+    older release is not projected (and is dropped on the next save).
+    """
     from lib.feishu._state import ALLOWED_USERS as ENV_ALLOWED_USERS
     from lib.feishu._state import APP_ID as ENV_APP_ID
     from lib.feishu._state import APP_SECRET as ENV_APP_SECRET
-    from lib.feishu._state import DEFAULT_PROJECT_PATH as ENV_DEFAULT_PROJECT
     from lib.feishu._state import ENABLED as ENV_ENABLED
-    from lib.feishu._state import WORKSPACE_ROOT as ENV_WORKSPACE_ROOT
 
     saved_feishu = saved_config.get('feishu', {})
     app_id = saved_feishu.get('app_id') or ENV_APP_ID
@@ -135,11 +138,15 @@ def _get_feishu_config(saved_config: dict) -> dict:
         'app_id_masked': ('***' + app_id[-4:]) if len(app_id) > 4 else ('*' * len(app_id)) if app_id else '',
         'has_secret': has_secret,
         'allowed_users': saved_feishu.get('allowed_users', sorted(ENV_ALLOWED_USERS)),
-        'default_project': saved_feishu.get('default_project') or ENV_DEFAULT_PROJECT,
-        'workspace_root': saved_feishu.get('workspace_root') or ENV_WORKSPACE_ROOT,
         'connected': _feishu_is_connected(),
         'status': _feishu_status(),
     }
+
+
+def _feishu_save_block(feishu: dict) -> dict:
+    """The Feishu settings a save owns; retired project/workspace keys are dropped."""
+    return {key: feishu[key] for key in ('app_id', 'app_secret', 'allowed_users')
+            if key in feishu}
 
 
 def _feishu_status() -> dict:
@@ -281,9 +288,9 @@ def get_server_config():
         'enabled': mt_provider_cfg.get('enabled', False),
     }
 
-    # Upload-shrink policy — single source of truth for image re-encode rules.
-    # Frontend compressImage() reads this to mirror the backend exactly, so
-    # the browser doesn't double-shrink what the server would have kept.
+    # Upload policy — single source of truth for the image downscale boundary.
+    # Frontend compressImage() applies the same cap; the server then keeps the
+    # browser's output bytes unchanged, so an upload is encoded at most once.
     try:
         from routes.upload import get_upload_policy
         upload_policy = get_upload_policy()
@@ -503,9 +510,7 @@ def feishu_status():
         APP_ID,
         APP_SECRET,
         active_user_count,
-        DEFAULT_PROJECT_PATH,
         ENABLED,
-        WORKSPACE_ROOT,
     )
     active_users = active_user_count()
     return api_ok({
@@ -516,8 +521,6 @@ def feishu_status():
         'has_secret': bool(APP_SECRET),
         'active_users': active_users,
         'allowed_users': sorted(ALLOWED_USERS),
-        'default_project': DEFAULT_PROJECT_PATH,
-        'workspace_root': WORKSPACE_ROOT,
     })
 
 
@@ -648,6 +651,21 @@ def apply_server_config(data: dict):
         # gateway_catalog is a read-only GET projection; an imported export
         # carries it and must not persist a stale copy of the catalog.
         data['search'] = {k: v for k, v in data['search'].items() if k != 'gateway_catalog'}
+        # The saved authority is a JSON list. A present non-list (including
+        # null) is a malformed request, not an instruction to clear: readers
+        # treat it as an empty list, so accepting it would silently drop every
+        # operator ban. An explicit [] below remains the authorized clear.
+        if 'skip_domains' in data['search'] and not isinstance(
+                data['search']['skip_domains'], list):
+            return api_bad_request(
+                'search.skip_domains: must be a list of saved URL rules')
+        if 'skip_domains' in data['search']:
+            from lib.search.url_blocklist import blocklist_entry_error
+            for entry in data['search']['skip_domains']:
+                error = blocklist_entry_error(entry)
+                if error:
+                    return api_bad_request(
+                        'search.skip_domains: invalid entry: %s' % error)
         if 'gateway' in data['search']:
             from lib.search.search_gateway import prepare_gateway_update
             try:
@@ -738,24 +756,35 @@ def apply_server_config(data: dict):
 
         if 'search' in data and isinstance(data['search'], dict):
             prior_search = existing.get('search')
-            prior_gateway = prior_search.get('gateway') if isinstance(prior_search, dict) else None
-            prior_fetch_skips = (prior_search.get('fetch_skip_domains')
-                                 if isinstance(prior_search, dict) else None)
-            # Retired tuning keys from an older client or an imported export
-            # are dropped: only these two search keys are saved settings.
-            existing['search'] = {key: data['search'][key]
-                                  for key in ('skip_domains', 'gateway')
-                                  if key in data['search']}
-            if isinstance(existing['search'].get('skip_domains'), list):
+            prior_search = prior_search if isinstance(prior_search, dict) else {}
+            incoming_search = data['search']
+            # Only the documented saved members survive a Search-tab Save;
+            # retired tuning keys are dropped as before. An omitted member is
+            # left exactly as saved: in particular, a schema-1 ban list keeps
+            # its raw seeded entries and missing schema, because saving an
+            # unrelated gateway is not a write of the ban list and must not
+            # turn historical fetch-quality defaults into operator bans. Only
+            # an explicitly present list is normalized and stamped schema 2;
+            # an explicit [] still clears. Non-list values were rejected above.
+            updated_search = {}
+            if 'skip_domains' in incoming_search:
                 from lib.search.saved_domain_lists import store_skip_domains
-                store_skip_domains(existing['search'], existing['search']['skip_domains'])
-            # A payload without the gateway section (older clients, the agent
-            # settings tool) must not silently disable a configured gateway.
-            if 'gateway' not in existing['search'] and isinstance(prior_gateway, dict):
-                existing['search']['gateway'] = prior_gateway
+                store_skip_domains(updated_search, incoming_search['skip_domains'])
+            elif isinstance(prior_search.get('skip_domains'), list):
+                updated_search['skip_domains'] = prior_search['skip_domains']
+                from lib.search.saved_domain_lists import SKIP_DOMAINS_SCHEMA_KEY
+                if SKIP_DOMAINS_SCHEMA_KEY in prior_search:
+                    updated_search[SKIP_DOMAINS_SCHEMA_KEY] = prior_search[
+                        SKIP_DOMAINS_SCHEMA_KEY]
+            if 'gateway' in incoming_search:
+                updated_search['gateway'] = incoming_search['gateway']
+            elif isinstance(prior_search.get('gateway'), dict):
+                updated_search['gateway'] = prior_search['gateway']
             # The Daily Optimizer owns the fetch-quality skips; Settings never edits them.
+            prior_fetch_skips = prior_search.get('fetch_skip_domains')
             if isinstance(prior_fetch_skips, list):
-                existing['search']['fetch_skip_domains'] = prior_fetch_skips
+                updated_search['fetch_skip_domains'] = prior_fetch_skips
+            existing['search'] = updated_search
             changes.append('search.*')
 
         if 'hidden_models' in data and isinstance(data['hidden_models'], list):
@@ -814,10 +843,11 @@ def apply_server_config(data: dict):
             changes.append('proxy_pool (%d entries)' % len(pool_prep))
 
         if 'feishu' in data and isinstance(data['feishu'], dict):
-            existing['feishu'] = data['feishu']
+            block = _feishu_save_block(data['feishu'])
+            existing['feishu'] = block
             changes.append('feishu')
             # Hot-reload Feishu state
-            _hot_reload_feishu(data['feishu'])
+            _hot_reload_feishu(block)
 
         if 'mt_provider' in data and isinstance(data['mt_provider'], dict):
             mt = data['mt_provider']

@@ -176,7 +176,6 @@ def _replace_own_binding(task: dict, scope: dict, arguments: dict) -> dict:
     from lib import lifecycle_approval as gate
     from lib.conversations.project_coordination import ProjectCoordinationRepository
     from lib.identity import PrincipalContext
-    from lib.router.binding import global_router
     from lib.router.watchdog.binding import is_watchdog_scope
     from lib.tasks_pkg.manager import task_user_id
     from .owner_delegation import _live_router_attempt, delegated_action, router_requester
@@ -196,14 +195,7 @@ def _replace_own_binding(task: dict, scope: dict, arguments: dict) -> dict:
     def replace():
         folder_id = _replacement_folder(scope)
         _live_router_attempt(task, scope)
-        grant = gate.check_delegation(owner, requester, SCOPE)
-        current_router = global_router(owner, create=False)
-        grantee = grant['grantee']
-        if (current_router['availability'] != 'available'
-                or current_router['conversationId'] != grantee['conversationId']
-                or current_router['revision'] != grantee['bindingRevision']):
-            raise gate.DelegationRefused('owner_delegation_router_changed',
-                                         'The grant does not belong to the current Global Router; nothing ran.')
+        gate.check_delegation(owner, requester, SCOPE)
         return {'binding': bindings.create(
             project, folder_id=folder_id, expected_revision=revision, replace_conversation_id=conversation_id,
             command_id=gate.delegated_action_id(owner, requester, SCOPE, arguments['idempotency_key']))}

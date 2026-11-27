@@ -103,7 +103,7 @@ def test_settings_oauth_opening_lifetime(browser, live_server, scenario):
             expect(feedback).to_have_text('Loading…')
             assert pending
             pending.pop().fulfill(status=400, json={'error': 'synthetic private diagnostic'})
-            expect(feedback).to_have_text('OAuth Login · Failed to load')
+            expect(feedback).to_have_text('Subscriptions · Failed to load')
             expect(feedback).not_to_contain_text('synthetic private diagnostic')
             expect(login).to_be_enabled()
             return

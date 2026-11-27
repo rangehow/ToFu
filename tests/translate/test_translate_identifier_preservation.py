@@ -161,22 +161,9 @@ def test_input_translation_sends_the_original_text(lossy_engine, monkeypatch):
     # Headless API path.
     assert turn_builder.translate_user_text_to_english(ID_SOURCE, config) == (
         ID_SOURCE, None, None, 'failed')
-    # Accepted attempt: the worker's model view keeps the authored text.
-    # lib.translate.commit binds get_turn when first imported; a first import
-    # under this stub would keep it after monkeypatch restores lifecycle.
-    import lib.translate.commit  # noqa: F401
-    import lib.turn_lifecycle as lifecycle
-    turns = {'turn-1': {'parentTurnId': 'input-1'},
-             'input-1': {'projectionRevision': 4, 'projection': {'content': ID_SOURCE}}}
-    monkeypatch.setattr(lifecycle, 'get_turn',
-                        lambda _conv, turn_id, *, user_id: turns[turn_id])
-    deferred = turn_builder._translate_accepted_input('conv-1', 'turn-1', config, user_id=7)
-    assert (deferred.original, deferred.translated) == (ID_SOURCE, None)
-    assert (deferred.failure, deferred.recorded) == ('failed', False)
-
-    assert len(lossy_engine.dispatched) == 9
+    assert len(lossy_engine.dispatched) == 6
     assert lossy_engine.cache == []
-    assert lossy_engine.refusals == ['dropped_identifier'] * 3
+    assert lossy_engine.refusals == ['dropped_identifier'] * 2
 
 
 def test_assistant_translation_keeps_the_original_turn(lossy_engine, monkeypatch):

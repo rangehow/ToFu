@@ -1,4 +1,4 @@
-/** Actual tool-group owners: ordering, provenance, cache lifetime, tail bounds and linear lookup. */
+/** Actual tool-group owners: ordering, provenance, cache lifetime, complete groups and linear lookup. */
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os');
 const {execFileSync}=require('node:child_process');
 const {JSDOM}=require('jsdom');
@@ -161,19 +161,29 @@ test('durable launch evidence selects the Swarm slot without live-only flags',()
   documentFor(ui.renderSlot(wait,[wait]),d=>assert.equal(d.querySelector('.launch-panel'),null));
 });
 
-test('settled long panels render the bounded tail, active panels preserve every live row and synthetic counts',()=>{
+test('settled and active long panels preserve all rounds, order, grouping and real counts',()=>{
   let rendered=[];const ui=createToolGroupPresentation(ports({renderLine:r=>{rendered.push(r.roundNum);return '<i>row</i>';}}));
   const rows=Array.from({length:200},(_,n)=>round(n));
+  // A parallel batch straddling the former tail boundary must stay one batch.
+  rows[149].llmRound=rows[150].llmRound; rows[149].toolCallId=rows[150].toolCallId;
+  const original=JSON.stringify(rows);
   documentFor(ui.renderPanel(rows),d=>{
-    assert.equal(d.querySelectorAll('[data-prn]').length,50);
-    assert.equal(d.querySelector('.ptool-truncated').dataset.hiddenCount,'150');
+    assert.deepEqual([...d.querySelectorAll('[data-prn]')].map(node=>Number(node.dataset.prn)),rows.map(r=>r.roundNum));
+    assert.equal(d.querySelector('.ptool-truncated'),null);
     assert.equal(d.querySelector('.ptool-panel-body').dataset.fullCount,'200');
-  });assert.deepEqual(rendered,rows.slice(-50).map(r=>r.roundNum));
+    assert.equal(d.querySelector('[data-prn="149"]').parentElement,d.querySelector('[data-prn="150"]').parentElement);
+    assert.equal(d.querySelector('.ptool-panel-header').getAttribute('aria-expanded'),'false');
+  });assert.deepEqual(rendered,rows.map(r=>r.roundNum));assert.equal(JSON.stringify(rows),original);
   rendered=[];const active=[...rows,round(201,{status:'searching'}),round(202,{_peerInject:true})];
   documentFor(ui.renderPanel(active),d=>{
     assert.equal(d.querySelectorAll('[data-prn]').length,202);
     assert.equal(d.querySelector('.ptool-truncated'),null);
     assert.equal(d.querySelector('.ptool-panel-body').dataset.fullCount,'201');
+  });
+  documentFor(ui.renderPanel([]),d=>{
+    assert.equal(d.querySelectorAll('[data-prn]').length,0);
+    assert.equal(d.querySelector('.ptool-panel-header'),null);
+    assert.equal(d.querySelector('.ptool-panel-body').dataset.fullCount,'0');
   });
 });
 

@@ -58,6 +58,7 @@ import subprocess
 import threading
 import time
 
+from lib.runtime.build_identity import write_build_revision
 from lib.log import get_logger, log_context
 from lib.tools.process_environment import inherited_child_environment
 
@@ -244,6 +245,7 @@ def _pipeline(workdir: str, version: str, sha: str, log_fh,
     os.makedirs(src, exist_ok=True)
     _sh(f'git -C {_REPO_ROOT} archive HEAD | tar -x -C {src}', log_fh,
         shell=True)
+    write_build_revision(src, sha)
     from . import builder as _linux_builder
     _linux_builder.build_frontend(src, log_fh)
     _build_tofudb_exe(src, log_fh)
@@ -752,35 +754,18 @@ def wrap_payload(payload_tar: str, version: str, sha: str, log_fh, *,
     selector prefers it over the mirrored release (built wins ties, and
     our version is newer anyway).
     """
-    tgt = _TARGETS[target]
+    import shlex
+
     nt = _NSI_TARGETS[target]
     workdir = workdir or os.path.join(
         wintoolchain.rootfs_dir(), 'work', f'wrap-{int(time.time())}')
     payload_dir = os.path.join(workdir, 'payload')
     os.makedirs(payload_dir, exist_ok=True)
-    _sh(f'tar xzf {payload_tar} -C {payload_dir} --strip-components=1',
-        log_fh)
-    if not os.path.isfile(os.path.join(payload_dir, tgt['exe'])):
-        raise RuntimeError(f'payload has no {tgt["exe"]}: {payload_tar}')
-
-    # The custom wizard's header-band art is rendered at wrap time
-    # (product name + version; see installer_art.py).
-    from . import installer_art
-    art_dir = os.path.join(workdir, 'art')
-    installer_art.render(art_dir, nt['app_name'], version)
-
-    name = f'{nt["setup_prefix"]}-{version}-win64.exe'
-    out_file = os.path.join(workdir, name)
-    nsi = _render_nsi(version, payload_dir, out_file, target,
-                      art_dir=art_dir)
-    script = os.path.join(workdir, 'installer.nsi')
-    with open(script, 'w', encoding='utf-8') as f:
-        f.write(nsi)
-    makensis = _ensure_makensis(log_fh)
-    _sh(f'{makensis} -V2 {script}', log_fh, timeout=3600)
-    if not os.path.isfile(out_file):
-        raise RuntimeError(f'makensis produced no {name}')
-
+    _sh(shlex.join(['tar', 'xzf', payload_tar, '-C', payload_dir,
+                    '--strip-components=1']), log_fh)
+    out_file = _compile_installer(payload_dir, version, workdir, log_fh,
+                                  target=target)
+    name = os.path.basename(out_file)
     dest = os.path.join(store._store_dir(), name)
     shutil.copy2(out_file, dest)
     size = os.path.getsize(dest)
@@ -796,6 +781,36 @@ def wrap_payload(payload_tar: str, version: str, sha: str, log_fh, *,
     })
     logger.info('[WinBuild] installer built: %s (%d bytes)', name, size)
     return dest
+
+
+def _compile_installer(payload_dir: str, version: str, workdir: str, log_fh,
+                       *, target: str = 'full', makensis: str | None = None) -> str:
+    """Build the NSIS wrapper without touching the distribution store."""
+    import shlex
+
+    exe = _TARGETS[target]['exe']
+    if not os.path.isfile(os.path.join(payload_dir, exe)):
+        raise RuntimeError(f'payload has no {exe}: {payload_dir}')
+    nt = _NSI_TARGETS[target]
+
+    # The custom wizard's header-band art is rendered at wrap time
+    # (product name + version; see installer_art.py).
+    from . import installer_art
+    art_dir = os.path.join(workdir, 'art')
+    installer_art.render(art_dir, nt['app_name'], version)
+
+    name = f'{nt["setup_prefix"]}-{version}-win64.exe'
+    out_file = os.path.join(workdir, name)
+    nsi = _render_nsi(version, payload_dir, out_file, target,
+                      art_dir=art_dir)
+    script = os.path.join(workdir, 'installer.nsi')
+    with open(script, 'w', encoding='utf-8') as f:
+        f.write(nsi)
+    compiler = makensis if makensis is not None else _ensure_makensis(log_fh)
+    _sh(shlex.join([compiler, '-V2', script]), log_fh, timeout=3600)
+    if not os.path.isfile(out_file) or not os.path.getsize(out_file):
+        raise RuntimeError(f'makensis produced no {name}')
+    return out_file
 
 
 _installer_lock = threading.Lock()
@@ -842,3 +857,38 @@ def build_installer(reason: str = 'manual', target: str = 'full') -> dict:
 __all__ = ['start', 'state', 'is_running', 'cached_payload',
            'payload_path', 'deps_stamp', 'build_installer',
            'start_installer', 'wrap_payload']
+
+
+def _local_main() -> None:
+    """Wrap a trusted, already-frozen payload without publishing anything."""
+    import argparse
+    import sys
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    parser = argparse.ArgumentParser(description=_local_main.__doc__)
+    parser.add_argument('--payload-dir', type=Path, required=True,
+                        help='Directory containing Tofu.exe and _internal/')
+    parser.add_argument('--output-dir', type=Path, required=True,
+                        help='Directory for the local installer executable')
+    args = parser.parse_args()
+    compiler = shutil.which(os.environ.get('TOFU_MAKENSIS', '').strip() or 'makensis')
+    if not compiler:
+        parser.error('makensis not found; put it on PATH or set TOFU_MAKENSIS')
+    payload = args.payload_dir.resolve()
+    output = args.output_dir.resolve()
+    if output.is_relative_to(payload):
+        parser.error('--output-dir must be outside --payload-dir')
+    output.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output, prefix='.nsis-') as workdir:
+        try:
+            built = Path(_compile_installer(str(payload), _read_version(), workdir,
+                                            sys.stderr, makensis=os.path.abspath(compiler)))
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            parser.exit(1, f'Installer build failed: {exc}\n')
+        dest = built.replace(output / built.name)
+    print(dest)
+
+
+if __name__ == '__main__':
+    _local_main()

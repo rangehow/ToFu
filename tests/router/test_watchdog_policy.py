@@ -266,6 +266,47 @@ def test_only_results_new_to_an_idle_lead_make_it_stalled(monkeypatch):
     assert len(snapshot._workers(OWNER, '/work', binding, fresh, None)['workers']) == 5
 
 
+def test_a_connected_account_without_a_hosted_bridge_is_never_sendable():
+    from lib.router.watchdog.snapshot import channel_health
+    connected = {'enabled': True, 'status': {'state': 'connected', 'detail': '', 'updatedAtMs': 1}}
+    blocked = channel_health('wechat', connected, 'not_hosted')
+    assert blocked['state'] == 'connected' and blocked['bridge'] == 'not_hosted'
+    assert blocked['bridge_scope'] == 'owner'
+    assert blocked['can_send'] is False
+    assert blocked['send_refusal']['code'] == 'channel_bridge_not_hosted'
+    assert '设置 → 消息平台' in blocked['send_refusal']['recovery']
+    hosted = channel_health('wechat', connected, 'running')
+    assert hosted['can_send'] is True and hosted['send_refusal'] is None
+    unknown = channel_health('wechat', connected, 'unknown')
+    assert unknown['can_send'] is False
+    assert unknown['send_refusal']['code'] == 'channel_bridge_unverified'
+
+
+@pytest.mark.parametrize('state', ['error', 'disconnected', 'starting'])
+def test_a_recovering_bot_does_not_tell_the_owner_to_reconnect(state):
+    from lib.router.watchdog.snapshot import channel_health
+    account = {'enabled': True, 'status': {
+        'state': state, 'detail': 'session failed: NetworkRoutesExhausted'}}
+    view = channel_health('wechat', account, 'not_hosted')
+    assert not view['can_send']
+    assert view['detail'] == 'session failed: NetworkRoutesExhausted'
+    assert view['send_refusal']['code'] == 'channel_bridge_not_hosted'
+    recovery = view['send_refusal']['recovery']
+    assert 'supervisor' in recovery and 'not proof' in recovery
+    assert 'Ask the owner to reconnect' not in recovery
+
+
+def test_a_not_hosted_bridge_makes_the_channel_unhealthy():
+    from lib.router.watchdog.snapshot import channel_health, needs_review
+    account = {'enabled': True, 'status': {'state': 'connected'}}
+    snapshot = {'global_router': None, 'projects': [], 'open_signals': [], 'open_signals_next_cursor': None,
+                'outbox': [], 'channels': [channel_health('wechat', account, 'not_hosted')]}
+    assert needs_review(snapshot)['unhealthy_channels'] == 1
+    # An overlay adapter's bridge_state is only this process's view: it never opens the owner-wide count.
+    snapshot['channels'].append(channel_health('dx', account, 'not_hosted', bridge_scope='process'))
+    assert needs_review(snapshot)['unhealthy_channels'] == 1
+
+
 def test_every_channel_has_a_supervisor_that_reports_bridge_state():
     import importlib
     from lib.channels.model import CHANNELS

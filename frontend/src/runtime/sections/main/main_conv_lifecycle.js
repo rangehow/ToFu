@@ -252,6 +252,7 @@ function loadConversation(id) {
       try {
         // One snapshot hydrates turns, attempts, revision, and settings.
         await hydrateConversationRuntime(c.id);
+        c._conversationSyncFailure = '';
         if (activeConvId === id) {
           runtimeScope.requestAuthoritativeConversationRender(c.id);
           if (typeof restoreConversationSettingsToComposer === 'function') restoreConversationSettingsToComposer(c, modelRestoreEligible);
@@ -260,6 +261,9 @@ function loadConversation(id) {
         _resumePendingTranslations(id);
       } catch (error) {
         c._turnSnapshotRequired = true;
+        // The Surface's recovery banner reads the same typed failure so the
+        // owner sees the server's own reason, not a generic spinner.
+        c._conversationSyncFailure = _conversationLoadFailureText(error);
         console.error('[loadConversation] authoritative hydration failed:',
                       error?.message || error);
         if (activeConvId === id) {

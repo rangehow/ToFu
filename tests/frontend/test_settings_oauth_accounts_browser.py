@@ -41,7 +41,26 @@ const copy = {
   "usage": "{requests} requests · {tokens} tokens",
   "usageWithCost": "{requests} requests · {tokens} tokens · ${cost}",
   "lastUsed": "Last used {time}",
-  "unknownUsage": "Unknown account: {requests} requests · {tokens} tokens"
+  "unknownUsage": "Unknown account: {requests} requests · {tokens} tokens",
+  "quotaRemaining": "{remaining}% remaining",
+  "keyShort": "Key",
+  "methodOauth": "Account sign-in",
+  "methodKey": "Plan key",
+  "expires": "Expires {time}",
+  "resetsAt": "Resets {time}",
+  "quotaHeading": "Plan quota",
+  "accountDetails": "Accounts ({n}) · {tokens} tokens total · highest quota {used}%",
+  "accountDetailsNoQuota": "Accounts ({n}) · {tokens} tokens total",
+  "accountDetailsReading": "Accounts ({n}) · {tokens} tokens total · reading quota…",
+  "keyLabel": "Plan API key",
+  "keyHint": "Every key is a separate account.",
+  "keyPlaceholder": "Paste the plan API key",
+  "aliasPlaceholder": "Account name (optional)",
+  "connect": "Connect account",
+  "replaceKey": "Replace key",
+  "keyRejected": "The plan key could not be verified.",
+  "disabled": "Disabled",
+  "window5h": "5h", "window7d": "7d", "window30d": "30d"
 };
 const workUsage = {requests: 2, tokens: 180, costUsd: 0.03, pricedRequests: 2,
   firstUsedAtMs: 1700000000000, lastUsedAtMs: 1700000005000};
@@ -62,7 +81,8 @@ function attach() {
   const view = createSubscriptionAccountView(node, {
     text: (key, params) => copy[key].replace(/\{(\w+)\}/g, (_, name) => params[name]),
     isCurrent: () => state.active && node.isConnected,
-    add: async () => {state.calls.push(['add']);},
+    multiAccount: true,
+    addOauth: async () => {state.calls.push(['add']);},
     relogin: id => new Promise((resolve, reject) => {
       state.calls.push(['relogin', id]); state.finish = resolve; state.reject = reject;
     }),

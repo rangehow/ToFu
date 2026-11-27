@@ -7,6 +7,7 @@ a missing key, an uncovered key or an unreachable endpoint stays an explicit
 
 from __future__ import annotations
 
+import copy
 import types
 from unittest import mock
 
@@ -178,14 +179,48 @@ def test_malformed_provider_body_is_shape_drift():
                       'reason': 'shape_drift'}
 
 
-def test_only_plans_with_a_published_api_are_read():
-    repository = FakeRepository()
-    with mock.patch.object(usage, 'PLAN_READERS',
-                           {'opencode_go': mock.Mock(
-                               return_value={'status': 'unavailable',
-                                             'source': 'provider_api'})}) as readers:
-        quotas = usage.load_plan_quotas(
-            repository, 'owner', ['other_plan', 'opencode_go'])
+def test_each_plan_key_account_has_its_own_reading():
+    from lib.oauth.plan_accounts import account_id_for_credential
+    from lib.subscription_quota import (
+        _reset_subscription_quota_cache_for_tests, account_quota_cache_key,
+        latest_subscription_quota)
 
-    assert set(quotas) == {'opencode_go'}
-    readers['opencode_go'].assert_called_once_with(repository, 'owner')
+    document = {
+        **copy.deepcopy(_DOCUMENT),
+        'credentials': [
+            {**_DOCUMENT['credentials'][1], 'credential_id': 'cred_a',
+             'secret_reference': 'key-a', 'key_hint': '****a', 'enabled': True},
+            {**_DOCUMENT['credentials'][1], 'credential_id': 'cred_b',
+             'secret_reference': 'key-b', 'key_hint': '****b', 'enabled': True},
+        ],
+        'subscription_accounts': [
+            {'provider': 'opencode_go',
+             'account_id': account_id_for_credential('opencode_go', 'cred_a'),
+             'subject_fingerprint': 'a' * 64, 'secret_reference': '', 'alias': '',
+             'is_default': True, 'expires_at': 0, 'method': 'api_key',
+             'credential_id': 'cred_a'},
+        ],
+    }
+
+    def fake_get(_url, **options):
+        key = options['headers']['Authorization'].split(' ', 1)[1]
+        percent = 10 if key == 'key-a' else 90
+        return _response({'usage': {'rolling': {'percent': percent}}})
+
+    repository = FakeRepository(document=document)
+    repository.resolve_secret = lambda _boundary, reference, **_kwargs: {
+        'key-a': 'key-a', 'key-b': 'key-b'}[reference]
+    _reset_subscription_quota_cache_for_tests()
+    with mock.patch('lib.http_transport.client.http_get', fake_get):
+        result = usage.read_opencode_go_usage(repository, boundary='owner')
+
+    a = account_id_for_credential('opencode_go', 'cred_a')
+    b = account_id_for_credential('opencode_go', 'cred_b')
+    assert result['default_account_id'] == a
+    assert result['accounts'][a]['windows'][0]['used_percent'] == 10.0
+    assert result['accounts'][b]['windows'][0]['used_percent'] == 90.0
+    cached = latest_subscription_quota(
+        cache_key=account_quota_cache_key('opencode_go', b))
+    assert cached['windows'][0]['used_percent'] == 90.0
+
+

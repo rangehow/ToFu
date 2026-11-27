@@ -1,5 +1,5 @@
 /** Exact Codex account flow UI. Browser input and device codes live only in this mount. */
-import type {OAuthAccountFlow} from '../../api/oauth-accounts.generated';
+import type {flow as OAuthAccountFlow} from '../../api/oauth-accounts.generated';
 import {t} from '../../i18n';
 import {createButton, createField} from '../../ui';
 import type {LifecycleScope} from '../../lifecycle';

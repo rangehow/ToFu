@@ -97,7 +97,7 @@ _MUTATION_TOOLS = frozenset({
 _AGENT_TOOLS = frozenset({
     'get_agent_result', 'await_agents', 'spawn_agents',
 })
-_BATCH_TOOLS = frozenset({'execute_tools', 'execute_program'})
+_BATCH_TOOLS = frozenset({'execute', 'execute_tools', 'execute_program'})
 
 
 def _text(value: Any) -> str:

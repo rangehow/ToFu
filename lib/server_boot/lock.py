@@ -16,6 +16,10 @@ import time
 from lib.runtime.runtime_paths import data_root as _tofu_data_root
 from runtime_guards import pid_is_alive as _pid_alive
 
+# Resolved once so tests can drive the Windows branch on any host by installing
+# a fake ``msvcrt`` in ``sys.modules``. Production never overrides it.
+_IS_WINDOWS = os.name == 'nt'
+
 
 def _read_instance_lock_entry(lock_path):
     """Read the ``<pid>@<host>`` first line of the single-instance lock file.
@@ -52,6 +56,13 @@ def _pid_is_live_server(pid):
     whose owner might still be a running server.
     Mirrors stop.sh's ``kill -0`` + ``ps -o args`` server.py check.
     """
+    if _IS_WINDOWS:
+        # Windows has no /proc and ``os.kill(pid, 0)`` there calls
+        # TerminateProcess(sig) instead of probing, so it must never be used.
+        # The command line is unavailable; a live pid is conservatively a
+        # server, matching the POSIX "cannot inspect → refuse to reclaim" rule.
+        from lib.compat import is_process_alive
+        return bool(is_process_alive(pid))
     if not _pid_alive(pid):
         return False
     try:
@@ -371,54 +382,116 @@ def _lock_stamp(hostname):
     return '%d@%s\n%s' % (os.getpid(), hostname, era)
 
 
+class InstanceLockUnavailable(RuntimeError):
+    """This platform has no OS primitive that can exclude a second instance."""
+
+
+class _FlockLock:
+    """POSIX ``flock(LOCK_EX | LOCK_NB)`` held by an open file description."""
+
+    supports_stale_reclaim = True
+
+    def __init__(self, fcntl_module):
+        self._fcntl = fcntl_module
+
+    def acquire(self, fd):
+        self._fcntl.flock(fd.fileno(), self._fcntl.LOCK_EX | self._fcntl.LOCK_NB)
+
+
+class _MsvcrtByteRangeLock:
+    """Windows byte-range lock: the ``msvcrt`` equivalent of ``flock`` here.
+
+    ``msvcrt.locking`` makes the locked region exclusive to the owning open
+    file handle. Windows releases that region in the kernel when the owning
+    process exits — including ``TerminateProcess`` and a crash — and Python
+    file handles are non-inheritable, so a contended region always names a live
+    owner. A stale ``<pid>@<host>`` stamp with no live region is therefore not
+    a lock at all: acquisition succeeds and overwrites it. Content-based
+    reclaim must never run here, because it could unlink a live holder's file.
+    """
+
+    supports_stale_reclaim = False
+    LOCK_BYTES = 1
+
+    def __init__(self, msvcrt_module):
+        self._msvcrt = msvcrt_module
+
+    def acquire(self, fd):
+        fd.seek(0)
+        self._msvcrt.locking(fd.fileno(), self._msvcrt.LK_NBLCK, self.LOCK_BYTES)
+
+
+def _platform_lock_adapter():
+    """Return this platform's exclusive lock primitive, or raise.
+
+    Failure is explicit: without one of these primitives the instance lock
+    cannot be enforced, and running two servers on one data root is worse than
+    refusing to start.
+    """
+    if _IS_WINDOWS:
+        try:
+            import msvcrt
+        except ImportError as e:
+            raise InstanceLockUnavailable(
+                'msvcrt is unavailable, so no exclusive instance lock can be taken') from e
+        return _MsvcrtByteRangeLock(msvcrt)
+    try:
+        import fcntl
+    except ImportError as e:
+        raise InstanceLockUnavailable(
+            'neither fcntl (POSIX) nor msvcrt (Windows) is available') from e
+    return _FlockLock(fcntl)
+
+
 def _acquire_instance_lock(lock_path, logger, hostname=None, allow_reclaim=True,
                            *, mark_booting=False):
     """Acquire the exclusive single-instance lock at *lock_path*.
 
-    Returns ``(ok, fd)``: ``(True, <open flocked fd>)`` on success — the caller
-    MUST keep the fd open for the whole process lifetime — or ``(False, None)``
-    when a live instance genuinely holds it. On a platform without ``fcntl`` /
-    with an unopenable lock dir it degrades to best-effort ``(True, fd|None)``
-    so a missing lock never blocks startup.
+    Returns ``(ok, fd)``: ``(True, <open, OS-locked fd>)`` on success — the
+    caller MUST keep the fd open for the whole process lifetime — or
+    ``(False, None)`` when a live instance holds it OR when no OS primitive /
+    no openable lock file is available. It never continues unlocked: callers
+    turn ``(False, None)`` into a refusal (with the existing
+    ``TOFU_SKIP_LOCK=1`` escape hatch at the entry points).
 
-    Self-healing: on flock contention we do NOT assume a live server (see
-    ``_reclaim_stale_instance_lock`` for why). If the recorded owner is a dead
-    LOCAL pid we unlink the stale lock and retry ONCE on a fresh inode. A
-    single bounded retry (``allow_reclaim=False``) guarantees no reclaim loop;
-    if the retry still fails we log CRITICAL and refuse (caller surfaces the
-    ``TOFU_SKIP_LOCK=1`` escape hatch).
+    Self-healing: on POSIX ``flock`` contention we do NOT assume a live server
+    (see ``_reclaim_stale_instance_lock`` for why). If the recorded owner is a
+    dead LOCAL pid we unlink the stale lock and retry ONCE on a fresh inode. A
+    single bounded retry (``allow_reclaim=False``) guarantees no reclaim loop.
+    On Windows the byte-range lock is released by the kernel on process death,
+    so contention always proves a live owner and no reclaim is attempted.
     """
     if hostname is None:
         import socket as _s
         hostname = _s.gethostname()
     try:
-        import fcntl
-    except ImportError:
-        logger.warning('[Lock] fcntl unavailable on this platform — skipping instance lock')
-        try:
-            return True, open(lock_path, 'a+')
-        except OSError:
-            return True, None
+        lock = _platform_lock_adapter()
+    except InstanceLockUnavailable as e:
+        logger.critical('[Lock] no OS single-instance lock primitive (%s) — refusing to '
+                        'run without mutual exclusion', e)
+        return False, None
     try:
         if not os.path.exists(lock_path):
             open(lock_path, 'a').close()
         fd = open(lock_path, 'r+')
     except OSError as e:
-        logger.warning('[Lock] cannot open lock file %s (%s) — proceeding without instance lock', lock_path, e)
-        return True, None
+        logger.critical('[Lock] cannot open lock file %s (%s) — refusing to run without '
+                        'an instance lock', lock_path, e)
+        return False, None
     try:
-        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock.acquire(fd)
     except (IOError, OSError):
         fd.close()
-        if allow_reclaim and _reclaim_stale_instance_lock(lock_path, hostname, logger):
+        if (allow_reclaim and lock.supports_stale_reclaim
+                and _reclaim_stale_instance_lock(lock_path, hostname, logger)):
             ok2, fd2 = _acquire_instance_lock(
                 lock_path, logger, hostname=hostname, allow_reclaim=False,
                 mark_booting=mark_booting)
             if ok2 and fd2 is not None:
                 logger.info('[Lock] reclaimed stale lock and acquired fresh instance lock (pid=%d)', os.getpid())
             else:
-                logger.critical('[Lock] reclaimed stale lock but STILL could not acquire flock — '
-                                'refusing to start. Set TOFU_SKIP_LOCK=1 to override.')
+                logger.critical('[Lock] reclaimed stale lock but STILL could not acquire the '
+                                'instance lock — refusing to start. Set TOFU_SKIP_LOCK=1 to override.')
             return ok2, fd2
         return False, None
     _retire_previous_host(fd, lock_path, hostname, logger)

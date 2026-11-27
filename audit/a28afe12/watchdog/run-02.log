@@ -1,0 +1,63 @@
+candidate=a28afe127bfae8582b83ea88fa9c50225495ffeb
+unshare_net=unavailable (Operation not permitted on this host)
+GUARD_DENY external-open
+GUARD_DENY external-os.open
+GUARD_DENY external-stat
+GUARD_DENY external-lstat
+GUARD_DENY external-access
+GUARD_DENY external-listdir
+GUARD_DENY AF_INET-connect-127.0.0.1
+GUARD_DENY AF_INET-connect_ex-127.0.0.1
+GUARD_DENY AF_INET-bind-127.0.0.1
+GUARD_DENY AF_INET-sendto-127.0.0.1
+GUARD_DENY AF_INET-connect-192.0.2.1
+GUARD_DENY AF_INET-connect_ex-192.0.2.1
+GUARD_DENY AF_INET-bind-192.0.2.1
+GUARD_DENY AF_INET-sendto-192.0.2.1
+GUARD_DENY AF_INET6-connect-::1
+GUARD_DENY AF_INET6-connect_ex-::1
+GUARD_DENY AF_INET6-bind-::1
+GUARD_DENY AF_INET6-sendto-::1
+GUARD_DENY dns-getaddrinfo-localhost
+GUARD_DENY dns-gethostbyname
+GUARD_DENY dns-gethostbyaddr
+GUARD_DENY dns-getnameinfo
+PYTHON 3.12.2 | packaged by conda-forge | (main, Feb 16 2024, 20:50:58) [GCC 12.3.0]
+LIB_FILE /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/__init__.py
+SYNTHETIC_CONFIG_OPENS ['features.json', 'server_config.json']
+GUARD_CANARIES_PASS; OS_SANDBOX=NO; socketpair=allowed
+test_01_drain_during_partial_start_tracks_real_threads (__main__.WatchdogProbes.test_01_drain_during_partial_start_tracks_real_threads) ... TRACE partial-start: registered=1; poller_thread_alive=1; session_alive=0; bridge=withdrawn; stop_before_joins=False
+TRACE partial-start: drain_fenced=1; all_threads_joined=1; close_count=1
+ok
+test_02_terminal_failure_retried_before_signal_and_replacement (__main__.WatchdogProbes.test_02_terminal_failure_retried_before_signal_and_replacement) ... [Channels] wechat status kicked not stored owner=73001: ConnectionError
+[Channels] wechat status kicked not stored owner=73001: ConnectionError
+TRACE terminal: initial_write_failed=1; retry_failed=1; retry_committed=kicked; then_watchdog=channel_kicked; replacement_count=0
+ok
+test_03_other_owner_and_global_stop_block_during_retry_write (__main__.WatchdogProbes.test_03_other_owner_and_global_stop_block_during_retry_write) ... [Channels] wechat status kicked not stored owner=73001: ConnectionError
+TRACE retry-lock: retry_write_blocked=1; other_owner_done=0; global_stop_done=0 after_250ms; no claim of deadlock
+TRACE retry-lock: after_release results={'retry': 'kicked', 'other': 'idle', 'stop': True}
+ok
+test_04_stop_racing_terminal_report_preserves_terminal_across_lifecycle (__main__.WatchdogProbes.test_04_stop_racing_terminal_report_preserves_terminal_across_lifecycle) ... TRACE stop-terminal-race: no_owner_change=1; status_after_join=starting; unstored_terminal=None; next_lifecycle_action=started; total_instances=2
+FAIL
+test_05_unknown_preserved_no_misleading_resend_and_snapshot (__main__.WatchdogProbes.test_05_unknown_preserved_no_misleading_resend_and_snapshot) ... [Channels] outbox reconciliation read failed item=obdd78b0d5da302061dfd6ddc6d18c4793: ConnectionError; it stays unknown
+TRACE unknown: persisted_before_signal=1; history_failure_preserved=1; bridge_unknown_and_not_hosted_preserved_same_row=1; unsafe_resend_hint=0; after_successful_history_auto_retry=sent/acceptance_unverified
+ok
+test_06_real_wechat_poll_no_connected_before_provider_success (__main__.WatchdogProbes.test_06_real_wechat_poll_no_connected_before_provider_success) ... TRACE fake-HTTP: while_poll_pending=starting/not_sendable; 403=needs_login; connected_never_claimed
+ok
+
+======================================================================
+FAIL: test_04_stop_racing_terminal_report_preserves_terminal_across_lifecycle (__main__.WatchdogProbes.test_04_stop_racing_terminal_report_preserves_terminal_across_lifecycle)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "probe.py", line 410, in test_04_stop_racing_terminal_report_preserves_terminal_across_lifecycle
+    self.assertEqual(old_state, 'kicked',
+AssertionError: 'starting' != 'kicked'
+- starting
++ kicked
+ : terminal observed before drain must survive same-binding shutdown
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.814s
+
+FAILED (failures=1)
+python_exit=1

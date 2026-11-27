@@ -43,7 +43,14 @@ unpriced round contributes tokens and requests but no cost. The contract is
 the browser client. Storage or routing-authority failure degrades to
 `status: unavailable`, never a failed page.
 
-Both endpoints share one scan. A scan lists conversation metadata once and
+Provider-reported plan meters are their own read:
+`GET /api/v4/oauth/usage/quotas` calls the vendor readers and returns
+`planQuotas` with the whole-read `status` and `readAt`. It never joins the
+local-record scan, so a slow or failed vendor call cannot delay the projection
+above; the browser keeps one such read per Settings opening, shows the last
+successful reading while it refreshes, and exposes a retry on failure.
+
+Both local-record endpoints share one scan. A scan lists conversation metadata once and
 hydrates only conversations whose `(rev, msg_count, updated_at)` witness
 changed since the previous scan for the same owner and storage client — the
 exact-invalidation pattern of `lib/conversations/usage_snapshot.py`. Retained

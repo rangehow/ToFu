@@ -160,7 +160,9 @@ def test_admission_failure_settles_without_dispatch_or_source_mutation(
     assert bodies == []
     assert current == before
     assert task['error']['context'] == 'post-loop-fallback'
-    assert done['error']['kind'] == task['error']['kind'] == 'internal'
+    assert done['error']['kind'] == task['error']['kind'] == 'context_compaction'
+    assert task['error']['retryable'] is True
+    assert task['error']['failureStage'] == 'context_compaction'
     assert task['finishReason'] == 'error'
 
 

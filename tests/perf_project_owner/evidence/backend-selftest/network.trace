@@ -1,0 +1,11 @@
+1925540 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = 5
+1925540 socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1925540 socket(AF_INET6, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1925540 socket(AF_INET6, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1926131 +++ exited with 0 +++
+1925540 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1926131, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+1926135 +++ exited with 0 +++
+1925540 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1926135, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+1926139 +++ exited with 0 +++
+1925540 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1926139, si_uid=1000, si_status=0, si_utime=1 /* 0.01 s */, si_stime=0} ---
+1925540 +++ exited with 0 +++

@@ -148,8 +148,8 @@ def test_edit_after_generated_planning_replans_from_fresh_sources(generated, mon
     original = land._plan
     edited = []
 
-    def plan_then_edit(*args):
-        steps = original(*args)
+    def plan_then_edit(*args, **kwargs):
+        steps = original(*args, **kwargs)
         if not edited:
             edit(shared, 'key9', 'Second edit')
             generate(shared)
@@ -185,8 +185,8 @@ def test_generator_read_set_revalidates_inputs_outside_the_branch_delta(generate
     path = shared / ('frontend/src/i18n/locales/de.json' if new_file
                      else 'frontend/src/i18n/locales/fr.json')
 
-    def plan_then_edit(*args):
-        steps = original(*args)
+    def plan_then_edit(*args, **kwargs):
+        steps = original(*args, **kwargs)
         planned.append(True)
         if len(planned) == 1:
             data = json.loads((shared / LOCALE).read_text())
@@ -322,3 +322,34 @@ def test_composed_outputs_follow_disjoint_source_sections(shared, feature, famil
     assert 'task change' in working and 'unfinished section' in working
     assert (shared / second).read_text().endswith('/* unfinished section */\n')
     assert git(shared, 'diff', '--cached', '--name-only') == ''
+
+
+def test_landing_replaces_a_checkouts_local_vite_graph(shared, feature):  # noqa: F811
+    """A committed graph overwrites a checkout's local build instead of text-merging it."""
+    (shared / 'static/vite/assets').mkdir(parents=True)
+    (shared / 'static/vite/manifest.json').write_text('{"base": true}\n')
+    (shared / 'static/vite/assets/main-base.js').write_text('export {};\n')
+    (shared / '.gitignore').write_text('/static/vite\n')
+    git(shared, 'add', '.gitignore')
+    git(shared, 'add', '-f', 'static/vite')
+    commit_all(shared, 'vite base')
+    git(feature, 'merge', '-q', '--ff-only', 'main')
+
+    (feature / 'static/vite/manifest.json').write_text('{"task": true}\n')
+    (feature / 'static/vite/assets/main-task.js').write_text('export {};\n')
+    (feature / 'source.txt').write_text('task\n')
+    git(feature, 'add', '-A')
+    git(feature, 'add', '-f', 'static/vite')
+    git(feature, 'commit', '-qm', 'task graph')
+
+    (shared / 'static/vite/manifest.json').write_text('{"checkout": true}\n')
+    (shared / 'static/vite/assets/main-checkout.js').write_text('export {};\n')
+
+    result = land.land('feature', cwd=shared)
+
+    assert result['status'] == 'landed'
+    assert result['disposed'] == ['static/vite/manifest.json: regenerated: Vite serving graph']
+    assert (shared / 'source.txt').read_text() == 'task\n'
+    assert git(shared, 'show', 'HEAD:static/vite/manifest.json') == '{"task": true}\n'
+    assert (shared / 'static/vite/manifest.json').read_text() == '{"task": true}\n'
+    assert (shared / 'static/vite/assets/main-task.js').is_file()

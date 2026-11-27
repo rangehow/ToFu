@@ -79,7 +79,8 @@ class DispatchRetryState:
     _EXCLUSION_RESET_INTERVAL = 60  # reset hard-error exclusions every 60s of 429 cycling
 
     def __init__(self, exclude_models=None, avoid_pairs=None, *,
-                 dispatcher=None, owner_user_id=None, state_bound_pairs=()):
+                 dispatcher=None, owner_user_id=None, state_bound_pairs=(),
+                 provider_wait_scope=None):
         self.exclude = set(exclude_models) if exclude_models else set()
         # Credential-source outages exclude every slot sharing the failed
         # source for this call; learned cooldowns from earlier calls demote
@@ -163,6 +164,59 @@ class DispatchRetryState:
         # When this request's own run of minute-limit rejections began on each
         # (key, model) pair; bounds a budgeted request's window hold.
         self._minute_limit_since: dict[tuple[str, str], float] = {}
+        # Optional task-owned publisher for a provider-named hold (see
+        # lib.tasks_pkg.provider_wait). None keeps pure dispatch callers (and
+        # tests) free of task state; the wait still happens, only its public
+        # "waiting" projection is absent.
+        self.provider_wait_scope = provider_wait_scope
+        self.quota = None  # installed only for unbudgeted, owner-bound requests
+        # Bounded cause of the latest rate-limit failure, used by the wait
+        # publisher and the HUD (model/provider, recharge hint, reset clock).
+        self.provider_wait_cause: dict | None = None
+        # Wall-clock end of the provider-named hold, when one was stated.
+        self.provider_retry_at = 0.0
+        # Wall-clock deadline currently published by the task's provider-wait
+        # marker; the per-slice HUD tick reads the SAME deadline instead of
+        # overwriting it with a generic "waiting" frame.
+        self.provider_wait_until = 0.0
+        # One wait-phase frame per continuing hold: cooling-slot slices
+        # republish the marker each pass, but only the first may announce.
+        self.provider_wait_announced = False
+
+    def note_quota_wait(self):
+        # Exclude an admitted hold from the opt-in fast-cycle budget.
+        self._saturation_start = None
+
+    @property
+    def active_quota(self):
+        # A deterministic payload error permits ordinary alternate picks but
+        # must not turn into an indefinite wait on a previously held route.
+        return self.quota if self.first_bad_request_err is None else None
+
+    def check_quota_probe(self, slot, abort_check) -> bool:
+        if self.quota is None or self.quota.probe is None:
+            return True
+        from lib.llm import AbortedError
+        try:
+            ready = self.quota.check_probe(slot)
+            if ((self.quota.abort_signal is not None and self.quota.abort_signal.is_set())
+                    or (abort_check and abort_check())):
+                raise AbortedError('Aborted before provider quota probe')
+        except BaseException:
+            # This is a local admission failure, not a provider response.
+            self.release_unentered_slot(slot)
+            raise
+        if not ready:
+            self.release_unentered_slot(slot)
+        return ready
+
+    def settle_quota_probe(self, *, served=False):
+        if self.quota is not None:
+            self.quota.settle(served=served)
+
+    def release_unentered_slot(self, slot):
+        slot.release()
+        self.settle_quota_probe()
 
     def record_queue_wait(self, started_monotonic: float) -> None:
         """Accumulate only explicit dispatcher backpressure waits."""
@@ -190,6 +244,10 @@ class DispatchRetryState:
             transport_idle_s=elapsed,
             semantic_idle_s=elapsed,
             cooldown_cause=cooldown_cause,
+            cooldown_until=float(
+                self.provider_wait_until or self.provider_retry_at or 0.0),
+            requires_user_action=bool(
+                (self.provider_wait_cause or {}).get('action')),
         )
 
     def gateway_outage_exceeded(self, budget_s):
@@ -292,7 +350,7 @@ class DispatchRetryState:
             return True
         return False
 
-    def note_free_429(self, *, is_gateway=False):
+    def note_free_429(self, *, is_gateway=False, quota_hold=False):
         """A routine (non-quota) 429 — free retry, does not count toward the cap.
 
         ``is_gateway`` distinguishes a genuine per-key 429 (contention — rotate
@@ -306,7 +364,9 @@ class DispatchRetryState:
                 self._gateway_streak_start = time.monotonic()
         else:
             self._gateway_streak_start = None
-            if self._saturation_start is None:
+            if quota_hold:
+                self._saturation_start = None
+            elif self._saturation_start is None:
                 self._saturation_start = time.monotonic()
 
     def note_rate_limited_model(self, slot):

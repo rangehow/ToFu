@@ -1,0 +1,2 @@
+1823491 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = 4
+1823491 +++ exited with 1 +++

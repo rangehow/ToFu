@@ -23,6 +23,7 @@ KINDS = frozenset({
     'tool_rounds_exhausted', 'tool_timeout', 'tool_loop',
     'premature_close', 'abnormal_stop', 'aborted', 'server_offline',
     'server_busy', 'task_start_failed', 'event_delivery_failed',
+    'context_compaction',
     'internal', 'generic',
     'bad_request', 'not_found', 'upstream_error', 'worker_lost', 'budget_exceeded',
     'content_refused',
@@ -41,6 +42,7 @@ _WARNING_KINDS = frozenset({
  'tool_loop',
     'premature_close', 'abnormal_stop',
     'aborted', 'server_offline', 'server_busy', 'task_start_failed', 'event_delivery_failed',
+    'context_compaction',
     'upstream_error', 'worker_lost', 'budget_exceeded', 'content_refused',
     'tool_not_available', 'tool_call_rejected',
     'storage_fence', 'storage_unavailable',
@@ -55,6 +57,7 @@ _RETRYABLE_KINDS = frozenset({
     'ratelimit', 'no_slot', 'timeout', 'network', 'endpoint_unreachable',
     'premature_close', 'abnormal_stop', 'server_offline', 'server_busy',
     'task_start_failed', 'event_delivery_failed',
+    'context_compaction',
     'tool_timeout', 'tool_loop', 'upstream_error', 'worker_lost',
     'content_refused',
     'storage_fence', 'storage_unavailable',
@@ -310,6 +313,19 @@ _TITLES: dict[str, tuple[str, str, str, str]] = {
                             'Internal error',
                             '• 请查看服务器日志（logs/error.log）了解详情。',
                             '• Check the server logs (logs/error.log) for details.'),
+    'context_compaction': ('⚠️ 上下文压缩暂时未能完成',
+                           'Context compaction could not complete',
+                           '• 对话历史完整保留，未删除任何消息；本轮会在短暂退避后自动重试压缩。\n'
+                           '• 若反复出现，请展开错误详情查看压缩失败码（如 summary_dispatch_failed）：'
+                           '它指出是哪一步本地摘要没有完成，便于定位摘要路由或供应商限制；'
+                           '不需要仅凭此提示切换模型或删除历史。',
+                           '• Conversation history is intact — no message was dropped. '
+                           'The turn retries compaction automatically after a short backoff.\n'
+                           '• If it recurs, expand the details for the compaction failure code '
+                           '(for example summary_dispatch_failed): it names the local summary '
+                           'step that did not complete, which points at the summary route or a '
+                           'provider limit; you do not need to switch models or delete history '
+                           'because of this message alone.'),
     'oauth_reauth':       ('⚠️ 订阅登录已过期，请重新登录',
                             'Subscription session expired — sign in again',
                             _OAUTH_REAUTH_HINT_CN, _OAUTH_REAUTH_HINT_EN),

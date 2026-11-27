@@ -16,7 +16,11 @@ from typing import Any
 from datetime import datetime, timezone
 import uuid
 
-from lib.storage.errors import StorageError
+from lib.storage.errors import (
+    COMMAND_ID_REUSED_MESSAGE,
+    StorageError,
+    http_status_for_storage_error,
+)
 from lib.storage.generated_worker_job_contract import WorkerLeaseAuthoritySnapshot
 from lib.storage.startup_control import StartupProgressCallback
 from lib.storage.storage_metric_policy import bounded_storage_metric_sample_capacity
@@ -59,6 +63,18 @@ _SQLITE_BUSY = {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
 _SQLITE_UNAVAILABLE = {sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN}
 _SQLITE_INTEGRITY = {sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}
 _PRIORITY_CYCLE = ('user',) * 8 + ('event',) * 2 + ('maintenance',)
+# Typed optimistic-concurrency verdicts: another writer won, or the caller's
+# base moved. The owner replays after re-reading, so these are not refusals to
+# report in the failure stream; they are expected under normal concurrency.
+_CONCURRENCY_VERDICT_CODES = frozenset({
+    'database_conflict',
+    'turn_projection_stale',
+    'turn_in_progress',
+    'turn_lane_advanced',
+    'turn_superseded_by_human',
+    'turn_later_turns_unacknowledged',
+    'turn_later_turns_changed',
+})
 logger = get_logger('tofu.storage.sidecar.sqlite')
 
 
@@ -665,10 +681,38 @@ class _FairWriter:
             self.metrics['completed'] += 1
         else:
             self.metrics['failed'] += 1
-            logger.warning(
-                'SQLite writer job failed (op=%s priority=%s): %s: %.200s',
-                job.operation_name or 'unknown', job.priority,
-                type(error).__name__, error)
+            # A domain verdict — a CAS conflict, a lane fence, a typed protocol
+            # refusal — is the operation doing its job under concurrency; it is
+            # not a writer fault. Reporting it in the WARNING stream beside real
+            # storage faults is what made the 2026-11-26 incident unreadable:
+            # ``record.put`` conflicts and lane fences drowned the acquisition
+            # timeouts. Classify by the shared taxonomy. The one message check
+            # is the shared command-id-reuse sentinel: that code is a caller bug,
+            # not a concurrency signal, and both authorities emit the literal.
+            if (isinstance(error, StorageError)
+                    and error.code in _CONCURRENCY_VERDICT_CODES
+                    and error.message != COMMAND_ID_REUSED_MESSAGE):
+                # The domain owner re-reads and replays. Logging each retry at
+                # INFO made a healthy concurrent system look like a failing
+                # one and drowned real writer faults (2026-11-26 incident).
+                logger.debug(
+                    'SQLite writer concurrency verdict '
+                    '(op=%s priority=%s code=%s): %.200s',
+                    job.operation_name or 'unknown', job.priority,
+                    error.code, error)
+            elif (isinstance(error, StorageError)
+                    and http_status_for_storage_error(error) < 500):
+                logger.info(
+                    'SQLite writer refused a domain request '
+                    '(op=%s priority=%s code=%s): %s: %.200s',
+                    job.operation_name or 'unknown', job.priority,
+                    error.code, type(error).__name__, error)
+            else:
+                logger.warning(
+                    'SQLite writer job failed (op=%s priority=%s code=%s): %s: %.200s',
+                    job.operation_name or 'unknown', job.priority,
+                    getattr(error, 'code', 'internal'),
+                    type(error).__name__, error)
         job.done.set()
 
     def _resolve_acquisition_timeout(self, job: _WriteJob) -> None:

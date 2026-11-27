@@ -110,8 +110,11 @@ def _build_schema_index() -> dict[str, dict[str, Any]]:
     try:
         # Gateway schemas are factories, not module-level tool lists. Index
         # their canonical batch contract without constructing a tool catalog.
-        from lib.tools.gateway import gateway_tool_schemas
-        candidates: list[Any] = list(gateway_tool_schemas())
+        from lib.tools.gateway import (
+            execute_program_schema, execute_tools_schema, gateway_tool_schemas,
+        )
+        candidates: list[Any] = [*gateway_tool_schemas(),
+                                 execute_tools_schema(), execute_program_schema()]
         for owner_module in _schema_owner_modules():
             for attr in dir(owner_module):
                 obj = getattr(owner_module, attr, None)

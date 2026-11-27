@@ -125,7 +125,7 @@ def _classify_exception(exc: BaseException) -> str:
             return 'oauth_reauth'
         return 'internal'
     if _Compact is not None and isinstance(exc, _Compact):
-        return 'internal'
+        return 'context_compaction'
     if _Plong is not None and isinstance(exc, _Plong):
         return 'prompt_too_long'
     if _SO is not None and isinstance(exc, _SO):

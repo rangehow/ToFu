@@ -68,6 +68,8 @@ export interface TeamInput {
   assignments: ReadonlyArray<ProjectDispatchHistoryRow> | null;
   progress: CoordinatorProgressState | null;
   reports: CoordinatorReportState | null;
+  /** A 401/403 report read cleared the previous report's display authority. */
+  reportsDenied?: boolean;
   questions: ReadonlyArray<OpenQuestion> | null;
   failed: boolean;
   /** Workers whose attempt just ended stay at their desk until the assignment read that may hold their

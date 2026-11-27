@@ -517,8 +517,13 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
     const operation = new Promise<ConversationSyncSnapshot>((resolve, reject) => {
       startSnapshot = () => {
         try {
+          // A retry is not a fresh connection. Publishing "connecting" again
+          // after a failed read told the shell the read was still in progress
+          // and hid the Surface's recovery notice forever.
           this.publishHealth(
-            reason === 'hydrate' ? 'connecting' : 'recovering', reason,
+            this.retryCount > 0 || reason !== 'hydrate'
+              ? 'recovering' : 'connecting',
+            reason,
           );
           if (this.closed) throw new Error('Conversation sync coordinator is closed');
           const request = this.options.api.snapshot(
@@ -568,7 +573,7 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
       if (!this.closed) {
         this.retryCount += 1;
         this.protocolError(cause);
-        this.scheduleReconnect(reason);
+        this.scheduleSnapshotRetry(reason);
       }
       throw cause;
     }).finally(() => { this.snapshotPromise = null; });
@@ -826,6 +831,22 @@ export class ConversationSyncCoordinator implements ConversationSyncConnection {
       this.closeSource();
       this.scheduleReconnect(STREAM_STALL_REASON);
     }, Number(CONVERSATION_SYNC_STREAM_POLICY.reconnectGraceMs));
+  }
+
+  /** A failed snapshot is the whole projection, so it must retry even when
+   * the caller requested no live stream (`hydrate(false)`). The stream-oriented
+   * reconnect path deliberately refuses a coordinator without demand; reusing
+   * it here left a failed cold open on `connecting` with no read scheduled. */
+  private scheduleSnapshotRetry(reason: string): void {
+    if (this.closed || this.suspended || this.reconnectTimer) return;
+    const backoff = conversationStreamRetryDelayMs(this.retryCount);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      // Preserve the original demand: a snapshot-only hydration must not
+      // start a live stream after it recovers.
+      void this.hydrate(this.shouldConnect).catch(() => undefined);
+    }, backoff);
+    this.publishHealth('recovering', reason);
   }
 
   private scheduleReconnect(reason: string, delay?: number): void {

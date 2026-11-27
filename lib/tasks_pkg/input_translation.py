@@ -1,33 +1,25 @@
-"""Carry an accepted attempt's deferred input translation; nothing waits for it.
+"""Translate an accepted human input at worker entry, before its first request.
 
-Responsibility: the accepted attempt's start translates the authored input
-(``lib.chat.turn_builder.start_deferred_input_translation``) while the executor
-starts, and no model request waits for it (owner decision 2026-11-12). Entry
-points:
+The turn command persists the authored text and acknowledges immediately: a
+slow translator must never hold the browser's send command (2026-11-26
+`POST /turns` 40 s SLOW / send-deadline disconnects). The accepted attempt's
+worker translates the input before ``run_task`` builds or dispatches any model
+request, so the model-visible prefix is still stable and every later Turn reads
+the translated projection.
 
-* ``begin_input_translation`` at worker entry (``lib.tasks_pkg.spawn``). A
-  translation that already finished settles before any runner reads the model
-  view: its verdict is recorded on the input Turn, the model view carries the
-  translated authored text, the request account binds to the settled revision
-  and the replay proof is re-pinned. A running one stays on the task and the
-  first request reads the authored text. The request account then binds to the
-  authored input: when that pinned the input's revision (a Coordinator request)
-  this attempt never writes the input Turn, otherwise it records the verdict
-  the moment the translation completes.
-* ``apply_input_translation`` in every model request's context preparation
-  (``prepare_round_context``, root and native alike) and once more before the
-  root run finalizes. Once the translation completed, that request and every
-  later one carry the translated authored text; after the verdict the replay
-  proof is re-pinned once.
+A steer has no attempt entry of its own; its running Turn translates it at the
+injection boundary (``lib.tasks_pkg.orchestrator._swarm_inbox``) through the
+same send translator.
 
-A Stop before the translation completes records nothing. Only the request
-account binding raises into the worker lifecycle, failing the attempt as before.
+Failures are durable through the existing input-Turn verdict (``_translateDone``
+/ ``_translateFailed``, projected as ``translation``): the model reads the
+authored text and the owner sees the cause. No model request reads the input
+before the verdict is settled.
 """
 
 from __future__ import annotations
 
 import re
-import threading
 from typing import Any, NamedTuple
 
 from lib.log import get_logger
@@ -39,16 +31,10 @@ logger = get_logger(__name__)
 # it and inline document blocks follow this separator.
 _NOTRANSLATE_TAGS = re.compile(r'</?(?:notranslate|nt)>', re.IGNORECASE)
 _DOCUMENT_SEPARATOR = '\n\n' + '═' * 50
-_TASK_KEY = '_inputTranslation'
 
 
 class SettledInput(NamedTuple):
-    """The accepted input Turn revision a worker's model view reflects.
-
-    Both fields are ``None`` when the verdict could not establish it (Stop, a
-    failed translator, an unconfirmed write); the attempt writes nothing more
-    to the input Turn in any case.
-    """
+    """The accepted input Turn revision the worker's model view reflects."""
 
     turn_id: str | None
     projection_revision: int | None
@@ -57,177 +43,167 @@ class SettledInput(NamedTuple):
 _UNSETTLED = SettledInput(None, None)
 
 
-class _InputTranslation:
-    """One attempt's translation from worker entry until its task is released."""
+def prepare_accepted_input(task: dict[str, Any]) -> None:
+    """Translate the accepted human input, then bind the request account.
 
-    __slots__ = ('future', 'pinned', 'armed', 'settled', 'recorded', 'rebound',
-                 'carried', 'reported')
-
-    def __init__(self, future):
-        self.future = future
-        # A request account pinned the authored revision before completion.
-        self.pinned = False
-        # The attempt records the verdict when the translation completes.
-        self.armed = False
-        self.settled = _UNSETTLED
-        self.recorded = threading.Event()
-        self.rebound = False
-        self.carried = False
-        self.reported = False
-
-    def outcome(self):
-        """The completed translation; ``None`` while it runs or after it failed."""
-        future = self.future
-        if not future.done() or future.cancelled() or future.exception() is not None:
-            return None
-        return future.result()
-
-
-def begin_input_translation(task: dict[str, Any]) -> None:
-    """Worker entry: settle a finished translation, never wait for a running one."""
-    future = task.pop('_deferredInputTranslation', None)
-    if future is None:
+    Called at worker entry before ``run_task``. Translation failures stay
+    fail-soft and are recorded on the input Turn; request-account binding
+    failures still propagate into the worker lifecycle, as before.
+    """
+    config = task.get('config')
+    if not isinstance(config, dict):
         return
-    from lib.observability import measure_task_startup
+    from lib.conversation_sync.dispatch_contract import (
+        DEFERRED_INPUT_TRANSLATION_CONFIG_KEY,
+    )
+
+    if not config.get(DEFERRED_INPUT_TRANSLATION_CONFIG_KEY):
+        # Only an input this command built from the public send payload owes
+        # translation; internal inputTurn projections keep their own policy.
+        return
+    settled = _UNSETTLED
+    try:
+        settled = translate_accepted_input(task, config)
+    except Exception as exc:
+        logger.warning(
+            '[Task %s] accepted input translation unavailable: %s',
+            task.get('id') or '?', exc, exc_info=True)
+
     from lib.project_dispatch.request_budget import bind_source_account
 
-    carrier = _InputTranslation(future)
-    task[_TASK_KEY] = carrier
-    with measure_task_startup('input_translation', identity=_identity(task)):
-        ready = future.done()
-        if ready:
-            # Recorded on this thread, before the request account pins the
-            # input Turn's revision.
-            _arm(task, carrier)
-    if ready:
-        _carry(task, carrier, task.get('messages'), round_num=None)
-        bind_source_account(task, expected_input=carrier.settled)
-        _rebind(task, carrier)
-        return
-    label = _label(task)
-    logger.info('[Task %s] input translation still running at worker entry; '
-                'the first model request reads the authored text', label)
-    if bind_source_account(task) is not None:
-        # The account and every Worker grant it issues pin this revision; a
-        # verdict now would refuse the request's next model dispatch.
-        carrier.pinned = True
-        logger.info('[Task %s] request account pinned the authored input; the '
-                    'translation reaches only later requests of this attempt', label)
-        return
-    _arm(task, carrier)
+    bind_source_account(task, expected_input=settled)
 
 
-def apply_input_translation(task: dict[str, Any], messages: list | None, *,
-                            round_num: int | None = None, final: bool = False) -> None:
-    """Carry a completed translation into the request ``messages`` becomes.
+def translate_accepted_input(
+    task: dict[str, Any], config: dict[str, Any],
+) -> SettledInput:
+    """Translate the worker's input Turn and carry it into the model view.
 
-    ``final`` (the root run's end) also waits for a verdict write already in
-    flight, so the continuation the Turn publishes names the settled input.
+    Returns the input Turn revision the model view now reflects, so the
+    request account can pin exactly that revision.
     """
-    carrier = task.get(_TASK_KEY)
-    if carrier is None or not carrier.future.done():
+    conversation_id = str(task.get('convId') or '')
+    target_turn_id = str(task.get('_turnId') or '')
+    user_id = task.get('_userId')
+    if not conversation_id or not target_turn_id or user_id in (None, ''):
+        return _UNSETTLED
+
+    from lib.turn_lifecycle import get_turn
+
+    target = get_turn(conversation_id, target_turn_id, user_id=user_id) or {}
+    input_turn_id = str(target.get('parentTurnId') or '')
+    if not input_turn_id:
+        return _UNSETTLED
+    source = get_turn(conversation_id, input_turn_id, user_id=user_id) or {}
+    projection = source.get('projection') or {}
+    revision = source.get('projectionRevision')
+    settled = SettledInput(input_turn_id, revision)
+    if source.get('actor') != 'human':
+        return settled
+
+    text = projection.get('content')
+    if not isinstance(text, str) or not text.strip():
+        return settled
+
+    from lib.translate.commit import (
+        input_translation_verdict_recorded,
+        record_input_translation_verdict,
+    )
+
+    if input_translation_verdict_recorded(projection):
+        return settled
+
+    from lib.chat.turn_builder import auto_translate_user
+
+    translated, original, model, failure = auto_translate_user(
+        text, config, user_id=user_id, conv_id=conversation_id)
+    if original is None and failure is None:
+        # Not an owed translation (already English): no verdict to record.
+        return settled
+
+    if original is not None:
+        recorded = record_input_translation_verdict(
+            conversation_id, input_turn_id,
+            authored_text=text, translated_text=translated,
+            model=model, user_id=user_id)
+        recorded_projection = recorded.get('projection') or {}
+        if (recorded_projection.get('originalContent') == text
+                and isinstance(recorded_projection.get('content'), str)):
+            _carry(task, input_turn_id, text, recorded_projection['content'])
+        settled = SettledInput(
+            input_turn_id, recorded.get('projectionRevision', revision))
+    else:
+        recorded = record_input_translation_verdict(
+            conversation_id, input_turn_id,
+            authored_text=text, failure_reason=failure, user_id=user_id)
+        settled = SettledInput(
+            input_turn_id, recorded.get('projectionRevision', revision))
+
+    _rebind(task, settled)
+    return settled
+
+
+def translate_steer_items(task: dict[str, Any], items: list[dict[str, Any]]) -> None:
+    """Translate human steers at the running Turn's injection boundary.
+
+    The send command enqueued the authored text without waiting; the model
+    must still read English. A failed translation keeps the authored text and
+    stamps the existing send-failure verdict on the item so delivery remains
+    visible instead of silent.
+    """
+    config = task.get('config')
+    if not isinstance(config, dict) or not items:
         return
-    _carry(task, carrier, messages, round_num=round_num)
-    if carrier.rebound or not carrier.armed:
+    from lib.tasks_pkg.manager import task_user_id
+
+    user_id = task_user_id(task)
+    conversation_id = str(task.get('convId') or '')
+    if user_id in (None, ''):
         return
-    if final:
-        carrier.recorded.wait()
-    if carrier.recorded.is_set():
-        _rebind(task, carrier)
+
+    from lib.chat.turn_builder import translate_input_projection
+    from lib.conv_config import resolve_auto_translate
+    from lib.conversation_sync.dispatch_contract import (
+        DEFERRED_INPUT_TRANSLATION_CONFIG_KEY,
+    )
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        # A same-process steer carries the send command's config (including
+        # the translation obligation); a cross-process committed steer has
+        # only the executing Turn's config and the shared autoTranslate gate.
+        own_config = item.get('config')
+        item_config = ({**config, **own_config}
+                       if isinstance(own_config, dict) else config)
+        if not (item_config.get(DEFERRED_INPUT_TRANSLATION_CONFIG_KEY)
+                or resolve_auto_translate(item_config)):
+            continue
+        text = item.get('value')
+        projection = item.get('_user_msg')
+        if not isinstance(projection, dict):
+            if not isinstance(text, str) or not text.strip():
+                continue
+            projection = {'role': 'user', 'content': text}
+        updated = translate_input_projection(
+            projection, item_config, user_id=user_id, conv_id=conversation_id)
+        translated = updated.get('content')
+        if isinstance(translated, str) and translated.strip():
+            item['value'] = translated
+        item['_user_msg'] = updated
+        if updated.get('_translateFailed'):
+            item['_translateFailed'] = updated['_translateFailed']
 
 
-def _label(task):
-    return str(task.get('id') or '?')
-
-
-def _identity(task):
-    return {
-        'task_id': task.get('id'), 'conversation_id': task.get('convId'),
-        'turn_id': task.get('_turnId'), 'attempt_id': task.get('_attemptId'),
-        'user_id': task.get('_userId'),
-    }
-
-
-def _aborted(task: dict[str, Any]) -> bool:
-    abort_event = task.get('abort_event')
-    return bool(task.get('aborted')
-                or (abort_event is not None and abort_event.is_set()))
-
-
-def _arm(task, carrier):
-    carrier.armed = True
-    # Runs at once when the translation already finished, otherwise on the
-    # thread that completes it.
-    carrier.future.add_done_callback(lambda _future: _record(task, carrier))
-
-
-def _record(task, carrier):
-    label = _label(task)
+def _rebind(task: dict[str, Any], settled: SettledInput) -> None:
     try:
-        if _aborted(task):
-            logger.info('[Task %s] input translation finished after Stop; the '
-                        'input Turn keeps the authored text', label)
-            return
-        error = carrier.future.exception()
-        if error is not None:
-            logger.warning('[Task %s] deferred input translation unavailable: %s',
-                           label, error, exc_info=error)
-            return
-        outcome = carrier.future.result()
-        if outcome is None:
-            return
-        revision = _record_verdict(task, outcome, label)
-        if revision is not None:
-            carrier.settled = SettledInput(outcome.input_turn_id, revision)
-    finally:
-        carrier.recorded.set()
+        from lib.tasks_pkg.model_replay import rebind_history_proof
 
-
-def _record_verdict(task, outcome, task_label):
-    from lib.chat.turn_builder import record_deferred_input_translation
-
-    try:
-        return record_deferred_input_translation(
-            task.get('convId'), outcome, user_id=task.get('_userId'))
+        rebind_history_proof(task, settled)
     except Exception as exc:
-        logger.warning('[Task %s] input translation verdict not recorded: %s',
-                       task_label, exc, exc_info=True)
-        return None
-
-
-def _rebind(task, carrier):
-    carrier.rebound = True
-    from lib.tasks_pkg.model_replay import rebind_history_proof
-    rebind_history_proof(task, carrier.settled)
-
-
-def _carry(task, carrier, messages, *, round_num):
-    """Substitute the translation into ``messages`` and the task's input view.
-
-    The task's input view is the pristine input a whole-turn retry restarts
-    from and the view the replay-proof rebind checks.
-    """
-    outcome = carrier.outcome()
-    if outcome is None or outcome.translated is None:
-        return
-    original = _model_text(outcome.original)
-    translated = _model_text(outcome.translated)
-    query = _rewrite_input(messages, outcome.input_turn_id, original, translated)
-    durable = task.get('messages')
-    if durable is not messages:
-        _rewrite_input(durable, outcome.input_turn_id, original, translated)
-    if query is None:
-        if not carrier.reported:
-            carrier.reported = True
-            logger.warning('[Task %s] translated input not found in the model view; '
-                           'the model sees the authored text', _label(task))
-        return
-    task['lastUserQuery'] = query
-    if not carrier.carried:
-        carrier.carried = True
-        if round_num is not None:
-            logger.info('[Task %s] model requests from round %s on carry the '
-                        'translated input', _label(task), round_num)
+        logger.warning(
+            '[Task %s] model-replay proof rebind unavailable: %s',
+            task.get('id') or '?', exc, exc_info=True)
 
 
 def _model_text(text: str) -> str:
@@ -289,8 +265,23 @@ def _rewrite_input(messages, input_turn_id, original, translated) -> str | None:
     return None
 
 
+def _carry(task: dict[str, Any], input_turn_id: str, original: str,
+           translated: str) -> None:
+    """Substitute the translation into the task's model view."""
+    model_original = _model_text(original)
+    model_translated = _model_text(translated)
+    query = _rewrite_input(
+        task.get('messages'), input_turn_id, model_original, model_translated)
+    if query is None:
+        logger.warning(
+            '[Task %s] translated input not found in the model view; '
+            'the model sees the authored text', task.get('id') or '?')
+        return
+    task['lastUserQuery'] = query
+
+
 def model_view_carries(task: dict[str, Any], text: Any) -> bool:
-    """Whether the latest user message of the model view holds ``text`` as its authored span."""
+    """Whether the latest user message of the model view holds ``text``."""
     if not isinstance(text, str) or not text:
         return False
     authored = _model_text(text)
@@ -309,5 +300,7 @@ def model_view_carries(task: dict[str, Any], text: Any) -> bool:
     return False
 
 
-__all__ = ['SettledInput', 'apply_input_translation', 'begin_input_translation',
-           'model_view_carries']
+__all__ = [
+    'SettledInput', 'model_view_carries', 'prepare_accepted_input',
+    'translate_accepted_input', 'translate_steer_items',
+]

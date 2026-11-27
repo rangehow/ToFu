@@ -119,6 +119,11 @@ def _check_freshness(edition_id: str) -> dict:
     return venue_registry.check_freshness(venue_registry.edition(edition_id))
 
 
+def _citation_check(texts: dict, bib_text: str) -> dict:
+    from . import references
+    return references.check(texts, bib_text)
+
+
 def _conformance(ctx: dict, build: Path, main: str) -> dict:
     from . import venue_registry
     from .conformance import check_paper
@@ -598,13 +603,24 @@ def _run_dossier(ctx: dict) -> dict:
                          - numbers_in(_source_text(paper_dir, fact)))
         if missing:
             number_gaps[fact.get('id')] = missing
+    from . import appendix as appendix_contract
+    appendix_path = paper_dir / appendix_contract.PLAN_FILE
+    appendix_plan = None
+    if appendix_path.is_file():
+        try:
+            appendix_plan = json.loads(appendix_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            appendix_plan = {'schema': '', 'sections': [],
+                             '_error': f'{appendix_contract.PLAN_FILE} is not JSON: {exc}'}
     artifact = {
         'facts': facts, 'figures': figures, 'bib': bib,
         'bib_keys': sorted(set(re.findall(r'@\w+\s*\{\s*([^,\s]+)\s*,', bib))),
         'number_gaps': number_gaps,
         'awaiting_owner': [fact.get('id') for fact in facts
                            if fact.get('status') == 'unconfirmed'],
+        'appendix': appendix_plan,
         'digest': _digest({'facts': facts, 'figures': figures, 'bib': bib,
+                           'appendix': appendix_plan,
                            'draft_files': (draft or {}).get('files'),
                            'figure_bytes': {
                                f.get('file'): hashlib.sha256((paper_dir / f['file']).read_bytes()).hexdigest()
@@ -618,6 +634,19 @@ def _run_dossier(ctx: dict) -> dict:
     if artifact['awaiting_owner']:
         md += ['', '## Awaiting owner confirmation (not written)', '']
         md += [f'- {fact_id}' for fact_id in artifact['awaiting_owner']]
+    if appendix_plan is not None:
+        md += ['', '## Appendix plan', '']
+        if not isinstance(appendix_plan, dict):
+            md.append(f'- invalid: {appendix_contract.PLAN_FILE} must be a JSON object')
+        elif appendix_plan.get('_error'):
+            md.append(f'- invalid: {appendix_plan["_error"]}')
+        elif not appendix_plan.get('sections'):
+            md.append(f'- no appendix; reason: {appendix_plan.get("absent_reason", "")}')
+        else:
+            md += [f'- {row.get("id")}: {len(row.get("evidence") or [])} artifact(s)'
+                   + (f'; {appendix_contract.NOT_MEASURED}: {row.get("not_measured")}'
+                      if row.get('not_measured') else '')
+                   for row in appendix_plan.get('sections') or []]
     return _persist(ctx, 'dossier', artifact, markdown='\n'.join(md) + '\n')
 
 
@@ -669,6 +698,21 @@ def _gate_dossier(ctx: dict, art: dict) -> list:
                 errors.append(f'resume.accepted-first-author: fact {fact.get("id")} '
                               f'counts {fact.get("value")} first-author papers; only '
                               f'{accepted_first} are accepted')
+    if ctx['brief']['type'] == 'paper' and art.get('appendix') is not None:
+        from . import appendix as appendix_contract
+        plan = art['appendix']
+        if not isinstance(plan, dict):
+            errors.append(f'paper.appendix-evidence: {appendix_contract.PLAN_FILE} '
+                          'must be a JSON object')
+        elif plan.get('_error'):
+            errors.append(f'paper.appendix-evidence: {plan["_error"]}')
+        else:
+            errors += [f'paper.appendix-evidence: {item}'
+                       for item in appendix_contract.plan_errors(plan, paper_dir)]
+            if (plan.get('sections') or []) and not _draft_mode(ctx):
+                errors.append('paper.appendix-evidence: appendix sections need an '
+                              'existing draft (brief.draft); fresh mode writes only '
+                              'the fixed body sections')
     return errors
 
 
@@ -1147,18 +1191,41 @@ def _gate_outline(ctx: dict, art: dict) -> list:
 
 # ── draft ───────────────────────────────────────────────────────────────────
 
+def _bibliography_text(ctx: dict) -> str:
+    """The bibliography the render assembled: the dossier's plus novelty's."""
+    dossier = ctx['artifacts'].get('dossier') or {}
+    novelty = ctx['artifacts'].get('novelty') or {}
+    return str(dossier.get('bib') or '') + '\n' + str(novelty.get('bib') or '')
+
+
+_BIBLIOGRAPHY_SUFFIXES = ('.bib', '.bbl', '.bst')
+_BIBLIOGRAPHY_ENV_RE = re.compile(
+    r'\\begin\s*\{thebibliography\}.*?\\end\s*\{thebibliography\}', re.DOTALL)
+
+
+def _without_bibliography(text: str) -> str:
+    """A source text without its manual bibliography: entries are citation
+    metadata; ``_bib_keys`` supplies their keys, never their numbers."""
+    return _BIBLIOGRAPHY_ENV_RE.sub(' ', text or '')
+
+
 def _provenance_sources(ctx: dict) -> dict:
-    """What a number or citation in the output may trace to: the draft, the
-    usable dossier facts with the result files they cite, figure captions and
-    the bibliography. Unconfirmed facts await the owner and source nothing."""
+    """What a number in the output may trace to: the draft, the usable dossier
+    facts with the result files they cite, and figure captions. A bibliography
+    (a ``.bib``/``.bbl``/``.bst`` file or a manual ``thebibliography``
+    environment) supplies citation keys only (``SourcePool``'s ``bib_keys``),
+    never numbers: its volume/page/number fields are metadata, not values a
+    paper may state. Unconfirmed facts await the owner and source nothing."""
     paper_dir = Path(ctx['paper_dir'])
     sources = {}
     if _draft_mode(ctx):
         # The owner's draft is evidence for its own results; nothing beyond it.
-        sources.update({f'draft:{rel}': text
-                        for rel, text in ((ctx['artifacts'].get('draft') or {}).get('files')
-                                          or {}).items()})
-        sources['draft (expanded)'] = _draft_text(ctx)
+        for rel, text in ((ctx['artifacts'].get('draft') or {}).get('files')
+                          or {}).items():
+            if Path(rel).suffix.lower() in _BIBLIOGRAPHY_SUFFIXES:
+                continue
+            sources[f'draft:{rel}'] = _without_bibliography(text)
+        sources['draft (expanded)'] = _without_bibliography(_draft_text(ctx))
     for fact in _usable_facts(ctx):
         sources[f'dossier fact {fact.get("id")}'] = str(fact.get('text') or '')
         for rel in _source_paths(fact):
@@ -1167,8 +1234,6 @@ def _provenance_sources(ctx: dict) -> dict:
                 sources[rel] = path.read_text(encoding='utf-8', errors='replace')
     for figure in _art(ctx, 'dossier')['figures']:
         sources[f'figure {figure.get("label")}'] = str(figure.get('caption') or '')
-    sources['bibliography'] = (_art(ctx, 'dossier')['bib'] + '\n'
-                               + ((ctx['artifacts'].get('novelty') or {}).get('bib') or ''))
     return sources
 
 
@@ -1191,8 +1256,8 @@ def _section_check(ctx: dict, section_id: str, text: str) -> list[str]:
     invented = [row['value'] for row in found if row['kind'] == 'number']
     if invented:
         errors.append(f'draft.no-invented-numbers: section {section_id!r} states '
-                      f'{invented}, which neither the draft, a usable fact, its result '
-                      'file nor the bibliography states')
+                      f'{invented}, which neither the draft, a usable fact nor its '
+                      'result file states')
     keys = set(_bib_keys(ctx))
     cited = {key.strip() for group in re.findall(r'\\cite[a-z]*\*?(?:\[[^\]]*\])*\{([^}]*)\}', text)
              for key in group.split(',') if key.strip()}
@@ -1680,9 +1745,7 @@ def _gate_revise(ctx: dict, art: dict) -> list:
 
 def _render_inputs(ctx: dict):
     intake = _art(ctx, 'intake')
-    novelty = ctx['artifacts'].get('novelty') or {}
-    bib = _art(ctx, 'dossier')['bib'] + '\n' + (novelty.get('bib') or '')
-    return intake['kit'], Path(ctx['workdir']) / 'kit', bib
+    return intake['kit'], Path(ctx['workdir']) / 'kit', _bibliography_text(ctx)
 
 
 def _render_measure(report: dict) -> tuple:
@@ -1886,9 +1949,24 @@ def _run_render(ctx: dict) -> dict:
         report = {**report, 'failures': list(report.get('failures') or [])
                   + [f'paper.template-conformance: {item}'
                      for item in conformance['failures']]}
+    appendix_report = None
+    if ctx['doc_type'].name == 'paper':
+        from . import appendix as appendix_contract
+        from .existing_draft import expand
+        plan = (_art(ctx, 'dossier') or {}).get('appendix')
+        try:
+            appendix_report = appendix_contract.audit(expand(build, main_name), plan,
+                                                      Path(ctx['paper_dir']))
+        except OSError as exc:
+            appendix_report = {'present': False, 'sections': [], 'rows': [],
+                               'failures': [f'the appendix audit could not read the '
+                                            f'build: {exc}']}
+        report = {**report, 'failures': list(report.get('failures') or [])
+                  + [f'paper.appendix-evidence: {item}'
+                     for item in appendix_report['failures']]}
     artifact = {**report, 'repaired_sections': repaired, 'build': str(build),
                 'main': main_name, 'baseline_pdf': _baseline_pdf(ctx),
-                'conformance': conformance}
+                'conformance': conformance, 'appendix': appendix_report}
     if existing:
         artifact.update({'files': {rel: text for rel, text in doc.items()
                                    if text != original.get(rel)},
@@ -1903,6 +1981,11 @@ def _run_render(ctx: dict) -> dict:
           f'- undefined refs/cites: {report.get("undefined") or "none"}',
           f'- repaired sections: {repaired or "none"}', '', '## Failures', '']
     md += [f'- {item}' for item in report.get('failures') or []] or ['- none']
+    if appendix_report is not None:
+        md += ['', f'## Appendix evidence ({len(appendix_report["sections"])} planned '
+               f'section(s))', '']
+        md += [f'- {row["check"]}: {"pass" if row["ok"] else "FAIL"} — {row["detail"]}'
+               for row in appendix_report['rows']] or ['- no appendix']
     if existing:
         refused = [row for log in repair_log for row in log['refused']]
         md += ['', f'## Refused repair edits ({len(refused)})', '']
@@ -1991,6 +2074,21 @@ def _delivered_text(ctx: dict) -> dict:
     return dict(render.get('sections') or _art(ctx, 'revise')['sections'])
 
 
+def _references_markdown(report: dict) -> str:
+    md = ['# Citation verification gate', '',
+          f'Checked {report["checked"]["citations"]} cited keys; '
+          f'{report["checked"]["verified"]} verified.', '']
+    if report.get('failures'):
+        md += ['## Refused', ''] + [f'- {item}' for item in report['failures']]
+    else:
+        md += ['## Verified citations', '', '| key | title | authors | year |',
+               '|---|---|---|---|']
+        md += [f'| {row["key"]} | {row["bib"]["title"]} | '
+               f'{", ".join(row["bib"]["authors"])} | {row["bib"]["year"]} |'
+               for row in report['rows']] or ['| — | — | — | — |']
+    return '\n'.join(md) + '\n'
+
+
 def _provenance_markdown(report: dict) -> str:
     from .provenance import describe
     md = ['# Provenance gate', '',
@@ -2059,19 +2157,30 @@ def _delivery_pdf_errors(ctx: dict, pdf: Path, data: bytes | None = None) -> lis
 def _run_deliver(ctx: dict) -> dict:
     from .provenance import check
     brief = ctx['brief']
+    texts = _delivered_text(ctx)
     # Hard gate: nothing is written to the output directory while any number
     # or citation in the delivered text traces to no source.
-    provenance = check(_delivered_text(ctx), _provenance_pool(ctx))
+    provenance = check(texts, _provenance_pool(ctx))
     if provenance['unsourced']:
         return _persist(ctx, 'deliver', {'refused': True, 'provenance': provenance},
                         markdown=_provenance_markdown(provenance))
+    # Every cited key must resolve to a verified public record with matching
+    # title, ordered authors and year; an unreachable index refuses too.
+    references = _citation_check(texts, _bibliography_text(ctx))
+    if references['failures']:
+        return _persist(ctx, 'deliver', {
+            'refused': True, 'failures': references['failures'],
+            'provenance': provenance, 'references': references},
+            markdown=_provenance_markdown(provenance) + '\n'
+            + _references_markdown(references))
     render = _art(ctx, 'render')
     candidate = Path(render['pdf'])
     payload = candidate.read_bytes() if candidate.is_file() else None
     failures = _delivery_pdf_errors(ctx, candidate, payload)
     if failures:
         return _persist(ctx, 'deliver', {'refused': True, 'failures': failures,
-                                         'provenance': provenance},
+                                         'provenance': provenance,
+                                         'references': references},
                         markdown='# Delivery refused\n\n' + '\n'.join(failures))
     out = Path(ctx['paper_dir']) / brief['output_dir']
     out.mkdir(parents=True, exist_ok=True)
@@ -2130,21 +2239,32 @@ def _run_deliver(ctx: dict) -> dict:
         'awaiting_owner': _art(ctx, 'dossier')['awaiting_owner'],
         'provenance': {'checked': provenance['checked'], 'unsourced': [],
                        'rounded': provenance['rounded']},
+        'references': references,
         'delivered_at': time.time(),
     }
     (out / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
                                        encoding='utf-8')
     artifact = {'output_dir': str(out), 'pdf': str(pdf_target), 'manifest': manifest,
-                'provenance': provenance}
-    return _persist(ctx, 'deliver', artifact, markdown=_provenance_markdown(provenance))
+                'provenance': provenance, 'references': references}
+    return _persist(ctx, 'deliver', artifact, markdown=_provenance_markdown(provenance)
+                    + '\n' + _references_markdown(references))
 
 
 def _gate_deliver(ctx: dict, art: dict) -> list:
     from .provenance import describe
+    from .references import describe as describe_reference
     if art.get('failures'):
         return list(art['failures'])
     if art['provenance']['unsourced']:
         return [describe(row) for row in art['provenance']['unsourced']]
+    report = art.get('references')
+    if report is None:
+        return ['deliver.references: no citation verification report; delivery '
+                'requires every cited key verified against the bibliography']
+    refused = [describe_reference(row) for row in report.get('rows') or []
+               if row.get('status') != 'verified']
+    if refused or report.get('failures'):
+        return list(report.get('failures') or refused)
     return _delivery_pdf_errors(ctx, Path(art['pdf']))
 
 
@@ -2203,6 +2323,15 @@ def _dossier_inputs(paper_dir: Path) -> dict:
     except ValueError:
         raw = {}   # the dossier stage reports the malformed file itself
     add(paper_dir / str(raw.get('bib') or 'references.bib'))
+    from . import appendix as appendix_contract
+    add(paper_dir / appendix_contract.PLAN_FILE)
+    try:
+        plan = json.loads((paper_dir / appendix_contract.PLAN_FILE).read_text(
+            encoding='utf-8'))
+    except (OSError, ValueError):
+        plan = {}
+    for rel in appendix_contract.plan_paths(plan):
+        add(paper_dir / rel)
     for fact in raw.get('facts') or []:
         for rel in _source_paths(fact):
             add(paper_dir / rel)

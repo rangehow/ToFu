@@ -194,10 +194,24 @@ class ContentFilterError(Exception):
     pass
 
 
-class ModelRefusalError(ContentFilterError):
-    """The model itself declined: an HTTP 200 stream finished ``content_filter``.
+class ProviderInputPolicyError(ContentFilterError):
+    """A provider explicitly flagged its assembled input as potentially disallowed.
 
-    Anthropic's ``stop_reason: "refusal"`` is projected to that finish reason,
+    This is not a model-generated refusal or an availability failure. Preserve
+    the selected model and normalized status without inferring which input or
+    component of the request triggered the provider's verdict.
+    """
+
+    def __init__(self, message: str, *, model: str, status_code: int = 400):
+        super().__init__(message)
+        self.model = str(model or '')
+        self.status_code = status_code
+
+
+class ModelRefusalError(ContentFilterError):
+    """The model itself declined, as a verified finish or provider error.
+
+    Anthropic's ``stop_reason: "refusal"`` is projected to ``content_filter``,
     with ``stop_details`` in ``refusal``. Unlike the HTTP 450 gateway block,
     another model may answer the same request, so the task layer retries it
     once on the configured fallback model. ``refusal`` keeps only the bounded
@@ -329,13 +343,19 @@ class PromptTooLongError(Exception):
 
 
 class ContextCompactionError(Exception):
-    """The local final-admission compaction pipeline failed to execute or converge.
+    """The local final-admission compaction pipeline failed to converge.
 
-    This is an orchestrator defect or local extraction failure, not evidence
-    that the provider rejected an oversized prompt. The main provider has not
-    been dispatched when this exception is raised.
+    Not evidence that the provider rejected an oversized prompt: the main
+    provider has not been dispatched when this exception is raised. A summary
+    can succeed on a later attempt (a repair inside the same dispatch, a
+    recovered route, or new context), so the failure is retryable and must not
+    settle the Turn as a fatal internal defect. ``reason`` carries the bounded
+    summary failure code for the error envelope and receipts.
     """
-    pass
+
+    def __init__(self, *args, reason=''):
+        super().__init__(*args)
+        self.reason = str(reason or '')[:64]
 
 
 class InvalidImageError(Exception):
@@ -459,8 +479,23 @@ class RequestTransportError(RequestScopedError):
         super().__init__(message)
 
 
-class RequestUploadTimeoutError(RequestTransportError):
-    """The HTTP request did not finish writing after a connection existed."""
+class RequestUploadTimeoutError(RequestTransportError, RetryableAPIError):
+    """The HTTP request did not finish writing after a connection existed.
+
+    A body write that never completes leaves the request framing incomplete
+    (no final Content-Length byte or chunk terminator), so the provider cannot
+    dispatch it: resending the unchanged body is safe. This is the class a
+    STALE pooled keep-alive produces once the body is large enough that the
+    write blocks instead of completing into the socket buffer; a small body
+    reaches the retried response-read phase instead. The shared bounded
+    transport retry loop owns the resend, and urllib3/httpcore discard the
+    timed-out connection, so the retry cannot inherit the dead socket.
+    Residual ambiguity: the final bytes can be acknowledged while the client's
+    write still blocks — the same ambiguity response-read retries already
+    accept, bounded by the shared retry budget. Exhaustion stays
+    request-scoped: no model/credential health penalty, and a manual retry is
+    safe.
+    """
 
     def __init__(self, *, base_url='', timeout_seconds=None,
                  request_bytes=None, cause_type=''):
@@ -520,13 +555,13 @@ class ModelRouteMissingError(BadRequestError):
     for that 404 verdict and 0 for the 400 verdict, so an escaped 404 still
     renders as ``not_found`` while the 400 envelope keeps carrying no status.
 
-    A ``BadRequestError`` subclass so the payload-rejection bookkeeping
-    (first-400-wins, turn-level fallback, any ``except BadRequestError``)
-    still applies, but the dispatch layer catches it FIRST and excludes the
-    whole MODEL for the rest of the dispatch: every remaining key would
-    reject identically, so pair-exclusion would just burn attempts and let
-    this verdict mask the actionable one. Not slot health — the catalog sync
-    owns the durable removal of unserved models.
+    A ``BadRequestError`` subclass for existing error-envelope and dispatch
+    bookkeeping compatibility. The dispatch layer catches it first and
+    excludes the rejected model for the rest of that dispatch; the turn-level
+    fallback policy treats this explicit route verdict as model availability,
+    not as a malformed conversation payload. It still respects fallback opt-out
+    and request-continuity checks. Not slot health — the catalog sync owns
+    durable removal of unserved models.
     """
     def __init__(self, message, model='', *, status_code=0):
         super().__init__(message)
@@ -642,7 +677,7 @@ class EndpointUnreachableError(Exception):
 # 2026-08-31 mtgrjqtuhzi4i9 — nano's route-missing 400 masked kimi-k3's
 # invalid-tool-schema 400). provider_probe shares this one authority.
 ROUTE_MISSING_MARKERS = (
-    'model_not_found', 'does not exist', 'no such model',
+    'model_not_found', 'no such model',
     'unsupported model', 'unsupported_model', 'model not supported',
     'invalid model name',
     '不支持的模型类型',
@@ -921,8 +956,37 @@ PROVIDER_RESPONSE_ERRORS = (
 )
 
 
+def _is_provider_input_policy_error(error) -> bool:
+    """Recognize the explicit structured policy verdict, not ``invalid_prompt`` alone."""
+    if not isinstance(error, dict) or error.get('code') != 'invalid_prompt':
+        return False
+    message = error.get('message')
+    return (isinstance(message, str)
+            and 'flagged as potentially violating our usage policy' in message.lower())
+
+
+_PLAIN_INPUT_POLICY_REJECTION = (
+    'invalid_prompt: Invalid prompt: your prompt was flagged as potentially '
+    'violating our usage policy'
+)
+
+
+def _is_plain_provider_input_policy_error(text: str) -> bool:
+    """Recognize only the complete unstructured provider verdict, not quoted input.
+
+    A plain HTTP error body can carry the provider code in its own prefix
+    instead of a JSON field. Do not search within prose or a JSON message: an
+    echoed user string or a differently coded error is not this verdict.
+    """
+    if not isinstance(text, str):
+        return False
+    prefix = _API_HTTP_PREFIX_RE.match(text)
+    payload = text[prefix.end():].strip() if prefix else text.strip()
+    return payload in (_PLAIN_INPUT_POLICY_REJECTION, _PLAIN_INPUT_POLICY_REJECTION + '.')
+
+
 def provider_error_http_status(error) -> int | None:
-    """Read explicit status before a provider's code/type, without text guesses."""
+    """Prefer explicit status, then known code/type or a specific structured verdict."""
     if not isinstance(error, dict):
         return None
     for field in ('http_code', 'status_code', 'status', 'code'):
@@ -939,7 +1003,7 @@ def provider_error_http_status(error) -> int | None:
         value = error.get(field)
         if isinstance(value, str) and value in _PROVIDER_ERROR_STATUS:
             return _PROVIDER_ERROR_STATUS[value]
-    if invalid_encrypted_content_error_object(error):
+    if invalid_encrypted_content_error_object(error) or _is_provider_input_policy_error(error):
         return 400
     return None
 
@@ -1141,6 +1205,7 @@ REPAIRABLE_PARAMETER_WIRE_NAMES = {
     'seed': 'seed',
     'parallel_tool_calls': 'parallel_tool_calls',
     'logprobs': 'logprobs',
+    'effort': 'reasoning_effort',
     'reasoning_effort': 'reasoning_effort',
     'thinking.display': 'thinking.display',
     # Anthropic reports tagged-union fields with the variant in the path.
@@ -1159,6 +1224,13 @@ _UNSUPPORTED_PARAMETER_PHRASES = (
                + r'):\s*Extra inputs are not permitted'),
     re.compile(r'[\'"`](?P<name>' + _PARAMETER_PATH
                + r')[\'"`]\s+is not supported with this model'),
+    # A gateway that maps an OpenAI-front request onto a fixed native protocol
+    # names one optional field it cannot represent (opencode 2026-11-27:
+    # ``effort: cannot be represented by anthropic-messages``). Its own advice
+    # is to scope the option elsewhere, so omitting this field is the repair —
+    # never a reason to exclude the only route and kill the request.
+    re.compile(r'(?<![A-Za-z0-9_.\[\]])(?P<name>' + _PARAMETER_PATH
+               + r')\s*:\s*cannot be represented by\b', re.IGNORECASE),
 )
 _UNSUPPORTED_PARAMETER_CODES = frozenset({
     'unsupported_parameter', 'unknown_parameter'})
@@ -1406,6 +1478,10 @@ _SUBSCRIPTION_QUOTA_PATTERNS = [
     'reached your 5-hour usage limit',
     'reached your weekly (7-day) usage limit',
     'reached your monthly usage limit',
+    # Coding-plan providers state the same subscription window as prose:
+    # OpenCode Go answers 429 "OpenCode Go usage limit reached (5-hour,
+    # resets in 3h 9m)". The reset is in the body, not resets_at.
+    'usage limit reached',
 ]
 
 # Tolerate both JSON ("resets_at": 123) and Python-repr ('resets_at': 123)
@@ -1415,9 +1491,61 @@ _RESETS_IN_SECONDS_RE = re.compile(
 _RESETS_AT_RE = re.compile(
     r'["\']resets_at["\']\s*:\s*(\d+(?:\.\d+)?)')
 
+# Providers also state the reset in prose instead of a structured field:
+# "resets in 3h 9m", "resets in 3d 16h", "try again in 5 hours". Read only
+# the duration after a reset phrase; the subscription-quota gate decides
+# whether the message is eligible at all.
+_NATURAL_RESET_RE = re.compile(
+    r'(?:\bresets?\s+(?:in|after)|try\s+again\s+in)\s+'
+    r'((?:\d+(?:\.\d+)?\s*(?:d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)\s*)+)',
+    re.IGNORECASE,
+)
+_NATURAL_RESET_PART_RE = re.compile(
+    r'(\d+(?:\.\d+)?)\s*(d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)',
+    re.IGNORECASE,
+)
+_NATURAL_RESET_UNIT_S = {
+    'd': 86400.0, 'day': 86400.0, 'days': 86400.0,
+    'h': 3600.0, 'hr': 3600.0, 'hrs': 3600.0,
+    'hour': 3600.0, 'hours': 3600.0,
+    'm': 60.0, 'min': 60.0, 'mins': 60.0,
+    'minute': 60.0, 'minutes': 60.0,
+    's': 1.0, 'sec': 1.0, 'secs': 1.0,
+    'second': 1.0, 'seconds': 1.0,
+}
+
 # Upper bound on a parsed subscription-quota cooldown (24h) — a corrupt or
 # far-future ``resets_at`` must not park a slot forever.
 _SUBSCRIPTION_COOLDOWN_CAP_S = 86400.0
+
+# A provider body may name the action that would restore service before its
+# own reset (top up, extra usage, upgrade). This is a UI hint only: the wait
+# and its provider deadline are unchanged either way.
+_BILLING_ACTION_PATTERNS = (
+    'extra usage', 'upgrade', 'top up', 'top-up', 'recharge',
+    'add credit', 'add funds', 'billing', '充值', '升级',
+)
+
+
+def billing_action_required(err_msg: str) -> bool:
+    """True when the provider names a top-up/upgrade as an earlier recovery."""
+    if not err_msg:
+        return False
+    lower = str(err_msg).lower()
+    return any(pattern in lower for pattern in _BILLING_ACTION_PATTERNS)
+
+
+def _natural_reset_seconds(err_msg: str) -> float | None:
+    """Parse a prose reset duration such as ``resets in 3h 9m``."""
+    match = _NATURAL_RESET_RE.search(err_msg or '')
+    if match is None:
+        return None
+    total = 0.0
+    for number, unit in _NATURAL_RESET_PART_RE.findall(match.group(1)):
+        total += float(number) * _NATURAL_RESET_UNIT_S[unit.lower()]
+    if total <= 0:
+        return None
+    return min(_SUBSCRIPTION_COOLDOWN_CAP_S, max(1.0, total))
 
 
 def is_subscription_quota_error(err_msg: str) -> bool:
@@ -1432,7 +1560,8 @@ def parse_subscription_retry_after(err_msg: str, *, now: float = None):
     """Parse the subscription-quota reset duration (seconds) from a body.
 
     Prefers ``resets_in_seconds`` (relative, clock-skew-immune); falls back
-    to ``resets_at`` (unix timestamp). Returns None when neither is present
+    to ``resets_at`` (unix timestamp), then to prose such as ``resets in
+    3h 9m`` / ``try again in 5 hours``. Returns None when nothing is present
     or ``resets_at`` lies in the past — the caller then applies the generic
     429 policy. Clamped to [1, 86400] seconds.
     """
@@ -1446,7 +1575,7 @@ def parse_subscription_retry_after(err_msg: str, *, now: float = None):
         delta = float(m.group(1)) - (time.time() if now is None else now)
         if delta > 0:
             return min(_SUBSCRIPTION_COOLDOWN_CAP_S, max(1.0, delta))
-    return None
+    return _natural_reset_seconds(err_msg)
 
 
 # Phrase groups naming a PROJECT/APP-level model limit shared with other
@@ -1539,7 +1668,17 @@ def _is_route_missing_error(err_msg: str) -> bool:
     if not err_msg:
         return False
     lower = str(err_msg).lower()
-    return any(marker in lower for marker in ROUTE_MISSING_MARKERS)
+    if any(marker in lower for marker in ROUTE_MISSING_MARKERS):
+        return True
+    # The unqualified phrase "does not exist" also describes conversations,
+    # files and tool calls. Only a model-specific subject proves this route
+    # is missing; inspect the normalized provider message, not escaped JSON.
+    _, message = _provider_error_projection(err_msg)
+    text = (message or lower).lower()
+    return bool(re.search(
+        r'''\bmodel(?:\s+(?:`[^`]+`|'[^']+'|"[^"]+"|\S+))?\s+does not exist\b''',
+        text,
+    ))
 
 
 # 5xx route-unavailability evidence is deliberately narrower than the HTTP 400
@@ -1792,6 +1931,12 @@ def _classify_http_error(status_code: int, err_msg: str, model: str,
                        'treating as prompt-too-long: %s', log_prefix, err_msg[:_ERR_BODY_LIMIT])
         raise PromptTooLongError(display_msg)
     if status_code == 400:
+        error_object, _ = _provider_error_projection(err_msg)
+        if (_is_provider_input_policy_error(error_object)
+                or (error_object is None and _is_plain_provider_input_policy_error(err_msg))):
+            logger.warning('%s Provider flagged the assembled input under its usage policy '
+                           '(normalized status 400)', log_prefix)
+            raise ProviderInputPolicyError(display_msg, model=model, status_code=400)
         if _is_quota_exhausted(err_msg):
             # A dead balance is credential-scoped, not a request-shape
             # rejection, regardless of the gateway's status code. Keep the

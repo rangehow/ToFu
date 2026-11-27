@@ -152,6 +152,26 @@ def test_replies_carry_the_context_token_and_the_outbox_item_as_client_id(ilink)
     assert missing['ok'] is False and missing['error']['code'] == 'unsupported_target'
 
 
+@pytest.mark.parametrize('answer,code,message', [
+    ({'ret': -2, 'errmsg': 'prepare failed'}, 'context_expired',
+     'iLink sendmessage returned -2: prepare failed'),
+    ({'ret': -2, 'errmsg': 'rate limited'}, 'invalid_input',
+     'iLink sendmessage returned -2: rate limited'),
+    ({'ret': -14, 'errmsg': 'session timeout'}, 'auth_failed',
+     'iLink sendmessage returned -14: session timeout'),
+])
+def test_send_refusals_keep_the_provider_text_and_only_prepare_failed_is_context_expiry(answer, code, message):
+    from lib.channels.wechat.transport import WeChatTransport
+
+    def http(method, url, **kwargs):
+        assert method == 'POST' and url.endswith('/ilink/bot/sendmessage')
+        return 200, answer
+
+    result = WeChatTransport(lambda: WECHAT_TOKEN, http=http).send(
+        'uid', 'owner@im.wechat', '收到', item_id='ob1', reply={'contextToken': 'ctx-1'})
+    assert result == {'ok': False, 'error': {'code': code, 'message': message}}
+
+
 @pytest.mark.parametrize('cut', ['no_route', 'after_send'])
 def test_a_send_no_network_route_carried_is_deferred_not_an_unknown_fault(ilink, store, router, monkeypatch, cut):
     """Recorded 2026-11-09: four 微信 sends hit the proxy's 30 s connect timeout. Route

@@ -5,17 +5,16 @@ continue-checkpoint scanner out of ``routes/chat.py``. They have no Flask
 request state, so they live in lib; the send translator delegates bounded
 work to the process-wide attended-translation lane.
 
-``_TRANSLATE_SEND_TIMEOUT`` bounds one attended send translation: the
-attempt-start job of an accepted turn (``start_deferred_input_translation``,
-which no model request waits for; ``lib.tasks_pkg.input_translation`` applies
-it) and the synchronous steer path. The turn command itself never translates.
+``_TRANSLATE_SEND_TIMEOUT`` bounds one attended send translation. The turn
+command persists the authored input and returns before any translator runs;
+the accepted attempt translates it at worker entry, before its first model
+request, and a steer translates at the running turn's injection boundary.
+Both use the same attended lane and budget.
 """
 
 import threading
 import time
 import uuid
-from concurrent.futures import Future
-from typing import NamedTuple
 
 from lib.chat.messages import resolve_conv_refs
 from lib.error_envelope import BadRequest
@@ -311,123 +310,19 @@ def _stamp_input_translation(user_msg, translated_text, original_text,
 def translate_input_projection(projection, config, *, user_id, conv_id=None):
     """Synchronously translate an input delivered into an already running lane.
 
-    A steer or queued input has no attempt start of its own that could defer
-    the work, so it keeps the attended send-path budget.
+    A steer has no attempt start of its own that could translate it before the
+    model reads it. The running turn calls this at its injection boundary, off
+    the HTTP request path, so the send command never waits on the translator.
     """
     text = projection.get('content')
-    if not isinstance(text, str) or projection.get('_translateDone'):
+    if (not isinstance(text, str) or projection.get('_translateDone')
+            or projection.get('originalContent')
+            or projection.get('_translateFailed')):
         return projection
     updated = dict(projection)
     _stamp_input_translation(updated, *auto_translate_user(
         text, config, user_id=user_id, conv_id=conv_id))
     return updated
-
-
-class DeferredInputTranslation(NamedTuple):
-    """An accepted input's attempt-start translation, before its verdict is durable.
-
-    ``original`` is the input Turn's authored text at ``projection_revision``;
-    ``translated`` is ``None`` when the model reads that text, and ``failure``
-    names a translator failure the verdict records. ``recorded`` marks a Turn
-    that already carries its verdict, so the attempt writes nothing.
-    """
-
-    input_turn_id: str
-    projection_revision: int | None
-    original: str
-    translated: str | None
-    model: str | None = None
-    failure: str | None = None
-    recorded: bool = False
-
-
-def start_deferred_input_translation(conversation_id, turn_id, config, *,
-                                     user_id) -> Future:
-    """Translate an accepted attempt's input while its executor starts.
-
-    The future resolves to :class:`DeferredInputTranslation`, or ``None`` when
-    the attempt has no input Turn. The job itself never writes: the attempt's
-    worker entry (``lib.tasks_pkg.input_translation``) records the verdict
-    (:func:`record_deferred_input_translation`) at once when it finished, else
-    arms that record for its completion. An attempt that never reached its
-    worker, was stopped, or whose Coordinator request account pinned the
-    authored input first records nothing, so it never rewrites an input Turn
-    that pinned authority depends on.
-    """
-    future = Future()
-
-    def run():
-        from lib.log import set_log_context
-
-        set_log_context(conversation_id=conversation_id, user_id=user_id)
-        try:
-            outcome = _translate_accepted_input(
-                conversation_id, turn_id, config, user_id=user_id)
-        except BaseException as exc:
-            logger.warning('[Send] Deferred input translation failed conv=%s turn=%s: %s',
-                           str(conversation_id), str(turn_id)[:8], exc,
-                           exc_info=True)
-            future.set_exception(exc)
-            return
-        future.set_result(outcome)
-
-    threading.Thread(target=run, daemon=True,
-                     name=f'input-translate-{str(turn_id)[:8]}').start()
-    return future
-
-
-def _translate_accepted_input(conversation_id, turn_id, config, *, user_id):
-    from lib.translate.commit import input_translation_verdict_recorded
-    from lib.turn_lifecycle import get_turn
-
-    target = get_turn(conversation_id, turn_id, user_id=user_id) or {}
-    input_turn_id = str(target.get('parentTurnId') or '')
-    if not input_turn_id:
-        return None
-    source = get_turn(conversation_id, input_turn_id, user_id=user_id) or {}
-    revision = source.get('projectionRevision')
-    projection = source.get('projection') or {}
-    text = projection.get('content')
-    authored = text if isinstance(text, str) else ''
-    original = projection.get('originalContent')
-    if isinstance(original, str) and original != authored:
-        # A recorded translation: the model view already reads ``authored``.
-        return DeferredInputTranslation(input_turn_id, revision, original, authored,
-                                        recorded=True)
-    if input_translation_verdict_recorded(projection) or not authored.strip():
-        return DeferredInputTranslation(input_turn_id, revision, authored, None,
-                                        recorded=True)
-    translated, original, model, fail = auto_translate_user(
-        text, config, user_id=user_id, conv_id=conversation_id)
-    if original:
-        return DeferredInputTranslation(input_turn_id, revision, text, translated, model)
-    return DeferredInputTranslation(input_turn_id, revision, text, None,
-                                    failure=fail, recorded=fail is None)
-
-
-def record_deferred_input_translation(conversation_id, outcome, *, user_id):
-    """Record ``outcome``'s verdict on its input Turn; return the settled revision.
-
-    The result is the input Turn revision the worker's model view reflects:
-    the verdict's revision while the Turn still holds the translated authored
-    text, otherwise the translated revision, so authority pinned to it refuses
-    an input that was edited in the meantime.
-    """
-    if outcome.recorded:
-        return outcome.projection_revision
-    from lib.translate.commit import record_input_translation_verdict
-
-    turn = record_input_translation_verdict(
-        conversation_id, outcome.input_turn_id,
-        authored_text=outcome.original, translated_text=outcome.translated,
-        model=outcome.model, failure_reason=outcome.failure, user_id=user_id)
-    projection = turn.get('projection') or {}
-    authored = projection.get('originalContent')
-    if not isinstance(authored, str):
-        authored = projection.get('content')
-    if authored != outcome.original:
-        return outcome.projection_revision
-    return turn.get('projectionRevision')
 
 
 def build_user_msg_from_payload(payload, config, *, user_id, conv_id=None,
@@ -440,9 +335,11 @@ def build_user_msg_from_payload(payload, config, *, user_id, conv_id=None,
         config: task config dict (reads autoTranslate)
         user_id: authenticated owner used for referenced-conversation reads.
         conv_id: optional correlation id for translation lane jobs and logs.
-        translate_input: ``False`` keeps the authored text; the accepted
-            attempt then owns translation (see
-            :func:`start_deferred_input_translation`).
+        translate_input: ``True`` keeps the legacy synchronous behavior for
+            direct callers that need a finished message immediately. The turn
+            command passes ``False``: it persists the authored text at once
+            and the accepted attempt translates it before its first model
+            request (``lib.tasks_pkg.input_translation``).
 
     Returns:
         user_msg dict ready to append to conv.messages

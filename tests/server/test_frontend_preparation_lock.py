@@ -103,6 +103,7 @@ def _rebuild_harness(tmp_path, monkeypatch, *, builds):
         state['sources'] = step.get('sources_after', state['sources'])
         if step.get('fails'):
             raise RuntimeError(step['fails'])
+        return ''
 
     def validate():
         if state['published'] != state['sources']:

@@ -46,7 +46,7 @@ from lib.tool_results.tool_rejection import (
 from lib.tool_results.tool_round_status import FAILED_TOOL_ROUND_STATUSES
 from lib.tool_input_repair import contract_rejection_text, with_argument_warnings
 from lib.tools.contracts import ToolContractError
-from lib.tools.gateway import EXECUTE_TOOLS_NAME, GATEWAY_TOOL_NAMES
+from lib.tools.gateway import EXECUTE_NAME, EXECUTE_TOOLS_NAME, GATEWAY_TOOL_NAMES
 from lib.tools.result_projection import (
     TOOL_RESULT_PRODUCER_METADATA_KEY,
     TOOL_RESULT_PROJECTION_ITEMS_KEY,
@@ -1808,7 +1808,8 @@ def _approval_stops_tool_call(
                     browser_tool_access(
                         fn_name, fn_args,
                         owner_user_id=str(task.get('_userId') or ''),
-                        client_id=str(cfg.get('browserClientId') or ''))
+                        client_id=str(cfg.get('browserClientId') or ''),
+                        cancellation=task.get('abort_event'))
                     _demoted_by_exception = True
                 except Exception as exc:
                     logger.debug(
@@ -1878,7 +1879,8 @@ def _approval_stops_tool_call(
                 browser_tool_access(
                     fn_name, fn_args,
                     owner_user_id=str(task.get('_userId') or ''),
-                    client_id=str(cfg.get('browserClientId') or ''))
+                    client_id=str(cfg.get('browserClientId') or ''),
+                    cancellation=task.get('abort_event'))
                 needs_approval = False
             except Exception as exc:
                 logger.debug(
@@ -2640,7 +2642,7 @@ def _admit_on_worker(
     item, *, task, settle_current, settle_approval, confirmation_tools,
     write_tools, attended, auto_apply, cfg, project_path, round_num, model,
     idempotent_tools, cache, tid, internal_result_sink, settled_results,
-    pending_envelopes,
+    pending_envelopes, tool_results, dispatch_admission,
 ):
     """Worker-side admission of one started call; ``None`` admits its handler.
 
@@ -2692,6 +2694,27 @@ def _admit_on_worker(
             idempotent_tools=idempotent_tools, cache=cache, tid=tid,
             round_num=round_num):
         return UnexecutedCall(tc_id, refused[tc_id][0], 'rejected')
+    # Hooks may wait or mutate arguments. Stop and live dispatch authority
+    # must still win before any cached evidence is adopted.
+    if task.get('aborted'):
+        stopped = stopped_tool_result(task.get('_abort_reason'))
+        settle_current(task, fn_name, tc_id, fn_args, rn, round_entry, stopped,
+            idempotent_tools=idempotent_tools, cache=cache, tid=tid,
+            round_num=round_num, terminal_status='aborted')
+        return UnexecutedCall(tc_id, stopped, 'aborted')
+    from lib.project_dispatch.admission import is_dispatch_task
+    if is_dispatch_task(task):
+        from lib.project_dispatch.scope import admit_call
+        admit_call(task, fn_name, fn_args, project_path=project_path,
+                   admission=dispatch_admission)
+    if try_reuse_tool_result(
+            task, item, cache=cache, idempotent_tools=idempotent_tools,
+            project_path=project_path, round_num=round_num, tid=tid,
+            tool_results=tool_results, settle_current=settle_current,
+            finalize=_finalize_tool_round, build_hit_meta=_build_cache_hit_meta,
+            logger=logger):
+        content, is_search = tool_results[tc_id]
+        return UnexecutedCall(tc_id, content, 'done', is_search)
     return None
 
 
@@ -2711,7 +2734,7 @@ def _publish_admitted_gateway_siblings(task, round_num, parsed_tcs, admitted) ->
     children of a later sibling wait for the earlier ones (``_ordering``).
     """
     publish_gateway_sibling_order(task, round_num, admitted)
-    if not any(item[1] == EXECUTE_TOOLS_NAME for item in parsed_tcs):
+    if not any(item[1] in {EXECUTE_NAME, EXECUTE_TOOLS_NAME} for item in parsed_tcs):
         return
     _publish_execute_gateway_direct_siblings(task, round_num, [
         (name, call_id, arguments)
@@ -2735,6 +2758,12 @@ def _unbounded_occurrence(name, arguments, write_tools) -> bool:
     if _unbounded_call(name, arguments, write_tools):
         return True
     calls = arguments.get('calls') if name == EXECUTE_TOOLS_NAME else None
+    if name == EXECUTE_NAME:
+        from lib.tools.gateway import normalize_unified_execute_payload
+        try:
+            calls = normalize_unified_execute_payload(arguments).get('calls')
+        except ValueError:
+            calls = None
     return isinstance(calls, list) and any(
         isinstance(call, dict) and _unbounded_call(
             str(call.get('name') or ''),
@@ -2996,16 +3025,8 @@ def _run_tool_pipeline(
         ):
             continue
 
-        # ── Dedup check for idempotent tools ──
-        if try_reuse_tool_result(
-            task, item, cache=_cache, idempotent_tools=_idempotent_tools,
-            project_path=project_path, round_num=round_num, tid=tid,
-            tool_results=tool_results, settle_current=_settle_current,
-            finalize=_finalize_tool_round, build_hit_meta=_build_cache_hit_meta,
-            logger=logger,
-        ):
-            continue
-
+        # Cached evidence is considered only on this occurrence's worker,
+        # after its approval, Stop and pre-hook decisions.
         admitted.append(item)
 
     # ══════════════════════════════════════════
@@ -3041,7 +3062,8 @@ def _run_tool_pipeline(
             cfg=cfg, project_path=project_path, round_num=round_num, model=model,
             idempotent_tools=_idempotent_tools, cache=_cache, tid=tid,
             internal_result_sink=internal_result_sink,
-            settled_results=_settled_results, pending_envelopes=_pending_envelopes),
+            settled_results=_settled_results, pending_envelopes=_pending_envelopes,
+            tool_results=tool_results, dispatch_admission=dispatch_admission),
     )
     ports = ToolExecutionPorts(
         idle_reuse_hint=_parallel_idle_reuse_hint,

@@ -241,3 +241,173 @@ fn sync_event_rejects_invalid_oversized_and_unknown_fields() {
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }
+
+#[test]
+fn sync_event_batch_round_trips_retention_indexes_and_replays_after_reopen() {
+    use crate::generated_tofudb_ir::CONVERSATION_SYNC_AGE_INDEX_NAMESPACE;
+
+    let vfs = Arc::new(DeterministicVfs::new(None));
+    let root = Path::new("/sync-events-batch");
+    let mut db = database(root, vfs.clone());
+    let rows: Vec<Value> = (1..=3)
+        .map(|sequence| restore_payload("conv-batch", sequence))
+        .collect();
+    let inserted = execute(
+        &mut db,
+        7,
+        11,
+        "migration.conversation.sync.event.restore_batch",
+        json!({"rows": rows.clone()}),
+    )
+    .unwrap();
+    assert_eq!(inserted, json!({"inserted": [true, true, true]}));
+    for sequence in 1..=3 {
+        let got = execute(
+            &mut db,
+            7,
+            11,
+            "migration.conversation.sync.event.get",
+            json!({
+                "tenant_id": 7, "owner_user_id": 11,
+                "conversation_id": "conv-batch", "sync_sequence": sequence,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            got["event_json_hex"],
+            json!(hex(&envelope("conv-batch", sequence)))
+        );
+    }
+    // The batch path reproduces the age index in the same transaction.
+    let mut tx = db.begin(7, 11).unwrap();
+    let (start, end) =
+        EntityKey::prefix_range(7, 11, CONVERSATION_SYNC_AGE_INDEX_NAMESPACE, b"").unwrap();
+    assert_eq!(
+        db.entity_scan(&mut tx, &start, &end, 1000).unwrap().len(),
+        3
+    );
+    drop(tx);
+    drop(db);
+
+    vfs.crash().unwrap();
+    let mut db = AuthorityDatabase::open_with_vfs(root, vfs).unwrap();
+    let replay = execute(
+        &mut db,
+        7,
+        11,
+        "migration.conversation.sync.event.restore_batch",
+        json!({"rows": rows}),
+    )
+    .unwrap();
+    assert_eq!(replay, json!({"inserted": [false, false, false]}));
+
+    // A repeated identity inside one batch follows the same insert-or-match
+    // rule as a replay across batches.
+    let repeated = execute(
+        &mut db,
+        7,
+        11,
+        "migration.conversation.sync.event.restore_batch",
+        json!({"rows": [restore_payload("conv-batch", 4), restore_payload("conv-batch", 4)]}),
+    )
+    .unwrap();
+    assert_eq!(repeated, json!({"inserted": [true, false]}));
+}
+
+#[test]
+fn sync_event_batch_is_atomic_and_rejects_scope_conflict_and_bounds() {
+    let vfs = Arc::new(DeterministicVfs::new(None));
+    let root = Path::new("/sync-events-batch-atomic");
+    let mut db = database(root, vfs);
+
+    // A conflicting row aborts the whole batch: the earlier valid row in the
+    // same batch must not become visible.
+    execute(
+        &mut db,
+        7,
+        11,
+        "migration.conversation.sync.event.restore",
+        restore_payload("conv-atomic", 1),
+    )
+    .unwrap();
+    let mut divergent = restore_payload("conv-atomic", 1);
+    let other = serde_json::to_vec(&json!({
+        "conversationId": "conv-atomic", "syncSeq": 1,
+        "occurredAt": 2, "payload": {"text": "other"},
+    }))
+    .unwrap();
+    divergent["event_json_hex"] = json!(hex(&other));
+    let error = execute(
+        &mut db,
+        7,
+        11,
+        "migration.conversation.sync.event.restore_batch",
+        json!({"rows": [restore_payload("conv-atomic", 2), divergent]}),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(
+        execute(
+            &mut db,
+            7,
+            11,
+            "migration.conversation.sync.event.get",
+            json!({"tenant_id":7,"owner_user_id":11,"conversation_id":"conv-atomic","sync_sequence":2}),
+        )
+        .unwrap(),
+        Value::Null
+    );
+
+    // A scope violation is refused before any row of the batch is written.
+    let mut foreign = restore_payload("conv-atomic", 3);
+    foreign["owner_user_id"] = json!(12);
+    let error = execute(
+        &mut db,
+        7,
+        11,
+        "migration.conversation.sync.event.restore_batch",
+        json!({"rows": [restore_payload("conv-atomic", 4), foreign]}),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        execute(
+            &mut db,
+            7,
+            11,
+            "migration.conversation.sync.event.get",
+            json!({"tenant_id":7,"owner_user_id":11,"conversation_id":"conv-atomic","sync_sequence":4}),
+        )
+        .unwrap(),
+        Value::Null
+    );
+
+    // Bounded ranges fail closed.
+    assert_eq!(
+        execute(
+            &mut db,
+            7,
+            11,
+            "migration.conversation.sync.event.restore_batch",
+            json!({"rows": []}),
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let too_many: Vec<Value> = (1..=257)
+        .map(|sequence| restore_payload("conv-limit", sequence))
+        .collect();
+    assert_eq!(
+        execute(
+            &mut db,
+            7,
+            11,
+            "migration.conversation.sync.event.restore_batch",
+            json!({"rows": too_many}),
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::InvalidInput
+    );
+}

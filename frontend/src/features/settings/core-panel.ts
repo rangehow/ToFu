@@ -11,7 +11,8 @@
 
 import { featureRegistry } from '../../feature-registry';
 import {activateIndependentSettingsTab} from './tab-activation';
-import {syncAntigravitySettingsTab} from './antigravity-card';
+import {syncAntigravityAccountTab} from './antigravity-card';
+import {syncAntigravityPromptTab} from './antigravity-prompt-card';
 import {syncSubscriptionTab} from './subscription-navigation';
 import {isMessagingPlatform, openMessagingPlatform} from './messaging-platforms';
 import {notifyMcpSettingsVisibility} from './mcp-settings-reads';
@@ -192,7 +193,8 @@ function switchSettingsTab(tabId: string): void {
     panel.classList.toggle('active', panel.id === 'settingsTab_' + tabId);
   });
   notifyMcpSettingsVisibility();
-  syncAntigravitySettingsTab(tabId);
+  syncAntigravityAccountTab(tabId);
+  syncAntigravityPromptTab(tabId);
   syncSubscriptionTab(tabId);
   activateIndependentSettingsTab(tabId);
   if (tabId === 'speech' && typeof bridge._refreshSttStatus === 'function') {

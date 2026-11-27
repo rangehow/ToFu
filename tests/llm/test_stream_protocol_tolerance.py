@@ -81,6 +81,25 @@ def test_structured_error_code_controls_classification(run, code, expected, stat
 
 
 @pytest.mark.parametrize('run', [_run_sync, _run_async])
+@pytest.mark.parametrize('protocol', ['openai', 'responses', 'anthropic'])
+@pytest.mark.parametrize('include_type', [False, True])
+def test_input_policy_rejection_is_shared_across_streams(run, protocol, include_type):
+    error = {'code': 'invalid_prompt',
+             'message': 'your prompt was flagged as potentially violating our usage policy'}
+    if include_type:
+        error['type'] = 'invalid_request_error'
+    if protocol == 'responses':
+        events = [{'type': 'error', 'error': error}]
+    elif protocol == 'anthropic':
+        events = [{'type': 'error', 'error': error}]
+    else:
+        events = [{'error': error}]
+    with pytest.raises(ContentFilterError) as caught:
+        run([], raw_chunks=[_wire(events)], protocol=protocol)
+    assert caught.value.status_code == 400
+
+
+@pytest.mark.parametrize('run', [_run_sync, _run_async])
 def test_explicit_sse_status_preserves_gateway_semantics(run):
     with pytest.raises(RateLimitError) as caught:
         run([], raw_chunks=[_wire([{'error': {
@@ -265,6 +284,52 @@ def test_nonstream_error_uses_same_classification(monkeypatch, code, expected, p
                   api_protocol=protocol)
     if code == 'insufficient_quota':
         assert caught.value.is_quota
+
+
+@pytest.mark.parametrize('protocol', ['openai', 'anthropic', 'responses'])
+def test_nonstream_input_policy_rejection_is_not_retried_as_server_error(monkeypatch, protocol):
+    import importlib
+    chat = importlib.import_module('lib.llm.chat')
+    requests = []
+
+    class Response:
+        status_code = 200
+        headers = {}
+        text = '{}'
+
+        def json(self):
+            return {'error': {'code': 'invalid_prompt',
+                'message': 'your prompt was flagged as potentially violating our usage policy'}}
+
+    monkeypatch.setattr(chat, 'http_post', lambda *_args, **_kwargs: (requests.append(True), Response())[1])
+    with pytest.raises(ContentFilterError):
+        chat.chat([{'role': 'user', 'content': 'Hello'}], 'unit-model',
+                  api_key='synthetic-key', base_url='https://api.example.test/v1',
+                  api_protocol=protocol)
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize('nested', [False, True])
+def test_websocket_input_policy_rejection_uses_shared_classifier(monkeypatch, nested):
+    from lib.llm import responses_websocket as ws
+    from lib.llm._sse_core import prepare_request
+    from tests.llm.test_responses_websocket import _ScriptedConnection, _install_connection
+    error = {'code': 'invalid_prompt',
+             'message': 'your prompt was flagged as potentially violating our usage policy'}
+
+    event = {'type': 'error', **({'error': error} if nested else error)}
+    connection = _ScriptedConnection([event])
+    _install_connection(ws, monkeypatch, connection)
+    plan = prepare_request(
+        {'model': 'unit-model', 'messages': [{'role': 'user', 'content': 'Hello'}]},
+        api_key='synthetic-key', base_url='https://api.example.test/v1', api_protocol='responses')
+    try:
+        with pytest.raises(ContentFilterError):
+            ws.stream_responses_websocket(plan)
+        assert connection.closed
+        assert len(connection.sent) == 1
+    finally:
+        ws._sessions().clear()
 
 
 @pytest.mark.parametrize('code, expected', [

@@ -81,16 +81,17 @@ gate accepts names its provenance:
     (``routes/api_v1/auth.human_ui_provenance``). A direct call with a
     free-text ``decided_by`` (11-05: "explicit-user-instruction-via-codex-chat")
     is refused and audited: agents never approve.
-  * :func:`set_delegation` grants only with ``human-ui`` provenance; the grant
-    names its grantee (the owner's current Global Router conversation and
-    binding revision) and covers ``DELEGATION_SCOPES``. Revocation is
-    immediate: every delegated action re-checks the grant in the same
-    transaction that commits it.
+  * The delegation is the owner's standing grant to every lead (owner decision
+    2026-11-25, docs/ROUTER.md R9): no grant switch and no per-router grantee.
+    :func:`set_delegation` remains the gate's explicit restore/revocation
+    entry, reachable only through the owner's API; every delegated action
+    re-checks it in the same transaction that commits it, so a revocation
+    stops the next call at once.
   * :func:`begin_delegated_action` / :func:`accept_delegated_restart` are the
-    delegation branch of this gate: the grant check, the cooldown stamp and
-    the audit record commit together. There is no token, environment
-    variable or pending request on this path, and no grant means a typed
-    :class:`DelegationRefused` (audited, nothing pending).
+    delegation branch of this gate: the delegation check, the cooldown stamp
+    and the audit record commit together. There is no token, environment
+    variable or pending request on this path; an explicit revocation means a
+    typed :class:`DelegationRefused` (audited, nothing pending).
   * ``restartNotices``: every restart this gate accepts (a delegated
     ``restart_server`` or a Settings approval) opens one restart-complete
     notice in the same transaction, before the old server stops;
@@ -161,14 +162,14 @@ _STATE_FILE = os.path.join(data_root(), 'lifecycle_state.json')
 
 _TERMINAL = ('consumed', 'denied', 'expired')
 
-# What the owner's delegation to their Global Router can cover (docs/ROUTER.md
-# R9). ``scheduler``: pause or resume the owner's own, service and system
-# scheduled tasks (scheduling_ops.md). The owner's one switch grants the
-# ``full`` delegation: every scope listed here, a scope added later included,
-# with no further action from the owner (owner decisions 2026-11-09:
-# 「就反正人能干的事情，总负责人都要能干」, and 2026-11-10: 「以后不要搞代我操作了，直接给全权限」).
-# An ``enumerated`` grant covers exactly the scopes it lists and stays as narrow
-# as it was granted.
+# What the owner's delegation to their leads can cover (docs/ROUTER.md R9).
+# ``scheduler``: pause or resume the owner's own, service and system scheduled
+# tasks (scheduling_ops.md). The delegation is standing: every scope listed
+# here, a scope added later included, with no switch and no further action
+# from the owner (owner decisions 2026-11-09: 「就反正人能干的事情，总负责人都要能干」,
+# 2026-11-10: 「以后不要搞代我操作了，直接给全权限」, and 2026-11-25: 「所有负责人的
+# 前端都不需要拥有这个开关，它就拥有我所有的权限」). An ``enumerated`` grant is
+# a legacy stored record: it no longer narrows the standing delegation.
 # ``lead_authority``: a lead's Turn without an owner message of its own (a wake,
 # a relayed report, a continuation) dispatches and controls Workers on the lead's
 # judgment (owner decision 2026-11-18: 「我的权限要全部下放给负责人们」).
@@ -929,6 +930,16 @@ def _revoked(owner: int) -> dict:
             'updatedAt': None}
 
 
+def _standing(owner: int) -> dict:
+    """The owner's standing delegation to every lead (docs/ROUTER.md R9).
+
+    Owner decision 2026-11-25: there is no grant switch and no per-router
+    grantee. The delegation is present until the owner explicitly revokes it
+    through the gate; it covers every scope, a scope added later included.
+    """
+    return {**_revoked(owner), 'state': 'granted', 'revision': 1}
+
+
 def _router_identity(value, fields: frozenset, what: str, *, kinds=('global_router',)) -> dict:
     if (not isinstance(value, dict) or set(value) != fields or value['kind'] not in kinds
             or not isinstance(value['conversationId'], str) or not value['conversationId'].strip()
@@ -1008,48 +1019,21 @@ def _grant_view(record: dict) -> dict:
 
 
 def _check_grant(document: dict, owner_key: str, requester: dict, scope: str) -> dict:
+    """The standing delegation covering ``scope`` for this lead, or DelegationRefused.
+
+    The requester's lead identity (``global_router`` or a bound
+    ``project_lead``) was validated before this read; every lead of the owner
+    holds the delegation. Only an explicit revocation at the gate stops it.
+    """
+    if scope not in DELEGATION_SCOPES:
+        raise DelegationRefused('owner_delegation_scope',
+                                f'The delegation does not cover {scope}. Nothing ran.')
     record = _delegation_of(document, owner_key)
-    if not record or record.get('state') != 'granted':
+    if record and record.get('state') == 'revoked':
         raise DelegationRefused(
             'owner_delegation_not_granted',
-            'The owner has not granted the main coordinator their delegation. Ask the owner to turn on '
-            '"Act for me" in the main coordinator\'s header in Tofu, or to do this themselves (a restart: '
-            'Settings → Update). No approval request was created.')
-    covered = covered_scopes(record)
-    if scope not in covered:
-        raise DelegationRefused(
-            'owner_delegation_scope',
-            f'The owner granted a narrower delegation that covers only {", ".join(covered) or "nothing"}, '
-            f'not {scope}. Ask the owner to do this themselves, or to grant the full delegation by turning '
-            '"Act for me" off and on in the main coordinator\'s header. Nothing ran.')
-    try:
-        require_human_provenance(record.get('grantedBy'))
-    except PermissionError as error:
-        raise DelegationRefused('owner_delegation_not_granted',
-                                'The delegation record carries no human grant; it authorizes nothing') from error
-    grantee = record.get('grantee') or {}
-    from lib.identity import tenant_scope
-    if requester['kind'] == 'project_lead':
-        # The caller resolved the lead from the owner's current coordination binding;
-        # the grant reaches every lead only when it is full.
-        if delegation_coverage(record) != 'full':
-            raise DelegationRefused(
-                'owner_delegation_scope',
-                'The owner granted a narrower delegation that names only the main coordinator, not the '
-                'Project Routers. Ask the owner to grant the full delegation by turning "Act for me" off '
-                'and on in the main coordinator\'s header. Nothing ran.')
-        if tenant_scope(grantee.get('tenant')) != tenant_scope(requester['tenant']):
-            raise DelegationRefused('owner_delegation_router_changed',
-                                    'The owner\'s delegation belongs to another tenant; nothing ran.')
-        return record
-    if (grantee.get('conversationId') != requester['conversationId']
-            or grantee.get('bindingRevision') != requester['bindingRevision']
-            or tenant_scope(grantee.get('tenant')) != tenant_scope(requester['tenant'])):
-        raise DelegationRefused(
-            'owner_delegation_router_changed',
-            'The owner granted their delegation to an earlier main coordinator; it does not carry over. '
-            'Ask the owner to grant it again.')
-    return record
+            'The owner revoked the leads\' standing delegation. Ask the owner to restore it. Nothing ran.')
+    return _standing(int(owner_key))
 
 
 def _read_approvals():
@@ -1075,24 +1059,36 @@ def _read_document() -> dict:
 
 
 def delegation(owner) -> dict:
-    """The owner's delegation record with its coverage and the scopes it covers now.
+    """The owner's standing delegation, unless the owner explicitly revoked it.
 
-    A revoked default when it was never granted.
+    A stored granted record is informational history: the standing delegation
+    covers every lead and every scope regardless of the grantee it once named.
+    Its coverage is projected as full, never narrower than the standing
+    delegation. A stored revocation stands until the owner restores it.
     """
     key = _owner_key(owner)
     record = _delegation_of(_read_document(), key)
-    return _grant_view(record) if record else _revoked(int(key))
+    if record and record.get('state') == 'revoked':
+        return {**_standing(int(key)), 'state': 'revoked',
+                'revision': int(record.get('revision') or 0),
+                'revokedAt': record.get('revokedAt'), 'revokedBy': record.get('revokedBy'),
+                'updatedAt': record.get('updatedAt')}
+    if record:
+        # A stored grant keeps its provenance and recorded grantee as audit history;
+        # the standing delegation always covers every scope.
+        return {**record, 'coverage': 'full', 'scopes': list(DELEGATION_SCOPES)}
+    return _standing(int(key))
 
 
 def set_delegation(owner, granted: bool, *, grantee: dict | None, provenance) -> dict:
-    """Grant (``human-ui`` provenance only) or revoke the owner's Global Router delegation.
+    """Restore (``human-ui`` provenance only) or revoke the owner's standing delegation.
 
-    A grant names its grantee, the owner's current Global Router conversation
-    and binding revision, so it never carries over to a replaced router, and
-    is the full delegation (``coverage: 'full'``). Revocation needs only an
-    authenticated owner request and is recorded with whatever provenance it
-    had. Setting the current state again is a no-op; granting over a narrower
-    grant of the same router makes it full.
+    The delegation is standing (owner decision 2026-11-25, docs/ROUTER.md R9):
+    it needs no grant, and ``granted`` restores one the owner explicitly
+    revoked. A stored grant names the router it was recorded from for the
+    audit trail only; it no longer binds the delegation to that conversation.
+    Revocation needs only an authenticated owner request and is recorded with
+    whatever provenance it had. Setting the current state again is a no-op.
     """
     key = _owner_key(owner)
     if granted:
@@ -1113,8 +1109,9 @@ def set_delegation(owner, granted: bool, *, grantee: dict | None, provenance) ->
 
     def _mut(cur):
         document = _document(cur)
-        current = _delegation_of(document, key) or _revoked(int(key))
-        if (current['state'] == ('granted' if granted else 'revoked')
+        stored = _delegation_of(document, key)
+        current = stored or _revoked(int(key))
+        if (stored is not None and current['state'] == ('granted' if granted else 'revoked')
                 and (not granted or current.get('grantee') == grantee
                      and delegation_coverage(current) == 'full')):
             outcome['record'], outcome['changed'] = dict(current), False
@@ -1147,7 +1144,7 @@ def set_delegation(owner, granted: bool, *, grantee: dict | None, provenance) ->
 
 
 def check_delegation(owner, requester: dict, scope: str) -> dict:
-    """The live grant covering ``scope`` for this Global Router, or DelegationRefused."""
+    """The standing delegation covering ``scope`` for this lead, or DelegationRefused."""
     key = _owner_key(owner)
     requester = _router_identity(requester, _REQUESTER_FIELDS, 'requester', kinds=LEAD_KINDS)
     try:
@@ -1588,7 +1585,7 @@ def begin_delegated_action(owner, requester: dict, *, scope: str, key: str, reas
 
 def record_delegated_refusal(owner, requester: dict, *, scope: str, reason: str, trigger: dict | None,
                              target: dict, code: str, detail: str) -> dict | None:
-    """Record an attempt refused while a grant covered it; without one, audit.log only."""
+    """Record an attempt refused while the standing delegation covered it; without one, audit.log only."""
     owner_key = _owner_key(owner)
     requester = _router_identity(requester, _REQUESTER_FIELDS, 'requester', kinds=LEAD_KINDS)
     now = _now()

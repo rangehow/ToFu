@@ -227,6 +227,24 @@ network volume, the reason it was removed; checking for a Stop only between comm
 waits out the one whole-tree walk. Specification:
 `tests/tasks_pkg/test_integration_checkpoint_stop.py`.
 
+**A checkpoint appears after the attempt settles; a delay is normal, a refusal is visible.**
+Automatic capture belongs to the delivery receiver, not to a write tool: a Worker's file edit
+or shell command changes bytes, the attempt settles, and the receiver's next pass mints the
+checkpoint. Delayed appearance is therefore normal and is not a missing checkpoint. The tool
+form (`integration_checkpoint`) is synchronous and returns the exact SHA or an error; the
+automatic form is polled through `origin.delivery` (`get_project_assignment`'s
+`delivery.status`/`reason`, also `GET /api/v4/project/integration/status`):
+- `pending` with `reason: ''` -- the receiver has not captured yet (not a failure);
+- `pending` with a `retryable ...` reason -- capture was interrupted and the next pass retries;
+- `blocked`/`failed` with the refusal reason -- capture refused and will not succeed until the
+  bytes change (`failed` is the classifier's permanent form, e.g. a forbidden runtime path);
+- `delivered` with a `checkpointSha` -- capture and publication finished.
+A pending state must never be reported as a verification failure. Specifications:
+`test_settlement_captures_a_shell_heredoc_change_without_a_file_tool`,
+`test_runtime_paths_refused_before_checkpoint_ref_and_index_untouched` and
+`test_transient_checkpoint_failure_remains_recoverable` in
+`tests/storage/test_integration_delivery.py`.
+
 **Repository admission does not span tests.** Problem: the integration worker,
 canonical-HEAD reconciliation and stable promotion held the repository-wide
 admission lock while their complete test command ran, so unrelated workspace
@@ -302,7 +320,13 @@ keeps a checkout that holds it: retirement, recycling and the removal of
 discarded local checkouts never delete it, and a local checkout's withheld data
 is as durable as its volume. Data that must outlive a checkout belongs in a
 shared folder. The linear capture-consistency check ignores the same paths.
-Repositories without a Tofu manifest stage exactly as before. Alternatives
+A repository without a Tofu manifest has no recorded content policy, but its
+untracked `.tofu*` artifact trees are withheld too: the publication fence
+(`project_dispatch.scope`) refuses every `.tofu*` segment, so a checkpoint that
+captured one could never publish. A publication-bound task checkpoint (its
+workspace carries `_projectDispatchAdmission`) additionally refuses `.env` and
+`.env.*`, which that fence never publishes; a local linear checkpoint still
+leaves them to the semantic gate (`semantic_gate_paths`). Alternatives
 rejected: a size or file-count cutoff in staging is a new knob (AGENTS.md
 principle 5) and would disagree with the policy preparation applies; recording
 newly found paths in the manifest's shared set would make the canonical folder
@@ -312,6 +336,56 @@ captures that may already hold it; exclude pathspecs on the command line fail at
 the argument limit, and `--pathspec-from-file` or `GIT_CONFIG_COUNT` need Git
 2.25 or 2.31 while the system fallback can be 2.11. Specification:
 `tests/project_mod/test_managed_repository_staging.py`.
+
+**Checkpoint collection agrees with the publication fence (2026-11-25).**
+Problem: `unversioned_paths` answered `()` for a repository without
+`.git/tofu-managed.json`, so nothing was withheld. The harness still writes its
+own metadata into a Worker checkout (`.tofu/file-history/...` on the first file
+write), the checkpoint recorded it, and publication's write-scope fence refuses
+those names (`lib/project_dispatch/scope.py`). The first file-tool write made the
+checkpoint permanently unpublishable; already pinned checkpoints were stuck as
+accepted but unlandable.
+Decision: every task staging withholds the untracked names
+`git_checkpoint_policy.checkpoint_metadata_path` identifies before `add -A`.
+Staging already withholds a repository's root `.tofu*` trees
+(`unversioned_paths`); `managed_repository.checkpoint_credential_paths`
+additionally withholds untracked `.env` and `.env.*` at any depth, because the
+fence never publishes them. A credential the Worker committed in its own HEAD is
+content: it stays in the checkpoint and publication still refuses it at
+`project_publication_write_scope_exceeded`, so an explicit credential commit is
+reported to the Coordinator instead of silently disappearing. `.tofu*` is
+harness runtime metadata and is never content: `forbidden_checkpoint_paths`
+refuses it at any depth, and a local linear checkpoint keeps leaving `.env*` to
+`semantic_gate_paths`. The fence itself and `scope._METADATA_PREFIXES` are
+unchanged. Existing pinned checkpoints are immutable and already carry the
+metadata path, so they cannot be published directly, and an assignment's
+publication pin cannot move to a different commit. Recovery is a new assignment:
+the Coordinator records `decision=rework` on the undelivered accept (which stops
+the pin), continues the Worker with a follow-up or
+`delegate_project_work(rework_of=...)`, and the fresh checkout merges the held
+checkpoint; its new `integration_checkpoint` omits `.tofu*` even though that held
+checkpoint tracks it. The Coordinator then accepts and pins the new checkpoint.
+Alternatives rejected: admitting the metadata in publication (drops the fence's
+whole metadata class), withholding committed content too (turns an explicit
+credential write into a silent drop), and refusing the checkpoint at staging
+(wedges the task sooner without producing a publishable checkpoint).
+Specification: `tests/project_mod/test_project_publication.py` and
+`tests/project_mod/test_managed_repository_staging.py`.
+
+**Withheld harness metadata never retains a delivered checkout (2026-11-26).**
+Problem: the unmanaged-repository exclusion above made `unversioned_paths()`
+report its root `.tofu*` trees, so staging reported them as withheld, while
+`checkout_reconstructible` took every withheld path for uncaptured work. An
+empty FileHistory store or an undo history therefore kept each delivered clone
+alive: production disk grew with no bytes Git could recover.
+Decision: `checkout_reconstructible` ignores withheld paths
+`git_checkpoint_policy.checkpoint_harness_path` names, because `.tofu*` is
+rebuildable local harness state rather than the Worker's source; every other
+withheld path still keeps the checkout as Git's only copy. The staging
+exclusion and the publication fence are unchanged. Alternatives rejected: not
+withholding `.tofu*` in an unmanaged repository (restores the unpublishable
+checkpoint defect above), and retaining on every withheld path (this
+regression). Specification: `tests/project_mod/test_workspace_completion.py`.
 
 ## Task-owned canonical delivery
 Problem: candidate `merged` does not mean the user's checkout has the work; shared-root defaults
@@ -357,6 +431,31 @@ non-Git command. Specifications: `test_git_that_may_write_runs_only_in_the_task_
 `test_a_target_the_shell_decides_at_run_time_is_unresolved` and
 `test_an_expansion_git_reads_as_data_leaves_the_target_resolved` in
 `tests/project_mod/test_git_command_scope.py`.
+
+**A write target is judged after the command's own literal bindings (2026-11-27).**
+Problem: `command_workspace_refusal` compared the target as written, so
+`D=<shared>; touch "$D/probe"` and `D=<shared>; cd "$D" && touch probe` were admitted while
+their literal spellings were refused. A Worker created a 5-byte probe in the shared checkout
+(removed immediately) and reported it instead of using it. Decision: before judging a
+segment, the guard substitutes only the shell variables the same command binds to plain
+literal values — standalone assignments, `export`/`readonly`, chained aliases and
+redirect-only assignment segments — in `cd`/`pushd` targets and write targets; single-quoted
+and escaped dollars stay data. This is still a textual admission gate, not a filesystem
+boundary: a value computed at run time (command substitution, `read`, a variable the command
+does not bind or the caller's exported environment), a directory changed by a program
+(`env -C` for a non-Git command, a script's own chdir), and a program that writes by itself
+remain unseen. A true write boundary requires an OS mechanism: a read-only bind mount or
+Landlock rule over canonical and peer checkouts, or a separate runner UID with ACLs; this
+guard does not provide one. Alternatives rejected: refusing every write whose target
+contains an expansion (it refuses ordinary worktree outputs such as `cargo test > "$OUT"`
+without gaining a boundary), and widening the literal check with more string patterns (each
+new spelling leaves the same unbounded class). Specifications:
+`test_variable_built_cross_checkout_writes_are_refused`,
+`test_variable_bindings_inside_the_task_worktree_stay_admitted`,
+`test_a_variable_binding_outside_every_checkout_stays_admitted`,
+`test_a_variable_binding_read_in_another_checkout_stays_admitted` and
+`test_a_single_quoted_dollar_is_a_filename_not_a_binding` in
+`tests/tasks_pkg/test_workspace_delivery.py`.
 
 Terminal intent precedes evidence release. Failed/cancelled/stopped outcomes revoke publication
 for the attempt that recorded them; checkpoint/undo evidence remains. Background commands and
@@ -578,7 +677,8 @@ the next pass lands it again. A delta that needs other writers' uncommitted byte
 built on borrowed input) is held `blocked` as `task_delta_entangled: <paths>`, one that
 conflicts with committed history as `task_delta_conflict`, and one whose landing would
 overwrite overlapping uncommitted lines, staged entries or an operation in progress as
-`task_delta_entangled: <refusal>`. Each hold carries `conflict_inputs_changed` retry
+`task_delta_entangled: <refusal>` — unless a proof shows those bytes are not live work
+("Stale residue never blocks a landing" below). Each hold carries `conflict_inputs_changed` retry
 evidence that fingerprints the branch tip plus the checkout's bytes and index entries at
 the delta's paths; every pass rechecks it without merging again, writes nothing, and lands
 the delivery once an input changes. A busy index holds `workspace_busy` and retries. The
@@ -623,6 +723,65 @@ paths). Decision: an empty delta, like a checkpoint HEAD already contains, settl
 `delivered`/`no_changes`/`publicationMode=committed` with `targetSha=headSha=HEAD` and captures
 nothing. Alternative rejected: keeping the capture as evidence (no receipt may name foreign
 bytes).
+
+**Stale residue never blocks a landing.** Problem: a reviewed, verified delivery was held
+`task_delta_entangled` by uncommitted edits in the shared checkout that belonged to another
+assignment's cancelled delivery, so the Coordinator had to ask the owner to run
+`git checkout --` by hand. The gate could not tell abandoned residue from live work, and the
+only way out of the hold was a person with a shell. Decision: `lib/project_mod/stale_residue.py`
+proves which uncommitted bytes are provably not live work, and only those stop blocking. Two
+content-addressed proofs, no age, size, count or switch:
+(a) *superseded* — the working blob is already committed at that path in a revision the branch
+reaches (`git log --find-object=<blob> <head> -- <path>`), so replacing it loses nothing;
+(b) *discarded delivery* — the working blob is exactly the content a delivery that can never
+publish recorded as its own (a discarded work row, a `cancelled`/`failed`/`stopped` outcome, or
+a receipt settled `closed` by a cancel or reject/rework review,
+`delivery.disposable_checkpoints`), at a path that delivery's own delta changed rather than
+another writer's borrowed input (`sourceHead..sourceSnapshot`). A refused landing path a proof
+covers is replaced with the landed content (or the landed deletion), its plan step names the
+proof, the receipt records `residueDisposed` and `logs/audit.log` gets
+`checkout_residue_disposed`. Uncommitted bytes with no byte overlap already flowed — the plan
+carries them forward by three-way merge and does not refuse them; that behavior is unchanged
+and specified. `scripts/git_land.py` passes the history proof only (it has no receipt to read).
+Who may discard: the landing itself (only for those two proofs, only at its own delta paths),
+and a Coordinator through `scripts/drop_stale_residue.py --path <path>`, which acts on the named
+paths alone, refuses a staged path, a live edit, a directory and anything no proof covers,
+compare-and-swaps against the bytes it proved, and writes the same audit event. Nobody gets a
+blanket `git checkout --`: human approval and the publication fences are untouched.
+Alternatives rejected: dropping the refusal for any uncommitted edit (it is the only protection
+for a writer's live work); an age or "idle for N minutes" rule (a threshold, and the wrong
+signal — abandoned bytes are not old byte-for-byte); letting the Coordinator run
+`git checkout --` (AGENTS.md forbids it while concurrent work exists, it is unauditable, and it
+cannot tell live work from abandoned); trusting a receipt alone without blob equality (a
+whole-checkout capture holds every writer's dirty file).
+Specifications: `tests/project_mod/test_stale_residue.py` and the superseded, cancelled-delivery,
+disjoint and still-refused cases in `tests/project_mod/test_delivery_integrity.py`.
+
+**The receipt read does not require a Sidecar attachment.** Problem (2026-11-26): a standalone
+tool process holds no Sidecar token or port, so `get_storage_client()` fences its read
+(`Storage sidecar is unavailable`) even while the configured authority is healthy and its
+committed rows are readable; `scripts/drop_stale_residue.py` then refused a cancelled delivery's
+own residue exactly when an operator needed it to dispose, and the held deliveries could not
+land. Decision: `delivery.disposable_checkpoints_or_persisted` asks the live store first; only a
+transient storage classification (`database_unavailable`, `database_timeout`, `database_busy`)
+falls back to `lib/storage_authority_sql/offline_integration.readonly_status`, which reads the
+same `integration.status` SQL/documents from the proven active SQLite authority through the
+existing `query_only` diagnostic boundary (`offline.resolve_readonly_sqlite_authority`; WAL
+answers a committed snapshot). The receipt filter and the blob/own-delta proof are unchanged and
+nothing is written. An authority the reader cannot prove — another backend, an ambiguous
+fastpath shadow, no database — raises instead of guessing, and the landing records that as a
+recoverable wait (`task_delta_entangled: abandoned-delivery evidence unavailable`, `retry=None`)
+that re-plans on the next pass; the tool disposes nothing and says to retry. Silence is never a
+conflict hold and never a negative proof. A native TofuDB deployment has no SQLite file to read;
+its live client remains the only evidence source. Alternatives rejected: treating an unreadable
+evidence source as a negative proof (it may dispose live work); recording the old
+`conflict_inputs_changed` fingerprint for an evidence outage (unchanged bytes then keep the hold
+after the store returns); starting a Sidecar from the tool (another process holds the project
+lease, and a proof read must not spawn an authority); a second receipt store (the durable row is
+already the authority). Specifications: `tests/project_mod/test_stale_residue_persisted.py`,
+`tests/project_mod/test_drop_stale_residue.py`,
+`tests/storage_authority_sql/test_offline_integration.py`, and the persisted-fallback and
+recoverable-wait cases in `tests/project_mod/test_delivery_integrity.py`.
 
 **Borrowed dirty inputs.** Problem: Worker input snapshots borrow other writers' uncommitted
 edits (340-370 paths on 2026-11-07); a delta built on them cannot be committed alone, which
@@ -971,6 +1130,31 @@ ordinary landing families (every contract change would need rustfmt to land). Sp
 source conflict is held naming it; a held delivery lands when another landing clears it) and
 `tests/project_mod/test_delivery_contract_generated_conflicts.py`.
 
+**Vite serving manifests are conflict-only generated outputs (2026-11-26).** Problem: every
+frontend change rebuilds `static/vite/manifest.json` and `previous-manifest.json`, and a task
+worktree records `../../...node_modules/...` ids because its packages link to the canonical
+installation. Delivery three-way merged those bytes as text, so a held delivery could never
+land while the canonical checkout held its own build. Decision: the Vite manifests and
+assets are a `CONFLICT_GENERATORS` family (`vite`), rebuilt by
+`scripts/gen_vite_conflict_outputs.mjs` from the merged sources in the private merge tree only
+when a conflict is confined to those outputs. They are not an ordinary landing family: every
+frontend landing waiting for Node and a browser canary would re-create the cost the frontend
+refresh already owns after publication. `portableViteManifest` normalizes emitted module ids
+to `node_modules/...`; the canonical `../../../node_modules/...` form remains readable, and
+`tests/frontend/test_frontend_vite_manifest_portability.py` rejects anything deeper or
+absolute before it can enter a delivery. When the merged previous graph is invalid, the
+generator copies the new graph to `previous-manifest.json` instead of deleting it, so the
+output never becomes a modify/delete merge. Alternatives rejected: hand-merging hash lines;
+rebuilding the graph on every landing (waits for a browser build under the merge lock);
+removing `static/vite` from version control (install.sh and `prepare-frontend` still define
+the prebuilt-graph contract, and a deletion conflicts with the canonical checkout's
+uncommitted graph instead of settling the delivery that owns it). A task checkpoint never
+carries its own build: `integration_control._alternate_index_tree` restores `static/vite`
+from the checkpoint parent after staging, so a task delta contains the parent's graph and not
+the worktree's, and the landed source change rebuilds the receiving checkout's graph through
+`frontend_refresh`. Only a `git_land` branch that committed a graph needs the conflict-only
+rebuild above. Specification: the portability test and `tests/vite_asset_manifest.test.cjs`.
+
 Problem: branch-conflict recovery alone left uncommitted generated catalogs on the ordinary
 line-merge path. Compact JSON blocked independent source edits; an unchanged catalog could
 instead land successfully while becoming stale relative to dirty sources. Decision: the same
@@ -1316,11 +1500,24 @@ one on `PATH` (the suite's own resolver's last resort). The run receives it as `
 again. It is not an evidence-key input: the tree's own sources fix which engine
 it is, so `TOFU_TEST_TOFUDB_BIN` left `_INHERITED`. When no candidate matches,
 the record names the cause, `native engine unavailable for <fingerprint>:
-<file> (<n> cases)`, and returns those skipped cases as
-`native_engine_unavailable`. `record --pending` leads its summary with
-`native engine unavailable for <fingerprint>: <n> cases in <m> files`. Any other
-incomplete file keeps the generic line.
-Alternatives rejected: inheriting `TOFUDB_BIN` (a launcher's stale engine would
+<file> (<n> cases)`, only for actual pytest skip reports whose reason
+unambiguously names a missing native TofuDB CLI prerequisite. The recorder
+keeps these reasons separately from xfail and from test names or tracebacks.
+A collection-time skip is identified as such, not counted as a case whose
+collection never happened. Unknown and unrelated reasons, and ambiguous
+private prerequisites that may instead be a missing library or pin, are not
+attributed to the engine. The result returns those cases as `native_engine_unavailable`;
+`record --pending` leads its summary with `native engine unavailable for
+<fingerprint>: <n> cases in <m> files`. Other skips in the same file also keep
+the generic incomplete-evidence line. The existing conservative admission rule
+does not change: **any** skipped or xfailed case keeps its file unrecorded, as
+does incomplete collection or execution. A reason not yet recognized never
+turns a skip into a reusable pass. The recorder's execution-only fallback
+retains collection and test failure identities even when dependency monitoring
+is unavailable; those receipts cannot authorize dependency reuse.
+Alternatives rejected: calling every skipped case a native-engine gap (a strict
+xfail or an unrelated skip then misstates the cause); accepting skips as passes
+(would weaken the evidence gate); inheriting `TOFUDB_BIN` (a launcher's stale engine would
 refuse the session or split the evidence); building an engine in the recorder
 (minutes of compilation per record, and engine builds are gated heavy work); a
 setting that names the engine (a new knob). Specs:

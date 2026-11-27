@@ -166,6 +166,12 @@ def flush_deferred_peer_and_steer(task: dict[str, Any], *,
             _images = steer_preview_images(_sit)
             if _images:
                 _preview['images'] = _images
+            if _sit.get('_translateFailed'):
+                # The send command never waited; a failed boundary translation
+                # leaves the authored text in the model and this durable cause
+                # on the delivered steer card.
+                _preview['sendFailure'] = {
+                    'reason': str(_sit['_translateFailed'])[:120]}
             _steer_previews.append(_preview)
         # Conversation Sync v3 persists a pending block before the worker is
         # woken. Reuse that exact block identity when model consumption is

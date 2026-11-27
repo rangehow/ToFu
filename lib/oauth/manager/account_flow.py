@@ -35,7 +35,8 @@ def start(service, boundary, provider, expected_revision, *, method, account_id=
 
     if provider != 'codex' or method not in {'browser', 'device'}:
         raise _unavailable()
-    intent = service.begin(boundary, provider, expected_revision, account_id=account_id)
+    intent = service.begin(boundary, provider, expected_revision,
+                          account_id=account_id, method=method)
     flow = {'flow_id': secrets.token_hex(16), 'provider': provider, 'account_id': intent.account_id,
             'intent': intent, 'method': method, 'status': 'starting', 'expires_at': time.monotonic() + _FLOW_TIMEOUT}
     with _flows_lock:

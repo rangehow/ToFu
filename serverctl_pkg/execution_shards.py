@@ -336,6 +336,7 @@ class ShardPool:
         self._idle_seconds, self._clock = idle_seconds, clock
         self._idle_since: float | None = None
         self._wake = lambda: None
+        self._orphan_reaps: list[threading.Thread] = []
         self._retire_orphans()
 
     # ── claim gate ─────────────────────────────────────────────────────────
@@ -780,21 +781,66 @@ class ShardPool:
             shutil.rmtree(shard.service.directory, ignore_errors=True)
 
     def _retire_orphans(self) -> None:
-        """Remove what a previous primary left; a still-draining shard keeps its own."""
+        """Stop what a previous primary left; a still-draining shard keeps its own.
+
+        A shard is process-bound to the primary in its record. When that
+        manager is gone, the shard's manager pipe has already ended and its
+        claims are doomed to be taken over; it must not outlive this boot as a
+        live pid holding its lease. A ``stopped`` record proves the shard
+        already finished its application drain, so only interpreter
+        finalization remains and SIGTERM can no longer be handled: reap it now.
+        A still-running record is asked to stop on a daemon thread so a slow
+        drain never delays this host's readiness.
+        """
         if not self._directory.is_dir():
             return
         live = False
-        for entry in self._directory.iterdir():
-            if entry.is_dir():
-                service = ExecutionShardService(self._checkout, self._python, entry)
-                record = service.record()
-                if record and service.host_matches(record):
-                    live = True
-                    continue
+        for entry in sorted(self._directory.iterdir()):
+            if not entry.is_dir():
+                continue
+            service = ExecutionShardService(self._checkout, self._python, entry)
+            record = service.record()
+            if not record or not service.host_matches(record):
                 shutil.rmtree(entry, ignore_errors=True)
+                continue
+            manager = record.get('managerPid')
+            if (manager == os.getpid()
+                    or process_matches(manager, record.get('managerStartTime'))):
+                live = True
+                continue
+            if record.get('state') == 'stopped':
+                self._reap_orphan(service, record)
+                continue
+            # A draining shard completes its own work; stop it beside this boot.
+            thread = threading.Thread(target=self._reap_orphan, args=(service, record),
+                                      name=f'tofu-execution-orphan-{entry.name}', daemon=True)
+            self._orphan_reaps.append(thread)
+            thread.start()
+            live = True
         if not live:
             for entry in self._directory.glob(f'{_SNAPSHOT_PREFIX}*'):
                 entry.unlink(missing_ok=True)
+
+    def _reap_orphan(self, service: ExecutionShardService, record: dict) -> None:
+        """Join one previous primary's shard and record its physical exit."""
+        from serverctl_pkg.restart_budget import NATIVE_SERVICE_STOP_SECONDS
+        if record.get('state') == 'stopped':
+            # Its application already stopped every owner; only interpreter
+            # finalization remains, and that ignores the SIGTERM handler.
+            try:
+                os.kill(record['pid'], signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            retired = service.stop(NATIVE_SERVICE_STOP_SECONDS, retire_failed_close=True)
+            if retired:
+                logger.warning('[ExecutionShards] orphan shard pid=%s close: %s',
+                               record.get('pid'), retired)
+        except Exception as exc:
+            logger.error('[ExecutionShards] orphan shard pid=%s stop failed: %s',
+                         record.get('pid'), exc)
+            return
+        shutil.rmtree(service.directory, ignore_errors=True)
 
 
 class ShardGate:

@@ -29,6 +29,12 @@ class SearchConfig:
     httpx_client_factory: Optional[Callable] = None
     browser_proxy_resolver: Optional[Callable] = None
 
+    # ── Request context ──
+    # The caller's UI language (frontend/src/i18n/languages.json code). Engines
+    # with a market/UI-language parameter (Bing) follow this user setting;
+    # empty leaves the engine's query-script fallback for standalone callers.
+    search_language: str = ''
+
     # ── Fetch settings ──
     fetch_top_n: int = 6
     fetch_timeout: int = 15

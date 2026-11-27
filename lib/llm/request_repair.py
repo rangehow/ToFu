@@ -81,7 +81,9 @@ _PARAMETER_BODY_KEYS = {
     'parallel_tool_calls': ('parallel_tool_calls',),
     # ``top_logprobs`` is rejected without ``logprobs``.
     'logprobs': ('logprobs', 'top_logprobs'),
-    'reasoning_effort': ('reasoning_effort',),
+    # The canonical intent may surface on the wire under either spelling
+    # (Anthropic-shaped routes use ``effort``).
+    'reasoning_effort': ('reasoning_effort', 'effort'),
 }
 
 ROUTE_OMISSIONS_CONFIG_KEY = 'route_request_omissions'

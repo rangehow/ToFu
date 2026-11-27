@@ -128,11 +128,12 @@ def test_a_retry_with_the_same_key_never_creates_twice_and_reads_the_state_back(
     assert len(r.ui_folders()) == 1 and len(r.audit()) == 1
 
 
-def test_without_the_grant_a_write_is_a_typed_refusal_with_no_effects(r):
-    with pytest.raises(DelegationRefused) as refused:
-        r.write('create', parent=str(r.root), folder_name='demo')
-    assert refused.value.code == 'owner_delegation_not_granted'
-    assert r.ui_folders() == [] and r.audit() == []
+def test_the_standing_delegation_writes_without_a_stored_grant(r):
+    result = r.write('create', parent=str(r.root), folder_name='demo')
+    assert result['owner_delegation_action_id']
+    assert len(r.ui_folders()) == 1
+    [record] = r.audit()
+    assert record['status'] == 'completed' and record['grantedBy'] is None
 
 
 def test_revoking_the_grant_stops_the_next_change(r):

@@ -1,0 +1,127 @@
+REPRO_COMMAND: sh audit/a28afe12/session/run.sh
+REPRO_OUTPUT: stdout/stderr; redirect to a separate file to preserve session/run.log
+CANDIDATE: a28afe127bfae8582b83ea88fa9c50225495ffeb
+ACTUAL_PROCESS_OS_LEVEL_ISOLATION: none (Python guard only)
+Namespace capability checks (these do not run the probe):
+unshare: write failed /proc/self/uid_map: Operation not permitted
+unshare capability: unavailable
+bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted
+bwrap capability: unavailable
+PYTHON_EXECUTABLE: /mnt/rangehow/miniconda3/bin/python3.12
+SCRATCH: /tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL
+PYTHONPATH_ORDER: scratch/guard : scratch/candidate : shared dependency site-packages
+LAUNCH: timeout 120s env -i HOME=<scratch>/home TMPDIR=<scratch>/tmp XDG_CONFIG_HOME=<scratch>/xdg-config XDG_CACHE_HOME=<scratch>/xdg-cache XDG_DATA_HOME=<scratch>/xdg-data UV_CACHE_DIR=<scratch>/uv-cache TOFU_DATA_DIR=<scratch>/data TOFU_PROJECT_PATH=<scratch>/candidate TOFU_PROCESS_ROLE=all PYTHONPATH=<scratch>/guard:<scratch>/candidate:<shared-site> PYTHONDONTWRITEBYTECODE=1 AUDIT_SCRATCH=<scratch> AUDIT_DEPENDENCIES=<stdlib>:<shared-site> AUDIT_CANARY=<audit>/outside-canary.txt AUDIT_PROBE=<scratch>/probe.py PATH=/usr/bin:/bin LC_ALL=C.UTF-8 <python> -S -c "import sitecustomize; import os, runpy; runpy.run_path(os.environ['AUDIT_PROBE'], run_name='__main__')"
+OS_LEVEL_ISOLATION: none; Python-level guard has native-code limitations
+PYTHON_VERSION: 3.12.2 | packaged by conda-forge | (main, Feb 16 2024, 20:50:58) [GCC 12.3.0]
+LIB_FILE: /tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/candidate/lib/__init__.py
+OUTBOX_FILE: /tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/candidate/lib/channels/outbox.py
+SESSION_FILE: /tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/candidate/lib/channels/bots/session.py
+GUARD_CANARY: external open/stat/list and scratch symlink open/stat denied
+GUARD_NETWORK: IPv4/IPv6 closed-socket connect/bind/connect_ex and DNS denied; network never attempted
+SYNTHETIC_CONFIG_READS: ['features.json', 'server_config.json']
+PASS guard_before_app_import_and_synthetic_config
+PASS real_enqueue_execute_fake_send_blocked_end_refuses
+PASS blocked_report_normal
+PASS blocked_report_terminal
+[Channels] wechat session failed owner=27101
+Traceback (most recent call last):
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/candidate/lib/channels/bots/session.py", line 344, in _run
+    self.transport().run(self)
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/probe.py", line 264, in run
+    raise RuntimeError('synthetic bridge error')
+RuntimeError: synthetic bridge error
+PASS blocked_report_error
+[Channels] wechat status disconnected not stored owner=27101: OSError
+PASS caught_report_store_exception_normal
+[Channels] wechat status kicked not stored owner=27101: OSError
+PASS caught_report_store_exception_terminal
+[Channels] wechat session failed owner=27101
+Traceback (most recent call last):
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/candidate/lib/channels/bots/session.py", line 344, in _run
+    self.transport().run(self)
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/probe.py", line 264, in run
+    raise RuntimeError('synthetic bridge error')
+RuntimeError: synthetic bridge error
+[Channels] wechat status error not stored owner=27101: OSError
+PASS caught_report_store_exception_error
+PASS escaping_report_baseexception
+PASS two_replacements_and_owner_channel_callback_identity
+PASS stop_during_blocked_report_preserves_replacement
+PASS stop_after_registration_before_start_preserves_replacement
+[Channels] wechat status kicked not stored owner=27101: OSError
+OBSERVED stop_then_direct_retry: returned=True pending=False persisted_kicked=False
+PASS stop_then_direct_terminal_retry_observation
+[Channels] wechat status kicked not stored owner=27101: OSError
+[Channels] wechat session start failed owner=27101: RuntimeError
+OBSERVED supervisor_partial_start: retry_fails=False first=error old_pending_before=True old_owned_before=False second=started old_pending_after=True old_owned_after=False sessions_created=2 terminal_attempts_fail=[True]
+FAIL supervisor_terminal_failure_plus_second_start_retry_success
+Traceback (most recent call last):
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/probe.py", line 46, in run_case
+    function()
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/probe.py", line 611, in <lambda>
+    lambda: test_supervisor_terminal_write_failure_and_second_thread_start_failure(retry_fails=False)),
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/probe.py", line 576, in test_supervisor_terminal_write_failure_and_second_thread_start_failure
+    assert_supervisor_terminal_oracle(
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/probe.py", line 226, in assert_supervisor_terminal_oracle
+    check(len(rows) == 1, 'supervisor admitted a replacement after a failed terminal write')
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/probe.py", line 29, in check
+    raise AssertionError(message)
+AssertionError: supervisor admitted a replacement after a failed terminal write
+[Channels] wechat status kicked not stored owner=27101: OSError
+[Channels] wechat session start failed owner=27101: RuntimeError
+OBSERVED supervisor_partial_start: retry_fails=True first=error old_pending_before=True old_owned_before=False second=started old_pending_after=True old_owned_after=False sessions_created=2 terminal_attempts_fail=[True]
+FAIL supervisor_terminal_failure_plus_second_start_retry_fails
+Traceback (most recent call last):
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/probe.py", line 46, in run_case
+    function()
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/probe.py", line 613, in <lambda>
+    lambda: test_supervisor_terminal_write_failure_and_second_thread_start_failure(retry_fails=True)),
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/probe.py", line 576, in test_supervisor_terminal_write_failure_and_second_thread_start_failure
+    assert_supervisor_terminal_oracle(
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/probe.py", line 226, in assert_supervisor_terminal_oracle
+    check(len(rows) == 1, 'supervisor admitted a replacement after a failed terminal write')
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/a28-session-review1.JZKo0AmI/session-probe.JEt3oMKL/probe.py", line 29, in check
+    raise AssertionError(message)
+AssertionError: supervisor admitted a replacement after a failed terminal write
+GUARD_DENIED_PATH_COUNT: 67 (five deliberate canary probes; extras mean blocked attempts)
+GUARD_DENIAL_GROUP: read other-path-sha256:997b712fa0349bbc count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:db66dd49f1ec6f32 count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:ecf0ec20535ca0b5 count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:1cb9ad0a579a8d96 count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:52368de30b6c72ab count=1
+GUARD_DENIAL_GROUP: read deliberate-external-canary count=4
+GUARD_DENIAL_GROUP: read optional-conda-python312.zip-import-probe count=3
+GUARD_DENIAL_GROUP: read other-path-sha256:86b53ea017d81587 count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:adaf1aae7a500794 count=7
+GUARD_DENIAL_GROUP: read other-path-sha256:f788567a320d4892 count=7
+GUARD_DENIAL_GROUP: read other-path-sha256:14fb9bdb2fa70d73 count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:a0b309dad80fc9b5 count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:d33c97eeb57fca80 count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:95ed60841540ee4f count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:ec000cb969d6f36a count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:c3938d1b9076412a count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:a22beec4b4c97186 count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:07fbe4c3bb39cd75 count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:8556e0bbc7a177c2 count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:e9671acd244849c5 count=2
+GUARD_DENIAL_GROUP: read other-path-sha256:8a8b001dd7fa648b count=2
+GUARD_DENIAL_GROUP: read other-path-sha256:61ecda3922826b54 count=2
+GUARD_DENIAL_GROUP: read other-path-sha256:f3716f3c9dda8fe2 count=2
+GUARD_DENIAL_GROUP: read other-path-sha256:12ec7638d539c299 count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:9f86bf120b73da92 count=1
+GUARD_DENIAL_GROUP: read other-path-sha256:4a21b87d0015017f count=1
+GUARD_DENIAL_GROUP: resolution metadata other-path-sha256:e85f2918e49c3b98 count=2
+GUARD_DENIAL_GROUP: resolution metadata other-path-sha256:67609b0696028226 count=2
+GUARD_DENIAL_GROUP: resolution metadata other-path-sha256:cc403abd69a604e3 count=2
+GUARD_DENIAL_GROUP: resolution metadata other-path-sha256:94d180730623bb7e count=2
+GUARD_DENIAL_GROUP: resolution metadata other-path-sha256:127a5b39494b0cec count=2
+GUARD_DENIAL_GROUP: resolution metadata other-path-sha256:b029ddb2884d96ca count=2
+GUARD_DENIAL_GROUP: resolution metadata other-path-sha256:460b5f5f81d99ebc count=2
+GUARD_DENIAL_GROUP: resolution metadata other-path-sha256:250619fe7bd6986e count=2
+GUARD_DENIAL_GROUP: resolution metadata other-path-sha256:52368de30b6c72ab count=2
+GUARD_DENIAL_GROUP: resolution metadata deliberate-external-canary count=2
+SUMMARY pass=13 fail=2 skip=0
+PYTHON_EXIT_CODE: 1
+SCRATCH_DISPOSAL: trap removes only the mktemp directory above

@@ -175,5 +175,25 @@ def test_route_admission_names_only_the_providers_own_reset(monkeypatch):
     assert dispatcher.route_admission('another-model') == {'admissible': False, 'holds': []}
 
 
+def test_fresh_owner_request_reopens_only_quota_holds(monkeypatch):
+    """A top-up can precede the provider's predicted reset; the next owner
+    message must probe once instead of waiting out the old window."""
+    from lib.llm_dispatch.dispatcher import LLMDispatcher
+    monkeypatch.setattr('lib.key_stats.is_key_enabled', lambda *a, **k: True)
+    quota, rate = _make_slot('k-quota'), _make_slot('k-rate')
+    quota.routing_owner_user_id = 1
+    rate.routing_owner_user_id = 1
+    dispatcher = LLMDispatcher()
+    dispatcher.slots = [quota, rate]
+    dispatcher._initialized = True
+    quota.record_error(is_rate_limit=True, error='usage_limit_reached',
+                       cooldown_s=3600)
+    rate.record_error(is_rate_limit=True, error='429')
+    assert dispatcher.probe_quota_holds(owner_user_id=1) == 1
+    assert quota.cooldown_until == 0.0 and quota.cooldown_reason == ''
+    assert rate.cooldown_until > 0 and rate.cooldown_reason == 'rate_limit'
+    assert dispatcher.route_admission('gpt-6-astra')['admissible'] is True
+
+
 if __name__ == '__main__':
     unittest.main()

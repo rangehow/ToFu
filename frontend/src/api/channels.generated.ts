@@ -166,6 +166,7 @@ export type OutboxItemView = {
   updatedAtMs: number;
   externalId: string | null;
   error: string | null;
+  errorDetail?: string | null;
   attachments: Array<OutboxAttachmentView>;
   approvalCode: string;
   authority: OutboxAuthority;

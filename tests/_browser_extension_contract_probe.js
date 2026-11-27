@@ -1945,6 +1945,11 @@ const probes = {
   'preseedAddress:prefixConfigured': preseedAddressProbe,
   'preseedAddress:prefixPreseed': preseedAddressProbe,
   frameAuthority: () => require('./support/browser_frame_authority_probe.cjs')({context, chrome, vm}),
+  ...Object.fromEntries(['loading', 'retry', 'after', 'normal', 'subframe',
+    'requestedSubframe', 'requestedDocument', 'noDocumentId', 'noFrameId',
+    'emptyInjection', 'concurrent', 'reconnect'].map(scenario => [
+    `interactiveIdentity:${scenario}`, () => require('./support/browser_interactive_identity_probe.cjs')(
+      {context, chrome, vm, scenario})])),
   authBackoff: authBackoffProbe,
   pollCommandResourceFailure: pollCommandResourceFailureProbe,
   ...Object.fromEntries(['start', 'wait'].map(kind => [
@@ -1975,6 +1980,11 @@ const probes = {
   navigateGuard: navigateGuardProbe,
   automationOwnership: automationOwnershipProbe,
   fetch: fetchProbe,
+  ...Object.fromEntries(['200', '403', '429', '404', '500', 'redirect', 'missing',
+    'failed', 'redirect-failed', 'same-url-redirect', 'ambiguous',
+    'detached', 'loader-changed', 'document-changed'].map(scenario => [
+    `mainDocument:${scenario}`, () => require('./support/browser_main_document_probe.cjs')(
+      {context, chrome, vm, scenario})])),
   fileTransferCleanup: fileTransferCleanupProbe,
   fileTransferDeadline: fileTransferDeadlineProbe,
   ...Object.fromEntries([

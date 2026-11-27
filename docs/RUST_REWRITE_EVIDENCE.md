@@ -12,7 +12,10 @@ leaf owners, the MCP client and the channel stdio host, have complete
 parity-tested ports, also not yet wired in
 ([Phase 5 progress](#phase-5-progress-leaf-owners)). The independent Phase 5
 leaf [tofu-search](#phase-5-leaf-tofu-search) has its first two steps in
-(native text kernels; URL, authority, citation and HTML-extraction layers).
+(native text kernels; URL, authority, citation and HTML-extraction layers); on
+2026-11-26 its extension was built and executed in-process on the serving
+interpreter for the first time (see
+[In-process execution](#in-process-execution-and-the-interpreter-contract)).
 Phase 1, the rest of Phase 3, Phases 4–5 beyond those leaf owners and the rest
 of Phase 7 are not delivered here. Phase 6 has all node commands ported, but distribution
 still ships the Python node. The one other Rust round that exists is the
@@ -27,6 +30,15 @@ gitignored and is a separate workspace root, so the generator
 (`output/rust_rewrite/measure_inventory.py`) and the hand-authored dependency
 classification it validates (`output/rust_rewrite/dependency_classification.json`)
 sit next to it. Measured at commit `235644fae3` with tokei 15.0.0 and Python 3.12.13.
+
+The inventory is a generated artifact, never committed: `/output/` is ignored
+(`.gitignore:755`) and the generator lives in that workspace root, not in Git.
+Whoever changes the inventory tables runs
+`python3 output/rust_rewrite/measure_inventory.py` from the repository root to
+refresh it. A clean checkout (including this recovery tree) therefore has no
+inventory and no generator; the historical measurement above remains the
+evidence. `make rust-gate` never reads it: the gate derives its progress
+numbers from tracked sources, so they are reproducible from any checkout.
 
 ## Inventory
 
@@ -493,21 +505,33 @@ and recorded in a manifest.
 `tests/meta/test_rust_phase_gate.py`) turns the table above into numbers: it
 reads `scripts/gen_test_classification.py`'s manifest and reports, per phase,
 the declared directories, files, tests, black-box versus white-box counts and
-per-surface counts. `--check` fails on a declared path that does not exist or a
-phase with no black-box file. The Phase 5 row now names one concrete directory
-set per owner in its dependency order; `packages/tofu-search/tests` is measured
-by the same classification rules even though the generator scans `tests/`
-only, so every phase is measurable.
+per-surface counts. `--check` fails on a declared path that does not exist, a
+phase with no black-box file, or an unparsable `packages/*/Cargo.toml`. The
+Phase 5 row names one concrete directory set per owner in its dependency
+order; `packages/tofu-search/tests` is measured by the same classification
+rules even though the generator scans `tests/` only, so every phase is
+measurable.
+
+`--json` also reports the migration's structural inputs: `crates` (every
+`packages/*/Cargo.toml`, with workspace membership, path dependencies and the
+tracked files that reference it), `pending` (white-box Python test cases that
+still need a Rust rewrite), `inventory` (the generated, gitignored policy) and
+`parityExternal` (evidence rows whose export-excluded private keeper is not in
+this checkout). `make ci` and the CI `lint` job run `make rust-gate`, so a
+migration-progress claim is measured before it lands.
 
 | Phase | Files | Tests | Black-box | White-box |
 |---|---:|---:|---|---|
-| 1 Rust front door | 259 | 864 | 133f/375t | 126f/489t |
-| 2 Manager and lifecycle | 176 | 1,647 | 43f/606t | 133f/1,041t |
-| 3 Storage clients and SQL authority | 324 | 3,052 | 50f/712t | 274f/2,340t |
-| 4 Execution engine | 940 | 8,965 | 33f/315t | 907f/8,650t |
-| 5 Domains, one owner at a time | 1,582 | 15,061 | 157f/1,784t | 1,425f/13,277t |
-| 6 Node and distribution | 108 | 1,233 | 25f/317t | 83f/916t |
-| 7 Endpoint | 45 | 416 | 9f/78t | 36f/338t |
+| 1 Rust front door | 261 | 869 | 134f/379t | 127f/490t |
+| 2 Manager and lifecycle | 179 | 1,674 | 44f/614t | 135f/1,060t |
+| 3 Storage clients and SQL authority | 332 | 3,112 | 50f/718t | 282f/2,394t |
+| 4 Execution engine | 951 | 9,079 | 34f/325t | 917f/8,754t |
+| 5 Domains, one owner at a time | 1,600 | 15,313 | 160f/1,777t | 1,440f/13,536t |
+| 6 Node and distribution | 112 | 1,286 | 25f/322t | 87f/964t |
+| 7 Endpoint | 50 | 441 | 10f/87t | 40f/354t |
+
+The table is a snapshot of `make rust-gate` at this commit; the command is the
+authority and its `--json` report is the machine-readable form.
 
 "Black-box" here is the manifest's signal classification. An audit of the six
 Phase-1 directories shows the executable subset is smaller still: 56 test
@@ -590,9 +614,10 @@ complete registration, not semantic equivalence. Registration and skipped
 cases never certify operation parity. The retained differential corpus compares
 each exercised step and every durable table
 against the Python authority, with isolated SQLite directories. Build and
-oracle execute together on a Hope CPU node through
-`scripts/remote_cargo.py --after-build`; no local compiler or live authority
-is involved.
+oracle previously executed together on a Hope CPU node through
+`scripts/remote_cargo.py --after-build`, without a local compiler or live
+authority. That entry is now unavailable; the source-bound local replacement
+is pending (`RUST_BUILDS.md`).
 
 **Audit correction:** prior candidate `3a5393ea5b2e` let the supervisor
 replace the Python oracle's absent explicit command with the inherited Rust
@@ -1086,7 +1111,9 @@ native import implementation. Python declarations (`python-pptx>=0.6.21`,
 of exact installed versions. **Stop before executable Rust until a supported
 read-only package/XML boundary and its offline dependency availability exist.**
 
-**No-job availability inspection.** Source inspection of
+**Historical no-job availability inspection.** The remote mechanism described
+below is superseded; the current compatibility entry refuses `--after-build`
+(`RUST_BUILDS.md`). Source inspection at the time of
 `scripts/remote_cargo.py::main`, `run` and `post_build_steps`, and
 [`RUST_BUILDS.md`](RUST_BUILDS.md), establishes a documented off-production
 mechanism, not its current availability. There is no supported availability-only,
@@ -2019,8 +2046,8 @@ The same 75 requests now also run in `tests/recorded_golden.rs` on the
 remote build node. `scripts/gen_recorded_golden.py` records only oracle
 payload digests, lengths, URLs and headers; inputs reference the existing
 normalized replay corpus rather than duplicating transcripts. This check
-is included in `scripts/differential.py`, whose cargo test/clippy steps use
-`scripts/remote_cargo.py` and whose fmt step stays local.
+is included in `scripts/differential.py`, whose cargo test/clippy/fmt steps
+now run locally.
 
 Route corpus (2026-11-18). `scripts/gen_wire_golden.py` runs synthetic
 histories (a plain history, a tool loop ending on tool results, a trailing
@@ -2106,8 +2133,13 @@ Tool Search (`scripts/gen_tool_search_golden.py`, `tool_wire.rs`): the
 built by the real `attach_tool_request_metadata` over an assembled 54-tool
 catalog, and cover local/full/off, fail-open, pins, direct and background
 tools, MCP withholding, local programmatic and multi-agent projections, and
-the tool-name budget floor. That is 31 byte-identical cases plus 3 refusal
-cases, on the Anthropic, OpenAI and Kunlun faces.
+the tool-name budget floor. Local discovery projects `search_tools` and the
+unified `execute` action: its batch and program tiers preserve the first
+execution-gateway position, while reserving legacy `execute_tools` and
+`execute_program` identities for replay. Only the live `search_tools` /
+`execute` pair permits the name budget to hide optional tools. The corpus
+checks byte identity and explicit refusal cases on the Anthropic, OpenAI and
+Kunlun faces.
 
 Remaining `Unsupported` paths and separately owned cutover gaps. These ARE
 reachable features of registered models; their absence from the synthetic
@@ -2190,7 +2222,13 @@ malformed-frame count, stream state, `_model_refusal`, `is_model_refusal`,
 the canonicalized usage, `normalize_usage`, `usage_cache_convention` and
 `split_input_tokens`. `scripts/gen_stream_golden.py` feeds 213 raw SSE
 bodies (the original 88 are unchanged) through the Python byte path, and
-`tests/stream_golden.rs` requires equal projections. Token-limit learning,
+`tests/stream_golden.rs` requires equal projections. The simulated provider
+capacity replies are authored as test data in
+`packages/tofu-core-rs/tests/fixtures/stream_provider_error_inputs.json`, not
+as local admission behavior in the tracked generator. The fixture-input test
+checks their raw SSE and projected errors against the unchanged golden corpus;
+the hardware-policy scan continues to cover the generator and runtime code.
+Token-limit learning,
 which mutates process-global state in Python, is recorded as the
 `learned_limit` call (`{model, limit, route_key}`) on the raised error. The
 corpus includes:
@@ -3021,11 +3059,57 @@ produced it (trafilatura 2.3.1, beautifulsoup4 4.15.0, lxml 6.1.3).
   - **Checkout without the extension**: 1,666 cases, 1,636 passed and 30
     skipped (22 of them native parity), 0 failed. The corpus golden test
     passes on the Python path.
+- 2026-11-26 adds 8 native parity cases (one URL bracket case, seven malformed
+  recovery cases) and 2 packaging cases (interpreter gate, recorder oracle).
+  The focused native suites are 37 cases and pass under 3.12.16. The standard
+  3.12.2 dev bridge ignores the extension by the gate; its full suite keeps
+  the repository's pre-existing `test_ssrf_allowlist` (8) and
+  `test_travel_flyai` signature (1) failures, which reproduce on the untouched
+  shared checkout, plus one DNS-dependent blocklist case that fails when
+  `www.dropbox.com` resolves to a blocked IPv6 address in this worktree.
 - `cargo test` has 28 unit tests. `cargo clippy --all-targets
   [--all-features] -- -D warnings`, `cargo fmt --check`,
   `gen_py_tables.py --check`, `scripts/check_static_gates.py` and
   `tests/meta/test_hardware_never_limits_work.py` pass. The new kernels start
   no threads and size nothing by CPU count.
+
+### In-process execution and the interpreter contract
+
+On 2026-11-26 the extension was built from `packages/tofu-search/rust` with
+the local `cargo` and loaded by a fresh process that imports
+`lib.search.search_bridge` under the serving interpreter, CPython 3.12.16.
+`tofu_search._native` resolved to the built `_native.abi3.so`, and
+`lexical.tokenize`, `passages.select_relevant_passages`,
+`dedup._group_indices` and `rerank._bm25_scores` were the extension's
+functions (identity checks, not just import success). The pure wheel remains
+the default install; `_native_kernels.py` is the only selector, and it admits
+the extension only on CPython 3.12.13-3.12.x.
+
+`rust/scripts/build_wheel.py` with maturin 1.16.0 under 3.12.16 produced
+`tofu_search-0.12.28-cp310-abi3-manylinux_2_34_x86_64.whl` (905,934 bytes).
+Unzipped outside the checkout, `tofu_search` imported from that wheel selected
+`_native.abi3.so` and returned native tokenization. The live serving
+environment's installed copy
+(`.tofu-envs/uv.YJliUc/lib/python3.12/site-packages/tofu_search`) still has no
+`_native`; activating it is an install of this wheel into that environment and
+a restart, not a source change. The live server was not restarted and still
+maps no Rust library; the fresh-process proof above used the worktree package.
+
+The interpreter range is a correctness boundary, not a tuning choice. The
+port reproduces CPython 3.12.13+'s patched `html.parser`/`urllib.parse`.
+3.12.0-3.12.12 parse malformed documents differently: the captured 163.com page
+whose unterminated IE conditional comment closes the document yields 12,155
+characters on 3.12.2 and no text on 3.12.13/3.12.16. A 3.12.2 bridge therefore
+must not run the native parity suites, and `_native_kernels` falls back to
+Python there even if the abi3 wheel is installed. The serving interpreter is
+3.12.16; the golden interpreter 3.12.13 produces the same 128 corpus cases.
+
+The corpus recorder (`rust/scripts/record_html_corpus_golden.py`) now binds
+`PYTHON_KERNELS['_assemble_document']` before recording. Previously it used
+the selected implementation, so a native defect could be frozen into the
+golden that is supposed to catch it. Re-recording under 3.12.16 reproduces the
+committed golden in all 128 cases; under 3.12.2 it correctly records the
+12,155-character 163.com output instead.
 
 ### Benchmark of the second step
 
@@ -3063,6 +3147,46 @@ Limits of these numbers:
 - Peak RSS was 213 MiB (Python), 217 MiB (previous) and 221 MiB (native). The
   arena tree adds a few MiB during a page.
 - Network time, which dominates a real search, is not included.
+
+### Benchmark 2026-11-26 (in-process, serving interpreter)
+
+The rerun used the serving interpreter (CPython 3.12.16), the built
+`_native.abi3.so`, 15 samples (5 for the extraction workloads) and
+`nice -n 19`; host load moved from 22.4 to 5.8 during the run. The three arms
+produced the same serialized output digest
+(`b94ea3d883d55adc…`: ranked URLs, extraction digest, search labels and
+citations), so `identical_outputs` is true. Raw results are in
+`/tmp/tofu_search_native_bench_31216.json` in the task workspace; the command
+is:
+
+```sh
+PYTHONPATH=<site-packages>:packages/tofu-search:. python3.12 \
+  packages/tofu-search/rust/scripts/bench_native.py --repeat 15 --json OUT
+```
+
+| Workload | Python p50 / p95 / CPU p50 ms | Native p50 / p95 / CPU p50 ms | p50 speedup |
+|---|---:|---:|---:|
+| `canonical_url_key`, corpus links | 51.3 / 54.0 / 51.3 | 15.5 / 18.3 / 15.5 | 3.3× |
+| `classify_authority`, corpus links | 201 / 246 / 201 | 26.6 / 26.7 / 26.6 | 7.6× |
+| `parse_bibtex`, 200 entries | 11.4 / 11.8 / 11.4 | 1.67 / 1.78 / 1.67 | 6.8× |
+| `parse_references`, 200 | 5.14 / 5.38 / 5.13 | 1.27 / 1.38 / 1.27 | 4.0× |
+| `extract_citations_from_text`, 20 docs | 67.6 / 67.8 / 67.6 | 4.39 / 5.15 / 4.38 | 15.4× |
+| HTML assembly, 64 pages | 3,757 / 3,859 / 3,757 | 230 / 231 / 230 | 16.3× |
+| `extract_html_text`, 64 pages | 7,538 / 7,688 / 7,537 | 4,026 / 4,040 / 4,025 | 1.87× |
+| post-fetch with extraction, 6 searches | 12,771 / 12,808 / 12,770 | 6,495 / 6,499 / 6,495 | 1.97× |
+| 8 threads × 8 pages, wall | 10,009 / 10,434 / 10,391 | 4,938 / 5,367 / 5,207 | 2.03× |
+| `tokenize`, 20 bodies | 174 / 221 / 174 | 46.8 / 68.9 / 46.8 | 3.7× |
+| `select_relevant_passages`, 20 × 8k | 276 / 277 / 276 | 50.5 / 52.0 / 50.5 | 5.5× |
+| `group_by_content`, 20 rows | 0.98 / 1.03 / 0.98 | 0.43 / 1.07 / 0.43 | 2.3× |
+| `dedup_by_full_content`, 20 bodies | 130 / 134 / 130 | 25.6 / 26.4 / 25.6 | 5.1× |
+| `rerank_by_bm25`, 20 bodies | 293 / 296 / 293 | 58.4 / 64.6 / 58.4 | 5.0× |
+| post-fetch stage, 6 queries | 3,019 / 3,024 / 3,019 | 716 / 721 / 716 | 4.2× |
+| 8 concurrent `rerank_by_bm25`, wall | 5,280 / 5,319 / 5,416 | 131 / 166 / 706 | 40× wall |
+
+Peak RSS was 204 MiB (Python), 211 MiB (previous) and 219 MiB (native). The
+concurrent row shows the GIL release; its native CPU total is higher because
+eight threads run at once. Whole-page extraction remains dominated by
+trafilatura, which stays Python and serialized by `_TRAFILATURA_LOCK`.
 
 ### Remaining for this leaf
 

@@ -32,12 +32,57 @@ export type OAuthPlanQuotaWindow = {
   status?: string;
 };
 
+export type OAuthPlanAccountQuota = {
+  source: "provider_api";
+  status: "ok" | "unavailable";
+  reason?: string;
+  captured_at?: number;
+  windows?: Array<OAuthPlanQuotaWindow>;
+};
+
+export type OAuthSubscriptionPriceTier = {
+  name: string;
+  amount: number;
+  currency: "USD" | "CNY";
+  period: "month";
+  unit: "plan" | "member";
+  amountUsd?: number;
+  sourceUrl: string;
+  checkedAt: string;
+  note?: string;
+};
+
+export type OAuthSubscriptionPricing = {
+  status: "known" | "ambiguous" | "unknown";
+  tiers: Array<OAuthSubscriptionPriceTier>;
+  selected?: OAuthSubscriptionPriceTier;
+  selectedTier?: string;
+  selectionSource?: "owner" | "provider" | "published";
+  selectionBasis?: string;
+  detectionNote?: string;
+  missing?: "not_published" | "tier_unknown" | "tier_cleared" | "tier_selection_invalid" | "exchange_rate_unavailable" | "account_not_connected";
+  accountCount: number;
+  monthlyPriceUsd?: number;
+};
+
+export type OAuthSubscriptionPricingProjection = {
+  exchangeRate: {
+  usdToCny: number | null;
+  source: string;
+  updatedAt: number;
+};
+  providers: Record<string, OAuthSubscriptionPricing>;
+  revision: number;
+};
+
 export type OAuthPlanQuota = {
   source: "provider_api";
   status: "ok" | "unavailable";
   reason?: string;
   captured_at?: number;
   windows?: Array<OAuthPlanQuotaWindow>;
+  accounts?: Record<string, OAuthPlanAccountQuota>;
+  default_account_id?: string;
 };
 
 export type OAuthUsageSummary = {
@@ -49,9 +94,16 @@ export type OAuthUsageSummary = {
   fromMs: number;
   toMs: number;
 } | null;
-  planQuotas?: Record<string, OAuthPlanQuota>;
+  subscriptionPricing?: OAuthSubscriptionPricingProjection;
   conversationsScanned?: number;
   truncated?: boolean;
+};
+
+export type OAuthPlanQuotas = {
+  status: "ok" | "unavailable";
+  reason?: string;
+  readAt?: number;
+  planQuotas: Record<string, OAuthPlanQuota>;
 };
 
 export function createOAuthUsageClient(ports: {
@@ -59,5 +111,6 @@ export function createOAuthUsageClient(ports: {
 }) {
   return {
     usage: () => ports.get<OAuthUsageSummary>("/api/v4/oauth/usage"),
+    quotas: () => ports.get<OAuthPlanQuotas>("/api/v4/oauth/usage/quotas"),
   };
 }

@@ -65,7 +65,7 @@ _TASK_STARTUP_STAGES = frozenset({
     'preparation_account', 'preparation_abort_fence', 'preparation_native',
     'claim_wake', 'claim_horizon', 'claim_next', 'claim_proof', 'claim_accepted',
     'dispatch', 'dispatch_binding', 'dispatch_entry', 'request_policy',
-    'worker_entry', 'cleanup', 'workspace_binding', 'input_translation',
+    'worker_entry', 'cleanup', 'workspace_binding',
     'worker_entry_authority', 'worker_entry_start', 'worker_entry_running',
     'worker_entry_signal',
     'startup_config', 'startup_resume', 'startup_project', 'startup_tools',
@@ -579,18 +579,30 @@ def record_storage_rpc(
     operation: Any,
     seconds: float,
     outcome: str = 'success',
+    *,
+    code: str = '',
 ) -> None:
     """Record one client-side storage RPC (retries included in the total).
 
     This is the persistence leg of the route → storage-RPC → LLM-dispatch
     latency triad; ``operation`` is bounded by the registered operation
     catalog, so label cardinality stays closed.
+
+    Every ``error`` series carries the classified storage ``code``. A
+    rebaseable concurrency verdict is logged by the writer at DEBUG (its owner
+    re-reads and replays it), so when the authority runs at INFO a metric with
+    only ``outcome=error`` cannot say WHY the RPC failed. Keeping the code as
+    a bounded label preserves attribution without one log line per retry.
+    ``StorageError`` folds unknown wire codes into ``database_internal``, so
+    this axis stays inside the shared error taxonomy.
     """
     labels = {
         'kind': _bounded(kind, fallback='query', limit=24),
         'operation': _bounded(operation, fallback='unknown', limit=96),
         'outcome': outcome if outcome in _STORAGE_RPC_OUTCOMES else 'error',
     }
+    if labels['outcome'] == 'error':
+        labels['code'] = _bounded(code, fallback='database_internal', limit=64)
     _STORE.observe('tofu_storage_rpc_seconds', seconds, _STORAGE_BUCKETS,
                    **labels)
 

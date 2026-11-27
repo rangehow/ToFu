@@ -24,8 +24,9 @@ The wire-level failure injection cases live in
 ``test_rust_sql_authority_wire.py``.
 
 Binary: ``TOFU_TEST_SQL_AUTHORITY_BIN`` must name an explicitly built candidate.
-Use ``scripts/remote_cargo.py --after-build`` to build and run this oracle on
-the same isolated node. Tests never implicitly compile on the production pod.
+Build locally and supply a candidate explicitly for debugging. The former
+source-bound post-build gate is pending; an explicit candidate alone does not
+establish source or binary provenance. Tests never implicitly compile.
 """
 
 from __future__ import annotations
@@ -64,7 +65,7 @@ def rust_authority_binary() -> Path:
         if not path.is_file() or not os.access(path, os.X_OK):
             pytest.fail(f'TOFU_TEST_SQL_AUTHORITY_BIN={explicit} is not an executable file')
         return path
-    pytest.skip('Set TOFU_TEST_SQL_AUTHORITY_BIN to the explicit candidate; build through remote_cargo.py')
+    pytest.skip('Set TOFU_TEST_SQL_AUTHORITY_BIN to an explicitly built local candidate; source-bound gate pending')
 
 
 def unported_operations() -> set[str]:

@@ -340,9 +340,7 @@ claim's measured intervals. **Alternatives rejected:** anchoring in the generic
 runner from the claim payload (it would learn a domain payload shape and
 publish recovery claims as startup) and start records without identity
 (unjoinable). The physical
-worker records worker entry, its nested workspace binding and `input_translation`
-(settling a deferred send translation that already finished; a running one is
-never awaited, so the stage then spans only that check). Inside `worker_entry`,
+worker records worker entry and its nested workspace binding. Inside `worker_entry`,
 `worker_entry_authority` is the cancellation and project-dispatch authority
 check, `worker_entry_start` the `turn.attempt.start` of an Attempt nothing
 entered yet (a claimed attempt reuses its handler's entry, so it has none),
@@ -457,9 +455,8 @@ Decision: extend this one family to both windows instead of adding a second
 startup log. The Turn Trace names the same windows from the startup prompts as
 `startup` stage spans (`docs/contracts/TURN_TRACE_CONTRACT.md`, 编排窗口与锚点身份),
 so a settled task explains them without these log lines. Specs:
-`tests/tasks_pkg/test_startup_timing_anchors.py`,
-`test_spawn_serving_loop.py` and
-`tests/conversation/test_deferred_input_translation.py`.
+`tests/tasks_pkg/test_startup_timing_anchors.py` and
+`test_spawn_serving_loop.py`.
 
 ## Per-task Turn timing summary
 
@@ -648,7 +645,7 @@ and `kind`:
 | `turn_trace_summary` | `turn_trace.finalize_trace_projection`, once per lead task (same fold as `[TurnTraceSummary]`) | `task`, `conv`, `turn`, `status`, `coverage`, `coverageReason`, `rounds`, `summary` (the document summary without `overBudget`) |
 | `turn_trace_rounds` | same settlement | `task`, `conv`, `turn`, `columns`, `rows`: one row per round from the complete fold, before the span cap (`docs/contracts/TURN_TRACE_CONTRACT.md`) |
 | `round_prep_timing` | `round_prep_timing.finish_round_prep`, every lead `[RoundPrepTiming]` record | the record itself |
-| `owner_delegation_action` | `lifecycle_approval`, each delegated action the owner's "Act for me" grant covers (every scope, `lead_authority` included): its acceptance, a refusal recorded under a grant, and each settlement | `actionId`, `scope`, `action` (the settled lead tool, else the target's action/kind), `actor` (the acting lead conversation), `actorTurn`, `trigger` (kind, Turn ids such as `triggerTurnId` of the waking input, `source`: how that input arrived; never the owner's quoted words), `target`, `grantRevision`, `outcome` (accepted/refused/restarting/completed/failed), `code`, `detail` |
+| `owner_delegation_action` | `lifecycle_approval`, each delegated action the owner's standing delegation covers (every scope, `lead_authority` included): its acceptance, a refusal recorded under the delegation, and each settlement | `actionId`, `scope`, `action` (the settled lead tool, else the target's action/kind), `actor` (the acting lead conversation), `actorTurn`, `trigger` (kind, Turn ids such as `triggerTurnId` of the waking input, `source`: how that input arrived; never the owner's quoted words), `target`, `grantRevision`, `outcome` (accepted/refused/restarting/completed/failed), `code`, `detail` |
 | `restart_outcome` | `server_manager.LifecycleManager._settle_restart` (`outcome` refused/retrying/deferred/spawned/paused with the `lastRestart` fields), its first readiness (`outcome=ready`, `bootSeconds`, `secondsSinceRequest`), and `serverctl restart` (`cli_succeeded`/`cli_failed`, `stage`, `message`) | as listed |
 | `model_switch` | `tasks_pkg.llm_fallback._switch`, each model switch of a project Worker: a `content_filter`/availability fallback and the next request's return to the primary (docs/contracts/TURN_SETTLEMENT.md) | `task`, `conv`, `turn`, `direction` (`fallback`/`primary`), `from`, `to`, `round`, `reason` |
 
@@ -1882,8 +1879,8 @@ introduced. These are diagnostic facts, never task/Turn settlement authority.
 
 | Phase / field | Actual observation |
 |---|---|
-| `turn_command_total` | command application; an accepted turn's input translation is not part of it |
-| `input_translation`, `language_detection` | send translation gate/work: the attempt-start job of an accepted turn (`send` operation; no request waits for it, and the worker logs `[Task …] input translation still running at worker entry` and `[Task …] model requests from round N on carry the translated input`) or a synchronous steer |
+| `turn_command_total` | command application; it persists authored input and never waits on translation |
+| `input_translation`, `language_detection` | send translation gate/work at worker entry (or at the running Turn's steer injection boundary), in the `send` operation scope |
 | `lane_queue`, `lane_worker` | submission → worker entry, and worker entry → return |
 | `route_resolution`, `route_selection`, `dispatcher_wait` | dispatcher preparation, slot selection, and actual backpressure sleep; every pick on any thread (agent rounds included) also records `tofu_llm_route_selection_seconds{scope=pinned\|shared,outcome=selected\|none}`, dispatcher-lock wait included; chat dispatch reports its summed pick time as described below |
 | `cache_lookup`, `identity_check`, `machine_translation`, `cache_store` | explicit fast paths and cache writes |

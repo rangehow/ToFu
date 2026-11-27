@@ -47,6 +47,7 @@ _TOOL_EXEC_LABELS = {
     'insert_content':'Inserting content',
     'insert_contents':'Inserting content',
     'code_exec':    'Running code',
+    'execute': 'Executing tools',
     'execute_program': 'Processing tool data',
     'bash_exec':    'Running command',
     'create_memory': 'Saving memory',
@@ -156,12 +157,12 @@ def artifact_reader_callable(task: dict[str, Any]) -> bool:
     runners) is judged by its executable catalog alone.
     """
     from lib.tasks_pkg.handlers.tool_gateway import model_visible_tool_names
-    from lib.tools.gateway import EXECUTE_PROGRAM_NAME, EXECUTE_TOOLS_NAME
+    from lib.tools.gateway import EXECUTION_GATEWAY_NAMES
     if ARTIFACT_READER not in _known_tool_names(task):
         return False
     sent = model_visible_tool_names(task)
     return (not sent or ARTIFACT_READER in sent
-            or bool(sent & {EXECUTE_TOOLS_NAME, EXECUTE_PROGRAM_NAME}))
+            or bool(sent & EXECUTION_GATEWAY_NAMES))
 
 
 def emit_tool_exec_phase(

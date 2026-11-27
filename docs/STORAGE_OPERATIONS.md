@@ -550,6 +550,40 @@ engine size in RSS per supervisor; content-addressed release directories would
 change the `TOFUDB_BIN` deployment contract; refusing staged preparation while
 an engine runs would block the supported update flow.
 
+On Windows, a fresh ACL-protected directory under the current user's
+Windows-resolved Local AppData holds each admitted copy. Admission requires
+CPython 3.12.4+ and a volume with persistent ACLs, never reuses the old temp
+path, and removes its own staging directory on rejection or joined shutdown.
+A copy removed or replaced on Windows is refused rather than reconstructed
+in an untrusted directory. The Windows launch wrapper keeps the project lease
+while the engine runs: CRT exec does not preserve the PID or transfer its
+byte-range lock. A kill-on-close Job Object contains the engine if the wrapper
+is terminated; a normal shutdown joins the engine before releasing the lease.
+The daemon keeps its listener nonblocking but puts accepted Winsock streams
+back in blocking mode with read/write deadlines before handling the first
+handshake byte. Otherwise Winsock can reject a connection before the client
+has sent anything.
+The sidecar's owner check probes the Web owner's instance-lock region instead
+of reading its stamp: a Windows byte-range lock is mandatory, so the stamp is
+unreadable while the server holds it, and a region that cannot be taken names
+a live owner. Only the spawning parent, still alive, may continue; the
+sidecar's own project lease still fences two engines on one authority.
+Frozen Windows build smoke requires an authenticated ready reply from a
+scratch native authority, not just successful Python imports.
+
+**Serving engine identity.** `status()` (the `/api/ready` `storage` payload)
+reports, for a live native authority, an `engine` object built once where the
+artifact is admitted: `executable_sha256` (the admitted bytes every launch
+runs), `transport` (`daemon` or `embedded`) and the string fields of the
+deployment's `build.json` (`source_sha256`, `source_head`, `binary_sha256`,
+`library_sha256`, `storage_contract_sha256`, `certification`). The record is
+optional provenance — a source checkout has none and publishes only the
+transport — but it makes "which engine build serves" answerable from the
+readiness surface instead of only by `scripts/check_tofudb_engine_drift.py`.
+`status()` still performs no I/O: the record is read at admission (after the
+content pin and source checks) and cached in memory. Verify
+`tests/storage/test_storage_engine_identity.py`.
+
 **Deterministic start refusals.** Problem: an identical refusal was retried
 after 0.1-1.6 s and fed the restart breaker as crash pressure. Decision:
 `StorageStartRefused` (`reason`, `detail`, `remedy`) marks a lost admission
@@ -2774,7 +2808,10 @@ has no HTTP listener, so the API host's `/metrics` reads its histogram on each
 scrape through the private execution control's `storage_rpc_metrics` owner
 method (`contracts/command_control_v1.json`) and exports it as
 `tofu_execution_storage_rpc_seconds` with the same labels and buckets, beside
-the API's own family; `tofu_execution_metrics_available` is 0 when that
+the API's own family; every error series carries a bounded `code` label (the
+shared storage error taxonomy), so a concurrency verdict the writer logs only
+at DEBUG is still attributable at scrape time.
+`tofu_execution_metrics_available` is 0 when that
 incarnation did not confirm, so a missing read is never a zero histogram. A
 healthy native deployment should alert on `ready` flipping false, growth in
 listener rejected/failed connections, failed maintenance or packer rounds,

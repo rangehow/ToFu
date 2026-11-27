@@ -39,8 +39,8 @@ RECORD_NAME = 'browser-bridge-relay.json'
 _NAME = 'browser bridge'
 # Registry reads answered at once from the owner's memory; a Turn keeps one
 # connection for them (lib/runtime/loopback_relay.py, "Session verbs").
-SESSION_METHODS = frozenset({'client_protocol', 'connected_clients', 'extension_connected',
-                             'client_owner'})
+SESSION_METHODS = frozenset({'client_protocol', 'connected_clients', 'retained_client',
+                             'extension_connected', 'client_owner'})
 
 __all__ = ['FORMAT', 'RECORD_NAME', 'RelayClient', 'RelayServer', 'RelayUnavailable',
            'configure_bridge_owner', 'is_cancelled', 'record_path', 'selected_relay',
@@ -60,6 +60,9 @@ def _method_table():
         owner = params.get('owner_user_id')
         return _registry.get_connected_clients(
             owner_user_id=None if owner is None else str(owner))
+
+    def retained_client(params, cancel):
+        return _registry.has_retained_client(owner_user_id=params['owner_user_id'])
 
     def extension_connected(params, cancel):
         return _registry.is_extension_connected(
@@ -90,6 +93,7 @@ def _method_table():
     return {
         'client_protocol': client_protocol,
         'connected_clients': connected_clients,
+        'retained_client': retained_client,
         'extension_connected': extension_connected,
         'client_owner': client_owner,
         'credit_hub_quota': credit_hub_quota,

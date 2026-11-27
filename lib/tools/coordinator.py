@@ -64,7 +64,7 @@ COORDINATOR_TOOLS = [
           'Any lead (the Global Router, or a Project Coordinator under the owner\'s full grant): when your current '
           'request has no owner message of its own (a standing instruction, a nonhuman notice, a wake), or the '
           'session belongs to another project you were asked to help, pass owner_delegation for continue, '
-          'checkpoint_resume, stop, hold or resume to use the grant ("Act for me"). The delegation never '
+          'checkpoint_resume, stop, hold or resume under the owner\'s standing delegation to every lead. The delegation never '
           'allows regenerate. Delegated control is '
           'recorded in the '
           'owner\'s audit log, and a session of another project tells that project\'s lead (target_lead_notified). '
@@ -132,8 +132,12 @@ COORDINATOR_TOOLS = [
 from lib.conversations.coordinator_reports import CONTRACT as _REPORT_CONTRACT
 _report = _REPORT_CONTRACT['$defs']['reportRequest']
 COORDINATOR_TOOLS.append(_tool('report_to_user',
-    'Proactively send a concise message to the human in this Coordinator conversation. '
-    'Persists an assistant message and an unread sidebar reminder, including while the user is elsewhere. '
+    'Proactively post a report for the human in this Coordinator conversation (Tofu). '
+    'It persists an assistant message and an unread sidebar reminder here and never sends to the owner\'s '
+    'messaging platforms (微信, QQ, 企业微信, 大象) by itself. '
+    'A project report is also relayed once to the owner\'s Global Router as a notice, and that Router alone '
+    'decides whether and where to tell the owner, so put the owner-facing outcome, evidence and next action '
+    'in title/message. '
     'Use kind=delivery for verified delivery and kind=progress for a meaningful milestone; do not report routine '
     'status changes (keep the task board current with update_task_progress instead). Never ask in a report: ask '
     'the human with ask_human (blocking=false keeps you working, blocking=true only when nothing can continue). '
@@ -165,16 +169,23 @@ COORDINATOR_TOOLS.append(_tool('report_to_user',
 # The tool and browser views share the board's exact text and task definitions.
 _progress = inline_schema_definition(_REPORT_CONTRACT, 'progressToolCall')['properties']
 _progress_source = _REPORT_CONTRACT['$defs']['progressToolCall']['properties']
-for _field in ('summary', 'tasks'):
+# The shared contract still accepts legacy/internal fields, but the provider
+# must not ask the model to maintain those implementation details.
+_progress = {key: value for key, value in _progress.items()
+             if not _progress_source[key].get('x-model-hidden')}
+for _field in ('summary', 'tasks', 'remove_titles', 'read'):
     _progress[_field]['description'] = _progress_source[_field]['description']
 COORDINATOR_TOOLS.append(_tool('update_task_progress',
     'Keep the human\'s task board current: one entry per task they care about, in their words, '
     'not sessions, Workers, internal steps or questions (use ask_human). Choose exactly one: '
     'changes for routine updates, tasks with summary for a complete replacement, '
     'or read to inspect the current board. Use changes and the exact title to avoid losing unrelated tasks. '
+    'Before replacing an existing board, read={} in an earlier model response and name each intentionally '
+    'omitted title in remove_titles; do not batch the read and replacement together. '
     'Title, progress, reason and summary are single-line text. A new or changed pending task must carry a typed '
     'blocker naming exactly one of: active_dispatch (assignmentId of a Worker this Coordinator dispatched that is '
-    'running now), blocked_by_dependency (assignmentId and the revision that must settle), needs_external_resource '
+    'running now), blocked_by_dependency (assignmentId and the grant revision of that still-running assignment '
+    'that must settle), needs_external_resource '
     '(the exact resource, the check that proves it is present, and either ownerAction — the one concrete thing the '
     'owner does elsewhere to obtain it — or unavailable with the limit that stays unverified), needs_owner_decision '
     '(the ask_human questionId and its question in plain language), or next_action (the concrete action a Worker can '
@@ -189,6 +200,10 @@ COORDINATOR_TOOLS.append(_tool('update_task_progress',
     'still open; finish it or report then, re-date with a reason, or cancel and say why. '
     'An open promise cannot be omitted or lose its due. Do not date ordinary tasks.',
     _progress, []))
+# Legacy calls can contain a hidden property. The durable board validator still
+# rejects all unknown arguments before a write; allow them through the generic
+# request validator so it can accept and remove the old field at that boundary.
+COORDINATOR_TOOLS[-1]['function']['parameters']['additionalProperties'] = True
 
 for _name, _definition, _description in (
     ('get_project_workers', 'getProjectWorkers',
@@ -243,8 +258,11 @@ for _name, _definition, _description in (
      'For verified prerequisites, provide dependencies with exact assignment/grant/result revisions and file checkpoint SHA. '
      'Pending review/publication defers execution through the existing dependency gate. '
      'For repairs, review the prior result with decision=rework and pass its exact rework_of pin; the graph links the new assignment. '
-     'Optionally name board_task_keys from update_task_progress(read={}).taskKeys for explicit many-to-many '
-     'board coverage; it is descriptive only, never authority. Omitted coverage is unknown (rework inherits). '
+     'A new delegation registers its outcome on your task board: with no board_task_keys, exactly one open row '
+     'with this title is reused, otherwise one in-progress row with this title is added, and its key becomes the '
+     'stored board coverage. Name board_task_keys from update_task_progress(read={}).taskKeys to cover different '
+     'outcomes explicitly ([] names none; many-to-many is allowed). Coverage is descriptive only, never authority; '
+     'without a board it is unknown (rework inherits). '
      'No per-worker user action is required. The Worker lives in this Coordinator’s collapsible sidebar conversation group and remains directly openable. Supply a concrete brief with context, '
      'dependencies and ownership, and list each concrete, checkable requirement of the result in acceptance: '
      'the Worker reports evidence per numbered check and your review judges each one. '
@@ -305,7 +323,7 @@ ROUTER_TOOL_SCHEMAS = []
 # Every lead restarts under the owner's full delegation (docs/ROUTER.md R9, owner
 # decision 2026-11-18); the gate refuses without the grant.
 COORDINATOR_TOOLS.append(_tool('restart_server', (
-    'Restart the Tofu server under the delegation the owner granted in Tofu ("Act for me"), which reaches '
+    'Restart the Tofu server under the owner\'s standing delegation to every lead, which reaches '
     'every lead. Give the reason and the one owner trigger that asks for it (each trigger field says when it '
     'applies); with no owner message, under_delegation fits a restart you judge necessary, such as merged '
     'fixes that are live only after a restart. '
@@ -313,8 +331,9 @@ COORDINATOR_TOOLS.append(_tool('restart_server', (
     'server stops only if that succeeds. It waits for a protected step (a git_land landing or an export) and '
     'refuses while other conversations run unless the restart should interrupt them '
     '(interrupt_running_conversations=true; they resume from their checkpoint by themselves afterwards). '
-    'Without the grant it refuses and nothing is pending: tell the owner to turn on "Act for me" in the main '
-    'coordinator\'s header or to restart in Settings. One restart runs at a time across every lead: while '
+    'Without it (the owner explicitly revoked the standing delegation) it refuses and nothing is pending: '
+    'tell the owner their delegation is revoked; only the owner can restore it. One restart runs at a time '
+    'across every lead: while '
     'another lead\'s restart holds it you are refused with that lead\'s identity (restart_in_progress), and '
     'every other lead receives a project-message report when a restart starts and when it ends. It is refused '
     'inside a restart blackout window the owner declared (restart_blackout), and before anything runs unless '
@@ -345,7 +364,13 @@ for _name, _definition, _description in (
      'Forward work to the Project Router (the bound Project Coordinator) of one project. Without instruction_id, '
      'source_turn_id names the owner\'s own message in your current request, or source_steer_id names an owner '
      'message sent while you were replying (by the steer_id in its label); that exact text is forwarded as '
-     'their request. With instruction_id, the active standing instruction\'s frozen owner text is forwarded and the '
+     'their request. If one owner message contains work for several projects, pass owner_excerpt as the exact '
+     'contiguous part that belongs to this project: that part alone is delivered, so unrelated items never '
+     'become its task; parts that belong to no project stay with you. '
+     'When that message answers a question (yours or one a Project Router notice relayed), pass '
+     'answers_question_id=<hg_ id>: the target then sees which question it answers and a one-line restatement, '
+     'so the answer can never read as a new instruction. With instruction_id, the active standing instruction\'s '
+     'frozen owner text is forwarded and the '
      'triggering event (note, event_id) travels as nonhuman evidence. A project without a Project Router gets one. '
      'A busy Project Router receives it at its next step; an idle one starts. The note and trigger travel inside '
      'the same request as labelled nonhuman context; the owner\'s exact words stay the authority. Retrying the '
@@ -397,7 +422,7 @@ for _name, _definition, _description in (
      'needs_owner_action), and connector_owned; a kicked 大象 account reconnects only on the owner\'s own '
      'message. Human-only actions (secrets, login approval, QR pairing) return '
      'needs_owner_action with the Settings remedy; destructive or external actions are refused, never inferred. '
-     'Every change is in the owner\'s audit log; revoking "Act for me" stops it.'),
+     'Every change is in the owner\'s audit log; an explicit owner revocation of the standing delegation stops it.'),
     ('broadcast_project_message', 'broadcastProjectMessage',
      'Send one fix, workaround or instruction to every Project Router and every running Worker at once '
      '(targets ["all"]) or to the projects you name, instead of relaying it lead by lead. Each recipient '
@@ -410,7 +435,7 @@ for _name, _definition, _description in (
      'the project defaults (update_defaults) and configure the Project Router (configure_router). Every create '
      'or register binds exactly one Project Router through the same backend operation the UI uses, so a project '
      'never needs a second one. Writes act under the owner\'s delegation: give reason and one owner trigger, '
-     'they require the owner\'s "Act for me" grant, and each '
+     'they act under the owner\'s standing delegation, and each '
      'one is recorded in the owner\'s audit log. list and get need no grant. create writes only the new folder; '
      'register changes nothing in the existing one. update_defaults writes the project settings dialog\'s fields '
      '(name, color, projectPaths, readOnlyPaths, collapsed, order) and ensures the primary root\'s Router. '

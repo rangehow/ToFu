@@ -121,7 +121,7 @@ def test_executor_issues_one_search_for_bare_string():
 
 
 def test_executor_runs_real_batch():
-    """A genuine multi-query batch still fans out to N searches (≤5 cap)."""
+    """A genuine multi-query batch still fans out once per query."""
     calls = []
 
     def fake_web_search_one(q, user_question, f, vertical='auto'):

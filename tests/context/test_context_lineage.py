@@ -81,6 +81,26 @@ def test_gateway_rewrite_preserves_exact_event_range_and_names_its_stage():
     assert row['output']['start'] == len('request\n\n')
 
 
+def test_gateway_rewrite_through_build_body_updates_lineage(monkeypatch):
+    """The forced gateway path still maps the exact rewritten event range.
+
+    The shipped test above depends on an internal gateway profile being
+    installed; this one forces the same production gate so the lineage
+    contract stays executable everywhere. Span-carrying messages must bypass
+    the round-reuse memo and replay the replacement.
+    """
+    import lib.llm.body._build as builder
+    monkeypatch.setattr(builder, 'gateway_blocked_term_sanitize',
+                        lambda provider_id: True)
+    messages = [{'role': 'user', 'content': 'request'}]
+    append_injection(messages, 'tool_progress', 'FLG 中文 event')
+    body = prepare(messages, 'forced_gateway')
+    row, = body['_context_lineage']['sources']
+    assert row['status'] == 'located'
+    assert text_at(body, row['output']) == 'F\u200bLG 中文 event'
+    assert row['changedAt'] == 'gateway_sanitize'
+
+
 def test_blank_block_normalization_preserves_owned_section_positions():
     from lib.tasks_pkg.context_composer import ComposeRequest, context_block, render_context
     messages = [{'role': 'user', 'content': 'request'}]

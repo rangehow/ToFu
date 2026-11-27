@@ -54,5 +54,5 @@ def test_reference_response_count_must_match_the_corpus(tmp_path, monkeypatch, e
 
 
 def test_automatic_local_cargo_builds_are_not_an_implicit_parity_side_effect():
-    with pytest.raises(SystemExit, match='remote_cargo'):
+    with pytest.raises(SystemExit, match='post-build gate is pending'):
         rust_core_command()

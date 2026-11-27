@@ -458,6 +458,8 @@ Function .onInit
     Call DoInstall
     Quit
   ${EndIf}
+  ; No plugin is guaranteed to have run yet; otherwise $PLUGINSDIR is empty.
+  InitPluginsDir
   SetOutPath $PLUGINSDIR
   File "@ART_DIR@/welcome.bmp"
   File "@ART_DIR@/directory.bmp"
@@ -644,6 +646,8 @@ Function un.onInit
     Call un.DoUninstall
     Quit
   ${EndIf}
+  ; No plugin is guaranteed to have run yet; otherwise $PLUGINSDIR is empty.
+  InitPluginsDir
   SetOutPath $PLUGINSDIR
   File "@ART_DIR@/welcome.bmp"
   File "@ART_DIR@/directory.bmp"

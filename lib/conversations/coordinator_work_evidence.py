@@ -55,7 +55,9 @@ def _phase(view):
     return 'unknown'
 
 
-def read_evidence(owner, project, scope, head, *, client, bindings, principal):
+def read_evidence(owner, project, scope, head, *, client, bindings, principal, witness=None,
+                  additional_witness=None):
+    from lib.conversations.coordinator_progress import board_task_keys
     from lib.project_dispatch.repository import ProjectDispatchRepository
     from lib.project_dispatch.segmented import SegmentedDispatch
     from lib.project_dispatch.service import ProjectDispatchService
@@ -63,14 +65,16 @@ def read_evidence(owner, project, scope, head, *, client, bindings, principal):
     result = unknown_evidence()
     repository = ProjectDispatchRepository(owner, project, client=client, binding_repository=bindings)
     try:
-        request, assignments = SegmentedDispatch(repository).latest_request_page()
+        documents = {}
+        request, assignments = SegmentedDispatch(repository).latest_request_page(
+            evidence_documents=documents if witness is not None else None)
         if (request is None or request['coordinatorId'] != scope['coordinatorId']
                 or request['bindingRevision'] != scope['bindingRevision']
                 or request['tenant'] != principal.tenant_id):
             return result
         result['requestId'] = request['id']
         result['sourceTurnId'] = request['authorizationSource']['turnId']
-        keys = set(head.get('taskKeys', ()))
+        keys = set(board_task_keys(head))
         rows = [row for row in assignments
                 if row['grant']['owner'] == owner and row['grant']['tenant'] == principal.tenant_id
                 and row['request']['projectPath'] == project
@@ -91,13 +95,18 @@ def read_evidence(owner, project, scope, head, *, client, bindings, principal):
             result['rows'].append({'assignmentId': row['id'], 'conversationId': row['request']['recipientId'],
                                    'taskKeys': task_keys, 'phase': phase})
         from .coordinator_parallel_evidence import read_additional
-        additional = read_additional(repository, scope, head, request['id'], principal)
+        additional = read_additional(repository, scope, head, request['id'], principal, witness=additional_witness)
         if additional:
             result['additionalRequests'] = additional
         latest = SegmentedDispatch(repository).head()
         if (latest is None or latest['value']['state']['phase'] != 'ready'
                 or latest['value']['state'].get('latestBudgetId') != request['id']):
             return unknown_evidence()
+        if witness is not None:
+            selected = {('head', 'root'), ('requestBudgets', request['id'])}
+            selected.update(('assignments', row['assignmentId']) for row in result['rows'])
+            witness.observe(repository, {identity: documents[identity] for identity in selected})
+            witness.observe(repository, {('head', 'root'): latest})
         return result
     except Exception:
         logger.debug('Task-board request evidence unavailable', exc_info=True)

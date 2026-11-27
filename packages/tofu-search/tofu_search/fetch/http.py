@@ -8,6 +8,7 @@ Contains the low-level HTTP request logic, Playwright fallback, authenticated
 
 import threading
 import time
+from dataclasses import dataclass
 from urllib.parse import urlparse
 
 import requests as _requests_mod
@@ -21,7 +22,7 @@ from tofu_search.fetch.request_budget import (
 )
 from tofu_search.fetch.utils import (
     _HAS_LEGACY_SSL,
-    _fetch_cache,
+    _fetch_cache,  # legacy patch seam; identity results are never written here
     _is_bot_extracted_text,
     _session,
     _session_legacy_ssl,
@@ -31,6 +32,49 @@ from tofu_search.log import get_logger
 from tofu_search.providers import get_browser_provider
 
 logger = get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class BrowserFetchResult:
+    """One browser fallback attempt, separate from its HTTP status.
+
+    ``kind='ok'`` means a validated 2xx result. ``unknown`` carries usable
+    host-extracted content whose document status was not reported (old
+    extension or a legacy provider), so callers must not present it as a
+    verified HTTP success. ``http_error`` carries the real status and, when
+    authorized, response content as failure evidence only.
+    """
+
+    kind: str = 'unavailable'
+    text: str | None = None
+    http_status: int | None = None
+    retry_after: str | None = None
+    url: str = ''
+    reason: str = ''
+
+
+def normalize_browser_result(value) -> BrowserFetchResult:
+    """Normalize a structured provider outcome or the historical text seam."""
+    if isinstance(value, BrowserFetchResult):
+        return value
+    if value is None:
+        return BrowserFetchResult()
+    if isinstance(value, str):
+        return BrowserFetchResult('unknown', value)
+    kind = str(getattr(value, 'kind', 'unknown') or 'unknown')
+    text = getattr(value, 'content', None)
+    if text is None:
+        text = getattr(value, 'text', None)
+    status = getattr(value, 'http_status', None)
+    retry_after = getattr(value, 'retry_after', None)
+    return BrowserFetchResult(
+        kind, text if isinstance(text, str) else None,
+        status if type(status) is int else None,
+        retry_after if isinstance(retry_after, str) else None,
+        str(getattr(value, 'url', '') or ''),
+        str(getattr(value, 'reason', '') or ''),
+    )
+
 
 # ── Browser fallback timeout ──
 _BROWSER_TIMEOUT = 15
@@ -61,6 +105,9 @@ __all__ = [
     'try_playwright_fallback',
     'try_authenticated_fetch',
     'try_browser_fetch',
+    'try_browser_fetch_outcome',
+    'BrowserFetchResult',
+    'normalize_browser_result',
 ]
 
 
@@ -179,7 +226,8 @@ def try_authenticated_fetch(url, source, max_chars, timeout):
 
     ``source`` is a row dict (carries ``cookies`` + optional ``proxy``).
     Drives the Playwright pool's authenticated context. Returns text or None;
-    guards against a returned bot/login-wall page and caches success.
+    guards against a returned bot/login-wall page. Identity-bearing results
+    never enter the shared anonymous fetch cache.
     """
     from tofu_search.fetch.playwright_pool import _pw_pool
     cookies = source.get('cookies') or []
@@ -195,7 +243,6 @@ def try_authenticated_fetch(url, source, max_chars, timeout):
             logger.info('[Fetch] authenticated fetch returned bot/login text (%d chars), '
                         'discarding — %s (cookies may be expired)', len(text), url[:80])
             return None
-        if max_chars: _fetch_cache.put(url, text)
         if max_chars and len(text) > max_chars:
             return text[:max_chars] + '\n[…truncated]'
         return text
@@ -213,7 +260,6 @@ def try_playwright_fallback(url, max_chars, timeout):
             logger.debug('[Fetch] Playwright returned bot-protection text (%d chars), discarding — %s',
                          len(pw_text), url[:80])
             return None
-        if max_chars: _fetch_cache.put(url, pw_text)
         if max_chars and len(pw_text) > max_chars:
             return pw_text[:max_chars] + '\n[…truncated]'
         return pw_text
@@ -240,17 +286,42 @@ def _log_browser_fallback_stats():
                     stats['fail'], stats['skipped'])
 
 
-def try_browser_fetch(url, max_chars, reason='unknown'):
+def _browser_result(value, max_chars, url=''):
+    """Apply the existing provider fallback policy to one structured outcome."""
+    result = normalize_browser_result(value)
+    if result.kind in ('ok', 'unknown') and result.text:
+        text = result.text
+        if _is_bot_extracted_text(text):
+            logger.debug('[Fetch] Browser fallback returned bot-protection text (%d chars), '
+                         'discarding — %s', len(text), result.url[:80])
+            return BrowserFetchResult('unavailable', reason='bot_protection')
+        if max_chars and len(text) > max_chars:
+            text = text[:max_chars] + '\n[…truncated]'
+        return BrowserFetchResult(
+            result.kind, text, result.http_status, result.retry_after,
+            result.url, result.reason)
+    if result.kind == 'ok':
+        return BrowserFetchResult('empty', reason='empty')
+    if result.kind == 'file_handoff':
+        # A transfer must reach its exact task callback; a text consumer never
+        # owns that response.
+        return BrowserFetchResult('unavailable', reason='file_handoff')
+    return BrowserFetchResult(
+        result.kind, result.text, result.http_status, result.retry_after,
+        result.url, result.reason)
+
+
+def try_browser_fetch_outcome(url, max_chars, reason='unknown'):
     """Fetch a page via the host browser provider (if one is registered).
 
     Useful for 401/403/429/timeout: the server lacks auth/network access but
-    the user's browser may have a logged-in session. Returns text or None.
-    No-op (returns None) when no browser provider is registered — this is the
-    standalone default.
+    the user's browser may have a logged-in session. Returns a typed result;
+    a legacy provider's plain text is deliberately ``unknown`` because it did
+    not report a document status. No-op when no provider is registered.
     """
     provider = get_browser_provider()
     if provider is None:
-        return None
+        return BrowserFetchResult()
     try:
         # ── Skip known-paywall domains that never succeed via browser ──
         domain = urlparse(url).netloc.lower()
@@ -275,36 +346,38 @@ def try_browser_fetch(url, max_chars, reason='unknown'):
         logger.info('[Fetch] Browser fallback ATTEMPT #%d reason=%s — %s',
                     attempt_num, reason, url[:100])
         bf_t0 = time.time()
-        text = provider.fetch_url(url, max_chars=max_chars, timeout=_BROWSER_TIMEOUT)
+        outcome_method = getattr(provider, 'fetch_url_outcome', None)
+        raw = (outcome_method(
+            url, max_chars=max_chars, timeout=_BROWSER_TIMEOUT)
+            if callable(outcome_method) else None)
+        structured = raw is not None
+        if raw is None:
+            raw = provider.fetch_url(
+                url, max_chars=max_chars, timeout=_BROWSER_TIMEOUT)
         bf_elapsed = time.time() - bf_t0
-        if text:
-            # ── Guard: browser may also return bot-protection pages ──
-            if _is_bot_extracted_text(text):
-                logger.debug('[Fetch] Browser fallback returned bot-protection text (%d chars), '
-                             'discarding — %s', len(text), url[:80])
-                with _browser_fallback_lock:
-                    _browser_fallback_stats['fail'] += 1
-                return None
+        result = _browser_result(raw, max_chars, url)
+        if result.kind in ('ok', 'unknown'):
+            # A legacy text-only provider still counts as a delivered attempt;
+            # its status remains unknown to the fetch pipeline.
+            count_as_success = result.kind == 'ok' or not structured
             with _browser_fallback_lock:
-                _browser_fallback_stats['success'] += 1
-            if max_chars: _fetch_cache.put(url, text)
-            logger.info('[Fetch] Browser fallback OK in %.1fs — %s (%d chars)',
-                        bf_elapsed, url[:80], len(text))
-            if max_chars and len(text) > max_chars:
-                return text[:max_chars] + '\n[…truncated]'
-            return text
+                _browser_fallback_stats[
+                    'success' if count_as_success else 'fail'] += 1
+            logger.info('[Fetch] Browser fallback %s in %.1fs — %s (%d chars)',
+                        result.kind, bf_elapsed, url[:80], len(result.text or ''))
+            return result
         with _browser_fallback_lock:
             _browser_fallback_stats['fail'] += 1
-        logger.info('[Fetch] Browser fallback returned empty in %.1fs — %s',
-                    bf_elapsed, url[:80])
+        logger.info('[Fetch] Browser fallback %s in %.1fs — %s',
+                    result.kind, bf_elapsed, url[:80])
         _log_browser_fallback_stats()
-        return None
+        return result
     except Exception as e:
         with _browser_fallback_lock:
             _browser_fallback_stats['fail'] += 1
         logger.error('[Fetch] Browser fallback error — %s: %s', url[:80], e, exc_info=True)
         _log_browser_fallback_stats()
-        return None
+        return BrowserFetchResult(reason=type(e).__name__)
 
 
 # Backward-compatible aliases (originally _-prefixed private names)
@@ -312,4 +385,17 @@ _HttpError = HttpError
 _do_request = do_request
 _try_playwright_fallback = try_playwright_fallback
 _try_authenticated_fetch = try_authenticated_fetch
+
+
+def try_browser_fetch(url, max_chars, reason='unknown'):
+    """Compatibility text wrapper for callers of the historical seam.
+
+    ``try_browser_fetch_outcome`` preserves the status for the fetch pipeline;
+    this wrapper keeps the long-standing ``str | None`` return for direct
+    callers. Unlike an HTTP success, its result cannot assert a status.
+    """
+    result = try_browser_fetch_outcome(url, max_chars, reason=reason)
+    return result.text if result.kind in ('ok', 'unknown') else None
+
+
 _try_browser_fetch = try_browser_fetch

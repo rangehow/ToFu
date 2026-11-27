@@ -258,6 +258,15 @@ def test_canonical_url_key():
         assert dedup.canonical_url_key(url) == oracle(url), repr(url)
 
 
+def test_canonical_url_key_bracketed_netloc_tail():
+    # CPython 3.12.13 rejects data after the bracketed host; the native kernel
+    # must follow the interpreter's error path and return the same key.
+    oracle = dedup.PYTHON_KERNELS['canonical_url_key']
+    for url in (' javascript://[v1.x]]?gclid=1&_hsenc=2#top  \u3000',
+                'https://[::1]]/a', 'http://[v1.a]x/path'):
+        assert dedup.canonical_url_key(url) == oracle(url), repr(url)
+
+
 def test_authority_classifier():
     rng = random.Random(2)
     inputs = URLS + [random_url(rng) for _ in range(4000)]
@@ -343,3 +352,33 @@ def test_html_extraction_random_documents():
     # Surrogates and non-str documents keep the oracle path.
     assert html_extract._assemble_document('<p>x\ud800</p>' * 9, None, '', 0, False) == oracle(
         '<p>x\ud800</p>' * 9, None, '', 0, False)
+
+
+_MALFORMED_TEXT = ('Hello world, this is a sufficiently long paragraph of visible body text.')
+_MALFORMED_TEXT_2 = 'Second paragraph also long enough to stay in the fallback text.'
+
+
+@pytest.mark.parametrize('html', [
+    # Unterminated IE conditional comment.
+    f'<html><body><p>{_MALFORMED_TEXT}</p><!--[if (gte IE 10)|!(IE)]>\n'
+    f'<head></head><body><p>{_MALFORMED_TEXT_2}</p></body></html>',
+    # Malformed end tag while script cdata mode is open.
+    f'<html><body><p>{_MALFORMED_TEXT}</p><script>var x=1;</script foo>'
+    f'<p>{_MALFORMED_TEXT_2}</p></body></html>',
+    # xmp/noscript recovery and rendering signals.
+    f'<html><body><xmp><noscript>\u8bf7\u542f\u7528 JavaScript</noscript></xmp>'
+    f'<p>{_MALFORMED_TEXT}</p></body></html>',
+    # End tag cut by an unterminated quoted attribute.
+    f"</noscript\n<Div b='also e</th><p>{_MALFORMED_TEXT}</p>",
+    # Comment-close variants (`--!>`, abrupt close).
+    f'<!----!><header --><h ng-version><p>{_MALFORMED_TEXT}</p>',
+    # Unterminated comment at EOF.
+    f'<html><body><p>{_MALFORMED_TEXT}</p><!-- unterminated\n'
+    f'<header><p>hidden</p></header><p>{_MALFORMED_TEXT_2}</p></body></html>',
+    # plaintext tag handling.
+    f'<html><body><plaintext><p>{_MALFORMED_TEXT}</p></body></html>',
+])
+def test_html_extraction_malformed_recovery(html):
+    oracle = html_extract.PYTHON_KERNELS['_assemble_document']
+    assert native.extract_document(html, None, 'https://example.com/x/', 0, True) == oracle(
+        html, None, 'https://example.com/x/', 0, True)

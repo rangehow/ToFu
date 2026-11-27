@@ -110,6 +110,17 @@ def test_populated_checkpoint_blocks_but_empty_checkpoint_classified(tmp_path):
             require_materialized_turns(source)
 
 
+def test_coverage_preflight_names_the_settle_instruction_before_an_unmapped_table(tmp_path):
+    from lib.storage_authority_sql.migration.tofudb_migration_import import (
+        MigrationImportError, _require_source_table_coverage)
+
+    path = tmp_path / 'source.db'
+    _write(path, "INSERT INTO storage_turn_projection_checkpoints VALUES ('turn1', x'00');")
+    with SQLiteMigrationSource(path) as source:
+        with pytest.raises(MigrationImportError, match='settle or recover source attempts'):
+            _require_source_table_coverage(source)
+
+
 def test_genuinely_unknown_populated_table_still_blocks(tmp_path):
     path = tmp_path / 'source.db'
     _write(path, '''INSERT INTO attempt_events VALUES (1, 'a1', '{}');

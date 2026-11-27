@@ -61,6 +61,14 @@ present. Filesystem tests cover refusal at each admission phase and copy failure
 the serving manifest and old assets remain intact on these failures.
 Alternatives rejected: requiring new entries in old graphs makes migrations
 lose old-tab resources; accepting unchecked prior manifests hides corruption.
+The manifest's module ids are repository-relative: `portableViteManifest` rewrites
+`../…/node_modules/…` ids (which depend on the build checkout's depth) to
+`node_modules/…` before publication, so a task worktree build cannot carry a
+location-specific graph into a delivery. Task capture also restores
+`static/vite` from its checkpoint parent after staging
+(`integration_control._alternate_index_tree`), so a worktree build cannot
+enter a task delta at all; the receiving checkout rebuilds the graph after the
+source change lands.
 
 ## Background agent dock
 
@@ -528,6 +536,28 @@ The separate `scripts/frontend_budget.py` CI ceilings (561/1026/1270/142/120)
 are stale against the committed graph at baseline and belong to that same
 release-drift repair, not to this decision.
 
+**Restart availability outranks the ceiling (owner decision 2026-11-27).**
+Problem: both the post-landing refresh and the in-app restart rebuild a stale
+graph; when the graph crossed 630 KiB the build refused, no manifest was
+published, and the restart answered 409 while the code that grew the graph
+could not go live. Decision: automatic artifact preparation (`serverctl.py
+prepare-frontend`, used by the in-app restart and the post-landing refresh)
+builds with `TOFU_FRONTEND_BUDGET_POLICY=report`. A complete graph that passes
+the manifest validator and the shipped-graph canary is published; the overage
+is reported as a `TOFU_BUNDLE_BUDGET_VIOLATION` line and stays visible in the
+restart log. An explicit `npm run build:frontend` keeps the default `enforce`
+mode and still exits nonzero. Any other builder failure still refuses before
+shutdown, because there is no fresh artifact to serve. The same change moved the css, markdown and
+ini highlight.js grammars from the eager startup set to the existing shared
+lazy grammar chunk, taking `main.ts` from 631.2 to 627.4 KiB gzip; the ceiling
+therefore ratchets to 628 KiB. Alternatives rejected: refusing the restart
+(keeps deployed code stale and leaves the owner unable to ship the fix),
+raising the ceiling (hides growth instead of reporting it), removing the
+measurement (loses the ratchet signal). Tests:
+`test_frontend_repair_reports_the_budget_policy_and_surfaces_a_violation`,
+`test_frontend_repair_capture_output_surfaces_the_build_log`,
+`tests/vite_asset_publication.test.cjs`.
+
 Self-hosted font delivery uses lossless WOFF2 generated from the retained TTF
 sources: the nine converted files total 259,548 bytes instead of 771,600 bytes.
 Glyph maps, glyph order, advance widths and vertical metrics are preserved;
@@ -908,8 +938,11 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   Problem: the removal above left pairing, fleet health and permissions with
   no home, and a Settings tab cannot show a fleet. Decision: a top-level
   workspace `#/devices` (`page-host.ts` workspace `devices`,
-  `features/devices.ts`, lazy chunk with `38-devices.css`) holds the Home
-  card, the fleet grouped by kind with live health, the add-device wizard
+  `features/devices.ts`, lazy chunk with `38-devices.css`) answers three
+  questions first — where this Tofu lives, which devices can be used now, and
+  what needs the owner's attention — then lists the fleet grouped by kind with
+  a plain-language capability sentence and the side that blocked each
+  unavailable capability, the add-device wizard
   (`#/devices/add[/<nodeId>]`: ONE one-shot pairing showing the link, the
   one-line headless command and the 6-digit code → confirm the pending node
   with its fingerprint → name, Home-ceiling preset, default), the device drawer
@@ -936,10 +969,11 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   current entry with the fleet instead of navigating away. Browser navigation
   tears down any open overlay (including removal confirmation) without writing
   another route, and the fleet restores focus by launcher identity across live
-  updates. The Home card lists this Home service once; it is not a physical
+  updates. The location summary lists this Tofu host once; it is not a physical
   device identity shared with node or browser rows. Grouped rows
-  reflow against the content width; the connection explainer is a collapsed
-  disclosure with a wrapping, readable layout rather than a wide SVG.
+  reflow against the content width; routing, dial mode, versions and the
+  capability intersection stay in Details, and the connection explainer is a
+  collapsed disclosure in plain language rather than a wide SVG.
   Alternatives rejected: Settings (no fleet overview), a sidebar fleet (grows
   with every device), and using unqualified Browser Back as the return action
   (a directly opened link may have no in-app predecessor). The Devices
@@ -2258,7 +2292,7 @@ Authoring source demand — Problem: preflight read only a CPU/memory-sized thre
 
 ## Composer translation wait receipt
 
-**Problem:** send translation was represented only by an assistant placeholder, conflating provider execution with command acceptance and storage waits. **Decision:** `conversation/application/composer-translation-status.ts` projects a compact, wrapping receipt inside the composer for send and manual Turn translations. The existing demand-scoped presentation ticker owns its one visible-demand timer and visibility listener; settlement, navigation away, and composition teardown release scheduling. Only pending operations and one terminal receipt are retained, never history. Elapsed seconds mean browser waiting (queueing/translation/saving/poll delivery), not provider execution duration. Actual returned model labels are shown on success; missing labels remain explicitly unknown. Cancellation and failure are distinct, terminal duplicate deliveries are idempotent, and task IDs fence stale terminal pushes. No transport or durable Turn write is added. **Alternatives rejected:** showing the cheap-pool candidate as the actual model is misleading; calling the whole HTTP round-trip model execution time hides storage contention. Provider execution duration for historical turns is unavailable and is not fabricated. Specs: `composer-translation-status.test.ts` and `tests/visual/test_visual_composer_translation_status.py`.
+**Problem:** send translation was represented only by an assistant placeholder, conflating provider execution with command acceptance and storage waits. **Decision:** `conversation/application/composer-translation-status.ts` projects a compact, wrapping receipt inside the composer for send and manual Turn translations. The existing demand-scoped presentation ticker owns its one visible-demand timer and visibility listener; settlement, navigation away, and composition teardown release scheduling. Only pending operations and one terminal receipt are retained, never history. Elapsed seconds mean browser waiting (queueing/translation/saving/poll delivery), not provider execution duration. Actual returned model labels are shown on success; missing labels remain explicitly unknown. Cancellation and failure are distinct, terminal duplicate deliveries are idempotent, and task IDs fence stale terminal pushes. No transport or durable Turn write is added. A send command now acknowledges before its input translation runs, so the receipt covers command acceptance; a later translation verdict arrives on the input Turn and renders as the durable `translation-failed` tag under the human bubble. **Alternatives rejected:** showing the cheap-pool candidate as the actual model is misleading; calling the whole HTTP round-trip model execution time hides storage contention. Provider execution duration for historical turns is unavailable and is not fabricated. Specs: `composer-translation-status.test.ts` and `tests/visual/test_visual_composer_translation_status.py`.
 
 ### Active Goal/flow progress context
 
@@ -3032,6 +3066,16 @@ focus and scroll to its tile. Leaving the tab or Settings resets to the director
 This replaces the flat stack of unrelated auth controls without adding a new
 status read or moving provider policy into navigation.
 
+The value ranking renders an immediate loading state; local usage settlement
+renders its rows or a distinct empty/retry state. Provider-meter refresh never
+blocks those rows. The collapsed rows form a compact three-metric comparison;
+calculation, source and tier controls expand per subscription and stay expanded
+when asynchronous quota or pricing moves that row. Navigation builds the local
+usage chart only for the selected detail. The quota flight is owned by its
+Settings opening; reopening starts a new read without dropping a valid retained
+reading or accepting a retired response. Keeping all controls and graphs mounted
+up front made the directory harder to scan and did work for unopened details.
+
 The ChatGPT detail separates the existing primary connection and its quota from
 linked Codex accounts. `settings/oauth-accounts.ts` mounts the account inventory
 only on entry to that detail and retires it when leaving. It uses the generated
@@ -3330,7 +3374,32 @@ questions and assignment rows the office already holds. Nothing is parsed from a
 The brief paints at once from the office's own reads (board, latest report as the timeline's first entry,
 questions) while the page loads behind a skeleton: first render 21-77 ms after the click in the preview over
 live data (tofu lead, 64 timeline items); the timeline then waits on the deliverables read (8.3 s on the tofu
-lead on 2026-11-18, being made cheap server-side with the same shape). "Full conversation", "answer in the
+lead on 2026-11-18, being made cheap server-side with the same shape). That read has no client deadline: the
+first projection of a lead walks its lane and can outlast the 12 s coordination deadline, and aborting it
+left the section saying "unreadable" for work that was still progressing. A failed read names its reason
+(timeout, network or HTTP status) and stays failed until the owner presses Retry or the project channel's
+`lead_deliverable` hint arrives; rendering never re-reads it. A stranded first-page read is replaced once on
+push reconnect; repeated reconnect notifications coalesce behind that recovery and late results cannot
+publish. The progress section also offers the existing Cancel control while a read is pending, then shows
+an explicit stopped/error state with Retry. Closing or switching the panel cancels its active reads, and a
+journal is keyed by both conversation and project. A successful warm journal may be reused on reopening.
+This avoids inventing a timeout for a legitimately long read; a server or network that never responds and
+produces no disconnect/reconnect signal still requires the person to cancel or retry. The office facts
+baseline has the same reconnect replacement and generation fence; its store refuses an older sequence from
+the same stream, preserving already applied deltas, while a new stream remains a restart. Repeated reconnects
+join the recovery and queue one follow-up. A 401/403 snapshot withdrawal clears facts; a retryable 500 or
+network failure keeps the last authorized facts and exposes Retry. A 401/403 report read clears that report's prior team value and
+studio documents immediately, including a loaded journal's report rows; a retryable 500 keeps the last
+authorized report. Team discovery distinguishes a failed folder/router/Watchdog discovery from a successful
+empty office, offers a retry, and keeps valid teams when only one endpoint fails. Specifications:
+`world/office-reconnect.test.ts`, `world/journal.test.ts`, `world/live-office-read.test.ts`,
+`world/facts.test.ts`, `world/office-denial.test.ts` and `world/app.test.ts`. When the office facts carry the complete
+decision index, owner questions come from those facts alone and the office starts no per-lead Turn snapshot;
+a server without that coverage falls back to the tail read, and each question's card reads its own Turn when
+the owner opens it. In the office panel the answer control paints the question as written as soon as that
+Turn answers, then applies the conversation's reading-language copy through the shared choice port's
+non-blocking `display` read; a slow or failing translation no longer holds the question at "loading".
+Classic cards keep the copy in their first projection, as before. "Full conversation", "answer in the
 conversation" and a merged result's Turn leave the office for the classic view at that place
 (`WorldShell.openConversation` / `openQuestion`; the office stays the landing view). The brief follows the
 application theme through the `--office-*` tokens (walnut paper in dark, warm paper in light/tofu).
@@ -3370,21 +3439,20 @@ The rules that keep it a status board:
   rose). Saturation is spent only on signals. Amber `#F4B740` (question), red (exception) and gold `#E8B04A`
   (delivery) remain reserved; ambient art never uses them. Status lights: green working, periwinkle waiting,
   grey idle, amber question, red exception, gold delivering.
-- **Typography**: the UI font throughout. Tags are bold 8.5 units drawn in screen pixels (never below 10 CSS
-  px). A Worker's tag says the lead clause of its name (`life.ts` `tagLabels`: the words before its first
-  colon, dash, bracket or sentence break, an all-capitals marker such as "URGENT:" skipped; teammates who
-  share a lead clause read the clause after it), cut at a whole word, and is at most two desks wide. A desk
-  row's tags are packed left to right, each on the innermost line where it clears the tags already there
-  (`tagLines`), so a row of short names stays on one line, neighbours that would touch alternate between two
-  lines, and every tag stays centred on its person with no leader line. The whole name is in the tooltip and
-  the panel. Because tags never shrink below 10 CSS px and the camera never zooms out past the fit, the floor
-  plan keeps room for two lines at the scale it is laid out at (`layout.ts` `tagBands`: under the head desk,
-  between stacked pods, under the last pod), so a narrow window spaces its pods further apart instead of
-  letting tags collide; `layout.ts` owns the tag size and placement (`TAG_*`, `tagUnit`, `deskTagY`) that
-  `life.ts` draws and `scene.ts` places. Pills are cream with ink text in the light theme and walnut with cream text in the dark, so a
-  busy floor is not peppered with dark labels; a lead's pill is edged in its team colour. Each person in the
-  line at the owner's door gets a line of their own. Signs are walnut plaques with the team's colour chip and
-  13-unit heavy cream type, painted once per content; nothing glows.
+- **Typography**: the floor should still scan when the camera fits a busy office. `signs.ts` anchors walnut
+  plaques to their rooms, but measures and paints type in screen pixels: at least 13 CSS px for team names
+  and 11 for the board tally and idle count. A sign uses the width before the wall clock. It keeps the room
+  name first, then the exact tally and idle count when they fit; the progress bar uses only spare space.
+  This avoids either shrinking the entire sign with the floor or painting fixed-width signs across room
+  boundaries. Each sign is repainted only when its text, available width or resolution changes.
+  `life.ts` draws quieter worker tags at no less than 11 CSS px, with a stronger name and a team-colour
+  rail for the lead. A worker tag uses the lead clause of its task name (`tagLabels`) and spans at most
+  two desks; rows pack onto the innermost clear line. `layout.ts` reserves two lines around each pod at
+  fit zoom (`TAG_*`, `tagBands`, `deskTagY`) instead of letting bigger tags collide with the next row.
+  At far zoom, the room sign wins over an overlapping lead tag, and a worker tag that cannot fit a name
+  keeps only its status light. The line at the owner's door gives each person a line of their own. Paint
+  uses measured ellipses (`label-fit.ts`), not compressed glyphs; the full task name remains in the
+  accessible target and brief.
 - **Light**: the office lights stay on at every hour (owner, 11-17: the night of light pools was light
   pollution). The grade only shades: a faint warm tint at dawn and golden hour, a faint violet one at dusk,
   and once the evening comes a slight cool dim (13 % in the light theme, 10 % in the dark) with a soft glow

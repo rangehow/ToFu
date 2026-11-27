@@ -1,0 +1,17 @@
+HARNESS ERROR Error: Build failed with 7 errors:
+audit/independent-owner-request/audit.cjs:51:10: ERROR: [plugin: fixed-git-tree] Git tree missing import ./generated/de.generated.json?url from frontend/src/i18n/languages.generated.ts
+audit/independent-owner-request/audit.cjs:51:10: ERROR: [plugin: fixed-git-tree] Git tree missing import ./generated/en.generated.json?url from frontend/src/i18n/languages.generated.ts
+audit/independent-owner-request/audit.cjs:51:10: ERROR: [plugin: fixed-git-tree] Git tree missing import ./generated/fr.generated.json?url from frontend/src/i18n/languages.generated.ts
+audit/independent-owner-request/audit.cjs:51:10: ERROR: [plugin: fixed-git-tree] Git tree missing import ./generated/ja.generated.json?url from frontend/src/i18n/languages.generated.ts
+audit/independent-owner-request/audit.cjs:51:10: ERROR: [plugin: fixed-git-tree] Git tree missing import ./generated/ko.generated.json?url from frontend/src/i18n/languages.generated.ts
+...
+    at failureErrorWithLog (/mnt/rangehow/github-recovery-2026-11/ToFu/node_modules/esbuild/lib/main.js:1748:15)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/node_modules/esbuild/lib/main.js:1207:25
+    at runOnEndCallbacks (/mnt/rangehow/github-recovery-2026-11/ToFu/node_modules/esbuild/lib/main.js:1588:45)
+    at buildResponseToResult (/mnt/rangehow/github-recovery-2026-11/ToFu/node_modules/esbuild/lib/main.js:1205:7)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/node_modules/esbuild/lib/main.js:1232:16
+    at responseCallbacks.<computed> (/mnt/rangehow/github-recovery-2026-11/ToFu/node_modules/esbuild/lib/main.js:884:9)
+    at handleIncomingPacket (/mnt/rangehow/github-recovery-2026-11/ToFu/node_modules/esbuild/lib/main.js:939:12)
+    at Socket.readFromStdout (/mnt/rangehow/github-recovery-2026-11/ToFu/node_modules/esbuild/lib/main.js:862:7)
+    at Socket.emit (node:events:520:28)
+    at addChunk (node:internal/streams/readable:559:12)

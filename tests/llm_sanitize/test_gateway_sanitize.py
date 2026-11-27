@@ -185,3 +185,92 @@ class TestGatewaySanitizeMechanism:
         assert _sanitize_gateway_content('') == ''
         assert _sanitize_gateway_content(None) is None
         assert _sanitize_gateway_content('ordinary text') == 'ordinary text'
+
+
+@pytest.mark.unit
+class TestGatewaySanitizeRoundReuse:
+    """Unchanged prompt text is not re-scanned every round.
+
+    The invocation's existing ``TextMemo`` (current + previous round) keeps
+    the exact result for an identical immutable string. New or changed text
+    still runs the replacement; a span-carrying message always replays it so
+    lineage stays exact. This is a reuse of an existing mechanism, not a
+    weakened filter: the shipped map and replacement are unchanged.
+    """
+
+    @staticmethod
+    def _counting(monkeypatch):
+        from lib.llm_sanitize import _gateway
+        calls = []
+        original = _gateway._replace_gateway_terms
+
+        def wrapper(text, *, spans=(), part=0):
+            calls.append(text)
+            return original(text, spans=spans, part=part)
+
+        monkeypatch.setattr(_gateway, '_replace_gateway_terms', wrapper)
+        return _gateway, calls
+
+    def test_unchanged_text_is_reused_within_the_turn_scope(self, monkeypatch):
+        from lib.llm_sanitize.context_sections import text_memo_scope
+        module, calls = self._counting(monkeypatch)
+        text = '关于\u4e60\u4e3b\u5e2d 的报道'
+        with text_memo_scope():
+            first = module._sanitize_gateway_content(text)
+            second = module._sanitize_gateway_content(text)
+        assert first == second
+        assert len(calls) == 1, 'unchanged text must be sanitized once per Turn'
+        assert '\u4e60\u4e3b\u5e2d' not in second
+        assert '\u4e60\u200b\u4e3b\u5e2d' in second
+
+    def test_changed_and_new_text_are_still_scanned(self, monkeypatch):
+        from lib.llm_sanitize.context_sections import text_memo_scope
+        module, calls = self._counting(monkeypatch)
+        with text_memo_scope():
+            module._sanitize_gateway_content('clean text')
+            module._sanitize_gateway_content('clean text')
+            module._sanitize_gateway_content('clean text plus FLG')
+        assert len(calls) == 2, 'a changed string is a new input and must scan'
+
+    def test_span_carrying_message_always_replays_replacement(self, monkeypatch):
+        from lib.llm_sanitize.context_sections import text_memo_scope
+        module, calls = self._counting(monkeypatch)
+        text = 'pre \u4e60\u4e3b\u5e2d post'
+        spans = [{'part': 0, 'spanHash': 'before', 'start': 0, 'end': 3}]
+        with text_memo_scope():
+            module._sanitize_gateway_content(text, spans=spans)
+            module._sanitize_gateway_content(text, spans=spans)
+        assert len(calls) == 2, (
+            'lineage spans must be replayed on every request; a memo hit '
+            'would drop the span update')
+        assert spans[0]['spanHash'] != 'before', 'the span update must run'
+
+    def test_build_body_prompt_bytes_are_stable_across_rounds(self, monkeypatch):
+        import lib.llm.body._build as builder
+        from lib.llm.body import build_body
+        from lib.llm_sanitize.context_sections import (
+            next_text_memo_round,
+            text_memo_scope,
+        )
+        monkeypatch.setattr(builder, 'gateway_blocked_term_sanitize',
+                            lambda provider_id: True)
+        messages = [{'role': 'user', 'content': '报道 习主席 与 FLG'}]
+        with text_memo_scope():
+            first = build_body('claude-sonnet-4', messages, max_tokens=1024,
+                               provider_id='forced_gateway')
+            next_text_memo_round()
+            second = build_body('claude-sonnet-4', messages, max_tokens=1024,
+                                provider_id='forced_gateway')
+        assert first['messages'] == second['messages'], (
+            'a memo hit must return the same bytes; a changed prompt would '
+            'break the provider prefix cache')
+        text = first['messages'][0]['content']
+        assert '习主席' not in text and 'FLG' not in text
+        assert text.replace('\u200b', '') == '报道 习主席 与 FLG'
+
+    def test_no_scope_keeps_previous_per_call_behavior(self, monkeypatch):
+        module, calls = self._counting(monkeypatch)
+        text = '关于\u4e60\u4e3b\u5e2d 的报道'
+        assert module._sanitize_gateway_content(text) == \
+            module._sanitize_gateway_content(text)
+        assert len(calls) == 2

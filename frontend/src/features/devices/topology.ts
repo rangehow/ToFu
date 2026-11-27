@@ -1,22 +1,18 @@
-/** Responsive topology disclosure: one Home, outbound-only nodes, and UI clients. */
+/** Plain-language explanation of one Tofu host and the devices that connect to it. */
 import { t } from '../../i18n';
 import { el } from './dom';
-import { kindShortLabel, routeLabel, stateLabel } from './labels';
+import { deviceDisplayName, roleLabel, stateLabel } from './labels';
 import type { DeviceRow, Fleet } from './model';
 
 function topologyNode(row: DeviceRow, stale: boolean): HTMLLIElement {
-  const kind = row.kind === 'computer' ? t('devicesPage.topology.desktopNode')
-    : row.kind === 'server' ? t('devicesPage.topology.headlessNode')
-      : row.kind === 'browser' ? t('devicesPage.topology.browserNode') : kindShortLabel(row.kind);
-  const how = row.state === 'online'
-    ? t('devicesPage.topology.dialsVia', { route: routeLabel(row.route) })
+  const how = row.state === 'online' ? t('devicesPage.topology.connected')
     : row.state === 'offline' || row.state === 'never'
       ? t('devicesPage.topology.offline') : stateLabel(row.state);
   const node = el('li', 'devices-topology__node');
   const tone = stale ? '' : row.state === 'online' ? 'ui-badge--success'
     : row.state === 'pending' || row.state === 'conflict' ? 'ui-badge--warning' : '';
   const link = el('span', `ui-badge ${tone}`, stale ? `${t('devicesPage.status.lastKnown')}: ${how}` : how);
-  node.append(el('strong', '', row.name), el('span', 'devices-muted', kind), link);
+  node.append(el('strong', '', deviceDisplayName(row)), el('span', 'devices-muted', roleLabel(row.kind)), link);
   return node;
 }
 
@@ -33,6 +29,8 @@ export function renderTopology(fleet: Fleet, host: string, stale: boolean): HTML
     el('span', 'devices-muted', t('devicesPage.topology.clientSub')),
     el('span', 'ui-badge', t('devicesPage.topology.clientHow')));
   connections.append(client);
-  figure.append(home, connections, el('figcaption', 'devices-muted', t('devicesPage.topology.legend')));
+  figure.append(home, connections,
+    el('figcaption', 'devices-topology__legend devices-muted', t('devicesPage.topology.legend')),
+    el('p', 'devices-topology__elsewhere devices-muted', t('devicesPage.topology.elsewhere', { host })));
   return figure;
 }

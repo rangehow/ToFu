@@ -281,6 +281,73 @@ def test_borrowed_wip_is_readable_but_excluded_from_write_scope_and_publication(
     assert git(root, 'write-tree') == before_index
 
 
+def test_unmanaged_repository_harness_metadata_never_poisons_a_checkpoint(repo, authority):
+    """A user repository (commits, no tofu-managed.json) must not capture Tofu's
+    own .tofu/ file-history metadata: publication refuses every .tofu path, so a
+    single file-tool write would otherwise block every delivery forever."""
+    root, _, _ = repo
+    assert not (root / '.git' / 'tofu-managed.json').exists()
+    work = workspace(repo, authority)
+    (work / 'allowed').mkdir()
+    target = work / 'allowed/result.txt'
+    target.write_text('scoped task result\n')
+    # The file-tool pre-write hook bootstraps .tofu/file-history for undo.
+    from lib import file_history
+    file_history.track_edit(str(work), 'allowed/result.txt', pre_content='')
+    assert (work / '.tofu/file-history/.gitignore').is_file()
+
+    authority.publish()
+    result = automatic_settle(repo)
+
+    assert result['state'] == 'delivered', result.get('reason')
+    assert (root / 'allowed/result.txt').read_text() == 'scoped task result\n'
+    checkpoint = state.get_workspace(str(root), 'automatic', user_id=1)['checkpoint_sha']
+    assert not [path for path in git(root, 'ls-tree', '-r', '--name-only', checkpoint).splitlines()
+                if path.startswith('.tofu')]
+    assert not (root / '.tofu').exists()
+
+
+def test_publication_still_refuses_harness_metadata_committed_by_a_worker(repo, authority):
+    """Capture withholds .tofu, but the publication fence remains the authority:
+    a Worker that commits harness metadata directly still cannot land it."""
+    root, _, _ = repo
+    work = workspace(repo, authority)
+    (work / 'allowed').mkdir()
+    (work / 'allowed/result.txt').write_text('scoped task result\n')
+    (work / '.tofu/file-history').mkdir(parents=True)
+    (work / '.tofu/file-history/.gitignore').write_text('*\n!.gitignore\n')
+    git(work, 'add', '-f', '--', '.tofu/file-history/.gitignore')
+    git(work, '-c', 'user.name=Worker', '-c', 'user.email=worker@example.invalid',
+        'commit', '-q', '-m', 'worker commit')
+
+    authority.publish()
+    result = automatic_settle(repo)
+
+    assert result['state'] == 'blocked', result.get('reason')
+    assert result['reason'] == 'project_publication_write_scope_exceeded'
+    assert not (root / '.tofu').exists()
+    assert not (root / 'allowed/result.txt').exists()
+
+
+def test_task_checkpoint_never_captures_an_untracked_credential(repo, authority):
+    """A .env.* path can never publish, so staging withholds an untracked
+    credential instead of minting a checkpoint that would be held forever."""
+    root, _, _ = repo
+    work = workspace(repo, authority)
+    (work / 'allowed').mkdir()
+    (work / 'allowed/result.txt').write_text('scoped task result\n')
+    (work / '.env.local').write_text('TOKEN=secret\n')
+
+    authority.publish()
+    result = automatic_settle(repo)
+
+    assert result['state'] == 'delivered', result.get('reason')
+    assert (root / 'allowed/result.txt').read_text() == 'scoped task result\n'
+    assert not (root / '.env.local').exists()
+    checkpoint = state.get_workspace(str(root), 'automatic', user_id=1)['checkpoint_sha']
+    assert '.env.local' not in git(root, 'ls-tree', '-r', '--name-only', checkpoint).splitlines()
+
+
 @pytest.mark.parametrize('change', ['new', 'delete', 'rename', 'prefix'])
 def test_checkpoint_scope_denies_outside_write_paths_without_partial_delivery(repo, authority, change):
     root, _, _ = repo
@@ -359,6 +426,29 @@ def test_whole_project_refuses_root_runtime_trees_and_credentials(repo, authorit
     assert result['state'] == 'blocked', result.get('reason')
     assert result['reason'] == 'project_publication_write_scope_exceeded'
     assert not (root / path).exists()
+
+
+@pytest.mark.parametrize('metadata', ['.tofu/file-history/snapshots.jsonl', '.env.local'])
+def test_harness_metadata_in_an_unmanaged_checkout_never_blocks_publication(repo, authority, metadata):
+    # A repository without tofu-managed.json has no recorded content policy. The
+    # harness still writes its own metadata (file history) and may copy a
+    # credential into the checkout; neither is task content, and publication
+    # refuses those names, so a checkpoint that records them can never land.
+    root, _, _ = repo
+    assert not (root / '.git' / 'tofu-managed.json').exists()
+    work = workspace(repo, authority)
+    (work / 'allowed').mkdir()
+    (work / 'allowed' / 'result.txt').write_text('reviewable result\n')
+    (work / metadata).parent.mkdir(parents=True, exist_ok=True)
+    (work / metadata).write_text('must not publish\n')
+    authority.publish()
+    result = automatic_settle(repo)
+    assert result['state'] == 'delivered', result.get('reason')
+    assert (root / 'allowed/result.txt').read_text() == 'reviewable result\n'
+    assert not (root / metadata).exists()
+    row = state.get_workspace(str(root), 'automatic', user_id=1)
+    recorded = set(git(root, 'ls-tree', '-r', '--name-only', row['checkpoint_sha']).split())
+    assert recorded == {'allowed/result.txt', 'base.txt'}
 
 
 @pytest.mark.parametrize('path', ['allowed/data/x.kt', 'allowed/build/x.page'])

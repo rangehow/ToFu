@@ -37,13 +37,17 @@ ProviderAccess resources, safe egress, charging, and rate limits. Identity lives
 
 ## Personal Antigravity subscription login
 
-**Settings → Subscription Login → Antigravity** uses the [official Antigravity CLI over ACP](https://antigravity.google/docs/ide/extensions/acp), without MCP configuration, a new credential store, or a model-provider route. The current local-CLI adapter runs for the personal administrator on a POSIX host in either `open` or `private` mode; multi-user or tenant-scoped requests cannot borrow a shared OS account's login. The separate MCP connector still requires private mode. `agy` is discovered on the service PATH or in `~/.local/bin`. If the installed CLI offers browser auth, click **Sign in with Google**; `agy` launches the browser on the Tofu host. For an SSH or headless host, run `agy acp --login` there as the same OS user and complete Google's consent in the CLI, then use **Refresh status**. Sign out in `agy` with `/logout` and recheck in Tofu; Tofu cannot clear Google's keyring from Settings.
+**Settings → Subscription Login → Antigravity** is a first-class subscription account, represented by the `local_cli` method in `lib/oauth/subscriptions.py`. It is not a model-provider route. Google's [official FAQ](https://antigravity.google/docs/faq#why-cant-i-use-third-party-software-such-as-claude-code-openclaw-or-opencode-with-my-antigravity-login) states that third-party software using an Antigravity login violates its Terms of Service, that no third-party OAuth configuration exists, and that `cloudcode-pa.googleapis.com` rejects external clients. The only supported credential path is therefore the [official Antigravity CLI](https://antigravity.google/docs/ide/extensions/acp): the Google OAuth session and keyring remain with `agy`, and Tofu never copies a token.
 
-**Automatic CLI preparation.** Opening the directory only checks status. Entering Antigravity detail with a missing CLI starts one same-origin owner install (`POST /api/v4/oauth/antigravity/install`), displays progress, then reports the version and path and rechecks readiness. A failed attempt offers explicit retry rather than a retry loop. `lib/oauth/subscription_cli_install.py` follows the [Google installer manifest and SHA512 scheme](https://antigravity.google/cli/install.sh): Linux/macOS amd64/arm64 (including Linux musl), download through the shared subscription network policy, no redirects to arbitrary hosts, regular-file archive member only, and atomic no-overwrite publication in `~/.local/bin`. It does not execute a remote script, modify shell profiles, elevate privileges, replace an existing file, or start Google consent. A process lock coalesces repeated requests; accepted installs settle if Settings closes. The download has a 900-second wall-clock deadline, a bounded manifest body, and temporary payload cleanup. Only the original view paints its result. This removes the manual-install hurdle from the existing ACP adapter; it does not claim CLI-free model routing is implemented. Verify with `tests/oauth/test_subscription_cli_install.py`, `tests/mcp_protocol/test_antigravity_local.py`, and `tests/frontend/test_settings_antigravity_browser.py`.
+**Account model.** A verification opens one authenticated ACP `session/new` through `agy acp --sandbox`; success is possession proof of the CLI's Google credential and returns that account's `models.availableModels` catalog. The owner-only `POST /api/v4/oauth/antigravity/verify` records one `local_cli` row (provider, opaque account id, last-verified time) in the revisioned routing aggregate. The row has no `secret_reference` and no `credential_id`; `lib/model_routing/subscription_accounts.py` rejects either on a `local_cli` row. Directory connectivity and readiness come from that row. Sign-out calls the ACP `logout` capability the CLI advertises, then removes the row; a CLI that does not advertise it reports unavailable and keeps the row. The browser-facing ACP login/verify operations are same-origin owner actions, and the card never accepts a login code or token.
 
-**Decision.** The card uses ACP session creation to distinguish login required from missing CLI and generic failures. A check opens and retires a scratch session without sending a prompt or starting sign-in. Like Codex, the card shows a waiting state and only reports success after verification. A separate same-origin, owner-only action invokes the negotiated ACP `oauth-personal` agent method, then requires a successful `session/new`; the initial OAuth acknowledgment is not success. Cancel or closing the card aborts the browser's request and the server retires its process when it observes disconnect; behind a buffering proxy the sign-in request still expires after five minutes. Cancel does not revoke a Google grant that already completed. Readiness does not certify a subscription tier or remaining quota. The user may explicitly send one text prompt from the card under a same-origin signed-in session. The request sends only that text, takes no project path or credentials, and is not retried. The service stops the child on any observed request cancellation and limits the prompt operation to five minutes even behind a buffering proxy. The ACP handshake has a separate 30-second limit. The CLI owns any upstream spend and its own conversation history. A scratch directory, denied ACP permissions, and `--sandbox` reduce scope but do not replace OS isolation or restrictive local Antigravity policy.
+**What does not fit.** Antigravity exposes one host profile per OS user, so this subscription has no multi-account rotation, no verified email or plan-tier claim, and no machine-readable quota. The official product exposes quota only in the interactive [`agy /usage` panel](https://antigravity.google/docs/cli/commands/usage), and its FAQ prohibits third-party quota access. The verify response therefore carries `quota.status = unavailable` with `reason = cli_usage_only`, and the card states that Tofu neither reads nor estimates a number. Do not add a quota scraper, a zero/estimate, or a second credential store.
 
-**Integration scope.** ACP describes the currently implemented transport, not a product restriction on direct subscription access. [CLIProxyAPI's Antigravity authentication implementation](https://github.com/router-for-me/CLIProxyAPI/blob/main/internal/auth/antigravity/auth.go) implements browser OAuth, token exchange, and account/project discovery over HTTP; it is a concrete reference for a CLI-free integration, not evidence that Tofu already supports one. Direct OAuth and model requests are valid implementation options. They must use Tofu's existing owner-scoped credential storage, callback/state validation, shared outbound network policy, and verified model registration rather than introducing a second credential or dispatch authority. The current ACP path leaves Google credentials in the CLI and does not accept a login code or API key in this card. Do not infer that direct integration is impossible or prohibited from the absence of a Tofu implementation or public API documentation.
+**Prompt capability.** The one-off text prompt is a capability, not an account operation. It lives at **Settings → MCP → Antigravity** (`antigravity-prompt-card.ts`) and uses the same ACP adapter; the subscription card has no prompt box. Readiness still does not certify a subscription tier or remaining quota. The prompt sends only that text, takes no project path or credentials, and is not retried; the service stops the child on any observed cancellation and bounds the turn to five minutes even behind a buffering proxy. The ACP handshake has a separate 30-second limit. The CLI owns upstream spend, credentials, and its conversation history. A scratch directory, denied ACP permissions, and `--sandbox` reduce scope but do not replace OS isolation or restrictive local Antigravity policy.
+
+**Decision.** Direct OAuth using the CLI's embedded client id (as [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/internal/auth/antigravity/auth.go) does) was rejected: the official FAQ treats third-party Antigravity login as a Terms violation and reports external clients receiving `403 SERVICE_DISABLED`/`PERMISSION_DENIED`. Copying the CLI keyring was rejected as an undocumented secret duplication with no supported refresh or revocation. The chosen local-CLI binding keeps the credential with its owner, makes possession proof observable through an authenticated session, and uses the protocol's own logout. Verify with `tests/oauth/test_subscription_cli_install.py`, `tests/mcp_protocol/test_antigravity_local.py`, `tests/oauth/test_subscription_account_lifecycle.py`, and the Antigravity browser journeys.
+
+**Automatic CLI preparation.** Opening the directory only reads status. Entering Antigravity detail with a missing CLI starts one same-origin owner install (`POST /api/v4/oauth/antigravity/install`), displays progress, then reports the version and path and rechecks readiness. A failed attempt offers explicit retry rather than a retry loop. `lib/oauth/subscription_cli_install.py` follows the [Google installer manifest and SHA512 scheme](https://antigravity.google/cli/install.sh): Linux/macOS amd64/arm64 (including Linux musl), download through the shared subscription network policy, no redirects to arbitrary hosts, regular-file archive member only, and atomic no-overwrite publication in `~/.local/bin`. It does not execute a remote script, modify shell profiles, elevate privileges, replace an existing file, or start Google consent. A process lock coalesces repeated requests; accepted installs settle if Settings closes. The download has a 900-second wall-clock deadline, a bounded manifest body, and temporary payload cleanup. Only the original view paints its result.
 
 ## Identity boundary
 
@@ -119,6 +123,21 @@ The in-place entry point avoids another full copy of an already detached
 candidate; the copying entry point retains its detached result and sorted unique
 cleanup references. Alternatives rejected: duplicated cascade implementations
 or one generic transaction wrapper that changes HTTP conflicts and OAuth retries.
+
+`ModelRoutingRepository.mutate` commits only when the mutation changed the
+aggregate: a candidate equal to the stored document returns the current
+revision without a `model_routing.commit`. The revision is the change stamp
+that every concurrent writer CASes against and that settings/dispatch read as
+"model routing changed", so a write carrying no content makes other owners
+lose their CAS (and rebuild live slots) for nothing. Mutations may edit the
+working document in place and return `None`; equality decides. Periodicity
+never justifies a commit — a catalog or health pass that finds nothing new
+writes nothing. A CAS conflict is the aggregate's normal concurrent-change
+signal: the repository translates the storage verdict into
+`ModelRoutingError(kind=model_routing_revision_conflict)`, and `mutate`
+re-reads the winner's document and replays the same pure mutation until it
+commits. There is no retry allowance to exhaust; a conflict-aware sweep
+(`template_supply`, `provider_catalog_sync`) keeps that same contract.
 
 The same domain owner selects unreferenced secret cleanup candidates from the
 committed aggregate. Provider deletion, bundle replacement and credential rotation
@@ -264,15 +283,26 @@ and proves a snapshot never outlives its response.
 
 Optional Deployment probes start tasks and requested cells on demand. The fixed `TOOL_MAX_PARALLEL_WORKERS` hint governs idle reuse, with no active call or matrix-size quota. Idle workers retire; unsaved terminal outcomes remain available as secret-free fallbacks. Results update a Deployment through its owner CAS aggregate, preserving authorization and enabled state.
 
-Daily key health: HTTP 402 stops the provider account key; an ambiguous `insufficient_quota` 429 stops only the observing key/model pair so one vendor behind an aggregate gateway cannot poison siblings. Settings manual ON wins for attended dispatch over per-model stops and success-rate disables, but a KEY-WIDE 402 stop recorded after that manual ON wins under both admission policies. Re-enabling a key clears that day's stops, so a stop still recorded under an override is necessarily the provider's NEWER statement that this key cannot pay — the newest explicit statement wins, not the older one (2026-11-09: a persistent manual ON on one gateway credential made the durable stop inert and six waiting tasks re-charged a live 402 at the same second). The override row is preserved, recovery is still owner re-enable after a top-up or day rollover, and the Settings key card renders the paused key with the stop reason and its `exhausted_at` time instead of a healthy manual-ON badge. `sticky_cooldown_remaining_s` never treats a billing-stopped key as a warm hold. A recorded key/model billing stop is never last-resort promoted, under either admission policy; credential-health (success-rate) disables keep that promotion. Optional background work may enter request-local strict admission where recorded key/model billing stops beat a stale manual ON; a wholly rejected pool raises `DispatchNoAdmissibleSlot` (projected retryable `no_slot`/503). A planner choosing credentials for such work reads the same refusal before minting a slot through `is_key_refused_for_optional_work` (owner-wide auxiliary summaries: `docs/CONTEXT_BUDGET_POLICY.md`, recorded billing stops); ordinary dispatch reads it with `honor_override=True`, so a manual ON restores capacity exactly as `is_key_enabled` does for per-model stops and success-rate disables — but never for a key-wide 402 stop. `LLMDispatcher.has_capable_slots` treats a recorded billing stop as durable disqualifying evidence under ordinary admission too, never as healable cooldown, so the no-slot branch cannot poll a pool only an owner or a provider reset can unblock. Every dispatcher picker reads that one key admission (`_KeyAdmission`): the conversation picker and request-scoped route groups (fallback rounds included), racing (`pick_top_n`), model discovery (`pick_best_slots`) and key rotation (`pick_key_for_model`); specs `tests/llm_dispatch/test_billing_stop_every_picker.py`. Per-model stops are day-scoped. A key-wide 402 stop crosses the day boundary as `probe_due` (`_state._carried_billing_stops`): the gateway's credit (`您的Credit已耗尽`) refills daily at an instant its responses do not state, so every request stays refused except one real request at a time, which only a reserving dispatcher pick sends (`LLMDispatcher` billing probes, `billing_stop_probe_due`). Served ends the stop durably (`record_outcome`); a 402 records it again for the rest of the day; any other outcome leaves it due for the next real request, so there is no probe loop and no timer. Explicit re-enable clears the stop.
+Daily key health: HTTP 402 stops the provider account key; an ambiguous `insufficient_quota` 429 stops only the observing key/model pair so one vendor behind an aggregate gateway cannot poison siblings. Settings manual ON wins for attended dispatch over per-model stops and success-rate disables, but a KEY-WIDE 402 stop recorded after that manual ON wins under both admission policies. Re-enabling a key clears that day's stops, so a stop still recorded under an override is necessarily the provider's NEWER statement that this key cannot pay — the newest explicit statement wins, not the older one (2026-11-09: a persistent manual ON on one gateway credential made the durable stop inert and six waiting tasks re-charged a live 402 at the same second). The override row is preserved; explicit re-enable or the recovery rules below can restore capacity, and the Settings key card renders the paused key with the stop reason and its `exhausted_at` time instead of a healthy manual-ON badge. `sticky_cooldown_remaining_s` never treats a billing-stopped key as a warm hold. A recorded key/model billing stop is never last-resort promoted, under either admission policy; credential-health (success-rate) disables keep that promotion. Optional background work may enter request-local strict admission where recorded key/model billing stops beat a stale manual ON; a wholly rejected pool raises `DispatchNoAdmissibleSlot` (projected retryable `no_slot`/503). A planner choosing credentials for such work reads the same refusal before minting a slot through `is_key_refused_for_optional_work` (owner-wide auxiliary summaries: `docs/CONTEXT_BUDGET_POLICY.md`, recorded billing stops); ordinary dispatch reads it with `honor_override=True`, so a manual ON restores capacity exactly as `is_key_enabled` does for per-model stops and success-rate disables — but never for a key-wide 402 stop. `LLMDispatcher.has_capable_slots` treats a recorded billing stop as durable disqualifying evidence under ordinary admission too, never as healable cooldown, so the no-slot branch cannot poll a pool only an owner or a provider reset can unblock. Every dispatcher picker reads that one key admission (`_KeyAdmission`): the conversation picker and request-scoped route groups (fallback rounds included), racing (`pick_top_n`), model discovery (`pick_best_slots`) and key rotation (`pick_key_for_model`); specs `tests/llm_dispatch/test_billing_stop_every_picker.py`. Legacy per-model stops are day-scoped. A legacy key-wide 402 stop crosses the day boundary as `probe_due` (`_state._carried_billing_stops`): the gateway's credit (`您的Credit已耗尽`) refills daily at an instant its responses do not state, so every request stays refused except one real request at a time, which only a reserving dispatcher pick sends (`LLMDispatcher` billing probes, `billing_stop_probe_due`). Served ends the stop durably (`record_outcome`); a 402 records it again for the rest of the day; any other outcome leaves it due for the next real request, so there is no probe loop and no timer. Explicit re-enable clears the stop.
 
 Problem (2026-11-12 10:24–15:18): after a key-wide 402 stop on …5409, ten more live 402s on the same key, from task rounds, request-scoped route groups of Opus content-filter fallback rounds and Fetch:Extract. All of them read the one key admission; the deployed `_raw_enabled_unlocked` returned the persistent manual ON before the stop (6d028dc5d8 reverted by cc34c56eb9; re-landed by 214650e681, live from the 15:53 restart). On 11-13 the 06:17:42 stop held on every path. Racing, model discovery and key rotation still skipped key admission entirely. The day boundary then re-admitted every request at once; on 11-12 and 11-13 the credit was available by the first requests after midnight, but the retained logs do not establish the refill instant.
+
+An already admitted owner invocation has a narrower recovery exception than
+ordinary selection: the [quota gate](llm_io.md#waitable-quota-in-an-admitted-python-invocation)
+may make one request with its exact previously refused credential/account when
+due. Other pickers still refuse the stopped scope. Key-wide and per-model
+billing stops have distinct receipts; only verified success can clear the
+same receipts. Managed per-model reset evidence survives a daily telemetry
+rollover, so crossing midnight cannot short-circuit a provider's deadline.
+A manual OFF or a newer managed refusal is authoritative; explicit re-enable
+still clears the recorded stops. Legacy callers retain the legacy day-boundary
+402 probe. Never infer a wallet recharge or a billable amount from the wake.
 
 Billing-stop attribution: the dispatcher's failure policy stamps the refused route on the quota error (`DispatchFailurePolicy._billing_stop_evidence`), which becomes the typed `billingStop` error-envelope field (public Provider/Credential/Deployment ids, the wire model, the already-public key TAIL, the HTTP status, `scope` = `key` for a 402 or `model` for an ambiguous quota 429, and the observation time). The Watchdog's `turn` fault signal then names the key tail and wire model in its subject and the stop's status/deployment/time in its detail. This is the only reliable identity of the exhausted key: a Turn's `routeSnapshot` and `lastRoundUsage` describe the last SUCCESSFUL round, so after a failover they name a different credential. It changes no retry, routing or 429 quota-watch behavior.
 
 Problem (2026-11-06 edit benchmark): most DeepSeek-V4-Pro credentials answered HTTP 402 "Credit exhausted" and the rest were rate-limited, yet every later request spent one more live 402 on an already-stopped credential. Two mechanisms compounded. The provider last-resort guard promoted one billing-stopped key back to enabled whenever every sibling in the owner + Provider namespace was raw-disabled, and each request mints a fresh request-scoped route group, so the slot-local one-hour quota cooldown died with the request while the durable stop was the only surviving evidence. Separately, `has_capable_slots` consulted key health only inside strict optional-work admission, so once the picker refused every stopped slot the no-slot branch still saw healable capacity and polled it indefinitely without sending a request.
 
-Decision: a billing stop is the provider's own statement that this credential cannot pay for another request, so it is durable disqualifying evidence for selection AND for capacity, not a transient condition a retry or a last-resort reprieve can cure. It clears only on provider-defined evidence — the subscription reset time, the provider serving the first real request after the day boundary (one at a time, key-wide 402 stops), or an owner re-enable (which also clears the recorded stops). No cooldown constant, retry cap or other knob was added.
+Decision: a billing stop is the provider's own statement that this credential cannot pay for another request, so it is durable disqualifying evidence for selection AND for capacity, not a transient condition a retry or a last-resort reprieve can cure. It clears on the appropriate provider evidence (the subscription reset, a verified response to its authorized probe), legacy expiry, or an owner re-enable. No cooldown constant, retry cap or other knob was added.
 
 Alternatives rejected: a longer slot-local quota cooldown (does not survive the next request's fresh route group, and is a tuning knob); keeping last-resort promotion for a sole billing-dead key (reproduces the measured one-402-per-request burn); enabling strict billing-stop admission for all attended dispatch (would also drop the retained credential-health last-resort reprieve and let a stale manual ON outrank a fresh stop); leaving capacity key-health-blind outside strict admission (the indefinite poll).
 
@@ -284,6 +314,28 @@ Daily credential attribution: `PermissionError_.is_credential_error` identifies 
 Problem: aggregate request failure rate attributed harness/transport faults to credentials. Decision: require typed, positive credential evidence and persist its own counter/reason. Alternatives: adding exception-string exclusions still misclassifies future harness failures; treating every 403 as key-wide poisons models the credential can access. Verification: `tests/llm_dispatch/test_credential_health_attribution.py` and key-stats suites.
 
 ### Key-health persistence
+
+#### HTTP owner boundary
+
+Problem: the key-health store and the dispatcher slot pool are process-wide.
+`POST /api/v1/dispatch/key-override` trusted a caller-supplied `provider_id`,
+so any authenticated principal could toggle another owner's credential;
+`GET .../key-stats` labelled every process-wide row with the personal owner's
+namespace; and the quota, endpoint-metrics and model-health routes aggregated
+every owner's slots, exposing their models, base URLs and last-error
+diagnostics. Decision: all four routes derive the owner from
+`request_user_id()` at the HTTP boundary. The key-health read filters its
+snapshot to that owner's `owner:<owner>:` namespace before grouping; an
+override must name a provider inside it and is otherwise refused with 403.
+Slot telemetry filters `get_slots_info()` rows by their explicit
+`owner_user_id` before aggregation. The stores keep their process-wide shape
+and full provider id; a direct in-process caller must pass the slot's
+`key_stats_provider_id()` (`lib/llm_dispatch/slot.py`).
+Alternatives rejected: adding an owner parameter to the JSON store (a second
+authority beside the already owner-prefixed pair key), and accepting a bare
+provider id by prefixing the caller's owner (it would keep an ambiguous write
+path alive after the frontend already sends the full namespace).
+Specs: `tests/api/test_api_v1_key_stats_owner.py`.
 
 `data/config/key_stats.json` holds two classes of data. Health telemetry (success, failure and credential-failure counts, 429 and gateway counts, the 429 streak and the last errors) is reconstructible: the next requests re-observe it. Manual overrides and billing stops are admission decisions: an override is durable user state, and a lost stop costs a live 402 per model to rediscover.
 
@@ -380,6 +432,32 @@ or row changes reset to three minutes; stable 200/304 responses and errors back
 off 6→12→24→48→60 minutes. Logout ends it; unauthenticated launch creates none. `codex_version.py` returns a pinned floor/last-good version without waiting for npm. One demand-driven owned worker coalesces refreshes, with a monotonic 60-second failure backoff and reset/shutdown publication fences; no executor or timer is added. Problem: cold/stale request preflight blocked on registry latency and concurrent calls duplicated work. Decision: background cache refresh; alternatives rejected: synchronous npm checks or one worker per request. Spec: `test_codex_version.py` (24 concurrent callers, one fetch).
 Measurement (synthetic, Python 3.12.13): with a 250 ms fetch delay, 30 cold resolver calls had p95 250.841 ms before and 0.218 ms after; imports/token resolution/model inference are excluded. Across 20 batches of 24 readers, all returned before fetch release with one fetch per batch; live workers/retained handles were 1/1 while blocked, 0/1 after completion, and 0/0 after joined reset. Cache I/O used warm local temporary storage, not deployment FUSE; this is not an end-to-end Codex speed claim.
 
+### ChatGPT/Codex subscription is not API credit
+
+The ChatGPT plan includes a Codex usage allowance, not an OpenAI Platform API
+credit. The pricing guide states that API-key sessions use separate API pricing
+rather than the ChatGPT allowance, and the credit help page says usage credits
+"are not API credits"; there is no redemption or claim endpoint that turns a
+subscription into a Platform key or balance. Codex access tokens are a
+Business/Enterprise authentication credential for CLI/app-server automation,
+not a Platform API key, and they do not create API credit.
+
+The subscription is still usable directly through the Codex backend.
+`oauth_codex` targets `https://chatgpt.com/backend-api/codex` with the stored
+ChatGPT OAuth bearer and `chatgpt-account-id`; the same bearer is rejected by
+`api.openai.com` for missing API scopes. Settings → 订阅登录 → Codex
+subscription → 连接 ChatGPT (browser or device code) is the only user action:
+the discovered roster passes `lib/model_routing/registration.py` and becomes
+selectable supply without a pasted API key. A missing or expired login is
+`authenticated: false` with an `auth_issue`, and request preparation raises
+`SubscriptionLoginRequiredError` naming the absent OAuth token; it never falls
+back to an API key. The only redeemable Codex entitlement is the earned
+rate-limit reset (`rate_limit_reset_credits`), owned by the existing reset-offer
+command and distinct from both API credit and the Codex usage-credit balance.
+
+Evidence and live probe output:
+[`../evidence/codex-subscription-api-20261126/`](../evidence/codex-subscription-api-20261126/README.md).
+
 ## Codex account usage and earned resets
 
 Quota-window rollover and manually redeemable reset credits are distinct.
@@ -388,7 +466,113 @@ specified in [`../CODEX_ACCOUNT_USAGE.md`](../runbooks/CODEX_ACCOUNT_USAGE.md).
 The same runbook owns the per-login local usage projection
 (`GET /api/v4/oauth/usage`, `lib/oauth/account_usage.py`): one witnessed scan
 feeds both the Codex account attribution and the subscription-directory
-provider/plan totals with their public-price token equivalents.
+provider/plan totals with their public-price token equivalents. The scan
+pipelines cold/changed conversations through the shared bounded history read;
+unchanged conversations reuse their witnessed records. This removes serial
+storage round trips without changing attribution or history coverage. A
+separate usage store or a shorter history window would require new authority
+or change those totals. The route never performs a provider network call;
+vendor meters come from the separate
+`GET /api/v4/oauth/usage/quotas` read, so opening Settings never waits for a
+vendor before showing the local record.
+
+## Subscription plan tiers and value ranking
+
+Effective unit cost is the monthly price divided by the last 30 days of local
+tokens; the price catalogue is `lib/oauth/subscription_pricing.py`. It contains
+only vendor-published monthly tiers with an official HTTPS source and check
+date. A subscription with one published tier is unambiguous; a multi-tier
+subscription stays unranked until the owner records the tier they purchased.
+
+That choice is owner data, not a tuning parameter: `subscription_tiers` on the
+revisioned tenant/user-scoped model-routing aggregate maps provider → exact
+catalogue tier name. `SubscriptionAccounts.select_tier`/`clear_tier` write it
+through the same revision-CAS repository as `subscription_accounts`; an
+explicit clear stores `null` and suppresses provider hints so the row returns
+to unranked. Generic routing writes preserve the private field and cannot
+change it. `GET /api/v4/oauth/usage` stamps the routing revision into
+`subscriptionPricing.revision`; the ranking row sends that revision with
+`select_tier` / `clear_tier`, so concurrent edits are detected rather than
+silently overwritten.
+
+Tier detection never guesses. Codex's OAuth token `chatgpt_plan_type` claim is
+adopted only when it names exactly one catalogue tier (`plus` → Plus) and the
+subscription has one connected account; `pro` matches Pro 100/Pro 200/Pro 500
+and therefore stays undecidable, and a multi-account subscription is always
+ambiguous. Claude and Kimi expose no billing tier; plan-key meters report usage,
+never the purchased tier. Quota percentages are never used to infer a tier.
+
+The collapsed ranking row shows the subscription and account count, unit cost,
+30-day tokens and provider quota. Expanding the row reveals the monthly fee,
+calculation, official source link and check date, plus the existing tier
+controls. The methodology fold carries the definition and exchange rate.
+Owner and provider sources retain their evidence. Verify with
+`tests/oauth/test_subscription_pricing.py`,
+`tests/oauth/test_subscription_tiers.py`, `tests/api/test_oauth_usage_api.py`,
+`frontend/src/features/settings/subscription-usage.test.ts`, and
+`tests/frontend/test_settings_subscription_directory_browser.py` and
+`test_settings_subscription_progressive_browser.py`; viewport screenshots live
+under `docs/evidence/subscription-tier-ranking-20261125/` and
+`docs/evidence/subscription-detail-progressive-20261126/`.
+
+## Plan quota: the vendor's own meters
+
+A coding plan's remaining allowance is provider accounting, never a local
+estimate: `lib/provider/plan_quota.py` holds the one registry that maps a
+subscription provider id to the reader that asks that vendor, and
+`GET /api/v4/oauth/usage/quotas` publishes its answer as `planQuotas` beside
+the local `$/Tokens/Requests` record. That route may spend seconds on vendor
+network reads, so the local record has its own fast route: the browser holds
+one quota read per Settings opening, paints the last successful reading while
+the refresh runs, and names a failure with a retry instead of blocking the
+record. A reader returns either the vendor's meters
+(`windows[]` with `used_percent`, `remaining_percent`, `resets_at`) or an
+explicit `unavailable` plus a `reason`; every requested plan gets an entry, and
+the reason is repeated per connected account so the Settings account row can
+name it.
+
+The reason vocabulary is the contract's: `not_connected`, `unauthorized` /
+`entitlement` (the provider refused this key), `account_credential_required`
+(the vendor exposes quota only to an account-level credential),
+`usage_not_integrated` (no reader for that vendor yet), `network_failed`,
+`credential_unavailable`, `shape_drift`, `http_<status>`. A plan is never
+rendered as `0%` and never borrows the local record when the vendor did not
+answer.
+
+Alibaba Model Studio is the measured `account_credential_required` case. The
+personal Token Plan percentage is the console action
+`zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage`, which the official
+`bl usage token-plan` command calls through the
+`bailian-cs.console.aliyun.com` gateway; both the command and the gateway
+require a console access token (or an Aliyun AccessKey exchange). The team
+OpenAPI `GET /tokenplan/subscription/stats` and `/seat-detail` on
+`modelstudio.cn-beijing.aliyuncs.com` require a Date header and an ACS-signed
+AccessKey. A Token Plan key (`sk-sp-…`) authenticates inference only:
+`GET /compatible-mode/v1/models` answers 200 and a chat request answers 429
+with the plan's exhaustion/reset instant, but the console gateway rejects the
+key with `BailianGateway.Login.NotLogined`, the OpenAPI gateway with
+`InvalidAccessKeyId.NotFound`, and every non-chat path on the token-plan host
+is 404 or the chat handler's 400. OpenCode Go is the readable counterpart
+(`GET /inference/go/v1/usage` with the plan key). Command Code is the other
+readable plan: the same Bearer key reads `GET /alpha/whoami?limits=1` and then
+`GET /alpha/billing/credits?orgId=…`, whose `credits.windowLimits` states the
+rolling 5-hour (`fiveHour`) and `weekly` meters as used/cap credit values with
+an epoch-millisecond `resetAt`; `lib/provider/command_code_usage.py` publishes
+exactly those two windows and never a monthly percentage, because the payload
+states remaining credits rather than the plan's monthly pool. OpenDesign is
+the second `account_credential_required` case: its plan key authenticates the
+`amr-link.open-design.ai` inference/models host only (`/v1/usage` is 404),
+while `GET amr-api.open-design.ai/api/v1/wallet/balance` requires the
+signed-in console control key. The probe log, the per-provider audit and the
+minimal account-credential plan are in
+`docs/evidence/subscription-quota-20261125/`.
+
+Verify with `tests/providers/test_plan_quota.py`,
+`tests/providers/test_opencode_go_usage.py`,
+`tests/providers/test_command_code_usage.py`,
+`tests/api/test_oauth_usage_api.py`,
+`frontend/src/features/settings/quota-reason.test.ts` and the plan-account
+browser journey.
 
 ## Billing flow
 `lib.cost.compute_cost` is the rate engine used by charging and user-visible
@@ -693,15 +877,17 @@ Verify `test_alipay_admission` and `test_alipay_payment_settlement`: independent
 RSA checks, bad merchant/amount/no-order refusals, opaque wallets, same-millisecond
 orders, storage restart, concurrent delivery, committed lost ACKs and public HTTP.
 
-## Direct subscription OAuth account boundary
+## Subscription account model
 
-Direct OAuth is provider-scoped, not an account inventory. Desktop subscription adapter auth files are a separate authority; their IDs do not identify direct OAuth credentials. The direct mutation endpoints reject undeclared fields rather than applying unsupported account selectors to the provider-wide credential.
+**Vocabulary.** A *subscription* is the upstream product the owner buys, identified by its model-routing provider id (`codex`, `claude`, `kimi`, `opencode_go`, `bailian_token_plan`, …). Its *method* is how an account authenticates: `oauth` (browser/device sign-in) or `plan_key` (a plan-scoped API key). An *account* is one authorized credential of that subscription; a subscription has one or more. The *default account* is preferred by ranking, and changing it never grants or revokes supply. `lib/oauth/subscriptions.py` is the single catalogue of this vocabulary; `lib/oauth/accounts.py` owns account lifecycle for both methods.
+
+Direct OAuth is account-scoped for Codex and singleton for Claude/Kimi. Desktop subscription adapter auth files are a separate authority; their IDs do not identify direct OAuth credentials. The direct mutation endpoints reject undeclared fields rather than applying unsupported account selectors to a provider-wide credential. Plan-key accounts are ordinary routing credentials: the credential owns the encrypted key and model grants, while the private account row adds alias, default selection and the key fingerprint.
 
 **Problem.** A server-side code exchange can complete after another login replaced its flow or logout cancelled it. **Decision.** Bind the final credential write to the same pending provider, owner and flow generation. This fences the local write, not the upstream grant. **Alternatives rejected.** A pre-network check alone leaves the publication race open; separate account files would introduce another credential authority.
 
-The internal `lib/oauth/accounts.py` lifecycle service stores private subscription metadata in the existing owner/tenant model-routing aggregate and encrypted token generations in its existing vault. A metadata revision fences management commands; a different, immutable secret reference fences the authorization generation. Rename and default changes do not replace a generation. Removing the default clears the selection rather than choosing another account. Generic routing projections do not advertise account records or resolve their vault references. SQL and native commit paths check staged reference existence inside the commit fence; cleanup retains references in the current aggregate. Obsolete and abandoned staged references are reclaimed by the existing orphan collector. The internal Codex account flow completes a browser PKCE exchange with exact state or polls a bound device grant. It requires the returned bearer to prove the same upstream account as its token metadata and writes only through the account lifecycle service. Python request groups expand each scoped grant into one candidate per authorized account generation (default first, stable order) from their issuing routing snapshot and bind the selected generation per slot; native application routes pin the exact generation from their issuing routing snapshot. An aggregate without scoped account metadata keeps legacy behavior; a scoped aggregate without a default refuses the Codex route. Python checks the bound generation again at wire dispatch. A caller-pinned binding treats a rejection as terminal rather than invoking the legacy refresh or rotating credentials; a router-selected binding (`subscription_account_rotation`) retires only the rejected generation and rotates to a sibling account authorized by the same scoped grant, never to the legacy singleton or another provider. The admin-scoped `/api/v4/oauth/accounts` API lists Codex accounts and accepts exact revisioned management via `/commands`; `/flows/{flow_id}` reads one owner/tenant-bound flow. `contracts/oauth_accounts_v1.schema.json` owns its generated account client. Browser completion requires the code and state (paste the full callback URL in the UI); device flow uses explicit poll commands at the returned interval. Linking an account neither imports the legacy credential nor selects a default, and removing the default never falls back. The explicit `admit_supply` command can initialize a clean owner's Codex route from a fresh first-party catalog for the named account. Only observed, visible wires matching maintained official model identities gain exact account/wire grants through normal registration and revision CAS. Scoped catalog requests require server-side subscription egress: the shared route authority refuses desktop relay routes before the vault credential is read, and catalog HTTP does not follow redirects. Linkage or changing the default does not grant supply; this initial-admission command refuses to replace an existing provider. Legacy catalog reconciliation cannot rewrite scoped Codex supply. Scoped credentials require explicit reauthorization when expired or rejected (a Python or settled native HTTP 401 marks only the selected generation). The native path neither retries, refreshes, nor switches accounts on that rejection; Python's router-selected path excludes the retired generation's slots and serves the unchanged request from a sibling account or an API-key route, while a caller-pinned Python binding surfaces the rejection unchanged. Legacy singleton refresh is unchanged.
+The internal `lib/oauth/accounts.py` lifecycle service stores private subscription metadata in the existing owner/tenant model-routing aggregate and encrypted token generations in its existing vault. Every account row carries `method` (`browser`, `device`, or `api_key`) and, for a plan-key account, `credential_id`; OAuth rows own a `oauth_…` token generation and plan-key rows keep an empty `secret_reference` because the routing credential owns the key. Legacy OAuth rows without these fields upgrade as `browser` on the next normalized write. A metadata revision fences management commands; a different, immutable secret reference fences the authorization generation. Rename and default changes do not replace a generation. Removing the default clears the selection rather than choosing another account. Generic routing projections do not advertise account records or resolve their vault references. SQL and native commit paths check staged reference existence inside the commit fence; cleanup retains references in the current aggregate. Obsolete and abandoned staged references are reclaimed by the existing orphan collector. The internal Codex account flow completes a browser PKCE exchange with exact state or polls a bound device grant. It requires the returned bearer to prove the same upstream account as its token metadata and writes only through the account lifecycle service. Python request groups expand each scoped grant into one candidate per authorized account generation (default first, stable order) from their issuing routing snapshot and bind the selected generation per slot; native application routes pin the exact generation from their issuing routing snapshot. An aggregate without Codex OAuth account rows keeps legacy behavior even when the unified inventory holds other subscriptions' plan-key rows; a Codex-scoped aggregate without a default refuses the Codex route. Python checks the bound generation again at wire dispatch. A caller-pinned binding treats a rejection as terminal rather than invoking the legacy refresh or rotating credentials; a router-selected binding (`subscription_account_rotation`) retires only the rejected generation and rotates to a sibling account authorized by the same scoped grant, never to the legacy singleton or another provider. The admin-scoped `/api/v4/oauth/subscriptions` directory lists every subscription with its method, connection state, account counts, default and model count. `/api/v4/oauth/accounts?provider=<id>` lists any subscription's accounts and accepts exact revisioned management via `/commands`; `/flows/{flow_id}` reads one owner/tenant-bound flow. `contracts/oauth_accounts_v1.schema.json` owns both generated clients; `scripts/gen_oauth_accounts.py --check` rejects drift. Plan-key `add` verifies the key against the plan's authenticated `/models` listing, rejects a duplicate fingerprint, and creates or reuses the ProviderAccess with one new credential whose authorization covers every confirmed Offering. `reauth` with `method=api_key` replaces that credential's secret generation without changing the account id. `remove` deletes the credential; removing the last account removes the provider and disconnects the subscription. Alias and default commands create the private row lazily for a legacy connected key, so no migration pass is required. Browser completion requires the code and state (paste the full callback URL in the UI); device flow uses explicit poll commands at the returned interval. Linking an account neither imports the legacy credential nor selects a default, and removing the default never falls back. The explicit `admit_supply` command can initialize a clean owner's Codex route from a fresh first-party catalog for the named account. Only observed, visible wires matching maintained official model identities gain exact account/wire grants through normal registration and revision CAS. Scoped catalog requests require server-side subscription egress: the shared route authority refuses desktop relay routes before the vault credential is read, and catalog HTTP does not follow redirects. Linkage or changing the default does not grant supply; this initial-admission command refuses to replace an existing provider. Legacy catalog reconciliation cannot rewrite scoped Codex supply. Scoped credentials require explicit reauthorization when expired or rejected (a Python or settled native HTTP 401 marks only the selected generation). The native path neither retries, refreshes, nor switches accounts on that rejection; Python's router-selected path excludes the retired generation's slots and serves the unchanged request from a sibling account or an API-key route, while a caller-pinned Python binding surfaces the rejection unchanged. Legacy singleton refresh is unchanged.
 
-Router-selected account generations also rotate on quota exhaustion: a subscription-quota 429 records a `subscription_account`-scoped cooldown in the requesting owner's health table, honoring the provider-named reset window (`RateLimitError.retry_after_s`), and durably excludes only that generation's slots for the call. The compiler skips expired sign-ins and cooled accounts, so the next request selects a sibling account or an API-key route without re-contacting the exhausted window. One account's credential-source outage excludes only slots bound to that same account; bound and legacy-unbound slots are different sources. A verified provider success clears only its own account fact. Quota snapshots are recorded per bound account (`oauth_codex:<account_id>`, never the provider-wide key that would conflate linked accounts); the compiler ranks fresher accounts above nearly-spent ones and skips an account whose window is fully spent with a future reset, while stale or rolled projections are ignored. Specs: `tests/model_routing/test_subscription_account_rotation.py`.
+Router-selected account generations also rotate on quota exhaustion: a subscription-quota 429 records a `subscription_account`-scoped cooldown in the requesting owner's health table, honoring the provider-named reset window (`RateLimitError.retry_after_s`), and durably excludes only that generation's slots for the call. The compiler skips expired sign-ins and cooled accounts, so the next request selects a sibling account or an API-key route without re-contacting the exhausted window. One account's credential-source outage excludes only slots bound to that same account; bound and legacy-unbound slots are different sources. A verified provider success clears only its own account fact. Quota snapshots are recorded per account through `account_quota_cache_key` (`oauth_codex:<account_id>` for Codex, `subscription:<provider>:<account_id>` for a plan key), never a provider-wide key that would conflate linked accounts; the compiler ranks fresher accounts above nearly-spent ones and skips an account whose window is fully spent with a future reset, while stale or rolled projections are ignored. A plan key's account identity is deterministic from its credential, so legacy connected plans project one account without a row. Provider usage readers return one reading per account and publish the same secret-free snapshot routing consumes; one key's 401/403/shape drift stays an explicit unavailable entry beside its siblings. Specs: `tests/model_routing/test_subscription_account_rotation.py`, `tests/providers/test_opencode_go_usage.py`, `tests/api/test_oauth_accounts_api.py`, `tests/oauth/test_codex_binding_evidence.py`, `tests/model_routing/test_codex_account_bound_execution.py`.
 
 ### Account attribution evidence boundary
 
@@ -746,6 +932,10 @@ The existing bounded catalog worker doubles stable-poll intervals up to one hour
 
 ## Coding-plan subscriptions
 
+**Multi-account plans.** Every plan-key template is a multi-account subscription. Settings → 订阅登录 → a plan opens its account inventory: Add account verifies the pasted key, then the same card lists each key as an independent account with its own alias, default selection, provider meters and Remove/Replace-key actions. Routing ranks the default first, rotates to a sibling on quota exhaustion or rejection, and removes the provider only when its last account is removed. The card's model count is the confirmed Offering count, identical to the Provider badge.
+
+**Problem.** One plan key was the subscription, so a second paid key required a second Provider and the two views disagreed on identity, roster and disconnect. **Decision.** The routing credential is the plan-key account, linked to the private account row by `credential_id`; Settings and routing read one projection. **Alternatives rejected.** One Provider per key duplicates the roster and splits the card identity; a second key store splits credential authority; frontend-only aliases cannot drive the default or status; forcing Claude/Kimi OAuth into account generations would require a second per-account refresh authority, so those two cards remain single-account until that owner exists.
+
 Settings → 订阅登录 also connects coding plans. Mechanisms and terms were
 checked against each vendor's official documentation on 2026-11-06; the
 OpenCode Go facts were checked on 2026-11-24.
@@ -786,6 +976,8 @@ ids, so the two views cannot disagree (OpenCode Go previously read 37 vs 27).
 | Volcengine Ark Coding Plan | `ark_coding_plan` | personal development; plan quota applies only inside AI coding tools, not to API calls |
 | MiniMax M Plan | `minimax_mplan` | any OpenAI- or Anthropic-compatible tool; interactive personal use |
 | OpenCode Go | `opencode_go` | coding-agent traffic; identify the client and send a stable `x-opencode-session`; traffic is monitored for abuse that degrades other users |
+| Open Design | `opendesign` | external agents (Claude Code, Codex, OpenCode, Hermes and others) are supported; API and the OpenDesign app share the plan's Coding Plan credits and windows |
+| Command Code | `command_code` | Provider API for external clients; GOAT and above meter API calls against plan credits, while the Go allowance never pays an API request; subscriptions are sold only through commandcode.ai |
 
 Never make Bailian, Tencent or Ark models the default for background jobs such
 as titles, translation or evaluations. Plan Offerings carry no price tier, so
@@ -809,12 +1001,58 @@ training-permission setting. All 27 roster models now have official Model
 facts; Qwen4-Max, Muse Spark 1.2, MiniMax M3.1 Flash, Hy3 and Hy4 Preview were
 registered on 2026-11-24, so every plan Deployment admits as `ready`.
 
+**Open Design.** Facts were checked on 2026-11-26. `opendesign` is OpenDesign
+Cloud's OpenAI-compatible link
+endpoint `https://amr-link.open-design.ai/v1`; the key is created at
+`https://open-design.ai/cloud/api-keys`, and API calls share the workspace's
+Coding Plan credits with the app. The cold-start roster is the Coding Plan
+models a paid workspace lists; the authenticated `/v1/models` listing settles
+membership, and Top Models stay out because a Go workspace cannot use them.
+DeepSeek V4.1 Flash Eco is the same model's slower serving tier and rides the
+V4.1 Flash recipe's `request_ids`. The plan key cannot read the wallet
+percentage: `/v1/usage` on the link host answers 404, while
+`GET https://amr-api.open-design.ai/api/v1/wallet/balance` requires the
+signed-in console control key. The account row therefore states
+`account_credential_required`.
+
+**Command Code.** `command_code` is Command Code's Provider API at
+`https://api.commandcode.ai/provider/v1` (OpenAI Chat Completions, OpenAI
+Responses and Anthropic Messages). The same key authenticates the CLI and the
+API. Its `/provider/v1/models` listing is public and states each model's
+`supported_endpoints`; discovery projects those into `api_faces`, so a
+decision-only `/v1/systemone` row is not chat supply. Because a public listing
+proves reachability rather than key possession, plan Connect also calls
+`GET /alpha/whoami?limits=1` with the pasted key before staging a credential.
+The static fallback seeds the public listing's models whose exact identity has
+maintained Model facts; the authenticated listing supplies the rest. GOAT and
+above meter API calls against included credits; the $1 Go plan's allowance
+never pays an API request.
+
+**Subscription value comparison.** Settings → 订阅登录 leads with a
+subscription-level ranking. Effective unit cost = monthly price (per connected
+account) ÷ tokens actually used in the local record over the plan's 30-day
+billing period; the dollar amount stays the existing public-API-price
+equivalent, never provider billing. Quota utilization is the provider's own
+meter for the tightest account in its longest window. Prices live in
+`lib/oauth/subscription_pricing.py`, which admits only an unambiguous official
+list price (Bailian Pro ¥200/month). A plan that publishes several tiers
+(OpenCode Go, Tencent) is `ambiguous`; a plan with no published price is
+`unknown`; a published price with no connected account is
+`account_not_connected`. Those rows stay visible with the missing input named
+and never enter the ranking. CNY prices use the shared display exchange rate
+(`lib.pricing`) and the rate travels with the projection; a missing rate is
+explicit rather than guessed. Multi-account subscriptions sum their local
+usage and use the tightest account's quota; the per-account rows remain under
+a disclosure. Specs: `tests/oauth/test_subscription_pricing.py`,
+`frontend/src/features/settings/subscription-usage.test.ts` and
+`tests/frontend/test_settings_subscription_directory_browser.py`.
+
 OpenCode publishes each Go plan's own meters at
 `GET https://opencode.ai/inference/go/v1/usage` with the plan's API key as a
 `Bearer` credential: `rolling` (5-hour), `weekly` and `monthly` each state
 `status`, the used `percent` and `resetsAt`. `lib/provider/opencode_go_usage.py`
 reads them for the connected plan on a Settings open and
-`GET /api/v4/oauth/usage` returns them as `planQuotas`; the plan card renders
+`GET /api/v4/oauth/usage/quotas` returns them as `planQuotas`; the plan card renders
 these provider meters beside the local record. A missing key (401), an
 uncovered key (403), an unreachable endpoint or a drifted body stays an
 explicit `unavailable` reason — never a zero or a local estimate. Specs:
@@ -835,6 +1073,11 @@ Owner steps:
 - Bailian, Tencent, Ark, MiniMax, OpenCode Go, or a Kimi Code console key:
   open the card's 获取 Key link and create the plan key; paste it into the card
   and press 连接; pick a plan model in the composer for interactive work.
+
+Open Design and Command Code use the same Connect flow: the card's 获取 Key
+link opens the OpenDesign Cloud API-key page or Command Code's API-keys page;
+paste the plan key and press 连接. Command Code's facts were checked on
+2026-11-26.
 
 Specifications: `tests/oauth/test_kimi_oauth.py` (device grant, refresh and
 expiry against a fake `auth.kimi.com`), `tests/oauth/test_kimi_subscription.py`
@@ -879,6 +1122,7 @@ scenarios of `tests/frontend/test_settings_import_oauth_lifecycle.py`.
 | Model-routing entity/policy | `lib/model_routing/` | v2 contract, Sidecar operation, API and migration tests |
 | New provider network call | `lib/byo/byo_egress.py` | use-time guard tests and failure redaction |
 | OAuth wire behavior / Codex earned-reset signal | focused `lib/oauth/` module, `codex_usage.py` | `outbound.py`, provider integration tests, OAuth status projection, logout lifecycle, typed notification tests |
+| Subscription account lifecycle | `lib/oauth/subscriptions.py`, `accounts.py`, `plan_accounts.py` | `contracts/oauth_accounts_v1.schema.json`, compiler/dispatch quota ranking, account API and Settings browser tests |
 | Daily key health/admission | `lib/key_stats/` | dispatcher picker and optional-work policy tests, key-stats persistence specs |
 | Model rate / wallet/ledger mutation | `lib/pricing/`, `lib/billing/` | `lib/cost.py` tests, billing settlement, idempotency, rollback, janitor tests |
 | Rate policy | `lib/rate_limit/rate_limit_api.py` | shared store and response headers |
@@ -890,7 +1134,8 @@ pytest -q tests/identity/test_identity_contract.py tests/api/test_api_keys.py te
 pytest -m unit -q tests/oauth/test_oauth_outbound.py tests/oauth/test_oauth_exchange_errors.py tests/oauth/test_codex_usage_reset.py tests/oauth/test_codex_usage_reset_notice.py tests/llm_dispatch/test_key_stats_model_exhaustion.py tests/llm_dispatch/test_key_stats_no_429_auto_disable.py tests/key_stats/test_key_stats_persistence.py
 pytest -q tests/cost/test_cost.py tests/billing/test_billing.py tests/storage_authority_sql/test_rate_limit_store.py
 pytest -m unit -q tests/oauth/test_kimi_oauth.py tests/oauth/test_kimi_subscription.py tests/providers/test_subscription_plan_templates.py tests/providers/test_subscription_settings_cards.py
-pytest -q tests/model_routing/test_subscription_account_rotation.py
+pytest -q tests/model_routing/test_subscription_account_rotation.py tests/api/test_oauth_accounts_api.py tests/providers/test_opencode_go_usage.py
+pytest -q tests/frontend/test_settings_subscription_directory_browser.py tests/frontend/test_settings_plan_accounts_browser.py tests/frontend/test_settings_oauth_account_api_browser.py
 ```
 
 Use `rg --files tests | rg '(identity|api_key|model_routing|oauth|billing|cost|rate_limit)'`

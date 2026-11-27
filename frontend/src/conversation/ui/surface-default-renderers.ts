@@ -55,9 +55,9 @@ export function renderDefaultBlock(
   }
   if (block.kind === 'tool') {
 
-    if (isNativeProgramGateway(block.round ?? { toolName: block.name })) {
+    if (isNativeProgramGateway({ ...block.round, toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs })) {
       renderProgramExecutionCard(node, { ...block.round, toolName: block.name,
-        toolArgs: block.input, status: block.round?.status ?? block.result?.status, result: block.result });
+        toolArgs: block.input ?? block.round?.toolArgs, status: block.round?.status ?? block.result?.status, result: block.result });
       return;
     }
 
@@ -245,7 +245,17 @@ export function renderDefaultTurnFooter(
   turn: ConversationTurnViewModel,
 ): void {
   node.replaceChildren();
-  if (turn.actor === 'human' || !turn.finish) return;
+  if (turn.actor === 'human') {
+    const translation = turn.metadata.translation;
+    if (!translation.failed || turn.commandPending) return;
+    const failed = node.ownerDocument.createElement('span');
+    failed.className = 'finish-tag warn translation-failed';
+    failed.textContent = 'Translation failed';
+    if (translation.failureDetail) failed.title = translation.failureDetail;
+    node.appendChild(failed);
+    return;
+  }
+  if (!turn.finish) return;
   const status = node.ownerDocument.createElement('span');
   status.className = `conversation-finish conversation-finish--${turn.finish.tone}`;
   status.textContent = [turn.finish.label, turn.finish.detail]

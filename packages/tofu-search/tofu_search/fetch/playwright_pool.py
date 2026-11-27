@@ -30,7 +30,8 @@ from tofu_search.log import get_logger
 logger = get_logger(__name__)
 
 __all__ = [
-    'PlaywrightPool', 'run_browser_blocking', 'bind_browser_blocking', 'open_browser_context', 'close_browser_context',
+    'PlaywrightPool', 'PlaywrightPolicyRefusal', 'run_browser_blocking', 'bind_browser_blocking',
+    'open_browser_context', 'close_browser_context',
 ]
 
 # Default UA for browser contexts (the fetch/auth/search tasks all used the
@@ -162,6 +163,51 @@ async def _await_result(value):
     return await value if inspect.isawaitable(value) else value
 
 
+class PlaywrightPolicyRefusal(RuntimeError):
+    """A browser render cannot safely enforce the caller's source bans."""
+
+    reason = 'browser_policy_unenforceable'
+
+
+def _current_deployment_bans():
+    """The operator bans visible in THIS process right now.
+
+    ``search.skip_domains`` is deployment-wide: a host Settings save reloads
+    it into the package-wide config via ``configure()``. A call-bound snapshot
+    (the host's worker submission) deliberately does not see that later write,
+    so browser admission must also consult the current package config. This is
+    still the process's mirror of the host setting, not the persisted file: a
+    save performed in another process is not visible here.
+
+    Reading is fail-closed: an unreadable/malformed current policy is not
+    evidence that no ban exists.
+    """
+    from tofu_search import config as config_module
+    try:
+        with config_module._lock:
+            current = config_module._global_config
+        return set(current.skip_domains or ())
+    except Exception:
+        raise PlaywrightPolicyRefusal(
+            'Browser rendering is unavailable: the current search.skip_domains '
+            'policy could not be read, so an operator ban cannot be ruled out. '
+            'This render was not started; direct HTTP remains available.'
+        ) from None
+
+
+def _check_render_policy(config):
+    captured = set(getattr(config, 'skip_domains', None) or ())
+    # A non-empty captured list already refuses; only an apparently empty one
+    # depends on proving the current deployment policy is empty too.
+    if captured or _current_deployment_bans():
+        raise PlaywrightPolicyRefusal(
+            'Browser rendering is unavailable while search.skip_domains is non-empty: '
+            'Chromium service-worker and background requests cannot be guaranteed '
+            'to obey source bans. This render was not started; direct HTTP can '
+            'still be used with its per-request ban checks.'
+        )
+
+
 class _TaskDispatch:
     """Compatibility put interface dispatches immediately without an execution queue."""
     def __init__(self, pool):
@@ -277,9 +323,20 @@ class PlaywrightPool:
                 browser.close()
 
     def _submit_payload(self, payload):
-        runtime = self._get_runtime()
         is_kind = isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[0], str)
         kind, body = payload if is_kind else ('fetch', payload)
+        # Refuse before even starting the shared browser. The binding captured
+        # at admission belongs to this call, never to the shared resource or a
+        # different owner's concurrent call. Copy the mutable ban set, and let
+        # the check also read the deployment-wide list current now, so a task
+        # accepted under an empty list sees a later Settings update.
+        config = None
+        if kind in ('fetch', 'auth_fetch', 'auth_search'):
+            from tofu_search.config import get_config
+            config = get_config()
+            config = config.copy(skip_domains=set(config.skip_domains or ()))
+            _check_render_policy(config)
+        runtime = self._get_runtime()
         with self._lock:
             legacy = self._kind_handlers.get(kind)
             custom = self._async_kind_handlers.get(kind)
@@ -296,20 +353,26 @@ class PlaywrightPool:
                 return await handlers[kind](browser, body)
             logger.warning('Unknown Playwright task kind=%r', kind)
             return None
+        if config is not None:
+            from tofu_search.config import bind_call_config
+            with bind_call_config(config):
+                return runtime.submit(action, needs_resource=legacy is None)
         return runtime.submit(action, needs_resource=legacy is None)
 
     def submit_task(self, kind, payload):
         """Admit one owned render call; result/cancel settle after context cleanup."""
         return self._submit_payload((kind, payload))
 
-    def _wait_call(self, call, timeout):
+    def _wait_call(self, call, timeout, *, wait_call=None):
         try:
-            return call.result(timeout)
+            return call.result(timeout) if wait_call is None else wait_call(call, timeout)
         except FutureTimeout:
             call.cancel_and_join()
             return None
         except CancelledError:
             return None
+        except PlaywrightPolicyRefusal:
+            raise
         except Exception as error:
             logger.warning('Playwright call unavailable: %s', error, exc_info=True)
             return None
@@ -409,6 +472,8 @@ class PlaywrightPool:
         Returns a list of result dicts (possibly empty) or None on hard
         error. The engine layer owns the per-site extractor + URL.
         """
+        from tofu_search.config import get_config
+        _check_render_policy(get_config())
         url = (payload or {}).get('url') or ''
         timeout = int((payload or {}).get('timeout') or 20)
         cookies = (payload or {}).get('cookies') or []
@@ -482,6 +547,8 @@ class PlaywrightPool:
             wait_for_rendered_source,
         )
 
+        from tofu_search.config import get_config
+        _check_render_policy(get_config())
         url = (payload or {}).get('url') or ''
         timeout = int((payload or {}).get('timeout') or 20)
         max_chars = (payload or {}).get('max_chars')
@@ -553,6 +620,8 @@ class PlaywrightPool:
 
     async def _do_fetch(self, browser, url, timeout, max_chars):
         """在专用线程内执行：打开页面 → 渲染 → 提取文本。"""
+        from tofu_search.config import get_config
+        _check_render_policy(get_config())
         # Import here to avoid circular imports — html_extract is a sibling module
         from tofu_search.fetch.browser_proxy import anonymous_browser_proxy
         from tofu_search.fetch.rendered_source import (
@@ -641,7 +710,7 @@ class PlaywrightPool:
                 raise ValueError('task kind already registered with a different handler')
             self._async_kind_handlers[kind] = handler
 
-    def _ensure_thread(self):
+    def _ensure_thread(self, *, wait_call=None):
         if not HAS_PLAYWRIGHT:
             return False
         if self._last_fail_ts and time.time() - self._last_fail_ts < 60:
@@ -650,7 +719,8 @@ class PlaywrightPool:
         async def probe(browser):
             return True
         call = runtime.submit(probe)
-        ready = bool(self._wait_call(call, 15))
+        ready = bool(self._wait_call(call, 15) if wait_call is None
+                     else self._wait_call(call, 15, wait_call=wait_call))
         self._thread = runtime._thread
         return ready
 
@@ -664,16 +734,23 @@ class PlaywrightPool:
     def _shutdown(self):
         self.shutdown()
 
-    def ensure_ready(self):
-        return self._ensure_thread()
+    def ensure_ready(self, *, wait_call=None):
+        """Wait for readiness; an optional waiter borrows the owned probe call."""
+        if wait_call is None:
+            return self._ensure_thread()
+        return self._ensure_thread(wait_call=wait_call)
 
     def fetch(self, url, timeout=20, max_chars=None):
+        from tofu_search.config import get_config
+        _check_render_policy(get_config())
         if not HAS_PLAYWRIGHT:
             return None
         call = self._submit_payload((url, timeout, max_chars))
         return self._wait_call(call, timeout + 30)
 
     def fetch_authenticated(self, url, cookies, proxy='', timeout=25, max_chars=None):
+        from tofu_search.config import get_config
+        _check_render_policy(get_config())
         if not HAS_PLAYWRIGHT:
             return None
         call = self.submit_task('auth_fetch', {'url':url, 'timeout':timeout,
@@ -682,6 +759,8 @@ class PlaywrightPool:
 
     def search_authenticated(self, url, cookies, proxy='', timeout=20,
                              extractor_js='[]', wait_selector=''):
+        from tofu_search.config import get_config
+        _check_render_policy(get_config())
         if not HAS_PLAYWRIGHT:
             return None
         call = self.submit_task('auth_search', {'url':url, 'timeout':timeout,

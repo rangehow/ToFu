@@ -48,6 +48,7 @@
   transform: translate(-50%, -50%);
 }
 .w-empty[hidden] { display: none; }
+.w-empty > button { margin-top: var(--space-2); pointer-events: auto; }
 
 /* Loading card: floats over the painted floor while the first reads answer, with their real progress. */
 .w-loader {
@@ -69,7 +70,8 @@
   pointer-events: none;
   animation: w-loader-in 0.3s ease-out;
 }
-.w-loader[hidden] { display: none; }
+.w-loader[hidden], .w-loader i[hidden], .w-loader span[hidden] { display: none; }
+.w-loader .w-loader-action { pointer-events: auto; }
 .w-loader b { font-size: var(--font-size-md); letter-spacing: 0.02em; }
 .w-loader i {
   position: relative;

@@ -28,11 +28,12 @@ loops and terminal settlement adapters.
 import copy
 import hashlib
 import json
+import threading
 from dataclasses import dataclass
 from typing import Any
 
 from lib.log import audit_log, get_logger
-from lib.tasks_pkg.handlers._adapter import run_batch_concurrent
+from lib.tasks_pkg.handlers._adapter import BatchItemOutcome, run_batch_concurrent
 # Reuse chat's canonical seams — DON'T reimplement them here:
 #   • parse_and_repair_tool_args → JSON-decode + schema repair (the
 #     bare-string-`queries` → single-element-array fix lives in ONE place,
@@ -258,9 +259,9 @@ def _build_paper_full_tool_epoch(*, owner_user_id=None, model='', cfg=None,
     drift degrades schema detail but never makes a report request unavailable.
     """
     from lib.tools.gateway import (
-        EXECUTE_TOOLS_NAME,
+        EXECUTE_NAME,
         SEARCH_TOOLS_NAME,
-        local_wire_tools,
+        execute_program_schema, execute_tools_schema, local_wire_tools,
         tool_schema_tokens,
     )
 
@@ -333,7 +334,7 @@ def _build_paper_full_tool_epoch(*, owner_user_id=None, model='', cfg=None,
     ) if budget else copy.deepcopy(executable))
     wire_names = {tool_schema_name(schema) for schema in wire}
     hidden_names = executable_name_set - wire_names
-    gateway_names = {SEARCH_TOOLS_NAME, EXECUTE_TOOLS_NAME}
+    gateway_names = {SEARCH_TOOLS_NAME, EXECUTE_NAME}
     if hidden_names and not gateway_names.issubset(wire_names):
         raise ValueError(
             'paper schema budget hid executable tools without Tool Search')
@@ -351,7 +352,9 @@ def _build_paper_full_tool_epoch(*, owner_user_id=None, model='', cfg=None,
         schema for schema in wire
         if tool_schema_name(schema) in gateway_names
     ]
-    contract_schemas = [*executable, *gateway_schemas]
+    compatibility_schemas = ([execute_tools_schema(), execute_program_schema()]
+                             if gateway_schemas else [])
+    contract_schemas = [*executable, *gateway_schemas, *compatibility_schemas]
     documents = compile_execution_contract_documents(
         contract_schemas,
         authoritative_documents_by_name=ctx.tool_contract_documents_by_name,
@@ -482,17 +485,18 @@ def build_paper_full_tool_epoch(*, owner_user_id=None, model='', cfg=None,
 def apply_paper_tool_epoch_guidance(messages, epoch, *, lang='en', task=None):
     """Append gateway guidance when this arm exposes the gateway."""
     wire_names = {tool_schema_name(schema) for schema in epoch.wire_schemas}
-    if 'search_tools' not in wire_names or 'execute_tools' not in wire_names:
+    gateway = 'execute' if 'execute' in wire_names else 'execute_tools'
+    if 'search_tools' not in wire_names or gateway not in wire_names:
         return False
     if str(lang or '').lower().startswith('zh'):
         guidance = (
             '为控制上下文，部分已授权工具未直接显示。需要这些能力时先调用 '
             'search_tools，再严格使用返回的精确工具名和 arguments_schema 调用 '
-            'execute_tools；不要猜隐藏工具名。')
+            f'{gateway}；不要猜隐藏工具名。')
     else:
         guidance = (
             'To bound context, some authorized tools are not shown directly. '
-            'For such a capability, call search_tools first, then execute_tools '
+            f'For such a capability, call search_tools first, then {gateway} '
             'with the exact returned name and arguments_schema; never guess a '
             'hidden tool name.')
     if any(guidance in str(message.get('content', ''))
@@ -632,15 +636,15 @@ def make_paper_exec_shim(*, task_id, conv_id='', abort=None, cfg=None,
             for value in tool_epoch.discovery_policy_by_name.values())
         shim['_toolExecutionScope'] = 'available'
         shim['_toolEpochHash'] = tool_epoch.epoch_hash
-        from lib.tools.gateway import EXECUTE_TOOLS_NAME, SEARCH_TOOLS_NAME
+        from lib.tools.gateway import EXECUTE_NAME, EXECUTE_TOOLS_NAME, SEARCH_TOOLS_NAME
         wire_names = {
             tool_schema_name(schema) for schema in tool_epoch.wire_schemas}
         shim['_tool_gateway_names'] = [
-            name for name in (EXECUTE_TOOLS_NAME, SEARCH_TOOLS_NAME)
+            name for name in (EXECUTE_NAME, EXECUTE_TOOLS_NAME, SEARCH_TOOLS_NAME)
             if name in wire_names]
         shim['_toolSearchMode'] = (
             'local' if SEARCH_TOOLS_NAME in wire_names else 'off')
-        if EXECUTE_TOOLS_NAME in wire_names:
+        if {EXECUTE_NAME, EXECUTE_TOOLS_NAME} & wire_names:
             # The eligible set shapes hosted-PTC activation/guidance only.
             # Local JavaScript authority is the task catalog plus the ordinary
             # contract, permission, and approval pipeline.
@@ -899,7 +903,7 @@ def _execute_shared_tool(name, args, shim, round_entry, abort):
     from lib.log import audit_log
     from lib.tasks_pkg.executor import _execute_tool_one
     from lib.tasks_pkg.tool_dispatch._flags import _WRITE_TOOLS
-    from lib.tools.gateway import EXECUTE_TOOLS_NAME, normalize_execute_request
+    from lib.tools.gateway import EXECUTE_NAME, EXECUTE_TOOLS_NAME, normalize_execute_request
 
     # Refresh the abort mirror — the shared dispatch reads task['aborted'].
     shim['aborted'] = bool(abort and abort())
@@ -910,14 +914,14 @@ def _execute_shared_tool(name, args, shim, round_entry, abort):
     # against the exact epoch before auditing; checking only the outer gateway
     # would silently erase the paper-specific approval trail.
     approval_names = [name]
-    if name == EXECUTE_TOOLS_NAME:
+    if name in {EXECUTE_NAME, EXECUTE_TOOLS_NAME}:
         normalized = normalize_execute_request(
             args,
             catalog=shim.get('_executable_tool_catalog') or [],
             namespace_by_name=(
                 shim.get('_executableToolNamespaceByName') or {}),
             gateway_call_id=str((round_entry or {}).get('toolCallId') or ''),
-            source='paper_execute_calls',
+            source='paper_execute_calls', unified_entry=(name == EXECUTE_NAME),
             contract_documents_by_name=(
                 shim.get('_toolContractDocumentsByName')
                 if '_toolContractDocumentsByName' in shim else None),
@@ -970,11 +974,116 @@ def _execute_shared_tool(name, args, shim, round_entry, abort):
 from lib.search.search_budget import budgeted_search_tool
 
 
+def _paper_batch_aborted(abort):
+    """Check Stop for whole-search settlement after the shared runner joins."""
+    try:
+        return bool(abort and abort())
+    except Exception:
+        return False  # match the shared runner's predicate exception policy
+
+
+_BATCH_PROGRESS_STATUSES = frozenset({'ok', 'failed', 'invalid', 'cancelled'})
+
+
+def _paper_batch_outcome(result, outcome: BatchItemOutcome, *, kind):
+    """Project a runner receipt and provider evidence to a closed status.
+
+    Only a Stop observed at worker entry skips an occurrence; submit and
+    worker failures do not become cancellations when Stop arrives later.
+    A normal return still needs search diagnostic or fetch content evidence.
+    Unknown shapes never claim success. No provider text enters progress.
+    """
+    if outcome is BatchItemOutcome.STOP_SKIPPED:
+        return False, 'cancelled'
+    if outcome is not BatchItemOutcome.RETURNED or result is None:
+        return False, 'failed'
+    if kind == 'search':
+        if not isinstance(result, tuple) or len(result) != 5:
+            return False, 'failed'
+        # ``result[0]`` is already formatted text; the display rows (and a
+        # vertical payload) are the evidence signal available to this adapter.
+        has_evidence = bool(result[1]) or bool(result[4])
+        diagnostic = result[2]
+        if diagnostic is None:
+            return (True, 'ok') if has_evidence else (False, 'failed')
+        if not isinstance(diagnostic, dict):
+            return False, 'failed'
+        if 'reason' not in diagnostic:
+            return (True, 'ok') if has_evidence else (False, 'failed')
+        reason = diagnostic['reason']
+        if not isinstance(reason, str) or not reason:
+            return False, 'failed'
+        if reason == 'no_matches':
+            return ((False, 'failed') if diagnostic.get('engine_errors')
+                    else (True, 'ok'))
+        return False, 'failed'
+    if not isinstance(result, dict):
+        return False, 'failed'
+    if result.get('error_msg') or not result.get('page_content'):
+        return False, 'failed'
+    return True, 'ok'
+
+
+class _PaperBatchProgress:
+    """Publish one shared-contract progress frame per ORIGINAL occurrence.
+
+    ``done`` is the unique 1-based completion ordinal (not the input index),
+    incremented and published under one lock so concurrent completions cannot
+    publish a decreasing counter. Only the original input index (rendered as
+    ``item N``) and a closed status cross this port; raw queries, URLs and
+    provider diagnostics never do. Progress is non-fatal: a failing event sink
+    is logged, never allowed to fail the tool batch.
+    """
+
+    def __init__(self, total, emit):
+        self._total = total
+        self._emit = emit
+        self._done = 0
+        self._lock = threading.Lock()
+
+    def report(self, index, ok, status):
+        if self._emit is None:
+            return
+        with self._lock:
+            self._done += 1
+            try:
+                self._emit(index, self._total, self._done, bool(ok), status)
+            except Exception as exc:
+                logger.warning(
+                    '[Paper:Report:Tool] batch progress emit failed at item %d '
+                    '(non-fatal): %s', index + 1, exc)
+
+
+def _paper_batch_item_emitter(on_tool_event, *, round_num, tool_name,
+                              tool_call_id, round_entry=None):
+    """Build the adapter's shared ``tool_progress`` publisher, or ``None``."""
+    if on_tool_event is None:
+        return None
+
+    def emit(index, total, done, ok, status):
+        from lib.agent_core.events import EventType, build_event
+        if status not in _BATCH_PROGRESS_STATUSES:
+            status = 'failed'
+        item = f'item {index + 1}'
+        detail = f'{done}/{total} · {item} · {status}'
+        event = build_event(
+            EventType.TOOL_PROGRESS, roundNum=round_num, toolName=tool_name,
+            toolCallId=tool_call_id, detail=detail, batchItem=item,
+            batchDone=done, batchTotal=total, batchOk=bool(ok))
+        start = (round_entry or {}).get('tStart')
+        if start is not None:
+            event['tStart'] = start
+        on_tool_event(event)
+
+    return emit
+
+
 @budgeted_search_tool
 def execute_paper_tool(name, args_str, user_question='', abort=None,
                          force_vertical=None, exec_shim=None, round_entry=None,
                          contract_documents_by_name=None, search_backend=None,
-                         owner_user_id=None, model_budget_admit=None):
+                         owner_user_id=None, model_budget_admit=None,
+                         on_batch_item=None):
     """Execute a tool call from the report agent.
 
     Args:
@@ -1004,13 +1113,21 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
         round_entry: the caller's chat-shaped round entry dict. The shared
             handler finalizes it in place (``results`` + ``status``), and the
             adapter returns those results as the display payload.
+        on_batch_item: optional ``(index, total, done, ok, status)``
+            callback for search/fetch batches. Only the paper adapters pass
+            it; the callback turns each settled ORIGINAL occurrence into the
+            shared ``tool_progress`` frame while the batch is still running.
+            It receives the original input index and a closed status only —
+            never the query, URL or provider diagnostic.
 
     Returns:
         tuple: (tool_content_str, display_results, search_diag, engine_breakdown, verticals)
             - tool_content_str: Formatted text for the LLM.
             - display_results: List of dicts for the frontend (same schema as
               chat mode's tool_result event). In batch search each dict is
-              tagged with ``_q`` (its source query) for per-query grouping.
+              tagged with ``_q`` (its source query) for per-query grouping and
+              ``_queryIndex`` (zero-based input occurrence, including invalid
+              entries) so repeated queries remain distinguishable.
             - search_diag: Diagnostic dict when search returns 0 results, else None.
             - engine_breakdown: Per-engine raw URL breakdown for a single-query
               web_search (mirrors chat); None for batch / fetch_url.
@@ -1059,9 +1176,12 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
         if not queries:
             return 'Error: no query provided', [], None, None, None
 
-        # Build (query, freshness, vertical) specs — mirrors chat's batch path.
+        # Keep a slot for every input occurrence, even invalid/empty entries.
+        # Only valid specs reach the shared concurrent runner; projection below
+        # merges its ordered results back into these original positions.
         query_specs = []
-        for qobj in queries[:5]:
+        query_slots = []
+        for qobj in queries:
             if isinstance(qobj, dict):
                 q = qobj.get('query', '')
                 f = qobj.get('freshness', '') or freshness
@@ -1069,25 +1189,29 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
             elif isinstance(qobj, str):
                 q, f, v = qobj, freshness, batch_vertical
             else:
-                continue
+                q, f, v = None, freshness, batch_vertical
             # A forced vertical (e.g. the recommend engine's 'academic') wins
-            # over the model's choice — the robust JSON-API path is guaranteed
-            # by code, not left to the model's discretion.
+            # over the model's choice, including the per-query choice.
             if force_vertical:
                 v = force_vertical
-            if q and q.strip():
-                query_specs.append((q.strip(), f, v))
-        if not query_specs:
-            return 'Error: no valid query provided', [], None, None, None
+            spec = ((q.strip(), f, v)
+                    if isinstance(q, str) and q.strip() else None)
+            query_slots.append(spec)
+            if spec is not None:
+                query_specs.append(spec)
 
-        query_list = [q for q, _, _ in query_specs]
-        single = len(query_specs) == 1
+        single = len(query_slots) == 1 and len(query_specs) == 1
+        runnable_positions = [index for index, spec in enumerate(query_slots)
+                              if spec is not None]
+        batch_progress = _PaperBatchProgress(len(query_slots), on_batch_item)
+        for index, spec in enumerate(query_slots):
+            if spec is None:
+                batch_progress.report(index, False, 'invalid')
 
         def _search_one(spec):
             q, f, v = spec
             logger.info('[Paper:Report:Tool] web_search query=%r', q[:100])
-            # Reuse chat's helper so vertical search runs CONCURRENTLY (zero
-            # added latency) and we get the engine breakdown for free.
+            # Reuse chat's helper for concurrent vertical search and diagnostics.
             results, search_diag, engine_breakdown, vertical_result = backend.web_search_one(
                 q, user_question, f, vertical=v)
             formatted = backend.format_search_response(
@@ -1095,27 +1219,48 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
             if vertical_result:
                 formatted = backend.vertical_header_for_llm(vertical_result) + formatted
             display = backend.format_search_display(results)
-            return (formatted, display, search_diag, engine_breakdown, vertical_result)
+            return formatted, display, search_diag, engine_breakdown, vertical_result
 
-        ordered = run_batch_concurrent(query_specs, _search_one, max_workers=2, tag='PaperSearch', abort=abort,
-            **({'inherit_context': True} if model_budget_admit is not None else {}))
+        def _on_search_item(runnable_index, _spec, result, outcome):
+            batch_progress.report(runnable_positions[runnable_index],
+                                  *_paper_batch_outcome(result, outcome, kind='search'))
+
+        ordered = run_batch_concurrent(
+            query_specs, _search_one, max_workers=2, tag='PaperSearch', abort=abort,
+            on_item_outcome=_on_search_item, inherit_context=model_budget_admit is not None)
+
+        # Stop still belongs to whole-tool settlement after the join, not to
+        # any individual receipt or a synthetic successful tool_done event.
+        if _paper_batch_aborted(abort):
+            from lib.tools.result_value import TrustedResultText, capture_result
+            text = 'Search batch cancelled; no search results were delivered.'
+            content = TrustedResultText(
+                text, canonical=capture_result(text, execution_status='aborted'))
+            return content, [], None, None, None
 
         all_formatted = []
         all_display = []
         all_verticals = []
         last_diag = None
         engine_breakdown_out = None
-        for idx, item in enumerate(ordered):
-            q = query_list[idx]
+        successful_items = 0
+        ordered_items = iter(ordered)
+        for idx, spec in enumerate(query_slots):
+            if spec is None:
+                all_formatted.append(
+                    f'Search item {idx + 1}: invalid or empty query; not executed.')
+                continue
+            q, _, _ = spec
+            item = next(ordered_items)
             if item is None:
-                all_formatted.append(f'Search for "{q}" failed: internal error')
+                all_formatted.append(
+                    f'Search item {idx + 1} for "{q}" failed or was cancelled (see logs).')
                 continue
             formatted, display, diag, engine_breakdown, vertical_result = item
-            # Tag each result with its source query so the frontend can group
-            # batch results under per-query subheaders (chat parity).
-            for dr in display:
-                dr['_q'] = q
-            all_display.extend(display)
+            successful_items += 1
+            # _q retains chat's grouping, while _queryIndex preserves the exact
+            # occurrence when a query is repeated with different parameters.
+            all_display.extend(dict(dr, _q=q, _queryIndex=idx) for dr in display)
             if diag:
                 last_diag = diag
             # engine_breakdown only renders for a single-query search (chat
@@ -1127,13 +1272,20 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
             if v_payload:
                 v_payload = dict(v_payload)
                 v_payload['query'] = q
+                v_payload['_queryIndex'] = idx
                 all_verticals.append(v_payload)
             if not single:
-                all_formatted.append(f'=== Search: {q} ===\n{formatted}')
+                all_formatted.append(
+                    f'=== Search: {q} ===\nSearch item {idx + 1}\n{formatted}')
             else:
                 all_formatted.append(formatted)
 
         tool_content = '\n\n'.join(all_formatted)
+        if not successful_items:
+            from lib.tools.result_value import TrustedResultText, capture_result
+            tool_content = TrustedResultText(
+                tool_content,
+                canonical=capture_result(tool_content, execution_status='error'))
         # Only propagate diag if we ended up with 0 display results
         final_diag = last_diag if not all_display else None
         return (tool_content, all_display, final_diag,
@@ -1157,6 +1309,7 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
         if not urls:
             return 'Error: no url provided', [], None, None, None
 
+        url_slots = []
         url_list = []
         for uobj in urls:
             if isinstance(uobj, dict):
@@ -1164,21 +1317,32 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
             elif isinstance(uobj, str):
                 u = uobj
             else:
-                continue
-            if u and u.strip():
-                url_list.append(u.strip())
+                u = ''
+            u = u.strip() if isinstance(u, str) else ''
+            url_slots.append(u or None)
+            if u:
+                url_list.append(u)
+        runnable_positions = [index for index, url in enumerate(url_slots)
+                              if url is not None]
+        batch_progress = _PaperBatchProgress(len(url_slots), on_batch_item)
+        for index, url in enumerate(url_slots):
+            if url is None:
+                batch_progress.report(index, False, 'invalid')
         if not url_list:
             return 'Error: no valid url provided', [], None, None, None
 
-        def _fetch_one(u):
-            logger.info('[Paper:Report:Tool] fetch_url url=%.100s', u)
-            # Reuse chat's helper so binary-asset staging, content filtering,
-            # rejected-scheme handling and filtered-vs-raw char counts all
-            # match chat exactly.
-            return backend.fetch_url_one(u, user_question, fetch_reason='')
+        def _fetch_one(url):
+            logger.info('[Paper:Report:Tool] fetch_url url=%.100s', url)
+            # Reuse chat's asset staging, content filtering and URL handling.
+            return backend.fetch_url_one(url, user_question, fetch_reason='')
 
-        ordered = run_batch_concurrent(url_list, _fetch_one, max_workers=3, tag='PaperFetch', abort=abort,
-            **({'inherit_context': True} if model_budget_admit is not None else {}))
+        def _on_fetch_item(runnable_index, _url, result, outcome):
+            batch_progress.report(runnable_positions[runnable_index],
+                                  *_paper_batch_outcome(result, outcome, kind='fetch'))
+
+        ordered = run_batch_concurrent(
+            url_list, _fetch_one, max_workers=3, tag='PaperFetch', abort=abort,
+            on_item_outcome=_on_fetch_item, inherit_context=model_budget_admit is not None)
 
         all_parts = []
         all_display = []
@@ -1197,8 +1361,11 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
             page_content = item['page_content']
             filtered_chars = item['filtered_chars']
             if page_content:
+                note = (' [HTTP status unknown: the browser did not report the final '
+                        'document status; content is unverified.]'
+                        if item.get('browser_status_unknown') else '')
                 all_parts.append(
-                    f"Content from {u} ({filtered_chars:,} chars):\n\n{page_content}")
+                    f"Content from {u} ({filtered_chars:,} chars):\n\n{page_content}{note}")
             else:
                 all_parts.append(fetch_failure_text(item))
         return join_fetch_results(all_parts, '\n\n---\n\n'), all_display, None, None, None
@@ -1305,10 +1472,18 @@ def make_research_tool_executor(messages, *, user_question, abort_signal,
                 })
             if model_budget_admit is not None and fn_name in {'web_search', 'fetch_url'}:
                 _extra.update(owner_user_id=owner_user_id, model_budget_admit=model_budget_admit)
+            if on_tool_event and fn_name in {'web_search', 'fetch_url'}:
+                _extra['on_batch_item'] = _paper_batch_item_emitter(
+                    on_tool_event, round_num=rn, tool_name=fn_name,
+                    tool_call_id=tc_id, round_entry=round_entry)
             (result, display_results, search_diag,
              engine_breakdown, verticals) = _exec_report(
                 fn_name, normalized_args, user_question=user_question,
                 abort=abort_signal.is_set, **_extra)
+            if fn_name == 'web_search' and abort_signal.is_set():
+                from lib.tools.result_value import tool_result_failure_verdict
+                if tool_result_failure_verdict(result) == 'aborted':
+                    return None  # the guarded loop owns aborted settlement
             if round_entry.get('status') != 'rejected':
                 round_entry['status'] = 'done'
             round_entry['results'] = display_results
@@ -1394,10 +1569,22 @@ def make_paper_task_tool_executor(
         })
 
         tool_t0 = time.time()
+        batch_item_emitter = (
+            _paper_batch_item_emitter(
+                on_tool_event, round_num=rn, tool_name=fn_name,
+                tool_call_id=tc_id, round_entry=round_entry)
+            if on_tool_event and fn_name in {'web_search', 'fetch_url'}
+            else None)
         result, display_results, search_diag, engine_breakdown, verticals = paper_tool_executor(
             fn_name, fn_args_raw, user_question=user_question,
             abort=abort_signal.is_set,
-            exec_shim=exec_shim, round_entry=round_entry)
+            exec_shim=exec_shim, round_entry=round_entry,
+            **({'on_batch_item': batch_item_emitter}
+               if batch_item_emitter is not None else {}))
+        if fn_name == 'web_search' and abort_signal.is_set():
+            from lib.tools.result_value import tool_result_failure_verdict
+            if tool_result_failure_verdict(result) == 'aborted':
+                return None  # the guarded loop owns aborted settlement
         tool_elapsed = time.time() - tool_t0
         logger.info('%s:Tool %s → %d chars in %.1fs',
                     log_prefix, fn_name, len(result), tool_elapsed)

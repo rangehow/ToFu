@@ -949,7 +949,7 @@ e.g. `codex_command_unavailable`), the L2 summary previously abandoned its first
 long conversation over the working-set threshold deadlocks: every round-start
 `working_set` compaction archives + emits `COMPACTION`, fails the summary, and
 returns False, then the dispatch-guard admission pass repeats the summary and
-raises a fatal `ContextCompactionError`. The failed attempts also left no
+raised the admission refusal as a fatal error. The failed attempts also left no
 terminal fact, so the UI showed two stuck `running` "compressing" ghosts with
 meaningless durations (the muu1klptjtwd3t incident).
 **Decision.** Four scoped changes, none of which weaken the lossy-recovery
@@ -1013,6 +1013,45 @@ reactive path's own receipts). Executable specs:
 `tests/compaction/test_summary_credential_resilience.py` (real compiler, mint,
 transport observer, compactor and ROOT refusal boundaries), and
 `tests/compaction/test_summary_failure_projection.py`.
+
+### Recoverable admission refusal (2026-11-27)
+**Problem.** A conversation whose durable raw transcript had crossed 1.55M
+tokens dispatched under a 500K-window model. The model-switch invalidated the
+prior route's compacted working checkpoint (provider continuation state cannot
+be replayed across models), so the dispatch guard correctly forced an L2
+summary. The auxiliary summary route rejected the request with HTTP 400
+`effort: cannot be represented by anthropic-messages`; the only strict-model
+slot was excluded, the summary ended `summary_dispatch_failed`, and
+`enforce_dispatch_prompt_limit` raised `ContextCompactionError`. That class
+classified as `internal` + `retryable: false` and settled the owner's Turn as
+`task-fatal`: one repairable payload rejection consumed the message, although
+history was intact and no main-provider request had been sent.
+**Decision.**
+1. The request-repair owner types that gateway 400 as one optional parameter
+   (`effort` → `reasoning_effort`; see `docs/modules/llm_io.md`), retries the
+   same summary once without it and learns the route-scoped omission. The
+   unrepresentable control is the cause; excluding the only route and killing
+   the Turn was the wrong repair.
+2. When the summary still cannot bound an over-window prompt, the refusal is
+the typed `context_compaction` envelope: `warning`, `retryable: true`,
+   `providerReached: false`, `failureStage: context_compaction` and the bounded
+   summary failure code as `reason`. It is not an internal defect.
+3. The existing whole-turn auto-retry re-runs the Turn under its existing
+   bounded budget and backoff (`disableAutoTurnRetry` / `autoTurnRetryMax` stay
+   the only policy). A repaired summary therefore lets the same Turn progress;
+   a genuinely persistent failure surfaces as a readable, manually retryable
+   warning after the same finite budget. No new counter or threshold exists.
+4. Live/transient source stays untouched. Deterministic head truncation is
+   still refused for live tasks by `bounded_summary_task`; nothing is dropped
+   to make the retry succeed.
+**Alternatives rejected.** Head-truncating the live history (destroys source
+and contradicts the "source survives a failed summary" invariant); classifying
+every `internal` error retryable (replays real defects); a compaction-specific
+retry loop (duplicates the bounded whole-turn owner); requalifying another
+model for a payload verdict (the same unchanged body fails identically).
+Specs: `tests/tasks_pkg/test_prompt_admission_summary_defer.py`,
+`tests/error_envelope/test_error_envelope_internal_classification.py` and
+`tests/llm/test_learned_request_repair.py`.
 
 **Utility settlement ownership — Problem:** successful and no-progress utility
 recovery duplicated archive updates and completion events, making usage, scope

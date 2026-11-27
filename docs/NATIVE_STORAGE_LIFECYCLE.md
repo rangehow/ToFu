@@ -126,7 +126,7 @@ spawns the Web worker right after the storage host, and `server.py` takes
 `data/.server.lock` before application assembly, so the SQL Sidecar refused its
 first start ("A Web process still owns project storage") and every crash or
 successor relaunch under the live worker: a fresh managed Linux install on the
-default SQLite backend never became ready. Unmanaged workers
+then-default SQLite backend never became ready. Unmanaged workers
 (`TOFU_RUN_SERVER=1`) own their Sidecar child and were unaffected. Decision: the
 SQL Sidecar entry point applies the same `serves_web_owner` verification when a
 resident host launched it (`TOFU_STORAGE_SERVICE_ID`/`_STATE` plus its parent
@@ -854,6 +854,11 @@ earlier deployment's evidence.
 
 Decision: restarts deploy only certified engines.
 
+The personal default (docs/STORAGE.md, "Default selection and upgrades") enters
+this same gate: a fresh or existing native installation either certifies HEAD's
+engine before start or is refused with the same actionable message. An
+uncertified engine is never deployed merely because it is the default selection.
+
 The gate resolves Cargo and Rustup roots through the shared native-engine
 resolver against the invoking checkout's `.env` before spawning any check.
 Its detached checkout has no `.env`; build and Cargo checks inherit the resolved
@@ -1015,8 +1020,21 @@ serial rerun of each named failed test; every rerun must report exactly one
 passed test and zero failures, with its command, exit and log digest retained
 beside the original failure; compiler errors, aborted/incomplete runs and
 unaccounted failures remain failures); the native pytest subset passes, where only files with failures
-or errors are rerun once serially and both results are kept (a serial pass is a
-load/timing flake, a serial failure fails the gate); the load run ends in a
+or errors are rerun once serially and both results are kept. A partial rerun may
+resolve the first failure only when its JUnit report accounts for every failure
+and error and maps each unambiguously to a lexical file in the original selection;
+malformed, missing, out-of-scope, ambiguous or incomplete reports, symlinked
+test identities and interrupted pytest sessions retain the first failure. This avoids mistaking one recovered testcase for a recovered
+collection or module error; blindly retrying only the mapped files was rejected.
+The serial JUnit must also account for its cases and show every original failed
+testcase actually passed, not disappeared or skipped; a collection error needs
+at least one non-skipped passing testcase from that file. Both reports' exact
+JUnit case identities are retained in the check summary and
+`ff-native-serial-cases.json`; JUnit alone cannot prove that a dynamic
+parametrization still names the same object, so that remains recorded evidence,
+not an inferred pass. A complete serial pass is a load/timing flake; a failed or
+unproven serial rerun retains the failure.
+The load run ends in a
 clean stop (no `child_exit state=timeout`, the engine's
 `step=authority_checkpoint state=done`, every WAL 0 bytes); and in the rollback
 drill every probe killed where intended (crash: three commits and the

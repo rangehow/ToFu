@@ -140,6 +140,33 @@ def test_append_event_unknown_task():
     _ok('append_event() on unknown task returns None')
 
 
+def test_owned_append_requires_owner_and_exact_generation(monkeypatch):
+    from lib.agent_core import push, task_abort_signal
+
+    pushed = []
+    monkeypatch.setattr(task_abort_signal, 'ensure_watcher', lambda: None)
+    monkeypatch.setattr(push, 'push_event', lambda *args, **kw: pushed.append((args, kw)))
+    rt = TaskRuntime('synthetic')
+    task = rt.create(user_id=771)
+    tid = task['id']
+
+    assert rt.append_event(tid, {'type': 'delta'}, expected_task=task, user_id=772) is None
+    assert rt.append_event(tid, {'type': 'delta'}, expected_task=dict(task), user_id=771) is None
+    assert rt.poll(tid, 0)['events'] == [] and not pushed
+    assert rt.finish(tid, expected_task=task, result='synthetic')
+    assert rt.append_event(tid, {'type': 'postpass'}, expected_task=task, user_id=771) == 1
+    assert rt.poll(tid, 0)['status'] == 'done'
+
+    replacement = rt.create(task_id=tid, user_id=771)
+    pushed.clear()
+    assert rt.append_event(tid, {'type': 'delta'}, expected_task=task, user_id=771) is None
+    assert rt.poll(tid, 0)['events'] == [] and not pushed
+    assert rt.append_event(
+        tid, {'type': 'delta'}, expected_task=replacement, user_id=771) == 0
+    assert [event['type'] for event in rt.poll(tid, 0)['events']] == ['delta']
+    assert len(pushed) == 1 and pushed[0][1]['user_id'] == 771
+
+
 def test_stale_attempt_persistence_fence_is_not_duplicated_as_error(caplog):
     """The authority boundary already emits the one actionable WARNING."""
     rt = TaskRuntime('test')

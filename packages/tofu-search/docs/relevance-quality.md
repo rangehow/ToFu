@@ -409,10 +409,14 @@ order. The library, host and MCP share this projection and its existing bounds.
 product name. Testing only whether the body introduces a new script misses an
 English document whose script is already present in that query. The common
 `classify_relevance` owner therefore recognizes unequal query/body script sets
-in either direction, requiring an actual body. Its existing fetched cross-language
-path keeps the document accessible while preserving `weak_match`/`unverified`;
-it does not grant lexical or factual support. Same-script misses and snippet-only
-listings retain their existing candidate boundary. Lowering the lexical coverage
+in either direction, requiring an actual body. For queries without quoted or
+structured identifiers, the existing fetched cross-language path keeps the
+document accessible while preserving `weak_match`/`unverified`; it does not
+grant lexical or factual support. For a quoted or structured subject, a weak
+or absent lexical match stays in the unverified candidate sidecar, even when a
+fetched body uses another script: language and successful fetching cannot
+establish the requested literal or identifier. Same-script misses
+and snippet-only listings retain their existing candidate boundary. Lowering the lexical coverage
 threshold instead would mislabel unrelated same-script pages. The public pipeline
 tests in `test_search_evidence_recovery.py` exercise both directions and retain
 the uncertainty assertions.
@@ -824,6 +828,82 @@ The structural indicators follow
 and the [SearXNG DDG adapter](https://github.com/searxng/searxng/blob/master/searx/engines/duckduckgo.py).
 `tests/test_engine_block_pages.py` covers exhaustion, genuine recovery, ordinary
 no-match pages, topic false positives and configured path failover.
+
+### Unrelated engine SERPs and the user's market
+
+**Problem:** a technical identifier query (`wxclawbot-cli GitHub WeChat
+ClawBot`) was answered with Japanese travel guides / an unrelated regional or
+trending SERP. The outbound `q` was the caller's query verbatim; Bing's
+HTML endpoint serves that fallback page under the requested query when the
+request looks like automation or has no confident match, and the page's topic
+follows the request locale (a Japanese market produced Japanese hotel/travel
+links, a US market produced unrelated local pages). The old parser accepted
+every `li.b_algo` block, so the fallback rows entered ranking as candidates.
+
+**Decision:** `search/quality.py::unrelated_serp_evidence` rejects a whole
+engine batch when the query contains at least one structured distinctive
+identifier (composite name, version/model token, camel-case name, symbolic code
+name, absolute URL/path or non-generic acronym) and **no** row's title, snippet,
+destination URL or already received provider body contains any of them. The
+URL/body exception is only engine-health evidence; per-row relevance still does
+not treat URLs as subject evidence. A quotation alone does not establish that a
+natural-language phrase is an identifier. In multiword quotations, ambiguous
+hyphenated prose is not promoted to an identifier, while embedded digit,
+underscore, camel-case or symbolic identifiers remain eligible. OR alternatives
+are not batch-rejected when any branch lacks its own distinctive identifier.
+Ambiguous grouped expressions can therefore retain noise, never as proof of
+relevance. The original query, operators and quotes still go to the engines.
+
+A quoted subject remains a literal lexical constraint: absent or reordered
+quoted text cannot be upgraded to a lexical match by generic term coverage.
+Simple OR alternatives are evaluated separately. Symbolic programming-language
+identifiers such as `C++` and `C#` must occur in the source being judged: a
+shared generic word, a destination URL or an appended Page Links inventory
+cannot substitute for the requested symbol. When a phrase's translation or
+paraphrase lacks the literal, the result is an explicitly unverified candidate,
+not a verified match or evidence for a claim; a completely unrelated page can be
+indistinguishable and gets the same cautious label. Quote-aware site parsing
+also prevents an `OR` inside a literal from disabling a global `site:` scope.
+The orchestrator records the batch under
+`_search_diag['unrelated_serps']` (engine, exact query, identifiers, sampled
+titles) and submits none of its rows for fetching. Existing recovery then runs
+its DDG/Brave retry and browser fallback; an explicit engine selection stays
+an authority boundary and returns no rows with the explanation instead. Each
+delivered row carries `relevance_evidence.provider`, `.query` and the lexical
+matched/query terms, so a verdict is diagnosable without the original call.
+
+The zero-fetch decision has a known recall limit: when a relevant page names
+its identifier only in its not-yet-received body, its listing is
+indistinguishable at this gate from an unrelated listing with the same SERP
+fields. Neither the rejection nor the missing body proves that the requested
+subject is absent. When the engine already supplies the body, the existing gate
+can use its identifier, and the per-row classifier still judges the body before
+it becomes evidence; a snippet naming the identifier also works without a page
+fetch. These are lexical observations, not factual verification. The three
+strict expected failures in `tests/test_quoted_natural_serp_uncertainty.py`
+record the unresolved body-only case; `tests/test_existing_body_evidence_safety.py`
+checks received-body and snippet paths, no extra HTTP request, negative controls
+and operator bans. `fetch_page_content` is not a cache-only lookup: on a miss it
+can proceed to reader, authentication, browser and HTTP paths. Reading a shared
+cache directly is not a substitute for proving owner scope and admission.
+
+Bing's `mkt`/`setlang` and `Accept-Language` now follow
+`SearchConfig.search_language`, set from the conversation's `uiLang` by the
+host search handler. Without a user setting, the query's script selects the
+market (Chinese CJK share, else `en-US`). The query itself is never
+translated, token-extracted or trimmed; identifiers are sent byte-for-byte.
+
+**Alternatives rejected:** translating or keyword-extracting the query would
+change provider semantics and can drop the identifier; assuming every quoted
+phrase must appear verbatim in an engine's translated snippet falsely rejects
+potentially relevant results; treating a lexical miss as proof of semantic
+relevance is equally unsupported. Removing the whole-batch gate lets a regional
+fallback masquerade as a query response; hard-coding one market reproduces the
+locale-dependent junk. The check is lexical and does not establish that the
+subject is absent. `tests/test_bing_request_fidelity.py`,
+`tests/test_unrelated_serp_fallback.py` and
+`tests/test_quoted_natural_serp_uncertainty.py` specify the request, rejection,
+quoted-literal, uncertainty and scope contracts.
 
 ### Offline measurements
 

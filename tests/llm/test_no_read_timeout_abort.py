@@ -706,9 +706,13 @@ class TestBeatLabelHonesty:
             status=SimpleNamespace(kind='waiting_slot', cooldown_cause='quota',
                                    request_elapsed_s=23.0, semantic_idle_s=23.0),
             slot=None)
-        event = next(e for e in task['events'] if e.get('detailKey') == 'stream.phase.waitingQuotaReset')
+        event = next(e for e in task['events']
+                     if e.get('detailKey') == 'stream.phase.waitingQuotaRecovery')
+        assert event['phase'] == 'waiting_model'
+        assert 'did not report a reset time' in event['detail']
         assert 'retrying automatically' in event['detail']
         assert 'will not recover' not in event['detail'].lower()
+        assert 'until' not in event['detailArgs']
 
     def test_mid_stream_stall_does_not_claim_no_first_byte(self):
         evs = self._beats_for('partial answer so far')

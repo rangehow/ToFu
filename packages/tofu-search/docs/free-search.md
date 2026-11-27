@@ -101,6 +101,36 @@ Provider-crawled bodies pass through the same candidate owner: snippets-only
 requests remove them, full requests clip them to the page allowance, and valid
 duplicates can enrich a representative without starting another fetch.
 
+**Problem:** cross-engine duplicates previously replaced title and snippet
+independently when another provider supplied longer text. A generic listing for
+the same URL could erase a more useful short listing, and two partial listings
+could be spliced into a subject match neither provider actually supplied.
+
+**Decision:** compare the existing relevance classifier's SERP-only evidence
+classes for each complete received title/snippet pair. Replace the pair, source
+and source rank together only when the incoming class is stronger; retain the
+first observation on a tie. A fetched/provider body cannot decide which SERP
+was received. The same URL's source votes, independent page body and published
+row identity still merge through the existing candidate owner. The raw engine
+breakdown snapshots each received URL/title/source, so replacing the mutable
+representative cannot rewrite a previous engine's history. A lexical class
+is not a judgment of truth or a semantic translation: equal-class translations
+remain uncertain and the tie does not prove which is better. A higher lexical
+class can still favor wording that repeats the query over a more informative
+paraphrase; this rule does not solve semantic ranking.
+
+**Alternatives rejected:** choosing longer fields loses evidence; combining
+fields creates an unobserved listing; retaining all duplicate URLs as independent
+results double-counts source evidence. This adds no fetch, engine, authority,
+network policy, parameter or cutoff. `tests/test_cross_engine_listing_merge.py`
+replays labeled synthetic listings in five English/technical, Chinese, Japanese
+and Spanish cases, each in both arrival orders. On those adversarial inputs,
+fact-at-rank-1 was 0/10 before and 10/10 after; mean reciprocal rank was
+0.000 and 1.000; exact title/snippet/source fidelity was 0/10 and 10/10.
+A competing discussion result is included, and a mere URL in the candidate
+pool is not counted. These are controlled regression measurements, not live
+availability, source truth, or a general search-quality estimate.
+
 ## Waiting only for useful work
 
 Problem: an engine wave waited for its slowest engine. On a host whose only
@@ -118,11 +148,17 @@ calls it but stops waiting once the other engines have answered. This covers a
 cooled-down breaker, which is half-open (one failed probe re-opens it for
 another cooldown, any success closes it), and an engine that failed once before
 tripping, so after a restart only the first search pays for a dead engine. A
-probe that answers in time contributes normally; an abandoned probe is reported
-as `circuit_open` coverage and still settles its breaker in the background.
-When every engine in a wave is probing, the wave waits as before, so a fully
-recovering host still gets results. A healthy engine that fails once loses at
-most the late results of the next search.
+probe that answers in time contributes normally. At the wave boundary, completed
+but not yet consumed futures are collected; an unanswered running probe is
+reported as `engine_unavailable[name] = 'recovery_pending'`, while a queued
+probe cancelled before it starts is `recovery_cancelled`. These are snapshots,
+not the eventual outcomes: a running worker still settles its breaker in the
+background. `circuit_open` is reserved for an actual breaker skip. When every
+engine in a wave is probing, the wave waits as before, so a fully recovering
+host still gets results. A healthy engine that fails once loses at most the
+late results of the next search. The shared network route owner retains its
+existing single-flight probes; the engine breaker itself does not serialize
+concurrent queries or share one query's result with another.
 
 Race-to-N previously waited for twice the requested result count of any fetched
 page, adjusted by a pool-size heuristic. Fast off-topic pages could satisfy it
@@ -135,9 +171,17 @@ the search deadline when fewer exist.
 Alternatives rejected: a shorter engine timeout is a tuned value that also cuts
 off slow healthy engines; removing failing engines from the default set loses
 them when they recover or on hosts where they work; a fixed fraction of answered
-engines is another threshold. `tests/test_recovery_probe_wave.py`, the breaker
-cases in `tests/test_engines.py` and `tests/test_orchestrator_race.py` verify the
-probe, recovery and evidence-counting boundaries.
+engines is another threshold. Reporting a pending request as an open circuit
+also invents an outcome; discarding completed but unconsumed futures loses
+received evidence. `engine_error_facts` adds only safe typed timeout and HTTP
+status facts to the existing per-engine errors. The model formatter shows these
+facts without copying arbitrary exception text, and never infers global routing
+failure from provider refusals. The existing aggregate reason vocabulary and
+list-compatible result are retained for older clients. `tests/test_recovery_observation_truth.py`,
+`tests/test_recovery_probe_wave.py`, the breaker cases in `tests/test_engines.py`,
+`tests/test_orchestrator_race.py`, host handler delivery and the shared-network
+recovery boundary verify these distinctions. No retry, cooldown, limit, route,
+or result-ranking policy is added.
 
 ## Query length admission
 
@@ -172,16 +216,41 @@ original query. Transport success, parsed result count and query echo therefore
 cannot establish useful search coverage.
 
 **Decision:** inspect received result content and preserve failed attempts when
-qualifying a new source, endpoint, region or transport. Compare representative
-queries on the same declared route and retain the original response evidence.
+qualifying a new source, endpoint, region or transport. Every received engine
+batch, including DDG/Brave retries and browser recovery, passes the same
+identifier-based unrelated-SERP admission as the first wave before fetch or
+ranking. Before that check, each listing is evaluated against the call-bound
+canonical `skip_domains` operator policy, including its fail-closed treatment
+of indeterminate URLs and rules. Blocked listings cannot vouch for the rest of
+the batch; neither their title, snippet, URL nor provider body reaches the
+check or its diagnostics. The original batch still goes to the existing
+candidate accumulator after the check, where the same policy is reapplied;
+this preserves original source ranks, duplicate observations and site
+constraints rather than renumbering filtered rows. Per-engine
+`engine_blocklist_rejected` counts are observations, including duplicates and
+rows also outside site constraints, not URLs or evidence of a network request.
+Empty and all-blocked responses remain distinct.
+
+A wholly unrelated remaining batch is diagnosed and excluded; a mixed batch
+with an allowed identifier remains eligible under the existing per-result
+verdicts. This does not add an identifier rule, make a lexical match factual
+proof, or guarantee that unrelated allowed rows are never fetched.
+`tests/test_skipdomain_serp_admission.py` exercises this ordering, source
+attribution, encoded bans, duplicates, and first/recovery waves with DNS and
+socket calls forbidden. `tests/test_recovery_unrelated_serp_gate.py` also
+exercises all three recovery paths without network.
+Compare representative queries on the same declared route and retain the original response evidence.
 A host alias that redirects to the same service is not an independent source;
 a different serialization of the same listings does not improve coverage.
 Keep transport outcomes separate from lexical uncertainty and factual support.
 Missing a benchmark's reference URL does not prove a result is irrelevant.
 
-**Alternatives rejected:** changing defaults from one successful request,
-treating query echo as a relevance check, or adding retry paths solely because
-another implementation lists them. Community implementations inform hypotheses;
+**Alternatives rejected:** filtering the accumulator's input before the batch
+check would renumber provider ranks and discard original observations; keeping
+banned listings in the check lets them authorize unrelated rows. Also rejected:
+changing defaults from one successful request, treating query echo as a
+relevance check, or adding retry paths solely because another implementation
+lists them. Community implementations inform hypotheses;
 their availability claims still need verification on the intended route.
 
 ## Source URL fidelity

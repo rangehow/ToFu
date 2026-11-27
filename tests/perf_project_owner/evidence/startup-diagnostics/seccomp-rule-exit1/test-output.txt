@@ -1,0 +1,9 @@
+Traceback (most recent call last):
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/perf_project_owner/isolation/bootstrap.py", line 32, in <module>
+    proof['seccomp'] = netfilter.install()
+                       ^^^^^^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/perf_project_owner/isolation/netfilter.py", line 41, in install
+    deny('socket', [ArgComparison(0, 1, socket.AF_UNIX, 0),
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/perf_project_owner/isolation/netfilter.py", line 36, in deny
+    raise RuntimeError(f'cannot install seccomp socket rule: {name}')
+RuntimeError: cannot install seccomp socket rule: socket

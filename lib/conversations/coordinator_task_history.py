@@ -170,10 +170,19 @@ def _content(record, task, at):
     if 'progress' in task:
         record['progress'] = task['progress']
     # A typed wait belongs to an open task only: a completed or cancelled one carries none.
+    previous_blocker = record.get('blocker')
     if task['status'] in _OPEN and 'blocker' in task:
         record['blocker'] = task['blocker']
     else:
         record.pop('blocker', None)
+    # A finished row stays reverse-lookupable: keep the last Worker a typed
+    # active_dispatch blocker bound to this task identity, never a title match.
+    # Closing the row clears its blocker, so the previous one still counts.
+    blocker = (task.get('blocker') if task['status'] in _OPEN else None) or previous_blocker
+    if isinstance(blocker, dict) and blocker.get('kind') == 'active_dispatch':
+        assignment = blocker.get('assignmentId')
+        if isinstance(assignment, str) and assignment:
+            record['lastAssignmentId'] = assignment
     if 'due' in task:
         record['due'] = task['due']
         record['dueAt'] = due_ms(task['due'])
@@ -298,11 +307,12 @@ def _json_value(value):
 def boards_from_rounds(rounds):
     """Board revisions published by ``rounds`` (tool rounds in transcript order).
 
-    An ``update_task_progress`` round names the revision its write became;
-    a publishing ``todo_write`` round names it in its result and leaves
-    the board ``board_from_plan`` derives from the board before it. Unchanged
-    writes repeat a revision and add nothing. A revision that starts again at 1
-    is a new binding's board, which restarts the sequence.
+    Publishing rounds carry the board revision in ``coordinatorProgress``
+    result metadata. Older ``update_task_progress`` rounds instead named it
+    in ``toolContent``. A publishing ``todo_write`` leaves the board
+    ``board_from_plan`` derives from the board before it. Unchanged writes
+    add nothing. A revision that starts again at 1 is a new binding's board,
+    which restarts the sequence.
     """
     boards = []
     for entry in rounds:
@@ -316,15 +326,22 @@ def boards_from_rounds(rounds):
         if type(at) is not int or at < 0:
             continue
         revision = None
+        for result in entry.get('results') or ():
+            hint = result.get('coordinatorProgress') if isinstance(result, dict) else None
+            if isinstance(hint, dict):
+                revision = hint.get('revision')
         if name == 'update_task_progress':
             content = _json_value(entry.get('toolContent'))
-            if isinstance(content, dict) and content.get('changed') is True:
+            if not isinstance(content, dict):
+                continue
+            details = content.get('details') if isinstance(content.get('details'), dict) else {}
+            committed_error = (content.get('code') == 'task_board_post_commit_failure'
+                               and details.get('committed') is True and revision is not None)
+            if content.get('changed') is not True and not committed_error:
+                continue
+            if revision is None:
+                # Historical rounds predate the out-of-band progress receipt.
                 revision = content.get('revision')
-        else:
-            for result in entry.get('results') or ():
-                hint = result.get('coordinatorProgress') if isinstance(result, dict) else None
-                if isinstance(hint, dict):
-                    revision = hint.get('revision')
         if type(revision) is not int or revision < 1:
             continue
         if boards and revision <= boards[-1]['revision']:
@@ -531,7 +548,8 @@ def _entry(record, *, board=None, task=None, now):
     """The shown task: a record, overlaid by its current board task when on the board."""
     entry = {name: deepcopy(record[name]) for name in (
         'key', 'title', 'formerTitles', 'status', 'progress', 'reason', 'blocker', 'due', 'dueAt',
-        'firstSeenAt', 'lastSeenAt', 'changedAt', 'departedAt', 'completedAt') if name in record}
+        'firstSeenAt', 'lastSeenAt', 'changedAt', 'departedAt', 'completedAt',
+        'lastAssignmentId') if name in record}
     if task is not None:
         _content(entry, task, board['updatedAt'])
         if 'reason' in task:

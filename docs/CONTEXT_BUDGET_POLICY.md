@@ -290,7 +290,14 @@ when the complete required projection cannot fit.
 Current-input callers refresh resolution after every changed measured
 projection (L1, retention, summary and recomposition), not only at entry. A
 failed-summary physical-fit check must use the same resolved output/window
-and must not bypass mandatory safety pressure. Receipts distinguish the output
+and must not bypass mandatory safety pressure. When the summary fails and the
+prompt no longer physically fits, the local refusal is the retryable
+`context_compaction` envelope (warning, `providerReached: false`, bounded
+reason) rather than a fatal internal error; the existing whole-turn retry
+re-attempts it under its finite budget and backoff, and live history is never
+truncated to manufacture a fit. A same-dispatch request repair (an optional
+control the summary route cannot represent) usually succeeds before any
+retry is needed. Receipts distinguish the output
 policy, requested and capped output, resolved output, resolution input and their
 sources; the archive preserves those fields, including an absent explicit cap
 as null. Aggregate reserved headroom includes safety and must not be labelled
@@ -660,6 +667,22 @@ all reasoning, and derives the hot tool budget from one quarter of the available
 target (capped by the normal 48K tool budget). Adoption requires that the complete
 candidate fit the target; optional adoption also uses the shared cache-payback horizon
 and minimum reduction gate. Mandatory window/host recovery may bypass ROI.
+
+**Stable-prefix pressure ordering (2026-11-25).** A provider caches a byte
+prefix, so a compaction edit invalidates every later token; the one-time write
+is the suffix after the first changed message, not the whole prompt. The
+pressure owner therefore prices a candidate by that suffix
+(`_cache_economics` `rewrite_from_tokens`) and tries a non-tool reduction
+first: retiring superseded managed snapshots preserves every tool result and
+is adopted whenever it alone reaches the target. Only then does the pass
+rewrite cold tool results, and it performs every deterministic cold reduction
+(thinking and cold assistant prose included) in that one break instead of
+leaving them for a second rewrite.
+The dominant early break remains inherent: removing cold tool results starts at
+the first cold result, so most of a long replayed-reasoning prompt is written
+once. Avoiding that break means not compacting above the security target, which
+is the owner-signed `_SUMMARY_TRIGGER_RATIO` policy, not a layout choice.
+Specs: `tests/compaction/test_compaction_pressure_policy.py`.
 Optional adoption skips the payback test only when the warm prefix is empty.
 Problem (2026-10-22/23): warmth was judged by the previous round's cache read
 alone, so every economic Claude pass that followed a cold full write (76 of 76)

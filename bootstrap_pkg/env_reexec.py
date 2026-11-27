@@ -25,12 +25,18 @@ def environment_reexec_argv(python: str) -> list[str]:
     file as a script removes the project root from sys.path. The active main
     module's spec retains the actual invocation; ordinary script calls retain
     their current argv, including arguments forwarded by launcher wrappers.
+    For ``-c`` the interpreter consumes the command string and leaves only
+    ``'-c'`` in ``sys.argv``; replay it from ``sys.orig_argv`` or the child
+    starts with a missing ``-c`` argument.
     """
     main = sys.modules.get('__main__')
     spec = getattr(main, '__spec__', None)
     module = getattr(spec, 'name', None)
     if module:
         return [python, '-m', module, *sys.argv[1:]]
+    original = getattr(sys, 'orig_argv', ())
+    if sys.argv[:1] == ['-c'] and len(original) >= 3 and original[1] == '-c':
+        return [python, *original[1:]]
     return [python, *sys.argv]
 
 

@@ -48,7 +48,12 @@ defined in `docs/STORAGE_TOFUDB.md`, operational bounds in `docs/STORAGE_OPERATI
 - Pools, lanes, busy retries, result sizes, WAL/outbox/projection growth,
   maintenance work, and shutdown are explicitly bounded.
 - Offline maintenance is a separate, explicitly invoked boundary. It never races
-  a live writer or silently deletes durable user data.
+  a live writer or silently deletes durable user data. `offline_integration.py`
+  is the read-only evidence read for integration workspace rows when a process
+  holds no Sidecar client: it reuses the live `integration.status` SQL and
+  document projection, opens the proven active SQLite authority with
+  `query_only`, never writes, and fails closed on another backend or an
+  unprovable fastpath authority.
 - `impact_cache.py` owns the reconstructible landing-verification cache in an
   explicit repository cache directory, independent of the selected authority.
   Project code uses records/fingerprints and `ImpactCacheError`, never SQL or

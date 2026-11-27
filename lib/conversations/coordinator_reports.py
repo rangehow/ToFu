@@ -6,7 +6,10 @@ the same idempotent command. The head stores pointers/read position, never a
 second transcript. No model, task, worker or periodic polling is started here,
 except that each published report of a project is relayed once to the owner's
 Global Router (lib/router/relay.py, docs/ROUTER.md R3) through the ordinary
-turn command.
+turn command. A report never posts to a messaging channel: its Turn and unread
+pointer are the only direct delivery; inbound command routing and every other
+thread stay with the Global Router (docs/PROJECT_COORDINATION.md, "Report
+delivery boundary").
 """
 from __future__ import annotations
 

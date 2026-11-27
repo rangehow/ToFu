@@ -132,6 +132,36 @@ def test_the_sweep_recovers_every_turn_that_needs_it_newest_first(sweep):
     assert count == 5
 
 
+def test_the_sweep_never_respawns_a_provider_unavailability_verdict(sweep):
+    """A timeout/no_slot attempt already waited out a full deadline.
+
+    Re-spawning it on every boot/open repeated the same dead provider and
+    left 30 translation + 104 provider + 75 sync carriers active while
+    ordinary reads timed out (2026-11-26).
+    """
+    client = _PagedClient()
+    client.turns.append(_turn(14, {
+        "content": "timed out reply",
+        "_translateFailed": {"reason": "timeout", "error": "Translation deadline expired"},
+    }))
+    client.turns.append(_turn(15, {
+        "content": "no provider reply",
+        "_translateFailed": {"reason": "no_slot", "error": "TranslationNoAdmissibleProvider"},
+    }))
+    import lib.turn_lifecycle as lifecycle_mod
+    original = lifecycle_mod._turn_client
+    lifecycle_mod._turn_client = lambda write=False: client
+    try:
+        count, spawned, _derivations = sweep()
+    finally:
+        lifecycle_mod._turn_client = original
+
+    contents = [content for _turn_id, content in spawned]
+    assert 'timed out reply' not in contents
+    assert 'no provider reply' not in contents
+    assert count == 5  # the untouched eligible turns, including reason=provider
+
+
 def test_the_respawn_bound_still_stops_the_walk(sweep):
     count, spawned, _derivations = sweep(max_respawn=2)
 

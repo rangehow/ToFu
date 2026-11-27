@@ -159,15 +159,18 @@ def _build_project_or_code_exec(ctx: ToolContext) -> list[dict]:
 
 
 def _build_browser(ctx: ToolContext) -> list[dict]:
-    from lib.browser.availability import browser_extension_availability
-    if browser_extension_availability(ctx.owner_user_id)['available']:
+    # Visibility follows the registry's retention boundary, not the 15 s route
+    # window: a missed poll must not add/remove this family and re-bill the
+    # prompt prefix. Every call still requires a live route at execution.
+    from lib.browser.availability import browser_capability_available
+    if browser_capability_available(ctx.owner_user_id):
         from lib.browser.advanced import ADVANCED_BROWSER_TOOLS
         from lib.tools.browser import browser_tools
         tools = browser_tools() + list(ADVANCED_BROWSER_TOOLS)
-        logger.debug('[Task %s] Browser extension connected — browser tools '
+        logger.debug('[Task %s] Browser extension retained — browser tools '
                      'enabled (%d tools)', ctx.tid, len(tools))
         return tools
-    logger.debug('[Task %s] Browser tools unavailable: extension not connected',
+    logger.debug('[Task %s] Browser tools unavailable: no registered extension',
                  ctx.tid)
     return []
 
@@ -442,6 +445,13 @@ def _build_coordinator(ctx: ToolContext) -> list[dict]:
         # Router's continuation assembles the Router's tools (docs/ROUTER.md R15).
         from lib.project_dispatch.scope import coordinator_grant_scope
         scope = coordinator_grant_scope(row)
+    elif getattr(ctx, 'coordinator_scope_known', False):
+        # The Turn's role was resolved once at entry from the conversation's
+        # binding; re-deriving it from this Turn's project path could select a
+        # different family mid-turn (a workspace checkout is not the project).
+        scope = getattr(ctx, 'coordinator_scope', None)
+        if not scope:
+            return []
     else:
         scope = coordinator_scope({'_userId': ctx.owner_user_id, 'convId': ctx.conv_id,
                                    'config': ctx.cfg}, ctx.project_path) if ctx.owner_user_id else None
@@ -531,19 +541,28 @@ def _coordinator_tool_spec() -> ToolSpec:
 
 
 def _build_device_wait(ctx: ToolContext) -> list[dict]:
-    """await_device where device tools are (desktop or a remote worktree) and for routers.
+    """await_device for a conversation with a device capability, and for routers.
 
     A wake continues this task's own conversation, so headless requests and
     child invocations get nothing. The coordinator family (base phase) has
     already resolved the router role for this assembly; its tools in the
     executable catalog are that verdict, so no second binding read is made.
+
+    The capability is the CONVERSATION's, not the Turn's: ``desktopEnabled``
+    is forced True for an owner's attended Turn and stays False on scheduled
+    and continuation turns, so gating here on it made the tool appear and
+    disappear as Turn types alternated, rebilling the cached tools prefix
+    (2026-11-24 11:59:37, conv mwu50fws9dwk2n: wire_tools 29→28→29, 127,497
+    uncached tokens). ``convDesktopEnabled`` is the conversation's persisted
+    device selection, so attended and continuation turns agree; a remote
+    worktree and the coordinator/router role are likewise stable bindings.
     """
     if (not ctx.durable_state_available or not ctx.delivers_deferred_completions
             or not ctx.owner_user_id or not ctx.conv_id):
         return []
     router = any((tool.get('function') or {}).get('name') == 'delegate_project_work'
                  for tool in ctx.executable_tool_catalog)
-    if not (ctx.desktop_enabled or ctx.project_remote or router):
+    if not (bool(ctx.cfg.get('convDesktopEnabled')) or ctx.project_remote or router):
         return []
     from lib.desktop.device_waits import AWAIT_DEVICE_TOOL
     return [AWAIT_DEVICE_TOOL]

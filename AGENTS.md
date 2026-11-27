@@ -72,14 +72,13 @@ verification.
   removed when its assignment is delivered or discarded. Under
   heavy host load, fixed test deadlines (test bundling, bundle canary) can
   expire: rerun those failures serially before attributing them to a change.
-- Run every Rust `cargo build`/`test`/`check`/`clippy` off the production pod:
-  `python3 scripts/remote_cargo.py -C <crate dir> <cargo arguments>` (for
-  example `-C packages/tofu-db test --offline --lib turn::`) runs it as a Hope
-  CPU job on a snapshot of your checkout, uncommitted edits included, streams
-  the output and exits with cargo's status. Do not run cargo locally or choose
-  a `CARGO_TARGET_DIR`. Only `cargo fmt` and builds whose artifact the pod
-  itself executes (`serverctl_pkg.native_engine` engine preparation) stay
-  local. `docs/RUST_BUILDS.md` holds the contract and limits.
+- Run Rust Cargo build/test/check/clippy locally in the owning crate. Owner
+  decision 2026-11-27: “我们Rust不要采用远端构建了，以后就本地构建就好了。”
+  This supersedes the old Hope/DolphinFS requirement and remote rerun rule.
+  Follow `docs/RUST_BUILDS.md` for offline verification, the legacy entry's
+  explicit refusals, and the still-pending source-bound post-build oracles.
+  Do not delete another user's targets or caches, and do not treat a local
+  test as deployment or provenance certification.
 - Use `docs/README.md` as the first-hop map to the owning module and contract;
   `docs/catalog.json` is the machine-readable documentation inventory. Change
   the authority first, then derive generated clients and bundles. Edit
@@ -313,10 +312,10 @@ Five long-term product constraints govern every change in this repo.
    policy and graph paths, not model/tool loops or presentation state machines.
    Inspect the common owner first; extend it with explicit policy ports where
    needed, and remove redundant paths with behavioral parity tests. Synthetic
-   users never inherit human authorization, except through an explicit,
-   revocable, audited delegation the owner grants (owner decision 2026-11-06:
-   the Global Router acts, never speaks, for the owner; `docs/ROUTER.md` R9),
-   and domain-specific verification,
+   users never inherit human authorization, except through the owner's
+   audited, revocable, standing delegation (owner decision 2026-11-06;
+   standing form 2026-11-25: the leads act, never speak, for the owner;
+   `docs/ROUTER.md` R9), and domain-specific verification,
    learning and durable settlement remain explicit rather than flattened away.
 
 5. **Optimizations add no tuning hyperparameters.** Owner decision

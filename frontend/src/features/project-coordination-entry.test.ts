@@ -2,6 +2,7 @@
 import { expect, it, vi } from 'vitest';
 import source from '../runtime/sections/presence.js?raw';
 import pushSource from '../runtime/sections/push.js?raw';
+import sendSource from '../runtime/sections/main/main_send_pipeline.js?raw';
 import { createProjectCoordinationSurface } from './project-coordination-surface';
 import { createSameTaskReadJoin } from './project-coordination-read-join';
 import { createCoordinatorConversationGroups } from './coordinator-conversation-group';
@@ -14,11 +15,10 @@ vi.mock('../i18n', () => ({ t: (key: string) => key }));
 // The composed runtime's prelude import every presence.js harness below resolves as a free identifier.
 Object.assign(globalThis, { backgroundAgentContextHost });
 const passiveReads = { coordinatorReports: async () => undefined, coordinatorBudget: async () => null, coordinatorProgress: async () => null,
+  leadDeliverables: async (conversationId: string) => ({ conversationId, items: [], tasks: [], otherCount: 0, nextCursor: null }),
   workerConversations: async () => ({ conversations: [], nextCursor: null, coverage: 'complete' }) };
 // presence.js also bridges the Global Router, its owner delegation and the Watchdog entries; these coordination specs stub them.
-const routerSettingsStub = 'const createRouterOwnerDelegation = () => ({ settings: document.createElement(\'details\'), destroy() {} });\n';
-const ownerDelegationStub = routerSettingsStub;
-const routerStub = ownerDelegationStub + 'const createGlobalRouterEntry = () => ({ refresh() {}, destroy() {}, home() { return \'\'; }, conversationId() { return \'\'; } });\n'
+const routerStub = 'const createGlobalRouterEntry = () => ({ refresh() {}, destroy() {}, home() { return \'\'; }, conversationId() { return \'\'; } });\n'
   + 'const createRouterWatchdogEntry = () => ({ refresh() {}, destroy() {}, location() { return \'\'; }, conversationId() { return \'\'; } });\n';
 
 it('mounts the leader above date groups using explicit binding without promoting a chat', async () => {
@@ -192,7 +192,7 @@ it('bridges the main coordinator card and health checks to their typed owners an
   const ensureRouterWatchdog = vi.fn(async () => watchdog);
   new Function('runtimeScope', 'pushSubscribe', 'pushUnsubscribe', 'createProjectCoordinationSurface', 'createSameTaskReadJoin',
     'openProjectCoordinationWorkspace', 'getActiveConv', 'Api', 'getFolders', 'getActiveFolderId', 'loadConversation',
-    '_projectConversationNavigation', 'createGlobalRouterEntry', 'createRouterWatchdogEntry', 'createCoordinatorConversationGroups', 'const conversations = [];\n' + ownerDelegationStub + 'const mergeConversationCatalogRows = () => 0; const renderConversationList = () => {};\n' + source)(
+    '_projectConversationNavigation', 'createGlobalRouterEntry', 'createRouterWatchdogEntry', 'createCoordinatorConversationGroups', 'const conversations = [];\n' + 'const mergeConversationCatalogRows = () => 0; const renderConversationList = () => {};\n' + source)(
     runtime, vi.fn(), vi.fn(), createProjectCoordinationSurface, createSameTaskReadJoin, vi.fn(), () => active,
     { project: { ...passiveReads, coordination: async () => ({ conversationId: '', availability: 'unbound', revision: 0 }),
       board: async () => null, coordinationAssignments: async () => ({ assignments: [] }),
@@ -298,11 +298,17 @@ const facts = frozen({
   coordinatorProgress: { projectPath: '/project', conversationId: 'leader', bindingRevision: 4, board: { revision: 1, updatedAt: 1,
     summary: 'Ship the release by Friday.', tasks: [{ title: 'Ship the release', status: 'in_progress' }] } },
 });
-const coordinatorReads = () => ({ ...Object.fromEntries(Object.entries(facts)
-  .map(([name, value]) => [name, vi.fn(async () => value)])),
-  workerConversations: vi.fn(async () => ({ conversations: [], nextCursor: null, coverage: 'complete' })) }) as Record<keyof typeof facts, ReturnType<typeof vi.fn>>;
+const coordinatorReads = () => {
+  return { ...Object.fromEntries(Object.entries(facts)
+    .map(([name, value]) => [name, vi.fn(async () => value)])),
+    workerConversations: vi.fn(async () => ({ conversations: [], nextCursor: null, coverage: 'complete' })),
+    leadDeliverables: vi.fn(async (conversationId: string) =>
+      ({ conversationId, items: [], tasks: [], otherCount: 0, nextCursor: null })) } as unknown as Record<keyof typeof facts, ReturnType<typeof vi.fn>>;
+};
+// The optional board helper's summary is not a project-fact push read.
 const issued = (reads: Record<string, ReturnType<typeof vi.fn>>) =>
-  Object.fromEntries(Object.entries(reads).map(([name, read]) => [name, read.mock.calls.length]));
+  Object.fromEntries(Object.entries(reads).filter(([name]) => name !== 'leadDeliverables')
+    .map(([name, read]) => [name, read.mock.calls.length]));
 const nextTask = () => new Promise(resolve => setTimeout(resolve, 0));
 const projectFrame = { channel: 'project', taskId: '0123456789abcdef', type: 'project.changed' };
 
@@ -324,6 +330,7 @@ function pushTransport() {
   const socket = () => sockets[sockets.length - 1];
   return { ...push,
     open() { socket().readyState = Socket.OPEN; socket().onopen!(); },
+    reconnect() { socket().readyState = Socket.OPEN; socket().onopen!(); },
     deliver() { socket().onmessage!({ data: JSON.stringify(projectFrame) }); },
     close() { socket().onclose!({ code: 1000 }); } };
 }
@@ -381,8 +388,7 @@ it.each([
   const routerWorkerModel = vi.fn(async () => ({ ...facts.coordination, workerModel: 'strong-model' }));
   const subscribe = vi.fn();
   const stub = `const createGlobalRouterEntry = () => ({ refresh() {}, destroy() {}, home() { return ${JSON.stringify(home)}; }, conversationId() { return ${JSON.stringify(home ? 'leader' : '')}; } });\n`
-    + `const createRouterWatchdogEntry = () => ({ refresh() {}, destroy() {}, location() { return ${JSON.stringify(watchdog)}; }, conversationId() { return ${JSON.stringify(watchdog ? 'leader' : '')}; } });\n`
-    + ownerDelegationStub;
+    + `const createRouterWatchdogEntry = () => ({ refresh() {}, destroy() {}, location() { return ${JSON.stringify(watchdog)}; }, conversationId() { return ${JSON.stringify(watchdog ? 'leader' : '')}; } });\n`;
   new Function('runtimeScope', 'pushSubscribe', 'pushUnsubscribe', 'createProjectCoordinationSurface', 'createSameTaskReadJoin',
     'openProjectCoordinationWorkspace', 'getActiveConv', 'Api', 'getFolders', 'getActiveFolderId',
     'loadConversation', '_projectConversationNavigation', 'createCoordinatorConversationGroups', 'const conversations = [];\n' + stub + 'const mergeConversationCatalogRows = () => 0; const renderConversationList = () => {};\n' + source)(
@@ -439,8 +445,7 @@ it.each([
   reads.coordination.mockResolvedValue({ ...facts.coordination, projectPath: path, conversationId: id });
   reads.coordinatorProgress.mockResolvedValue({ ...facts.coordinatorProgress, projectPath: path, conversationId: id });
   const stub = 'const createGlobalRouterEntry = () => ({ refresh() {}, destroy() {}, home() { return "/data/router/1"; }, conversationId() { return "coordinator-router"; } });\n'
-    + 'const createRouterWatchdogEntry = () => ({ refresh() {}, destroy() {}, location() { return "/data/router/1/.tofu-watchdog"; }, conversationId() { return "coordinator-watchdog"; } });\n'
-    + ownerDelegationStub;
+    + 'const createRouterWatchdogEntry = () => ({ refresh() {}, destroy() {}, location() { return "/data/router/1/.tofu-watchdog"; }, conversationId() { return "coordinator-watchdog"; } });\n';
   new Function('runtimeScope', 'pushSubscribe', 'pushUnsubscribe', 'createProjectCoordinationSurface', 'createSameTaskReadJoin',
     'openProjectCoordinationWorkspace', 'getActiveConv', 'Api', 'getFolders', 'getActiveFolderId',
     'loadConversation', '_projectConversationNavigation', 'createCoordinatorConversationGroups', 'const conversations = [];\n' + stub + 'const mergeConversationCatalogRows = () => 0; const renderConversationList = () => {};\n' + source)(
@@ -466,7 +471,7 @@ function mountFolderView(folders: { id: string; name: string; projectPaths: stri
   const runtime: Record<string, any> = {}, settings = vi.fn();
   const stub = 'const createGlobalRouterEntry = () => ({ refresh() {}, destroy() {}, home() { return "/data/router/1"; }, conversationId() { return "coordinator-router"; } });\n'
     + 'const createRouterWatchdogEntry = () => ({ refresh() {}, destroy() {}, location() { return ""; }, conversationId() { return ""; } });\n'
-    + 'const _convStatusFlags = () => ({});\n' + routerSettingsStub;
+    + 'const _convStatusFlags = () => ({});\n';
   new Function('runtimeScope', 'pushSubscribe', 'pushUnsubscribe', 'createProjectCoordinationSurface', 'createSameTaskReadJoin',
     'openProjectCoordinationWorkspace', 'getActiveConv', 'Api', 'getFolders', 'getActiveFolderId',
     'loadConversation', '_projectConversationNavigation', 'createCoordinatorConversationGroups', '_promptRenameFolder', 'conversations',
@@ -694,4 +699,116 @@ it('never joins reads whose path, cursor or command differ', () => {
   expect(reads.coordinationAssignments).toHaveBeenCalledTimes(4);
   expect(reads.workerConversations).toHaveBeenCalledTimes(2);
   expect(reads.coordination).toHaveBeenCalledTimes(2);
+});
+
+
+it('does not start an underlying coordination read for an already-aborted caller', async () => {
+  const join = createSameTaskReadJoin(), controller = new AbortController();
+  controller.abort();
+  const read = vi.fn(async () => 'unexpected');
+  await expect(join(['binding', '/synthetic'], controller.signal, read)).rejects.toBe(controller.signal.reason);
+  expect(read).not.toHaveBeenCalled();
+  let finish!: (value: string) => void;
+  const activeRead = vi.fn((_signal: AbortSignal) => new Promise<string>(resolve => { finish = resolve; }));
+  const active = join(['binding', '/synthetic'], undefined, activeRead);
+  await expect(join(['binding', '/synthetic'], controller.signal, activeRead)).rejects.toBe(controller.signal.reason);
+  expect(activeRead).toHaveBeenCalledTimes(1);
+  expect(activeRead.mock.calls[0][0].aborted).toBe(false);
+  finish('ok'); await expect(active).resolves.toBe('ok');
+});
+
+
+it('does not let a synchronous second reconnect reuse the first reconnect read generation', async () => {
+  const reads = coordinatorReads();
+  const push = await mountCoordinatorProject(reads);
+  const counts = { coordination: 0, coordinatorProgress: 0, coordinatorReports: 0 };
+  const pending: Array<{ name: keyof typeof counts; value: unknown; count: number; resolve(value: unknown): void }> = [];
+  const deferred = (name: keyof typeof counts, value: unknown) => vi.fn((...args: unknown[]) => {
+    counts[name]++;
+    return new Promise((resolve) => pending.push({ name, value, count: counts[name], resolve }));
+  });
+  try {
+    reads.coordination = deferred('coordination', facts.coordination);
+    reads.coordinatorProgress = deferred('coordinatorProgress', facts.coordinatorProgress);
+    reads.coordinatorReports = deferred('coordinatorReports', facts.coordinatorReports);
+    push.reconnect(); push.reconnect();
+    await nextTask();
+    // Both surfaces joined one generation; the second reconnect retired it
+    // before its synchronous listeners could join a stale request.
+    expect(counts).toEqual({ coordination: 1, coordinatorProgress: 1, coordinatorReports: 1 });
+    console.info('synchronized-first', JSON.stringify({ counts, pending: pending.map(request => [request.name, request.count]) }));
+    const first = pending.splice(0);
+    first.forEach(request => request.resolve(request.value));
+    for (let index = 0; index < 10; index += 1) await nextTask();
+    console.info('synchronized-reconnect-counts', JSON.stringify({ counts, pending: pending.map(request => [request.name, request.count]) }));
+    // The recovery read began before the second reconnect, so one real
+    // trailing generation is required; both surfaces still join it.
+    expect(counts).toEqual({ coordination: 2, coordinatorProgress: 2, coordinatorReports: 2 });
+    pending.splice(0).forEach(request => request.resolve(request.value));
+    await nextTask();
+  } finally { window.dispatchEvent(new Event('pagehide')); push.close(); }
+});
+
+
+it('identifies the authorized Coordinator before report metadata settles and fences another project', async () => {
+  const reads = coordinatorReads();
+  let finishReport!: (value: unknown) => void;
+  reads.coordinatorReports = vi.fn(() => new Promise(resolve => { finishReport = resolve; }));
+  const { runtime } = mountFolderView([{ id: 'folder', name: 'Project', projectPaths: ['/project'] }], () => 'folder', reads);
+  try {
+    await vi.waitFor(() => expect(document.querySelector('#projectCoordinatorEntry [data-coordinator-id="leader"]')).not.toBeNull());
+    expect(runtime.isCoordinatorConversation('leader')).toBe(true);
+    expect(runtime.isCoordinatorConversation('worker')).toBe(false);
+    finishReport(facts.coordinatorReports);
+    await nextTask();
+    expect(runtime.isCoordinatorConversation('leader')).toBe(true);
+  } finally { window.dispatchEvent(new Event('pagehide')); }
+});
+
+
+it('routes a running-send to the bound Coordinator through the real send pipeline without a dialog', async () => {
+  const reads = coordinatorReads();
+  let finishReport!: (value: unknown) => void;
+  reads.coordinatorReports = vi.fn(() => new Promise(resolve => { finishReport = resolve; }));
+  const { runtime } = mountFolderView([{ id: 'folder', name: 'Project', projectPaths: ['/project'] }], () => 'folder', reads);
+  const source = sendSource.match(/async function _promptInjectMode\([\s\S]*?\n}\n/)?.[0];
+  expect(source).toBeTruthy();
+  const prompt = new Function('runtimeScope', 'conversations', 'showChoice', 't',
+    `${source}\nreturn _promptInjectMode;`)(runtime, [], () => 'cancel', (key: string) => key) as (id: string) => Promise<string>;
+  try {
+    await vi.waitFor(() => expect(document.querySelector('#projectCoordinatorEntry [data-coordinator-id="leader"]')).not.toBeNull());
+    await expect(prompt('leader')).resolves.toBe('steer');
+    await expect(prompt('worker')).resolves.toBe('cancel');
+    finishReport(facts.coordinatorReports); await nextTask();
+  } finally { window.dispatchEvent(new Event('pagehide')); }
+});
+
+
+it('does not paint a pre-frame snapshot after a later frame, and replaces it with the new generation', async () => {
+  const reads = coordinatorReads();
+  const push = await mountCoordinatorProject(reads);
+  const pending: Array<{ name: string; value: unknown; resolve(value: unknown): void }> = [];
+  const deferred = (name: string, value: unknown) => vi.fn(() => new Promise(resolve => pending.push({ name, value, resolve })));
+  const old = { ...facts.coordinatorProgress, board: { ...facts.coordinatorProgress.board!, summary: 'OLD frame evidence' } };
+  const next = { ...facts.coordinatorProgress, board: { ...facts.coordinatorProgress.board!, summary: 'NEW frame evidence' } };
+  try {
+    reads.coordination = deferred('binding', facts.coordination);
+    reads.coordinatorProgress = deferred('progress', old);
+    reads.coordinatorReports = deferred('reports', facts.coordinatorReports);
+    push.deliver();
+    await nextTask();
+    expect(pending).toHaveLength(3);
+    reads.coordinatorProgress = deferred('progress', next);
+    push.deliver();
+    await nextTask();
+    expect(pending.length).toBeGreaterThanOrEqual(6);
+    const first = pending.splice(0, 3);
+    first.forEach(request => request.resolve(request.value));
+    await nextTask(); await nextTask();
+    expect(document.querySelector('#presenceStrip .coordinator-progress-summary')?.textContent).not.toContain('OLD frame evidence');
+    const later = pending.splice(0);
+    later.forEach(request => request.resolve(request.value));
+    await nextTask(); await nextTask();
+    expect(document.querySelector('#presenceStrip .coordinator-progress-summary')?.textContent).toContain('NEW frame evidence');
+  } finally { window.dispatchEvent(new Event('pagehide')); push.close(); }
 });

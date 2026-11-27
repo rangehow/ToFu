@@ -416,6 +416,27 @@ def reap_stuck_running_tasks() -> int:
     def _inspect_and_reap(task):
         verdict = judge(task, now, max_silent)
         if verdict.state == 'explained':
+            if verdict.reason == 'provider':
+                # Evidence that the sweep saw a provider-named hold rather
+                # than a wedge. Log once per wait episode (the marker's own
+                # start is newer than the last explained stamp).
+                from lib.tasks_pkg.provider_wait import (
+                    PROVIDER_WAIT_KEY, format_reset_clock,
+                )
+                marker = task.get(PROVIDER_WAIT_KEY) or {}
+                try:
+                    marker_since = float(marker.get('since') or 0)
+                    explained_at = float(task.get(EXPLAINED_AT_KEY) or 0)
+                except (TypeError, ValueError):
+                    marker_since = explained_at = 0.0
+                if marker_since > explained_at:
+                    logger.info(
+                        '[Task %s] conv=%s waiting on provider quota/limit '
+                        '(model=%s until %s) — not reaping',
+                        str(task.get('id') or ''), str(task.get('convId') or ''),
+                        marker.get('model') or '?',
+                        format_reset_clock(float(marker.get('until') or 0)),
+                    )
             task[EXPLAINED_AT_KEY] = now
             return
         if verdict.state == 'interrupt':

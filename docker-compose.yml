@@ -106,6 +106,11 @@ services:
       # and external PostgreSQL/Redis are delivered by the Kubernetes chart.
       - TOFU_DEPLOYMENT_MODE=personal
       - TOFU_PROCESS_ROLE=all
+      # Empty selects the built-in tofu-db default (the image bundles the
+      # engine). An existing volume with data/tofu.db keeps serving SQLite
+      # until the certified import runs. Set sqlite only for a deliberate
+      # override; the application owns the default, Compose never restates it.
+      - TOFU_PERSONAL_STORAGE_BACKEND=${TOFU_PERSONAL_STORAGE_BACKEND:-}
       # Keep verified SQLite snapshots on the distinct backup mount above,
       # not beside the live DB in tofu-data.
       - TOFU_SQLITE_SNAPSHOT_DIR=/app/data/backups

@@ -854,6 +854,12 @@ class TofuDbEngine:
         self._launch_serve()
         return (time.perf_counter_ns() - began) / 1e6
 
+    def authority_path(self) -> Path:
+        """The disposable authority directory this adapter owns (read-only)."""
+        if self._data_dir is None:
+            raise BenchError('tofu-db benchmark engine is not started')
+        return self._data_dir
+
     def second_authority_attempt(self) -> dict:
         """Start a second ``serve`` on this live data directory; its lease must refuse it.
 
@@ -1229,6 +1235,12 @@ class LegacyEngine:
         contender.stop()
         return {'mechanism': mechanism, 'outcome': 'admitted',
                 'diagnostic': 'a second authority started while the first was serving'}
+
+    def authority_path(self) -> Path:
+        """The disposable project root holding this adapter's store (read-only)."""
+        if self._project_root is None:
+            raise BenchError('legacy benchmark engine is not started')
+        return self._project_root
 
     def open_session(self) -> _LegacyThreadSession:
         if self._client is None:

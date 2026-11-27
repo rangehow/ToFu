@@ -43,12 +43,14 @@ def _isolated_health():
     _reset_subscription_quota_cache_for_tests()
 
 
-def _account_row(account_id, subject, secret, *, default=False, expires_at=None):
+def _account_row(account_id, subject, secret, *, default=False, expires_at=None,
+                 provider='codex', method='browser', credential_id=''):
     return {
-        'provider': 'codex', 'account_id': account_id,
+        'provider': provider, 'account_id': account_id,
         'subject_fingerprint': account_fingerprint(subject),
         'secret_reference': secret, 'alias': '', 'is_default': default,
         'expires_at': time.time() + 3600 if expires_at is None else expires_at,
+        'method': method, 'credential_id': credential_id,
     }
 
 
@@ -98,6 +100,73 @@ def test_compiler_expands_authorized_accounts_default_first(scoped_route):
         for c in candidates)
     assert candidates[0].selection_reasons[-1] == 'default_account'
     assert candidates[1].selection_reasons[-1] == 'eligible_account'
+
+
+def test_legacy_oauth_rows_upgrade_and_plan_rows_link_a_credential():
+    from lib.model_routing.domain import ModelRoutingError
+    from lib.model_routing.subscription_accounts import normalize_accounts
+
+    legacy = {
+        'provider': 'codex', 'account_id': ACCOUNT_A,
+        'subject_fingerprint': account_fingerprint('legacy'),
+        'secret_reference': SECRET_A, 'alias': '', 'is_default': True,
+        'expires_at': time.time() + 3600,
+    }
+    [upgraded] = normalize_accounts([legacy])
+    assert upgraded['method'] == 'browser' and upgraded['credential_id'] == ''
+    plan = {
+        'provider': 'opencode_go', 'account_id': ACCOUNT_B,
+        'subject_fingerprint': account_fingerprint('plan'),
+        'secret_reference': '', 'alias': '', 'is_default': False,
+        'expires_at': 0, 'method': 'api_key', 'credential_id': 'cred_b',
+    }
+    [row] = normalize_accounts([plan])
+    assert row['credential_id'] == 'cred_b'
+    for broken in ({**plan, 'credential_id': ''},
+                   {**plan, 'secret_reference': SECRET_B}):
+        with pytest.raises(ModelRoutingError):
+            normalize_accounts([broken])
+
+
+def test_plan_key_accounts_rank_default_first_and_rotate_on_quota():
+    from lib.model_routing.candidate_compiler import compile_candidates
+    from lib.model_routing.domain import NativeModelSelection, ProviderOfferingRef
+    from tests.model_routing.test_native_route import Repository
+
+    repo = Repository()
+    doc = repo.document
+    doc['providers'][0]['provider_id'] = 'opencode_go'
+    doc['provider_accesses'][0]['provider_id'] = 'opencode_go'
+    doc['credentials'][0].update(kind='api_key', secret_reference='mrs-a',
+                                 key_hint='****a')
+    doc['credentials'].append({
+        **copy.deepcopy(doc['credentials'][0]),
+        'credential_id': 'credential-c', 'secret_reference': 'mrs-c',
+        'key_hint': '****c',
+    })
+    doc['subscription_accounts'] = [
+        _account_row(ACCOUNT_A, 'plan-a', '', default=True,
+                     provider='opencode_go', method='api_key',
+                     credential_id='credential-a'),
+        _account_row(ACCOUNT_B, 'plan-b', '',
+                     provider='opencode_go', method='api_key',
+                     credential_id='credential-c'),
+    ]
+    selection = NativeModelSelection(None, ProviderOfferingRef('opencode_go', 'alpha-a'))
+    candidates = compile_candidates(doc, selection)
+    assert [c.credential['credential_id'] for c in candidates] == [
+        'credential-a', 'credential-c']
+    assert candidates[0].selection_reasons[-1] == 'default_account'
+    assert candidates[1].selection_reasons[-1] == 'eligible_account'
+    # One exhausted plan key never hides its sibling; account health remains
+    # on the credential, which is the same identity for an api_key account.
+    now = time.time()
+    exhausted = {
+        ACCOUNT_B: {'captured_at': now, 'windows': [
+            {'used_percent': 100.0, 'resets_at': now + 3600}]},
+    }
+    candidates = compile_candidates(doc, selection, account_quota=exhausted)
+    assert [c.credential['credential_id'] for c in candidates] == ['credential-a']
 
 
 def test_compiler_skips_expired_account(scoped_route):

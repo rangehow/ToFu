@@ -11,8 +11,8 @@ from lib.llm import build_body
 from lib.llm.anthropic_outbound import openai_body_to_anthropic_checked
 from lib.llm.conversion import ProtocolConversionError
 from lib.llm.llm_errors import (
-    EndpointUnreachableError, LocalRequestPreparationError, PermissionError_,
-    SubscriptionCredentialUnavailableError,
+    EndpointUnreachableError, LocalRequestPreparationError, ModelRouteMissingError,
+    PermissionError_, SubscriptionCredentialUnavailableError,
 )
 from lib.tasks_pkg.llm_fallback import _call
 from tests.tasks_pkg.test_pool_rescue_fallback import (
@@ -30,6 +30,7 @@ def _credential_error(transient=True):
 
 @pytest.mark.parametrize('primary_error', [
     _credential_error(), _credential_error(False), PermissionError_('primary denied'),
+    ModelRouteMissingError('no route for model', 'gpt-6-astra'),
 ])
 @pytest.mark.parametrize('native_item', [
     {'type': 'compaction', 'encrypted_content': 'opaque-test'},

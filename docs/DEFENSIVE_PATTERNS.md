@@ -123,7 +123,7 @@ under umask 022 is 0755). Spec: `tests/json_store/test_private_config_files.py`.
 Problem: on the data root's FUSE mount (DolphinFS), `open()` racing a
 writer's `os.replace` can fail with ENOENT although the store exists before
 and after (29 of 2000 opens measured). `read_json`/`read_text` turned that
-into `default`, so one read of an in-force Act-for-me grant, a restart
+into `default`, so one read of the in-force owner delegation, a restart
 cooldown stamp, an auth mode or an allowlist saw an empty store; readers that
 cache or write back the default made it last or persisted it.
 Decision: `lib/json_store.read_json` and `read_text` keep the lock-free read
@@ -1002,6 +1002,34 @@ push/poll cadence, fences stale pages against accepted event sequences and
 reconciles the canonical body separately from legacy addenda. Verify the worker
 observation, report publication and compiled report-runtime specifications.
 
+## Bind local event publication to the task carrier
+
+**Problem:** an owner check followed by an ID-only append leaves a replacement
+window, including while a producer is waiting for its carrier's event lock.
+**Decision:** process-local producers can bind `TaskRuntime.append_event` to
+both the explicit owner and the exact registered task object (the local
+incarnation). After acquiring the per-task event lock, the runtime compares
+both under the same registry lock that changes membership and commits replay
+under that lock. Refused frames never reach replay or push. Accepted frames
+keep their original owner as the push destination, even if delivery runs after
+replacement. Push observers and persistence I/O never run under the registry
+lock. A finished report's postpass may still publish to its own retained
+carrier; terminal status is not a substitute for generation identity.
+`TaskRuntime.finish` uses the same fence with the carrier and owner captured
+at the terminal claim. If replacement wins before replay acceptance, the old
+terminal frame is refused; `finish` still reports whether it committed state
+on the original carrier. An accepted terminal frame stays routed to that
+owner even if push is delayed. Terminal fields, cancellation and durability
+acknowledgment are unchanged.
+
+**Alternatives rejected:** an extra lookup can still race the append; holding
+the registry lock through fan-out can block lifecycle control and reentrant
+listeners. This fence is local and does not replace durable attempt CAS or add
+an incarnation to the push wire protocol. Verify the report/recommend
+interleavings in `tests/paper/test_paper_batch_progress_events.py` and the
+shared `tests/tasks_pkg/test_task_runtime.py` and
+`tests/tasks_pkg/test_task_finish_publication.py` controls.
+
 ## Optional terminal durability before visibility
 
 Problem: a capability could publish done while its terminal fact existed only
@@ -1013,13 +1041,27 @@ are not executed again. Runtimes without this port retain transient behavior.
 The private pending record freezes both terminal state and event fields before
 I/O; each port call receives a detached state copy. Caller/port mutation cannot
 change retries, and polling preserves original event fields. Explicit false ACKs
-remain pending. One outer finalizer releases the terminalization guard across
-snapshot, settlement, persistence and publication failures. At most one frozen
-candidate and one current port copy are retained per finishing task; retry count
-does not add retained payloads. Persisting after push, retaining caller aliases
-or replacing the candidate with a storage-error outcome were rejected. Anchor:
-`lib/agent_core/task_runtime.py::finish`; specs: `test_terminal_candidate_retry.py`
-and `tests/research/test_research_action_terminal.py`.
+remain pending. At most one frozen candidate and one current port copy are
+retained per finishing task; retry count does not add retained payloads.
+
+A terminal claim belongs to one carrier until its owning call exits. If the ID
+is replaced during persistence, an ACK still settles the old object with its
+original verdict, but earns no registered completion or event for the
+replacement. Refusal or an exception preserves the original candidate as
+unacknowledged and propagates the error; it does not prove an absent write.
+The finalizer retires any detached carrier before releasing its in-flight
+claim. Under the same registry lock, live `adopt` refuses retired carriers,
+in-flight claims, unacknowledged candidates and occupied IDs with a different
+carrier. `True` identifies the exact live carrier at admission, not whatever
+currently shares its text ID. A registered poll retry targets only the carrier
+that held the frozen candidate. Neither re-adoption nor replacement grants
+recovery authority for detached durability debt.
+
+Alternatives rejected: assuming a lost ACK means no write, cleaning a claim in
+`adopt`, persisting after push, retaining caller aliases or replacing the
+candidate with a storage-error outcome. Anchor:
+`lib/agent_core/task_runtime.py::finish`; specs: `test_terminal_candidate_retry.py`,
+`test_task_terminal_adoption.py` and `tests/research/test_research_action_terminal.py`.
 
 ## Worker startup transactions
 
@@ -1217,6 +1259,28 @@ injector (`benchmarks/agent_storage/faultfs.c`) over the data root, with
 DolphinFS's ENOENT for I/O on open-but-unlinked files always on. `make
 test-chaos` is the bounded CI smoke: one instance per xdist worker, every wait
 bounded by the suite's settlement bound or the resident owners' own deadlines.
+
+The injector is an `LD_PRELOAD` library, not a FUSE mount. Its restored source is
+byte-identical to Git commit `14dedece54ed011b2432374e0305239ad3e67781`'s
+`benchmarks/agent_storage/faultfs.c` (SHA-256
+`ae04104672fd6f6b73d836bc0aeaa3cfb4869550e7184b855c62f3f04f8ed316`);
+that commit and this tree carry the same root MIT license. With fault injection
+on, `ChaosInstance.start` refuses a root outside its temporary directory, the
+temporary directory itself, or a pre-existing root that is nonempty, not owned
+by the caller, or accessible to other users. The control, counters and preload
+library then live under that fresh instance root. This check is not an OS
+sandbox: `TMPDIR` is caller-controlled, and a concurrent same-user process can
+race filesystem checks. Run faults only on private, synthetic temporary data
+inside an OS-enforced sandbox that denies access to persistent user data and
+external services; do not point this library at a live installation.
+
+In particular, the historical injector matches `FAULTFS_ROOT` as a string
+prefix, not a directory-component boundary; `msync(MS_SYNC)` delay applies to
+any mapping in the process when a root is set, and `FAULTFS_STATS` names a file
+that the library creates or truncates independently of that root. These are
+limits of the restored library, not proof that arbitrary callers or paths are
+isolated. The direct medium and root-refusal specifications are
+`tests/chaos/test_faultfs_medium.py` and `tests/chaos/test_faultfs_safety.py`.
 
 Every fault must leave:
 

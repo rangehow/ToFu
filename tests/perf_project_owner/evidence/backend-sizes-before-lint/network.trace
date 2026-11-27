@@ -1,0 +1,2310 @@
+2186369 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = 5
+2186369 socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+2186369 socket(AF_INET6, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+2186369 socket(AF_INET6, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+2187393 +++ exited with 0 +++
+2186369 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2187393, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+2187397 +++ exited with 0 +++
+2186369 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2187397, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+2187412 +++ exited with 0 +++
+2186369 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2187412, si_uid=1000, si_status=0, si_utime=1 /* 0.01 s */, si_stime=0} ---
+2188558 +++ exited with 0 +++
+2188556 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2188558, si_uid=1000, si_status=0, si_utime=21 /* 0.21 s */, si_stime=3 /* 0.03 s */} ---
+2188588 +++ exited with 0 +++
+2188556 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2188588, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+2188596 +++ exited with 0 +++
+2188593 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2188596, si_uid=1000, si_status=0, si_utime=1 /* 0.01 s */, si_stime=2 /* 0.02 s */} ---
+2188593 +++ exited with 0 +++
+2188556 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2188593, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+2188556 +++ exited with 0 +++
+2188147 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2188556, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+2188147 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = 16
+2188147 bind(16, {sa_family=AF_INET, sin_port=htons(0), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+2188147 getsockname(16, {sa_family=AF_INET, sin_port=htons(49321), sin_addr=inet_addr("127.0.0.1")}, [16]) = 0
+2188147 getsockname(16, {sa_family=AF_INET, sin_port=htons(49321), sin_addr=inet_addr("127.0.0.1")}, [16]) = 0
+2188147 listen(16, 65535)               = 0
+2188152 +++ exited with 0 +++
+2186369 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_TCP) = 7
+2186369 connect(7, {sa_family=AF_INET, sin_port=htons(49321), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS (Operation now in progress)
+2186369 getsockopt(7, SOL_SOCKET, SO_ERROR,  <unfinished ...>
+2188147 accept4(16,  <unfinished ...>
+2186369 <... getsockopt resumed>[0], [4]) = 0
+2186369 setsockopt(7, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+2188147 <... accept4 resumed>{sa_family=AF_INET, sin_port=htons(50902), sin_addr=inet_addr("127.0.0.1")}, [16], SOCK_CLOEXEC) = 17
+2186369 <... setsockopt resumed>)       = 0
+2186369 setsockopt(7, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+2188147 getsockname(17,  <unfinished ...>
+2186369 <... setsockopt resumed>)       = 0
+2188147 <... getsockname resumed>{sa_family=AF_INET, sin_port=htons(49321), sin_addr=inet_addr("127.0.0.1")}, [128 => 16]) = 0
+2186369 sendto(7, ""..., 259, 0, NULL, 0) = 259
+2188821 recvfrom(17, ""..., 4, 0, NULL, NULL) = 4
+2188821 recvfrom(17, ""..., 255, 0, NULL, NULL) = 255
+2188821 sendto(17, ""..., 1575, 0, NULL, 0) = 1575
+2186369 recvfrom(7, ""..., 4, 0, NULL, NULL) = 4
+2188826 +++ exited with 0 +++
+2186369 recvfrom(7, ""..., 1571, 0, NULL, NULL) = 1571
+2186369 recvfrom(7, 0x722411f59c40, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(7, ""..., 259, 0, NULL, 0 <unfinished ...>
+2188837 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_TCP <unfinished ...>
+2186369 <... sendto resumed>)           = 259
+2188837 <... socket resumed>)           = 10
+2188821 recvfrom(17, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188821 recvfrom(17, ""..., 4, 0, NULL, NULL) = 4
+2188821 recvfrom(17, ""..., 255, 0, NULL, NULL) = 255
+2188837 connect(10, {sa_family=AF_INET, sin_port=htons(49321), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS (Operation now in progress)
+2188837 getsockopt(10, SOL_SOCKET, SO_ERROR,  <unfinished ...>
+2188147 accept4(16,  <unfinished ...>
+2188837 <... getsockopt resumed>[0], [4]) = 0
+2188837 setsockopt(10, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+2188147 <... accept4 resumed>{sa_family=AF_INET, sin_port=htons(50916), sin_addr=inet_addr("127.0.0.1")}, [16], SOCK_CLOEXEC) = 18
+2188837 <... setsockopt resumed>)       = 0
+2188837 setsockopt(10, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+2188147 getsockname(18,  <unfinished ...>
+2188837 <... setsockopt resumed>)       = 0
+2188147 <... getsockname resumed>{sa_family=AF_INET, sin_port=htons(49321), sin_addr=inet_addr("127.0.0.1")}, [128 => 16]) = 0
+2188837 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188821 sendto(17, ""..., 1575, 0, NULL, 0) = 1575
+2186369 recvfrom(7, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(7, ""..., 1571, 0, NULL, NULL) = 1571
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2188837 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2188837 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2188837 +++ exited with 0 +++
+2188886 +++ exited with 0 +++
+2186369 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2188886, si_uid=1000, si_status=0, si_utime=1 /* 0.01 s */, si_stime=5 /* 0.05 s */} ---
+2188951 recvfrom(10, 0x722411d2e270, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2188951 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2188951 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2188951 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2188951 +++ exited with 0 +++
+2189232 recvfrom(10, 0x722411fcb6b0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2189232 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2189232 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2189232 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2189232 +++ exited with 0 +++
+2189312 recvfrom(10, 0x7224119ff0e0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2189312 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2189312 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2189312 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2189312 +++ exited with 0 +++
+2189442 recvfrom(10, 0x722403d6ef60, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2189442 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2189442 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2189442 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2189442 +++ exited with 0 +++
+2188821 shutdown(17, SHUT_WR)           = 0
+2188821 +++ exited with 0 +++
+2189547 recvfrom(10, 0x722403ed34a0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2189547 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2189547 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2189547 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2189547 +++ exited with 0 +++
+2189658 recvfrom(10, 0x72240371b1d0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2189658 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2189658 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2189658 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2189658 +++ exited with 0 +++
+2190105 recvfrom(10, 0x722403666990, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2190105 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2190105 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2190105 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2190105 +++ exited with 0 +++
+2190192 recvfrom(10, 0x722403529fa0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2190192 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2190192 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2190192 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2190192 +++ exited with 0 +++
+2190393 recvfrom(10, 0x7224032f9e50, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2190393 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2190393 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2190393 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2190393 +++ exited with 0 +++
+2190526 recvfrom(10, 0x722403003e90, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2190526 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2190526 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2190526 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2190526 +++ exited with 0 +++
+2190747 recvfrom(10, 0x7224030092b0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2190747 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2190747 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2190747 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2190747 +++ exited with 0 +++
+2190841 recvfrom(10, 0x722403001580, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2190841 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2190841 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2190841 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2190841 +++ exited with 0 +++
+2191066 recvfrom(10, 0x722403439dc0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191066 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2191066 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191066 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2191066 +++ exited with 0 +++
+2191301 recvfrom(10, 0x7223ff1a9b50, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191301 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2191301 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191301 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2191301 +++ exited with 0 +++
+2186369 recvfrom(10, 0x722411f2b8f0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2186369 recvfrom(10, 0x7223fe92a1e0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 socket(AF_INET6, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+2191366 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_TCP) = 7
+2191366 connect(7, {sa_family=AF_INET, sin_port=htons(49321), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS (Operation now in progress)
+2191366 getsockopt(7, SOL_SOCKET, SO_ERROR,  <unfinished ...>
+2188147 accept4(16,  <unfinished ...>
+2191366 <... getsockopt resumed>[0], [4]) = 0
+2191366 setsockopt(7, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+2188147 <... accept4 resumed>{sa_family=AF_INET, sin_port=htons(33072), sin_addr=inet_addr("127.0.0.1")}, [16], SOCK_CLOEXEC) = 17
+2191366 <... setsockopt resumed>)       = 0
+2191366 setsockopt(7, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+2188147 getsockname(17,  <unfinished ...>
+2191366 <... setsockopt resumed>)       = 0
+2188147 <... getsockname resumed>{sa_family=AF_INET, sin_port=htons(49321), sin_addr=inet_addr("127.0.0.1")}, [128 => 16]) = 0
+2191366 sendto(7, ""..., 259, 0, NULL, 0) = 259
+2191367 recvfrom(17, ""..., 4, 0, NULL, NULL) = 4
+2191367 recvfrom(17, ""..., 255, 0, NULL, NULL) = 255
+2191367 sendto(17, ""..., 1575, 0, NULL, 0) = 1575
+2191366 recvfrom(7, ""..., 4, 0, NULL, NULL) = 4
+2191366 recvfrom(7, ""..., 1571, 0, NULL, NULL) = 1571
+2191366 +++ exited with 0 +++
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223fea0ae10, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223feb7d8e0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 294, 0, NULL, 0) = 294
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 290, 0, NULL, NULL) = 290
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223feb7d8e0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 699, 0, NULL, 0) = 699
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 695, 0, NULL, NULL) = 695
+2188839 sendto(18, ""..., 187, 0, NULL, 0) = 187
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 183, 0, NULL, NULL) = 183
+2186369 recvfrom(10, 0x7223feb7d8e0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 763, 0, NULL, 0) = 763
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 759, 0, NULL, NULL) = 759
+2188839 sendto(18, ""..., 281, 0, NULL, 0) = 281
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 277, 0, NULL, NULL) = 277
+2186369 recvfrom(10, 0x7224030090a0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2186369 recvfrom(10, 0x7224030099d0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191424 +++ exited with 0 +++
+2191425 +++ exited with 0 +++
+2191423 +++ exited with 0 +++
+2191431 +++ exited with 0 +++
+2191433 +++ exited with 0 +++
+2191434 +++ exited with 0 +++
+2191435 +++ exited with 0 +++
+2191436 +++ exited with 0 +++
+2191426 +++ exited with 0 +++
+2191437 +++ exited with 0 +++
+2191438 +++ exited with 0 +++
+2191439 +++ exited with 0 +++
+2191440 +++ exited with 0 +++
+2191442 +++ exited with 0 +++
+2191432 +++ exited with 0 +++
+2191422 +++ exited with 0 +++
+2191430 +++ exited with 0 +++
+2191428 +++ exited with 0 +++
+2191429 +++ exited with 0 +++
+2191427 +++ exited with 0 +++
+2191479 recvfrom(10, 0x7223fe92a210, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191479 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2191479 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191479 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2191479 +++ exited with 0 +++
+2191420 +++ exited with 0 +++
+2186369 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2191420, si_uid=1000, si_status=0, si_utime=33 /* 0.33 s */, si_stime=24 /* 0.24 s */} ---
+2191618 +++ exited with 0 +++
+2191619 +++ exited with 0 +++
+2191617 +++ exited with 0 +++
+2191625 +++ exited with 0 +++
+2191627 +++ exited with 0 +++
+2191628 +++ exited with 0 +++
+2191629 +++ exited with 0 +++
+2191631 +++ exited with 0 +++
+2191632 +++ exited with 0 +++
+2191620 +++ exited with 0 +++
+2191633 +++ exited with 0 +++
+2191634 +++ exited with 0 +++
+2191636 +++ exited with 0 +++
+2191637 +++ exited with 0 +++
+2191616 +++ exited with 0 +++
+2191626 +++ exited with 0 +++
+2191624 +++ exited with 0 +++
+2191623 +++ exited with 0 +++
+2191622 +++ exited with 0 +++
+2191621 +++ exited with 0 +++
+2191768 recvfrom(10, 0x7223fee5d2e0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191768 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0 <unfinished ...>
+2191768 recvfrom(10,  <unfinished ...>
+2188839 <... sendto resumed>)           = 1575
+2191768 <... recvfrom resumed>""..., 4, 0, NULL, NULL) = 4
+2191768 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2191768 +++ exited with 0 +++
+2191615 +++ exited with 0 +++
+2186369 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2191615, si_uid=1000, si_status=0, si_utime=34 /* 0.34 s */, si_stime=26 /* 0.26 s */} ---
+2191827 +++ exited with 0 +++
+2186369 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2191827, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+2191828 +++ exited with 0 +++
+2186369 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2191828, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2191841 recvfrom(10, 0x7224030004a0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191841 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0 <unfinished ...>
+2191841 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2188839 <... sendto resumed>)           = 452
+2191841 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191841 recvfrom(10, 0x722403001640, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191841 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191841 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191841 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191841 recvfrom(10, 0x7224030004a0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191841 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2191841 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191841 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2191841 sendto(19, ""..., 1, 0, NULL, 0) = 1
+2186369 recvfrom(18, ""..., 4096, 0, NULL, NULL) = 1
+2186369 recvfrom(18, 0x583f4f2d5500, 4096, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191841 +++ exited with 0 +++
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2191846 recvfrom(10, 0x7223fe92a3f0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2191846 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2191846 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191846 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2191846 +++ exited with 0 +++
+2186369 recvfrom(10, 0x7223fede71d0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2186369 recvfrom(10, 0x7223fede71d0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2186369 recvfrom(10, 0x7224030091c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223feb5d5e0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 866, 0, NULL, 0) = 866
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 862, 0, NULL, NULL) = 862
+2188839 sendto(18, ""..., 281, 0, NULL, 0) = 281
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 277, 0, NULL, NULL) = 277
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2191862 recvfrom(10, 0x7223fe93deb0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191862 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191862 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191862 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191862 recvfrom(10, 0x7223fe93de80, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191862 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191862 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191862 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191862 recvfrom(10, 0x7223fe93dee0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191862 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 583, 0, NULL, 0) = 583
+2191862 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191862 recvfrom(10, ""..., 579, 0, NULL, NULL) = 579
+2191862 recvfrom(10, 0x7223fe93e840, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191862 sendto(10, ""..., 469, 0, NULL, 0) = 469
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 465, 0, NULL, NULL) = 465
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2191862 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191862 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2191862 recvfrom(10, 0x7223fea68140, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191862 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191862 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191862 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191862 recvfrom(10, 0x7224119dbbc0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191862 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191862 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191862 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191862 recvfrom(10, 0x7223fe93ef90, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191862 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 583, 0, NULL, 0) = 583
+2191862 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191862 recvfrom(10, ""..., 579, 0, NULL, NULL) = 579
+2191862 recvfrom(10, 0x7223fe93ecc0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191862 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191862 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191862 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191862 recvfrom(10, 0x7223fe93ed80, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191862 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191862 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191862 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191862 recvfrom(10, 0x7223fe93ee10, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191862 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 583, 0, NULL, 0) = 583
+2191862 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191862 recvfrom(10, ""..., 579, 0, NULL, NULL) = 579
+2191862 recvfrom(10, 0x7223fe93f0e0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191862 sendto(10, ""..., 401, 0, NULL, 0) = 401
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 397, 0, NULL, NULL) = 397
+2188839 sendto(18, ""..., 165, 0, NULL, 0) = 165
+2191862 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191862 recvfrom(10, ""..., 161, 0, NULL, NULL) = 161
+2191862 recvfrom(10, 0x7224032a6e10, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191862 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191862 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191862 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191862 recvfrom(10, 0x7224032a6e10, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191862 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191862 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191862 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191862 recvfrom(10, 0x7223fe93ede0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191862 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 583, 0, NULL, 0) = 583
+2191862 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191862 recvfrom(10, ""..., 579, 0, NULL, NULL) = 579
+2191862 sendto(19, ""..., 1, 0, NULL, 0) = 1
+2186369 recvfrom(18, ""..., 4096, 0, NULL, NULL) = 1
+2186369 recvfrom(18, 0x583f4f454fd0, 4096, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191862 +++ exited with 0 +++
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2191880 recvfrom(10, 0x7223fe93f200, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191880 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191880 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191880 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191880 recvfrom(10, 0x7223fe93f1d0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191880 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191880 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191880 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191880 recvfrom(10, 0x7223fe93f230, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191880 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 583, 0, NULL, 0) = 583
+2191880 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191880 recvfrom(10, ""..., 579, 0, NULL, NULL) = 579
+2191880 recvfrom(10, 0x7223fe93f530, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191880 sendto(10, ""..., 401, 0, NULL, 0) = 401
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 397, 0, NULL, NULL) = 397
+2188839 sendto(18, ""..., 165, 0, NULL, 0) = 165
+2191880 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191880 recvfrom(10, ""..., 161, 0, NULL, NULL) = 161
+2191880 recvfrom(10, 0x7223fe93f290, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191880 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191880 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191880 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191880 recvfrom(10, 0x7223fe93f4d0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191880 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191880 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191880 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191880 recvfrom(10, 0x7223fe93f260, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191880 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 583, 0, NULL, 0) = 583
+2191880 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191880 recvfrom(10, ""..., 579, 0, NULL, NULL) = 579
+2191880 sendto(19, ""..., 1, 0, NULL, 0) = 1
+2186369 recvfrom(18, ""..., 4096, 0, NULL, NULL) = 1
+2186369 recvfrom(18, 0x583f4f455000, 4096, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191880 +++ exited with 0 +++
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 recvfrom(10, 0x7223fed50650, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2186369 recvfrom(10, 0x7223fed51a90, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2186369 recvfrom(10, 0x722403009d90, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 583, 0, NULL, 0) = 583
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 579, 0, NULL, NULL) = 579
+2186369 recvfrom(10, 0x722403003ce0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 401, 0, NULL, 0) = 401
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 397, 0, NULL, NULL) = 397
+2188839 sendto(18, ""..., 165, 0, NULL, 0) = 165
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 161, 0, NULL, NULL) = 161
+2186369 recvfrom(10, 0x722403003ce0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223fe92a330, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1472, 0, NULL, 0) = 1472
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1468, 0, NULL, NULL) = 1468
+2188839 sendto(18, ""..., 281, 0, NULL, 0) = 281
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 277, 0, NULL, NULL) = 277
+2186369 recvfrom(10, 0x7224030091c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223fed50650, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2191884 recvfrom(10, 0x7223fe93f920, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191884 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191884 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191884 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191884 recvfrom(10, 0x7223fe93f8f0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191884 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191884 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191884 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191884 recvfrom(10, 0x7223fe93f950, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191884 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 1189, 0, NULL, 0) = 1189
+2191884 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191884 recvfrom(10, ""..., 1185, 0, NULL, NULL) = 1185
+2191884 recvfrom(10, 0x7223fe93fb00, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191884 sendto(10, ""..., 469, 0, NULL, 0) = 469
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 465, 0, NULL, NULL) = 465
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2191884 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191884 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2191884 recvfrom(10, 0x7223fe93f9b0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191884 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191884 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191884 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191884 recvfrom(10, 0x7223fe93fa70, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191884 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191884 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191884 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191884 recvfrom(10, 0x7223fe93faa0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191884 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 1189, 0, NULL, 0) = 1189
+2191884 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191884 recvfrom(10, ""..., 1185, 0, NULL, NULL) = 1185
+2191884 recvfrom(10, 0x7223fe93fad0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191884 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191884 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191884 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191884 recvfrom(10, 0x7223fe93fb00, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191884 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191884 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191884 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191884 recvfrom(10, 0x7223fe93fb30, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191884 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 1189, 0, NULL, 0) = 1189
+2191884 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191884 recvfrom(10, ""..., 1185, 0, NULL, NULL) = 1185
+2191884 recvfrom(10, 0x7223fe93fd70, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191884 sendto(10, ""..., 401, 0, NULL, 0) = 401
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 397, 0, NULL, NULL) = 397
+2188839 sendto(18, ""..., 826, 0, NULL, 0) = 826
+2191884 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191884 recvfrom(10, ""..., 822, 0, NULL, NULL) = 822
+2191884 recvfrom(10, 0x7223fe93fa70, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191884 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191884 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191884 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191884 recvfrom(10, 0x7223fe93f980, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191884 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191884 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191884 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191884 recvfrom(10, 0x7223fe93fce0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191884 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 1189, 0, NULL, 0) = 1189
+2191884 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191884 recvfrom(10, ""..., 1185, 0, NULL, NULL) = 1185
+2191884 sendto(19, ""..., 1, 0, NULL, 0) = 1
+2186369 recvfrom(18, ""..., 4096, 0, NULL, NULL) = 1
+2186369 recvfrom(18, 0x583f4f454fd0, 4096, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191884 +++ exited with 0 +++
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2191896 recvfrom(10, 0x7223fe964230, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191896 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191896 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191896 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191896 recvfrom(10, 0x7223fe964200, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191896 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191896 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191896 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191896 recvfrom(10, 0x7223fe964260, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191896 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 1189, 0, NULL, 0) = 1189
+2191896 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191896 recvfrom(10, ""..., 1185, 0, NULL, NULL) = 1185
+2191896 recvfrom(10, 0x7223fe964770, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191896 sendto(10, ""..., 401, 0, NULL, 0) = 401
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 397, 0, NULL, NULL) = 397
+2188839 sendto(18, ""..., 826, 0, NULL, 0) = 826
+2191896 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191896 recvfrom(10, ""..., 822, 0, NULL, NULL) = 822
+2191896 recvfrom(10, 0x7223feabc6b0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191896 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191896 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191896 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191896 recvfrom(10, 0x7223fee4c470, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191896 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191896 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191896 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191896 recvfrom(10, 0x7223feabc6b0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191896 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 1189, 0, NULL, 0) = 1189
+2191896 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191896 recvfrom(10, ""..., 1185, 0, NULL, NULL) = 1185
+2191896 sendto(19, ""..., 1, 0, NULL, 0) = 1
+2186369 recvfrom(18, ""..., 4096, 0, NULL, NULL) = 1
+2186369 recvfrom(18, 0x583f4f454fd0, 4096, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191896 +++ exited with 0 +++
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 recvfrom(10, 0x7224030091c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2186369 recvfrom(10, 0x722403008ec0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2186369 recvfrom(10, 0x7224030091c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 1189, 0, NULL, 0) = 1189
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 1185, 0, NULL, NULL) = 1185
+2186369 recvfrom(10, 0x7223fed50650, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 716, 0, NULL, 0) = 716
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 712, 0, NULL, NULL) = 712
+2186369 recvfrom(10, 0x722403001d60, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 401, 0, NULL, 0) = 401
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 397, 0, NULL, NULL) = 397
+2188839 sendto(18, ""..., 826, 0, NULL, 0) = 826
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 822, 0, NULL, NULL) = 822
+2186369 recvfrom(10, 0x722403002db0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403001d60, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403002db0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403001d60, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403002db0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403001d60, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403002db0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223feb425d0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 5107, 0, NULL, 0) = 5107
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 5103, 0, NULL, NULL) = 5103
+2188839 sendto(18, ""..., 281, 0, NULL, 0) = 281
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 277, 0, NULL, NULL) = 277
+2186369 recvfrom(10, 0x722403000ec0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223ff1a11c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7223ff1a11c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403002060, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x722403002db0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403000ec0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x722403002db0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223ff1a11c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7223ff1a11c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403000650, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x722403000ec0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403002db0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2191939 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_TCP <unfinished ...>
+2191367 recvfrom(17,  <unfinished ...>
+2191939 <... socket resumed>)           = 7
+2191367 <... recvfrom resumed>"", 1, MSG_PEEK, NULL, NULL) = 0
+2191367 shutdown(17, SHUT_WR)           = 0
+2191367 +++ exited with 0 +++
+2191939 connect(7, {sa_family=AF_INET, sin_port=htons(49321), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS (Operation now in progress)
+2188147 accept4(16,  <unfinished ...>
+2191939 getsockopt(7, SOL_SOCKET, SO_ERROR, [0], [4]) = 0
+2188147 <... accept4 resumed>{sa_family=AF_INET, sin_port=htons(58076), sin_addr=inet_addr("127.0.0.1")}, [16], SOCK_CLOEXEC) = 17
+2191939 setsockopt(7, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+2188147 getsockname(17,  <unfinished ...>
+2191939 setsockopt(7, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+2188147 <... getsockname resumed>{sa_family=AF_INET, sin_port=htons(49321), sin_addr=inet_addr("127.0.0.1")}, [128 => 16]) = 0
+2191939 <... setsockopt resumed>)       = 0
+2191939 sendto(7, ""..., 259, 0, NULL, 0) = 259
+2191940 recvfrom(17, ""..., 4, 0, NULL, NULL) = 4
+2191940 recvfrom(17, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x722403000ec0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2191940 sendto(17, ""..., 1575, 0, NULL, 0) = 1575
+2191939 recvfrom(7, ""..., 4, 0, NULL, NULL) = 4
+2191939 recvfrom(7, ""..., 1571, 0, NULL, NULL) = 1571
+2191939 +++ exited with 0 +++
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403000ec0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2191947 recvfrom(10, 0x7223fe964950, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191947 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191947 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191947 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191947 recvfrom(10, 0x7223fe964920, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191947 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191947 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191947 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191947 recvfrom(10, 0x7223fe9649b0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191947 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 4824, 0, NULL, 0) = 4824
+2191947 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191947 recvfrom(10, ""..., 4820, 0, NULL, NULL) = 4820
+2191947 recvfrom(10, 0x7223fe964c20, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191947 sendto(10, ""..., 469, 0, NULL, 0) = 469
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 465, 0, NULL, NULL) = 465
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2191947 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191947 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2191947 recvfrom(10, 0x7223fe964ad0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191947 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191947 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191947 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191947 recvfrom(10, 0x7223fe964a40, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191947 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191947 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191947 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191947 recvfrom(10, 0x7223fe964bc0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191947 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 4824, 0, NULL, 0) = 4824
+2191947 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191947 recvfrom(10, ""..., 4820, 0, NULL, NULL) = 4820
+2191947 recvfrom(10, 0x7223fe964d40, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191947 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191947 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191947 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191947 recvfrom(10, 0x7223fe964d10, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191947 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191947 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191947 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191947 recvfrom(10, 0x7223fe964d70, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191947 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 4824, 0, NULL, 0) = 4824
+2191947 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191947 recvfrom(10, ""..., 4820, 0, NULL, NULL) = 4820
+2191947 recvfrom(10, 0x7223fe965070, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191947 sendto(10, ""..., 401, 0, NULL, 0) = 401
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 397, 0, NULL, NULL) = 397
+2188839 sendto(18, ""..., 5460, 0, NULL, 0) = 5460
+2191947 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191947 recvfrom(10, ""..., 5456, 0, NULL, NULL) = 5456
+2191947 recvfrom(10, 0x7223fe964ef0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191947 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191947 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191947 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191947 recvfrom(10, 0x7223fe964fb0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191947 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191947 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191947 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191947 recvfrom(10, 0x7223fe964fe0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191947 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 4824, 0, NULL, 0) = 4824
+2191947 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191947 recvfrom(10, ""..., 4820, 0, NULL, NULL) = 4820
+2191947 sendto(19, ""..., 1, 0, NULL, 0) = 1
+2186369 recvfrom(18, ""..., 4096, 0, NULL, NULL) = 1
+2186369 recvfrom(18, 0x583f4f454fd0, 4096, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191947 +++ exited with 0 +++
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2191955 recvfrom(10, 0x7223fe965220, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191955 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191955 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191955 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191955 recvfrom(10, 0x7223fe965220, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191955 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191955 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191955 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191955 recvfrom(10, 0x7223fe9651f0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191955 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 4824, 0, NULL, 0) = 4824
+2191955 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191955 recvfrom(10, ""..., 4820, 0, NULL, NULL) = 4820
+2191955 recvfrom(10, 0x7223fe965670, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191955 sendto(10, ""..., 401, 0, NULL, 0) = 401
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 397, 0, NULL, NULL) = 397
+2188839 sendto(18, ""..., 5460, 0, NULL, 0) = 5460
+2191955 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191955 recvfrom(10, ""..., 5456, 0, NULL, NULL) = 5456
+2191955 recvfrom(10, 0x7223fe965520, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191955 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2191955 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191955 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2191955 recvfrom(10, 0x7223fe9655e0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191955 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2191955 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191955 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2191955 recvfrom(10, 0x7223fe965610, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191955 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 4824, 0, NULL, 0) = 4824
+2191955 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2191955 recvfrom(10, ""..., 4820, 0, NULL, NULL) = 4820
+2191955 sendto(19, ""..., 1, 0, NULL, 0) = 1
+2186369 recvfrom(18, ""..., 4096, 0, NULL, NULL) = 1
+2186369 recvfrom(18, 0x583f4f454fd0, 4096, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2191955 +++ exited with 0 +++
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 recvfrom(10, 0x7223ff1a11c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2186369 recvfrom(10, 0x7223ff1a10a0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2186369 recvfrom(10, 0x7223ff1a2db0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 4824, 0, NULL, 0) = 4824
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 4820, 0, NULL, NULL) = 4820
+2186369 recvfrom(10, 0x7223fe92a150, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 716, 0, NULL, 0) = 716
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 712, 0, NULL, NULL) = 712
+2186369 recvfrom(10, 0x7223fe92a330, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 716, 0, NULL, 0) = 716
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 712, 0, NULL, NULL) = 712
+2186369 recvfrom(10, 0x7223fe92a150, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 716, 0, NULL, 0) = 716
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 712, 0, NULL, NULL) = 712
+2186369 recvfrom(10, 0x7223fe92a330, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 716, 0, NULL, 0) = 716
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 712, 0, NULL, NULL) = 712
+2186369 recvfrom(10, 0x7223fe92a150, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 716, 0, NULL, 0) = 716
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 712, 0, NULL, NULL) = 712
+2186369 recvfrom(10, 0x7223fe92a330, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 716, 0, NULL, 0) = 716
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 712, 0, NULL, NULL) = 712
+2186369 recvfrom(10, 0x7223fe92a150, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 716, 0, NULL, 0) = 716
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 712, 0, NULL, NULL) = 712
+2186369 recvfrom(10, 0x722403001ca0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 401, 0, NULL, 0) = 401
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 397, 0, NULL, NULL) = 397
+2188839 sendto(18, ""..., 5460, 0, NULL, 0) = 5460
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 5456, 0, NULL, NULL) = 5456
+2186369 recvfrom(10, 0x722403003800, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403001ca0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403003800, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403001ca0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403003800, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403001ca0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403003800, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403001ca0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403003800, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403001ca0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403003800, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403001ca0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403003800, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403001ca0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403003800, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403001ca0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403003800, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403001ca0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403003800, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403001ca0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403003800, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403001ca0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403003800, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403001ca0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7224032a69c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 15778, 0, NULL, 0) = 15778
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 15774, 0, NULL, NULL) = 15774
+2188839 sendto(18, ""..., 281, 0, NULL, 0) = 281
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 277, 0, NULL, NULL) = 277
+2186369 recvfrom(10, 0x7223fef1e420, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7224032a69c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7224032a69c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223ff1a10a0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7223ff1a10a0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7224032f2060, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7224032f2060, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403002060, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x722403002db0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223feea2330, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7223feea2330, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7224030030e0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x722403002060, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223ff1a2db0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7223ff1a2db0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403002db0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7224030030e0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2192132 recvfrom(7, 0x722403000c20, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192132 sendto(7, ""..., 259, 0, NULL, 0) = 259
+2191940 recvfrom(17, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2191940 recvfrom(17, ""..., 4, 0, NULL, NULL) = 4
+2191940 recvfrom(17, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223ff1a10a0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2191940 sendto(17, ""..., 1575, 0, NULL, 0) = 1575
+2192132 recvfrom(7, ""..., 4, 0, NULL, NULL) = 4
+2192132 recvfrom(7, ""..., 1571, 0, NULL, NULL) = 1571
+2192132 +++ exited with 0 +++
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7223fe92a360, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403002db0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x722403002060, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403002060, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x722403002db0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x722403002db0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x722403002060, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223ff1a69c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7223ff1a69c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223fef1e420, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7223fef1e420, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7224030090a0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7224030090a0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223ff1a69c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7223ff1a69c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223fef1e420, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7223fef1e420, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7224030090a0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7224030090a0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223ff1a69c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7223ff1a69c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223fef1e420, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7223fef1e420, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7224030090a0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7224030090a0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223ff1a69c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7223ff1a69c0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7223fef1e420, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2192290 recvfrom(7, 0x7223fe93fda0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192290 sendto(7, ""..., 259, 0, NULL, 0) = 259
+2191940 recvfrom(17, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2191940 recvfrom(17, ""..., 4, 0, NULL, NULL) = 4
+2191940 recvfrom(17, ""..., 255, 0, NULL, NULL) = 255
+2191940 sendto(17, ""..., 1575, 0, NULL, 0) = 1575
+2192290 recvfrom(7, ""..., 4, 0, NULL, NULL) = 4
+2192290 recvfrom(7, ""..., 1571, 0, NULL, NULL) = 1571
+2192290 +++ exited with 0 +++
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 recvfrom(10, 0x7223fe92a360, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 416, 0, NULL, 0) = 416
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 412, 0, NULL, NULL) = 412
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2186369 recvfrom(10, 0x7224030090a0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2186369 sendto(10, ""..., 1044, 0, NULL, 0) = 1044
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 1040, 0, NULL, NULL) = 1040
+2188839 sendto(18, ""..., 314, 0, NULL, 0) = 314
+2186369 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2186369 recvfrom(10, ""..., 310, 0, NULL, NULL) = 310
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2192310 recvfrom(10, 0x7223fe965880, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192310 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2192310 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192310 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2192310 recvfrom(10, 0x7223fe965850, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192310 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2192310 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192310 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2192310 recvfrom(10, 0x7223fe9658b0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192310 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 15495, 0, NULL, 0) = 15495
+2192310 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192310 recvfrom(10, ""..., 15491, 0, NULL, NULL) = 15491
+2192310 recvfrom(10, 0x7223fe965af0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192310 sendto(10, ""..., 469, 0, NULL, 0) = 469
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 465, 0, NULL, NULL) = 465
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2192310 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192310 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2192310 recvfrom(10, 0x7223fe965a30, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192310 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2192310 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192310 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2192310 recvfrom(10, 0x7223fe965a60, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192310 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2192310 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192310 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2192310 recvfrom(10, 0x7223fe965a90, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192310 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 15495, 0, NULL, 0) = 15495
+2192310 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192310 recvfrom(10, ""..., 15491, 0, NULL, NULL) = 15491
+2192310 recvfrom(10, 0x7223fe93f590, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192310 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2192310 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192310 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2192310 recvfrom(10, 0x7223fe93f740, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192310 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2192310 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192310 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2192310 recvfrom(10, 0x7223fe93e1e0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192310 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 15495, 0, NULL, 0) = 15495
+2192310 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192310 recvfrom(10, ""..., 15491, 0, NULL, NULL) = 15491
+2192310 recvfrom(10, 0x7224032a5a30, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192310 sendto(10, ""..., 401, 0, NULL, 0) = 401
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 397, 0, NULL, NULL) = 397
+2188839 sendto(18, ""..., 21348, 0, NULL, 0) = 21348
+2192310 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192310 recvfrom(10, ""..., 21344, 0, NULL, NULL) = 21344
+2192310 recvfrom(10, 0x7223fe93e090, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192310 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2192310 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192310 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2192310 recvfrom(10, 0x7223fe93f740, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192310 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2192310 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192310 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2192310 recvfrom(10, 0x7223fe93eed0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192310 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 15495, 0, NULL, 0) = 15495
+2192310 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192310 recvfrom(10, ""..., 15491, 0, NULL, NULL) = 15491
+2192310 sendto(19, ""..., 1, 0, NULL, 0) = 1
+2186369 recvfrom(18, ""..., 4096, 0, NULL, NULL) = 1
+2186369 recvfrom(18, 0x583f4f454fd0, 4096, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192310 +++ exited with 0 +++
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2192311 recvfrom(10, 0x7223fe964980, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192311 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2192311 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192311 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2192311 recvfrom(10, 0x722403000d40, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192311 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2192311 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192311 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2192311 recvfrom(10, 0x7223fe964980, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192311 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 15495, 0, NULL, 0) = 15495
+2192311 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192311 recvfrom(10, ""..., 15491, 0, NULL, NULL) = 15491
+2192311 recvfrom(10, 0x7223fe964d70, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192311 sendto(10, ""..., 401, 0, NULL, 0) = 401
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 397, 0, NULL, NULL) = 397
+2188839 sendto(18, ""..., 21348, 0, NULL, 0) = 21348
+2192311 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192311 recvfrom(10, ""..., 21344, 0, NULL, NULL) = 21344
+2192311 recvfrom(10, 0x7223fec24a40, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192311 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 452, 0, NULL, 0) = 452
+2192311 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192311 recvfrom(10, ""..., 448, 0, NULL, NULL) = 448
+2192311 recvfrom(10, 0x7223ff1a4fb0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192311 sendto(10, ""..., 353, 0, NULL, 0) = 353
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 349, 0, NULL, NULL) = 349
+2188839 sendto(18, ""..., 593, 0, NULL, 0) = 593
+2192311 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192311 recvfrom(10, ""..., 589, 0, NULL, NULL) = 589
+2192311 recvfrom(10, 0x7223fe965040, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192311 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 15495, 0, NULL, 0) = 15495
+2192311 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192311 recvfrom(10, ""..., 15491, 0, NULL, NULL) = 15491
+2192311 sendto(19, ""..., 1, 0, NULL, 0) = 1
+2186369 recvfrom(18, ""..., 4096, 0, NULL, NULL) = 1
+2186369 recvfrom(18, 0x583f4f454fd0, 4096, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192311 +++ exited with 0 +++
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2192317 recvfrom(10, 0x7223fe9646b0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192317 sendto(10, ""..., 375, 0, NULL, 0) = 375
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 371, 0, NULL, NULL) = 371
+2188839 sendto(18, ""..., 167, 0, NULL, 0) = 167
+2192317 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192317 recvfrom(10, ""..., 163, 0, NULL, NULL) = 163
+2192317 sendto(19, ""..., 1, 0, NULL, 0) = 1
+2186369 recvfrom(18, ""..., 4096, 0, NULL, NULL) = 1
+2186369 recvfrom(18, 0x583f4f454fd0, 4096, 0, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192317 +++ exited with 0 +++
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+2186369 getsockname(18, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2186369 getsockname(19, {sa_family=AF_UNIX}, [128 => 2]) = 0
+2192326 +++ exited with 0 +++
+2192327 +++ exited with 0 +++
+2192325 +++ exited with 0 +++
+2192333 +++ exited with 0 +++
+2192335 +++ exited with 0 +++
+2192336 +++ exited with 0 +++
+2192337 +++ exited with 0 +++
+2192338 +++ exited with 0 +++
+2192339 +++ exited with 0 +++
+2192340 +++ exited with 0 +++
+2192328 +++ exited with 0 +++
+2192341 +++ exited with 0 +++
+2192342 +++ exited with 0 +++
+2192343 +++ exited with 0 +++
+2192324 +++ exited with 0 +++
+2192334 +++ exited with 0 +++
+2192332 +++ exited with 0 +++
+2192330 +++ exited with 0 +++
+2192331 +++ exited with 0 +++
+2192329 +++ exited with 0 +++
+2192391 recvfrom(10, 0x7224032f39b0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192391 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2192391 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192391 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2192391 +++ exited with 0 +++
+2192322 +++ exited with 0 +++
+2186369 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2192322, si_uid=1000, si_status=0, si_utime=34 /* 0.34 s */, si_stime=21 /* 0.21 s */} ---
+2192430 +++ exited with 0 +++
+2192431 +++ exited with 0 +++
+2192429 +++ exited with 0 +++
+2192437 +++ exited with 0 +++
+2192439 +++ exited with 0 +++
+2192440 +++ exited with 0 +++
+2192441 +++ exited with 0 +++
+2192442 +++ exited with 0 +++
+2192443 +++ exited with 0 +++
+2192432 +++ exited with 0 +++
+2192444 +++ exited with 0 +++
+2192445 +++ exited with 0 +++
+2192446 +++ exited with 0 +++
+2192447 +++ exited with 0 +++
+2192428 +++ exited with 0 +++
+2192438 +++ exited with 0 +++
+2192436 +++ exited with 0 +++
+2192435 +++ exited with 0 +++
+2192434 +++ exited with 0 +++
+2192433 +++ exited with 0 +++
+2192479 recvfrom(10, 0x7223feb5d5e0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+2192479 sendto(10, ""..., 259, 0, NULL, 0) = 259
+2188839 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+2188839 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+2188839 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+2188839 sendto(18, ""..., 1575, 0, NULL, 0) = 1575
+2192479 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+2192479 recvfrom(10, ""..., 1571, 0, NULL, NULL) = 1571
+2192479 +++ exited with 0 +++
+2192422 +++ exited with 0 +++
+2186369 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2192422, si_uid=1000, si_status=0, si_utime=30 /* 0.30 s */, si_stime=25 /* 0.25 s */} ---
+2192657 +++ exited with 0 +++
+2186369 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2192657, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+2192659 +++ exited with 0 +++
+2186369 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2192659, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+2191940 recvfrom(17, "", 1, MSG_PEEK, NULL, NULL) = 0
+2188839 recvfrom(18,  <unfinished ...>
+2191940 shutdown(17, SHUT_WR <unfinished ...>
+2188839 <... recvfrom resumed>"", 1, MSG_PEEK, NULL, NULL) = 0
+2191940 <... shutdown resumed>)         = 0
+2188839 --- SIGTERM {si_signo=SIGTERM, si_code=SI_USER, si_pid=2186369, si_uid=1000} ---
+2188839 shutdown(18, SHUT_WR)           = 0
+2191940 +++ exited with 0 +++
+2188839 +++ exited with 0 +++
+2188814 +++ exited with 0 +++
+2192679 +++ exited with 0 +++
+2188781 +++ exited with 0 +++
+2188739 +++ exited with 0 +++
+2188740 +++ exited with 0 +++
+2188741 +++ exited with 0 +++
+2188147 +++ exited with 0 +++
+2186369 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=2188147, si_uid=1000, si_status=0, si_utime=168 /* 1.68 s */, si_stime=121 /* 1.21 s */} ---
+2188150 +++ exited with 0 +++
+2188836 +++ exited with 0 +++
+2186369 +++ exited with 0 +++

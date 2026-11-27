@@ -72,25 +72,33 @@ def _read_elements(fn_args, runtime):
         'get_interactive_elements', params, timeout=15)
     if error:
         return f'Error getting elements from tab {tab_id}: {error}'
+    from ._tabs import _result_url_allowed
+    if not _result_url_allowed(result, runtime):
+        return 'Error: browser read result was denied by domain policy'
     if isinstance(result, dict):
+        from lib.browser.presentation import BrowserPresentation
+        presentation = BrowserPresentation(runtime.owner_user_id)
         elements = result.get('elements', [])
-        title = result.get('title', '')
-        url = result.get('url', '')
+        title = presentation.text(result.get('title', ''))
+        url = presentation.url(result.get('url', ''))
         total = result.get('total', len(elements))
         lines = [f'Tab: {title}', f'URL: {url}',
                  f'Interactive elements ({len(elements)} shown, {total} total):\n']
         for i, el in enumerate(elements):
             tag = el.get('tag', '?')
-            text = el.get('text', '')
-            selector = el.get('selector', '')
+            text = presentation.text(el.get('text', ''))
+            selector = presentation.text(el.get('selector', '')[:512])
             role = el.get('role', '')
             extra_parts = []
-            if role: extra_parts.append(f'role={role}')
-            if el.get('href'): extra_parts.append(f'href={el["href"][:80]}')
-            if el.get('type'): extra_parts.append(f'type={el["type"]}')
-            if el.get('ariaLabel'): extra_parts.append(f'aria-label="{el["ariaLabel"]}"')
-            if el.get('title'): extra_parts.append(f'title="{el["title"]}"')
-            if el.get('placeholder'): extra_parts.append(f'placeholder="{el["placeholder"]}"')
+            if role: extra_parts.append(f'role={presentation.text(str(role))}')
+            if el.get('href'):
+                extra_parts.append(f'href={presentation.url(el["href"])[:80]}')
+            if el.get('type'): extra_parts.append(f'type={presentation.text(el["type"])}')
+            if el.get('ariaLabel'):
+                extra_parts.append(f'aria-label="{presentation.text(el["ariaLabel"])}"')
+            if el.get('title'): extra_parts.append(f'title="{presentation.text(el["title"])}"')
+            if el.get('placeholder'):
+                extra_parts.append(f'placeholder="{presentation.text(el["placeholder"])}"')
             if el.get('pointer'): extra_parts.append('cursor-pointer')
             if el.get('disabled'): extra_parts.append('DISABLED')
             extra = f' ({", ".join(extra_parts)})' if extra_parts else ''
@@ -164,17 +172,19 @@ def _handle_click(fn_args, runtime):
     if error:
         return f'Error clicking element in tab {tab_id}: {error}'
     if isinstance(result, dict):
+        from lib.browser.presentation import BrowserPresentation
+        click_presentation = BrowserPresentation(runtime.owner_user_id)
         if not result.get('clicked'):
             code = result.get('targetCode')
-            code_note = f' [{code}]' if code else ''
+            code_note = f' [{click_presentation.text(str(code))}]' if code else ''
             extra = ''
             if code == 'TARGET_OBSCURED' and result.get('obscuring'):
-                extra = f' (obscuring: {result["obscuring"]})'
-            return (f'Click failed: {result.get("error", "unknown error")}'
+                extra = f' (obscuring: {click_presentation.text(str(result["obscuring"]))})'
+            return (f'Click failed: {click_presentation.text(str(result.get("error", "unknown error")))}'
                     f'{code_note}{extra}')
         click_type = 'Right-clicked' if result.get('rightClick') else 'Clicked'
-        tag = result.get('tag', '?')
-        text = result.get('text', '')
+        tag = click_presentation.text(str(result.get('tag', '?')))[:80]
+        text = click_presentation.text(str(result.get('text', '')))
         text_display = f' "{text[:60]}"' if text else ''
         receipt = action_receipt(
             tab_id, before, route_key=runtime.route_key, send=runtime.send)
@@ -388,18 +398,21 @@ def _handle_select_option(fn_args, runtime):
         return f'Error selecting option in tab {tab_id}: {error}'
     if isinstance(result, dict):
         if result.get('selected'):
-            text = result.get('text', '')
+            from lib.browser.presentation import BrowserPresentation
+            text = BrowserPresentation(runtime.owner_user_id).text(str(result.get('text', '')))
             receipt = action_receipt(
                 tab_id, before, route_key=runtime.route_key, send=runtime.send)
             return (f'Selected option "{text}" in {selector}{receipt}')
         code = result.get('targetCode')
         code_note = f' [{code}]' if code else ''
+        from lib.browser.presentation import BrowserPresentation
+        presentation = BrowserPresentation(runtime.owner_user_id)
         opts = result.get('options')
         opts_note = ''
-        if opts:
-            shown = '", "'.join(str(o)[:40] for o in opts[:8])
+        if isinstance(opts, list):
+            shown = '", "'.join(presentation.text(str(o))[:40] for o in opts[:8])
             opts_note = f' Available options: ["{shown}"]'
-        return (f'Select failed: {result.get("error", "unknown error")}'
+        return (f'Select failed: {presentation.text(str(result.get("error", "unknown error")))}'
                 f'{code_note}{opts_note}')
     return json.dumps(result, ensure_ascii=False, indent=2)
 

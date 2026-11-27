@@ -68,7 +68,7 @@ def _attempt_pool_rescue(
         _rk_env = _from_exc(
             cause_exc, model=original_model, context='pool-rescue', source='llm-stream'
         )
-        _rk_kind = _rk_env.get('kind', 'generic')
+        _rk_kind = _errors.fallback_reason_kind(cause_exc, _rk_env)
         _rk_detail = (_rk_env.get('detail') or str(cause_exc)).strip()
     except Exception as _ce:
         logger.debug('[%s] pool-rescue cause classify failed: %s', tid, _ce)
@@ -117,6 +117,33 @@ def _attempt_pool_rescue(
             raise
         if isinstance(e3, AbortedError):
             raise
+        from lib.llm.llm_errors import ModelRefusalError
+        if isinstance(e3, ModelRefusalError):
+            # A wire alias is not a logical model attribution. Non-strict
+            # dispatch stamps the actual logical identity when it knows it.
+            e3.model = str(getattr(e3, 'logical_model', '') or '')
+            if not getattr(e3, '_round_attempt_retired', False):
+                from lib.tasks_pkg.round_retry import retire_round_attempt
+                retire_round_attempt(task, round_num, on_tool_call_ready,
+                                     reason='model refusal')
+            _errors._clear_failed_fallback_stamp(task)
+            return _refusal._settle_model_refusal(
+                task, e3, messages=_rescue_body.get('messages'),
+                fallback_note=f'The rescue after {original_model} failed also declined.',
+                preset=preset, thinking_enabled=thinking_enabled, round_num=round_num,
+            )
+        # Pool dispatch can receive a definitive provider policy verdict too.
+        # Do not replace it with the primary availability failure. When the
+        # provider did not identify its model, leave it unknown rather than
+        # attributing this non-strict dispatch to the original model.
+        settled = _errors.settle_content_rejection(
+            task, e3, model=str(getattr(e3, 'logical_model', '') or ''),
+            round_num=round_num, preset=preset, thinking_enabled=thinking_enabled,
+            on_tool_call_ready=on_tool_call_ready,
+        )
+        if settled is not None:
+            _errors._clear_failed_fallback_stamp(task)
+            return settled
         logger.warning('[%s] pool-rescue dispatch also failed: %s', tid, e3)
         return None
 

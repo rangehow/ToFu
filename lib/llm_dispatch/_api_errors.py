@@ -23,6 +23,13 @@ class DispatchWaitStatus:
     # unknown. Lets the HUD say "quota exhausted, resets at …" instead of a
     # bare "waiting for the model" during a multi-hour subscription hold.
     cooldown_cause: str = ''
+    # Wall-clock end of the provider-named hold (``Retry-After``/reset). 0 when
+    # the provider named none; the HUD then renders the generic wait instead of
+    # claiming a deadline it does not have.
+    cooldown_until: float = 0.0
+    # Whether the provider's own body asks the user to recharge/upgrade. The
+    # wait continues either way; this only tells the user how to shorten it.
+    requires_user_action: bool = False
 
 
 class DispatchNoCapableSlot(RuntimeError):

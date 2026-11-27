@@ -16,6 +16,7 @@ from lib.turn_projection_patch import build_projection_patch
 from collections import defaultdict
 from lib.log import get_logger
 from lib.turn_verdict import normalize_turn_settlement
+from lib.storage.generated_worker_job_contract import WORKER_TERMINAL_STATES
 import threading
 import time
 import uuid
@@ -25,6 +26,29 @@ logger = get_logger(__name__)
 
 
 _ATTEMPT_EVENT_MAX_NONTERMINAL_BYTES = 4 * 1024 * 1024
+
+
+def _finished_attempt_sql(alias: str = 'a') -> tuple[str, tuple[str, ...]]:
+    """SQL witness that an Attempt's own bound Worker job already ended.
+
+    ``storage_generation_attempts.status`` is the only input the lane fence
+    used to call an Attempt live, but that column is written by the very
+    settlement that can fail: a refused or rolled-back settlement leaves
+    ``status='running'`` behind while no work exists any more (2026-11-26 —
+    every later Turn of that lane was refused ``turn_in_progress`` and the
+    conversation never settled).  The bound Worker job is the work's own
+    authority: once it is terminal no claim can resume it, so the Attempt is
+    provably finished whatever its status row still says.  An Attempt with
+    no bound job (empty ``task_id``) is still live — it awaits dispatch.
+    """
+    states = tuple(sorted(WORKER_TERMINAL_STATES))
+    marks = ','.join('?' for _ in states)
+    return (
+        'EXISTS (SELECT 1 FROM storage_worker_jobs AS w '
+        f"WHERE w.task_id = {alias}.task_id AND w.task_id <> '' "
+        f'AND w.status IN ({marks}))',
+        states,
+    )
 
 
 _attempt_event_metrics_lock = threading.Lock()

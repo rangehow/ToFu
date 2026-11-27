@@ -445,8 +445,8 @@ def _capture_histogram(monkeypatch):
     calls = []
     monkeypatch.setattr(
         observability, 'record_storage_rpc',
-        lambda kind, operation, seconds, outcome='success': calls.append(
-            (kind, operation, seconds, outcome)))
+        lambda kind, operation, seconds, outcome='success', code='': calls.append(
+            (kind, operation, seconds, outcome, code)))
     return calls
 
 
@@ -456,11 +456,12 @@ def test_v2_client_records_storage_rpc_histogram_success(monkeypatch):
     monkeypatch.setattr(client, '_attempt', lambda *a, **k: {'ok': True})
     assert client.query('conversation.list', {}) == {'ok': True}
     assert len(calls) == 1
-    kind, operation, seconds, outcome = calls[0]
+    kind, operation, seconds, outcome, code = calls[0]
     assert kind == 'query'
     assert operation == 'conversation.list'
     assert seconds >= 0.0
     assert outcome == 'success'
+    assert code == ''  # only an error series carries the code axis
 
 
 def test_v2_client_records_storage_rpc_histogram_error(monkeypatch):
@@ -475,7 +476,7 @@ def test_v2_client_records_storage_rpc_histogram_error(monkeypatch):
     with pytest.raises(StorageError):
         client.query('conversation.list', {})
     assert len(calls) == 1
-    assert calls[0][3] == 'error'
+    assert calls[0][3:] == ('error', 'database_internal')
 
 
 def test_v2_client_records_one_histogram_sample_per_logical_call(monkeypatch):
@@ -497,6 +498,7 @@ def test_v2_client_records_one_histogram_sample_per_logical_call(monkeypatch):
     assert len(attempts) == 2
     assert len(calls) == 1
     assert calls[0][3] == 'success'
+    assert calls[0][4] == ''
 
 
 def test_v2_client_histogram_recording_never_breaks_the_rpc_path(monkeypatch):

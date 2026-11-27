@@ -41,6 +41,33 @@ def test_pre_fix_projection_checkpoint_is_not_restored(replay_store):
     assert replay_store.get(user_id=1, conversation_id='conv', lane_id='main') == projection
 
 
+@pytest.mark.parametrize('model', ['kimi-k3', 'gpt-6-astra'])
+def test_old_segment_projection_cannot_bypass_rebuild(monkeypatch, replay_store, model):
+    from lib.tasks_pkg import model_replay as replay
+    from lib.tool_results import tool_round_replay
+
+    prior = [_turn('u1', 'human', 'work', 1), _turn('a1', 'assistant', 'done', 2)]
+    original = {'model': 'kimi-k3'}
+    with monkeypatch.context() as historical:
+        historical.setattr(tool_round_replay, 'TOOL_REPLAY_PROJECTION_VERSION', 2)
+        checkpoint = {
+            'policy': replay.policy_witness(original),
+            'policyFields': replay._policy_fields(original),
+            'portablePolicy': replay.portable_policy_witness(original),
+            'turns': [replay.turn_witness(row) for row in prior],
+            'messages': [{'role': 'assistant', 'content': 'old derived context'}],
+        }
+    assert replay_store.put(user_id=1, conversation_id='conv', lane_id='main',
+                            projection=checkpoint)
+    config = {'model': model}
+    pending = _turn('pending', 'assistant', '', 3, status='running')
+    assert replay.restore_prefix(prior + [pending], config,
+                                 conversation_id='conv', user_id=1) == ([], 0)
+    assert config['_modelReplayStatus'] == 'policy_changed'
+    assert 'replayVersion' in config['_modelReplayPolicyDrift']
+    assert replay_store.get(user_id=1, conversation_id='conv', lane_id='main') == checkpoint
+
+
 @pytest.mark.parametrize('model', ['kimi-k3', 'claude-opus-4-6', 'gpt-5.6-sol'])
 @pytest.mark.parametrize('compacted', [False, True])
 def test_turn_boundary_restores_composer_and_compacted_prefix(

@@ -26,12 +26,11 @@ class FakeRepository:
                  'msg_count': row['witness'][1], 'updated_at': row['witness'][2]}
                 for conv_id, row in self.conversations.items()]
 
-    def turn_usage(self, conversation_id, **kwargs):
-        self.hydrations += 1
-        row = self.conversations.get(conversation_id)
-        if row is None:
-            return None
-        return SimpleNamespace(turns=[{'apiRounds': row['rounds']}])
+    def read_turn_usage_batch(self, conversation_ids, **kwargs):
+        for conversation_id in conversation_ids:
+            self.hydrations += 1
+            row = self.conversations.get(conversation_id)
+            yield conversation_id, SimpleNamespace(turns=[{'apiRounds': row['rounds']}]) if row else None
 
 A = 'oa_' + 'a' * 32
 B = 'oa_' + 'b' * 32
@@ -119,7 +118,10 @@ def test_the_same_receipt_is_counted_once():
 
 def test_dispatch_records_the_bound_account_as_local_evidence():
     from lib.llm_dispatch.slot import Slot
-    from lib.tasks_pkg.llm_fallback._usage import _response_route_projection
+    from lib.tasks_pkg.llm_fallback._usage import (
+        _record_charge,
+        _response_route_projection,
+    )
 
     bound = Slot(key_name='k', api_key='synthetic', model='codex-model',
                  capabilities=set(), oauth='codex',
@@ -132,11 +134,20 @@ def test_dispatch_records_the_bound_account_as_local_evidence():
     api_key_slot = Slot(key_name='k', api_key='synthetic', model='m', capabilities=set())
     assert api_key_slot.subscription_attribution() == {}
 
-    projected = _response_route_projection('codex-model', {'_dispatch': {
+    dispatch_usage = {'_dispatch': {
         'model': 'codex-model', 'provider_id': 'oauth_codex',
-        'account_id': A, 'subscription_provider': 'codex'}})
-    assert projected['accountId'] == A
-    assert projected['subscriptionProvider'] == 'codex'
+        'account_id': A, 'subscription_provider': 'codex'}}
+    route = _response_route_projection('codex-model', dispatch_usage)
+    assert 'accountId' not in route
+    assert 'subscriptionProvider' not in route
+
+    rounds = []
+    _record_charge(
+        dispatch_usage, 'codex-model', 1, {}, rounds, tag='R1',
+        response_authoring=True,
+    )
+    assert rounds[0]['accountId'] == A
+    assert rounds[0]['subscriptionProvider'] == 'codex'
 
 
 def test_loader_reads_only_stored_request_rows():
@@ -276,3 +287,48 @@ def test_a_different_repository_never_reads_retained_rows():
     assert second.hydrations == 1
     assert summary['providers']['kimi']['requests'] == 1
     assert 'claude' not in summary['providers']
+
+def test_cold_subscription_scan_pipelines_reads_with_single_read_parity(monkeypatch):
+    from lib.conversations.repository import ConversationRepository
+    from lib.storage.errors import StorageError
+
+    class Storage:
+        def __init__(self):
+            self.calls = []
+
+        def query_many(self, requests, *, deadline=None):
+            self.calls.append(requests)
+            return [self.answer(payload) for _, payload in requests]
+
+        def query(self, operation, payload):
+            answer = self.answer(payload)
+            if isinstance(answer, StorageError):
+                raise answer
+            return answer
+
+        def answer(self, payload):
+            key = payload['conv_id']
+            if key == 'deleted':
+                return None
+            if key == 'broken':
+                return StorageError('internal_error', 'synthetic storage failure')
+            entry = {'id': key, 'title': '', 'settings': {}, 'created_at': 1, 'updated_at': 2}
+            stored = record('shared-receipt', provider='codex' if key == 'first' else 'claude', at=1)
+            return {'metadata': entry, 'title_fallback': '', 'message_count': 1,
+                    'turns': [{'index': 0, 'usage': {}, 'apiRounds': [stored]}]}
+
+    storage = Storage()
+    repository = ConversationRepository(client_factory=lambda **_: storage)
+    monkeypatch.setattr(repository, 'list', lambda **_: [{'id': c, 'rev': 1} for c in ('first', 'deleted', 'next')])
+    summary = load_subscription_usage(7, repository=repository, now_ms=5_000)
+    assert list(summary['providers']) == ['codex']  # first duplicate still wins
+    assert len(storage.calls) == 1
+    batch, = storage.calls
+    assert [payload['conv_id'] for _, payload in batch] == ['first', 'deleted', 'next']
+    assert all(operation == 'conversation.turn_usage' and payload['user_id'] == 7
+               and payload['timestamp_lt'] == 5_001 for operation, payload in batch)
+    load_subscription_usage(7, repository=repository, now_ms=5_000)
+    assert len(storage.calls) == 1  # unchanged metadata kept the warm path
+    with pytest.raises(StorageError, match='synthetic storage failure'):
+        list(repository.read_turn_usage_batch(['first', 'broken'], user_id=7,
+                                             timestamp_gte=0, timestamp_lt=5_001))

@@ -20,8 +20,9 @@ def _build_user_message(
 ) -> Any:
     from lib.chat.turn_builder import build_user_msg_from_payload
 
-    # The command persists authored text; the accepted attempt (or the
-    # running lane it is delivered into) owns any send translation.
+    # Persist the authored input immediately. Translate it in the accepted
+    # attempt at worker entry, before its first model request: the turn-create
+    # response must not wait on the translator (the 2026-11-26 send deadline).
     return build_user_msg_from_payload(
         dict(message), dict(config), conv_id=conversation_id, user_id=user_id,
         translate_input=False,

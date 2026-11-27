@@ -78,6 +78,12 @@ def _tool_display_tool_search(fn_name, fn_args, tc_id, tc_args_str):
 def _tool_display_execute(fn_name, fn_args, tc_id, tc_args_str):
     """Label the protocol adapter for logs/Inspector without warning spam."""
     args = fn_args if isinstance(fn_args, dict) else {}
+    if fn_name == 'execute':
+        from lib.tools.gateway import normalize_unified_execute_payload
+        try:
+            args = normalize_unified_execute_payload(args)
+        except ValueError:
+            args = {}
     program = args.get('code') if fn_name == 'execute_program' else args.get('program')
     if isinstance(program, str) and program.strip():
         label = 'Programmatic tool call'
@@ -292,10 +298,10 @@ def _tool_display_project(fn_name, fn_args, tc_id, tc_args_str):
     return display, {'toolName': fn_name}
 
 
-def _tool_display_browser(fn_name, fn_args, tc_id, tc_args_str):
-    """Build display info for browser tool calls (basic + advanced)."""
+def _tool_display_browser(fn_name, fn_args, tc_id, tc_args_str, *, user_id=None):
+    """Build display info with the invocation's explicit browser owner."""
     from lib.browser.display import browser_tool_display
-    display = browser_tool_display(fn_name, fn_args)
+    display = browser_tool_display(fn_name, fn_args, owner_user_id=user_id)
     return display, {'toolName': fn_name}
 
 

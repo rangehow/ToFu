@@ -328,10 +328,9 @@ and runs at full parallelism and uses every CPU the servers leave idle.
 its quota is spent, regardless of nice: while total runnable demand exceeds
 the quota, the servers still lose the rest of each 100 ms period. Priority
 decides who spends the quota first. Bounding work by CPU count, affinity or
-quota is excluded by "Hardware never limits work"; the remaining lever is
-placement of burst-heavy batch work outside the production pod. Rust builds
-and tests take that path through `scripts/remote_cargo.py`
-([RUST_BUILDS.md](RUST_BUILDS.md)).
+quota is excluded by "Hardware never limits work". The owner decided on
+2026-11-27 that Rust builds and tests run locally, superseding the earlier
+remote placement policy ([RUST_BUILDS.md](RUST_BUILDS.md)).
 
 Measured on 2026-11-18 (2 s `/api/ready` probe beside the manager's, pod
 `cpu.stat`, `/proc/<pid>/task/*/schedstat`). Renicing every running work tree
@@ -907,27 +906,77 @@ stopped authority. Proposal for the storage owner: write the authority path
 into the namespace when it is created and remove, at each authority open, the
 sibling namespaces whose authority no longer exists and whose LOCK is free.
 
-**Worker command scratch (2026-11-16).** Problem: Worker scratch landed in the
-shared `/tmp` and beside the task checkouts, where nothing could tell whose it
-was. Decision: a command whose environment root is a pooled task checkout runs
-with `TMPDIR=/tmp/tofu-<uid>-tmp/<digest of the checkout path>`
+**Worker command scratch and package caches (2026-11-16; caches 2026-11-27).**
+Problem: Worker scratch landed in the shared `/tmp` and beside the task
+checkouts, where nothing could tell whose it was. Decision: a command whose
+environment root is a managed task checkout runs with
+`TMPDIR=/tmp/tofu-<uid>-tmp/<digest of the checkout path>`
 (`task_spares.checkout_scratch`, set in `run_command._get_cmd_env`), outside
 the tree Git captures, and delivery reclamation and discard remove it with the
-checkout (`task_spares.retire_scratch`). It lives as long as the assignment, so
-a file one command writes is there for the next and for background commands.
-The path is short because programs bind AF_UNIX sockets under `$TMPDIR` and
-`sun_path` holds 108 bytes: the first placement, `<owner dir>/.tmp-<checkout>`
-(about 125 characters), made headless Chromium abort with "Socket path too
-long" at `$TMPDIR/org.chromium.Chromium.XXXXXX/SingletonSocket`, which the
-frontend bundle canary reported as a rejected graph (2026-11-17).
-Alternatives rejected for that: a short `TMPDIR` only for browser launches
-(every other socket user, e.g. Python multiprocessing, still fails); a
-shorter name beside the checkout (the owner directory alone is 60 characters).
+checkout (`task_spares.retire_scratch`). Managed means a checkout under any
+root `integration_control.task_workspace_roots` recognizes: the placed local
+root, the data-root fallback, an earlier placement root, or an explicit
+`TOFU_INTEGRATION_WORKSPACE_DIR`. A shared checkout and a lane are not managed
+task checkouts. The scratch lives as long as the assignment, so a file one
+command writes is there for the next and for background commands. The path is
+short because programs bind AF_UNIX sockets under `$TMPDIR` and `sun_path`
+holds 108 bytes: the first placement, `<owner dir>/.tmp-<checkout>` (about 125
+characters), made headless Chromium abort with "Socket path too long" at
+`$TMPDIR/org.chromium.Chromium.XXXXXX/SingletonSocket`, which the frontend
+bundle canary reported as a rejected graph (2026-11-17).
+
+A managed checkout's package caches are task data, not service data. The same
+environment sets `TMP`, `TEMP`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`,
+`XDG_CACHE_HOME`, `npm_config_cache` and `NPM_CONFIG_CACHE` under
+`$TMPDIR/cache` (uv and pip write cache entries even when every install target
+is in scratch), and pins `PLAYWRIGHT_BROWSERS_PATH` to the registry the command
+would otherwise have used before redirecting `XDG_CACHE_HOME`. The caches go
+with `retire_scratch`; a managed installer does not schedule the shared tool
+cache's prune. `UV_PYTHON_INSTALL_DIR`, `UV_TOOL_DIR` and `UV_TOOL_BIN_DIR`
+remain the persistent tool-cache values, and `HOME` remains the user's home:
+they are installed-tool identity, not reconstructible task output. A project
+`tofu.toolchains.json` `env` entry is applied after these defaults, so an
+explicitly declared persistent cache or tool path still wins. If the managed
+scratch cannot be created, command start refuses with that reason instead of
+falling back to an inherited installer cache; the shared cache is never
+cleaned or rewritten by this policy.
+
+Problem (2026-11-27): a rehearsal inherited the installer's
+`UV_CACHE_DIR=<checkout>/.tofu-install-cache/uv` and, although `uv build` and
+`uv pip install` targets were in scratch, real uv wrote cache entries into
+that shared directory; a unique task marker in a cached wheel object confirmed
+the write. Reproduced with a local wheel under an isolated synthetic inherited
+cache; the failing specification is
+`tests/storage/test_task_command_cache_isolation.py`. The fix is the task-cache
+default above, not deletion or permission changes on existing caches.
+
+**Background commands own their scratch until exit (2026-11-27).** A
+`run_command(background=true)` child is an independent process, not part of its
+parent task's lifetime. Its task checkout and `$TMPDIR/cache` therefore stay
+while `background_commands.task_has_running_commands` reports any live command
+for that task; automatic delivery and discard return a blocked/preserved hold
+rather than reclaiming the checkout, and `retire_scratch` defers when the
+caller supplies the owning task identity. The parent task's Stop or settlement
+is never treated as evidence that the child exited. Sibling background commands
+of one task share the same task scratch, so one finishing does not make it
+reclaimable. Once the last process actually exits, the next delivery pass or
+explicit `retire_discarded_checkout` call removes the checkout and scratch.
+Specifications: `tests/storage/test_task_command_background_lifecycle.py`.
+
+Alternatives rejected for the short path: a `TMPDIR` only for browser launches
+(every other socket user, e.g. Python multiprocessing, still fails); a shorter
+name beside the checkout (the owner directory alone is 60 characters).
 Measured cost: `_get_cmd_env` median 1.27 ms without, 1.30 ms with (four
-alternating rounds of 300). Alternatives rejected: a per-command `TMPDIR`
-(multi-command work loses its files); removal at attempt end (a background
-command outlives its attempt); deleting stray names by age (a timer that
-cannot tell scratch from deliverables).
+alternating rounds of 300). Alternatives rejected for scratch lifetime: a
+per-command `TMPDIR` (multi-command work loses its files); removal at attempt
+end (a background command outlives its attempt, so its own exit gates
+reclamation); deleting stray names by age
+(a timer that cannot tell scratch from deliverables). Alternatives rejected
+for caches: leaving `UV_CACHE_DIR`/`PIP_CACHE_DIR` inherited and documenting a
+manual export (the default remains unsafe; every Worker must remember it);
+making shared caches read-only (uv needs a writable cache for every build, and
+changing permissions would affect unrelated users); deleting or pruning the
+shared cache (destroying other tasks' warm state).
 
 **Deleting a build target skips the undo trash (2026-11-16).** Problem: the
 recoverable-delete shim moved every `rm` operand into `<checkout>/.tofu_trash`,
@@ -958,7 +1007,9 @@ runs.
 Decision: `lib/tools/tool_cache_retention.py` owns the retention of the tool
 cache. After a `run_command` command that ran uv, uvx or pip finishes
 (`invokes_package_installer`; restricted principals keep their per-checkout
-cache, which retires with the checkout), `schedule_prune` runs, on one
+cache, which retires with the checkout; a managed task checkout writes only
+its task caches and does not schedule this shared prune), `schedule_prune`
+runs, on one
 coalescing background thread per cache root, the tools' own reclamation:
 `uv cache prune` on the commands' uv cache and `pip cache purge` (pip has no
 narrower prune). If the server's virtual environment has no pip, reclamation

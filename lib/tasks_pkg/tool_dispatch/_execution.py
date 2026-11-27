@@ -55,8 +55,8 @@ class UnexecutedCall(tuple):
 
     verdict: str
 
-    def __new__(cls, call_id: str, content: Any, verdict: str):
-        receipt = super().__new__(cls, (call_id, content, False))
+    def __new__(cls, call_id: str, content: Any, verdict: str, is_search: bool = False):
+        receipt = super().__new__(cls, (call_id, content, is_search))
         receipt.verdict = verdict
         return receipt
 
@@ -318,7 +318,7 @@ def _record_completion(batch: ToolExecutionBatch, ports: ToolExecutionPorts,
         returned_id, content, is_search = receipt
         if isinstance(receipt, UnexecutedCall):
             item = items_by_id[call_id]
-            batch.results[call_id] = (content, False)
+            batch.results[call_id] = (content, is_search)
             batch.verdicts[call_id] = receipt.verdict
             # Worker-side refusals already settled; Stop before entry did not.
             batch.settle(

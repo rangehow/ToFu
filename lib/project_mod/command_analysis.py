@@ -2801,6 +2801,109 @@ def command_segment_targets(source):
     return _CommandTargets(tuple(words), tuple(targets), complete)
 
 
+_ASSIGNMENT_WORD_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)=(.*)\Z', re.S)
+_ASSIGNMENT_DECLARATIONS = frozenset({'export', 'readonly'})
+
+
+def _substitute_shell_bindings(source, bindings):
+    """Replace live ``$NAME``/``${NAME}`` references whose value is known.
+
+    Admission-only: it lets the workspace guard judge a target that a command
+    binds to a plain literal before the command runs (``D=/path; touch
+    "$D/x"``). Single-quoted text and escaped dollars stay literal, a
+    reference the command does not bind stays as written, and a command-
+    substitution body is left to the subshell that runs it. A value entering
+    double quotes is escaped for that context; an unquoted one is shell-
+    quoted, so the substituted text is the same word the shell would build.
+    """
+    from .command_setup import _REFERENCE, _substitution_end
+    if not bindings or '$' not in source:
+        return source
+    output, quote, index = [], '', 0
+    while index < len(source):
+        char = source[index]
+        if char == '\\' and quote != "'":
+            output.append(source[index:index + 2])
+            index += 2
+            continue
+        if char in "'\"" and (not quote or quote == char):
+            output.append(char)
+            quote = '' if quote else char
+            index += 1
+            continue
+        if quote != "'" and char == '`':
+            end = source.find('`', index + 1)
+            if end < 0:
+                output.append(source[index:])
+                break
+            output.append(source[index:end + 1])
+            index = end + 1
+            continue
+        if quote != "'" and source.startswith('$(', index):
+            try:
+                end = _substitution_end(source, index)
+            except ValueError:
+                output.append(source[index:])
+                break
+            output.append(source[index:end])
+            index = end
+            continue
+        if quote != "'" and char == '$':
+            reference = _REFERENCE.match(source, index)
+            name = (reference.group(1) or reference.group(2)) if reference else ''
+            if name in bindings:
+                value = bindings[name]
+                if quote == '"':
+                    value = (value.replace('\\', '\\\\').replace('"', '\\"')
+                             .replace('$', '\\$').replace('`', '\\`'))
+                else:
+                    value = shlex.quote(value)
+                output.append(value)
+                index = reference.end()
+                continue
+        output.append(char)
+        index += 1
+    return ''.join(output)
+
+
+def _shell_bindings_after(source, bindings):
+    """The shell bindings *source* leaves for later commands.
+
+    Only a segment that is assignments alone, or an ``export``/``readonly`` of
+    plain literal values, binds the shell: a prefix assignment to another
+    command applies only to that child, and the shell expands the command's
+    words before it. ``unset`` removes a name. A value that still expands at
+    run time is not guessed.
+    """
+    result = dict(bindings)
+    outputs = command_segment_output_targets(source)
+    if not outputs.complete:
+        return result
+    words = list(outputs.words)
+    index = 0
+    while index < len(words) and _ENV_ASSIGNMENT_GUARD_RE.match(words[index]):
+        index += 1
+    assignments, rest = words[:index], words[index:]
+    if rest:
+        head = os.path.basename(rest[0])
+        if head == 'unset':
+            for word in rest[1:]:
+                if _SHELL_IDENTIFIER.fullmatch(word):
+                    result.pop(word, None)
+            return result
+        if head not in _ASSIGNMENT_DECLARATIONS:
+            return result
+        assignments = [word for word in rest[1:] if _ASSIGNMENT_WORD_RE.match(word)]
+    for word in assignments:
+        match = _ASSIGNMENT_WORD_RE.match(word)
+        name, value = match.group(1), match.group(2)
+        value = _substitute_shell_bindings(value, result)
+        if not value or any(char in value for char in '$`'):
+            continue
+        result[name] = value
+    return result
+
+
 def command_segment_literal_targets(source, *, shell_outputs_only=False):
     """Derive literal targets or bounded expansion parents from source words.
 

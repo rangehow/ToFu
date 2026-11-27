@@ -1153,18 +1153,30 @@ def command_workspace_refusal(task: dict, command: str, cwd: str) -> str:
     target resolver (``git_command_scopes``) resolves it for every judge:
     through cd and its options, pushd, subshells, literal loops, ``env -C``,
     ``git -C``/``--git-dir``/``--work-tree`` and ``GIT_DIR``. A target the
-    shell chooses only when the command runs is refused. Other writes are
-    judged by their literal targets after literal cd/pushd, and a shell's
-    ``-c`` program is judged as a command where it starts. This is a static
-    admission check, not a shell/interpreter sandbox: a program that writes
-    by itself (a Python script, a script file) is not seen.
+    shell chooses only when the command runs is refused there. Other writes
+    are judged by their literal targets after literal cd/pushd and after
+    substituting the shell variables this command binds to plain literal
+    values (``D=/path; touch "$D/x"``, chained and exported ones included);
+    a shell's ``-c`` program is judged as a command where it starts.
+
+    This is a static admission check on command text, not a shell/interpreter
+    sandbox and not a filesystem boundary: every process still runs with the
+    server user's full write access. A target computed at run time (command
+    substitution, ``read``, a variable the command does not bind), a directory
+    changed by anything other than the shell's own ``cd``/``pushd`` (for
+    example ``env -C`` for a non-Git command), and a program that writes by
+    itself (a Python script, a script file, an opaque build tool) are not
+    seen. A real write boundary requires an operating-system mechanism (a
+    read-only bind mount or Landlock rule over canonical and peer checkouts,
+    or a separate runner UID with ACLs); this guard does not provide one.
     """
     rows = execution_repositories(task)
     if not rows:
         return ''
     from lib.project_mod.command_analysis import (
         _command_checkout_mutation, command_segment_literal_targets, _split_pipeline,
-        _shell_words, git_command_words, unwrap_process_wrappers, _ENV_ASSIGNMENT_GUARD_RE,
+        _shell_words, _shell_bindings_after, _substitute_shell_bindings,
+        git_command_words, unwrap_process_wrappers, _ENV_ASSIGNMENT_GUARD_RE,
         peeled_command,
     )
     from lib.project_mod.command_heredoc import shell_input_source
@@ -1178,7 +1190,7 @@ def command_workspace_refusal(task: dict, command: str, cwd: str) -> str:
                 'worktree) with relative targets, and name a file in another '
                 'writable root by its absolute path instead of cd-ing into a '
                 'checkout; command was not started.')
-    def judge(source, start):
+    def judge(source, start, inherited=None):
         for scope in git_command_scopes(source, start, environment=os.environ, strict=False):
             if scope.classification == 'readonly':
                 continue
@@ -1191,9 +1203,12 @@ def command_workspace_refusal(task: dict, command: str, cwd: str) -> str:
             if refused is not None:
                 return refusal(refused)
         active = _local_path(start)
+        bindings = dict(inherited or {})
         for segment in _split_pipeline(source):
-            words = [word.text for word in _shell_words(segment)]
-            change = shell_cwd_change(peeled_command(segment))
+            resolved = _substitute_shell_bindings(segment, bindings)
+            bindings = _shell_bindings_after(segment, bindings)
+            words = [word.text for word in _shell_words(resolved)]
+            change = shell_cwd_change(peeled_command(resolved))
             if change is not None:
                 target = change.target
                 if target is None and words[:1] == ['cd'] and len(words) == 2:
@@ -1208,16 +1223,16 @@ def command_workspace_refusal(task: dict, command: str, cwd: str) -> str:
                 continue
             script = shell_input_source(words)
             if script is not None and script[0] == 'command' and script[1]:
-                nested = judge(script[1], active)
+                nested = judge(script[1], active, bindings)
                 if nested:
                     return nested
             if (os.path.basename(words[0]) != 'git'
-                    and _command_checkout_mutation(segment, active) and forbidden(active)):
+                    and _command_checkout_mutation(resolved, active) and forbidden(active)):
                 return refusal(active)
             # Snapshot completeness is not admission evidence: opaque builds can
             # still redirect into a known foreign checkout. Preserve source-aware
             # literal targets (including quoted dollar signs) and expansion parents.
-            for target in command_segment_literal_targets(segment):
+            for target in command_segment_literal_targets(resolved):
                 path = os.path.join(active, os.path.expanduser(target))
                 if forbidden(path):
                     return refusal(path)

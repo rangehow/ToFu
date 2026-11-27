@@ -2,10 +2,11 @@
 
 ## Scope and provenance
 
-- Audit pin: `9d7687896917306446133ab0c0bfd5d6a3703351` (current `main` at the start of this audit), ancestor chain includes canonical target `2fbd63736cb4f9e3e3c9871be9ad14ce8aa26037` and normalized owner patch `75c4631f`.
-- The audit worktree was fast-forwarded from `725f96af` to `9d768789`; the single matcher, settings and guarded-Requests files were read from that landed pin. No production source, concurrent checkout, credentials, production API, real blocked domain, DNS, socket or uncertain-sandbox Chrome probe was used.
+- Audit pin: `9d7687896917306446133ab0c0bfd5d6a3703351` (current `main` at the start of this audit), ancestor chain includes canonical target `2fbd63736cb4f9e3e3c9871be9ad14ce8aa26037` and normalized owner patch `75c4631f`. The shared `main` ref later advanced to `83331c4aef7f3bb55ab003e15bbacbe0122ea299` during the audit; that later canonical state is outside this checkpoint's verification.
+- The isolated audit worktree was fast-forwarded once from `725f96af` to `9d768789`; it was deliberately not merged again after external canonical movement. The single matcher, settings and guarded-Requests files were read from the landed audit pin. No production source, concurrent checkout, credentials, production API, real blocked domain, DNS, socket or uncertain-sandbox Chrome probe was used.
 - Evidence retained in checkpoint: `tests/search/test_independent_ban_audit_regression.py`, `tests/search/test_independent_ban_settings_partial_save.py`, committed `tests/browser/test_browser_skip_domain_dispatch.py` / `packages/tofu-search/tests/test_fetch_redirect_bans.py`, and this report. The regressions are intentionally *audit specifications*, not production fixes; their expected failures/defect assertions record pinned-main behavior.
-- Owner backport status: coordinator acknowledged the reproduced trailing-slash misblock and assigned the matcher owner a separate fix. **That fix was not present or verified in this pin.**
+- Owner backport status: coordinator acknowledged the reproduced trailing-slash misblock and the partial-save ban loss, and assigned owner-side fixes. **Those later fixes were not present or verified in this pin.**
+- Checkpoint: `integration_checkpoint` saved `17361bbfccf2` at `refs/tofu/checkpoints/u1/project-worker-3530a11c-8489-5e9f-ae00-c2eb44869-1e371deaa0` with the shared checkout untouched.
 
 ## 1. Actual landed code and independent dynamic matrix
 

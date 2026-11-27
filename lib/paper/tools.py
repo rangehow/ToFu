@@ -1010,7 +1010,9 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
             - tool_content_str: Formatted text for the LLM.
             - display_results: List of dicts for the frontend (same schema as
               chat mode's tool_result event). In batch search each dict is
-              tagged with ``_q`` (its source query) for per-query grouping.
+              tagged with ``_q`` (its source query) for per-query grouping and
+              ``_queryIndex`` (zero-based input occurrence, including invalid
+              entries) so repeated queries remain distinguishable.
             - search_diag: Diagnostic dict when search returns 0 results, else None.
             - engine_breakdown: Per-engine raw URL breakdown for a single-query
               web_search (mirrors chat); None for batch / fetch_url.
@@ -1059,9 +1061,12 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
         if not queries:
             return 'Error: no query provided', [], None, None, None
 
-        # Build (query, freshness, vertical) specs — mirrors chat's batch path.
+        # Keep a slot for every input occurrence, even invalid/empty entries.
+        # Only valid specs reach the shared concurrent runner; projection below
+        # merges its ordered results back into these original positions.
         query_specs = []
-        for qobj in queries[:5]:
+        query_slots = []
+        for qobj in queries:
             if isinstance(qobj, dict):
                 q = qobj.get('query', '')
                 f = qobj.get('freshness', '') or freshness
@@ -1069,19 +1074,18 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
             elif isinstance(qobj, str):
                 q, f, v = qobj, freshness, batch_vertical
             else:
-                continue
+                q, f, v = None, freshness, batch_vertical
             # A forced vertical (e.g. the recommend engine's 'academic') wins
-            # over the model's choice — the robust JSON-API path is guaranteed
-            # by code, not left to the model's discretion.
+            # over the model's choice, including the per-query choice.
             if force_vertical:
                 v = force_vertical
-            if q and q.strip():
-                query_specs.append((q.strip(), f, v))
-        if not query_specs:
-            return 'Error: no valid query provided', [], None, None, None
+            spec = ((q.strip(), f, v)
+                    if isinstance(q, str) and q.strip() else None)
+            query_slots.append(spec)
+            if spec is not None:
+                query_specs.append(spec)
 
-        query_list = [q for q, _, _ in query_specs]
-        single = len(query_specs) == 1
+        single = len(query_slots) == 1 and len(query_specs) == 1
 
         def _search_one(spec):
             q, f, v = spec
@@ -1100,22 +1104,43 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
         ordered = run_batch_concurrent(query_specs, _search_one, max_workers=2, tag='PaperSearch', abort=abort,
             **({'inherit_context': True} if model_budget_admit is not None else {}))
 
+        # The shared runner joins accepted work and uses None for skipped or
+        # failed items. A Stop belongs to the workflow's existing abort path,
+        # not to a synthetic successful tool_done event or model feedback.
+        try:
+            cancelled = bool(abort and abort())
+        except Exception:
+            cancelled = False  # match the shared runner's predicate policy
+        if cancelled:
+            from lib.tools.result_value import TrustedResultText, capture_result
+            text = 'Search batch cancelled; no search results were delivered.'
+            content = TrustedResultText(
+                text, canonical=capture_result(text, execution_status='aborted'))
+            return content, [], None, None, None
+
         all_formatted = []
         all_display = []
         all_verticals = []
         last_diag = None
         engine_breakdown_out = None
-        for idx, item in enumerate(ordered):
-            q = query_list[idx]
+        successful_items = 0
+        ordered_items = iter(ordered)
+        for idx, spec in enumerate(query_slots):
+            if spec is None:
+                all_formatted.append(
+                    f'Search item {idx + 1}: invalid or empty query; not executed.')
+                continue
+            q, _, _ = spec
+            item = next(ordered_items)
             if item is None:
-                all_formatted.append(f'Search for "{q}" failed: internal error')
+                all_formatted.append(
+                    f'Search item {idx + 1} for "{q}" failed or was cancelled (see logs).')
                 continue
             formatted, display, diag, engine_breakdown, vertical_result = item
-            # Tag each result with its source query so the frontend can group
-            # batch results under per-query subheaders (chat parity).
-            for dr in display:
-                dr['_q'] = q
-            all_display.extend(display)
+            successful_items += 1
+            # _q retains chat's grouping, while _queryIndex preserves the exact
+            # occurrence when a query is repeated with different parameters.
+            all_display.extend(dict(dr, _q=q, _queryIndex=idx) for dr in display)
             if diag:
                 last_diag = diag
             # engine_breakdown only renders for a single-query search (chat
@@ -1127,13 +1152,20 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
             if v_payload:
                 v_payload = dict(v_payload)
                 v_payload['query'] = q
+                v_payload['_queryIndex'] = idx
                 all_verticals.append(v_payload)
             if not single:
-                all_formatted.append(f'=== Search: {q} ===\n{formatted}')
+                all_formatted.append(
+                    f'=== Search: {q} ===\nSearch item {idx + 1}\n{formatted}')
             else:
                 all_formatted.append(formatted)
 
         tool_content = '\n\n'.join(all_formatted)
+        if not successful_items:
+            from lib.tools.result_value import TrustedResultText, capture_result
+            tool_content = TrustedResultText(
+                tool_content,
+                canonical=capture_result(tool_content, execution_status='error'))
         # Only propagate diag if we ended up with 0 display results
         final_diag = last_diag if not all_display else None
         return (tool_content, all_display, final_diag,
@@ -1312,6 +1344,10 @@ def make_research_tool_executor(messages, *, user_question, abort_signal,
              engine_breakdown, verticals) = _exec_report(
                 fn_name, normalized_args, user_question=user_question,
                 abort=abort_signal.is_set, **_extra)
+            if fn_name == 'web_search' and abort_signal.is_set():
+                from lib.tools.result_value import tool_result_failure_verdict
+                if tool_result_failure_verdict(result) == 'aborted':
+                    return None  # the guarded loop owns aborted settlement
             if round_entry.get('status') != 'rejected':
                 round_entry['status'] = 'done'
             round_entry['results'] = display_results
@@ -1401,6 +1437,10 @@ def make_paper_task_tool_executor(
             fn_name, fn_args_raw, user_question=user_question,
             abort=abort_signal.is_set,
             exec_shim=exec_shim, round_entry=round_entry)
+        if fn_name == 'web_search' and abort_signal.is_set():
+            from lib.tools.result_value import tool_result_failure_verdict
+            if tool_result_failure_verdict(result) == 'aborted':
+                return None  # the guarded loop owns aborted settlement
         tool_elapsed = time.time() - tool_t0
         logger.info('%s:Tool %s → %d chars in %.1fs',
                     log_prefix, fn_name, len(result), tool_elapsed)

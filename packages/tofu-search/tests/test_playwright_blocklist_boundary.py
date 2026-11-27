@@ -231,6 +231,69 @@ def test_nonempty_call_policy_refuses_before_browser_acquisition(entry, mode, mo
 
 
 @pytest.mark.unit
+def test_current_process_ban_refuses_even_when_call_snapshot_was_empty(monkeypatch):
+    import tofu_search.fetch.playwright_pool as module
+    from tofu_search import configure
+
+    monkeypatch.setattr(module, 'HAS_PLAYWRIGHT', True)
+    pool = PlaywrightPool()
+    monkeypatch.setattr(pool, '_get_runtime',
+                        lambda: pytest.fail('browser runtime was acquired'))
+    # The call-bound snapshot is empty; the deployment-wide setting gained a
+    # ban after the call was accepted.
+    configure(skip_domains={'late.example.test'})
+    with bind_call_config(config_with()), pytest.raises(PlaywrightPolicyRefusal) as refusal:
+        pool.fetch('https://allowed.example.test/page')
+    assert refusal.value.reason == 'browser_policy_unenforceable'
+    assert pool._runtime is None
+
+
+@pytest.mark.unit
+def test_unreadable_current_process_policy_fails_closed(monkeypatch):
+    import tofu_search.config as config_module
+    import tofu_search.fetch.playwright_pool as module
+
+    monkeypatch.setattr(module, 'HAS_PLAYWRIGHT', True)
+    pool = PlaywrightPool()
+    monkeypatch.setattr(pool, '_get_runtime',
+                        lambda: pytest.fail('browser runtime was acquired'))
+
+    class UnreadablePolicy:
+        @property
+        def skip_domains(self):
+            raise OSError('settings mirror unavailable')
+
+    monkeypatch.setattr(config_module, '_global_config', UnreadablePolicy())
+    with bind_call_config(config_with()), pytest.raises(PlaywrightPolicyRefusal,
+                                                        match='could not be read'):
+        pool.fetch('https://allowed.example.test/page')
+    assert pool._runtime is None
+
+
+@pytest.mark.unit
+def test_another_calls_ban_does_not_override_this_call(monkeypatch):
+    import contextvars
+    from tofu_search.config import get_config
+
+    pool = PlaywrightPool()
+    submitted = []
+
+    class Runtime:
+        def submit(self, _action, *, needs_resource=True):
+            submitted.append(contextvars.copy_context())
+            return object()
+
+    monkeypatch.setattr(pool, '_get_runtime', lambda: Runtime())
+    with bind_call_config(config_with('other-owner.example.test')):
+        with pytest.raises(PlaywrightPolicyRefusal):
+            pool.submit_task('fetch', ('https://allowed.example.test', 5, 0))
+    with bind_call_config(config_with()):
+        pool.submit_task('fetch', ('https://allowed.example.test', 5, 0))
+    assert len(submitted) == 1
+    assert submitted[0].run(get_config).skip_domains == set()
+
+
+@pytest.mark.unit
 def test_call_binding_snapshots_policy_without_changing_custom_or_pdf_kinds(monkeypatch):
     import contextvars
     from tofu_search.config import get_config

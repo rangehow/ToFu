@@ -140,3 +140,136 @@ def test_uncancelled_access_lookup_allows_real_policy_and_normal_read(
         result = future.result(timeout=5)
     assert 'History (0 entries)' in result
     assert not task['abort_event'].is_set() and not commands
+
+
+def test_stop_after_approval_before_grant_creates_no_write_authority(harness, access_store):
+    import lib.tasks_pkg.tool_dispatch._approval as gate
+    from lib.tasks_pkg.tool_display import _build_tool_round_entry
+    _, make_task = harness
+    task = make_task()
+    _, row, _ = _build_tool_round_entry(
+        'browser_click', {'tabId': 12, 'selector': '#submit'}, 'click', '{}', 1, False)
+    receipts = []
+    def approve(_approval_id, timeout, *, owner_user_id, task, on_registered):
+        on_registered()
+        # The human's decision has won the gate, but the task is stopped
+        # before the grant write. The answer cannot mint new write authority.
+        task['aborted'] = True
+        task['abort_event'].set()
+        return True
+    import pytest as pytest_module
+    monkeypatch = pytest_module.MonkeyPatch()
+    monkeypatch.setattr(gate, 'request_write_approval', approve)
+    monkeypatch.setattr(gate, 'mint_approval_receipt',
+                        lambda *a, **k: receipts.append(a) or True)
+    import lib.browser.access as access
+    monkeypatch.setattr(
+        access, 'browser_tool_access',
+        lambda *_a, **_k: pytest_module.fail(
+            'a stopped task must not start its grant lookup'))
+    try:
+        approved, reason = gate._handle_approval(
+            task, 'browser_click', {'tabId': 12, 'selector': '#submit'},
+            rn=1, round_entry=row, project_path=None, round_num=1,
+            model='test-model', cfg={'browserClientId': DEVICE},
+            mint_receipt=True)
+    finally:
+        monkeypatch.undo()
+        cancel_task(task['id'], user_id=OWNER, source='test-cleanup')
+    assert approved is False and 'aborted' in reason.lower()
+    assert receipts == []
+    assert json.loads(access_store.read_text()) == {}
+
+
+def test_stop_after_approval_creates_no_write_authority(
+        harness, access_store, monkeypatch):
+    import lib.tasks_pkg.tool_dispatch._approval as gate
+    _, make_task = harness
+    task = make_task()
+    register()
+    def approve(_approval_id, timeout, *, owner_user_id, task, on_registered):
+        on_registered()
+        task['aborted'] = True
+        task['abort_event'].set()
+        return True
+    monkeypatch.setattr(gate, 'request_write_approval', approve)
+    receipts = []
+    monkeypatch.setattr(gate, 'mint_approval_receipt',
+                        lambda *a, **k: receipts.append(a) or True)
+    from lib.tasks_pkg.tool_display import _build_tool_round_entry
+    _, row, _ = _build_tool_round_entry(
+        'browser_click', {'tabId': 12, 'selector': '#submit'}, 'click-2', '{}', 1, False)
+    row['status'] = 'pending_approval'
+    import lib.browser.access as access
+    monkeypatch.setattr(
+        access, 'browser_tool_access',
+        lambda *_a, **_k: pytest.fail(
+            'a stopped task must not start its grant lookup'))
+    approved, reason = gate._handle_approval(
+        task, 'browser_click', {'tabId': 12, 'selector': '#submit'},
+        rn=1, round_entry=row, project_path=None, round_num=1,
+        model='test-model', cfg={'browserClientId': DEVICE}, mint_receipt=True)
+    # The human's prior approval is real; Stop owns the terminal verdict, so
+    # no receipt is minted and no write authority is created.
+    assert approved is False and 'aborted' in reason.lower()
+    assert receipts == [] and json.loads(access_store.read_text()) == {}
+    cancel_task(task['id'], user_id=OWNER, source='test-cleanup')
+
+
+def test_pre_stopped_grant_lookup_creates_no_write_authority(harness, access_store, monkeypatch):
+    import lib.browser.access as access
+    _, make_task = harness
+    task = make_task()
+    register()
+    monkeypatch.setattr(access, 'is_read_allowed', lambda *_a, **_k: True)
+    def domain(*_a, **_k):
+        pytest.fail('a stopped task must not start its write-grant lookup')
+    monkeypatch.setattr(access, 'browser_tool_domain', domain)
+    assert cancel_task(task['id'], user_id=OWNER, source='test')['signalled']
+    with pytest.raises(access.BrowserToolCancelled):
+        access.browser_tool_access(
+            'browser_click', {'tabId': 12, 'selector': '#submit'},
+            owner_user_id=str(OWNER), client_id=DEVICE,
+            grant_on_success=True, cancellation=task['abort_event'])
+    assert json.loads(access_store.read_text()) == {}
+
+
+def test_turn_pipeline_demotion_refuses_browser_access_after_stop(
+        harness, access_store, monkeypatch):
+    """The pre-approval demotion and needs-approval branches share one contract."""
+    import lib.tasks_pkg.tool_dispatch._pipeline as pipeline
+    from lib.tasks_pkg.tool_dispatch._pipeline import _approval_stops_tool_call
+    from lib.tasks_pkg.tool_display import _build_tool_round_entry
+    _, make_task = harness
+    task = make_task()
+    task['_attended'] = True
+    task['_executionTerminalizing'] = False
+    import lib.browser.access as access
+    monkeypatch.setattr(access, 'is_read_allowed', lambda *_a, **_k: True)
+    monkeypatch.setattr(access, 'browser_tool_domain', lambda *_a, **_k: 'example.test')
+    _, row, _ = _build_tool_round_entry(
+        'browser_click', {'tabId': 12, 'selector': '#submit'}, 'stop-demote', '{}', 1, False)
+    task['toolRounds'] = [row]
+    assert cancel_task(task['id'], user_id=OWNER, source='test')['signalled']
+    checked = []
+    original = access.browser_tool_access
+    def observe(*args, **kwargs):
+        checked.append(kwargs.get('cancellation'))
+        if kwargs.get('cancellation') is None:
+            raise access.BrowserWriteAuthorizationRequired('example.test')
+        return original(*args, **kwargs)
+    monkeypatch.setattr(access, 'browser_tool_access', observe)
+    result = _approval_stops_tool_call(
+        task=task, fn_name='browser_click',
+        fn_args={'tabId': 12, 'selector': '#submit'}, tc_id='stop-demote', rn=1,
+        round_entry=row, confirmation_tools={'browser_click'}, write_tools=set(),
+        attended=True, auto_apply=False, cfg={'browserClientId': DEVICE},
+        project_path=None, round_num=1, model='test-model',
+        tool_results={}, idempotent_tools=set(), cache={}, tid='stop-demote')
+    assert checked, 'the demotion boundary did not observe the live Stop token'
+    assert all(token is task['abort_event'] for token in checked)
+    # Stop outside a human dialog is settled by the executor's abort
+    # short-circuit, so this policy seam reports "not rejected" and never
+    # mints a receipt or dispatches the call.
+    assert result is False
+    assert not any(task.get('_tool_approval_receipts') or {})

@@ -358,8 +358,18 @@ another authority; merely cancelling the waiter leaves a claim/receipt race;
 pretending claimed browser effects were undone is not truthful. Callers whose
 custom sender receives a runtime with a cancellation event must accept the
 existing `cancel_event` keyword; callers without an event retain the prior sender
-call shape. Verify `test_browser_task_queue_stop.py`, queue ownership, Turn and
-approval/consumer neighbors with fake devices and no network.
+call shape. `browser_tool_domain` and `browser_tool_access` accept the same
+optional `cancellation` used by dispatch: a Stop before an authorization grant
+or its lookup creates no new authority, and a Stop during the lookup interrupts
+it; the existing read/write policy decision itself is unchanged. An approval
+already won by the human remains real, but if Stop is observed before the grant
+and receipt commit, execution does not receive it. The turn pipeline passes
+that same event only to its two existing automatic browser-demotion checks; a
+refusal still falls back to the ordinary approval path.
+
+The queue boundary's focused specifications are `test_browser_task_queue_stop.py`
+and the access/approval stop boundaries in `test_browser_access_stop.py`; queue
+ownership, Turn and approval/consumer neighbors run with fake devices and no network.
 
 ### Agent connection failures
 

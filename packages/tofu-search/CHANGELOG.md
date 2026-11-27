@@ -57,6 +57,15 @@
   deepening, but search listings keep its rows and the reader tier and
   connected auth sources still read it. A `skip_domains` ban now also refuses
   before the fetch cache, the reader tier and auth sources.
+- Anonymous and cookie-replay Playwright renders re-read the deployment's
+  current `skip_domains` at admission and again before creating a page. A task
+  accepted under an empty list therefore refuses a ban applied later in the
+  same process with `PlaywrightPolicyRefusal`
+  (`browser_policy_unenforceable`) and makes no page request; unblocking
+  applies to new calls, while a pending call's explicitly captured ban stays
+  conservative. The check reads this process's current configuration only, not
+  another process's persisted Settings write, and does not cancel a render
+  whose network activity already started.
 - Public `SearchConfig.requests_transport` and `httpx_client_factory` ports let
   the host own outbound routing for prepared Requests calls and HTTP/2 search.
   Search and fetch use one host-managed attempt while retaining response budgets,

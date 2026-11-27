@@ -33,11 +33,9 @@ Rust binary runs only under a test project root via explicit
 
 ## Verification
 
-Run build/test/clippy only with `python3 scripts/remote_cargo.py -C
-packages/tofu-sql-authority <cargo arguments>`. `cargo fmt --check` is local.
-The temporary per-domain local build helper has been retired.
-
-For the retained Python oracle, use the same-node post-build runner:
+Run build/test/check/clippy and `cargo fmt --check` locally in this crate.
+The former source-bound Python oracle entry is temporarily unavailable. Its
+original command was:
 
 ```sh
 python3 scripts/remote_cargo.py -C packages/tofu-sql-authority \
@@ -46,17 +44,32 @@ python3 scripts/remote_cargo.py -C packages/tofu-sql-authority \
   build --release --bin tofu-sql-authority --locked --offline
 ```
 
-Use `run_rust_sql_changed.sh` instead of `run_rust_sql_parity.sh` for the
-bounded identity/wire/replay/launch witnesses. Both runners require a clean
-commit/tree and verified source archive, and the paired fixtures check the
+Do not treat a local build plus manually launched runner as equivalent: the
+source archive and binary identity evidence must still be established. A local
+build and an explicitly injected binary can debug tests, but cannot certify that
+provenance. For example, from the repository root with the default target path:
+
+```sh
+(cd packages/tofu-sql-authority && cargo build --release --bin tofu-sql-authority --locked --offline)
+TOFU_TEST_SQL_AUTHORITY_BIN="$PWD/packages/tofu-sql-authority/target/release/tofu-sql-authority" \
+  PYTHONPATH=$PWD .venv/bin/python3 -m pytest -q -p no:cacheprovider \
+  'tests/storage_authority_sql/test_rust_sql_authority_differential.py::test_script_matches_python_authority[record put version CAS conflict then success]'
+```
+
+A missing offline dependency remains a failure, not permission to download;
+adjust the binary path if Cargo's target is configured elsewhere. This debug
+command does not restore the source-bound gate. A future reviewed local runner
+must restore these gates. `run_rust_sql_changed.sh` names the bounded identity/wire/replay/launch
+witnesses. Both runners require a clean commit/tree and verified source archive,
+and the paired fixtures check the
 live candidate SHA-256 against the post-build SHA-256. Ordinary work keeps
 both `(PID, start ticks)` generations; a SIGKILL replaces only the named role,
 with no executable/command drift, and both identities hold through replay.
 
 `run_rust_sql_domain.sh` runs the wider authority-boundary lane;
 `run_rust_sql_release_load.sh` reproduces large-turn reads at eight-worker
-concurrency with independent directories. The binary comes from that exact
-snapshot, not the live install. Tests require an explicit
+concurrency with independent directories. For source-bound qualification the
+binary must come from the exact verified snapshot, not the live install. Tests require an explicit
 `TOFU_TEST_SQL_AUTHORITY_BIN`; they never implicitly compile locally.
 The differential requires equal values or equal error codes/messages and
 equal durable tables. The outbox replay test uses the Python shadow reader,

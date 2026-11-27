@@ -131,9 +131,9 @@ def python_command() -> list[str]:
 
 def rust_core_command() -> list[str]:
     raise SystemExit(
-        'Automatic local cargo builds are retired (docs/RUST_BUILDS.md). '
-        'Build through scripts/remote_cargo.py --after-build and pass '
-        'cmd:<fresh-bin> parity inside the same remote job.'
+        'Automatic cargo builds remain disabled for this parity runner. '
+        'Build locally and pass cmd:<binary> for debugging; this does not prove '
+        'source-bound provenance. The post-build gate is pending (docs/RUST_BUILDS.md).'
     )
 
 

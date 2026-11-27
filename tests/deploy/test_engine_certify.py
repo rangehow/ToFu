@@ -135,6 +135,36 @@ def test_real_pytest_junit_maps_or_refuses_a_mixed_collection_error(tmp_path, co
             gate.failed_test_files(report, tmp_path, ['tests'])
 
 
+def test_real_pytest_flaky_failure_and_collection_error_recover_on_serial_retry(tmp_path):
+    tests = tmp_path / 'tests'
+    tests.mkdir()
+    (tmp_path / 'pytest.ini').write_text('[pytest]\n')
+    (tests / 'test_a.py').write_text(
+        'from pathlib import Path\n'
+        'def test_native():\n'
+        '    marker = Path("flaky-marker")\n'
+        '    if not marker.exists():\n'
+        '        marker.touch()\n'
+        '        assert False\n')
+    (tests / 'test_b.py').write_text(
+        'from pathlib import Path\n'
+        'marker = Path("collection-marker")\n'
+        'if not marker.exists():\n'
+        '    marker.touch()\n'
+        '    raise RuntimeError("synthetic transient collection error")\n'
+        'def test_native():\n    pass\n')
+    selection = ['tests/test_a.py', 'tests/test_b.py']
+    reports = [tmp_path / 'first.xml', tmp_path / 'retry.xml']
+    for report, expected in zip(reports, (1, 0)):
+        command = [sys.executable, '-m', 'pytest', '-p', 'no:cacheprovider', '--continue-on-collection-errors',
+                   f'--junitxml={report}', '-q', *selection]
+        result = subprocess.run(command, cwd=tmp_path, env={**os.environ, 'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1'},
+                                capture_output=True, text=True, check=False)
+        assert result.returncode == expected, result.stdout + result.stderr
+    assert gate.failed_test_files(reports[0], tmp_path, selection) == selection
+    gate.require_recovered_testcases(*reports, tmp_path, selection)
+
+
 @pytest.mark.parametrize('parallel', [False, True], ids=['serial', 'xdist'])
 def test_real_pytest_junit_counts_failed_teardown_skips_and_xfails(tmp_path, parallel):
     tests = tmp_path / 'tests'
@@ -550,6 +580,8 @@ def _fake_lane_checkout(certification_run, tmp_path, first_xml, rerun_xml, first
     ('missing-testcase', _junit(_CASE_FAILURE, failures=1, errors=0, tests=2), 1, 0, [], False),
     ('missing-counters', '<testsuites><testsuite>' + _CASE_FAILURE + '</testsuite></testsuites>',
      1, 0, [], False),
+    ('unnamed-testcase', _junit('<testcase classname="tests.server.test_a"><failure/></testcase>',
+                                failures=1, errors=0), 1, 0, [], False),
     ('malformed', '<testsuites><testsuite>', 1, 0, [], False),
     ('missing', None, 1, 0, [], False),
     ('interrupted', _junit(_CASE_FAILURE, failures=1, errors=0), 2, 0, [], False),
@@ -562,8 +594,11 @@ def test_ff_native_rechecks_only_a_complete_in_scope_failure_report(
     monkeypatch.setattr(certification_run, 'previous_engines', lambda _: {})
     monkeypatch.setattr(certification_run, 'ff_native',
                         lambda engine: gate.Certification.ff_native(certification_run, engine))
-    rerun_xml = _junit(_PASSING_CASE if rerun_rc == 0 else _CASE_FAILURE,
-                       failures=0 if rerun_rc == 0 else 1, errors=0)
+    rerun_body = _PASSING_CASE if rerun_rc == 0 else _CASE_FAILURE
+    if scenario == 'mapped-mixed-flake':
+        rerun_body += '<testcase classname="tests.server.test_b" name="test_native"/>'
+    rerun_xml = _junit(rerun_body, failures=0 if rerun_rc == 0 else 1, errors=0,
+                       tests=2 if scenario == 'mapped-mixed-flake' else 1)
     trace = _fake_lane_checkout(certification_run, tmp_path, first_xml, rerun_xml, first_rc, rerun_rc)
     if scenario == 'ambiguous-test-class':
         # The same classname can identify either this file or the ordinary
@@ -611,10 +646,34 @@ def test_synthetic_gate_main_keeps_the_first_failure_or_publishes_after_complete
     monkeypatch.setattr(certification_run, 'ff_native',
                         lambda engine: gate.Certification.ff_native(certification_run, engine))
     trace = _fake_lane_checkout(certification_run, tmp_path, first_xml,
-                                _junit(_PASSING_CASE, failures=0, errors=0), 1, 0)
+                                _junit(_PASSING_CASE, failures=0, errors=0, tests=1), 1, 0)
 
     assert gate.main(['--fixture', str(certification_run.fixture)]) == expected_rc
     assert len(trace.read_text().splitlines()) == expected_calls
     contract = engines.storage_contract_sha256(certification_run.checkout)
     record, _ = certification.passing_record(certification_run.repo, source, contract)
     assert (record is not None) is (expected_rc == 0)
+
+
+@pytest.mark.parametrize('rerun_xml', [
+    None,
+    '<testsuites><testsuite>',
+    _junit('<testcase classname="tests.server.test_a" name="test_other"/>', failures=0, errors=0, tests=1),
+    _junit('<testcase classname="tests.server.test_a" name="test_native"><skipped/></testcase>',
+           failures=0, errors=0, tests=1, skipped=1),
+    _junit(_CASE_FAILURE, failures=1, errors=0, tests=1),
+], ids=['missing', 'malformed', 'different-case', 'skipped', 'failure-with-zero-rc'])
+def test_a_successful_retry_must_prove_each_original_failure_recovered(run, tmp_path, monkeypatch, rerun_xml):
+    certification_run, source = run
+    monkeypatch.setattr(gate, 'FF_NATIVE_TESTS', ('tests/server/test_a.py', 'tests/server/test_b.py'))
+    monkeypatch.setattr(certification_run, 'previous_engines', lambda _: {})
+    monkeypatch.setattr(certification_run, 'ff_native',
+                        lambda engine: gate.Certification.ff_native(certification_run, engine))
+    trace = _fake_lane_checkout(certification_run, tmp_path, _junit(_CASE_FAILURE, failures=1, errors=0),
+                                rerun_xml, 1, 0)
+    assert certification_run.run(source) is None
+    assert len(trace.read_text().splitlines()) == 2
+    check = next(item for item in certification_run.checks if item.id == 'ff-native')
+    assert check.rc == 1 and check.summary['rerun_rc'] == 0 and check.verdict == 'fail'
+    contract = engines.storage_contract_sha256(certification_run.checkout)
+    assert certification.passing_record(certification_run.repo, source, contract)[0] is None

@@ -1026,7 +1026,10 @@ and error and maps each unambiguously to a lexical file in the original selectio
 malformed, missing, out-of-scope, ambiguous or incomplete reports, symlinked
 test identities and interrupted pytest sessions retain the first failure. This avoids mistaking one recovered testcase for a recovered
 collection or module error; blindly retrying only the mapped files was rejected.
-A complete serial pass is a load/timing flake; a serial failure fails the gate.
+The serial JUnit must also account for its cases and show every original failed
+testcase actually passed, not disappeared or skipped; a collection error needs
+at least one non-skipped passing testcase from that file. A complete serial pass
+is a load/timing flake; a failed or unproven serial rerun retains the failure.
 The load run ends in a
 clean stop (no `child_exit state=timeout`, the engine's
 `step=authority_checkpoint state=done`, every WAL 0 bytes); and in the rollback

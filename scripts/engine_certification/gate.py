@@ -238,6 +238,8 @@ def failed_test_files(junit: Path, checkout: Path, selection: list[str] | None =
         case_outcomes = [node for node in case if node.tag in ('failure', 'error')]
         if not case_outcomes:
             continue
+        if not case.get('name'):
+            raise ValueError('JUnit failure has no testcase identity')
         classname = case.get('classname') or ''
         candidates = _junit_file_candidates(checkout, classname or case.get('name') or '',
                                             collection=not classname)
@@ -255,6 +257,34 @@ def failed_test_files(junit: Path, checkout: Path, selection: list[str] | None =
     if mapped != len(outcomes):
         raise ValueError('JUnit contains a failure outside a testcase')
     return sorted(files)
+
+
+def require_recovered_testcases(first: Path, rerun: Path, checkout: Path, selection: list[str]) -> None:
+    """A serial pass must actually run each failed case, not just some selected files."""
+    if failed_test_files(rerun, checkout, selection):
+        raise ValueError('serial JUnit still reports failures')
+    initial = ElementTree.parse(first).getroot()
+    retried = ElementTree.parse(rerun).getroot()
+    passed = [case for case in retried.iter('testcase')
+              if not any(case.find(tag) is not None for tag in ('failure', 'error', 'skipped'))]
+    checkout = checkout.resolve()
+    for case in initial.iter('testcase'):
+        if not any(case.find(tag) is not None for tag in ('failure', 'error')):
+            continue
+        classname, name = case.get('classname') or '', case.get('name') or ''
+        if classname:
+            matches = [item for item in passed
+                       if (item.get('classname') or '', item.get('name') or '') == (classname, name)]
+            if len(matches) != 1:
+                raise ValueError('serial JUnit did not pass an original failed testcase exactly once')
+        else:
+            # A collection error has no test case identity. A successful
+            # non-skipped case from that same file proves it was collected.
+            original = _junit_file_candidates(checkout, name, collection=True)
+            recovered = any(_junit_file_candidates(checkout, item.get('classname') or '',
+                                                    collection=False) == original for item in passed)
+            if len(original) != 1 or not recovered:
+                raise ValueError('serial JUnit did not prove collection recovered for a failed file')
 
 
 class Certification:
@@ -417,10 +447,17 @@ class Certification:
                       '0', *FF_NATIVE_PYTEST_ARGS, *failed]
         rerun_rc, rerun_log = self._run('ff-native', rerun_argv, log_name='ff-native-serial-rerun.log')
         summary.update(rerun_rc=rerun_rc, rerun_log={'path': str(rerun_log),
-                                                     'sha256': certification.sha256_file(rerun_log)},
-                       classification=('load/timing flake: passed serially' if rerun_rc == 0
-                                       else 'failed serially: a real failure'))
-        return self._record('ff-native', started, at, rerun_rc == 0, argv=argv, rc=rc, log=log,
+                                                     'sha256': certification.sha256_file(rerun_log)})
+        ok = rerun_rc == 0
+        if ok:
+            try:
+                require_recovered_testcases(first_junit, rerun_junit, self.checkout, failed)
+            except (OSError, ElementTree.ParseError, ValueError) as exc:
+                ok = False
+                summary['rerun_report_error'] = str(exc)
+        summary['classification'] = ('load/timing flake: passed serially' if ok
+                                     else 'failed serially or recovery unproven: original failure retained')
+        return self._record('ff-native', started, at, ok, argv=argv, rc=rc, log=log,
                             **summary).verdict == 'pass'
 
     def load(self, engine: Path) -> Path | None:

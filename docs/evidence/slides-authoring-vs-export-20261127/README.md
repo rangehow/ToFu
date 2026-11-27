@@ -272,6 +272,14 @@ plain-panel      effectRef=2 effectLst=0 outerShdw=no srgb=FBFAF7
   `ai-slop`（卡片墙、2×2 摆拍等，`:88`）。有 major/blocker 就过不了
   `_gate_visual_qa`（`recipe.py:2604-2610`）。
 
+真实产物（pinned golden deck）的 run 字号只有一个很小的离散集合，说明标题/正文/
+说明来自主题字号阶，而不是每页随手定值：
+
+```text
+$ # 统计 deck.pptx 里所有 a:rPr/a:defRPr/a:endParaRPr 的 sz
+{32: 5, 18: 5, 14: 12, 13: 1}
+```
+
 确定性检查只有一条：**14px 投影可读下限**（`author.py:46-48`、`:177-196`）；
 没有“标题/正文比例”“每页强调色数量”的数值门。`validate_deck` 允许任意
 `fontSize`（>0 且 ≤400，`pptd.py:569-571`）。所以：**ToFu 也可能产出弱层次**，
@@ -428,6 +436,22 @@ grep -n "def build_deck_from_topic" lib/slides/recipe.py
 grep -rn "shadow.inherit = False" lib/slides/export_pptx.py
 # 对比门只测文字
 grep -rn "WCAG_NON_TEXT_CONTRAST" lib/slides
+# golden deck 的实际字号分布（§3.3）
+PYTHONPATH=$PWD .venv/bin/python3 - <<'PY'
+import collections, zipfile
+from lxml import etree
+A='{http://schemas.openxmlformats.org/drawingml/2006/main}'
+p='tests/fixtures/golden_documents/expected/synthetic-pptd-feature-tour/slides.export_pptx/deck.pptx'
+c=collections.Counter()
+with zipfile.ZipFile(p) as z:
+    for n in z.namelist():
+        if n.startswith('ppt/slides/slide') and n.endswith('.xml'):
+            d=etree.fromstring(z.read(n))
+            for t in ('rPr','defRPr','endParaRPr'):
+                for e in d.iter(A+t):
+                    if e.get('sz'): c[int(e.get('sz'))//100]+=1
+print(dict(sorted(c.items(), reverse=True)))
+PY
 ```
 
 ## 7. 边界（未核实项）

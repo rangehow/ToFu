@@ -27,7 +27,7 @@ from lib.storage.storage_metric_policy import bounded_storage_metric_sample_capa
 from lib.log import get_logger
 from lib.storage_authority_sql.adapters.base import Backend, Operation, receipt_cacheable
 from lib.storage_authority_sql.adapters.sqlite_checkpointer import (
-    WAL_AUTOCHECKPOINT_FRAMES, WalCheckpointer,
+    WalCheckpointer,
 )
 from lib.storage_authority_sql.adapters.sqlite_wal_coalesce import (
     WalCoalescing, connection_target, wal_coalescing,
@@ -1428,17 +1428,12 @@ class SQLiteBackend(Backend):
             # cache_size means KiB rather than a page-count guess.
             writer_cache_kib = self.config.sqlite_writer_cache_mib * 1024
             connection.execute(f'PRAGMA cache_size=-{writer_cache_kib}')
-            if self._fastpath_active:
-                # The shipper owns EVERY checkpoint; an automatic one would
-                # break the shadow's byte-prefix invariant.
-                connection.execute('PRAGMA wal_autocheckpoint=0')
-            elif self._wal_coalescing.vfs is not None:
-                # WalCheckpointer copies the WAL beside the writer, so no
-                # writer COMMIT runs a checkpoint.
-                connection.execute('PRAGMA wal_autocheckpoint=0')
-            else:
-                connection.execute(
-                    f'PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_FRAMES}')
+            # Checkpoints never run inside a writer COMMIT: the fastpath
+            # shipper owns them on that path, and WalCheckpointer owns SQLite's
+            # 4,096-frame rule on its own connection on every other path. The
+            # checkpointer works with or without the coalescing VFS; only its
+            # exact frame counters come from that shim.
+            connection.execute('PRAGMA wal_autocheckpoint=0')
         return connection
 
     def _connect_checkpointer(self) -> sqlite3.Connection:
@@ -1688,7 +1683,7 @@ class SQLiteBackend(Backend):
                 'authority_uuid': self._authority_uuid,
                 'shadow_dir': str(self._fastpath_decision.shadow_dir),
             })
-        elif self._wal_coalescing.vfs is not None:
+        else:
             self._checkpointer = WalCheckpointer(self._connect_checkpointer)
             self._writer._on_commit = self._checkpointer.notify_commit
             self._writer._between_batches = self._checkpointer.finish_on_writer

@@ -21,9 +21,11 @@ bound matters: every wal-index region a growing WAL touches for the first
 time costs about a second (docs/STORAGE.md, "Checkpoints run beside the
 writer").
 
-Entry point: :class:`WalCheckpointer`. Dependencies: standard library and a
-connection opened through the coalescing VFS, whose ``tofu_wal_frames()`` and
-``tofu_wal_backfilled()`` read the wal-index this process already maps.
+Entry point: :class:`WalCheckpointer`. Dependencies: standard library. The
+coalescing VFS supplies ``tofu_wal_frames()``/``tofu_wal_backfilled()`` for
+exact frame counts; without it one ``PRAGMA wal_checkpoint(PASSIVE)`` both
+reports and applies the same 4,096-frame rule, so the copy still runs on this
+connection and never inside a writer COMMIT.
 """
 
 from __future__ import annotations
@@ -52,6 +54,7 @@ class WalCheckpointer:
         self._pending = False
         self._stop = False
         self._lock = threading.Lock()
+        self._last_backfilled = 0
         self._metrics: dict[str, Any] = {
             'passes': 0, 'frames_backfilled': 0, 'failed_passes': 0,
             'writer_passes': 0, 'writer_frames': 0, 'max_writer_pass_ms': 0.0,
@@ -59,6 +62,9 @@ class WalCheckpointer:
             'last_error': '',
         }
         self._connection = connect()
+        # ``None`` until the first pass proves whether this build/VFS supplies
+        # the shim functions; ``False`` selects the portable PRAGMA probe.
+        self._wal_index_available: bool | None = None
         # A first read maps the wal-index so the probe functions see it.
         self._connection.execute('SELECT count(*) FROM sqlite_master').fetchone()
         self._thread = threading.Thread(
@@ -72,9 +78,17 @@ class WalCheckpointer:
             self._condition.notify()
 
     def finish_on_writer(self, connection: sqlite3.Connection) -> None:
-        """Writer hook between batches: backfill a due WAL's short remainder."""
-        frames, backfilled = connection.execute(
-            'SELECT tofu_wal_frames(), tofu_wal_backfilled()').fetchone()
+        """Writer hook between batches: backfill a due WAL's short remainder.
+
+        Without the shim the writer cannot read the wal-index frame counts, and
+        a checkpoint here would be the inline stall this owner exists to
+        remove. The checkpointer's own passes cover that build.
+        """
+        try:
+            frames, backfilled = connection.execute(
+                'SELECT tofu_wal_frames(), tofu_wal_backfilled()').fetchone()
+        except sqlite3.OperationalError:
+            return
         if frames is None or frames < WAL_AUTOCHECKPOINT_FRAMES:
             return
         remainder = frames - backfilled
@@ -91,8 +105,14 @@ class WalCheckpointer:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            return {'active': True, 'wal_autocheckpoint_frames': WAL_AUTOCHECKPOINT_FRAMES,
-                    **self._metrics}
+            return {
+                'active': True,
+                'wal_autocheckpoint_frames': WAL_AUTOCHECKPOINT_FRAMES,
+                'frame_probe': (
+                    'pragma' if self._wal_index_available is False
+                    else 'wal-index'),
+                **self._metrics,
+            }
 
     def close(self) -> None:
         with self._condition:
@@ -120,8 +140,16 @@ class WalCheckpointer:
                 logger.warning('SQLite WAL checkpoint failed: %s', exc)
 
     def _wal_index(self) -> tuple[int | None, int | None]:
-        frames, backfilled = self._connection.execute(
-            'SELECT tofu_wal_frames(), tofu_wal_backfilled()').fetchone()
+        if self._wal_index_available is False:
+            return None, None
+        try:
+            frames, backfilled = self._connection.execute(
+                'SELECT tofu_wal_frames(), tofu_wal_backfilled()').fetchone()
+        except sqlite3.OperationalError:
+            self._wal_index_available = False
+            return None, None
+        # A connection that bypasses the shim resolves the functions to NULL.
+        self._wal_index_available = frames is not None
         return frames, backfilled
 
     def _checkpoint_if_due(self) -> None:
@@ -132,13 +160,24 @@ class WalCheckpointer:
             if frames < WAL_AUTOCHECKPOINT_FRAMES or backfilled >= frames:
                 return
         started = time.monotonic()
-        _busy, _log, checkpointed = self._connection.execute(
+        busy, log, checkpointed = self._connection.execute(
             'PRAGMA wal_checkpoint(PASSIVE)').fetchone()
         elapsed_ms = round((time.monotonic() - started) * 1000, 2)
         with self._lock:
             self._metrics['passes'] += 1
-            if backfilled is not None and checkpointed > backfilled:
-                self._metrics['frames_backfilled'] += checkpointed - backfilled
+            if log is not None:
+                # The PRAGMA reports the same wal-index counts SQLite's
+                # automatic checkpoint uses; without the shim it is the only
+                # frame-count probe available.
+                self._metrics['max_wal_frames'] = max(
+                    self._metrics['max_wal_frames'], int(log))
+            if checkpointed is not None:
+                # ``checkpointed`` is the backfilled total, so account the
+                # growth across passes; a WAL restart resets it.
+                delta = int(checkpointed) - self._last_backfilled
+                if delta > 0:
+                    self._metrics['frames_backfilled'] += delta
+                self._last_backfilled = int(checkpointed)
             self._metrics['last_pass_ms'] = elapsed_ms
             self._metrics['max_pass_ms'] = max(self._metrics['max_pass_ms'], elapsed_ms)
 

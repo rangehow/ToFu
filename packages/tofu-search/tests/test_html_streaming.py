@@ -5,8 +5,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import requests as requests_lib
 
-from tofu_search.fetch import core, html_extract, html_streaming, utils
+from tofu_search import configure
+from tofu_search.fetch import core, html_extract, html_streaming, http, utils
 from tofu_search.fetch.html_extract import extract_html_text
 
 pytestmark = pytest.mark.unit
@@ -163,14 +165,22 @@ def test_distinct_prefixed_roots_keep_their_corresponding_sources():
 def test_public_fetch_recovers_received_completion_without_browser_or_extra_request(monkeypatch):
     requests = []
 
-    def get(url, *_args, **_kwargs):
-        requests.append(url)
-        return SimpleNamespace(headers={'Content-Type': 'text/html'}, encoding='utf-8'), document().encode()
+    def transport(_adapter, _wire_send, request, **_kwargs):
+        requests.append(request.url)
+        response = requests_lib.Response()
+        response.request, response.url, response.status_code = request, request.url, 200
+        response.headers.update({'Content-Type': 'text/html', 'Cache-Control': 'public'})
+        response._content = document().encode()
+        response._content_consumed = True
+        return response
+
+    configure(requests_transport=transport, block_private_addresses=False,
+              proxy_url='', proxy_dual_attempt=False)
 
     def no_browser(*_args, **_kwargs):
         pytest.fail('Received completed HTML needs no browser recovery')
 
-    monkeypatch.setattr(core, '_do_request', get)
+    monkeypatch.setattr(core, '_do_request', http.do_request)
     monkeypatch.setattr(core, '_fetch_cache', utils._FetchCache())
     monkeypatch.setattr(core, '_try_browser_fetch', no_browser)
     monkeypatch.setattr(core, '_try_playwright_fallback', no_browser)

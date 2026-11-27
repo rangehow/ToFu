@@ -2,9 +2,11 @@
 from types import SimpleNamespace
 
 import pytest
+import requests
 
 import tofu_search
-from tofu_search.fetch import core, utils
+from tofu_search.fetch import core, http, utils
+from tofu_search.fetch.cache import capture_fetch_cache
 from tofu_search.fetch.http import HttpError
 
 pytestmark = pytest.mark.unit
@@ -14,7 +16,29 @@ pytestmark = pytest.mark.unit
 def source(monkeypatch):
     fact = 'Quasar throughput is exactly 9137 records per second; this is not latency.'
     body = 'Manual introduction.\n\n' + 'Ordinary unrelated background.\n\n' * 2400 + fact
-    calls = []
+    class Calls(list):
+        def seed(self, url, text):
+            """Seed from a real guard-observed public response, not a forged proof."""
+            seed_body[url] = text
+            with capture_fetch_cache(url, url) as capture:
+                response, received = http.do_request(url, 5)
+                proof = capture.bind_result(capture.certify(response), received.decode())
+                core._fetch_cache.put(url, received.decode(), provenance=proof)
+            del seed_body[url]
+
+    calls = Calls()
+    seed_body = {}
+
+    def transport(_adapter, _wire_send, request, **_kwargs):
+        response = requests.Response()
+        response.request, response.url, response.status_code = request, request.url, 200
+        response.headers.update({'Content-Type': 'text/plain', 'Cache-Control': 'public'})
+        response._content = seed_body[request.url].encode()
+        response._content_consumed = True
+        return response
+
+    tofu_search.configure(requests_transport=transport, block_private_addresses=False,
+                          proxy_url='', proxy_dual_attempt=False)
 
     def read(url, *_args, **_kwargs):
         calls.append(url)
@@ -39,7 +63,7 @@ def test_public_focused_fetch_finds_late_evidence_in_one_request(source, entry):
 def test_focused_fetch_bypasses_partial_cache_and_does_not_replace_raw_cache(source):
     _, fact, calls = source
     url = 'https://example.com/cached'
-    core._fetch_cache.put(url, 'Previously cached source prefix only.')
+    calls.seed(url, 'Previously cached source prefix only.')
     result = core.fetch_page_content(url, max_chars=500, query='quasar throughput')
     assert fact in result
     assert calls == [url]
@@ -51,7 +75,7 @@ def test_empty_query_retains_default_cache_behavior(source, query):
     _, _, calls = source
     url = 'https://example.com/cached'
     cached = 'Complete cached content.'
-    core._fetch_cache.put(url, cached)
+    calls.seed(url, cached)
     assert core.fetch_page_content(url, max_chars=100, query=query) == cached
     assert calls == []
 
@@ -73,12 +97,12 @@ def test_uncapped_config_default_retains_source_for_a_focused_read(source):
 
 
 def test_focused_read_reports_partial_output_and_next_read_clears_it(source):
-    _, _, _calls = source
+    _, _, calls = source
     diagnostics = {'caller_field': 'retained'}
     result = core.fetch_page_content('https://example.com/manual', max_chars=500,
                                     query='quasar throughput', diag=diagnostics)
     assert result and diagnostics['truncated'] is True
-    core._fetch_cache.put('https://example.com/short', 'Short complete source.')
+    calls.seed('https://example.com/short', 'Short complete source.')
     assert core.fetch_page_content('https://example.com/short', max_chars=500,
                                    diag=diagnostics) == 'Short complete source.'
     assert 'truncated' not in diagnostics

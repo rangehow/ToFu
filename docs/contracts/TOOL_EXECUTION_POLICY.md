@@ -289,6 +289,75 @@ and fetch handlers, including relative redirects), and the
 in-container canary in
 `evaluations/terminal_bench/source_guard.py::guard_check_program`.
 
+### Fetch cache provenance and owner isolation
+
+**Problem.** A process-wide URL-only preview cache could return a document
+whose redirect or rewritten source became banned after it was stored; it could
+also let one owner reuse a credentialed reader or browser result from another
+owner. The HTML-head cache has the same source-chain requirement. The host's
+individual `fetch_url` source capture uses `max_chars=0` and bypasses the
+preview cache; that does not establish what happened in any particular Turn.
+
+**Decision.** `tofu_search.fetch.cache` owns admission for both caches without
+changing their existing expiry or capacity. A reusable entry needs an
+identity-only certificate minted within the current fetch capture from actual
+adapter-observed HTTP sends and a complete, consistent redirect history. Its
+proof names the original and rewritten URLs, every contributing request
+(including a separately certified declared alternate), the fetch kind and an
+identity over every current `SearchConfig` field (callable ports contribute
+their object identity). It must be explicitly public and either complete, or
+an HTML-head range whose 206 response has a coherent zero-based interval and
+length matching the request and the actually received bytes. Credentialed
+request headers, cookies, `Set-Cookie`, `Vary`, and private/no-store/no-cache
+directives cannot enter the shared cache. Private browser, authenticated and
+reader content is not admitted into this cross-owner shared cache. Any nonempty
+query on the original, rewritten or redirect-source URL is also ineligible:
+the query itself may be a revocable bearer capability, regardless of its
+parameter names. Such URLs are still fetched normally; even ordinary public
+pagination queries incur another fetch instead of a shared-cache hit. On lookup the current fingerprint must match and the
+single existing blocklist matcher checks the current request and every proved
+source URL; unknown or legacy entries miss. Canonical URL forms and prepared
+send URLs remain part of this single matcher's admission contract, not a
+second cache-local rule. A documented byte-range or other partial content is
+not promoted to a complete cache entry. The existing PDF budget-specific key
+may retain a partial extraction only with its `truncated` diagnostic, which
+is replayed on every hit. A hit is not authority to make a network request:
+ordinary misses still use the existing pre-send guard at every redirect hop.
+
+The ordinary page and HTML-head consumers capture and certify guarded HTTP
+requests. Reader and connected-auth admission runs before public-cache lookup;
+identity-bearing reader, authenticated, Playwright and host-browser results
+never populate the shared public cache. Each proof also binds the admitted
+result text; unknown headers, credentialed requests, unsupported policy values,
+legacy entries, and incomplete response chains miss. HTTP origin freshness
+can only shorten the existing cache retention, never extend it. A lookup and
+each new HTTP send apply the same canonical matcher to both the captured
+call policy and the deployment policy currently visible in this process.
+As with pooled browser policy above, a settings update in a different process
+is not visible until this process reloads; in-flight sends cannot be undone.
+Verification includes real guarded fake transports in
+`packages/tofu-search/tests/test_fetch_cache_provenance.py` and synthetic
+owner/device/credential cases at the MCP and search entrypoints in
+`tests/search/test_fetch_owner_scope*.py`.
+
+Content-filter output is a different, non-HTTP cache boundary: its old key
+hashed the input but did not establish the current principal, model authority,
+or credential revision, and a rewrite result can itself contain private text.
+The standalone package has no port to revalidate those facts, including an
+opaque callable's mid-operation revocation, so filter-result reuse is disabled
+rather than borrowing the HTTP proof or guessing identity. Existing retention
+settings remain unchanged but do not currently make filter results cacheable.
+Repeated identical filtering can therefore cause another LLM call; when no call
+fits the remaining budget, the established fail-open path returns the source
+rather than replaying an unverifiable old verdict. Restoring reuse requires a
+host-owned current-authority/version port, not a new tuning knob.
+
+**Alternatives rejected.** A final-URL-only check loses intermediate and
+rewritten sources, and cannot prevent a banned request. A URL-only or ban-list
+cache key cannot distinguish private owner/session content. Trusting old
+unproven entries or silently filtering their results would claim evidence the
+cache does not possess.
+
 ## Concurrent tool rounds (owner decision 2026-10-28)
 
 **Problem:** every write-partition call — `run_command`, file writes,

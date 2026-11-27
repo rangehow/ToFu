@@ -17,7 +17,7 @@ import pytest
 import requests
 
 from tofu_search import configure
-from tofu_search.fetch import core, utils
+from tofu_search.fetch import core, http, utils
 
 pytestmark = pytest.mark.unit
 
@@ -45,14 +45,36 @@ def response(body, content_type='text/html; charset=utf-8', *, url=PAGE, link=No
 @pytest.fixture
 def site(monkeypatch):
     """Serve ``site.pages[url]``; record requests, gate admissions and fallbacks."""
-    state = SimpleNamespace(pages={}, requests=[], admitted=[], fallbacks=[])
+    state = SimpleNamespace(pages={}, requests=[], admitted=[], fallbacks=[], pending={})
+
+    def transport(_adapter, _wire_send, request, **_kwargs):
+        url = request.url
+        page = state.pending.pop(url, None) or state.pages[url]
+        if isinstance(page, Exception):
+            raise page
+        original, raw = page
+        final_url = getattr(original, 'url', None) or url
+        response = requests.Response()
+        response.request, response.url = request, url
+        if final_url != url:
+            response.status_code = 302
+            response.headers['Location'] = final_url
+            response._content = b''
+            state.pending[final_url] = page
+        else:
+            response.status_code = 200
+            response.headers.update(original.headers)
+            response._content = raw
+        response.headers['Cache-Control'] = 'public'
+        response._content_consumed = True
+        return response
+
+    configure(requests_transport=transport, block_private_addresses=False,
+              proxy_url='', proxy_dual_attempt=False)
 
     def request(url, timeout, **kwargs):
         state.requests.append(url)
-        page = state.pages[url]
-        if isinstance(page, Exception):
-            raise page
-        return page
+        return http.do_request(url, timeout, **kwargs)
 
     def admit(url):
         state.admitted.append(url)

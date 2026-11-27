@@ -238,6 +238,22 @@ def test_custom_kind_policy_guard_is_called_before_runtime(monkeypatch):
     assert seen == [{'url': 'https://blocked.example/'}]
 
 
+def test_async_custom_kind_guard_is_called_before_runtime(monkeypatch):
+    async def handler(browser, payload):
+        return None
+
+    pool = PlaywrightPool()
+    seen = []
+    pool.register_async_task_kind(
+        'async_guarded', handler,
+        policy_guard=lambda payload: seen.append(dict(payload)) or False)
+    monkeypatch.setattr(pool, '_get_runtime',
+                        lambda: pytest.fail('refused async kind acquired a browser'))
+    with pytest.raises(PlaywrightPolicyRefusal):
+        pool.submit_task('async_guarded', {'url': 'https://blocked.example/'})
+    assert seen == [{'url': 'https://blocked.example/'}]
+
+
 def test_custom_kind_guard_true_reaches_only_the_owned_runtime(monkeypatch):
     class FakeRuntime:
         def submit(self, action, needs_resource=True):

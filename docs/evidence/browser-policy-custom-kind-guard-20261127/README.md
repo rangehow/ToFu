@@ -64,7 +64,7 @@ env -i HOME="$S/home" TMPDIR="$S/tmp" XDG_CACHE_HOME="$S/xdg-cache" \
   tests/browser/test_browser_skip_domains_chromium.py
 ```
 
-Recorded: **200 passed, 3 deselected, exit 0** (5.07 s). The guard recorded one
+Recorded: **201 passed, 3 deselected, exit 0** (4.85 s). The guard recorded one
 blocked `bind` from urllib3's import-time `_has_ipv6("::1")` probe; no connect,
 DNS, browser, or installer was observed. The 3 deselected tests are the
 real-browser visual specs.

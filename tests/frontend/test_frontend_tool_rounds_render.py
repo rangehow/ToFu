@@ -848,21 +848,22 @@ check('empty_rounds_blank', renderToolRoundsHTML([], false) === '' &&
       status: 'searching' }) === 'active');
 }
 
-// ── 8. truncation: >100 inactive rounds → ptool-truncated marker + only 50 shown ──
+// ── 8. long settled panels retain every call in chronological order ──
 {
   const rounds = [];
   for (let i = 1; i <= 130; i++) {
     rounds.push({ roundNum: i, llmRound: i, toolName: 'web_search',
-      status: 'done', query: 'q' + i });
+      attentionKind: 'routine', status: 'done', query: 'q' + i });
   }
   const html = renderToolRoundsHTML(rounds, false);
   const d = frag(html);
-  check('truncated_marker', !!d.querySelector('.ptool-truncated'));
-  check('truncated_hidden_count', d.querySelector('.ptool-truncated')
-    .getAttribute('data-hidden-count') === '80');   // 130 - 50
-  check('truncated_full_count', d.querySelector('.ptool-panel-body')
+  check('long_panel_has_no_unrecoverable_notice', !d.querySelector('.ptool-truncated'));
+  check('long_panel_starts_collapsed', d.querySelector('.ptool-panel-header')
+    .getAttribute('aria-expanded') === 'false');
+  check('long_panel_full_count', d.querySelector('.ptool-panel-body')
     .getAttribute('data-full-count') === '130');
-  check('truncated_shows_50', d.querySelectorAll('.ptool-line').length === 50);
+  check('long_panel_keeps_all_130_in_order', [...d.querySelectorAll('[data-prn]')]
+    .map(node => node.dataset.prn).join(',') === rounds.map(r => String(r.roundNum)).join(','));
 }
 
 // ── 9. a swarm round renders the swarm panel inline (data-prn-kind="swarm") ──

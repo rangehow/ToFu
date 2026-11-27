@@ -11,6 +11,7 @@
 
 import { escapeHtmlText } from '../../html-safety';
 import type { Translator } from '../../i18n';
+import { renderSearchDiagnostics } from './tool-search-diagnostics';
 import {
   isFetchToolRound,
   isSearchToolRound,
@@ -462,63 +463,14 @@ export function createToolSearchPresentation(
   </div>`;
   }
 
-  function zeroResultDiagnostic(round: UnknownRecord): UnknownRecord {
-    // Single-query searches stamp `searchDiag`; batch searches stamp the
-    // plural `searchDiags` (one per query). Read the singular first, then
-    // recover the primary failing batch diag so a batch failure is not
-    // mislabeled as a clean "no matches".
-    const singular = record(round.searchDiag);
-    if (singular !== EMPTY_RECORD) return singular;
-    const diags = Array.isArray(round.searchDiags) ? round.searchDiags : [];
-    const records = diags
-      .map((entry) => record(entry))
-      .filter((entry) => entry !== EMPTY_RECORD);
-    if (!records.length) return EMPTY_RECORD;
-    return records.find(
-      (entry) => stringField(entry, 'reason') !== 'no_matches',
-    ) || records[0];
-  }
-
   function renderZeroResultHtml(
     round: UnknownRecord,
     header: ToolSearchHeaderHtml,
   ): string {
-    const diagnostic = zeroResultDiagnostic(round);
-    const reason = stringField(diagnostic, 'reason');
-    let badgeText = 'no results';
-    let badgeClassName = 'ptool-badge-warn';
-    let detailHtml = '';
-    if (diagnostic !== EMPTY_RECORD) {
-      if (reason === 'network_error') {
-        badgeText = 'network error';
-        badgeClassName = 'ptool-badge-err';
-        detailHtml = '<div class="ptool-search-diag">All search engines failed — server may have limited internet access.</div>';
-      } else if (reason === 'partial_network_error') {
-        const failedEngines = Object.keys(record(diagnostic.engine_errors))
-          .join(', ') || 'some engines';
-        badgeText = 'partial failure';
-        badgeClassName = 'ptool-badge-warn';
-        detailHtml = `<div class="ptool-search-diag">Network errors from ${
-          escapeHtmlText(failedEngines)
-        }; other engines returned no matches.</div>`;
-      } else if (reason === 'deadline') {
-        badgeText = 'timed out';
-        badgeClassName = 'ptool-badge-err';
-        detailHtml = '<div class="ptool-search-diag">The search time budget expired before any usable page could be fetched — slow or unreachable sources, not a lack of matches. Try again.</div>';
-      } else if (reason === 'no_usable_evidence') {
-        badgeText = 'no usable evidence';
-        badgeClassName = 'ptool-badge-warn';
-        detailHtml = '<div class="ptool-search-diag">Candidate pages did not establish query-relevant evidence. This is not proof the subject does not exist — try more specific keywords or a direct source URL.</div>';
-      } else if (reason === 'exception') {
-        badgeText = 'error';
-        badgeClassName = 'ptool-badge-err';
-        detailHtml = '<div class="ptool-search-diag">Search encountered an internal error.</div>';
-      } else {
-        badgeText = 'no matches';
-        badgeClassName = 'ptool-badge-warn';
-        detailHtml = '<div class="ptool-search-diag">All engines responded but found no matching results. Try different keywords.</div>';
-      }
-    }
+    const search = isSearchToolRound(round)
+      ? renderSearchDiagnostics(round, false, translate, TOOL_SEARCH_PRESENTATION_LIMITS.engineCount)
+      : { badge: 'no results', badgeClassName: 'ptool-badge-warn', detailHtml: '' };
+    const { badge: badgeText, badgeClassName, detailHtml } = search;
     const cacheSource = stringField(round, 'cacheSource');
     const sourceBadgeHtml = cacheSource === 'prefetch' || cacheSource === 'cache'
       ? `<span class="ptool-badge" style="opacity:.55" title="Served from a ${
@@ -528,7 +480,7 @@ export function createToolSearchPresentation(
     return `<div class="ptool-line${detailHtml ? ' ptool-line-with-diag' : ''}">
          <span class="ptool-icon">${header.iconHtml}</span>
          <span class="ptool-text">${header.queryHtml}</span>
-         <span class="ptool-badge ${badgeClassName}">${badgeText}</span>
+         <span class="ptool-badge ${badgeClassName}">${escapeHtmlText(badgeText)}</span>
          ${sourceBadgeHtml}
          ${header.rightControlsHtml}
          ${detailHtml}
@@ -767,6 +719,11 @@ export function createToolSearchPresentation(
       return renderZeroResultHtml(round, header);
     }
     const badgeCount = projectedResultCount || verticalItemCount;
+    const diagnostics = isSearchToolRound(round)
+      ? renderSearchDiagnostics(round, true, translate, TOOL_SEARCH_PRESENTATION_LIMITS.engineCount)
+      : { badge: '', badgeClassName: '', detailHtml: '' };
+    const diagnosticBadgeHtml = diagnostics.badge
+      ? `<span class="ptool-badge ${diagnostics.badgeClassName}">${escapeHtmlText(diagnostics.badge)}</span>` : '';
 
     const visibleResults = results.slice(
       0,
@@ -840,12 +797,13 @@ export function createToolSearchPresentation(
            <span class="ptool-icon">${header.iconHtml}</span>
            <span class="ptool-text">${header.queryHtml}</span>
            ${verticalBadgeHtml}
-           <span class="ptool-badge ptool-badge-info">${badgeCount} result${
-             badgeCount !== 1 ? 's' : ''
-           }</span>
-           ${header.rightControlsHtml}
+           <span class="ptool-badge ptool-badge-info">${escapeHtmlText(translate(
+             'webSearch.results', { n: badgeCount, s: badgeCount !== 1 ? 's' : '' },
+           ))}</span>
+           ${diagnosticBadgeHtml}${header.rightControlsHtml}
            <span class="ptool-results-toggle">${iconHtml('chevronDown', 16)}</span>
          </div>
+         ${diagnostics.detailHtml}
          <div class="ptool-results-content">${
            verticalHtml
          }${verticalLimitHtml}${resultItemsHtml}${resultLimitHtml}${engineBreakdownHtml}</div>

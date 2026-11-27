@@ -180,6 +180,10 @@ The executable contract is `tests/proxy/test_unified_network.py`, plus route,
 proxy, HTTP-client, subscription-stream and channel suites. Fault injection
 covers unavailable routes, one delivered body, multipart preparation, ambiguous
 delivery, bypass rules, origin isolation and both async response modes.
+`tests/proxy/test_search_route_recovery_boundary.py` also exercises the actual
+search host transport with a controlled loopback origin and proxy: origin
+isolation, route and engine recovery, concurrent probe sharing, partial search
+results, and source-ban admission. It does not measure Internet availability.
 Provider pacing is specified by `tests/proxy/test_provider_pacing.py` (fake
 clock), `tests/llm_dispatch/test_provider_pacing_admission.py` (dispatch
 admission and lane choice) and
@@ -192,9 +196,9 @@ managed transports on a scaled clock.
 
 OAuth helpers in `lib/oauth/http.py` and model request preparation carry explicit
 subscription scope, including future provider hosts. The public
-`lib.http_transport` facade serves optional plugins. Search 0.12.27 exposes
-prepared-Requests, HTTPX-client and anonymous-browser proxy ports; its host
-binding uses this same authority, without an independent HTTP failover chain.
+`lib.http_transport` facade serves optional plugins. The search package exposes prepared-Requests, HTTPX-client and
+anonymous-browser proxy ports; its host binding uses this same authority,
+without an independent HTTP failover chain.
 Browser contexts select their initial destination's route; their subresources
 and redirects retain the browser's context-wide proxy semantics. Command
 transport probes reuse the route specifications with their credential policy.
@@ -215,6 +219,27 @@ a successful one, so restarts follow the shared circuit schedule
 A library that would fetch an asset on first use does not run on a request
 path: tokenizer vocabularies ship with the install, so token counting opens no
 connection ([context engineering](modules/context_engineering.md)).
+
+### Interpreting search and route health
+
+Search engine health and outbound route health are separate, process-local
+observations. `tofu_search.search._common` owns the per-engine breaker; its
+orchestrator can also report an unfinished recovery probe as `circuit_open`
+even while that probe is still running. The fetch package owns a separate
+per-domain breaker. Neither label identifies a shared route failure by itself.
+The host's `lib.network_routes.RouteManager` scores each origin and concrete
+route: a generic HTTP response proves route reachability, while its status or
+content can still be rejected by the engine. A failed origin does not open
+another origin's route circuit even when both use the same configured proxy.
+An actual shared proxy or egress failure can nevertheless affect several
+origins independently and needs independent route or transport evidence.
+
+Route probes reopen an eligible path; a successful real request clears its
+connection backoff debt. Route status is in-memory and belongs to the process
+that made the request. The status projection does not expose a last-success
+time, and a successful reachability probe is not proof that a search engine
+returned usable results. A new process or a different host's status cannot
+reconstruct the execution process's earlier breaker state.
 
 Connection pools retain idle connections without limiting active requests.
 Configuration generations retire idle proxy pools; active response streams

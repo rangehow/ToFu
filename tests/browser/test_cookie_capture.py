@@ -407,9 +407,10 @@ class TestFetchHook:
                 owner_user_id=None):
             assert (client_id, owner_user_id) == (CLIENT_ID, USER_ID)
             calls.append(cmd)
-            if len(calls) == 1:
-                return first_result, None
-            return retry_result, None
+            result = first_result if len(calls) == 1 else retry_result
+            if result is not None:
+                result = {**result, 'mainDocument': {'status': 200, 'retryAfter': None}}
+            return result, None
 
         monkeypatch.setattr(bfetch, 'send_browser_command', fake_send)
         monkeypatch.setattr(

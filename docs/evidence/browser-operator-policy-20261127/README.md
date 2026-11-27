@@ -1,0 +1,164 @@
+# Browser operator-ban selective admission: evidence and limits
+
+## Decision
+
+**Status: selective browser access remains unproven and is not enabled.** Keep
+`browser_policy_unenforceable` for a nonempty or unreadable operator ban. The
+recorded experiments below show why a tab-only declarativeNetRequest (DNR)
+rule, an ordinary `webRequest` listener, or a tab-attached CDP Fetch listener is
+not by itself a command-scoped, crash-safe, before-network policy boundary.
+This document is evidence, not an authorization to request new permissions,
+route browser traffic independently, use the owner's browser, or bypass the
+existing [operator-ban contract](../../contracts/TOOL_EXECUTION_POLICY.md).
+
+## Current authority and identity
+
+* The deployment-wide operator list is `search.skip_domains`, read and migrated
+  by `lib/search/saved_domain_lists.py`; `fetch_skip_domains` is different.
+  URL matching belongs to `lib/search/url_blocklist.py` and its generated search
+  package copy. The current host contract handles IDNA, effective ports and
+  ambiguous encoded/path variants and checks both original and actual request
+  URLs. This investigation does **not** implement a JavaScript/DNR copy or
+  claim that browser-side matching is equivalent.
+* The API process owns the authenticated extension poll and queue. The
+  execution host forwards through `lib/browser/bridge_relay.py`; the queue
+  validates and binds `owner_user_id`, `client_id`, and a command UUID before
+  claim, and checks the operator list at enqueue and claim. The extension
+  receives `{id, type, params}` for the addressed connection; its command
+  executor scopes deduplication/results by `(serverUrl, clientId, profile,
+  command.id)`. Those identifiers do not automatically appear on every browser
+  request. A URL, origin, timestamp, `tabId: -1`, or worker target alone is
+  not a trusted command or owner identity.
+* The extension performs its credentialed file-classification `fetch` in its
+  service worker **before** the temporary navigation tab exists, with
+  `redirect: 'follow'`; a classified file reuses that exact response for
+  FILE_EXPORT. A tab rule cannot retroactively protect that first request.
+  `mainDocument` separately associates the extracted document with the final
+  CDP-observed effective HTTP status. Neither mechanism is changed here.
+
+## Observations
+
+All destinations intentionally named in the experiments were synthetic
+loopback hosts and ports; profiles were fresh and no user's interactive
+browser was used. The Chrome binary was **Google Chrome for Testing
+116.0.5845.96**, using the actual packaged development extension. The
+historical fixture disabled background features and used a restrictive
+resolver and a test-only proxy forwarding only the two loopback hostnames to
+its own peer. That proxy was a *test harness*, not a production network route.
+
+**Important isolation limitation:** the historical fixture at Git object
+`06e0cc8c972a692be01f5df331e89ca4b0aa8b14` was later found insufficient for
+OS network/IPC isolation. Landlock constrained TCP destination **port**, not
+IP; the old seccomp filter did not comprehensively block compat ABI, SCTP, or
+io_uring paths; AF_UNIX peers and inherited/passed descriptors were not
+isolated. The tests were run before the fixture owner withdrew that fixture.
+There is no evidence of a real external access, but neither these observations
+nor the proxy flags prove an OS-level absence of external access. The
+historical payload is retained in [`probe.py`](probe.py) with its browser
+launcher **unconditionally disabled and no override**. Do not re-enable it:
+reproduction needs a separately verified destination-IP **and** Unix/descriptor
+isolation boundary. The old launcher also copied the parent process environment
+apart from proxy variables; a fresh browser profile did not establish an
+allowlisted child environment. No observation shows inherited credentials
+being used, but their absence from that child was not proven. The fixture
+owner's subsequent `30a80be64ca259eb3aa67de2ca12eec07574b8cf` replaces the
+child environment with an allowlist and explicitly skips Chromium in the
+absence of a verified network and IPC boundary.
+
+| Surface / phase | Observed result | Scope and limitation |
+|---|---|---|
+| Normal navigation 302, file-classification 302, and script subresource | With empty ban the three real queue/extension controls contacted the corresponding synthetic destination once each. With a nonempty ban the queue refused and destination counts were zero. | The zeroes result from **no command being delivered**, not selective per-hop browser interception. The older 06e0 control did not independently bind a typed refusal to a queue UUID or wait for every delayed resource. |
+| Tab-scoped DNR: page `fetch`, XHR, iframe, script | For the specifically installed experimental tab rule, each target had zero wire requests; the page's fetch/XHR failed and the script raised an error. The blocked iframe fired `load`, so DOM completion alone is not proof of successful network access. | One Chrome 116 development-extension run; not a product implementation and not a browser-wide proof. |
+| Extension service-worker fetch | Same tab rule: one synthetic target request; `webRequest` reported `tabId: -1`. | This includes the class of request used by the classifier, but the exact DNR demo called `fetch` directly in the extension worker; it did not claim an actual file transfer. |
+| Page service worker and shared worker | Each sent one target request with `tabId: -1` despite the tab rule. A dedicated worker in this run inherited the tab ID and was blocked. | A worker can be shared or outlive the initiating page. These observations do not assert all workers always have the same tab identity. |
+| Another tab | A second tab in the **same** isolated profile reached the synthetic destination once while the first tab's rule remained installed. | This is a tab-scoping control, **not** a test of two authenticated owners, separate profiles, or distinct persisted owner policies. |
+| Existing `webRequest` permission | Chrome accepted registration of a listener requesting `blocking`, but its `{cancel:true}` was ignored and the target received one request. | Both shipped manifests have `webRequest` but not `webRequestBlocking`. Chrome documents blocking as restricted to policy-installed MV3 extensions; adding a broad permission is neither proposed nor authorized by this experiment. |
+| CDP Fetch pause then detach | The target request reached `Fetch.requestPaused` at Request stage. Explicit `chrome.debugger.detach` then led to one synthetic document request. | Explicit debugger detach is **not** an extension crash test. Do not generalize this single Chrome build to every release, failure or requester lifecycle. |
+| Cancel after queue claim | Empty-ban command began a held classification request. The host caller received `(None, 'Browser command cancelled')`; after releasing the synthetic first hop, the already-running extension followed a redirect once. | No ban was configured in this case. A host cancellation receipt does not prove the extension aborted. |
+| Add ban after claim | A held, already-delivered command began with an empty ban. A same-process runtime override then added `never-contact.invalid`, which matched neither loopback endpoint. A fresh command was refused; the old command continued to the **allowed** synthetic endpoint once for classification and once for document navigation, returning `mainDocument.status == 200`. | This does not prove that a banned endpoint was contacted, nor a real Settings UI / cross-process update. It demonstrates that already-delivered work was not revoked by that in-process change. |
+| Before claim and policy clearing | Unit tests verify a ban added after enqueue is rechecked at claim, wrong-owner polling cannot consume or settle the command, and removing the ban restores the legacy path. Earlier synthetic Chrome controls also exercised empty → deny → clear. | The precise real-browser barrier, current hard-isolation replay, true concurrent owners and extension-crash behavior remain unverified. |
+
+The recorded DNR/Fetch/cancellation probe completed three diagnostic cases;
+its scratch-location pytest run reported `3 passed, 3 deselected` and mark
+registration warnings. The separately recorded existing three-case fixture
+reported `3 passed` with an unknown-mark warning. Those are observations of
+the above bounded setup, not current selectable-mode acceptance. The current
+non-Chromium ladder is independently reproducible with:
+
+```sh
+PYTHONPATH=$PWD make test TESTS='tests/browser/test_browser_skip_domain_dispatch.py tests/browser/test_browser_fetch_outcome.py tests/browser/test_browser_main_document_status.py tests/browser/test_browser_bridge_relay.py tests/browser/test_browser_user_scope.py tests/browser/test_browser_file_transfer.py tests/browser/test_bridge_auth.py'
+```
+
+## Why the available mechanisms do not establish the requested invariant
+
+* CDP [`Fetch` Request stage](https://raw.githubusercontent.com/ChromeDevTools/devtools-protocol/master/pdl/domains/Fetch.pdl)
+  pauses matching requests handled by the configured session before sending;
+  redirect hops still need separate decisions. That statement does not say the
+  one tab session covers every target. Chrome's
+  [`debugger` documentation](https://developer.chrome.com/docs/extensions/reference/api/debugger?hl=en)
+  says flat child sessions start at Chrome 125 and `Target.setAutoAttach` is
+  not recursive. The tested binary was Chrome 116. Existing service/shared
+  workers and other target startup races remain unproved.
+* Current Chromium's [`InterceptionJob::Detach`](https://raw.githubusercontent.com/chromium/chromium/main/content/browser/devtools/devtools_url_loader_interceptor.cc)
+  calls `InnerContinueRequest` with empty modifications for a paused ordinary
+  job. This is current source evidence consistent with the measured detach;
+  it is not a guarantee for all Chrome releases or all crash scenarios.
+  Reacting to detach after the fact is not an atomic network fence.
+* Chrome's [`webRequest` reference](https://developer.chrome.com/docs/extensions/reference/api/webRequest?hl=en)
+  states `webRequestBlocking` is required to register blocking handlers and,
+  in MV3, is available only to policy-installed extensions. A registered
+  observer is not proof that its cancellation is honored. The development
+  manifest has DNR; the store manifest does not. Chrome's
+  [DNR reference](https://developer.chrome.com/docs/extensions/reference/api/declarativeNetRequest)
+  describes `tabIds` as session-rule scope and `TAB_ID_NONE` as requests not
+  associated with a tab. Even a separately authorized DNR grant would not by
+  itself bind `tabId: -1` traffic to a command/owner.
+* WebSocket, WebTransport, out-of-process cross-origin frames, previously
+  running workers, renderer/service-worker/extension process crashes, browser
+  restore, policy-generation races, and complete DNS/preconnect behavior were
+  **not** fully tested here. The tab experiment cannot be extrapolated to them.
+
+## Minimum additional contract and verification before selective admission
+
+A viable future design needs all of the following, not merely a new capability
+name or a different client-side matcher:
+
+1. A **browser-supported, before-wire fence** covering the initial classifier,
+   every navigation/redirect and descendant network request, including
+   service/shared workers and previously existing targets, with a documented
+   fail-closed outcome if the controller, extension, target, or browser dies.
+   Unknown/unattributable traffic must not be silently allowed. The available
+   extension APIs and existing store permissions were not shown to provide it.
+2. A trusted binding of each admitted request to the exact server-authorized
+   command, owner, client, document/target lifecycle, and policy generation.
+   Policy and canonical URL decisions must come from the existing host
+   authority, not page/model data; every redirect must be resolved and checked
+   against that authority. If a compiled snapshot is used, its equivalence on
+   actual browser URLs and invalidation on policy updates need proof, including
+   Unicode/IDNA, case, ports, encoded paths and wildcards. The deployment-wide
+   operator list is not a newly invented per-owner setting.
+3. A revocable, acknowledged cancellation/update protocol for work already
+   delivered, or an explicitly documented weaker temporal contract. No claim
+   of immediate in-flight revocation is justified by the current queue receipt.
+   Cleanup must not close unrelated user tabs or rewrite their rules; preserve
+   the existing owner/device, `mainDocument` and one-time FILE_EXPORT response
+   identities. Old extensions lacking the proved capability must remain typed
+   fail-closed when a ban exists, and must keep working when the ban is empty.
+4. A separately verified destination-IP and Unix/descriptor-isolation boundary
+   before executing synthetic Chrome fixtures again. Tests need positive
+   controls with real command IDs and settlements, nonempty-ban allowed URL
+   plus allowed redirect/subresources/preflight, every banned target at zero,
+   two concurrently authorized owners without cross-effects, delayed-resource
+   barriers, all target types, updates, cancellation, failure, reload/crash,
+   browser restore and store-package behavior. A missing capability is
+   `unknown`/unavailable, never a guessed success.
+
+A server round trip per resource would have latency and load costs and would
+need authenticated, non-secret URL handling; no latency measurements were made.
+A separate authenticated browser context could alter cookie/session behavior,
+consent and FILE_EXPORT semantics, and its isolation/permissions are not
+established. A global `tabId: -1` rule or global proxy could affect unrelated
+user traffic and is rejected, not silently substituted for per-command
+isolation. If future work actually requires an additional browser permission or
+an isolated browser authority, that is a separate explicit design and
+permission decision, not a consequence established by these experiments.

@@ -169,8 +169,37 @@ class PlaywrightPolicyRefusal(RuntimeError):
     reason = 'browser_policy_unenforceable'
 
 
+def _current_deployment_bans():
+    """The operator bans visible in THIS process right now.
+
+    ``search.skip_domains`` is deployment-wide: a host Settings save reloads
+    it into the package-wide config via ``configure()``. A call-bound snapshot
+    (the host's worker submission) deliberately does not see that later write,
+    so browser admission must also consult the current package config. This is
+    still the process's mirror of the host setting, not the persisted file: a
+    save performed in another process is not visible here.
+
+    Reading is fail-closed: an unreadable/malformed current policy is not
+    evidence that no ban exists.
+    """
+    from tofu_search import config as config_module
+    try:
+        with config_module._lock:
+            current = config_module._global_config
+        return set(current.skip_domains or ())
+    except Exception:
+        raise PlaywrightPolicyRefusal(
+            'Browser rendering is unavailable: the current search.skip_domains '
+            'policy could not be read, so an operator ban cannot be ruled out. '
+            'This render was not started; direct HTTP remains available.'
+        ) from None
+
+
 def _check_render_policy(config):
-    if config.skip_domains:
+    captured = set(getattr(config, 'skip_domains', None) or ())
+    # A non-empty captured list already refuses; only an apparently empty one
+    # depends on proving the current deployment policy is empty too.
+    if captured or _current_deployment_bans():
         raise PlaywrightPolicyRefusal(
             'Browser rendering is unavailable while search.skip_domains is non-empty: '
             'Chromium service-worker and background requests cannot be guaranteed '

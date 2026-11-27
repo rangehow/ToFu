@@ -1,0 +1,29 @@
+candidate=a28afe127bfae8582b83ea88fa9c50225495ffeb
+unshare_net=unavailable (Operation not permitted on this host)
+GUARD_DENY external-open
+GUARD_DENY external-os.open
+GUARD_DENY external-stat
+GUARD_DENY external-lstat
+GUARD_DENY external-access
+GUARD_DENY external-listdir
+GUARD_DENY AF_INET-connect-127.0.0.1
+GUARD_DENY AF_INET-connect_ex-127.0.0.1
+GUARD_DENY AF_INET-bind-127.0.0.1
+GUARD_DENY AF_INET-sendto-127.0.0.1
+GUARD_DENY AF_INET-connect-192.0.2.1
+GUARD_DENY AF_INET-connect_ex-192.0.2.1
+GUARD_DENY AF_INET-bind-192.0.2.1
+GUARD_DENY AF_INET-sendto-192.0.2.1
+GUARD_DENY AF_INET6-connect-::1
+GUARD_DENY AF_INET6-connect_ex-::1
+GUARD_DENY AF_INET6-bind-::1
+GUARD_DENY AF_INET6-sendto-::1
+GUARD_DENY dns-getaddrinfo-localhost
+GUARD_DENY dns-gethostbyname
+GUARD_DENY dns-gethostbyaddr
+GUARD_DENY dns-getnameinfo
+PYTHON 3.12.2 | packaged by conda-forge | (main, Feb 16 2024, 20:50:58) [GCC 12.3.0]
+LIB_FILE /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/__init__.py
+SYNTHETIC_CONFIG_OPENS ['features.json', 'server_config.json']
+GUARD_CANARIES_PASS; OS_SANDBOX=NO; socketpair=allowed
+python_exit=0

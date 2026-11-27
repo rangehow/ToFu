@@ -1,0 +1,22 @@
+candidate=a28afe127bfae8582b83ea88fa9c50225495ffeb
+probe=candidate_pytest_bootstrap.py
+guard_sha256=40758e5b67c33c4482a417cc9ca65b3c1c3bb5cab46ebc3818abd0f93584d17a
+isolation=env-i+scratch+pre-import-Python-guard; OS namespace not used
+network=no real traffic; guard canary only emulates loopback connect, DNS and external-file attempts
+python=/mnt/rangehow/miniconda3/bin/python3.12
+GUARD_EXCEPTION=read-only /dev/urandom (OS entropy only)
+GUARD_CANARIES=PASS; LIB_FILE=/tmp/tofu-1000-tmp/b029ddb2884d/channel-a28-retry.AlhcBvXV/isolated/candidate/lib/__init__.py
+SYNTHETIC_CONFIG=['features.json', 'server_config.json']
+PYTHON=3.12.2 | packaged by conda-forge | (main, Feb 16 2024, 20:50:58) [GCC 12.3.0]
+PYTEST_ARGS=['-q', '-s', '-rs', '--tb=short', '-p', 'no:cacheprovider', '-o', 'addopts=', '--confcutdir=tests/channels', '--basetemp=/tmp/tofu-1000-tmp/b029ddb2884d/channel-a28-retry.AlhcBvXV/isolated/tmp/pytest', '-o', 'log_file=/tmp/tofu-1000-tmp/b029ddb2884d/channel-a28-retry.AlhcBvXV/isolated/tmp/pytest.log', 'tests/channels/test_bot_lifecycle_faults.py', 'tests/channels/test_outbox.py', 'tests/channels/test_bot_channels.py::test_supervisor_starts_ticks_restarts_and_stops_sessions', 'tests/channels/test_bot_channels.py::test_sessions_asked_to_stop_as_the_drain_begins_are_joined_by_the_stop', 'tests/channels/test_bot_channels.py::test_a_session_that_outlives_its_join_stays_registered_until_it_is_joined', 'tests/channels/test_bot_channels.py::test_a_replacement_never_starts_beside_an_unjoined_session', 'tests/channels/test_bot_channels.py::test_a_session_a_tick_registers_after_the_drain_began_is_asked_to_stop_too', 'tests/channels/test_bot_channels.py::test_outbox_items_go_out_through_the_transport_with_the_reply_context']
+.............................................................................
+=============================== warnings summary ===============================
+../../../../../../mnt/rangehow/github-recovery-2026-11/ToFu/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:1464
+  /mnt/rangehow/github-recovery-2026-11/ToFu/.venv/lib/python3.12/site-packages/_pytest/config/__init__.py:1464: PytestConfigWarning: Unknown config option: timeout
+  
+    self._warn_or_fail_if_strict(f"Unknown config option: {key}\n")
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+77 passed, 1 warning in 1.71s
+PYTEST_EXIT=0
+python_exit=0

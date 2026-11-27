@@ -327,7 +327,9 @@ class PlaywrightPool:
         kind, body = payload if is_kind else ('fetch', payload)
         # Refuse before even starting the shared browser. The binding captured
         # at admission belongs to this call, never to the shared resource or a
-        # different owner's concurrent call. Copy the mutable ban set as well.
+        # different owner's concurrent call. Copy the mutable ban set, and let
+        # the check also read the deployment-wide list current now, so a task
+        # accepted under an empty list sees a later Settings update.
         config = None
         if kind in ('fetch', 'auth_fetch', 'auth_search'):
             from tofu_search.config import get_config

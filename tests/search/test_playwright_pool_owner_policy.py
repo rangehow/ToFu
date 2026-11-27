@@ -25,6 +25,18 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _restore_package_config():
+    """Settings sync replaces the process-wide config; keep it test-local."""
+    from tofu_search import config as config_module
+
+    saved = config_module._global_config
+    try:
+        yield
+    finally:
+        config_module._global_config = saved
+
+
 class OwnedLoopbackPool(PlaywrightPool):
     @staticmethod
     def _launch_args():

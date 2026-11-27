@@ -137,6 +137,16 @@ def _execute_admitted_tool_one(task, tc, fn_name, tc_id, fn_args, rn, round_entr
             return tc_id, restart_unstarted_result(fn_name, task), False
         raise
     if limit_reason:
+        # The common budget admitted no handler. Publish that refusal as a
+        # terminal blocked result, never leave the optimistic round as done.
+        # The reason is the user-visible capability boundary; the model can
+        # proceed with independent work.
+        if isinstance(round_entry, dict) and round_entry:
+            round_entry.setdefault('query', fn_name)
+            _finalize_tool_round(task, rn, round_entry,
+                [{'type': 'error', 'content': limit_reason, 'toolName': fn_name}],
+                status='rejected')
+        _audit_direct_executor_outcome(task, round_entry)
         return tc_id, limit_reason, False
 
     from lib.tasks_pkg.executor._file_recovery import check_file_recovery, recovery_receipt

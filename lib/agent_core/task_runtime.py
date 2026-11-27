@@ -1089,9 +1089,9 @@ class TaskRuntime:
                expected_task: Optional[dict] = None) -> bool:
         """Mark a task as terminal (done | error | aborted).
 
-        Always emits a final event with type='done' or type='error' so
-        pollers/WebSocket subscribers see a guaranteed terminal frame.
-        Returns True if the task was found and updated.
+        Publishes the final event to the settled carrier if it is still
+        registered when replay accepts the frame. Returns True if the
+        terminal state committed, even if that carrier is then replaced.
 
         ``degraded`` is the PRODUCT-quality axis and is deliberately
         orthogonal to ``status`` (module docstring). Pass it when the job
@@ -1124,10 +1124,12 @@ class TaskRuntime:
                     or task.get('status') in TASK_REPLAY_TERMINAL_STATUSES
                     or task.get('_executionTerminalizing')):
                 return False
+            owner_user_id = task['_userId']
             task['_executionTerminalizing'] = True
             abort_requested = task['abort_event'].is_set()
         try:
-            return self._finish_claimed(task_id, task, result=result, envelope=envelope,
+            return self._finish_claimed(task_id, task, owner_user_id=owner_user_id,
+                result=result, envelope=envelope,
                 abort_requested=abort_requested, error_context=error_context,
                 degraded=degraded, degraded_reason=degraded_reason,
                 terminal_event_fields=terminal_event_fields,
@@ -1137,7 +1139,7 @@ class TaskRuntime:
                 if self._tasks.get(task_id) is task:
                     task['_executionTerminalizing'] = False
 
-    def _finish_claimed(self, task_id, task, *, result, envelope, abort_requested,
+    def _finish_claimed(self, task_id, task, *, owner_user_id, result, envelope, abort_requested,
                         error_context, degraded, degraded_reason, terminal_event_fields,
                         commit_result=None):
         """Settle and publish under finish's single terminalization guard."""
@@ -1266,7 +1268,9 @@ class TaskRuntime:
             terminal_event['artifact_quality'] = quality
         if result is not None and final_status == 'done':
             terminal_event['result'] = result
-        self.append_event(task_id, terminal_event)
+        # Status is committed, but the registry can now hold a different
+        # carrier. Replay admission must test the claim again at the write.
+        self.append_event(task_id, terminal_event, expected_task=task, user_id=owner_user_id)
         logger.debug('[TaskRuntime:%s] task %s finished: %s%s',
                      self.kind, task_log_tag(task_id), final_status,
                      ' (DEGRADED)' if (quality or {}).get('degraded') else '')

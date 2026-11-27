@@ -2621,19 +2621,31 @@ and links no Worker. `stalledTaskKeys` lists the in-progress
 `unverified` keys. They and every phase are read-time facts: no status, blocker
 or assignment is changed, and no row is deleted or restatused.
 
-The read is bounded: the board head is already in hand, task history is one
-read, and only open linked rows are hydrated through their assignments' point
-records (Attempt and Turn metadata; no transcript, no full history scan). The
-same owning `chat`-scoped principal that gates `workEvidence` gates those
-hydrated fields; without it a linked row keeps its board-derived link and reads
-`phase=unknown`, never a phase or time the caller may not see. A
-closed task keeps its `assignmentId` (and a `conversationId` when the existing
+The board head is already in hand and only open linked rows hydrate assignment,
+Attempt and Turn metadata, never full transcript bodies. Task history still pages
+all recorded task identities; it is not a point-only read. The same owning
+`chat`-scoped principal and exact grant tenant that gate `workEvidence` gate
+those hydrated fields; without them a linked row keeps its board-derived link and
+reads `phase=unknown`, never a phase or time the caller may not see. A closed
+task keeps its `assignmentId` (and a `conversationId` when the existing
 work-evidence subset already carries it) so a completed row stays
-reverse-lookupable without hydrating every finished row. When the committed
-head moves during the read, `progressEvidence` is omitted with `workEvidence`,
-never shown against a newer board. Regression:
-`tests/project_mod/test_coordinator_progress_evidence.py` and
-`tests/project_mod/test_coordinator_board_attribution.py`.
+reverse-lookupable without hydrating every finished row.
+
+Problem: one Worker may explicitly cover many tasks, but reading its identical
+assignment and execution once per task multiplied storage exchanges. Decision:
+within a single board read, reuse only successful evidence for that assignment;
+re-read its owned/tenant-scoped assignment, phase and last-evidence time before
+publishing a reused observation. A changed or unavailable witness makes all those
+open rows unknown. Failed reads are not memoized, so another task can still
+recover within the same response. Nothing is reused across requests, owners,
+projects or binding epochs. Move the existing binding/head fence after both
+projections, so a head that changed during hydration invalidates both sets of
+evidence without an additional fence round trip. Alternatives rejected:
+per-task reads repeat equivalent work; a cross-request cache would need a durable
+invalidation witness for assignments, attempts, turns and workspaces.
+Regression: `tests/project_mod/test_coordinator_progress_evidence.py`,
+`tests/project_mod/test_coordinator_board_attribution.py`, and
+`tests/storage/test_coordinator_board_work_evidence.py`.
 
 ### One progress source (owner decision 2026-11-08)
 

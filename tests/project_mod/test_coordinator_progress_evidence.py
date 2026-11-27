@@ -25,7 +25,7 @@ def _evidence(state, key):
 def _read(r, scopes=frozenset({'chat'})):
     from lib.identity import PrincipalContext
     return r.progress.read(principal=PrincipalContext(
-        kind='user', subject_id='7', owner_user_id=7, tenant_id=None, scopes=scopes))
+        kind='user', subject_id='7', owner_user_id=7, tenant_id='tenant-a', scopes=scopes))
 
 
 def test_running_delegation_projects_live_worker_time(linked, monkeypatch):

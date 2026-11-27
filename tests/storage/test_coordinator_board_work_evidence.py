@@ -12,7 +12,15 @@ from tests.project_mod.test_coordinator_request_budget import bind
 
 __all__ = ('segmented_runtime', 'runtime', 'base_runtime', 'context')
 pytest_plugins = ('tests.support.semantic_authorities',)
-pytestmark = [pytest.mark.api, pytest.mark.parametrize('semantic_authority', ['sqlite'], indirect=True)]
+pytestmark = [pytest.mark.api, pytest.mark.parametrize('semantic_authority', ['sqlite', 'native'], indirect=True)]
+
+
+@pytest.fixture(autouse=True)
+def synthetic_authority_owner(request, monkeypatch):
+    """Match the disposable native server's owner to this synthetic fixture."""
+    if getattr(request.node, 'callspec', None) and request.node.callspec.params.get('semantic_authority') == 'native':
+        from scripts import tofudb_perf_compare
+        monkeypatch.setattr(tofudb_perf_compare, '_OWNER_ID', 7)
 
 
 @pytest.fixture
@@ -23,7 +31,8 @@ def evidence(segmented_runtime, monkeypatch):
     scope = {'owner': 7, 'projectPath': '/project', 'coordinatorId': 'coordinator', 'bindingRevision': 1}
     progress.publish(scope, {'summary': 'Work', 'tasks': [
         {'title': 'First outcome', 'status': 'in_progress'},
-        {'title': 'Second outcome', 'status': 'pending'}]})
+        {'title': 'Second outcome', 'status': 'pending',
+         'blocker': {'kind': 'next_action', 'action': 'Begin the second outcome'}}]})
     keys = progress._head()['value']['taskKeys']
     # Keep command-side fixture ports, but construct the read's real repository
     # and real service; only external Turn/Attempt reads are synthetic.
@@ -96,7 +105,8 @@ def test_omitted_keys_and_retired_binding_are_not_ownership_evidence(evidence):
     r, progress, scope, _ = evidence
     bind(r)
     _delegate(r, 'linked')
-    progress.publish(scope, {'summary': 'Replaced', 'tasks': [{'title': 'Other outcome', 'status': 'pending'}]})
+    progress.publish(scope, {'summary': 'Replaced', 'tasks': [{'title': 'Other outcome', 'status': 'pending',
+        'blocker': {'kind': 'next_action', 'action': 'Begin the other outcome'}}]})
     assert progress.read(principal=r.c.principal)['workEvidence']['rows'] == []
     r.c.binding.value['revision'] = 2
     assert progress.read(principal=r.c.principal)['workEvidence'] == unknown_evidence()
@@ -262,6 +272,10 @@ def test_receipt_hydration_is_one_admission_ordered_storage_batch(evidence, monk
     monkeypatch.setattr(SegmentedDispatch, '_legacy', forbidden)
     monkeypatch.setattr(ProjectDispatchRepository, '_load', forbidden)
     monkeypatch.setattr(ProjectDispatchRepository, 'mutate', forbidden)
+    # This test measures the latest-request workEvidence batch, not the
+    # independently specified progressEvidence point-read projection.
+    monkeypatch.setattr('lib.conversations.coordinator_progress_evidence.read_progress_evidence',
+                        lambda *args, **kwargs: ([], [], []))
     observed = []
     original = ProjectDispatchService._view
     def view(service, row, **kwargs):
@@ -300,13 +314,18 @@ def test_receipt_hydration_is_one_admission_ordered_storage_batch(evidence, monk
 
 
 @pytest.mark.parametrize('legacy_field', ['boardTaskKeys', 'bindingRevision'])
-def test_unlinked_or_epochless_historical_rows_never_project_positive_links(evidence, legacy_field):
+def test_unlinked_or_epochless_historical_rows_never_project_positive_links(evidence, legacy_field, monkeypatch):
     r, progress, _, _ = evidence
     bind(r)
     if legacy_field == 'boardTaskKeys':
         r.args.pop('board_task_keys')
+        # Simulate the earlier no-board producer without mutating the immutable
+        # request after admission. Current default delegation reserves a key.
+        monkeypatch.setattr('lib.conversations.coordinator_progress.delegation_board_task',
+                            lambda *args, **kwargs: None)
     row = _delegate(r, 'historical')
     if legacy_field == 'boardTaskKeys':
+        assert 'boardTaskKeys' not in row['request']
         assert progress.read(principal=r.c.principal)['workEvidence']['rows'] == []
         return
     def historical(value):
@@ -378,3 +397,244 @@ def test_bounded_page_rejects_invalid_indexed_documents(evidence, monkeypatch, c
         return answers
     monkeypatch.setattr(SegmentedDispatch, 'get_many', get_many)
     assert progress.read(principal=r.c.principal)['workEvidence'] == unknown_evidence()
+
+
+def test_linked_progress_evidence_never_hydrates_a_foreign_tenant(evidence):
+    """The board link is descriptive, not permission to read a Worker's receipt."""
+    from dataclasses import replace
+    r, progress, scope, keys = evidence
+    bind(r)
+    row = _delegate(r, 'tenant-fence')
+    progress.dispatch = lambda _: {**row, 'execution': {**row['execution'], 'status': 'running'}}
+    progress.publish(scope, {'changes': [{'title': 'First outcome',
+        'blocker': {'kind': 'active_dispatch', 'assignmentId': row['id']}}]})
+    foreign = replace(r.c.principal, tenant_id='a-different-tenant')
+    state = progress.read(principal=foreign)
+    link = next(item for item in state['progressEvidence'] if item['taskKey'] == keys[0])
+    assert link['assignmentId'] == row['id']
+    assert link['phase'] == 'unknown'
+    assert 'conversationId' not in link and 'lastEvidenceAt' not in link
+    assert state['workEvidence'] == unknown_evidence()
+
+
+def _shared_assignment(evidence, count=3):
+    r, progress, scope, _ = evidence
+    bind(r)
+    progress.publish(scope, {'summary': 'Shared work', 'tasks': [
+        {'title': f'Shared outcome {index}', 'status': 'in_progress'} for index in range(count)]})
+    keys = progress.read_for_coordinator(scope)['taskKeys']
+    r.args['board_task_keys'] = keys
+    return r, progress, keys, _delegate(r, 'shared-evidence')
+
+
+def test_shared_assignment_evidence_is_per_read_and_rechecks_its_generation(evidence, monkeypatch):
+    from copy import deepcopy
+    r, progress, keys, assignment = _shared_assignment(evidence)
+    original = ProjectDispatchRepository.read_point
+    calls = []
+
+    def counted(repository, identity):
+        calls.append(identity)
+        return original(repository, identity)
+
+    monkeypatch.setattr(ProjectDispatchRepository, 'read_point', counted)
+    state = progress.read(principal=r.c.principal)
+    items = [item for item in state['progressEvidence'] if item['taskKey'] in keys]
+    assert len(items) == len(keys)
+    assert all(item['assignmentId'] == assignment['id'] and item['phase'] == 'active' for item in items)
+    assert calls == [assignment['id'], assignment['id']]  # initial and final fence, not one per task
+    r.attempts[assignment['execution']['attemptId']]['status'] = 'completed'
+    calls.clear()
+    again = progress.read(principal=r.c.principal)
+    assert all(item['phase'] == 'awaiting_review' for item in again['progressEvidence'])
+    assert calls == [assignment['id'], assignment['id']]
+
+    calls.clear()
+    def changed(repository, identity):
+        row = counted(repository, identity)
+        if len(calls) == 2:
+            row = deepcopy(row)
+            row['grant']['revision'] += 1
+        return row
+    monkeypatch.setattr(ProjectDispatchRepository, 'read_point', changed)
+    raced = progress.read(principal=r.c.principal)
+    assert all(item['phase'] == 'unknown' and 'lastEvidenceAt' not in item
+               and 'conversationId' not in item for item in raced['progressEvidence'])
+
+
+def test_shared_evidence_failure_is_not_reused_for_other_tasks(evidence, monkeypatch):
+    from lib.storage.errors import StorageError
+    r, progress, _, assignment = _shared_assignment(evidence)
+    original = ProjectDispatchRepository.read_point
+    calls = []
+    def temporarily_unavailable(repository, identity):
+        calls.append(identity)
+        if len(calls) == 1:
+            raise StorageError('database_unavailable', 'synthetic read failure')
+        return original(repository, identity)
+    monkeypatch.setattr(ProjectDispatchRepository, 'read_point', temporarily_unavailable)
+    state = progress.read(principal=r.c.principal)
+    assert [row['phase'] for row in state['progressEvidence']] == ['unknown', 'active', 'active']
+    assert calls == [assignment['id']] * 3  # failure, retry, generation fence
+
+
+@pytest.mark.parametrize('changed', ['head', 'binding'])
+def test_board_or_binding_change_during_progress_hydration_discards_all_receipts(evidence, monkeypatch, changed):
+    from lib.conversations import coordinator_progress_evidence
+    r, progress, keys, assignment = _shared_assignment(evidence)
+    original = coordinator_progress_evidence.read_progress_evidence
+    def racing(*args, **kwargs):
+        rows = original(*args, **kwargs)
+        if changed == 'head':
+            progress.publish({'owner': 7, 'projectPath': '/project', 'coordinatorId': 'coordinator',
+                              'bindingRevision': 1},
+                             {'changes': [{'title': 'Shared outcome 0', 'progress': 'Changed'}]})
+        else:
+            r.c.binding.value['revision'] = 2
+        return rows
+    monkeypatch.setattr(coordinator_progress_evidence, 'read_progress_evidence', racing)
+    state = progress.read(principal=r.c.principal)
+    assert state['workEvidence'] == unknown_evidence()
+    assert 'progressEvidence' not in state and 'idleTaskKeys' not in state
+
+
+def test_board_http_respects_owner_tenant_and_chat_scope(flask_app, evidence, monkeypatch):
+    from dataclasses import replace
+    from tests.conftest import _SyncClient
+    from lib.conversations import coordinator_progress
+    from routes.api_v1 import project_brain
+    r, progress, scope, keys = evidence
+    bind(r)
+    row = _delegate(r, 'http-tenant-fence')
+    progress.dispatch = lambda _: {**row, 'execution': {**row['execution'], 'status': 'running'}}
+    progress.publish(scope, {'changes': [{'title': 'First outcome',
+        'blocker': {'kind': 'active_dispatch', 'assignmentId': row['id']}}]})
+    actual = coordinator_progress.CoordinatorTaskProgress
+    monkeypatch.setattr(coordinator_progress, 'CoordinatorTaskProgress',
+        lambda owner, project, **kw: actual(owner, project, **kw) if kw else
+        progress if owner == 7 else actual(owner, project, client=r.c.repo.client, bindings=r.c.binding))
+    identity = {'principal': r.c.principal, 'owner': 7}
+    monkeypatch.setattr(project_brain, '_owner', lambda: identity['owner'])
+    monkeypatch.setattr(project_brain, 'request_principal', lambda: identity['principal'])
+    http = _SyncClient(flask_app.test_client())
+
+    def read():
+        response = http.get('/api/v4/project/coordination/progress', query_string={'path': '/project'})
+        assert response.status_code == 200
+        return response.get_json()
+
+    state = read()
+    own = next(item for item in state['progressEvidence'] if item['taskKey'] == keys[0])
+    assert own['phase'] == 'active' and own['conversationId'] == row['request']['recipientId']
+    identity['principal'] = replace(r.c.principal, tenant_id='other')
+    state = read()
+    foreign = next(item for item in state['progressEvidence'] if item['taskKey'] == keys[0])
+    assert foreign['phase'] == 'unknown' and 'conversationId' not in foreign and 'lastEvidenceAt' not in foreign
+    identity['principal'] = replace(r.c.principal, scopes=frozenset({'conversations'}))
+    assert next(item for item in read()['progressEvidence'] if item['taskKey'] == keys[0])['phase'] == 'unknown'
+    identity['owner'] = 8
+    identity['principal'] = replace(r.c.principal, owner_user_id=8)
+    assert read()['board'] is None
+
+
+@pytest.mark.parametrize('stored,principal,allowed', [
+    (None, None, True), ('tenant-a', 'tenant-a', True),
+    ('tenant-a', None, False), ('tenant-a', 'tenant-b', False), (None, 'tenant-a', False),
+])
+def test_assignment_evidence_requires_same_tenant_including_personal_scope(stored, principal, allowed, semantic_authority):
+    from types import SimpleNamespace
+    from lib.conversations.coordinator_progress_evidence import _linked_row
+    row = {'request': {'projectPath': '/synthetic', 'coordinatorId': 'synthetic-lead'},
+           'grant': {'owner': 7, 'tenant': stored, 'bindingRevision': 3}}
+    repository = SimpleNamespace(read_point=lambda _: row)
+    scope = {'coordinatorId': 'synthetic-lead', 'bindingRevision': 3}
+    assert (_linked_row(repository, 7, '/synthetic', scope, 'synthetic-assignment', principal) is not None) is allowed
+
+
+@pytest.mark.parametrize('next_status,phase', [('completed', 'awaiting_review'), ('cancelled', 'ended')])
+def test_shared_evidence_rechecks_execution_transition_then_reads_new_state(evidence, monkeypatch, next_status, phase):
+    from lib.conversations import coordinator_progress_evidence
+    r, progress, _, assignment = _shared_assignment(evidence)
+    original = coordinator_progress_evidence._last_evidence
+    switched = False
+    def switch_after_read(repository, row):
+        nonlocal switched
+        value = original(repository, row)
+        if not switched:
+            switched = True
+            r.attempts[assignment['execution']['attemptId']]['status'] = next_status
+        return value
+    monkeypatch.setattr(coordinator_progress_evidence, '_last_evidence', switch_after_read)
+    raced = progress.read(principal=r.c.principal)
+    assert all(row['phase'] == 'unknown' and 'lastEvidenceAt' not in row
+               for row in raced['progressEvidence'])
+    later = progress.read(principal=r.c.principal)
+    assert all(row['phase'] == phase for row in later['progressEvidence'])
+    r.attempts[assignment['execution']['attemptId']]['status'] = 'running'
+    assert all(row['phase'] == 'active' for row in progress.read(principal=r.c.principal)['progressEvidence'])
+
+
+def test_missing_tenant_is_not_an_implicit_personal_grant(semantic_authority):
+    from types import SimpleNamespace
+    from lib.conversations.coordinator_progress_evidence import _linked_row
+    row = {'request': {'projectPath': '/synthetic', 'coordinatorId': 'synthetic-lead'},
+           'grant': {'owner': 7, 'bindingRevision': 3}}
+    repository = SimpleNamespace(read_point=lambda _: row)
+    assert _linked_row(repository, 7, '/synthetic',
+                       {'coordinatorId': 'synthetic-lead', 'bindingRevision': 3}, 'missing-tenant', None) is None
+
+
+def test_blocked_board_read_does_not_block_another_read_or_return_stale_evidence(evidence, monkeypatch):
+    """A suspended synthetic storage exchange is isolated; a concurrent head write wins."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, get_ident
+    r, progress, scope, keys = evidence
+    bind(r)
+    _delegate(r, 'held-read')
+    client = r.c.repo.client()
+    original = client.query
+    entered, release = Event(), Event()
+    blocked_thread = []
+
+    def held(operation, payload, **kwargs):
+        if blocked_thread and get_ident() == blocked_thread[0] and operation == 'project.dispatch.get':
+            entered.set()
+            assert release.wait(30), 'synthetic exchange was not released'
+        return original(operation, payload, **kwargs)
+
+    def read_suspended():
+        blocked_thread.append(get_ident())
+        return progress.read(principal=r.c.principal)
+
+    monkeypatch.setattr(client, 'query', held)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(read_suspended)
+        try:
+            assert entered.wait(30), 'synthetic storage exchange was not reached'
+            assert not pending.done()
+            current = progress.read(principal=r.c.principal)
+            assert current['workEvidence']['rows'][0]['phase'] == 'active'
+            progress.publish(scope, {'changes': [{'title': 'First outcome', 'progress': 'Newer synthetic evidence'}]})
+        finally:
+            release.set()
+        old = pending.result(timeout=30)
+    assert old['workEvidence'] == unknown_evidence()
+    assert 'progressEvidence' not in old and 'idleTaskKeys' not in old
+    assert progress.read(principal=r.c.principal)['board']['tasks'][0]['progress'] == 'Newer synthetic evidence'
+
+
+def test_assignment_cannot_be_resolved_through_another_project_or_owner(evidence):
+    from lib.conversations.coordinator_progress_evidence import _linked_row
+    r, _, scope, _ = evidence
+    bind(r)
+    assignment = _delegate(r, 'other-project-fence')
+    original = r.c.repo
+    other_project = ProjectDispatchRepository(7, '/other-synthetic-project', client=original.client,
+        conversations=original.conversations, binding_repository=r.c.binding)
+    other_owner = ProjectDispatchRepository(8, '/project', client=original.client,
+        conversations=original.conversations, binding_repository=r.c.binding)
+    assert _linked_row(original, 7, '/project', scope, assignment['id'], r.c.principal.tenant_id) is not None
+    assert _linked_row(other_project, 7, '/other-synthetic-project', scope,
+                       assignment['id'], r.c.principal.tenant_id) is None
+    assert _linked_row(other_owner, 8, '/project', scope,
+                       assignment['id'], r.c.principal.tenant_id) is None

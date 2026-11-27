@@ -102,8 +102,8 @@ def _last_evidence(repository, row):
     return max(stamps) if stamps else None
 
 
-def _linked_row(repository, owner, project, scope, assignment_id):
-    """One owned assignment of this board's binding, or None."""
+def _linked_row(repository, owner, project, scope, assignment_id, tenant_id):
+    """One assignment of this owner, tenant, project and binding, or None."""
     try:
         row = repository.read_point(assignment_id)
     except Exception:
@@ -112,13 +112,14 @@ def _linked_row(repository, owner, project, scope, assignment_id):
     if (request.get('projectPath') != project
             or request.get('coordinatorId') != scope['coordinatorId']
             or grant.get('owner') != owner
+            or 'tenant' not in grant or grant['tenant'] != tenant_id
             or grant.get('bindingRevision') != scope['bindingRevision']):
         return None
     return row
 
 
 def read_progress_evidence(owner, project, scope, head, *, client, bindings, work_evidence=None,
-                           hydrate=True):
+                           hydrate=True, tenant_id=None):
     """``(rows, stalled_keys, unverified_keys)`` for one committed board head.
 
     ``work_evidence`` is the board read's existing latest/older request
@@ -149,9 +150,10 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
             for task_key in row.get('taskKeys') or ():
                 work.setdefault(task_key, row)
 
-    repository = ProjectDispatchRepository(owner, project, client=client, binding_repository=bindings)
-    service = ProjectDispatchService(repository)
-    rows, stalled, unverified = [], [], []
+    # Find actual shared links first, so distinct assignments retain no copied
+    # documents or reusable evidence. This is an exact identity test, not a
+    # size-dependent threshold, and preserves board order.
+    links, uses = [], {}
     for task, task_key in zip(tasks, keys):
         record = history.get(task_key) or {}
         blocker = task.get('blocker') if isinstance(task.get('blocker'), dict) else {}
@@ -161,6 +163,17 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
         source = ('active_dispatch' if assignment_id == blocker_id else
                   'board_key' if assignment_id == (work_row or {}).get('assignmentId') else
                   'history' if assignment_id else None)
+        links.append((task, task_key, assignment_id, source, work_row))
+        if hydrate and assignment_id and task['status'] in _OPEN:
+            uses[assignment_id] = uses.get(assignment_id, 0) + 1
+
+    repository = ProjectDispatchRepository(owner, project, client=client, binding_repository=bindings)
+    service = ProjectDispatchService(repository)
+    rows, stalled, unverified = [], [], []
+    # Share successful evidence only for links actually repeated in this read;
+    # failures retry per row. Recheck reused evidence before publishing it.
+    observed, reused = {}, set()
+    for task, task_key, assignment_id, source, work_row in links:
         evidence = {'taskKey': task_key, 'status': task['status'], 'phase': _phase_for_unlinked(task)}
         if assignment_id:
             evidence['assignmentId'] = assignment_id
@@ -169,12 +182,21 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
             conversation_id = (work_row or {}).get('conversationId')
             if conversation_id:
                 evidence['conversationId'] = conversation_id
-            row = (_linked_row(repository, owner, project, scope, assignment_id)
-                   if hydrate and task['status'] in _OPEN else None)
+            row, phase, last = None, None, None
+            if hydrate and task['status'] in _OPEN:
+                if assignment_id in observed:
+                    row, phase, last = observed[assignment_id]
+                    reused.add(assignment_id)
+                else:
+                    row = _linked_row(repository, owner, project, scope, assignment_id, tenant_id)
+                    if row is not None:
+                        phase = _assignment_phase(service, row)
+                        last = _last_evidence(repository, row)
+                        if uses.get(assignment_id, 0) > 1 and phase != 'unknown' and last is not None:
+                            observed[assignment_id] = (row, phase, last)
             if row is not None:
                 evidence['conversationId'] = row['request']['recipientId']
-                evidence['phase'] = _assignment_phase(service, row)
-                last = _last_evidence(repository, row)
+                evidence['phase'] = phase
                 if last is not None:
                     evidence['lastEvidenceAt'] = last
             elif task['status'] in _OPEN:
@@ -188,4 +210,14 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
             elif evidence['phase'] == 'unverified':
                 unverified.append(task_key)
         rows.append(evidence)
+    for assignment_id in reused:
+        row, phase, last = observed[assignment_id]
+        current = _linked_row(repository, owner, project, scope, assignment_id, tenant_id)
+        if (current != row or _assignment_phase(service, current) != phase
+                or _last_evidence(repository, current) != last):
+            for evidence in rows:
+                if evidence.get('assignmentId') == assignment_id and evidence['status'] in _OPEN:
+                    evidence['phase'] = 'unknown'
+                    evidence.pop('conversationId', None)
+                    evidence.pop('lastEvidenceAt', None)
     return rows, stalled, unverified

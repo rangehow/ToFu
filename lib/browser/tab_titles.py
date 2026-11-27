@@ -57,12 +57,14 @@ def ingest_tab_list(owner_user_id, client_id, tabs) -> None:
         url = str(t.get('url') or '').strip()
         if title or url:
             rows[tab_id] = (title, url, now)
-    if not rows:
-        return
     with _lock:
         route = (owner, client)
-        table = _tabs.setdefault(route, {})
-        table.update(rows)
+        # list_tabs is a complete snapshot, not a delta. Evict disappeared
+        # tabs even for an empty snapshot so old labels cannot be revived.
+        if not rows:
+            _tabs.pop(route, None)
+            return
+        table = _tabs[route] = rows
         if len(table) > _PER_ROUTE_CAP:
             stale_first = sorted(table.items(), key=lambda kv: kv[1][2])
             for old_id, _ in stale_first[:len(table) - _PER_ROUTE_CAP]:

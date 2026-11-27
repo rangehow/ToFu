@@ -17,13 +17,14 @@ def _handle_execute_js(fn_args, runtime):
         return 'Error: code is required.'
     # v2: tab_id optional — defaults to the working tab ()
     from lib.browser._resolve import resolve_work_tab
-    listed_for_resolution = False
+    resolution_list = None
 
     def resolution_send(command, params=None, timeout=30):
-        nonlocal listed_for_resolution
+        nonlocal resolution_list
+        result, error = runtime.send(command, params, timeout=timeout)
         if command == 'list_tabs':
-            listed_for_resolution = True
-        return runtime.send(command, params, timeout=timeout)
+            resolution_list = (result, error)
+        return result, error
 
     tab_id = resolve_work_tab(
         fn_args, route_key=runtime.route_key, send=resolution_send)
@@ -31,15 +32,22 @@ def _handle_execute_js(fn_args, runtime):
         return ('Error: no tab to run JS in. Pass tab_id, or call '
                 'browser_navigate first (it opens an automation tab), or pass '
                 'the id of a tab the user already has open.')
-    # A cached title can predate navigation or an external title change. Refresh
-    # before JS, reusing the resolver's list when present; never rerun JS to
-    # obtain display data. Lookup failure is advisory and leaves cached evidence.
+    # Only use a fresh complete snapshot; failure remains advisory for JS but
+    # cannot authorize a stale cached display title.
     if runtime.display_metadata is not None:
         try:
+            fresh = (resolution_list if resolution_list is not None
+                     else runtime.send('list_tabs', {}, timeout=5))
+            result, error = fresh
             from lib.browser.tab_titles import tab_title
-            if not listed_for_resolution:
-                runtime.send('list_tabs', {}, timeout=5)
-            title = tab_title(runtime.owner_user_id, tab_id, client_ids=[runtime.client_id])
+            # A current complete snapshot owns this sighting. If the resolver
+            # already listed, runtime.send did not refresh its cache.
+            if not error and isinstance(result, list):
+                from lib.browser.tab_titles import ingest_tab_list
+                ingest_tab_list(runtime.owner_user_id, runtime.client_id, result)
+            title = (tab_title(
+                runtime.owner_user_id, tab_id, client_ids=[runtime.client_id])
+                if not error and isinstance(result, list) else '')
             if title:
                 # Project the full owner-scoped title before the renderer's
                 # UTF-16 clipping can split a known credential.

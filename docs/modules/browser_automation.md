@@ -616,9 +616,17 @@ result before browser execution. Nested scopes restore their prior context. The
 known-credential authority's own durable-source fallback can return a partial or
 cached set, so it does not guarantee discovery of every known credential.
 
-Action receipts compare the original URLs and preserve the selected tab ID,
-but check the current read policy on the original destination before displaying
-its title/URL. Cached titles likewise require a current owner/device match and a
+Tab enumeration validates every row, then withholds a pending tab with no URL or
+a row whose original URL is unparseable, denied, or operator-banned while still
+listing other safe rows. A structurally malformed row fails the whole list with
+a typed error rather than looking empty; an unreadable policy fails closed. The
+header distinguishes `shown` from `withheld`, and only safe automation rows seed
+the working tab.
+
+Navigation results and action receipts compare/send the original URLs and
+preserve the selected tab ID, but check the current read policy on the original
+destination before displaying its title/URL; a cross-domain redirect is shown
+as withheld rather than as a redacted navigable-looking URL. Cached titles likewise require a current owner/device match and a
 parseable original URL allowed by live policy; an unprovable title is withheld,
 not an authorization for a new read. Ordinary titles and query bytes remain
 intact when safe. This is a **display value, not a navigable credential**:

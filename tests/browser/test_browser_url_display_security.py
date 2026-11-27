@@ -31,7 +31,6 @@ def browser_world(tmp_path, monkeypatch):
     import lib.browser.dispatch as dispatch
     import lib.browser.protocol as protocol
     import lib.browser.queue as queue
-    import lib.browser.tab_titles as titles
     import lib.browser.tool_runtime as runtime_module
     import lib.tasks_pkg.executor._finalize as finalize
     import lib.tools.result_value as result_value
@@ -51,7 +50,8 @@ def browser_world(tmp_path, monkeypatch):
         raise RuntimeError('synthetic canonical retention unavailable')
     monkeypatch.setattr(result_value, 'persist_result', no_storage)
     monkeypatch.setattr(resolve, '_work_tabs', OrderedDict())
-    monkeypatch.setattr(titles, 'ingest_tab_list', lambda *args: None)
+    from lib.browser import tab_titles
+    tab_titles._reset_for_tests()
 
     # The known set is synthetic and deliberately does not include CODE/STATE.
     redactor = KnownCredentialRedactor.build([('test', KNOWN)])
@@ -194,7 +194,8 @@ def test_original_url_is_checked_for_the_correct_owner_and_denied_rows_are_not_s
                              'automation': True})
     row, events, messages, canonical = _run(world)
     result = _surfaces(row, events, messages, canonical)
-    assert (OWNER, URL) in seen and (OWNER, denied) in seen
+    assert any(str(owner) == OWNER and url == URL for owner, url in seen)
+    assert any(str(owner) == OWNER and url == denied for owner, url in seen)
     assert all('DENIED TITLE' not in text and 'SYNTHETIC_DENIED' not in text
                for text in result.values())
     assert current_work_tab((OWNER, DEVICE)) == 7

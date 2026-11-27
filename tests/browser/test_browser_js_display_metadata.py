@@ -18,7 +18,9 @@ def _synthetic_presentation_authorities(monkeypatch):
     synthetic = KnownCredentialRedactor.build([])
     monkeypatch.setattr('lib.tool_results.credential_redaction.known_credential_redactor',
                         lambda **kwargs: synthetic)
-    monkeypatch.setattr('lib.browser.access.is_read_allowed', lambda *args: True)
+    # Synthetic owner policy only; the production presentation boundary
+    # still requires a parseable, owner-allowed original URL.
+    monkeypatch.setattr('lib.browser.access.is_read_allowed', lambda _owner, raw: bool(raw))
     monkeypatch.setattr('lib.search.url_access.blocked_url_message', lambda *args, **kwargs: None)
 
 
@@ -187,8 +189,10 @@ def test_owner_miss_and_failed_title_lookup_never_skip_or_duplicate_js():
 def test_astral_title_respects_browser_units_without_splitting_character():
     ingest_tab_list('42', 'chosen', [{'id': 71, 'title': 'x' + '😀' * 200, 'url': 'https://a.test/page'}])
     metadata = {}
-    runtime = BrowserToolRuntime('42', 'chosen', sender=lambda *a, **k: (1, None),
-                                 display_metadata=metadata)
+    snapshot = [{'id': 71, 'title': 'x' + '😀' * 200, 'url': 'https://a.test/page'}]
+    runtime = BrowserToolRuntime(
+        '42', 'chosen', display_metadata=metadata,
+        sender=lambda command, *a, **k: ((snapshot, None) if command == 'list_tabs' else (1, None)))
     assert _handle_execute_js({'tabId': 71, 'code': '1'}, runtime) == '1'
     assert metadata['tabTitle'] == 'x' + '😀' * 119
     assert len(metadata['tabTitle'].encode('utf-16-le')) <= 480
@@ -281,3 +285,44 @@ def test_result_display_metadata_contract_keeps_legacy_results_compatible():
         decode('TurnToolRound', {'results': [{'tabTitle': 'T' * 241}]})
     with pytest.raises(ContractViolation):
         decode('TurnToolRound', {'results': [{'tabTitle': 71}]})
+
+
+def test_display_uses_real_task_config_not_a_different_devices_cached_title():
+    from lib.tasks_pkg.tool_display import _build_tool_round_entry
+    ingest_tab_list('42', 'other', [{'id': 71, 'title': 'Other device page', 'url': 'https://a.test/other'}])
+    task = {'_userId': 42, 'config': {'browserClientId': 'chosen'}}
+    clients = [{'client_id': 'chosen'}, {'client_id': 'other'}]
+    with patch('lib.browser.queue.get_connected_clients', return_value=clients):
+        _, row, _ = _build_tool_round_entry('browser_execute_js', {'tab_id': 71}, 'call', '{}',
+                                          0, False, task=task)
+    assert row['query'] == 'Execute JS in tab'
+    assert 'Other device page' not in row['query']
+
+
+@pytest.mark.parametrize('refresh', ['empty', 'missing', 'error'])
+def test_failed_or_complete_refresh_cannot_reuse_disappeared_tab_title(refresh):
+    ingest_tab_list('42', 'chosen', [{'id': 71, 'title': 'STALE TITLE', 'url': 'https://a.test/old'}])
+    metadata = {}
+    def send(command, params, **authority):
+        if command == 'list_tabs':
+            if refresh == 'error':
+                return None, 'offline'
+            if refresh == 'missing':
+                return [{'id': 72, 'title': 'Another tab', 'url': 'https://a.test/new'}], None
+            return [], None
+        return 'ok', None
+    runtime = BrowserToolRuntime('42', 'chosen', sender=send, display_metadata=metadata)
+    assert _handle_execute_js({'tabId': 71, 'code': '1'}, runtime) == 'ok'
+    assert 'tabTitle' not in metadata
+
+
+def test_allowed_cached_title_still_renders_after_policy_validation():
+    """Positive control: the refusal above is not a blanket title removal."""
+    ingest_tab_list('42', 'chosen', [{'id': 71, 'title': 'Allowed page', 'url': 'https://a.test/page'}])
+    metadata = {}
+    snapshot = [{'id': 71, 'title': 'Allowed page', 'url': 'https://a.test/page'}]
+    runtime = BrowserToolRuntime(
+        '42', 'chosen', display_metadata=metadata,
+        sender=lambda command, *a, **k: ((snapshot, None) if command == 'list_tabs' else (1, None)))
+    assert _handle_execute_js({'tabId': 71, 'code': '1'}, runtime) == '1'
+    assert metadata['tabTitle'] == 'Allowed page'

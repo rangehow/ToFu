@@ -19,6 +19,9 @@ def _summarize_page(fn_args, runtime):
         'summarize_page', {'tabId': int(tab_id)}, timeout=15)
     if error:
         return f'Error summarizing page: {error}'
+    from ._tabs import _result_url_allowed
+    if not _result_url_allowed(result, runtime):
+        return 'Error: browser summary result was denied by domain policy'
     if isinstance(result, dict):
         from lib.browser.presentation import BrowserPresentation
         presentation = BrowserPresentation(runtime.owner_user_id)
@@ -32,14 +35,17 @@ def _summarize_page(fn_args, runtime):
         if buttons:
             lines.append(f"\n   Buttons ({len(buttons)}):")
             for b in buttons[:10]:
-                lines.append(f"      - {b.get('text', '(no text)')} -> {b.get('selector', '')}")
+                shown_text = presentation.text(str(b.get('text', '(no text)')))
+                shown_selector = presentation.text(str(b.get('selector', '')))[:512]
+                lines.append(f"      - {shown_text} -> {shown_selector}")
 
         links = result.get('mainLinks', [])
         if links:
             lines.append(f"\n   Links ({len(links)}):")
             for lnk in links[:10]:
                 href = presentation.url(lnk.get('href', ''))
-                lines.append(f"      - {lnk.get('text', '(no text)')} -> {href[:80]}")
+                shown_text = presentation.text(str(lnk.get('text', '(no text)')))
+                lines.append(f"      - {shown_text} -> {href[:80]}")
 
         forms = result.get('forms', [])
         if forms:
@@ -328,6 +334,8 @@ def _read_app_state(fn_args, runtime):
     if error:
         return f'Error getting app state: {error}'
     if isinstance(result, dict):
+        from lib.browser.presentation import BrowserPresentation
+        presentation = BrowserPresentation(runtime.owner_user_id)
         lines = [f"App State (Framework: {result.get('framework', 'Unknown')})"]
 
         if result.get('vueInstance'):
@@ -356,13 +364,14 @@ def _read_app_state(fn_args, runtime):
         if global_vars:
             lines.append(f"\n   Global variables found: {', '.join(global_vars.keys())}")
             for k, v in list(global_vars.items())[:5]:
-                v_display = json.dumps(v, ensure_ascii=False)[:200] if isinstance(v, (dict, list)) else str(v)[:200]
+                full_value = json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else str(v)
+                v_display = presentation.content(full_value)[:200]
                 lines.append(f"      {k} = {v_display}")
 
         if result.get('vueError'):
-            lines.append(f"\n   Vue extraction error: {result['vueError']}")
+            lines.append(f"\n   Vue extraction error: {presentation.text(str(result['vueError']))}")
         if result.get('chartError'):
-            lines.append(f"\n   Chart extraction error: {result['chartError']}")
+            lines.append(f"\n   Chart extraction error: {presentation.text(str(result['chartError']))}")
 
         return '\n'.join(lines)
     return json.dumps(result, ensure_ascii=False, indent=2)

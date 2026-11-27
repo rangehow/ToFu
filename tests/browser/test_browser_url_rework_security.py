@@ -164,7 +164,6 @@ def test_cached_title_label_rechecks_current_owner_domain_policy(
 @pytest.mark.parametrize('bad_row', [
     'MALFORMED_SYNTHETIC',
     {'title': f'bad {URL}', 'url': URL},
-    {'id': 7, 'title': f'bad {URL}', 'url': ''},
     {'id': 7, 'title': {'url': URL}, 'url': 'https://a.test/'},
     {'id': 7, 'title': 'safe', 'url': {'url': URL}},
 ])
@@ -294,12 +293,14 @@ def test_sparse_summary_relative_links_and_form_actions_are_not_raw(browser_worl
     world['script']['execute_js'] = ({'__error': True}, None)
     world['script']['summarize_page'] = ({
         'url': 'https://a.test/view', 'title': 'Ordinary title',
+        'mainButtons': [{'text': 'B' * 45 + KNOWN, 'selector': '#b'}],
         'mainLinks': [{'text': 'Next', 'href': '/next?code=LINK_SYNTHETIC'}],
         'forms': [{'method': 'GET', 'action': '/submit?state=FORM_SYNTHETIC'}]}, None)
     row, events, messages, canonical = _run(world, 'browser_read_page',
                                            {'tab_id': 7, 'mode': 'auto'})
     for text in _surfaces(row, events, messages, canonical).values():
         assert 'LINK_SYNTHETIC' not in text and 'FORM_SYNTHETIC' not in text
+        assert KNOWN[:5] not in text
 
 
 def test_execute_js_tab_title_is_projected_before_utf16_clipping(browser_world, monkeypatch):
@@ -853,3 +854,115 @@ def test_filter_budget_exhaustion_preserves_accepted_content_without_model_call(
                                            {'tab_id': 7, 'mode': 'text'})
     assert not calls and 'A' * 100 in canonical.text()
     assert 'LLM-filtered' not in canonical.text()
+
+
+@pytest.mark.parametrize('envelope', ['legacy', 'v2'])
+@pytest.mark.parametrize('navigation', ['existing', 'new', 'redirect'])
+def test_navigation_projects_complete_known_value_before_url_shape_redaction(
+        browser_world, monkeypatch, navigation, envelope):
+    from lib.tool_results.credential_redaction import KnownCredentialRedactor
+    world, _ = browser_world
+    secret = 'ALPHA_SYNTHETIC&amp;segment=BETA_SYNTHETIC'
+    monkeypatch.setattr('lib.tool_results.credential_redaction.known_credential_redactor',
+                        lambda **kwargs: KnownCredentialRedactor.build([('synthetic', secret)]))
+    raw = f'https://a.test/callback?code={secret}&page=2'
+    args = {'url': raw, 'new_tab': navigation == 'new'}
+    if navigation != 'new':
+        args['tab_id'] = 7
+    if navigation == 'redirect':
+        world['script']['navigate'] = ({'id': 31, 'url': raw,
+                                         'redirectedToNewTab': True}, None)
+    row, events, messages, canonical = _run(world, 'browser_navigate', args, envelope=envelope)
+    command = next(params for name, params, _ in world['calls']
+                   if name in ('create_tab', 'navigate'))
+    assert command['url'] == raw
+    for output in _surfaces(row, events, messages, canonical).values():
+        assert 'ALPHA_SYNTHETIC' not in output and 'BETA_SYNTHETIC' not in output
+
+
+@pytest.mark.parametrize('envelope', ['legacy', 'v2'])
+@pytest.mark.parametrize('kind', ['click', 'select', 'app_state'])
+def test_full_known_values_are_projected_before_handler_display_clipping(
+        browser_world, monkeypatch, kind, envelope):
+    from lib.tool_results.credential_redaction import KnownCredentialRedactor
+    world, _ = browser_world
+    secret = 'KNOWN_CLIPPING_SYNTHETIC_ABCDEF'
+    monkeypatch.setattr('lib.tool_results.credential_redaction.known_credential_redactor',
+                        lambda **kwargs: KnownCredentialRedactor.build([('synthetic', secret)]))
+    if kind == 'click':
+        world['script']['click_element'] = ({'clicked': True, 'text': 'x' * 50 + secret}, None)
+        name, args = 'browser_click', {'tab_id': 7, 'selector': '#ok'}
+    elif kind == 'select':
+        world['script']['select_option'] = ({'selected': False, 'options': ['x' * 30 + secret]}, None)
+        name, args = 'browser_select_option', {'tab_id': 7, 'selector': '#select', 'option': 'x'}
+    else:
+        world['script']['get_app_state'] = ({'globalVars': {'item': 'x' * 190 + secret}}, None)
+        name, args = 'browser_read_page', {'tab_id': 7, 'mode': 'app_state'}
+    row, events, messages, canonical = _run(world, name, args, envelope=envelope)
+    for output in _surfaces(row, events, messages, canonical).values():
+        assert 'KNOWN_CLIP' not in output
+
+
+@pytest.mark.parametrize('envelope', ['legacy', 'v2'])
+def test_read_elements_rechecks_returned_original_url_before_publication(browser_world, envelope):
+    world, _ = browser_world
+    world['tabs'][0]['url'] = 'https://a.test/allowed'
+    world['script']['get_interactive_elements'] = ({
+        'url': 'https://denied.example/?code=DENIED_ELEMENT_SYNTHETIC',
+        'title': 'DENIED ELEMENT TITLE',
+        'elements': [{'tag': 'button', 'text': 'DENIED ELEMENT BODY', 'selector': '#x'}],
+    }, None)
+    row, events, messages, canonical = _run(
+        world, 'browser_read_page', {'tab_id': 7, 'mode': 'elements'}, envelope=envelope)
+    for output in _surfaces(row, events, messages, canonical).values():
+        assert 'DENIED ELEMENT TITLE' not in output
+        assert 'DENIED ELEMENT BODY' not in output
+        assert 'DENIED_ELEMENT_SYNTHETIC' not in output
+        assert 'denied' in output.lower()
+
+
+def test_pending_tab_with_no_url_is_withheld_without_hiding_other_tabs(browser_world):
+    world, _ = browser_world
+    world['raw_tabs'] = [
+        {'id': 6, 'title': 'PENDING TITLE SYNTHETIC', 'url': ''},
+        {'id': 7, 'title': 'Ordinary tab', 'url': 'https://a.test/page?q=hello'},
+    ]
+    row, events, messages, canonical = _run(world)
+    text = canonical.text()
+    assert 'Open tabs (1 shown, 1 withheld)' in text
+    assert 'Ordinary tab' in text and 'https://a.test/page?q=hello' in text
+    assert 'PENDING TITLE SYNTHETIC' not in text
+
+
+def test_tab_list_uses_the_same_operator_ban_as_cached_title_display(browser_world, monkeypatch):
+    from lib.search import url_access
+    world, _ = browser_world
+    # Restore the real refusal producer so this test proves the shared
+    # pre-hook operator-ban path, not a policy stub.
+    monkeypatch.setattr(url_access, 'blocked_url_message', world['blocked_url_message'])
+    monkeypatch.setattr(url_access, '_entries', lambda: ['denied.example'])
+    world['raw_tabs'] = [
+        {'id': 6, 'title': 'BANNED TAB TITLE', 'url': 'https://denied.example/private'},
+        {'id': 7, 'title': 'Allowed tab', 'url': 'https://a.test/page'},
+    ]
+    row, events, messages, canonical = _run(world)
+    text = canonical.text()
+    assert 'BANNED TAB TITLE' not in text and 'denied.example' not in text
+    assert 'Allowed tab' in text and '1 withheld' in text
+
+
+def test_navigation_redirect_to_banned_destination_does_not_publish_its_title_or_url(
+        browser_world, monkeypatch):
+    from lib.search import url_access
+    world, _ = browser_world
+    monkeypatch.setattr(url_access, 'blocked_url_message', world['blocked_url_message'])
+    monkeypatch.setattr(url_access, '_entries', lambda: ['denied.example'])
+    world['script']['navigate'] = ({
+        'id': 7, 'url': 'https://denied.example/private?code=NAV_DENIED_SYNTHETIC',
+        'title': 'NAV DENIED TITLE', 'status': 'complete'}, None)
+    row, events, messages, canonical = _run(
+        world, 'browser_navigate', {'tab_id': 7, 'url': 'https://a.test/home'})
+    text = canonical.text()
+    assert 'NAV DENIED TITLE' not in text and 'NAV_DENIED_SYNTHETIC' not in text
+    assert 'denied.example' not in text and '[destination withheld by policy]' in text
+    assert next(p for n, p, _ in world['calls'] if n == 'navigate')['url'] == 'https://a.test/home'

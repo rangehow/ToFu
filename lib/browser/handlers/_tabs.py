@@ -48,23 +48,10 @@ def _handle_list_tabs(fn_args, runtime):
         # misrepresented as an empty tab list.
         if any(not isinstance(t, dict) or not isinstance(t.get('id'), int)
                or isinstance(t.get('id'), bool)
-               or not isinstance(t.get('url'), str) or not t.get('url')
+               or not isinstance(t.get('url'), str)
                or not isinstance(t.get('title', ''), str) for t in result):
             return _invalid_tab_list()
-        # A read denial applies even to tab enumeration: titles/URLs from a
-        # denied domain are page data and must not leak through this side path.
-        try:
-            from lib.browser.access import is_read_allowed
-            result = [t for t in result if is_read_allowed(
-                runtime.owner_user_id, t['url'])]
-        except Exception as exc:
-            logger.debug('tab access filtering failed closed (%s)', type(exc).__name__)
-            return typed_tool_error(
-                'browser_tab_policy_unavailable', retryable=True,
-                message='Tab access policy could not be verified; details withheld.',
-                next_action='Retry after the browser access policy is available.',
-            ).to_envelope_text()
-        from lib.browser.presentation import BrowserPresentation
+        from lib.browser.presentation import BrowserPresentation, page_display_allowed
         presentation = BrowserPresentation(runtime.owner_user_id)
         if not presentation.available:
             return typed_tool_error(
@@ -72,8 +59,32 @@ def _handle_list_tabs(fn_args, runtime):
                 message='Tab details withheld because display protection is unavailable.',
                 next_action='Retry after the credential display authority is available.',
             ).to_envelope_text()
-        lines = [f'Open tabs ({len(result)} total):\n']
+        visible, withheld, policy_errors = [], 0, 0
         for t in result:
+            # Empty URLs and unprovable rows are withheld independently; one
+            # pending tab must not hide every other valid tab.
+            allowed = bool(t['url']) and page_display_allowed(
+                runtime.owner_user_id, t['url'])
+            if allowed is None:
+                policy_errors += 1
+            if allowed:
+                visible.append(t)
+            else:
+                withheld += 1
+        if policy_errors and not visible:
+            return typed_tool_error(
+                'browser_tab_policy_unavailable', retryable=True,
+                message='Tab access policy could not be verified; details withheld.',
+                next_action='Retry after the browser access policy is available.',
+            ).to_envelope_text()
+        if not result:
+            header = 'Open tabs (0 total):\n'
+        elif withheld:
+            header = f'Open tabs ({len(visible)} shown, {withheld} withheld):\n'
+        else:
+            header = f'Open tabs ({len(visible)} total):\n'
+        lines = [header]
+        for t in visible:
             active_mark = ' * (active)' if t.get('active') else ''
             automation_mark = (' [automation tab — implicit actions land here]'
                                if t.get('automation') else '')
@@ -95,7 +106,7 @@ def _handle_list_tabs(fn_args, runtime):
         # implicit action target of a later tab_id-less call. Those tabs stay
         # addressable by passing their id explicitly.
         from lib.browser._resolve import remember_work_tab
-        selected = next((t for t in result
+        selected = next((t for t in visible
                          if t.get('automation') and not t.get('isClient')
                          and t.get('id') is not None), None)
         if selected is not None:
@@ -191,6 +202,15 @@ def _handle_navigate(fn_args, runtime):
         return 'Error: url is required.'
     from lib.search.url_access import blocked_url_message
     owner = getattr(runtime, 'owner_user_id', None)
+    from lib.browser.presentation import BrowserPresentation, page_display_allowed
+    presentation = BrowserPresentation(owner)
+
+    def display_destination(value):
+        raw = value if isinstance(value, str) else ''
+        if not raw or not page_display_allowed(owner, raw):
+            return '[destination withheld by policy]'
+        return presentation.url(raw)
+
     refusal = blocked_url_message(url, owner_user_id=int(owner) if owner else None)
     if refusal:
         return refusal
@@ -216,7 +236,7 @@ def _handle_navigate(fn_args, runtime):
         if isinstance(result, dict):
             new_id = result.get('id')
             remember_work_tab(runtime.route_key, new_id)
-            return (f'Opened new tab #{new_id} -> {redact_url(url)} '
+            return (f'Opened new tab #{new_id} -> {display_destination(url)} '
                     f'(now the working tab)')
         return _invalid_navigation_result()
     params = {
@@ -235,6 +255,6 @@ def _handle_navigate(fn_args, runtime):
         if result.get('redirectedToNewTab'):
             return (f'Tab #{tab_id} is the Tofu client tab and is never '
                     f'navigated; opened new tab #{result.get("id")} -> '
-                    f'{redact_url(result.get("url", url))} instead (now the working tab)')
-        return f'Navigated tab #{result.get("id", tab_id)} -> {redact_url(result.get("url", url))} (status: {result.get("status", "?")})'
+                    f'{display_destination(result.get("url", url))} instead (now the working tab)')
+        return f'Navigated tab #{result.get("id", tab_id)} -> {display_destination(result.get("url", url))} (status: {result.get("status", "?")})'
     return _invalid_navigation_result()

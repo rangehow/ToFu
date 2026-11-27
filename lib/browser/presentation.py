@@ -50,7 +50,7 @@ def task_browser_presentation_scope(task):
 
 
 def page_display_allowed(owner_user_id, raw_url):
-    """Check the live read authority on the original, never a display URL."""
+    """Check the live read authority; ``None`` means policy was unavailable."""
     try:
         owner = int(owner_user_id)
         if (owner < 1 or not isinstance(raw_url, str) or not raw_url
@@ -67,12 +67,16 @@ def page_display_allowed(owner_user_id, raw_url):
         _ = parsed.port
         from lib.browser.access import is_read_allowed
         from lib.search.url_access import blocked_url_message
-        return bool(is_read_allowed(owner, raw_url) and not blocked_url_message(raw_url))
+        # Preserve the caller's established owner representation for policy;
+        # validation above already proved it is one positive numeric owner.
+        return bool(is_read_allowed(owner_user_id, raw_url)
+                    and not blocked_url_message(raw_url, owner_user_id=owner))
     except (TypeError, ValueError, UnicodeError):
         return False
     except Exception:
-        # Missing policy/identity is not an authorization to expose a title.
-        return False
+        # Missing policy/identity is not an authorization to expose a title;
+        # None distinguishes an unreadable policy from an explicit deny.
+        return None
 
 
 class BrowserPresentation:

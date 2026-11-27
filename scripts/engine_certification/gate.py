@@ -259,6 +259,13 @@ def failed_test_files(junit: Path, checkout: Path, selection: list[str] | None =
     return sorted(files)
 
 
+def failing_testcases(junit: Path) -> list[tuple[str, str]]:
+    """Exact JUnit (classname, name) identities of failures and errors."""
+    return sorted({(case.get('classname') or '', case.get('name') or '')
+                   for case in ElementTree.parse(junit).getroot().iter('testcase')
+                   if any(case.find(tag) is not None for tag in ('failure', 'error'))})
+
+
 def require_recovered_testcases(first: Path, rerun: Path, checkout: Path, selection: list[str]) -> None:
     """A serial pass must actually run each failed case, not just some selected files."""
     if failed_test_files(rerun, checkout, selection):
@@ -457,6 +464,21 @@ class Certification:
                 summary['rerun_report_error'] = str(exc)
         summary['classification'] = ('load/timing flake: passed serially' if ok
                                      else 'failed serially or recovery unproven: original failure retained')
+        # A JUnit [case0] can name different parametrized cases when collection
+        # changes; retain exact case identities as evidence, and never claim
+        # JUnit alone can distinguish dynamic parameters.
+        try:
+            serial_cases = [(case.get('classname') or '', case.get('name') or '')
+                            for case in ElementTree.parse(rerun_junit).getroot().iter('testcase')]
+            summary['serial_testcases'] = sorted({name for _, name in serial_cases})
+        except (OSError, ElementTree.ParseError):
+            serial_cases, summary['serial_testcases'] = [], []
+        summary['original_failing_testcases'] = [
+            {'classname': classname, 'name': name}
+            for classname, name in failing_testcases(first_junit)]
+        (self.evidence / 'ff-native-serial-cases.json').write_text(json.dumps(
+            {'original_failing': summary['original_failing_testcases'], 'serial': serial_cases},
+            indent=1, sort_keys=True))
         return self._record('ff-native', started, at, ok, argv=argv, rc=rc, log=log,
                             **summary).verdict == 'pass'
 

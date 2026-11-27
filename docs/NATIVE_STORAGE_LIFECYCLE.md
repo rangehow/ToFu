@@ -1028,8 +1028,12 @@ test identities and interrupted pytest sessions retain the first failure. This a
 collection or module error; blindly retrying only the mapped files was rejected.
 The serial JUnit must also account for its cases and show every original failed
 testcase actually passed, not disappeared or skipped; a collection error needs
-at least one non-skipped passing testcase from that file. A complete serial pass
-is a load/timing flake; a failed or unproven serial rerun retains the failure.
+at least one non-skipped passing testcase from that file. Both reports' exact
+JUnit case identities are retained in the check summary and
+`ff-native-serial-cases.json`; JUnit alone cannot prove that a dynamic
+parametrization still names the same object, so that remains recorded evidence,
+not an inferred pass. A complete serial pass is a load/timing flake; a failed or
+unproven serial rerun retains the failure.
 The load run ends in a
 clean stop (no `child_exit state=timeout`, the engine's
 `step=authority_checkpoint state=done`, every WAL 0 bytes); and in the rollback

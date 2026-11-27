@@ -287,11 +287,34 @@ def main():
                             actual = [call_row[1] for call_row in provider.calls]
                             self.assertTrue(Counter(actual) == Counter(values), 'Provider input values changed')
                             self.assertTrue(all(row[2] == 'synthetic-owner-771' for row in provider.calls))
+                            if kind == 'fetch_url':
+                                self.assertTrue(all(row[3] == '' for row in provider.calls),
+                                                'Existing fetch_reason changed')
                             failures = [event for event in events if event['batchOk'] is False]
                             self.assertEqual(len(failures), 1)
                             self.assertEqual(failures[0]['batchItem'], 'item 2')
                             self.assertTrue(failures[0]['detail'].endswith(' · failed'))
                             self.assertNotEqual(events[0]['batchDone'], 0)
+
+        def test_per_item_search_freshness_and_vertical_reach_provider_unchanged(self):
+            query = 'synthetic ordinary duplicate ' + known_value
+            specs = [
+                {'query': query, 'freshness': 'day', 'vertical': 'off'},
+                {'query': query, 'freshness': 'week', 'vertical': 'auto'},
+                {'query': 'synthetic distinct', 'freshness': 'month', 'vertical': 'off'},
+            ]
+            for lane in ('paper', 'research'):
+                with self.subTest(lane=lane):
+                    provider = FakeProvider()
+                    with fake_boundaries(provider) as frames:
+                        runtime, task, _messages, execute, call, tid, cid = new_execution(
+                            lane, 771, 'web_search', {'queries': specs})
+                        execute(0, call)
+                        self.assert_replay_push(runtime, task, tid, cid, 771, frames, total=3)
+                    expected = Counter((spec['query'], spec['freshness'], spec['vertical'])
+                                       for spec in specs)
+                    actual = Counter((row[1], row[3], row[4]) for row in provider.calls)
+                    self.assertTrue(actual == expected, 'Search provider parameters changed')
 
         def test_three_and_101_preset_stop_no_provider(self):
             for lane in ('paper', 'research'):

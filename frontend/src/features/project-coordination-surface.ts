@@ -394,7 +394,10 @@ export function createProjectCoordinationSurface(ports: {
       const report = lastReport && typeof lastReport.projectPath === 'string' && norm(lastReport.projectPath) === norm(scope.path)
         && lastReport.conversationId === binding?.conversationId
         && lastReport.bindingRevision === binding?.revision ? lastReport : undefined;
-      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressUnavailable, boardViewUnavailable, report,
+      // A settled non-unread report changes no visible fact, so it must not
+      // replace the row or its focus. Unread state and failures do.
+      const visibleReport = report?.unread ? report : null;
+      const facts = JSON.stringify([key, detailsPending, binding, progressBoard, translation, workEvidence, progressUnavailable, boardViewUnavailable, visibleReport,
         reportFailure && [reportFailure.code, reportFailure.status, reportFailure.message]]);
       if (facts === rendered) return;
       rendered = facts;

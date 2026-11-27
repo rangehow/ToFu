@@ -278,16 +278,12 @@ _PROJ_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _PROJ_DIR)
 _APPLICATION_IMPORT_ROOTS = [_PROJ_DIR]
 
-# ── Dev fallback: prefer the monorepo's canonical tofu-search source only when
-# tofu-search is not installed in this environment (production installs it via
-# requirements.txt). The member carries no compiled extension, so prepending it
-# beside an installation would shadow the wheel's `_native.abi3.so` and make the
-# native kernels silently fall back to Python. An explicit TOFU_SEARCH_PATH
-# remains available for packaged/source-export tests.
-from lib.runtime.tofu_search_source import search_source_path  # noqa: E402
-
-_TOFU_SEARCH_PATH = search_source_path(
-    _PROJ_DIR, explicit=os.environ.get('TOFU_SEARCH_PATH', ''))
+# ── Dev fallback: prefer the monorepo's canonical tofu-search source when it
+# is not pip-installed (production installs it via requirements.txt). An
+# explicit TOFU_SEARCH_PATH remains available for packaged/source-export tests.
+_TOFU_SEARCH_PATH = os.environ.get('TOFU_SEARCH_PATH', '').strip()
+if not _TOFU_SEARCH_PATH:
+    _TOFU_SEARCH_PATH = os.path.join(_PROJ_DIR, 'packages', 'tofu-search')
 if _TOFU_SEARCH_PATH and os.path.isdir(_TOFU_SEARCH_PATH):
     sys.path.insert(0, _TOFU_SEARCH_PATH)
     _APPLICATION_IMPORT_ROOTS.append(_TOFU_SEARCH_PATH)

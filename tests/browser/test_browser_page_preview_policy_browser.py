@@ -150,3 +150,43 @@ def test_passive_file_bytes_are_pinned_across_replacement(
     assert isinstance(result, dict) and result.get('__screenshot__'), result
     assert 'Title: pinned safe' in result['_text_fallback']
     assert requests == []
+
+
+@pytest.mark.parametrize('entry', ['hash#x.html', 'query?x.html', 'percent%20.html', '空 格.html'])
+def test_passive_local_special_filenames_are_rendered_from_pinned_bytes(
+        monkeypatch, isolated_pool, tmp_path, entry):
+    from tofu_search import SearchConfig
+    from tofu_search.config import bind_call_config
+    monkeypatch.setattr(lib, 'SKIP_DOMAINS', {'never-resolves.invalid'})
+    (tmp_path / entry).write_text('<title>special path</title><p>local</p>')
+    with bind_call_config(SearchConfig(skip_domains=set())):
+        result = preview.render_page_preview(project_path=str(tmp_path), path=entry, wait_ms=0)
+    assert isinstance(result, dict) and result.get('__screenshot__'), result
+    assert 'Title: special path' in result['_text_fallback']
+    assert 'NAVIGATION WARNING' not in result['_text_fallback']
+
+
+def test_saved_ban_changes_apply_to_next_preview_on_warm_pool(
+        monkeypatch, isolated_pool, loopback_site, tmp_path):
+    import lib.config_dir
+    from tofu_search import SearchConfig
+    from tofu_search.config import bind_call_config
+    base, requests = loopback_site
+    store = tmp_path / 'server_config.json'
+    monkeypatch.setattr(lib.config_dir, 'config_path', lambda _name: str(store))
+    monkeypatch.setattr(lib, '_SAVED_CONFIG', {'search': {'skip_domains': [], 'skip_domains_schema': 2}})
+    monkeypatch.setattr(lib, 'SKIP_DOMAINS', set())
+    def save(entries):
+        store.write_text(json.dumps({'search': {'skip_domains': entries, 'skip_domains_schema': 2}}))
+    with bind_call_config(SearchConfig(skip_domains=set())):
+        save([])
+        first = preview.render_page_preview(url=base + '/first', wait_ms=0)
+        assert first.get('__screenshot__') and requests.count('/first') == 1
+        save([urlsplit(base).netloc + '/ban'])
+        refused = preview.render_page_preview(url=base + '/second', wait_ms=0)
+        assert tool_result_error(refused).code == 'browser_policy_unenforceable'
+        assert '/second' not in requests
+        save([])
+        third = preview.render_page_preview(url=base + '/third', wait_ms=0)
+        assert third.get('__screenshot__') and requests.count('/third') == 1
+    assert isolated_pool._runtime.snapshot()['active_calls'] == 0

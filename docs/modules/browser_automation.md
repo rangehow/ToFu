@@ -933,23 +933,32 @@ service-worker traffic, or every other browser network channel. Checking only
 its input URL or filtering its final URL cannot enforce an operator ban before
 network delivery.
 
-**Decision.** `lib/browser/preview.py` reads the current host
-`search.skip_domains` and any call-bound `SearchConfig` before starting the
-pool, again after startup, and in the worker before creating a context. An
-unavailable or malformed policy fails closed. With a nonempty ban, URL and
-active/unproven file previews return the non-retryable V2
-`browser_policy_unenforceable` error; this means enforcement cannot be
+**Decision.** `lib/browser/preview.py` reads the canonical saved
+`search.skip_domains` setting through `lib.search.saved_domain_lists`
+(including its schema migration), the host's in-memory override, and any
+call-bound `SearchConfig` before starting the pool, again after startup, and
+in the worker before creating a context. The execution and API hosts may have
+different snapshots; a removed saved entry is not resurrected by a stale
+mirror, and an explicit in-memory/call entry still refuses. An unavailable or
+malformed policy fails closed. With a nonempty ban, URL and active/unproven
+file previews return the non-retryable V2
+`browser_policy_unenforceable` error (`error.code`, `error.retryable=false`,
+`error.message`, `error.next_action`); this means enforcement cannot be
 proved, not that a particular URL matched an entry. Do not retry through a
-different network transport. The one offline exception is a UTF-8 local HTML
+different network transport. A passive local document that fails to navigate
+returns `browser_preview_navigation_failed` instead of publishing an error-page
+screenshot as success. The one offline exception is a UTF-8 local HTML
 document in the deliberately narrow passive, attribute-free tag language:
 no script, CSS, external resources, navigations, `svg`, `math`, `template`,
 `base`, or `meta`. The inspected bytes are pinned for fulfillment, JS and
 service workers are disabled, and path components are opened without following
 symlinks. Local documents requiring richer HTML or JavaScript are refused
 while bans are active, even if their author intended them to be offline.
-Empty-ban preview behavior is unchanged. In that mode the existing file-page
-route only blocks requests it intercepts: it is **not** a complete offline or
-SSRF boundary. No separate URL matcher, route selector, or setting is added.
+Empty-ban network policy is unchanged; local file URLs are percent-encoded so
+special filenames resolve deterministically. In that mode the existing
+file-page route only blocks requests it intercepts: it is **not** a complete
+offline or SSRF boundary. No separate URL matcher, route selector, or setting
+is added.
 
 This admission protects this preview entry point, not arbitrary custom pool
 handlers. It checks the live setting at admission but does not revoke already

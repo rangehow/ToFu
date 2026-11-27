@@ -502,7 +502,7 @@ def test_passive_local_proof_accepts_only_inert_text(document):
     assert pv._passive_document(document)
 
 
-def test_preview_uses_owner_scoped_config_for_concurrent_dispatch(monkeypatch, fake_pool_module):
+def test_preview_preserves_call_binding_across_authenticated_dispatches(monkeypatch, fake_pool_module):
     import lib
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -572,3 +572,79 @@ def test_cancelled_preview_joins_context_cleanup(monkeypatch):
         assert runtime.snapshot()['active_calls'] == 0
     finally:
         runtime.shutdown()
+
+
+def test_passive_navigation_failure_does_not_publish_screenshot(monkeypatch):
+    import lib
+    from tofu_search import SearchConfig
+    from tofu_search.config import bind_call_config
+    monkeypatch.setattr(lib, 'SKIP_DOMAINS', {'example.invalid'})
+    page = _FakePage()
+    def fail(*_args, **_kwargs):
+        raise RuntimeError('navigation failed')
+    page.goto = fail
+    browser = _FakeBrowser(page)
+    with bind_call_config(SearchConfig(skip_domains=set())):
+        result = _owned_render(browser, {'mode': 'file', 'web_root': '.', 'entry': 'index.html',
+                                        'offline_static_content': b'<p>passive</p>'})
+    assert result['ok'] is False and result['error_code'] == 'browser_preview_navigation_failed'
+    assert browser.ctx.closed
+
+
+def test_passive_file_read_refuses_symlink_replacement(tmp_path):
+    root = tmp_path / 'root'
+    root.mkdir()
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'index.html').write_text('<p>outside</p>')
+    (root / 'file.html').symlink_to(outside / 'index.html')
+    (root / 'dir').symlink_to(outside, target_is_directory=True)
+    assert pv._read_passive_file(str(root), 'file.html') is None
+    assert pv._read_passive_file(str(root), 'dir/index.html') is None
+
+
+def test_preview_reads_persisted_ban_changes_and_refuses_bad_store(monkeypatch, fake_pool_module, tmp_path):
+    import json
+    import lib
+    import lib.config_dir
+    from lib.tools.result_envelope import tool_result_error
+    from tofu_search import SearchConfig
+    from tofu_search.config import bind_call_config
+    pool = fake_pool_module(_ok_result())
+    store = tmp_path / 'server_config.json'
+    monkeypatch.setattr(lib.config_dir, 'config_path', lambda _name: str(store))
+    monkeypatch.setattr(lib, '_SAVED_CONFIG', {'search': {'skip_domains': [], 'skip_domains_schema': 2}})
+    monkeypatch.setattr(lib, 'SKIP_DOMAINS', set())
+    with bind_call_config(SearchConfig(skip_domains=set())):
+        store.write_text(json.dumps({'search': {'skip_domains': ['persisted.invalid'], 'skip_domains_schema': 2}}))
+        error = tool_result_error(pv.render_page_preview(url='http://127.0.0.1:9/'))
+        assert error and error.code == 'browser_policy_unenforceable'
+        store.write_text(json.dumps({'search': {'skip_domains': [], 'skip_domains_schema': 2}}))
+        assert pv.render_page_preview(url='http://127.0.0.1:9/').get('__screenshot__')
+        store.write_text('{broken')
+        pool.ensure_ready = lambda: pytest.fail('unreadable policy must refuse before pool startup')
+        error = tool_result_error(pv.render_page_preview(url='http://127.0.0.1:9/'))
+        assert error and error.code == 'browser_policy_unenforceable'
+        store.write_text(json.dumps({'search': {'skip_domains': 'not-a-list'}}))
+        error = tool_result_error(pv.render_page_preview(url='http://127.0.0.1:9/'))
+        assert error and error.code == 'browser_policy_unenforceable'
+
+
+def test_removed_saved_ban_does_not_resurrect_stale_mirrors(monkeypatch, fake_pool_module, tmp_path):
+    import json
+    import lib
+    import lib.config_dir
+    import tofu_search.config as config
+    from lib.tools.result_envelope import tool_result_error
+    pool = fake_pool_module(_ok_result())
+    store = tmp_path / 'server_config.json'
+    store.write_text(json.dumps({'search': {'skip_domains': [], 'skip_domains_schema': 2}}))
+    monkeypatch.setattr(lib.config_dir, 'config_path', lambda _name: str(store))
+    monkeypatch.setattr(lib, '_SAVED_CONFIG', {'search': {'skip_domains': ['stale.invalid'], 'skip_domains_schema': 2}})
+    monkeypatch.setattr(lib, 'SKIP_DOMAINS', {'stale.invalid'})
+    monkeypatch.setattr(config, '_global_config', config.SearchConfig(skip_domains={'stale.invalid'}))
+    assert pv.render_page_preview(url='http://127.0.0.1:9/').get('__screenshot__')
+    with config.bind_call_config(config.SearchConfig(skip_domains={'stricter.invalid'})):
+        pool.ensure_ready = lambda: pytest.fail('bound ban must refuse before pool startup')
+        error = tool_result_error(pv.render_page_preview(url='http://127.0.0.1:9/'))
+    assert error and error.code == 'browser_policy_unenforceable'

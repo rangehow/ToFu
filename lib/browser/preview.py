@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio as asyncio
 import inspect
 from concurrent.futures import TimeoutError as FutureTimeout
+from contextvars import Context
 import base64
 import io
 import mimetypes
@@ -39,7 +40,7 @@ import re
 import stat
 import threading
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from lib.log import get_logger
 
@@ -87,25 +88,49 @@ _MIME_OVERRIDES = {
 # ══════════════════════════════════════════════════════════════════════
 
 def _operator_bans_active():
-    """Read the host authority and the current call's bound search policy.
+    """Read the canonical saved operator ban and any stricter call binding.
 
-    A cold preview has not necessarily installed the search bridge, so the
-    package global alone cannot stand in for the host's current setting.
-    Conversely an explicit per-call SearchConfig must not be dropped merely
-    because another caller's host list is empty. Malformed/unavailable state
-    raises; callers convert it to a policy refusal, never an empty list.
+    The API and execution hosts can have different in-memory snapshots. Read
+    the shared saved setting each time, use its canonical migration parser, and
+    preserve explicit host/call overrides without resurrecting a stale mirror
+    after a ban is removed. Unavailable or malformed state is never empty.
     """
     import lib
+    from lib.config_dir import config_path
+    from lib.json_store import read_json
+    from lib.search.saved_domain_lists import saved_skip_domains
     from lib.search.search_runtime import prepare_search_dependency_import
     prepare_search_dependency_import()
     from tofu_search.config import get_config
+
+    def saved_entries(settings):
+        if not isinstance(settings, dict):
+            raise ValueError('settings store must be an object')
+        search = settings.get('search')
+        if search is not None and not isinstance(search, dict):
+            raise ValueError('search settings must be an object')
+        if isinstance(search, dict) and 'skip_domains' in search:
+            entries = search['skip_domains']
+            if not isinstance(entries, list) or any(not isinstance(entry, str) for entry in entries):
+                raise ValueError('saved search.skip_domains must be a string list')
+        return saved_skip_domains(search)
+
+    persisted = saved_entries(read_json(config_path('server_config.json'), default={}, strict=True))
+    prior = saved_entries(lib._SAVED_CONFIG)
     host = lib.SKIP_DOMAINS
-    scoped = get_config().skip_domains
-    for entries in (host, scoped):
-        if not isinstance(entries, (set, frozenset, list, tuple)) or any(
-                not isinstance(entry, str) for entry in entries):
-            raise ValueError('invalid search.skip_domains policy')
-    return bool(host or scoped)
+    if not isinstance(host, (set, frozenset, list, tuple)) or any(
+            not isinstance(entry, str) for entry in host):
+        raise ValueError('invalid host search.skip_domains policy')
+    host = set(host)
+    effective = get_config()
+    # A fresh context reads the package global rather than the caller override.
+    # Only the latter is extra authority; the global can be a stale mirror of
+    # a removed persisted ban when the search bridge was never activated.
+    scoped = effective.skip_domains if effective is not Context().run(get_config) else ()
+    if not isinstance(scoped, (set, frozenset, list, tuple)) or any(
+            not isinstance(entry, str) for entry in scoped):
+        raise ValueError('invalid call-bound search.skip_domains policy')
+    return bool(persisted or (host if host != prior else ()) or scoped)
 
 
 def _passive_document(content):
@@ -247,7 +272,7 @@ def _virtual_host_fulfiller(web_root, blocked_external, missing, *, pinned_entry
         if pinned_content is not None:
             # Only the exact inspected bytes can be served. A concurrent file
             # replacement, unexpected request, or popup gets no local authority.
-            if url == _VIRTUAL_ORIGIN + '/' + pinned_entry and route.request.method in ('GET', 'HEAD'):
+            if url == _VIRTUAL_ORIGIN + '/' + quote(pinned_entry, safe='/') and route.request.method in ('GET', 'HEAD'):
                 await _await_browser_result(route.fulfill(
                     status=200, body=pinned_content, content_type='text/html; charset=utf-8',
                     headers={'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff'}))
@@ -309,7 +334,7 @@ async def _do_page_preview(browser, payload):
                 payload['web_root'], blocked_external, missing,
                 pinned_entry=payload.get('entry') if passive else None,
                 pinned_content=payload.get('offline_static_content') if passive else None)))
-            target = _VIRTUAL_ORIGIN + '/' + payload['entry']
+            target = _VIRTUAL_ORIGIN + '/' + quote(payload['entry'], safe='/')
         else:
             target = payload['url']
             page.on('requestfailed', lambda r: _capped(
@@ -327,6 +352,9 @@ async def _do_page_preview(browser, payload):
             # the error page — exactly what the agent needs to see.
             nav_error = str(e)[:_TEXT_ITEM_CHARS]
             logger.info('[Preview] navigation issue for %s: %s', target[:100], nav_error)
+            if passive:
+                return {'ok': False, 'error_code': 'browser_preview_navigation_failed',
+                        'error': 'The verified local document could not be rendered.'}
         if wait_ms:
             try:
                 await _await_browser_result(page.wait_for_timeout(wait_ms))
@@ -555,6 +583,13 @@ def render_page_preview(*, project_path=None, path=None, url=None,
     if not isinstance(result, dict) or not result.get('ok'):
         if isinstance(result, dict) and result.get('error_code') == _POLICY_ERROR:
             return _policy_refusal(result.get('error') or 'Preview policy could not be verified.')
+        if isinstance(result, dict) and result.get('error_code') == 'browser_preview_navigation_failed':
+            from lib.tools.result_envelope import typed_tool_error
+            return typed_tool_error(
+                'browser_preview_navigation_failed', retryable=True,
+                message=result.get('error') or 'Local preview navigation failed.',
+                next_action='Check the local file and preview runtime; no screenshot was accepted.',
+            ).to_envelope_text()
         msg = (result or {}).get('error', 'render failed') if isinstance(result, dict) else 'render failed'
         return f'Error: preview failed for {desc}: {msg}'
 

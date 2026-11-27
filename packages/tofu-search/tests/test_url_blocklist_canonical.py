@@ -3,8 +3,8 @@
 All destinations are synthetic; the configured Requests transport records a
 prepared request and returns an in-memory response, never opening a socket.
 """
-import requests
 import pytest
+import requests
 
 from tofu_search.config import SearchConfig, bind_call_config
 from tofu_search.fetch import core, utils
@@ -95,7 +95,7 @@ def test_request_count_never_includes_a_blocked_wire_url(monkeypatch):
     'https://☃.example/private',  # Requests' IDNA cannot represent this host
 ])
 def test_ambiguous_destination_fails_closed_with_reason(url):
-    assert blocked_url(url, ['example.test']) .startswith('indeterminate URL policy:')
+    assert blocked_url(url, ['example.test']).startswith('indeterminate URL policy:')
 
 
 def test_percent_literal_is_not_needlessly_rejected():
@@ -133,14 +133,14 @@ def test_whatwg_normalized_request_is_also_checked():
                              'console.log(JSON.stringify(JSON.parse(process.argv[1]).map(x => new URL(x).href)))',
                              json.dumps(urls)], check=True, capture_output=True, text=True)
     prepared = json.loads(result.stdout)
-    for (entry, raw), actual in zip(cases, prepared):
+    for (entry, raw), actual in zip(cases, prepared, strict=True):
         assert blocked_url(raw, [entry]) == entry
         assert blocked_url(actual, [entry]) == entry
 
 
 def test_call_scoped_owners_do_not_share_bans(monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
     import threading
+    from concurrent.futures import ThreadPoolExecutor
 
     barrier = threading.Barrier(2)
     seen = []
@@ -188,3 +188,62 @@ def test_query_fragment_and_case_do_not_change_rule_matching():
                        ['example.test/private']) == 'example.test/private'
     assert blocked_url('https://example.test/public?q=\\private#private',
                        ['example.test/private']) is None
+
+
+@pytest.mark.parametrize('entry,start,location', [
+    ('münich.example', 'https://redirect.example/start', '//xn--mnich-kva.example/secret'),
+    ('example.test:443/private', 'https://example.test/start', '/private/secret'),
+    ('[2001:db8::1]:443/private', 'https://[2001:db8::1]/start', '/private/secret'),
+])
+def test_each_relative_redirect_is_checked_before_prepared_send(monkeypatch, entry, start, location):
+    seen = []
+    def transport(_adapter, _wire_send, request, **_kwargs):
+        seen.append(request.url)
+        response = requests.Response()
+        response.url = request.url
+        response.request = request
+        response.status_code = 302
+        response.headers['Location'] = location
+        response._content = b''
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setattr(utils, '_host_is_safe', lambda _host: True)
+    monkeypatch.setattr(core, '_host_is_safe', lambda _host: True)
+    monkeypatch.setattr(core, '_get_reader', lambda *_a, **_k: None)
+    monkeypatch.setattr(core, '_try_browser_fetch', lambda *_a, **_k: None)
+    monkeypatch.setattr(core, '_try_playwright_fallback', lambda *_a, **_k: None)
+    monkeypatch.setattr(core, '_try_authenticated_fetch', lambda *_a, **_k: None)
+    cfg = SearchConfig(requests_transport=transport, skip_domains={entry},
+                       block_private_addresses=False, proxy_url='',
+                       proxy_dual_attempt=False)
+    with bind_call_config(cfg):
+        diag = {}
+        assert core.fetch_page_content(start, max_chars=0, diag=diag) is None
+    assert diag['reason'] == 'skip_domain'
+    assert seen == [start]
+
+
+def test_indeterminate_prepared_request_never_reaches_transport():
+    seen = []
+    def transport(_adapter, _wire_send, request, **_kwargs):
+        seen.append(request.url)
+        pytest.fail('indeterminate URL reached the transport')
+
+    cfg = SearchConfig(requests_transport=transport, skip_domains={'example.test/private'},
+                       block_private_addresses=False)
+    with bind_call_config(cfg):
+        adapter = utils._SSRFGuardAdapter()
+        try:
+            request = requests.Request('GET', 'https://example.test/%FF').prepare()
+            with pytest.raises(utils.FetchDomainBlocked, match='indeterminate URL policy'):
+                adapter.send(request)
+        finally:
+            adapter.close()
+    assert seen == []
+
+
+def test_idna_dot_equivalent_including_trailing_separator():
+    entry = 'münich.example'
+    assert blocked_url('https://münich。example。/doc', [entry]) == entry
+    assert blocked_url('https://münich。other。/doc', [entry]) is None

@@ -61,7 +61,7 @@ def _host(host: str) -> str:
         # checks independent of search activation; no IDN is guessed if absent.
         try:
             import idna
-            host = idna.encode(host, uts46=True).decode('ascii').lower()
+            host = idna.encode(host, uts46=True).decode('ascii').lower().rstrip('.')
         except (ImportError, UnicodeError, ValueError) as exc:
             raise _Indeterminate('IDNA hostname cannot be represented safely') from exc
     # Browsers and DNS resolvers interpret legacy numeric forms differently.

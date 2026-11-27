@@ -64,6 +64,11 @@ BASE_URL = f'http://{MANAGER_HOST}:{MANAGER_PORT}'
 _MANAGER_LAUNCH_TIMEOUT_FLOOR = 25.0
 _FRONTEND_REPAIR_TIMEOUT_SECONDS = FRONTEND_BUILD_SECONDS
 _FRONTEND_BUILD_LOCK_TIMEOUT_SECONDS = FRONTEND_LOCK_WAIT_SECONDS
+# Owner decision 2026-11-27: automatic artifact preparation reports the
+# first-paint ceiling instead of letting it refuse a restart. Explicit
+# `npm run build:frontend` keeps the build script's default `enforce` mode.
+_FRONTEND_BUDGET_POLICY_ENV = 'TOFU_FRONTEND_BUDGET_POLICY'
+_FRONTEND_BUDGET_VIOLATION_PREFIX = 'TOFU_BUNDLE_BUDGET_VIOLATION '
 STARTUP_STUCK_SECONDS = 300.0
 
 _CGROUP_V2_USAGE = '/sys/fs/cgroup/memory.current'
@@ -546,6 +551,10 @@ def prepare_source_frontend_artifact(
         )
         rebuild_started = time.monotonic()
         build_environment = dict(os.environ)
+        # A restart and the post-landing refresh must never be blocked by the
+        # startup-size ceiling: publish the complete validated graph and
+        # report the overage. Only an explicit build keeps enforcement.
+        build_environment[_FRONTEND_BUDGET_POLICY_ENV] = 'report'
         if not build_environment.get('TOFU_PYTHON') and not build_environment.get('PYTHON'):
             # Detached managers may have no Python on PATH. The Node canary
             # uses these existing overrides; otherwise retain this interpreter.
@@ -566,6 +575,29 @@ def prepare_source_frontend_artifact(
     return ''
 
 
+def _relay_frontend_budget_violation(output: str) -> None:
+    """Surface an over-budget graph that automatic preparation published anyway.
+
+    ``build_frontend.mjs`` prints one machine-readable line per violation. The
+    restart must not refuse over it (owner decision 2026-11-27), but the overage
+    has to stay visible in the restart log instead of disappearing with the
+    captured build output.
+    """
+    for line in output.splitlines():
+        if not line.startswith(_FRONTEND_BUDGET_VIOLATION_PREFIX):
+            continue
+        detail = line[len(_FRONTEND_BUDGET_VIOLATION_PREFIX):]
+        try:
+            payload = json.loads(detail)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict) and payload.get('detail'):
+            detail = str(payload['detail'])
+        print(f'[{time.strftime("%H:%M:%S")}] Frontend bundle budget violation '
+              f'(automatic preparation still publishes it): {detail}',
+              file=sys.stderr, flush=True)
+
+
 def _rebuild_frontend_until_sources_settle(
         command: list[str], build_environment: dict[str, str],
         capture_output: bool, initial_error_message: str) -> str:
@@ -581,7 +613,7 @@ def _rebuild_frontend_until_sources_settle(
     attempt_sources = _frontend_source_fingerprint()
     while True:
         try:
-            _run(
+            output = _run(
                 command, cwd=Path(PROJECT),
                 timeout=_FRONTEND_REPAIR_TIMEOUT_SECONDS,
                 environment=build_environment,
@@ -597,6 +629,7 @@ def _rebuild_frontend_until_sources_settle(
         except OSError as exc:
             return f'frontend artifact rebuild could not start: {exc}'
         else:
+            _relay_frontend_budget_violation(output)
             try:
                 _validate_frontend_artifact()
                 return ''

@@ -115,8 +115,11 @@ async function readViteAuthoringDigest() {
  * classic zlib the 623 ceiling was calibrated on (committed graph: 625.9 KiB
  * under node 22.6, 622.4 under classic zlib; pruned graph 626.0). The ceiling
  * follows the measuring toolchain so the ratchet keeps catching real growth
- * instead of failing every build. Ratchet it back down when a structural
- * saving lands. */
+ * instead of failing every build. 628 (owner decision 2026-11-27): the css,
+ * markdown and ini grammars moved to the shared lazy highlight.js chunk, so
+ * the measured startup graph fell from 631.2 to 627.4 KiB. The ceiling
+ * ratchets down to lock that structural saving in; the restart policy below
+ * keeps an overage from blocking a restart. */
 const BUILD_MAIN_MAX_KIB = Math.max(1,
   // Owner decision 2026-11-24: 623 -> 630. The published v0.19.3 graph
   // (622.4 KiB under classic zlib) predates the current measuring toolchain:
@@ -124,7 +127,24 @@ const BUILD_MAIN_MAX_KIB = Math.max(1,
   // (625.9 KiB; node 22.6 and 22.23 emit identical hashes), so the old
   // ceiling rejected every faithful rebuild. See
   // docs/FRONTEND_ARCHITECTURE.md, "First-paint ceiling".
-  Number.parseInt(process.env.TOFU_BUILD_MAIN_MAX_KIB || '', 10) || 630);
+  Number.parseInt(process.env.TOFU_BUILD_MAIN_MAX_KIB || '', 10) || 628);
+
+/* Owner decision 2026-11-27: a restart must never be refused because the
+ * startup graph crossed this ceiling. Automatic artifact preparation
+ * (`serverctl.py prepare-frontend`, used by the in-app restart and the
+ * post-landing refresh) builds with TOFU_FRONTEND_BUDGET_POLICY=report: the
+ * complete, validated, canary-passing graph is published and the overage is
+ * reported as TOFU_BUNDLE_BUDGET_VIOLATION, while an explicit
+ * `npm run build:frontend` keeps the default `enforce` and exits nonzero.
+ * The measurement stays the ratchet signal; it is not a boot prerequisite. */
+const BUDGET_POLICY = (() => {
+  const value = (process.env.TOFU_FRONTEND_BUDGET_POLICY || 'enforce').trim().toLowerCase();
+  if (value !== 'enforce' && value !== 'report') {
+    throw new Error(`unknown TOFU_FRONTEND_BUDGET_POLICY ${JSON.stringify(value)}; `
+      + "expected 'enforce' or 'report'");
+  }
+  return value;
+})();
 
 async function runBundleBudget(manifest, artifactDir) {
   const { gzipSync } = await import('node:zlib');
@@ -154,13 +174,23 @@ async function runBundleBudget(manifest, artifactDir) {
     process.stdout.write(`bundle budget: ${entry} = ${kib.toFixed(1)} KiB gzip `
       + `(ceiling ${BUILD_MAIN_MAX_KIB} KiB)\n`);
     if (kib > BUILD_MAIN_MAX_KIB) {
-      failures.push(`${entry} is ${(kib - BUILD_MAIN_MAX_KIB).toFixed(1)} KiB over the build ceiling`);
+      failures.push({
+        entry,
+        measuredKiB: Number(kib.toFixed(1)),
+        ceilingKiB: BUILD_MAIN_MAX_KIB,
+        overKiB: Number((kib - BUILD_MAIN_MAX_KIB).toFixed(1)),
+      });
     }
   }
-  if (failures.length) {
-    throw new Error('frontend bundle budget rejected the published graph: '
-      + failures.join('; '));
-  }
+  if (!failures.length) return;
+  const detail = 'frontend bundle budget rejected the published graph: '
+    + failures.map(row => `${row.entry} is ${row.overKiB} KiB over the build ceiling`)
+      .join('; ');
+  if (BUDGET_POLICY === 'enforce') throw new Error(detail);
+  process.stdout.write(`TOFU_BUNDLE_BUDGET_VIOLATION `
+    + `${JSON.stringify({ detail, violations: failures })}\n`);
+  process.stderr.write('bundle budget violation published under automatic artifact '
+    + `preparation: ${detail}\n`);
 }
 
 /** An explicit Playwright Node, or this process's binary when it really is

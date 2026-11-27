@@ -536,6 +536,28 @@ The separate `scripts/frontend_budget.py` CI ceilings (561/1026/1270/142/120)
 are stale against the committed graph at baseline and belong to that same
 release-drift repair, not to this decision.
 
+**Restart availability outranks the ceiling (owner decision 2026-11-27).**
+Problem: both the post-landing refresh and the in-app restart rebuild a stale
+graph; when the graph crossed 630 KiB the build refused, no manifest was
+published, and the restart answered 409 while the code that grew the graph
+could not go live. Decision: automatic artifact preparation (`serverctl.py
+prepare-frontend`, used by the in-app restart and the post-landing refresh)
+builds with `TOFU_FRONTEND_BUDGET_POLICY=report`. A complete graph that passes
+the manifest validator and the shipped-graph canary is published; the overage
+is reported as a `TOFU_BUNDLE_BUDGET_VIOLATION` line and stays visible in the
+restart log. An explicit `npm run build:frontend` keeps the default `enforce`
+mode and still exits nonzero. Any other builder failure still refuses before
+shutdown, because there is no fresh artifact to serve. The same change moved the css, markdown and
+ini highlight.js grammars from the eager startup set to the existing shared
+lazy grammar chunk, taking `main.ts` from 631.2 to 627.4 KiB gzip; the ceiling
+therefore ratchets to 628 KiB. Alternatives rejected: refusing the restart
+(keeps deployed code stale and leaves the owner unable to ship the fix),
+raising the ceiling (hides growth instead of reporting it), removing the
+measurement (loses the ratchet signal). Tests:
+`test_frontend_repair_reports_the_budget_policy_and_surfaces_a_violation`,
+`test_frontend_repair_capture_output_surfaces_the_build_log`,
+`tests/vite_asset_publication.test.cjs`.
+
 Self-hosted font delivery uses lossless WOFF2 generated from the retained TTF
 sources: the nine converted files total 259,548 bytes instead of 771,600 bytes.
 Glyph maps, glyph order, advance widths and vertical metrics are preserved;

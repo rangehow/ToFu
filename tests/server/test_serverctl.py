@@ -594,7 +594,7 @@ def test_frontend_repair_canary_interpreter_survives_missing_python_path(
             [interpreter, '-c', 'print("canary interpreter available")'],
             env=environment, capture_output=True, text=True, timeout=10)
         assert result.stdout.strip() == 'canary interpreter available'
-        return result
+        return result.stdout
 
     monkeypatch.setattr(native_engine, '_run', build)
     assert serverctl.prepare_source_frontend_artifact('manager recovery') == ''
@@ -785,6 +785,39 @@ def test_frontend_repair_without_capture_keeps_the_cli_contract(
 
     assert 'npm run build:frontend' in error
     assert observed['kwargs']['progress'], 'the CLI keeps streaming build progress'
+
+
+def test_frontend_repair_reports_the_budget_policy_and_surfaces_a_violation(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(serverctl, '_ensure_canary_browser', lambda _: '')
+    validations = iter([RuntimeError('stale i18n'), RuntimeError('stale i18n'), None])
+
+    def validate():
+        error = next(validations)
+        if error:
+            raise error
+
+    monkeypatch.setattr(serverctl, '_lifecycle_owns_frontend', lambda: True)
+    monkeypatch.setattr(serverctl, 'PROJECT', str(tmp_path))
+    monkeypatch.setattr(serverctl, '_validate_frontend_artifact', validate)
+    monkeypatch.setattr(
+        serverctl, '_source_frontend_build_command',
+        lambda: ['/env/bin/node', '/project/scripts/build_frontend.mjs'])
+    observed = {}
+
+    def fake_run(_command, **kwargs):
+        observed['environment'] = kwargs['environment']
+        return ('bundle budget: frontend/src/main.ts = 631.2 KiB gzip (ceiling 630 KiB)\n'
+                'TOFU_BUNDLE_BUDGET_VIOLATION '
+                '{"detail": "frontend/src/main.ts is 1.2 KiB over the build ceiling"}\n')
+
+    monkeypatch.setattr(native_engine, '_run', fake_run)
+
+    assert serverctl.prepare_source_frontend_artifact(
+        'in-app restart', capture_output=True) == ''
+
+    assert observed['environment']['TOFU_FRONTEND_BUDGET_POLICY'] == 'report'
+    assert '1.2 KiB over the build ceiling' in capsys.readouterr().err
 
 
 def _patch_request_repair_state(monkeypatch):

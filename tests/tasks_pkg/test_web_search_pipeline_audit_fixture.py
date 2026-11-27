@@ -395,7 +395,6 @@ def test_changed_owner_before_adoption_cannot_consume_previous_prefetch(rig):
         accumulator.close(wait=True)
 
 
-@pytest.mark.xfail(strict=True, reason='batch progress excludes a refused query and marks an engine failure ok')
 @pytest.mark.parametrize('check', ['total', 'engine_failure'])
 def test_progress_counts_rejected_and_failed_items_without_claiming_success(rig, check):
     fake, events = rig

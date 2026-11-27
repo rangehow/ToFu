@@ -26528,11 +26528,13 @@ html:not([data-theme="light"]):not([data-theme="tofu"]) .topbar{
   transition: transform var(--motion-fast) ease;
 }
 
-.conversation-surface .ptool-panel.collapsed > .ptool-panel-body {
+/* Paper's live tool zone and final report both reuse the chat panel.
+ * Hide its body, including keyboard targets, wherever its header says folded. */
+:is(.conversation-surface, .paper-qa-tools, .paper-report-tools, .paper-report-content) .ptool-panel.collapsed > .ptool-panel-body {
   display: none;
 }
 
-.conversation-surface .ptool-panel.collapsed .ptool-panel-chevron {
+:is(.conversation-surface, .paper-qa-tools, .paper-report-tools, .paper-report-content) .ptool-panel.collapsed .ptool-panel-chevron {
   transform: rotate(-90deg);
 }
 

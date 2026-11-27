@@ -520,7 +520,9 @@ or a complete pre-request enforcement mechanism exists. Read-only and cleanup
 commands remain available, direct HTTP keeps its existing per-hop checks, and
 no extension permission or request route changes. A command already delivered
 when settings change cannot be retroactively revoked by this containment; see
-the [operator-ban policy](../contracts/TOOL_EXECUTION_POLICY.md).
+the [operator-ban policy](../contracts/TOOL_EXECUTION_POLICY.md). Controlled
+capability observations and unverified lifecycle cases are documented in the
+[selective browser-admission evidence](../evidence/browser-operator-policy-20261127/README.md).
 The legacy `fetch_url_via_browser` text-only API returns text only
 for proven 2xx and returns `None` for non-2xx or unknown: this temporarily makes
 older extensions unable to supply that legacy text-only fallback. A consumer

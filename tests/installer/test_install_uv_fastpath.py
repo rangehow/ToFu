@@ -60,6 +60,10 @@ def _run_server_reexec(tmp_path, monkeypatch, *, python, env_prefix, backend='uv
                         lambda prefix, kind: effects.append(('export', prefix, kind)))
     monkeypatch.setattr(server_boot_env.os, 'execv',
                         lambda path, argv: effects.append(('execv', path)))
+    # tests/conftest.py installs the harness-wide re-exec opt-out; this test
+    # drives the server re-exec guard itself, exactly as its bootstrap helper
+    # already does, so the opt-out must not short-circuit it.
+    monkeypatch.delenv('TOFU_DISABLE_ENV_REEXEC', raising=False)
     monkeypatch.setenv('_TOFU_ENV_REEXEC', '0')
     server_boot_env._tofu_maybe_reexec_into_env()
     return effects

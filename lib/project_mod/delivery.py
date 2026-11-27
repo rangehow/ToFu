@@ -984,6 +984,10 @@ def _settle_registered_delivery(row: dict, receipt: dict) -> dict:
                 held = _publication_hold(row, receipt) if receipt.get('state') == 'delivered' else None
                 return held if held is not None else receipt
             if row['state'] == 'discarded':
+                from lib.tasks_pkg.background_commands import task_has_running_commands
+                if task_has_running_commands(task_id=task_id, user_id=user_id):
+                    return _save(row, receipt, state='blocked', phase='checkpoint',
+                                 reason='task_background_commands_running')
                 return _save(row, receipt, state='preserved', reason='Workspace was explicitly discarded')
             automatic = (row.get('origin') or {}).get('executionMode') == 'isolated-task'
             if automatic:

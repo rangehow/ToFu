@@ -62,6 +62,10 @@ def lane(checkout: Path, engine: str, junit: str, workers: str, pytest_args: lis
     os.environ['TOFU_TEST_TOFUDB_BIN'] = engine
     landing = _import_from(checkout, 'lib.project_mod.landing_verification')
     environment = landing._test_environment()
+    # This argument is the gate's candidate, not an inherited launcher value.
+    # Add it only after sanitization so pytest can source-match and pin it.
+    if engine:
+        environment['TOFU_TEST_TOFUDB_BIN'] = engine
     environment['PYTHONPATH'] = str(checkout)
     argv = [str(checkout / '.venv/bin/python3'), '-m', 'pytest', '-p', 'no:cacheprovider', '-rfEs',
             '--continue-on-collection-errors', f'--junitxml={junit}']

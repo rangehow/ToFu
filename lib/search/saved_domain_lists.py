@@ -18,8 +18,11 @@ differently:
 A ``skip_domains`` list without ``skip_domains_schema`` (schema 1) predates
 that split: it was the fetcher's skip list, and every writer seeded it with
 the fetcher's nine built-in hosts, so those entries were defaults rather than
-bans. Reading schema 1 drops exactly those nine; the next write stores
-schema 2, after which every entry is honoured as written.
+bans. Reading schema 1 drops exactly those nine; the next explicit write of
+this list stores schema 2, after which every entry is honoured as written. A
+save of an unrelated ``search`` member (for example ``gateway``) is not such a
+write: it preserves the saved list and its schema, so an old list's seeded
+defaults never become bans merely because another setting changed.
 
 Entry points: :func:`saved_skip_domains`, :func:`store_skip_domains`,
 :func:`saved_fetch_skip_domains`.

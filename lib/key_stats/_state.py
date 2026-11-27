@@ -468,6 +468,9 @@ def _normalise_document(raw, today: str) -> dict:
             for entry in stats.values()):
         raise JsonStoreReadError(
             'key stats store has invalid per-model exhaustion data')
+    if any('quota_recovery' in entry and not isinstance(entry['quota_recovery'], dict)
+           for entry in stats.values()):
+        raise JsonStoreReadError('key stats store has invalid quota recovery data')
 
     # Counter coercion preserves the historical tolerance for numeric strings,
     # while rejecting valid-JSON-but-unusable values (objects, NaN, etc.) as a
@@ -499,6 +502,11 @@ def _normalise_document(raw, today: str) -> dict:
     }
 
 
+def _managed_billing_stop(entry, model: str) -> bool:
+    evidence = (entry.get('quota_recovery') or {}).get(model)
+    return isinstance(evidence, dict) and bool(evidence.get('retry_at'))
+
+
 def _carried_billing_stops(stats: dict) -> dict:
     """A new day's stats: every key-wide 402 stop awaits its one probe.
 
@@ -507,15 +515,26 @@ def _carried_billing_stops(stats: dict) -> dict:
     crosses the day boundary instead of vanishing with the day's counters:
     the next real request dispatched to the key is its typed probe
     (``billing_stop_probe_due``). Served ends the stop; a 402 records it
-    again for the rest of the day. Per-model stops stay day-scoped.
+    again for the rest of the day. Only recovery-managed per-model stops
+    cross midnight; the clock cannot open a provider's future reset early.
     """
     carried = {}
     for pk, entry in stats.items():
-        if isinstance(entry, dict) and entry.get('exhausted'):
+        if not isinstance(entry, dict):
+            continue
+        holds = entry.get('quota_recovery') or {}
+        models = {model: reason for model, reason in (entry.get('exhausted_models') or {}).items()
+                  if _managed_billing_stop(entry, model)}
+        if models or entry.get('exhausted'):
             fresh = _new_entry()
-            fresh.update(exhausted=True, exhausted_at=entry.get('exhausted_at'),
-                         probe_due=True,
-                         last_error=str(entry.get('last_error') or ''))
+            fresh['last_error'] = str(entry.get('last_error') or '')
+            if entry.get('exhausted'):
+                fresh.update(exhausted=True, exhausted_at=entry.get('exhausted_at'), probe_due=True)
+            if models:
+                fresh['exhausted_models'] = models
+            if holds:
+                fresh['quota_recovery'] = {scope: holds[scope] for scope in ('', *models)
+                                           if scope in holds}
             carried[pk] = fresh
     return carried
 

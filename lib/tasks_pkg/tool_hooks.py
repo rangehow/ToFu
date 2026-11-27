@@ -91,10 +91,19 @@ _pre_compact_hooks: list[PreCompactHook] = []
 _post_compact_hooks: list[PostCompactHook] = []
 
 
-def register_pre_hook(hook: PreToolHook):
-    """Register a pre-tool execution hook."""
+def register_pre_hook(hook: PreToolHook, *, fail_closed: bool = False):
+    """Register a pre-tool hook.
+
+    ``fail_closed`` marks a safety-enforcement hook: if its own policy cannot
+    be evaluated, the runner refuses the call instead of treating an exception
+    as an optional observer's failure. Ordinary hooks retain their historical
+    logged-continue contract.
+    """
     _pre_hooks.append(hook)
-    logger.debug('[Hooks] Registered pre-tool hook: %s', hook.__name__)
+    if fail_closed:
+        setattr(hook, '_tofu_fail_closed', True)
+    logger.debug('[Hooks] Registered pre-tool hook: %s%s', hook.__name__,
+                 ' (required)' if fail_closed else '')
 
 
 def register_post_hook(hook: PostToolHook):
@@ -179,6 +188,23 @@ def speculative_pre_hooks_safe(tool_name: str, args: dict, task: dict) -> bool:
     return True
 
 
+def _is_fail_closed_pre_hook(hook) -> bool:
+    return getattr(hook, '_tofu_fail_closed', False) is True
+
+
+def _safety_pre_hook_failure(tool_name: str) -> HookResult:
+    """A safe refusal that never echoes the policy error or its arguments."""
+    return HookResult(
+        action='block',
+        message=(f'Tool blocked: the required safety policy for {tool_name} could '
+                 'not be evaluated. The tool was not executed.'),
+        additional_context=(
+            'A safety pre-hook failed closed. Do not retry the identical call '
+            'until the policy is readable and can be evaluated; independent '
+            'work may continue.'),
+    )
+
+
 def run_pre_hooks(tool_name: str, args: dict, task: dict) -> HookResult | None:
     """Run all pre-tool hooks.
 
@@ -193,6 +219,19 @@ def run_pre_hooks(tool_name: str, args: dict, task: dict) -> HookResult | None:
             try:
                 result = hook(tool_name, args, task)
             except Exception as e:
+                if _is_fail_closed_pre_hook(hook):
+                    observation['errors'] += 1
+                    from lib.llm.llm_errors import AbortedError
+                    if isinstance(e, AbortedError):
+                        # Stop/cancellation is not an unreadable policy outcome.
+                        raise
+                    # Do not log the exception text or traceback: a policy
+                    # parser may include an operator/user URL in it.
+                    logger.error(
+                        '[Hooks] Required pre-hook %s could not evaluate %s '
+                        '(%s); refusing the call before execution',
+                        hook.__name__, tool_name, type(e).__name__)
+                    return _safety_pre_hook_failure(tool_name)
                 observation['errors']+=1
                 logger.warning('[Hooks] Pre-hook %s failed for %s: %s',
                                hook.__name__, tool_name, e, exc_info=True)
@@ -381,15 +420,32 @@ def _run_command_safety_hook(tool_name: str, args: dict,
 
 
 def _blocked_url_hook(tool_name: str, args: dict, task: dict) -> HookResult | None:
-    """Refuse tool calls transferring a search.skip_domains-blocked URL."""
-    from lib.search.url_access import url_argument_blocklist_hook
-    return url_argument_blocklist_hook(tool_name, args, task)
+    """Refuse tool calls transferring a search.skip_domains-blocked URL.
+
+    The URL policy is a safety-enforcement boundary. If its settings or
+    matcher cannot be read, refuse instead of letting the helper's exception
+    become permission; a Stop is still propagated as cancellation.
+    """
+    try:
+        from lib.search.url_access import url_argument_blocklist_hook
+        return url_argument_blocklist_hook(tool_name, args, task)
+    except Exception as error:
+        from lib.llm.llm_errors import AbortedError
+        if isinstance(error, AbortedError):
+            raise
+        # Never include the exception text: a parser/configuration failure
+        # may contain an operator or user URL.
+        logger.error(
+            '[Hooks] URL safety policy could not evaluate %s (%s); '
+            'refusing the call before execution',
+            tool_name, type(error).__name__)
+        return _safety_pre_hook_failure(tool_name)
 
 
 # Register built-in hooks
 register_post_hook(_empty_result_marker_hook)
 register_pre_hook(_run_command_safety_hook)
-register_pre_hook(_blocked_url_hook)
+register_pre_hook(_blocked_url_hook, fail_closed=True)
 
 
 __all__ = [

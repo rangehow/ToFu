@@ -52,6 +52,7 @@ describe('explicit 429 fallback offer', () => {
     ['generic retry', { ...direct, detailKey: 'stream.phase.retryGeneric', detailArgs: {} }, turn, target, false],
     ['network wait', { ...direct, detailKey: 'stream.phase.retryCooldownWait', detailArgs: { reasonKey: 'stream.retryReason.networkRecovery' } }, turn, target, false],
     ['quota wait', { ...direct, detailKey: 'stream.phase.waitingQuotaReset', detailArgs: {} }, turn, target, false],
+    ['quota wait with no reset', { ...direct, detailKey: 'stream.phase.waitingQuotaRecovery', detailArgs: {} }, turn, target, false],
     ['wrong phase', { ...direct, phase: 'waiting_model' }, turn, target, false],
     ['no current model', { ...direct, model: undefined }, turn, target, false],
     ['no exact attempt', direct, { ...turn, currentAttemptId: null }, target, false],

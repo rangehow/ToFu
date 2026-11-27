@@ -79,6 +79,54 @@ and [frame metadata API](https://developer.chrome.com/docs/extensions/reference/
 provide the required identity without new permissions, caches or tuning knobs.
 Verify the frame authority/extension contracts and packaged Chromium journeys.
 
+### Interactive-element document receipt
+
+Problem: `get_interactive_elements` used `tabs.get` before a load wait or SPA
+re-enumeration, then labelled the injected collector's result with that earlier
+tab URL/title. A navigation could therefore attribute one document's elements
+to another document. The tab snapshot is still used for the existing protected-
+page check; it is not evidence of the document that executed later.
+
+Decision: extension 5.9.2 samples `location.href` and `document.title` at the
+start of the synchronous collector in its own page realm. The worker binds the
+final enumeration to the same `executeScript` envelope's Chrome `frameId` and
+`documentId`, adding `documentIdentity: {tabId, frameId, documentId}`. It
+requires exactly one main-frame result and a nonempty document ID; missing
+results/IDs are an explicit error, not an empty page or a fabricated identity.
+The retry's own result supplies the identity; neither the initial tab nor a
+post-execution tab lookup labels it. This command is main-frame-only and
+rejects explicit subframe or document-pinning requests rather than ignoring
+them. The page metadata is an execution-time sample, not a promise that the
+URL/title cannot subsequently change within the same document.
+
+`lib/browser/element_receipt.py` is the single result acceptance owner, called
+at the public local/relay command boundary for all consumers, including element
+reads, text resolution and compound operations. It checks the requested tab,
+main frame, document ID and result shape, then applies the exact owner's live
+browser read policy to the raw sampled URL. A denied or unverifiable result is
+withheld with a content-free error. The existing pre-dispatch and pre-claim
+operator/skip-domain checks remain in place; this additional acceptance check
+is not a replacement for them and does not prevent execution that already
+occurred during a navigation. The receipt relies on an authenticated extension
+and Chrome API behavior, not cryptographic attestation of a hostile extension.
+
+Older extensions or Chromium variants that do not supply this identity cannot
+prove it: only this command returns an explicit unknown/upgrade error; unrelated
+commands keep their existing behavior. New workers add fields that old servers
+can ignore. Both manifests remain MV3 without a declared Chrome-version floor,
+and no new permission or capability is requested. The project's existing
+[Chrome scripting API reference](https://developer.chrome.com/docs/extensions/reference/api/scripting#type-InjectionTarget)
+documents document targeting; offline synthetic probes alone do not establish
+the first supported Chrome version or prove API behavior across browsers. Real
+Chromium/platform and old-extension verification require a separately authorized
+isolated browser test. Tests: `test_browser_interactive_identity.py`, adjacent
+frame/poll/auth/ban contracts, and extension/store packaging parity.
+
+Alternatives rejected: using `tabs.get` before or after injection races
+navigation; matching only the URL or frame ID cannot distinguish same-URL
+replacement documents; assuming old receipts are current fabricates evidence;
+a new debugger session or permission is unnecessary for this result contract.
+
 ### Research origin continuity
 
 Problem: research checked the initial and final tab origins but could collect a
@@ -331,6 +379,45 @@ Decision: the API host remains the single bridge owner. At background-service st
 Alternatives considered: moving the registry into the execution host would require the API to forward every poll and every panel read the other way; a durable shared registry would turn transient liveness into stored state.
 
 Verification: `tests/browser/test_browser_bridge_relay.py` drives a real separate owner process (availability, owner scoping, protocol snapshot, command round trip), token refusal, missing owner, cancellation withdrawal and role selection. The desktop bridge uses the same transport (`lib/runtime/loopback_relay.py`) through its own relay ([remote execution](remote_execution.md#bridge-owner-across-the-apiexecution-split)).
+
+### Task Stop at the browser queue
+
+Problem: a task's Stop event reached `BrowserToolRuntime` but not its sender;
+a command could remain claimable or accept a late receipt while the task was
+stopping. Even with the event forwarded, the queue's wait thread and an
+extension poll can run concurrently.
+
+Decision: the runtime passes the same task event through the existing
+owner/device queue facade. The queue owner checks that borrowed event at claim
+and settlement under its existing command lock; the first accepted receipt
+wins, and an owner/device mismatch cannot settle or cancel another command.
+A Stop observed before claim withdraws that command; a Stop observed after
+claim withdraws its wait and rejects a later receipt, but cannot undo an
+external action already handed to the extension. The local event check is the
+claim/settlement linearization point. In the split-host case the relay's EOF
+signals the owner-side event, so the owner can only act once it observes that
+signal; no transport can retract an action already claimed. A receipt accepted
+before Stop cannot be replaced by a duplicate; whether it has reached the tool
+collector before Stop remains a separate execution-settlement decision. Task/Turn
+terminal publication stays with the existing execution owner.
+
+Alternatives rejected: a second cancellation registry or timeout would create
+another authority; merely cancelling the waiter leaves a claim/receipt race;
+pretending claimed browser effects were undone is not truthful. Callers whose
+custom sender receives a runtime with a cancellation event must accept the
+existing `cancel_event` keyword; callers without an event retain the prior sender
+call shape. `browser_tool_domain` and `browser_tool_access` accept the same
+optional `cancellation` used by dispatch: a Stop before an authorization grant
+or its lookup creates no new authority, and a Stop during the lookup interrupts
+it; the existing read/write policy decision itself is unchanged. An approval
+already won by the human remains real, but if Stop is observed before the grant
+and receipt commit, execution does not receive it. The turn pipeline passes
+that same event only to its two existing automatic browser-demotion checks; a
+refusal still falls back to the ordinary approval path.
+
+The queue boundary's focused specifications are `test_browser_task_queue_stop.py`
+and the access/approval stop boundaries in `test_browser_access_stop.py`; queue
+ownership, Turn and approval/consumer neighbors run with fake devices and no network.
 
 ### Agent connection failures
 
@@ -591,6 +678,68 @@ Verification: `test_browser_v2_surface.py` pins automation-only seeding, the `li
 | Cleanup | allowed | resources owned by the lease |
 
 A write approval is durable only for its exact scope. It does not cross to a subdomain, redirect target, profile, browser, or owner. New grants require the target device to be connected for the authenticated owner. Audit projections never include cookies, credentials, page bodies, uploads, or raw script data. Browser URLs in diagnostics retain only their HTTP(S) origin; userinfo, path, query, fragment, and URLs embedded by exceptions are discarded fail-closed. File-completion audits retain domains, byte count and digest, never the response filename or URL.
+
+### Browser URL display projection
+
+Problem: a tab URL may contain an OAuth temporary code or state that is unknown
+to the known-credential store. Returning the URL before handler presentation
+publishes it to the timeline as well as model and canonical result. Query
+normalization also altered ordinary Unicode and escaped URLs.
+
+Decision: `network_evidence.redact_url` is the URL-display projection used by
+the existing network inventory, content evidence, research analysis and DevTools
+URL call sites. It strips userinfo and fragments, masks recognized credential,
+OAuth and vendor-signature query values including repeated or encoded names and
+recognizable nested assignments, and withholds malformed or ambiguous components.
+`browser.presentation.BrowserPresentation` composes that projection with the
+existing owner/tenant-scoped known-credential authority for browser display text
+and independent canonical parts. The browser task handler applies it **before**
+the result event, snippet clipping and canonical settlement for tab, page,
+research, DevTools, JS, history, cookie and interaction tools; input-derived
+browser labels project a copy before clipping. The task's authenticated principal, tenant and any bound
+request repository are validated when re-establishing the credential scope in a
+bounded worker; invalid identity or a reported scope/display failure withholds the
+result before browser execution. Nested scopes restore their prior context. The
+known-credential authority's own durable-source fallback can return a partial or
+cached set, so it does not guarantee discovery of every known credential.
+
+Tab enumeration validates every row, then withholds a pending tab with no URL or
+a row whose original URL is unparseable, denied, or operator-banned while still
+listing other safe rows. A structurally malformed row fails the whole list with
+a typed error rather than looking empty; an unreadable policy fails closed. The
+header distinguishes `shown` from `withheld`, and only safe automation rows seed
+the working tab.
+
+Navigation results and action receipts compare/send the original URLs and
+preserve the selected tab ID, but check the current read policy on the original
+destination before displaying its title/URL; a cross-domain redirect is shown
+as withheld rather than as a redacted navigable-looking URL. Cached titles likewise require a current owner/device match and a
+parseable original URL allowed by live policy; an unprovable title is withheld,
+not an authorization for a new read. Ordinary titles and query bytes remain
+intact when safe. This is a **display value, not a navigable credential**:
+authorization, navigation, tab selection and change comparison use the original
+URL. A changed URL is not published as a source link or suggested as a redacted
+navigation target. The legacy element-read content filter rechecks the original
+owner/domain/operator policy and receives only projected text; it uses the
+original source URL only when that URL is unchanged by projection. If the URL
+is sensitive or cannot be proved, filtering is skipped and the result explicitly
+says it is not relevance-filtered. No projected URL becomes a cache key. The
+filter's existing API returns identical raw text for several outcomes, including
+budget exhaustion, so the browser cannot distinguish those individual outcomes.
+Preview/screenshot presentation is a separate owner.
+
+Alternatives rejected: relying on known values misses freshly issued OAuth
+values and runs too late for early events; redacting all ordinary queries loses
+search and pagination; widening text redaction to all business data changes
+unrelated behavior. Named-shape and known-value projection cannot identify every
+opaque path, provider-specific signature, or unknown value in an ordinary field.
+`content.observed_url` independently decides whether observed links are admitted
+as navigable; this display policy does not expand that authority. Verify the
+synthetic registered-handler, canonical and network-evidence cases in
+`tests/browser/test_browser_url_display_security.py`,
+`tests/browser/test_browser_url_rework_security.py`,
+`tests/browser/test_browser_js_display_metadata.py` and the display-label
+compatibility cases in `tests/tools/test_tool_display_readability.py`.
 
 ## Adapter contract
 

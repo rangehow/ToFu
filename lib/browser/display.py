@@ -117,8 +117,8 @@ _DISPLAY_HANDLERS = {
 }
 
 
-def browser_tool_display(fn_name, fn_args):
-    """Return a deterministic label, or a clear invalid-argument label."""
+def browser_tool_display(fn_name, fn_args, *, owner_user_id=None):
+    """Project a copy of display arguments before any label is clipped."""
     from lib.browser.dispatch import normalize_browser_args
 
     try:
@@ -126,4 +126,14 @@ def browser_tool_display(fn_name, fn_args):
     except ValueError:
         return f'{fn_name} (invalid arguments)'
     handler = _DISPLAY_HANDLERS.get(fn_name)
-    return handler(args) if handler is not None else fn_name
+    if handler is None:
+        return fn_name
+    if fn_name == 'browser_preview_page':
+        return handler(args)  # separate preview presentation owner
+    from .presentation import BrowserPresentation
+    presentation = BrowserPresentation(owner_user_id)
+    if not presentation.available:
+        return f'{fn_name} (display withheld)'
+    shown = {key: presentation.text(value) if isinstance(value, str) else value
+             for key, value in args.items()}
+    return handler(shown)

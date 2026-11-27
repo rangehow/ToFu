@@ -1945,6 +1945,11 @@ const probes = {
   'preseedAddress:prefixConfigured': preseedAddressProbe,
   'preseedAddress:prefixPreseed': preseedAddressProbe,
   frameAuthority: () => require('./support/browser_frame_authority_probe.cjs')({context, chrome, vm}),
+  ...Object.fromEntries(['loading', 'retry', 'after', 'normal', 'subframe',
+    'requestedSubframe', 'requestedDocument', 'noDocumentId', 'noFrameId',
+    'emptyInjection', 'concurrent', 'reconnect'].map(scenario => [
+    `interactiveIdentity:${scenario}`, () => require('./support/browser_interactive_identity_probe.cjs')(
+      {context, chrome, vm, scenario})])),
   authBackoff: authBackoffProbe,
   pollCommandResourceFailure: pollCommandResourceFailureProbe,
   ...Object.fromEntries(['start', 'wait'].map(kind => [

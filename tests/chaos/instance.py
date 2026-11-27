@@ -30,8 +30,10 @@ from pathlib import Path
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -198,10 +200,35 @@ class ChaosInstance:
         return dict(zip(names, struct.unpack_from('10Q', path.read_bytes())))
 
     # lifecycle -------------------------------------------------------------
+    def _require_fresh_faultfs_root(self) -> None:
+        """Refuse to inject faults into existing or non-temporary state.
+
+        A chaos instance owns its complete data root; it must never arm the
+        preload over a caller's existing data, or follow a root symlink out of
+        the temporary directory. The kernel sandbox still owns isolation from
+        other paths and processes; a caller can choose TMPDIR itself.
+        """
+        temporary = Path(tempfile.gettempdir()).resolve()
+        if self.root == temporary or not self.root.is_relative_to(temporary):
+            raise ValueError('faultfs requires a root inside the temporary directory')
+        try:
+            root_stat = self.root.stat()
+        except FileNotFoundError:
+            return
+        if (not stat.S_ISDIR(root_stat.st_mode) or root_stat.st_uid != os.getuid()
+                or root_stat.st_mode & 0o077):
+            raise ValueError('faultfs requires an owner-private directory')
+        if next(self.root.iterdir(), None) is not None:
+            raise ValueError('faultfs requires an empty directory')
+
     def start(self) -> 'ChaosInstance':
+        if self._want_faultfs:
+            self._require_fresh_faultfs_root()
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if self._want_faultfs:
+            self._require_fresh_faultfs_root()
         from serverctl_pkg.execution_service import ExecutionService
         from serverctl_pkg.native_storage_service import NativeStorageService
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self._want_faultfs:
             self.faultfs = self._build_faultfs()
             self.set_medium(fsync_us=0, enospc=False)

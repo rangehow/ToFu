@@ -73,6 +73,36 @@ to the standalone package as `tofu_search/generated_url_blocklist.py` by
   stripping `www`, ports, path case, or single-label hosts. Unblock removes
   only the same rule scope (case and ignored scheme do not distinguish it).
   The optimizer's separate fetch-quality list retains its own normalization.
+  A Settings Save of the whole Search tab preserves every saved `search`
+  member its body omits: updating only `gateway` (an older client, or a
+  partial save) must not silently delete `skip_domains`, its schema or the
+  optimizer-owned `fetch_skip_domains`. An omitted schema-1 list keeps its
+  exact raw entries and missing schema, so its historical seeded fetch-quality
+  defaults never become operator bans merely because an unrelated setting was
+  saved; only an explicitly present list performs the documented schema-2
+  migration. An explicitly present `skip_domains` must be a JSON list: `[]`
+  is an authorized clear, and `null` or another type is rejected instead of
+  being read as an empty list that silently drops every ban. List elements are
+  checked by the same authoritative parser before any write: documented inert
+  forms (blank text, a bare `*`, a non-HTTP scheme) remain admissible, while a
+  non-string or an entry the matcher cannot compare safely (for example an
+  unsupported host wildcard) returns a typed 400 and leaves the saved file and
+  effective rules untouched. Other settings
+  sections and unrelated saved fields are likewise untouched by a partial
+  save, while retired search tuning keys remain dropped. This is an omission
+  rule inside the one Settings writer, not a second policy or permission
+  bypass: an authenticated Settings Save that sends an explicit clear still
+  clears, per the existing route authorization.
+
+Refusals match the original input, then project only the displayed rule and URL:
+userinfo and fragments are removed, recognized credential values and the bound
+owner's known values are redacted, and query arguments are withheld because a
+shell token can end partway through a known credential. Normal host/path and the
+operator-ban reason remain visible when safe. An unprovable task identity or
+credential scope produces a generic refusal without input details; an
+unreadable operator policy is a generic fail-closed block. Neither turns a
+blocked URL into an allowed one. This applies to the shared pre-hook refusal
+text, not to matching, navigation or the supplied tool arguments.
 
 **Problem:** Requests and WHATWG prepare URLs differently from raw user input,
 so Unicode, escaped paths, normalized dot segments, IPv6 spelling and omitted
@@ -218,6 +248,18 @@ matched; the direct HTTP path may still be used under the canonical matcher.
 Matching is configuration, not a new tuning knob: no threshold, count or
 sampling behaviour was added.
 
+**Pre-tool safety hooks fail closed.** `register_pre_hook(..., fail_closed=True)`
+marks a safety-enforcement hook. If its policy cannot be
+read or evaluated, or it raises an ordinary exception, the common
+`run_pre_hooks` owner returns a safe blocking result before the handler,
+provider or browser/command queue; it does not log or expose the exception
+body, which may contain a URL. A cancellation still propagates as cancellation.
+The registered URL hook is marked this way, and its exception path returns the
+same observable refusal. Ordinary extension hooks without the marker retain
+the existing logged-continue contract, and an explicit allow, explicit block,
+empty rule set and normal ban change keep their existing results. The marker is
+part of hook registration policy, not a runtime setting or retry/tuning knob.
+
 **Alternatives rejected.** Keeping host-only matching and adding a second
 `skip_url_prefixes` setting would split one operator intent across two lists
 and require every consumer to learn both; blocking whole hosts would break
@@ -228,7 +270,9 @@ pages would leak the URL and snippet before filtering and cost a page read.
 (grammar, boundary and precedence, run against the generated copy) and
 `test_url_blocklist_surfaces.py` and `test_reader_handlers.py` (bans versus
 fetch-quality skips), `tests/tasks_pkg/test_url_blocklist_hook.py` (shell and
-browser refusals), `tests/search/test_saved_domain_lists.py` (schema-1 read,
+browser refusals), `tests/tasks_pkg/test_prehook_safety_fail_closed.py`
+(policy-reader failures, zero provider/queue effects, cancellation and ordinary
+optional-hook tolerance), `tests/search/test_saved_domain_lists.py` (schema-1 read,
 import-time lists and the shell hook), `tests/search/test_search_settings.py`
 (entry normalisation), `tests/optimizer/test_optimizer.py` (the optimizer
 writes fetch-quality skips only), `tests/evaluations/test_tb_source_guard.py`

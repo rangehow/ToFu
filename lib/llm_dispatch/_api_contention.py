@@ -6,7 +6,8 @@ provider pacing queue of its slot's quota lane (``LLMDispatcher.pacing_lane``,
 """
 
 import asyncio
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
 import math
 import time
 from lib.log import get_logger
@@ -177,7 +178,8 @@ def _provider_wait_scope(state, seconds, *, cause: str,
         # The per-slice wait tick reads this same deadline, so its HUD frame
         # cannot replace the provider reset with a generic "waiting" label.
         previous = float(getattr(state, 'provider_wait_until', 0.0) or 0.0)
-        state.provider_wait_until = time.time() + seconds
+        state.provider_wait_until = (
+            time.time() + seconds if cause_fields.get('provider_named', True) else 0.0)
         try:
             with scope as value:
                 yield value
@@ -185,6 +187,62 @@ def _provider_wait_scope(state, seconds, *, cause: str,
             state.provider_wait_until = previous
 
     return _published()
+
+
+def _find_quota_wait(state, dispatcher, capability, *, prefer_model, strict_model):
+    if state.active_quota is None:
+        return None
+    wait = dispatcher.quota_wait(
+        state.active_quota, capability, prefer_model=prefer_model, strict_model=strict_model,
+        exclude_models=state.eff_exclude_models(), exclude_keys=state.eff_exclude_keys(),
+        exclude_pairs=state.eff_exclude_pairs())
+    if wait is not None:
+        state.note_quota_wait()
+        if state.held_pairs:
+            return replace(wait, repick_in=min(wait.sleep_seconds, state.held_probe_delay_s()))
+    return wait
+
+
+@contextmanager
+def _quota_wait_scope(state, wait):
+    seconds = wait.sleep_seconds
+    if wait.reset_at is not None:
+        seconds = min(seconds, max(0.0, wait.reset_at - time.time()))
+    if not seconds:
+        yield 0.0
+        return
+    previous = state.provider_wait_cause
+    state.provider_wait_cause = {
+        'model': wait.model, 'provider': wait.provider, 'reason': wait.reason,
+        # A named reset is honored even if an unobservable top-up is earlier.
+        'action': '' if wait.provider_named else wait.action,
+        'provider_named': wait.provider_named, 'dispatch_recovery': True,
+        'provider_reset_at': wait.reset_at,
+    }
+    signature = (wait.model, wait.provider, wait.reason, wait.reset_at)
+    try:
+        with _provider_wait_scope(state, seconds, cause=wait.reason,
+                                  announce=signature != state.quota.announced):
+            state.quota.announced = signature
+            yield seconds
+    finally:
+        state.provider_wait_cause = previous
+
+
+def _wait_for_quota(state, wait, abort_check):
+    with _quota_wait_scope(state, wait) as seconds:
+        if seconds:
+            _await_gate_openings(wait.openings, seconds, state=state,
+                                 abort_check=abort_check, abort_signal=state.quota.abort_signal,
+                                 any_open=True)
+
+
+async def _wait_for_quota_async(state, wait, abort_check):
+    with _quota_wait_scope(state, wait) as seconds:
+        if seconds:
+            await _await_gate_openings_async(wait.openings, seconds, state=state,
+                                             abort_check=abort_check, abort_signal=state.quota.abort_signal,
+                                             any_open=True)
 
 
 def _current_task_publisher():
@@ -310,8 +368,8 @@ def _log_admission_wait(log_prefix, started, gates, opened, *, state) -> None:
 
 @timed_stage('dispatcher_wait')
 def _await_gate_openings(openings, seconds, *, state, abort_check,
-                         wait_tick=None, wait_cause='') -> bool:
-    """Wait until every gate in *openings* opens (True) or *seconds* pass.
+                         wait_tick=None, wait_cause='', abort_signal=None, any_open=False) -> bool:
+    """Wait for a gate group; alternatives wake on any, serial gates on all.
 
     Abortable like ``abortable_sleep``; the whole wait is dispatcher
     backpressure in ``state``'s queue-wait accounting. Each poll slice
@@ -323,52 +381,72 @@ def _await_gate_openings(openings, seconds, *, state, abort_check,
     started = time.monotonic()
     deadline = started + seconds
     try:
-        for opening in openings:
-            while not opening.is_set():
-                if abort_check is not None and abort_check():
-                    raise AbortedError(
-                        'User aborted during shared-contention admission')
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                _note_dispatch_wait()
-                _notify_wait_tick(wait_tick, wait_cause, '[Dispatch]')
-                opening.wait(remaining if abort_check is None
-                             else min(remaining, ABORT_POLL_INTERVAL_S))
+        for group in ((openings,) if any_open else ((opening,) for opening in openings)):
+            with _cancellable_opening(group, abort_signal) as wake:
+                while not any(opening.is_set() for opening in group):
+                    if (abort_signal is not None and abort_signal.is_set()
+                            or abort_check is not None and abort_check()):
+                        raise AbortedError('User aborted during provider admission')
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    _note_dispatch_wait()
+                    _notify_wait_tick(wait_tick, wait_cause, '[Dispatch]')
+                    wake.wait(remaining if abort_check is None
+                              else min(remaining, ABORT_POLL_INTERVAL_S))
         return True
     finally:
         state.record_queue_wait(started)
 
 
+@contextmanager
+def _cancellable_opening(group, abort_signal):
+    if len(group) == 1 and abort_signal is None:
+        yield group[0]
+        return
+    import threading
+    wake = threading.Event()
+    with ExitStack() as subscriptions:
+        for signal in group:
+            subscriptions.callback(signal.subscribe_event(wake).close)
+        if abort_signal is not None:
+            subscriptions.callback(abort_signal.subscribe_event(wake).close)
+        yield wake
+
+
 async def _await_gate_openings_async(openings, seconds, *, state,
                                      abort_check, wait_tick=None,
-                                     wait_cause='') -> bool:
-    """Async :func:`_await_gate_openings`: an opening wakes this loop."""
+                                     wait_cause='', abort_signal=None, any_open=False) -> bool:
+    """Async counterpart to :func:`_await_gate_openings`."""
     from lib.llm import AbortedError
     from lib.llm._transport import ABORT_POLL_INTERVAL_S
     started = time.monotonic()
     deadline = started + seconds
+    stop = abort_signal.subscribe_async() if abort_signal is not None else None
     try:
-        for opening in openings:
-            subscription = opening.subscribe_async()
-            try:
-                while not subscription.future.done():
-                    if abort_check is not None and abort_check():
-                        raise AbortedError(
-                            'User aborted during shared-contention admission')
+        for group in ((openings,) if any_open else ((opening,) for opening in openings)):
+            with ExitStack() as subscriptions:
+                changes = tuple(opening.subscribe_async() for opening in group)
+                for change in changes:
+                    subscriptions.callback(change.close)
+                changed = tuple(change.future for change in changes)
+                wakes = (*changed, stop.future) if stop else changed
+                while not any(future.done() for future in changed):
+                    if (stop and stop.future.done() or abort_check is not None and abort_check()):
+                        raise AbortedError('User aborted during provider admission')
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return False
                     _note_dispatch_wait()
                     _notify_wait_tick(wait_tick, wait_cause, '[Dispatch]')
                     await asyncio.wait(
-                        (subscription.future,),
+                        wakes, return_when=asyncio.FIRST_COMPLETED,
                         timeout=(remaining if abort_check is None
                                  else min(remaining, ABORT_POLL_INTERVAL_S)))
-            finally:
-                subscription.close()
         return True
     finally:
+        if stop is not None:
+            stop.close()
         state.record_queue_wait(started)
 
 
@@ -638,7 +716,6 @@ def _note_paced_send_refused(state, error) -> None:
     ticket = getattr(state, 'pacing_ticket', None)
     if ticket is None:
         return
-    from dataclasses import replace
     from lib.llm.llm_errors import is_subscription_quota_error
     from lib.llm_dispatch.quota_watch import minute_limit
     state.pacing_ticket = None

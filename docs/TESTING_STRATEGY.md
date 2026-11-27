@@ -795,8 +795,10 @@ suites through Git recursively, resolves mandatory guards to their current paths
 and refuses missing guards or failed/empty discovery. Removed tests cannot remain
 selected from cache. NUL-delimited Git output preserves names and both endpoints
 of renames; nested fixtures select their subtree. Cache replacement is atomic and
-advisory. The execution tier consistently selects offline unit/API cases and
-excludes visual, slow and live-model markers, even when selection is broadened.
+advisory. Literal repository-path dependencies include `packages/` as well as
+`scripts/`; a cache-format change rebuilds old reference entries before reuse.
+The execution tier consistently selects offline unit/API cases and excludes
+visual, slow and live-model markers, even when selection is broadened.
 Static imports/literal references are incomplete for dynamic and transitive
 behavior: the selector remains an inner-loop hint, never a publication gate.
 Use maintained domain/release commands in project gate configuration; the

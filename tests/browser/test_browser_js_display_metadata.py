@@ -12,6 +12,19 @@ pytestmark = pytest.mark.unit
 
 
 @pytest.fixture(autouse=True)
+def _synthetic_presentation_authorities(monkeypatch):
+    """Title metadata tests never consult real policy or credential stores."""
+    from lib.tool_results.credential_redaction import KnownCredentialRedactor
+    synthetic = KnownCredentialRedactor.build([])
+    monkeypatch.setattr('lib.tool_results.credential_redaction.known_credential_redactor',
+                        lambda **kwargs: synthetic)
+    # Synthetic owner policy only; the production presentation boundary
+    # still requires a parseable, owner-allowed original URL.
+    monkeypatch.setattr('lib.browser.access.is_read_allowed', lambda _owner, raw: bool(raw))
+    monkeypatch.setattr('lib.search.url_access.blocked_url_message', lambda *args, **kwargs: None)
+
+
+@pytest.fixture(autouse=True)
 def _clear_title_cache():
     _reset_for_tests()
     yield
@@ -19,16 +32,16 @@ def _clear_title_cache():
 
 
 def test_cached_title_is_pre_execution_and_owner_device_scoped():
-    ingest_tab_list('42', 'chosen', [{'id': 71, 'title': 'Before title'}])
-    ingest_tab_list('42', 'other', [{'id': 71, 'title': 'Wrong device'}])
+    ingest_tab_list('42', 'chosen', [{'id': 71, 'title': 'Before title', 'url': 'https://a.test/page'}])
+    ingest_tab_list('42', 'other', [{'id': 71, 'title': 'Wrong device', 'url': 'https://a.test/page'}])
     calls = []
     metadata = {}
 
     def send(command, params, **authority):
         calls.append((command, params, authority))
         if command == 'list_tabs':
-            return [{'id': 71, 'title': 'Before title'}], None
-        ingest_tab_list('42', 'chosen', [{'id': 71, 'title': 'After title'}])
+            return [{'id': 71, 'title': 'Before title', 'url': 'https://a.test/page'}], None
+        ingest_tab_list('42', 'chosen', [{'id': 71, 'title': 'After title', 'url': 'https://a.test/page'}])
         return {'value': 2}, None
 
     runtime = BrowserToolRuntime('42', 'chosen', sender=send, display_metadata=metadata)
@@ -46,7 +59,7 @@ def test_cold_cache_uses_one_existing_list_tabs_then_executes_once():
     def send(command, params, **authority):
         calls.append(command)
         if command == 'list_tabs':
-            return [{'id': 71, 'title': 'T' * 300}, {'id': 99, 'title': 'Other tab'}], None
+            return [{'id': 71, 'title': 'T' * 300, 'url': 'https://a.test/page'}, {'id': 99, 'title': 'Other tab', 'url': 'https://a.test/other'}], None
         return 2, None
 
     runtime = BrowserToolRuntime('42', 'chosen', sender=send, display_metadata=metadata)
@@ -108,8 +121,8 @@ def test_title_is_persisted_in_result_metadata_not_arguments_or_content():
 
 def test_display_title_honors_pinned_device_and_working_scope():
     from lib.tasks_pkg.tool_display import _build_tool_round_entry
-    ingest_tab_list('42', 'chosen', [{'id': 71, 'title': 'Correct page'}])
-    ingest_tab_list('42', 'other', [{'id': 71, 'title': 'Wrong device'}])
+    ingest_tab_list('42', 'chosen', [{'id': 71, 'title': 'Correct page', 'url': 'https://a.test/page'}])
+    ingest_tab_list('42', 'other', [{'id': 71, 'title': 'Wrong device', 'url': 'https://a.test/page'}])
     task = {'_userId': 42, '_cfg': {'browserClientId': 'chosen', 'browserWorkKey': 'workspace'}}
     clients = [{'client_id': 'chosen'}, {'client_id': 'other'}]
     with patch('lib.browser.queue.get_connected_clients', return_value=clients), \
@@ -123,7 +136,7 @@ def test_display_title_honors_pinned_device_and_working_scope():
 
 def test_display_never_uses_disconnected_pinned_device_or_other_owner():
     from lib.tasks_pkg.tool_display import _build_tool_round_entry
-    ingest_tab_list('42', 'other', [{'id': 71, 'title': 'Wrong device'}])
+    ingest_tab_list('42', 'other', [{'id': 71, 'title': 'Wrong device', 'url': 'https://a.test/page'}])
     task = {'_userId': 42, '_cfg': {'browserClientId': 'disconnected'}}
     with patch('lib.browser.queue.get_connected_clients', return_value=[{'client_id': 'other'}]):
         _, row, _ = _build_tool_round_entry('browser_execute_js', {'tab_id': 71}, 'call', '{}',
@@ -142,8 +155,8 @@ def test_working_tab_title_uses_the_executed_work_scope():
     def send(command, params, **authority):
         calls.append((command, params))
         if command == 'list_tabs':
-            return [{'id': 71, 'title': 'Active but wrong', 'active': True},
-                    {'id': 72, 'title': 'Working page'}], None
+            return [{'id': 71, 'title': 'Active but wrong', 'active': True, 'url': 'https://a.test/other'},
+                    {'id': 72, 'title': 'Working page', 'url': 'https://a.test/page'}], None
         return 'ok', None
 
     try:
@@ -157,7 +170,7 @@ def test_working_tab_title_uses_the_executed_work_scope():
 
 
 def test_owner_miss_and_failed_title_lookup_never_skip_or_duplicate_js():
-    ingest_tab_list('99', 'chosen', [{'id': 71, 'title': 'Other owner'}])
+    ingest_tab_list('99', 'chosen', [{'id': 71, 'title': 'Other owner', 'url': 'https://a.test/page'}])
     calls = []
     metadata = {}
 
@@ -174,10 +187,12 @@ def test_owner_miss_and_failed_title_lookup_never_skip_or_duplicate_js():
 
 
 def test_astral_title_respects_browser_units_without_splitting_character():
-    ingest_tab_list('42', 'chosen', [{'id': 71, 'title': 'x' + '😀' * 200}])
+    ingest_tab_list('42', 'chosen', [{'id': 71, 'title': 'x' + '😀' * 200, 'url': 'https://a.test/page'}])
     metadata = {}
-    runtime = BrowserToolRuntime('42', 'chosen', sender=lambda *a, **k: (1, None),
-                                 display_metadata=metadata)
+    snapshot = [{'id': 71, 'title': 'x' + '😀' * 200, 'url': 'https://a.test/page'}]
+    runtime = BrowserToolRuntime(
+        '42', 'chosen', display_metadata=metadata,
+        sender=lambda command, *a, **k: ((snapshot, None) if command == 'list_tabs' else (1, None)))
     assert _handle_execute_js({'tabId': 71, 'code': '1'}, runtime) == '1'
     assert metadata['tabTitle'] == 'x' + '😀' * 119
     assert len(metadata['tabTitle'].encode('utf-16-le')) <= 480
@@ -224,14 +239,14 @@ def test_error_settlement_and_lazy_snapshot_preserve_title_metadata():
 
 
 def test_current_page_title_replaces_stale_cached_title_before_js():
-    ingest_tab_list('42', 'chosen', [{'id': 71, 'title': 'Old navigation page'}])
+    ingest_tab_list('42', 'chosen', [{'id': 71, 'title': 'Old navigation page', 'url': 'https://a.test/old'}])
     calls = []
     metadata = {}
 
     def send(command, params, **authority):
         calls.append(command)
         if command == 'list_tabs':
-            return [{'id': 71, 'title': 'Current page'}], None
+            return [{'id': 71, 'title': 'Current page', 'url': 'https://a.test/current'}], None
         return {'__error': True, 'message': 'failure on current page'}, None
 
     runtime = BrowserToolRuntime('42', 'chosen', sender=send, display_metadata=metadata)
@@ -249,7 +264,7 @@ def test_tab_resolution_list_is_reused_without_another_display_request():
         calls.append(command)
         if command == 'list_tabs':
             return [{'id': 73, 'title': 'Resolved automation page', 'active': True,
-                     'automation': True, 'isClient': False}], None
+                     'automation': True, 'isClient': False, 'url': 'https://a.test/page'}], None
         return 2, None
 
     runtime = BrowserToolRuntime('42', 'chosen', sender=send, work_key='unique-active-test',
@@ -270,3 +285,44 @@ def test_result_display_metadata_contract_keeps_legacy_results_compatible():
         decode('TurnToolRound', {'results': [{'tabTitle': 'T' * 241}]})
     with pytest.raises(ContractViolation):
         decode('TurnToolRound', {'results': [{'tabTitle': 71}]})
+
+
+def test_display_uses_real_task_config_not_a_different_devices_cached_title():
+    from lib.tasks_pkg.tool_display import _build_tool_round_entry
+    ingest_tab_list('42', 'other', [{'id': 71, 'title': 'Other device page', 'url': 'https://a.test/other'}])
+    task = {'_userId': 42, 'config': {'browserClientId': 'chosen'}}
+    clients = [{'client_id': 'chosen'}, {'client_id': 'other'}]
+    with patch('lib.browser.queue.get_connected_clients', return_value=clients):
+        _, row, _ = _build_tool_round_entry('browser_execute_js', {'tab_id': 71}, 'call', '{}',
+                                          0, False, task=task)
+    assert row['query'] == 'Execute JS in tab'
+    assert 'Other device page' not in row['query']
+
+
+@pytest.mark.parametrize('refresh', ['empty', 'missing', 'error'])
+def test_failed_or_complete_refresh_cannot_reuse_disappeared_tab_title(refresh):
+    ingest_tab_list('42', 'chosen', [{'id': 71, 'title': 'STALE TITLE', 'url': 'https://a.test/old'}])
+    metadata = {}
+    def send(command, params, **authority):
+        if command == 'list_tabs':
+            if refresh == 'error':
+                return None, 'offline'
+            if refresh == 'missing':
+                return [{'id': 72, 'title': 'Another tab', 'url': 'https://a.test/new'}], None
+            return [], None
+        return 'ok', None
+    runtime = BrowserToolRuntime('42', 'chosen', sender=send, display_metadata=metadata)
+    assert _handle_execute_js({'tabId': 71, 'code': '1'}, runtime) == 'ok'
+    assert 'tabTitle' not in metadata
+
+
+def test_allowed_cached_title_still_renders_after_policy_validation():
+    """Positive control: the refusal above is not a blanket title removal."""
+    ingest_tab_list('42', 'chosen', [{'id': 71, 'title': 'Allowed page', 'url': 'https://a.test/page'}])
+    metadata = {}
+    snapshot = [{'id': 71, 'title': 'Allowed page', 'url': 'https://a.test/page'}]
+    runtime = BrowserToolRuntime(
+        '42', 'chosen', display_metadata=metadata,
+        sender=lambda command, *a, **k: ((snapshot, None) if command == 'list_tabs' else (1, None)))
+    assert _handle_execute_js({'tabId': 71, 'code': '1'}, runtime) == '1'
+    assert metadata['tabTitle'] == 'Allowed page'

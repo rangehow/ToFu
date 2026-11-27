@@ -72,19 +72,28 @@ def send_browser_command(cmd_type, params=None, timeout=30, *, client_id,
                          owner_user_id, cancel_event=None):
     relay = _relay()
     if relay is None:
-        return _dispatch.send_browser_command(
+        result, error = _dispatch.send_browser_command(
             cmd_type, params, timeout, client_id=client_id,
             owner_user_id=owner_user_id, cancel_event=cancel_event)
-    from lib.browser.bridge_relay import RelayUnavailable, is_cancelled
-    if cancel_event is not None and cancel_event.is_set():
-        return None, 'Browser command cancelled before dispatch'
-    try:
-        result = relay.call('send_command', {
-            'cmd_type': cmd_type, 'params': params or {}, 'timeout': timeout,
-            'client_id': str(client_id or ''), 'owner_user_id': str(owner_user_id or ''),
-        }, wait_seconds=float(timeout), cancel_event=cancel_event)
-    except RelayUnavailable as exc:
-        return None, str(exc)
-    if is_cancelled(result):
-        return None, 'Browser command cancelled'
-    return result[0], result[1]
+    else:
+        from lib.browser.bridge_relay import RelayUnavailable, is_cancelled
+        if cancel_event is not None and cancel_event.is_set():
+            return None, 'Browser command cancelled before dispatch'
+        try:
+            response = relay.call('send_command', {
+                'cmd_type': cmd_type, 'params': params or {}, 'timeout': timeout,
+                'client_id': str(client_id or ''), 'owner_user_id': str(owner_user_id or ''),
+            }, wait_seconds=float(timeout), cancel_event=cancel_event)
+        except RelayUnavailable as exc:
+            return None, str(exc)
+        if is_cancelled(response):
+            return None, 'Browser command cancelled'
+        result, error = response[0], response[1]
+    if cmd_type == 'get_interactive_elements' and not error:
+        from lib.browser.element_receipt import validate_interactive_result
+        element_params = params if isinstance(params, dict) else {}
+        return validate_interactive_result(
+            result, tab_id=element_params.get('tabId'), owner_user_id=owner_user_id,
+            frame_id=element_params.get('frameId'),
+            expected_document_id=element_params.get('expectedDocumentId'))
+    return result, error

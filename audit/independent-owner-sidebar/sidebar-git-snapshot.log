@@ -1,0 +1,39 @@
+UTC snapshot:
+2026-11-27T09:57:25Z
+a6ff46ec93155332991e34e5b3e4d06c5345900e a6ff46ec93155332991e34e5b3e4d06c5345900e
+b60c9db b60c9dbdebfa7ad174dd14752caec10a8103411d
+main ae325371a400ddef4c8a10574cc4b8ec1de80da6
+HEAD b60c9dbdebfa7ad174dd14752caec10a8103411d
+candidate parents:
+b60c9dbdebfa7ad174dd14752caec10a8103411d
+main parents:
+b60c9dbdebfa7ad174dd14752caec10a8103411d 6acfa65db45a29bf02a1a86ca94a7fdfb069972f
+candidate vs main merge base:
+b60c9dbdebfa7ad174dd14752caec10a8103411d
+candidate...main commit counts (candidate only, main only):
+1	3
+main and candidate latest subjects:
+ae325371 Add frozen skip-domain vectors and skipped browser spec
+a6ff46ec Fix coordinator loading and reconnect lifecycle
+tracked local status:
+candidate vs old changed source:
+ frontend/src/features/global-router.test.ts        |  18 ++-
+ frontend/src/features/global-router.ts             |   8 +-
+ .../features/project-coordination-entry.test.ts    |  31 ++++-
+ .../src/features/project-coordination-read-join.ts |   3 +
+ .../project-coordination-sidebar-read.test.ts      |  51 ++++++++
+ .../features/project-coordination-surface.test.ts  | 141 ++++++++++++++++++++-
+ .../src/features/project-coordination-surface.ts   | 135 +++++++++++++++-----
+ frontend/src/features/project-coordination.test.ts |  88 +++++++++----
+ frontend/src/features/project-coordination.ts      |  55 +++++---
+ frontend/src/features/world/app.ts                 |  15 ++-
+ frontend/src/features/world/facts.test.ts          |  12 ++
+ frontend/src/features/world/facts.ts               |   4 +
+ frontend/src/features/world/journal.test.ts        |  61 ++++++++-
+ frontend/src/features/world/journal.ts             | 123 +++++++++++-------
+ .../src/features/world/live-office-read.test.ts    |  45 +++++++
+ frontend/src/features/world/live.ts                |  31 +++--
+ .../src/features/world/office-reconnect.test.ts    |  86 +++++++++++++
+ frontend/src/features/world/panel.ts               |   9 ++
+ frontend/src/runtime/sections/presence.js          |   2 +-
+ 19 files changed, 775 insertions(+), 143 deletions(-)

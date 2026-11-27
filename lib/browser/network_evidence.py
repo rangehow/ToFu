@@ -18,12 +18,13 @@ and ``redact_text`` removes them from one text without truncating it.
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import re
 import threading
 import time
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import unquote_plus, urlsplit
 
 from lib.log import get_logger, log_event
 
@@ -152,17 +153,101 @@ def _redact_json(value, *, depth=0, _budget=None, max_string_chars=8192):
     return value
 
 
-def _redact_url(url: str) -> str:
+# URL-only policy: these names are not applied to ordinary business records.
+# Signatures are capabilities; state and code can be OAuth temporaries even
+# when their actual value was never in the known-credentials store.
+_URL_SIGNATURE_KEY = re.compile(
+    r'(?:sig|signature|(?:^|[^a-z])sign)$|^(?:policy|key-pair-id)$', re.I)
+_URL_SECRET_KEYS = frozenset({
+    'code', 'state', 'nonce', 'authorizationcode', 'codeverifier',
+    'codechallenge', 'oauthverifier', 'authkey', 'accesskeyid',
+    'awsaccesskeyid', 'assertion', 'clientassertion', 'samlresponse',
+})
+_BAD_URL_ESCAPE = re.compile(r'%(?![0-9a-fA-F]{2})')
+_STILL_ENCODED = re.compile(r'%[0-9a-fA-F]{2}')
+
+
+def _url_sensitive_key(key: str) -> bool:
+    compact = re.sub(r'[^a-z0-9]', '', key.lower())
+    return (bool(_STILL_ENCODED.search(key)) or _is_sensitive_key(key)
+            or compact in _URL_SECRET_KEYS or compact.endswith('state')
+            or bool(_URL_SIGNATURE_KEY.search(key)))
+
+
+def _decode_url_component(value: str) -> str:
+    decoded = html.unescape(unquote_plus(value, errors='strict'))
+    if _STILL_ENCODED.search(decoded):
+        decoded = html.unescape(unquote_plus(decoded, errors='strict'))
+    return decoded
+
+
+def _url_component_is_sensitive(value: str) -> bool:
+    """Recognize nested query credentials without scanning other business data."""
+    decoded = _decode_url_component(value)
+    # Still-encoded layers are ambiguous; withhold rather than recursively
+    # decoding attacker-controlled input without a work bound.
+    if _STILL_ENCODED.search(decoded) or _redact_text(decoded) != decoded:
+        return True
     try:
-        parts = urlsplit(str(url or ''))
-        query = [
-            (key, '[redacted]' if _is_sensitive_key(key) or key.lower() in ('sig', 'signature', 'policy', 'key-pair-id') else _redact_text(val))
-            for key, val in parse_qsl(parts.query, keep_blank_values=True)
-        ]
-        return urlunsplit((parts.scheme, parts.netloc.split('@')[-1], parts.path,
-                           urlencode(query, doseq=True), ''))
-    except (TypeError, ValueError):
-        return _redact_text(str(url or ''))
+        nested = urlsplit(decoded)
+        if nested.netloc and (nested.username is not None or nested.password is not None
+                              or nested.fragment):
+            return True
+    except ValueError:
+        return True
+    for part in re.split(r'[?&#;]', decoded):
+        key, equals, _value = part.partition('=')
+        if equals and _url_sensitive_key(key):
+            return True
+    return False
+
+
+def _redact_url(url: str) -> str:
+    """Safe display only: never use this value for authorization/navigation."""
+    if url is None or url == '':
+        return ''
+    if not isinstance(url, str):
+        return '[URL withheld]'
+    raw = url
+    try:
+        # urlsplit silently removes some controls; refusing avoids comparing a
+        # sanitized interpretation to a different string in the output.
+        if (any(ord(c) < 32 or ord(c) == 127 for c in raw)
+                or _BAD_URL_ESCAPE.search(raw)):
+            return '[URL withheld]'
+        parts = urlsplit(raw)
+        if parts.scheme.lower() in ('http', 'https', 'ws', 'wss') and not parts.hostname:
+            return '[URL withheld]'
+        if parts.netloc:
+            _ = parts.port  # validate malformed ports and bracketed hosts
+            host = parts.hostname or ''
+            decoded_host = unquote_plus(host, errors='strict')
+            if '@' in decoded_host or (':' in decoded_host and ':' not in host):
+                return '[URL withheld]'
+        elif '@' in raw.split('?', 1)[0].split('#', 1)[0]:
+            return '[URL withheld]'
+        base = raw.split('#', 1)[0]  # fragments can be opaque bearer credentials
+        if parts.netloc and '@' in parts.netloc:
+            authority_start = base.find('//') + 2
+            if authority_start < 2 or not base[authority_start:].startswith(parts.netloc):
+                return '[URL withheld]'
+            base = (base[:authority_start] + parts.netloc.rsplit('@', 1)[1]
+                    + base[authority_start + len(parts.netloc):])
+        head, mark, query = base.partition('?')
+        if not mark:
+            return base
+        tokens = re.split(r'([&;])', query)
+        for index in range(0, len(tokens), 2):
+            key, equals, value = tokens[index].partition('=')
+            decoded_key = _decode_url_component(key)
+            if equals and (_url_sensitive_key(decoded_key)
+                           or _url_component_is_sensitive(value)):
+                tokens[index] = key + '=[redacted]'
+            elif not equals and _url_component_is_sensitive(key):
+                tokens[index] = '[redacted]'
+        return head + mark + ''.join(tokens)
+    except (TypeError, ValueError, UnicodeError):
+        return '[URL withheld]'
 
 
 def _network_rows(payload: dict) -> list[dict]:

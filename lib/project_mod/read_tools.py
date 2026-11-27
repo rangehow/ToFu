@@ -478,7 +478,11 @@ def _read_project_file(base, rel_path, start_line=None, end_line=None, _pre_stat
         target = _safe_path(base, rel_path)
     except ValueError as e:
         logger.debug('[Tools] read_file safe_path rejected %s: %s', rel_path, e, exc_info=True)
-        return str(e)
+        # Scoped absolute-read denials say "Access denied" rather than the
+        # standard read-error prefix. Keep their explanation and make the
+        # per-item projection classify the refusal as an error, not success.
+        detail = str(e)
+        return f'Error: {detail}' if detail.startswith('Access denied:') else detail
     # ONE stat for existence/type + size, reused across this read instead of
     # os.path.isfile + os.path.getsize (which each re-stat the file on FUSE).
     try:
@@ -623,75 +627,6 @@ def _normalize_line_range(start_line, end_line):
     return end_line, start_line, True
 
 
-def _merge_same_file_ranges(reads):
-    """Merge overlapping/adjacent ranges for the same file.
-
-    Preserves ``_base`` (per-spec base override for multi-root) and the
-    caller-visible ``_display_path`` through the merge — the first occurrence
-    wins for each resolved base/path group. Equal relative names in distinct
-    roots must not merge into the first root's read.
-    """
-    GAP_THRESHOLD = 40
-    from collections import OrderedDict
-    grouped = OrderedDict()  # (base, path) → list[(sl, el)]
-    base_map = {}            # (base, path) → explicit per-spec base
-    display_path_map = {}    # (base, path) → original caller-visible path
-    for spec in reads:
-        if (not isinstance(spec, dict) or 'path' not in spec
-                or '_path_error' in spec):
-            grouped.setdefault(None, []).append(spec)
-            continue
-        p = spec['path']
-        sl = spec.get('start_line')
-        el = spec.get('end_line')
-        key = (spec.get('_base'), p)
-        grouped.setdefault(key, []).append((sl, el))
-        if key not in base_map and '_base' in spec:
-            base_map[key] = spec['_base']
-        if key not in display_path_map and '_display_path' in spec:
-            display_path_map[key] = spec['_display_path']
-
-    merged = []
-    for key, ranges in grouped.items():
-        if key is None:
-            for spec in ranges:
-                merged.append(spec)
-            continue
-        p = key[1]
-        full_file = any(sl is None and el is None for sl, el in ranges)
-        if full_file:
-            entry = {'path': p}
-            if key in base_map:
-                entry['_base'] = base_map[key]
-            if key in display_path_map:
-                entry['_display_path'] = display_path_map[key]
-            merged.append(entry)
-            continue
-        sorted_ranges = sorted(ranges, key=lambda r: (r[0] or 1, r[1] or float('inf')))
-        combined = []
-        for sl, el in sorted_ranges:
-            if not combined:
-                combined.append([sl, el])
-            else:
-                prev_s, prev_e = combined[-1]
-                if sl is not None and prev_e is not None and sl <= prev_e + GAP_THRESHOLD:
-                    combined[-1][1] = max(prev_e, el) if el is not None else prev_e
-                else:
-                    combined.append([sl, el])
-        for s, e in combined:
-            entry = {'path': p}
-            if key in base_map:
-                entry['_base'] = base_map[key]
-            if key in display_path_map:
-                entry['_display_path'] = display_path_map[key]
-            if s is not None:
-                entry['start_line'] = s
-            if e is not None:
-                entry['end_line'] = e
-            merged.append(entry)
-    return merged
-
-
 
 # Chars served by ONE no-range attachment read. Deliberately below the
 # tool-result persistence threshold (compaction TOOL_RESULT_MAX_CHARS,
@@ -786,12 +721,9 @@ def tool_read_files(base, reads, *, result_items=None, task=None, source_capture
             'Example: {"reads": [{"path": "src/main.py"}]}'
         )
 
-    # Coerce LLM-emitted string line numbers to int. The model
-    # occasionally returns ``start_line: "70"`` instead of ``70`` and
-    # downstream arithmetic (``sl <= prev_e + GAP_THRESHOLD``) crashes
-    # with ``TypeError: can only concatenate str (not "int") to str``.
-    # Preserve malformed values as an invalid explicit bound instead of
-    # silently turning them into ``None`` (a whole-file request).
+    # Coerce LLM-emitted string line numbers to int. Preserve malformed
+    # values as invalid explicit bounds instead of silently turning them
+    # into ``None`` (a whole-file request).
     for spec in reads:
         if not isinstance(spec, dict):
             continue
@@ -805,13 +737,9 @@ def tool_read_files(base, reads, *, result_items=None, task=None, source_capture
                 logger.debug('[Tools] read_files: rejecting non-numeric %s=%r (%s)', k, v, e)
                 spec[k] = 0
 
-    # Repair reversed ranges (start > end) BEFORE merging. Order matters:
-    #   _merge_same_file_ranges sorts by (start, end) and coalesces within
-    #   GAP_THRESHOLD, so a reversed spec batched with another range for the
-    #   same file is absorbed by it and vanishes — the model then receives a
-    #   clean result for lines it never asked for, with NO error. Normalising
-    #   here fixes both that silent case and the lone-spec case (which merely
-    #   errored). Note the swap so the reader sees its call was malformed.
+    # Repair reversed ranges independently and note each correction. Each
+    # original spec remains a separate ordered read: even overlapping or
+    # identical intervals can have independent failures and receipts.
     swapped_paths = []
     for spec in reads:
         if not isinstance(spec, dict):
@@ -822,8 +750,6 @@ def tool_read_files(base, reads, *, result_items=None, task=None, source_capture
             swapped_paths.append(f'{spec.get("path", "?")} ({e_}→{s} read as {s}-{e_})')
             logger.info('[Tools] read_files: reversed line range %s=%s-%s corrected to %s-%s',
                         spec.get('path'), e_, s, s, e_)
-
-    reads = _merge_same_file_ranges(reads)
 
     parts = []
     image_results = {}  # index → dict for __screenshot__ results

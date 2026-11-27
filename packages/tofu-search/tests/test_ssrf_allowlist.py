@@ -3,9 +3,8 @@
 ``allow_private_hosts`` is the EXPLICIT way for a host application to say "I do
 mean to fetch this internal host". The design constraint that shapes every test
 here: the judgement is anchored on the HOSTNAME, never on the resolved IP. An
-internal load balancer rotates its address between lookups (your-llm-gateway.example.com was
-observed as both 10.176.18.71 and 10.192.19.176 within one session), so an
-IP-based allowlist silently rots — while the hostname stays stable.
+internal load balancer can rotate its address between lookups, so an IP-based
+allowlist silently rots while the hostname stays stable.
 """
 
 from unittest import mock
@@ -62,7 +61,7 @@ def test_exact_hostname_entry_admits_that_host():
 def test_parent_suffix_entry_admits_subdomain():
     tofu_search.configure(allow_private_hosts={'internal.example.com'})
     with _resolving_to(PRIVATE_A):
-        assert _host_is_safe('your-llm-gateway.example.com') is True
+        assert _host_is_safe('gateway.internal.example.com') is True
 
 
 @pytest.mark.unit
@@ -74,7 +73,7 @@ def test_allowlist_is_ip_independent_across_lb_rotation():
     tofu_search.configure(allow_private_hosts={'internal.example.com'})
     for addr in (PRIVATE_A, PRIVATE_B):
         with _resolving_to(addr):
-            assert _host_is_safe('your-llm-gateway.example.com') is True, addr
+            assert _host_is_safe('gateway.internal.example.com') is True, addr
 
 
 # ── The allowlist refuses what it does NOT name ──
@@ -92,11 +91,37 @@ def test_non_allowlisted_private_host_still_blocked():
     'notexample_corp.com',
     'internal.example.com.evil.io',     # allowlisted name as a LEFT label
     'xexample_corp.com',
+    'evil-internal.example.com',
+    'notinternal.example.com',
+    'xinternal.example.com',
 ])
 def test_suffix_spoofing_is_rejected(host):
     """Suffix matching is anchored on a dot boundary, so these must not match."""
     tofu_search.configure(allow_private_hosts={'internal.example.com'})
     assert _host_is_allowlisted(host) is False
+
+
+@pytest.mark.unit
+def test_sibling_of_allowlisted_domain_remains_blocked():
+    tofu_search.configure(allow_private_hosts={'internal.example.com'})
+    sibling = 'gateway.example.com'
+    assert _host_is_allowlisted(sibling) is False
+    with _resolving_to(PRIVATE_A):
+        assert _host_is_safe(sibling) is False
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize('blocked', ['10.0.0.1', '127.0.0.1', '169.254.169.254', '::1'])
+@pytest.mark.parametrize('public_first', [True, False])
+def test_non_allowlisted_mixed_dns_answers_are_blocked(blocked, public_first):
+    from tofu_search.fetch.utils import _should_fetch
+
+    tofu_search.configure(allow_private_hosts={'internal.example.com'})
+    addresses = ['8.8.8.8', blocked] if public_first else [blocked, '8.8.8.8']
+    answers = [(2, 1, 6, '', (address, 443)) for address in addresses]
+    with mock.patch('tofu_search.fetch.utils.socket.getaddrinfo', return_value=answers):
+        assert _host_is_safe('gateway.example.com') is False
+        assert _should_fetch('https://gateway.example.com/status') is False
 
 
 @pytest.mark.unit
@@ -118,16 +143,17 @@ def test_loopback_and_metadata_never_admitted_by_a_domain_entry():
 # ── Entry normalization ──
 
 @pytest.mark.unit
-@pytest.mark.parametrize('entry', ['internal.example.com', '.internal.example.com', 'internal.example.com', ' internal.example.com '])
+@pytest.mark.parametrize('entry', ['internal.example.com', '.internal.example.com',
+                                   'INTERNAL.Example.COM.', ' internal.example.com '])
 def test_entry_forms_are_normalized(entry):
     tofu_search.configure(allow_private_hosts={entry})
-    assert _host_is_allowlisted('your-llm-gateway.example.com') is True
+    assert _host_is_allowlisted('gateway.internal.example.com') is True
 
 
 @pytest.mark.unit
 def test_trailing_dot_host_is_normalized():
     tofu_search.configure(allow_private_hosts={'internal.example.com'})
-    assert _host_is_allowlisted('your-llm-gateway.example.com.') is True
+    assert _host_is_allowlisted('gateway.internal.example.com.') is True
 
 
 @pytest.mark.unit
@@ -144,7 +170,7 @@ def test_blank_entries_do_not_admit_everything():
 @pytest.mark.unit
 def test_should_fetch_gate_reflects_the_allowlist():
     from tofu_search.fetch.utils import _should_fetch
-    url = 'https://api.openai.com/ml/modelPlaza/modelInfo'
+    url = 'https://gateway.internal.example.com/status'
     with _resolving_to(PRIVATE_A):
         assert _should_fetch(url) is False
         tofu_search.configure(allow_private_hosts={'internal.example.com'})

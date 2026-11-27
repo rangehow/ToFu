@@ -35,6 +35,10 @@ _VERSIONS = {'python': sys.version.split()[0], 'trafilatura': trafilatura.__vers
              'beautifulsoup4': bs4.__version__, 'lxml': lxml.__version__}
 _SAME_LIBRARIES = all(GOLDEN['versions'][key] == value for key, value in _VERSIONS.items()
                       if key != 'python')
+# The golden records CPython 3.12.13's html.parser; the native port reproduces
+# 3.12.13+ and _native_kernels admits only 3.12.13-3.12.x. The package guidance
+# therefore forbids comparing the corpus on the 3.12.2 dev bridge.
+_SAME_PARSER = sys.version_info[:2] == (3, 12) and sys.version_info >= (3, 12, 13)
 
 _PATHS = ['python'] + (['native'] if _native_kernels.native is not None else [])
 
@@ -48,6 +52,9 @@ def test_corpus_breadth():
 
 
 @pytest.mark.skipif(not _SAME_LIBRARIES, reason='golden recorded with other library versions')
+@pytest.mark.skipif(not _SAME_PARSER,
+                    reason='golden recorded with CPython 3.12.13 html.parser; '
+                           'run under 3.12.13-3.12.x (serving 3.12.16)')
 @pytest.mark.parametrize('path', _PATHS)
 def test_extract_html_text_matches_golden(path, monkeypatch):
     if path == 'python':

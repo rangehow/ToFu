@@ -1196,7 +1196,7 @@ class StreamingToolAccumulator:
                     observed_drift = Event()
                     batch_freshness = fn_args.get('freshness', '')
                     specs = []
-                    for s in queries[:5]:
+                    for s in queries:
                         if isinstance(s, dict):
                             q = s.get('query', '')
                             if isinstance(q, str) and q.strip():

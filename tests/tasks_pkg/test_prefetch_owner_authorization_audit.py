@@ -147,7 +147,7 @@ def test_stop_before_callback_never_enters_provider(harness):
     task['aborted'] = True
     result = callback_then_pipeline(task, fake)
     assert result['before'] == [] and result['after'] == []
-    assert result['status'] != 'done' and result['settled'] != ['ok']
+    assert result['status'] == 'aborted'
 
 
 def test_mismatched_approval_receipt_never_enters_provider(harness):

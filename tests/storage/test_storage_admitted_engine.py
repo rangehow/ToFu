@@ -134,6 +134,48 @@ def test_an_engine_beyond_the_verification_budget_is_refused(tmp_path, root):
     assert sorted(entry.name for entry in root.iterdir()) == []
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='requires Windows directory ACLs')
+def test_windows_admission_launches_private_copy_and_cleans_up(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    monkeypatch.setattr(admitted_engine, '_windows_cache_parent', lambda: tmp_path)
+    legacy = tmp_path / 'tofu-admitted-engines'
+    legacy.mkdir()
+    marker = legacy / 'leave-alone'
+    marker.write_text('untouched')
+    def refuse(_digest):
+        raise RuntimeError('refused')
+
+    python = Path(sys._base_executable)
+    with pytest.raises(RuntimeError, match='refused'):
+        AdmittedEngine.admit(str(python), refuse, max_bytes=_BUDGET)
+    assert list(tmp_path.iterdir()) == [legacy]
+
+    engine = _admit(python)
+    try:
+        other = _admit(python)
+        try:
+            assert other.launch_path() != engine.launch_path()
+        finally:
+            other.close()
+        launch = Path(engine.launch_path())
+        assert launch.parent.parent == tmp_path
+        assert launch.parent != legacy
+        # The Python executable needs its own DLL directory for this probe.
+        env = dict(os.environ, PATH=str(python.parent) + os.pathsep
+                   + os.environ.get('PATH', ''))
+        result = subprocess.run([str(launch), '-I', '-S', '-c', 'print(421)'],
+                                env=env, check=True, capture_output=True,
+                                text=True, timeout=30)
+        assert result.stdout.strip() == '421'
+    finally:
+        engine.close()
+    assert list(tmp_path.iterdir()) == [legacy]
+    assert marker.read_text() == 'untouched'
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX flock lease collection')
 def test_admission_collects_only_copies_no_live_process_leases(tmp_path, root):
     held = _admit(_engine(tmp_path / 'held', b'held-engine'))
     released = _admit(_engine(tmp_path / 'released', b'released-engine'))

@@ -1,13 +1,15 @@
-"""Windows ownership for an admitted paper command and all its descendants.
+"""Windows process-tree ownership through a kill-on-close Job Object.
 
-The supervisor holds the handle. Closing it, including on supervisor exit,
-retires the whole job; admission precedes the worker's private start marker.
+Bind a parked child before releasing its start marker, or bind the current
+one-shot supervisor before it can spawn any descendants. The non-inheritable
+job handle keeps descendants tied to that supervisor's lifetime.
 """
 from __future__ import annotations
 
 
 class WindowsJob:
-    def __init__(self, process, memory_bytes: int = 0):
+    def __init__(self, process=None, memory_bytes: int = 0):
+        """Without a child, contain this process until exit (do not close early)."""
         import ctypes
         from ctypes import wintypes
 
@@ -31,6 +33,8 @@ class WindowsJob:
         kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         kernel.AssignProcessToJobObject.restype = wintypes.BOOL
         kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        member = kernel.GetCurrentProcess() if process is None else process._handle
         self.kernel = kernel
         self.handle = kernel.CreateJobObjectW(None, None)
         limits = Extended()
@@ -40,9 +44,10 @@ class WindowsJob:
             limits.job_memory = memory_bytes
         if (not self.handle or not kernel.SetInformationJobObject(
                 self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits))
-                or not kernel.AssignProcessToJobObject(self.handle, wintypes.HANDLE(process._handle))):
+                or not kernel.AssignProcessToJobObject(self.handle, member)):
+            error = ctypes.WinError(ctypes.get_last_error())
             self.close()
-            raise OSError('Cannot establish the paper command process ownership')
+            raise error
 
     def close(self):
         if self.handle:

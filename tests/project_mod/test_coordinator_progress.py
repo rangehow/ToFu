@@ -211,7 +211,7 @@ def test_changes_preserve_order_identity_notes_and_open_promises(board):
     assert after['board']['tasks'] == [tasks[0], dict(task, status='completed'), tasks[2], new_task]
     assert progress.read()['taskKeys'][:3] == keys
     assert progress.read()['commitments'][0]['state'] == 'kept'
-    with pytest.raises(ValueError, match='revision'):
+    with pytest.raises(ValueError, match='board changed'):
         progress.publish(b.scope, {'expected_revision': 1, 'changes': [
             {'title': task['title'], 'status': 'pending'}]})
     assert progress.read()['board'] == after['board']
@@ -305,7 +305,7 @@ def coordinator_tool(board, monkeypatch):
 
 def test_coordinator_tool_publishes_through_the_bound_scope(coordinator_tool):
     result = coordinator_tool.run({})
-    assert result['revision'] == 1 and result['task_count'] == 3 and result['changed'] is True
+    assert 'revision' not in result and result['task_count'] == 3 and result['changed'] is True
     refused = coordinator_tool.run({}, {'summary': 'ok', 'tasks': [{'title': 'x', 'status': 'waiting_on_user'}]})
     assert 'Invalid task board at tasks/0/status' in refused['error'] and refused['execution_started'] is False
 
@@ -460,7 +460,7 @@ def test_auto_translating_coordinator_publishes_for_its_reading_language(coordin
     t = coordinator_tool
     task = {'config': {'autoTranslate': True, 'uiLang': 'zh'}}
     result = t.run(task)
-    assert sorted(result) == ['changed', 'next_step', 'plan', 'revision', 'task_count'] and result['changed']
+    assert sorted(result) == ['changed', 'next_step', 'plan', 'task_count'] and result['changed']
     assert t.targets == ['Chinese'] and t.scheduled == [(7, '/project', _PROGRESS_SCOPE, 'Chinese')]
     # An unchanged board schedules again: that retries a translation that failed before.
     assert t.run(task)['changed'] is False
@@ -483,7 +483,9 @@ def test_automatic_turns_follow_the_conversations_reading_language(coordinator_t
     t = coordinator_tool
     t.settings.update(autoTranslate=True, uiLang='ja')
     t.run({'config': {KEY: {'assignmentId': 'continuation'}, 'autoTranslate': False}})
-    t.run({'config': {'model': 'without-translation-keys'}})
+    next_task = {'config': {'model': 'without-translation-keys'}}
+    t.run(next_task, {'read': {}})
+    t.run(next_task)
     assert t.targets == ['Japanese', 'Japanese']
     assert [call[3] for call in t.scheduled] == ['Japanese', 'Japanese']
 
@@ -631,7 +633,7 @@ def test_checklist_and_task_board_are_one_progress_source(board, coordinator_tas
         {'title': 'Release 0.19.0', 'status': 'completed', 'progress': 'Pushed to all three remotes.'},
         {'title': 'Write the release notes', 'status': 'in_progress', 'progress': 'Drafting highlights.'},
         {'title': 'Announce in the group', 'status': 'cancelled'}]})
-    assert result['revision'] == 2 and result['changed'] is True
+    assert 'revision' not in result and result['changed'] is True
     _assert_one_progress_source(b, c.task)
     assert c.task['_todoState']['explanation'] == 'Released; writing the notes.'
     assert c.task['_todos'] == [{'content': 'Release 0.19.0', 'status': 'completed'},
@@ -664,7 +666,7 @@ def test_large_board_tool_keeps_complete_checkpoint_and_a_compact_receipt(board,
               'blocker': {'kind': 'next_action', 'action': f'Start outcome {index}'}} for index in range(150)]
     request = {'summary': '完整摘要' * 600, 'tasks': tasks}
     result = c.run(c.task, request)
-    assert result['task_count'] == 150 and result['revision'] == 1
+    assert result['task_count'] == 150 and 'revision' not in result
     assert tasks[-1]['title'] not in result['plan'] and request['summary'] not in result['plan']
     assert 'update_task_progress(read={})' in result['plan']
     checkpoint = c.task['_todoState']
@@ -700,7 +702,7 @@ def test_both_progress_tools_hand_the_browser_one_view_of_the_write(board, coord
     assert view['todos'] == c.task['_todos'] and view['todoState'] == c.task['_todoState']
     assert view['coordinatorProgress'] == {'projectPath': '/project', 'conversationId': 'coordinator',
                                            'bindingRevision': 1, 'revision': 1}
-    assert json.loads(receipt)['revision'] == 1
+    assert 'revision' not in json.loads(receipt)
     refused = coordinator_tools.execute_coordinator_tool(
         c.task, 'update_task_progress', {'summary': 'ok', 'tasks': [{'title': 'x', 'status': 'stuck'}]})
     assert 'error' in json.loads(refused) and not getattr(refused, 'progress_view', None)

@@ -57,8 +57,12 @@ def _handle_list_tabs(fn_args, runtime):
                            if t.get('isClient') else '')
             # Authorization and work-tab selection above use the original;
             # the displayed URL is never a navigation credential.
-            url = redact_url(t.get('url', ''))
+            raw_url = t.get('url', '')
+            url = redact_url(raw_url)
             title = t.get('title', '(no title)')
+            # Some browsers use the address itself as a title while loading.
+            if title == raw_url:
+                title = url
             lines.append(
                 f'  Tab {t["id"]}: {title}{active_mark}{automation_mark}{client_mark}')
             lines.append(f'    URL: {url}')

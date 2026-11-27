@@ -77,6 +77,8 @@ def browser_world(tmp_path, monkeypatch):
         world['calls'].append((command, params, route))
         assert route['owner_user_id'] == OWNER and route['client_id'] == DEVICE
         if command == 'list_tabs':
+            if 'raw_tabs' in world:
+                return world['raw_tabs'], None
             return list(world['tabs']), None
         if command == 'navigate':
             return {'id': params['tabId'], 'url': params['url'], 'status': 'complete'}, None
@@ -215,10 +217,13 @@ def test_navigation_uses_original_url_and_reports_only_safe_display(browser_worl
     ('https://a.test/cb?%2563ode=ONE', ('ONE',)),
     ('https://a.test/cb?ok=1&amp;code=ONE', ('ONE',)),
     ('https://a.test/cb?next=https%3A%2F%2Fa.test%2F%3Fcode%3DONE', ('ONE',)),
+    ('https://a.test/cb?next=https%3A%2F%2Fa.test%2F%23OPAQUE', ('OPAQUE',)),
     ('https://a.test/cb?token=ONE&auth_key=TWO', ('ONE', 'TWO')),
     ('https://a.test/cb?X-Amz-Signature=ONE&X-Amz-Credential=TWO', ('ONE', 'TWO')),
     ('https://a.test/cb?X-Goog-Signature=ONE&q-signature=TWO&upsig=THREE', ('ONE', 'TWO', 'THREE')),
     ('https://user-name:user-pass@a.test/cb?q=hello', ('user-name', 'user-pass')),
+    ('https://user-name%3Auser-pass%40a.test/cb', ('user-name', 'user-pass')),
+    ('user-name:user-pass@a.test', ('user-name', 'user-pass')),
     ('https://a.test/cb#access_token=ONE&state=TWO', ('ONE', 'TWO')),
     ('https://a.test/cb#token%3DONE', ('ONE',)),
     ('https://user-name:user-pass@[broken?code=ONE', ('user-name', 'user-pass', 'ONE')),
@@ -234,6 +239,9 @@ def test_shared_url_display_hides_known_sensitive_shapes(url, secrets):
 
 @pytest.mark.parametrize('url', [
     'https://a.test/search?q=hello+world&page=2',
+    'https://a.test/search?q=C%23&page=2',
+    'https://a.test/search?q=hello%2520world&page=2',
+    'https://a.test/search?%2566ilter=on&page=2',
     'https://a.test/search?q=%E4%BD%A0%E5%A5%BD&x=a%2Fb&x=&page=02',
     'https://例子.测试/路径?q=咖啡&page=1',
     'https://a.test/?design=modern&assign=1',
@@ -338,3 +346,32 @@ def test_navigation_domain_policy_receives_the_original_input_url(browser_world,
     _run(world, 'browser_navigate', {'url': URL, 'tab_id': 7})
     assert URL in seen
     assert next(call for call in world['calls'] if call[0] == 'navigate')[1]['url'] == URL
+
+
+def test_url_used_as_a_tab_title_is_redacted_at_both_positions(browser_world):
+    world, _ = browser_world
+    world['tabs'][0]['title'] = URL
+    row, events, messages, canonical = _run(world)
+    for text in _surfaces(row, events, messages, canonical).values():
+        assert CODE not in text and STATE not in text
+    assert 'Tab 7: https://a.test/' in canonical.text()
+
+
+def test_invalid_tab_list_withholds_untrusted_payload(browser_world):
+    world, _ = browser_world
+    world['raw_tabs'] = {'url': URL, 'other': 'SYNTHETIC_INVALID_REPLY'}
+    row, events, messages, canonical = _run(world)
+    for text in _surfaces(row, events, messages, canonical).values():
+        assert CODE not in text and STATE not in text
+        assert 'SYNTHETIC_INVALID_REPLY' not in text
+    assert 'browser_list_tabs_invalid_result' in canonical.text()
+
+
+def test_known_value_under_ordinary_query_key_is_covered_by_later_settlement(browser_world):
+    """Known-value settlement differs from the earlier handler event boundary."""
+    world, redactor = browser_world
+    world['tabs'][0]['url'] = f'https://a.test/?q={KNOWN}'
+    assert redactor.contains(KNOWN)
+    row, events, messages, canonical = _run(world)
+    surfaces = _surfaces(row, events, messages, canonical)
+    assert KNOWN not in surfaces['model'] and KNOWN not in surfaces['canonical']

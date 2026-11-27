@@ -174,16 +174,24 @@ def _url_sensitive_key(key: str) -> bool:
             or bool(_URL_SIGNATURE_KEY.search(key)))
 
 
+def _decode_url_component(value: str) -> str:
+    decoded = html.unescape(unquote_plus(value, errors='strict'))
+    if _STILL_ENCODED.search(decoded):
+        decoded = html.unescape(unquote_plus(decoded, errors='strict'))
+    return decoded
+
+
 def _url_component_is_sensitive(value: str) -> bool:
     """Recognize nested query credentials without scanning other business data."""
-    decoded = html.unescape(unquote_plus(value, errors='strict'))
-    # Another encoding layer is ambiguous; withholding this value is safer
-    # than trying an unbounded number of decoding passes.
+    decoded = _decode_url_component(value)
+    # Still-encoded layers are ambiguous; withhold rather than recursively
+    # decoding attacker-controlled input without a work bound.
     if _STILL_ENCODED.search(decoded) or _redact_text(decoded) != decoded:
         return True
     try:
         nested = urlsplit(decoded)
-        if nested.netloc and (nested.username is not None or nested.password is not None):
+        if nested.netloc and (nested.username is not None or nested.password is not None
+                              or nested.fragment):
             return True
     except ValueError:
         return True
@@ -210,6 +218,12 @@ def _redact_url(url: str) -> str:
             return '[URL withheld]'
         if parts.netloc:
             _ = parts.port  # validate malformed ports and bracketed hosts
+            host = parts.hostname or ''
+            decoded_host = unquote_plus(host, errors='strict')
+            if '@' in decoded_host or (':' in decoded_host and ':' not in host):
+                return '[URL withheld]'
+        elif '@' in raw.split('?', 1)[0].split('#', 1)[0]:
+            return '[URL withheld]'
         base = raw.split('#', 1)[0]  # fragments can be opaque bearer credentials
         if parts.netloc and '@' in parts.netloc:
             authority_start = base.find('//') + 2
@@ -223,7 +237,7 @@ def _redact_url(url: str) -> str:
         tokens = re.split(r'([&;])', query)
         for index in range(0, len(tokens), 2):
             key, equals, value = tokens[index].partition('=')
-            decoded_key = html.unescape(unquote_plus(key, errors='strict'))
+            decoded_key = _decode_url_component(key)
             if equals and (_url_sensitive_key(decoded_key)
                            or _url_component_is_sensitive(value)):
                 tokens[index] = key + '=[redacted]'

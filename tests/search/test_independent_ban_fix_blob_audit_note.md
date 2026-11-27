@@ -45,4 +45,4 @@ Among the 15 scope vectors on this blob:
 - `tests/search/test_independent_ban_settings_partial_save.py`: real offline Quart scratch Settings partial-save ban-loss red test; remains independent of the matcher fix blob.
 - `tests/search/test_independent_ban_audit_report.md`: old-pin full scope, browser nonempty-ban conservative refusal, hot-reload single-process boundary and limitations.
 
-Checkpoint before this appended observation: `17361bbfccf2`; checkpoint on receiving the new request before git-object extraction: `511a4f57eea9`. The active worktree after this appended test contains four new audit files under `tests/search/` and no production source changes.
+Checkpoint before this appended observation: `17361bbfccf2`; checkpoint on receiving the new request before git-object extraction: `511a4f57eea9`; checkpoint after this intermediate observation: `b30b7346db8d`. The active worktree after this appended test contains five new audit files under `tests/search/` and no production source changes.

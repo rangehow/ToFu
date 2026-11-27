@@ -1319,9 +1319,8 @@ def handle_execute_tools(
                             'Program execution is disabled by the configured '
                             'batch tier.'),
                         'retry_hint': (
-                            'Use ordinary tools directly, or execute '
-                            'calls[] with '
-                            'execution="parallel" or "sequential".'),
+                            'Use ordinary tools directly, or execute a calls[] '
+                            'batch for independent work.'),
                     },
                 }
             else:

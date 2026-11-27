@@ -280,11 +280,6 @@ TIMER_TOOL_CREATE = {
                         "use exit code 0."
                     )
                 },
-                "poll_interval": {
-                    "type": "integer",
-                    "description": "Seconds between polls. Minimum 10. Default 60.",
-                    "default": 60
-                },
                 "max_polls": {
                     "type": "integer",
                     "description": (

@@ -133,7 +133,7 @@ def test_full_epoch_default_is_uncapped_and_model_neutral():
         cfg={'plugins': ['production', 'local_models']})
     assert {'produce_slides', 'local_serve_prepare', 'local_serve_status',
             'local_serve_list', 'local_serve_stop'} <= set(_names(enabled.wire_schemas))
-    assert 'search_tools' not in wire_names and 'execute_tools' not in wire_names
+    assert not {'search_tools', 'execute', 'execute_tools'} & wire_names
     from lib.tools.registry import all_specs
     attended_confirmation_names = set().union(*(
         set(spec.confirmation_tools) for spec in all_specs()
@@ -181,7 +181,7 @@ def test_explicit_budget_bounds_wire_but_preserves_searchable_authority():
     assert epoch.schema_tokens <= 4_000
     assert {'web_search', 'fetch_url', 'read_files', 'inspect_image',
             'read_tool_artifact', 'search_tool_artifact',
-            'search_tools', 'execute_tools'} <= wire_names
+            'search_tools', 'execute'} <= wire_names
     assert {'run_command', 'create_memory', 'schedule_create',
             'spawn_agents'} <= authority_names - wire_names
     assert all(epoch.discovery_policy_by_name[name] == 'searchable'
@@ -216,7 +216,7 @@ def test_full_epoch_gateway_tokenizer_drift_never_aborts(monkeypatch):
                        if schema['function']['name'] in gateway.GATEWAY_TOOL_NAMES]
     assert epoch.gateway_schema_tokens == 10 * real_counter(
         gateway_schemas, model='kimi-k3')
-    assert {'search_tools', 'execute_tools'} <= set(
+    assert {'search_tools', 'execute'} <= set(
         _names(epoch.wire_schemas))
 
 
@@ -278,7 +278,7 @@ def test_explicit_zero_budget_restores_the_pre_tool_search_control_surface():
     assert epoch.schema_tokens > 4_000
     assert epoch.gateway_schema_tokens == 0
     assert names == set(_names(epoch.executable_schemas))
-    assert 'search_tools' not in names and 'execute_tools' not in names
+    assert not {'search_tools', 'execute', 'execute_tools'} & names
     assert {'run_command', 'create_memory', 'spawn_agents'} <= names
     assert {'search_skills', 'load_skill', 'read_skill_resource'} <= names
     assert 'request_skill_install' not in names
@@ -328,15 +328,15 @@ def test_registered_tool_arms_are_single_factor_in_paper_epoch():
     assert control.schema_budget_tokens == result.schema_budget_tokens == 0
     assert surface.schema_budget_tokens == 4_000
     assert surface.schema_tokens <= 4_000
-    assert {'search_tools', 'execute_tools'} <= surface_names
-    assert not {'search_tools', 'execute_tools'} & control_names
+    assert {'search_tools', 'execute'} <= surface_names
+    assert not {'search_tools', 'execute', 'execute_tools'} & control_names
     assert not {'read_tool_artifact', 'search_tool_artifact'} & control_names
     assert result.result_envelope == 'v2'
     assert {'read_tool_artifact', 'search_tool_artifact'} <= result_names
     assert control_names == result_names - {'read_tool_artifact', 'search_tool_artifact'}
     assert control.telemetry()['wireToolCount'] == len(control_names)
     assert surface.telemetry()['wireToolCount'] == len(surface_names)
-    assert surface_names < result_names | {'search_tools', 'execute_tools'}
+    assert surface_names < result_names | {'search_tools', 'execute'}
     assert result.telemetry()['wireToolCount'] == len(control_names) + 2
 
 
@@ -365,7 +365,7 @@ def test_full_paper_prompts_teach_the_bounded_gateway_contract():
             messages, candidate, lang=lang) is True
         assert messages[-1]['role'] == 'user'
         guidance = messages[-1]['content']
-        assert 'search_tools' in guidance and 'execute_tools' in guidance
+        assert 'search_tools' in guidance and 'execute' in guidance
         assert 'arguments_schema' in guidance
 
         control_messages = [{'role': 'system', 'content': 'control prompt'}]
@@ -500,7 +500,8 @@ def test_shared_dispatch_todo_write_runs_and_finalizes():
     assert re_['results'][0].get('source') == 'Checklist'
 
 
-def test_paper_tool_search_finds_and_executes_hidden_tool():
+@pytest.mark.parametrize('gateway', ['execute', 'execute_tools'])
+def test_paper_tool_search_finds_and_executes_hidden_tool(gateway):
     """Schema reduction must not turn hidden catalog entries into dead tools."""
     from lib.paper.tools import execute_paper_tool
 
@@ -515,9 +516,9 @@ def test_paper_tool_search_finds_and_executes_hidden_tool():
     assert hits['todo_write']['arguments_schema']['properties']['todos']
     assert any(row.get('toolName') == 'todo_write' for row in search_display)
 
-    execute_round = _round_entry('execute_tools', 'execute_0')
+    execute_round = _round_entry(gateway, 'execute_0')
     execute_content, execute_display, *_ = execute_paper_tool(
-        'execute_tools', json.dumps({
+        gateway, json.dumps({
             'calls': [{
                 'name': 'todo_write',
                 'arguments': {'todos': [{
@@ -661,8 +662,9 @@ def test_research_round_rejects_tool_removed_from_dynamic_epoch():
 
 # ─── 3. Unattended auto-approval: explicit + audited ─────────────────────
 
+@pytest.mark.parametrize('gateway', ['execute', 'execute_tools'])
 def test_write_partition_call_is_auto_approved_and_audited(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, gateway):
     import lib.log as _log
     import lib.memory.storage._dirs as _dirs
 
@@ -719,7 +721,7 @@ def test_write_partition_call_is_auto_approved_and_audited(
     gateway_shim = _shim('paper_gateway_write_audit')
     approved_before = len(approvals())
     execute_paper_tool(
-        'execute_tools', json.dumps({'calls': [{
+        gateway, json.dumps({'calls': [{
             'name': 'create_memory',
             'arguments': {
                 'name': 'paper-gateway-autoapprove-probe',
@@ -730,7 +732,7 @@ def test_write_partition_call_is_auto_approved_and_audited(
             },
         }]}),
         exec_shim=gateway_shim,
-        round_entry=_round_entry('execute_tools', 'gateway_write_0'),
+        round_entry=_round_entry(gateway, 'gateway_write_0'),
     )
     gateway_approvals = approvals()[approved_before:]
     assert any(row.get('tool') == 'create_memory'
@@ -979,7 +981,7 @@ def test_report_engine_explicit_control_keeps_legacy_full_wire():
     assert task['status'] == 'done', task.get('error')
     assert task['toolEpochV2']['configuredSchemaBudgetTokens'] == 0
     assert task['toolEpochV2']['wireToolCount'] == len(seen['tools'])
-    assert 'search_tools' not in names and 'execute_tools' not in names
+    assert not {'search_tools', 'execute', 'execute_tools'} & names
     assert seen['messages'][0]['content'] == 'control system'
 
 

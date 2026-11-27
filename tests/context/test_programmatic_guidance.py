@@ -8,7 +8,7 @@ from lib.tasks_pkg.context_composer import ComposeRequest, context_block, render
 from lib.tasks_pkg.context_composer import _providers as providers
 from lib.tasks_pkg.context_composer.registry import injection_spec
 from lib.tools.contracts import compile_execution_contract_documents
-from lib.tools.gateway import execute_program_schema
+from lib.tools.gateway import execute_schema
 from lib.tools.program_contract import MAX_TOOL_CALLS
 from lib.token_counter import count_text
 
@@ -18,19 +18,21 @@ pytestmark = pytest.mark.unit
 def request(*, wire=(), admitted=False, mode='on', real=True):
     task = {'config': {'tools': {'programmaticCalling': mode}}}
     if admitted:
-        task['_tool_gateway_names'] = ['execute_program']
+        task['_tool_gateway_names'] = ['execute']
         task['_toolContractDocumentsByName'] = compile_execution_contract_documents(
-            [execute_program_schema()], namespace='gateway')
+            [execute_schema()], namespace='gateway')
     return ComposeRequest(user_id=7, has_real_tools=real, tool_names=frozenset(wire), task=task)
 
 
-@pytest.mark.parametrize('source', ['wire', 'deferred', 'admitted_gateway', 'legacy_wire'])
+@pytest.mark.parametrize('source', [
+    'wire', 'deferred', 'admitted_gateway', 'legacy_batch_wire', 'legacy_program_wire'])
 def test_guidance_recognizes_the_actual_or_admitted_action(source):
-    value = request(wire=['execute_program'] if source == 'wire' else
-                    ['execute_tools'] if source == 'legacy_wire' else [],
+    wires = {'wire': 'execute', 'legacy_batch_wire': 'execute_tools',
+             'legacy_program_wire': 'execute_program'}
+    value = request(wire=[wires[source]] if source in wires else [],
                     admitted=source == 'admitted_gateway')
     if source == 'deferred':
-        value.task['_executable_tool_catalog'] = [execute_program_schema()]
+        value.task['_executable_tool_catalog'] = [execute_schema()]
     text = providers._programmatic_guidance(value)
     from lib.tasks_pkg.context_composer.registry import injection_spec
     from lib.token_counter import count_text
@@ -38,14 +40,16 @@ def test_guidance_recognizes_the_actual_or_admitted_action(source):
     assert text.endswith('</programmatic_execution>')
     assert count_text(text, model='gpt-4') <= injection_spec('programmatic_execution').max_tokens
     # Operations belong to the action schema; the context guide carries policy.
-    action = execute_program_schema()['function']
-    interface = text + action['description'] + action['parameters']['properties']['code'].get('description', '')
+    action = execute_schema()['function']
+    interface = text + action['description'] + action['parameters']['properties']['input'].get('description', '')
     for operation in ('tools.invoke', 'tools.result', 'tools.inputs', 'tools.keep', 'tools.observe'):
         assert operation in interface
     assert 'programInput.read' in interface and 'jsonType' in interface
 
     assert 'Prefer direct tools for single actions' in text
-    assert 'execute_tools for known independent batches' in text
+    assert 'execute' in text and 'JSON' in text and 'batch' in text
+    assert 'JavaScript' in text and 'dependencies' in text
+    assert 'execute_tools' not in text and 'execute_program' not in text
     assert 'statements ending in return' in text
     assert 'Return routine results' in text
     assert 'tools.observe ends the script only for unresolved judgment' in text
@@ -58,7 +62,7 @@ def test_item_fanout_uses_one_program_within_the_action_call_limit():
     # The action owns numeric limits and sandbox scope; the guide never restates them.
     assert not any(character.isdigit() for character in text)
     assert 'imports' not in text
-    description = execute_program_schema()['function']['description']
+    description = execute_schema()['function']['description']
     assert f'{MAX_TOOL_CALLS} calls' in description
     assert 'No imports/timers/files/processes/network' in description
     # Per-item failures need no per-item program.
@@ -75,7 +79,7 @@ def test_partial_or_absent_admission_never_advertises_program_capability(defect)
     elif defect == 'document_only':
         value.task.pop('_tool_gateway_names')
     elif defect in {'wrong_name', 'wrong_namespace'}:
-        value.task['_toolContractDocumentsByName']['execute_program'][
+        value.task['_toolContractDocumentsByName']['execute'][
             'name' if defect == 'wrong_name' else 'namespace'] = 'foreign'
     assert providers._programmatic_guidance(value) == ''
 
@@ -128,12 +132,14 @@ def test_real_gateway_assembly_supplies_the_deferred_context_capability():
     value = request(wire=['custom__read_dataset'])
     value.task['_toolContractDocumentsByName'] = {}
     assert attach_gateway_contract_documents(value.task, 'off') is True
-    assert 'execute_program' in value.task['_tool_gateway_names']
-    assert 'execute_program' not in value.tool_names
+    assert 'execute' in value.task['_tool_gateway_names']
+    assert 'execute' not in value.tool_names
+    assert {'execute_tools', 'execute_program'} <= set(
+        value.task['_toolContractDocumentsByName'])
     assert providers._programmatic_guidance(value)
 
 
-@pytest.mark.parametrize('wire', [[], ['execute_tools'], ['execute_program']])
+@pytest.mark.parametrize('wire', [[], ['execute'], ['execute_tools'], ['execute_program']])
 def test_default_auto_injects_the_same_guidance_as_on(wire, monkeypatch):
     monkeypatch.delenv('TOFU_PTC_TIER', raising=False)
     auto = providers._programmatic_guidance(request(mode='auto', wire=wire, admitted=True))

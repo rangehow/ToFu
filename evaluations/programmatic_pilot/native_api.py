@@ -78,10 +78,7 @@ class HTTPExecution:
                 if event.get('taskId') not in {None, self.task_id}:
                     raise ValueError('Foreign task evidence')
                 if event.get('type') == 'tool_wire_projection':
-                    allowed_surfaces = [self.expected_names]
-                    if 'execute_program' in self.expected_names and len(self.expected_names) > 1:
-                        allowed_surfaces.append((self.expected_names - {'execute_program'}) | {'execute_tools'})
-                    if (set(event.get('toolNames', [])) not in allowed_surfaces
+                    if (set(event.get('toolNames', [])) != self.expected_names
                             or event.get('executableToolCount') != self.expected_catalog_count):
                         raise ValueError('Unexpected executable tool surface')
                     fingerprint = event.get('schemaFingerprint')
@@ -194,9 +191,9 @@ class HTTPRuntime:
                 # Keep the entire admitted executable catalog behind its
                 # gateway while exposing only the code action.
                 # Additive fallback is a failed candidate projection here.
-                names = ['execute_program']
+                names = ['execute']
             else:
-                names.append('execute_program')
+                names.append('execute')
         try:
             admission = self.api.call('/api/v4/agent/run', body)
             execution = HTTPExecution(self, admission, timeout_s, names,
@@ -246,8 +243,8 @@ async def capability_probe(runtime, directory, thinking, timeout_s):
     source = ('const row=await tools.invoke("custom__read_dataset",{dataset:"probe"}); '
               'return {id:String(row.id),runtimeType:typeof row.id};')
     workload = Workload('runtime-probe', 'runtime_probe',
-        'Instrumentation only, not an adoption benchmark. Call execute_program '
-        'exactly once with this code: ' + source + ' Return its JSON result.',
+        'Instrumentation only, not an adoption benchmark. Call execute '
+        'exactly once with this JavaScript input: ' + source + ' Return its JSON result.',
         canonical({'probe': {'id': 9223372036854775807}}),
         canonical({'id': '9223372036854775807', 'runtimeType': 'bigint'}))
     record = await run_task(runtime, workload, 'programmatic', 0, directory,

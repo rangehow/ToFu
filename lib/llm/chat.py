@@ -354,6 +354,11 @@ def chat(messages, model=None, *, max_tokens=4096, temperature=0,
         if _responses:
             body['_responses_feature_profile'] = (
                 responses_feature_profile or 'compatible')
+            if isinstance(body.get('tools'), list):
+                from lib.llm.tool_wire import mark_execute_freeform
+                body['tools'] = mark_execute_freeform(
+                    body['tools'], inference_profile=inference_profile,
+                    api_protocol=api_protocol, oauth=oauth)
         if route_output_limit_key:
             body['_route_output_limit_key'] = route_output_limit_key
 

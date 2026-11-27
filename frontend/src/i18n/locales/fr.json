@@ -6417,6 +6417,7 @@
   "toolsInv.tool.desktop_write_file": "Écrire un fichier sur l’appareil connecté.",
   "toolsInv.tool.dispatch_project_assignment": "Lancer une affectation à l’aide de son autorisation existante.",
   "toolsInv.tool.edit_file": "Appliquer des modifications structurées à des fichiers existants.",
+  "toolsInv.tool.execute": "Exécuter un lot d’appels d’outils ou un programme JavaScript.",
   "toolsInv.tool.execute_program": "Exécuter du JavaScript qui coordonne les outils disponibles.",
   "toolsInv.tool.execute_tools": "Exécuter des appels d’outils via le pipeline d’exécution commun.",
   "toolsInv.tool.fetch_url": "Lire une page web, un PDF ou une ressource texte distante.",

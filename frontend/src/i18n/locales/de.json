@@ -6417,6 +6417,7 @@
   "toolsInv.tool.desktop_write_file": "Eine Datei auf das verbundene Gerät schreiben.",
   "toolsInv.tool.dispatch_project_assignment": "Eine Zuweisung mit ihrer bestehenden Genehmigung starten.",
   "toolsInv.tool.edit_file": "Strukturierte Änderungen auf vorhandene Dateien anwenden.",
+  "toolsInv.tool.execute": "Eine Gruppe von Tool-Aufrufen oder ein JavaScript-Programm ausführen.",
   "toolsInv.tool.execute_program": "JavaScript ausführen, das verfügbare Tools koordiniert.",
   "toolsInv.tool.execute_tools": "Tool-Aufrufe über die gemeinsame Ausführungspipeline ausführen.",
   "toolsInv.tool.fetch_url": "Eine Remote-Webseite, ein PDF oder eine Textressource lesen.",

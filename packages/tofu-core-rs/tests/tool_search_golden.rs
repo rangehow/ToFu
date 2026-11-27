@@ -140,8 +140,7 @@ fn claude_name_budget_hides_only_optional_names_behind_discovery() {
     assert!(names.iter().map(|n| n.len() + 1).sum::<usize>() <= 448);
     for floor in [
         "search_tools",
-        "execute_tools",
-        "execute_program",
+        "execute",
         "poll",
         "kill",
         "timer_create",
@@ -151,6 +150,9 @@ fn claude_name_budget_hides_only_optional_names_behind_discovery() {
     ] {
         assert!(names.iter().any(|name| name == floor), "{floor}");
     }
+    assert!(!names
+        .iter()
+        .any(|name| name == "execute_tools" || name == "execute_program"));
     // Without a discovery path nothing is hidden, even over the budget.
     let off = sealed(&golden, "claude-anthropic-off").tool_names;
     assert!(off.iter().map(|n| n.len() + 1).sum::<usize>() > 448);

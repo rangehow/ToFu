@@ -4,53 +4,7 @@
  "temperature": 1.0,
  "api_key": "sk-golden",
  "working_dir": "/",
- "gateway_profiles": [
-  {
-   "id": "catpaw",
-   "hosts": [
-    "mcli.internal.example.com"
-   ],
-   "provider_ids": [],
-   "traits": {
-    "anthropic_system_identity": {
-     "text": "You are Claude Code, Anthropic's official CLI for Claude.",
-     "accepted_prefix": "you are claude code"
-    },
-    "working_directory_header": "X-Working-Dir"
-   }
-  },
-  {
-   "id": "friday",
-   "hosts": [
-    "your-llm-gateway.example.com"
-   ],
-   "provider_ids": [
-    "yourprovider",
-    "example-corp"
-   ],
-   "traits": {
-    "anthropic_claude_tool_name_budget_bytes": 448,
-    "claude_cache_multipliers": {
-     "cacheWriteMul": 1.25,
-     "cacheWrite1hMul": 2.0,
-     "cacheReadMul": 0.1
-    },
-    "image_generation_api": "friday_async"
-   }
-  },
-  {
-   "id": "friday-keyword-filter",
-   "hosts": [
-    ".internal.example.com"
-   ],
-   "provider_ids": [
-    "example-corp*"
-   ],
-   "traits": {
-    "blocked_term_sanitize": true
-   }
-  }
- ],
+ "gateway_profiles": [],
  "messages": [
   {
    "role": "system",
@@ -146,12 +100,12 @@
   }
  ],
  "catalogs": {
-  "4c079af4044ffeae": [
+  "101fa29ae052368d": [
    {
     "type": "function",
     "function": {
      "name": "web_search",
-     "description": "Search the web; results contain summaries and partial page content. Review evidence, fetch_url promising pages for details, then refine if needed. Batch independent searches with queries:[{query,freshness?,vertical?}]; they run concurrently. When queries is present, top-level query is ignored.\n\nAuto vertical enrichment recognizes CVE IDs (CVE-2024-1234), arXiv IDs (2301.07041), DOIs (10.1038/s41586-023-06221-2), stock tickers (AAPL/$TSLA), pypi:requests, npm:express, github:facebook/react, and IPs (8.8.8.8). HF daily/trending papers uses query wording for day/week/month; related-work/citation queries use Semantic Scholar. Vertical records accompany Web results. freshness affects only Web results, best-effort per engine, never the HF time window.\n\n",
+     "description": "Search the web; results contain summaries and partial page content. Review evidence, fetch_url promising pages for details, then refine if needed. Batch independent searches with queries:[{query,freshness?,vertical?}]; they run concurrently. When queries is present, top-level query is ignored.\n\nAuto vertical enrichment recognizes CVE IDs (CVE-2024-1234), arXiv IDs (2301.07041), DOIs (10.1038/s41586-023-06221-2), stock tickers (AAPL/$TSLA), pypi:requests, npm:express, github:facebook/react, and IPs (8.8.8.8). HF daily/trending papers uses query wording for day/week/month; related-work/citation queries use Semantic Scholar. Vertical records accompany Web results. freshness affects only Web results, best-effort per engine, never the HF time window.\n\n**Explicit vertical**: set ``vertical='<domain>'`` to force one source.\n- ``academic`` — Papers, citations and related work.\n- ``code`` — Package and repository metadata.\n- ``finance`` — Live quote and recent price history.\n- ``security`` — Vulnerability details from NVD/NIST.\n- ``network`` — IP geolocation and owning organisation.\n- ``travel`` — Real bookable travel inventory — flights and hotels with live prices.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -173,6 +127,12 @@
         "type": "string",
         "enum": [
          "auto",
+         "academic",
+         "code",
+         "finance",
+         "security",
+         "network",
+         "travel",
          "off"
         ],
         "description": "Force a vertical data source. 'auto' (default) phrase-detects. 'off' = web only. See the tool description for what each domain covers and which need an identifier."
@@ -201,6 +161,12 @@
            "type": "string",
            "enum": [
             "auto",
+            "academic",
+            "code",
+            "finance",
+            "security",
+            "network",
+            "travel",
             "off"
            ],
            "description": "Force a vertical data source for this query. 'off' = web only. See the tool description for per-domain coverage."
@@ -1119,17 +1085,17 @@
     "type": "function",
     "function": {
      "name": "update_search_settings",
-     "description": "SERVER-WIDE source blocklist: URLs no tool may reach (web_search listings, fetch_url, browser navigation, URLs in run_command). No arguments: PURE READ of the current list. block_domain/unblock_domain add or remove one normalized host; changes persist, hot-reload and affect every conversation. Block only when the user asks. Search limits are fixed defaults, not settings. Returns applied and rejected values and the new list; explain the outcome.",
+     "description": "SERVER-WIDE source blocklist for web_search listings, fetch_url and browser navigation. run_command scans literal URLs only, not a network sandbox. No arguments: PURE READ of the current list. block_domain/unblock_domain add or remove one source rule (host, optional port and path); www, ports and path scope are preserved. Changes persist, hot-reload and affect every conversation. Block only when the user asks. Search limits are fixed defaults, not settings. Returns applied and rejected values and the new list; explain the outcome.",
      "parameters": {
       "type": "object",
       "properties": {
        "block_domain": {
         "type": "string",
-        "description": "Host every tool must refuse, e.g. example.com."
+        "description": "Source rule to refuse, e.g. www.example.com:8443/private."
        },
        "unblock_domain": {
         "type": "string",
-        "description": "Blocked host to allow again."
+        "description": "The blocked source rule to remove (same host, port and path scope)."
        }
       }
      }
@@ -5127,12 +5093,12 @@
     }
    }
   ],
-  "30df14fa4e303d5e": [
+  "e65a4d476fe99ed2": [
    {
     "type": "function",
     "function": {
      "name": "web_search",
-     "description": "Search the web; results contain summaries and partial page content. Review evidence, fetch_url promising pages for details, then refine if needed. Batch independent searches with queries:[{query,freshness?,vertical?}]; they run concurrently. When queries is present, top-level query is ignored.\n\nAuto vertical enrichment recognizes CVE IDs (CVE-2024-1234), arXiv IDs (2301.07041), DOIs (10.1038/s41586-023-06221-2), stock tickers (AAPL/$TSLA), pypi:requests, npm:express, github:facebook/react, and IPs (8.8.8.8). HF daily/trending papers uses query wording for day/week/month; related-work/citation queries use Semantic Scholar. Vertical records accompany Web results. freshness affects only Web results, best-effort per engine, never the HF time window.\n\n",
+     "description": "Search the web; results contain summaries and partial page content. Review evidence, fetch_url promising pages for details, then refine if needed. Batch independent searches with queries:[{query,freshness?,vertical?}]; they run concurrently. When queries is present, top-level query is ignored.\n\nAuto vertical enrichment recognizes CVE IDs (CVE-2024-1234), arXiv IDs (2301.07041), DOIs (10.1038/s41586-023-06221-2), stock tickers (AAPL/$TSLA), pypi:requests, npm:express, github:facebook/react, and IPs (8.8.8.8). HF daily/trending papers uses query wording for day/week/month; related-work/citation queries use Semantic Scholar. Vertical records accompany Web results. freshness affects only Web results, best-effort per engine, never the HF time window.\n\n**Explicit vertical**: set ``vertical='<domain>'`` to force one source.\n- ``academic`` — Papers, citations and related work.\n- ``code`` — Package and repository metadata.\n- ``finance`` — Live quote and recent price history.\n- ``security`` — Vulnerability details from NVD/NIST.\n- ``network`` — IP geolocation and owning organisation.\n- ``travel`` — Real bookable travel inventory — flights and hotels with live prices.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -5154,6 +5120,12 @@
         "type": "string",
         "enum": [
          "auto",
+         "academic",
+         "code",
+         "finance",
+         "security",
+         "network",
+         "travel",
          "off"
         ],
         "description": "Force a vertical data source. 'auto' (default) phrase-detects. 'off' = web only. See the tool description for what each domain covers and which need an identifier."
@@ -5182,6 +5154,12 @@
            "type": "string",
            "enum": [
             "auto",
+            "academic",
+            "code",
+            "finance",
+            "security",
+            "network",
+            "travel",
             "off"
            ],
            "description": "Force a vertical data source for this query. 'off' = web only. See the tool description for per-domain coverage."
@@ -9898,12 +9876,12 @@
     }
    }
   ],
-  "0b62a972759bc872": [
+  "11682c235b408bd0": [
    {
     "type": "function",
     "function": {
      "name": "web_search",
-     "description": "Search the web; results contain summaries and partial page content. Review evidence, fetch_url promising pages for details, then refine if needed. Batch independent searches with queries:[{query,freshness?,vertical?}]; they run concurrently. When queries is present, top-level query is ignored.\n\nAuto vertical enrichment recognizes CVE IDs (CVE-2024-1234), arXiv IDs (2301.07041), DOIs (10.1038/s41586-023-06221-2), stock tickers (AAPL/$TSLA), pypi:requests, npm:express, github:facebook/react, and IPs (8.8.8.8). HF daily/trending papers uses query wording for day/week/month; related-work/citation queries use Semantic Scholar. Vertical records accompany Web results. freshness affects only Web results, best-effort per engine, never the HF time window.\n\n",
+     "description": "Search the web; results contain summaries and partial page content. Review evidence, fetch_url promising pages for details, then refine if needed. Batch independent searches with queries:[{query,freshness?,vertical?}]; they run concurrently. When queries is present, top-level query is ignored.\n\nAuto vertical enrichment recognizes CVE IDs (CVE-2024-1234), arXiv IDs (2301.07041), DOIs (10.1038/s41586-023-06221-2), stock tickers (AAPL/$TSLA), pypi:requests, npm:express, github:facebook/react, and IPs (8.8.8.8). HF daily/trending papers uses query wording for day/week/month; related-work/citation queries use Semantic Scholar. Vertical records accompany Web results. freshness affects only Web results, best-effort per engine, never the HF time window.\n\n**Explicit vertical**: set ``vertical='<domain>'`` to force one source.\n- ``academic`` — Papers, citations and related work.\n- ``code`` — Package and repository metadata.\n- ``finance`` — Live quote and recent price history.\n- ``security`` — Vulnerability details from NVD/NIST.\n- ``network`` — IP geolocation and owning organisation.\n- ``travel`` — Real bookable travel inventory — flights and hotels with live prices.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -9925,6 +9903,12 @@
         "type": "string",
         "enum": [
          "auto",
+         "academic",
+         "code",
+         "finance",
+         "security",
+         "network",
+         "travel",
          "off"
         ],
         "description": "Force a vertical data source. 'auto' (default) phrase-detects. 'off' = web only. See the tool description for what each domain covers and which need an identifier."
@@ -9953,6 +9937,12 @@
            "type": "string",
            "enum": [
             "auto",
+            "academic",
+            "code",
+            "finance",
+            "security",
+            "network",
+            "travel",
             "off"
            ],
            "description": "Force a vertical data source for this query. 'off' = web only. See the tool description for per-domain coverage."
@@ -10871,17 +10861,17 @@
     "type": "function",
     "function": {
      "name": "update_search_settings",
-     "description": "SERVER-WIDE source blocklist: URLs no tool may reach (web_search listings, fetch_url, browser navigation, URLs in run_command). No arguments: PURE READ of the current list. block_domain/unblock_domain add or remove one normalized host; changes persist, hot-reload and affect every conversation. Block only when the user asks. Search limits are fixed defaults, not settings. Returns applied and rejected values and the new list; explain the outcome.",
+     "description": "SERVER-WIDE source blocklist for web_search listings, fetch_url and browser navigation. run_command scans literal URLs only, not a network sandbox. No arguments: PURE READ of the current list. block_domain/unblock_domain add or remove one source rule (host, optional port and path); www, ports and path scope are preserved. Changes persist, hot-reload and affect every conversation. Block only when the user asks. Search limits are fixed defaults, not settings. Returns applied and rejected values and the new list; explain the outcome.",
      "parameters": {
       "type": "object",
       "properties": {
        "block_domain": {
         "type": "string",
-        "description": "Host every tool must refuse, e.g. example.com."
+        "description": "Source rule to refuse, e.g. www.example.com:8443/private."
        },
        "unblock_domain": {
         "type": "string",
-        "description": "Blocked host to allow again."
+        "description": "The blocked source rule to remove (same host, port and path scope)."
        }
       }
      }
@@ -15210,7 +15200,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -15336,10 +15326,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -15424,8 +15414,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "e42982841525e9606f8a2ec115ce6952dac5444293226a604f5c272e7ed60292",
-   "payload_len": 50695,
+   "payload_sha256": "9d1ee0d32e2d19c32a39a5d4bb8af199d58161dd1d19d7881c7f53a4777ca672",
+   "payload_len": 51319,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -15458,8 +15448,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -15611,7 +15600,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -15737,10 +15726,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -15825,8 +15814,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "01bfc2924bbe042f7d70448b8ec25a3aee63588bb3757939500d9a30c433cf5d",
-   "payload_len": 102498,
+   "payload_sha256": "c8cedc69fa9cf4dbff6333bd785cb5e83a470504369e29a47c1b520b560d973e",
+   "payload_len": 103965,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -15885,7 +15874,7 @@
      "publish_response_file",
      "publish_response_asset",
      "publish_rich_response",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -16037,7 +16026,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -16163,10 +16152,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -16251,8 +16240,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "baca9eaebd31764eb345e039d23d68dc270543bd2268a5fcda352782133d5f40",
-   "payload_len": 106351,
+   "payload_sha256": "7ca13fc940b59fab3698fa4147e5d13da7f0bab09cf77b8804f72b94f908b0cc",
+   "payload_len": 107956,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -16313,7 +16302,7 @@
      "publish_response_file",
      "publish_response_asset",
      "publish_rich_response",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -16465,7 +16454,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -16591,10 +16580,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -16679,8 +16668,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "e42982841525e9606f8a2ec115ce6952dac5444293226a604f5c272e7ed60292",
-   "payload_len": 50695,
+   "payload_sha256": "9d1ee0d32e2d19c32a39a5d4bb8af199d58161dd1d19d7881c7f53a4777ca672",
+   "payload_len": 51319,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -16713,8 +16702,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -16866,7 +16854,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -16994,10 +16982,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -17082,8 +17070,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "7fac3ff04e72343b40c57d44270c9340c890ca6317e588e07119533ac93fbca0",
-   "payload_len": 53001,
+   "payload_sha256": "4d0b2c1c8a21e72f4cb9fac1dfc86e499d806c64c89e41f655603f184605d47a",
+   "payload_len": 53625,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -17118,8 +17106,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -17271,7 +17258,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -17405,10 +17392,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -17493,8 +17480,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "0747687c050bb165a7504cf25029b1004d2ef6c34f332b40796569d21bdb9cce",
-   "payload_len": 51376,
+   "payload_sha256": "5b97d4af0512fac5313911c551ddd5f0eade572fafcc1a38224f1157c498c7c1",
+   "payload_len": 62020,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -17520,10 +17507,14 @@
      "search_memories",
      "search_skills",
      "load_skill",
+     "read_skill_resource",
      "todo_write",
      "schedule_create",
      "timer_create",
+     "inspect_tool_effect",
      "read_tool_artifact",
+     "search_tool_artifact",
+     "read_working_facts",
      "spawn_agents",
      "send_agent_message",
      "get_agent_messages",
@@ -17531,8 +17522,7 @@
      "kill",
      "publish_response_file",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -17684,7 +17674,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -17811,10 +17801,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "0b62a972759bc872"
+     "$ref": "11682c235b408bd0"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -17905,8 +17895,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "e42982841525e9606f8a2ec115ce6952dac5444293226a604f5c272e7ed60292",
-   "payload_len": 50695,
+   "payload_sha256": "9d1ee0d32e2d19c32a39a5d4bb8af199d58161dd1d19d7881c7f53a4777ca672",
+   "payload_len": 51319,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -17939,8 +17929,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -18092,7 +18081,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -18218,10 +18207,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -18306,8 +18295,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "e42982841525e9606f8a2ec115ce6952dac5444293226a604f5c272e7ed60292",
-   "payload_len": 50695,
+   "payload_sha256": "9d1ee0d32e2d19c32a39a5d4bb8af199d58161dd1d19d7881c7f53a4777ca672",
+   "payload_len": 51319,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -18340,8 +18329,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -18493,7 +18481,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -18619,10 +18607,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -18707,8 +18695,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "0ed7cc932572dc57acc703094e42663f4883640b2d2ea167b97ecc1e278d2187",
-   "payload_len": 49497,
+   "payload_sha256": "915ce50fa8b4b1f162d6e18b6d2c7cd3ec7f4e7ef5737415f61a12d711d360a9",
+   "payload_len": 50258,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -18741,7 +18729,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools"
+     "execute"
     ],
     "system": [
      {
@@ -18893,7 +18881,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -19019,10 +19007,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -19107,8 +19095,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "0ed7cc932572dc57acc703094e42663f4883640b2d2ea167b97ecc1e278d2187",
-   "payload_len": 49497,
+   "payload_sha256": "915ce50fa8b4b1f162d6e18b6d2c7cd3ec7f4e7ef5737415f61a12d711d360a9",
+   "payload_len": 50258,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -19141,7 +19129,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools"
+     "execute"
     ],
     "system": [
      {
@@ -19293,7 +19281,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -19419,10 +19407,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -19507,8 +19495,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "e42982841525e9606f8a2ec115ce6952dac5444293226a604f5c272e7ed60292",
-   "payload_len": 50695,
+   "payload_sha256": "9d1ee0d32e2d19c32a39a5d4bb8af199d58161dd1d19d7881c7f53a4777ca672",
+   "payload_len": 51319,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -19541,8 +19529,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -19842,8 +19829,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "46a2e7d0b6d588242221b12c39509dcc7ef1c5e0b50441f4d0012f7294c62d85",
-   "payload_len": 12403,
+   "payload_sha256": "7c30d5dcb23e65280ea4a9e42868b9ce262fbe9b089db4392d2539436a3646e3",
+   "payload_len": 13316,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -19856,7 +19843,7 @@
      "run_command",
      "poll",
      "kill",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -20008,7 +19995,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -20134,10 +20121,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -20222,8 +20209,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "e5cf832b47c67e0c59637472ff1d3d5f5b2dcfd54f3824488cc12e1b07b0f84e",
-   "payload_len": 23856,
+   "payload_sha256": "9fa428ebcbf05a714e07f474733e380d4861cab393e125aba7b6712e6d507df2",
+   "payload_len": 23926,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -20240,8 +20227,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -20394,7 +20380,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -20520,10 +20506,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -20608,8 +20594,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "e42982841525e9606f8a2ec115ce6952dac5444293226a604f5c272e7ed60292",
-   "payload_len": 50695,
+   "payload_sha256": "9d1ee0d32e2d19c32a39a5d4bb8af199d58161dd1d19d7881c7f53a4777ca672",
+   "payload_len": 51319,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -20642,8 +20628,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -20796,7 +20781,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -20922,10 +20907,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -21011,8 +20996,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "e42982841525e9606f8a2ec115ce6952dac5444293226a604f5c272e7ed60292",
-   "payload_len": 50695,
+   "payload_sha256": "9d1ee0d32e2d19c32a39a5d4bb8af199d58161dd1d19d7881c7f53a4777ca672",
+   "payload_len": 51319,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -21045,8 +21030,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -21199,7 +21183,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -21325,10 +21309,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -21405,8 +21389,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "ccaff5ea1f869b9d77f9ec8224ad26531dff0b0644da52b5681c464d7aa43fb7",
-   "payload_len": 51523,
+   "payload_sha256": "9abf26a6c0b5fab5484e65e6fa7d1d3d6aeb1fadc91a756060b77cfca2b14f39",
+   "payload_len": 52118,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -21564,8 +21548,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "temperature": 1.0
    }
@@ -21582,7 +21565,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -21708,10 +21691,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -21788,8 +21771,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "b87767dd61106c1fa2d3a6e9af924d08879690b10bd897ff41370aa228093830",
-   "payload_len": 104051,
+   "payload_sha256": "79f77fdc1227bf8e037e025257ac291a7e1fa2a0c01a5250eb20b4f06890b774",
+   "payload_len": 105518,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -21973,7 +21956,7 @@
      "publish_response_file",
      "publish_response_asset",
      "publish_rich_response",
-     "execute_program"
+     "execute"
     ],
     "temperature": 1.0
    }
@@ -21990,7 +21973,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -22116,10 +22099,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -22196,8 +22179,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "d8dbccf6cc19481718860587b412d8af6f28ae5c0a9d97b254144c43a83c2aa0",
-   "payload_len": 107962,
+   "payload_sha256": "2ce7e48e7754f39e725d5f5e9a33fa875a6c8d7649c548280fda28e0cb2b0fdb",
+   "payload_len": 109567,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -22383,7 +22366,7 @@
      "publish_response_file",
      "publish_response_asset",
      "publish_rich_response",
-     "execute_program"
+     "execute"
     ],
     "temperature": 1.0
    }
@@ -22400,7 +22383,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -22527,10 +22510,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "0b62a972759bc872"
+     "$ref": "11682c235b408bd0"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -22613,8 +22596,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "ccaff5ea1f869b9d77f9ec8224ad26531dff0b0644da52b5681c464d7aa43fb7",
-   "payload_len": 51523,
+   "payload_sha256": "9abf26a6c0b5fab5484e65e6fa7d1d3d6aeb1fadc91a756060b77cfca2b14f39",
+   "payload_len": 52118,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -22772,8 +22755,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "temperature": 1.0
    }
@@ -22790,7 +22772,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -22916,10 +22898,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -23002,8 +22984,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "cd2c76a57121a6dbfef59d80cbc016385ab89d2d1a35de2ae667a28ba7a21232",
-   "payload_len": 52767,
+   "payload_sha256": "f08562bea7636ca345f0df8a17661bcceb363074cf51a49456322d5ca3dc5a6b",
+   "payload_len": 53362,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -23162,8 +23144,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "temperature": 1.0,
     "tool_choice": {
@@ -23186,7 +23167,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -23320,10 +23301,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -23400,8 +23381,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "679409cf19bb56c0d84c753ed0a9a996265145851e7811e990cdf754185cb158",
-   "payload_len": 62456,
+   "payload_sha256": "f8ecf9ca27c3ec68042a5e8e60b481cdedf5e31c2613fe54d591b411155f4fb3",
+   "payload_len": 63051,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -23567,8 +23548,7 @@
      "kill",
      "publish_response_file",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "temperature": 1.0
    }
@@ -23585,7 +23565,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -23711,10 +23691,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -23791,8 +23771,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "ccaff5ea1f869b9d77f9ec8224ad26531dff0b0644da52b5681c464d7aa43fb7",
-   "payload_len": 51523,
+   "payload_sha256": "9abf26a6c0b5fab5484e65e6fa7d1d3d6aeb1fadc91a756060b77cfca2b14f39",
+   "payload_len": 52118,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -23950,8 +23930,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "temperature": 1.0
    }
@@ -23968,7 +23947,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -24094,10 +24073,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -24174,8 +24153,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "a01b0e9eeb5d36c17969e087958eb7233aaa48c93bc346248ef773a668078059",
-   "payload_len": 50296,
+   "payload_sha256": "eb6b75020ce1f07417258d5c14fbeb4e1339ef05c9fdf5770f603418164f5e63",
+   "payload_len": 51057,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -24333,7 +24312,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools"
+     "execute"
     ],
     "temperature": 1.0
    }
@@ -24490,8 +24469,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "b812c3bcaf8bdd2e84e5fdc22f94c32362bbbf74bc4c8da56a24dfdf8a90d82a",
-   "payload_len": 12622,
+   "payload_sha256": "c80570871e5f23c401a619f065cdbf5c2871a7cced8678270fca98599e76a9c7",
+   "payload_len": 13535,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -24629,7 +24608,7 @@
      "run_command",
      "poll",
      "kill",
-     "execute_program"
+     "execute"
     ],
     "temperature": 1.0
    }
@@ -24646,7 +24625,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -24772,10 +24751,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -24860,8 +24839,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "58199a7d0d319588d3677ea6659743868750c8f22502b407e3f10685533b1b44",
-   "payload_len": 49010,
+   "payload_sha256": "36deedf632c74cb9383cdd09e0a49eda2cd794bd35b5cfa06a74d33daefc1ae9",
+   "payload_len": 49634,
    "payload_skeleton": {
     "model": "kimi-k3",
     "max_tokens": 4096,
@@ -24894,8 +24873,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -25023,7 +25001,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -25149,10 +25127,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -25237,8 +25215,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "5ec6861d3594223cd7c163bc1b9b883babf60494b48a41d13a61c1f743ffb774",
-   "payload_len": 95237,
+   "payload_sha256": "5d493b16f03cd02b161cee542dbaf8e42b963f36dabb12b8f7ce296ad7a98d93",
+   "payload_len": 96690,
    "payload_skeleton": {
     "model": "kimi-k3",
     "max_tokens": 4096,
@@ -25297,7 +25275,7 @@
      "publish_response_file",
      "publish_response_asset",
      "publish_rich_response",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -25425,7 +25403,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -25552,10 +25530,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "0b62a972759bc872"
+     "$ref": "11682c235b408bd0"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -25646,8 +25624,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "58199a7d0d319588d3677ea6659743868750c8f22502b407e3f10685533b1b44",
-   "payload_len": 49010,
+   "payload_sha256": "36deedf632c74cb9383cdd09e0a49eda2cd794bd35b5cfa06a74d33daefc1ae9",
+   "payload_len": 49634,
    "payload_skeleton": {
     "model": "kimi-k3",
     "max_tokens": 4096,
@@ -25680,8 +25658,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "system": [
      {
@@ -25809,7 +25786,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -25935,10 +25912,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -26015,8 +25992,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "8693fb6edb3d1716c55f39945b829d5bfd3ccf812770c8485468a7753197148b",
-   "payload_len": 49724,
+   "payload_sha256": "66b8065f0df53d032c933c3ce7840afc1b79d403c6e6158cdb3929aa45fc0ccc",
+   "payload_len": 50319,
    "payload_skeleton": {
     "model": "kimi-k3",
     "messages": [
@@ -26126,8 +26103,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ],
     "temperature": 1.0
    }
@@ -26148,7 +26124,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -26274,10 +26250,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -26354,8 +26330,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "ce3082b7170cd1f85969d11ab9488a85134391c0b222d6e11c3783c0230e6522",
-   "payload_len": 51508,
+   "payload_sha256": "c75a0c93010a9b41ba28174f1db90bc9679e6e2cb45870e044191137ed056ff9",
+   "payload_len": 52101,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -26475,8 +26451,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ]
    }
   },
@@ -26496,7 +26471,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -26622,10 +26597,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -26702,8 +26677,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "b92fd77add70184d387476279e800b07372de0255f7dbf0f426c069416bdc251",
-   "payload_len": 104086,
+   "payload_sha256": "9b40dd045971fcf6f115f719a75c257a7bc8edeaa3e1bf2cc87859cf41f174a6",
+   "payload_len": 105553,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -26849,7 +26824,7 @@
      "publish_response_file",
      "publish_response_asset",
      "publish_rich_response",
-     "execute_program"
+     "execute"
     ]
    }
   },
@@ -26869,7 +26844,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -26995,10 +26970,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -27075,8 +27050,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "8b667be3f9eb4c601f22eff5bc05fd3ada2015d1012119779fd2ad2c31a69a36",
-   "payload_len": 108001,
+   "payload_sha256": "68bd19514bb472674c467edf334cae9d091793ee6dd1dc17e2a2a4152acea87c",
+   "payload_len": 109606,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -27224,7 +27199,7 @@
      "publish_response_file",
      "publish_response_asset",
      "publish_rich_response",
-     "execute_program"
+     "execute"
     ]
    }
   },
@@ -27244,7 +27219,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -27371,10 +27346,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "0b62a972759bc872"
+     "$ref": "11682c235b408bd0"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -27457,8 +27432,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "ce3082b7170cd1f85969d11ab9488a85134391c0b222d6e11c3783c0230e6522",
-   "payload_len": 51508,
+   "payload_sha256": "c75a0c93010a9b41ba28174f1db90bc9679e6e2cb45870e044191137ed056ff9",
+   "payload_len": 52101,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -27578,8 +27553,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ]
    }
   },
@@ -27599,7 +27573,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -27725,10 +27699,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -27805,8 +27779,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "ce3082b7170cd1f85969d11ab9488a85134391c0b222d6e11c3783c0230e6522",
-   "payload_len": 51508,
+   "payload_sha256": "c75a0c93010a9b41ba28174f1db90bc9679e6e2cb45870e044191137ed056ff9",
+   "payload_len": 52101,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -27926,8 +27900,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ]
    }
   },
@@ -27947,7 +27920,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "30df14fa4e303d5e"
+    "$ref": "e65a4d476fe99ed2"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -28073,10 +28046,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4c079af4044ffeae"
+     "$ref": "101fa29ae052368d"
     },
     "_tool_wire_catalog": {
-     "$ref": "30df14fa4e303d5e"
+     "$ref": "e65a4d476fe99ed2"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -28153,8 +28126,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "ce3082b7170cd1f85969d11ab9488a85134391c0b222d6e11c3783c0230e6522",
-   "payload_len": 51508,
+   "payload_sha256": "c75a0c93010a9b41ba28174f1db90bc9679e6e2cb45870e044191137ed056ff9",
+   "payload_len": 52101,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -28274,8 +28247,7 @@
      "poll",
      "kill",
      "search_tools",
-     "execute_tools",
-     "execute_program"
+     "execute"
     ]
    }
   }

@@ -87,6 +87,10 @@ CASES = [
 
 def _isolate_storage():
     """A root chat that is not a project coordinator; no storage daemon."""
+    from lib.tasks_pkg import coordinator_policy
+    # A synthetic root's conversation lookup must not escape to the live
+    # configured storage backend before its unbound coordinator is resolved.
+    coordinator_policy.conversation_project_path = lambda _task, _owner: None
     from lib.conversations import project_coordination
     project_coordination.ProjectCoordinationRepository = (
         lambda owner: SimpleNamespace(read=lambda path: {'availability': 'unbound'}))

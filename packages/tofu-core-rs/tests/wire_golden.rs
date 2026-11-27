@@ -159,7 +159,7 @@ fn extended_ttl_marks_stable_prefix_for_an_hour() {
 }
 
 #[test]
-fn tool_name_budget_hides_only_behind_discovery_on_claude() {
+fn tool_name_budget_does_not_hide_behind_legacy_or_without_discovery() {
     let golden = golden();
     let names = |name: &str| -> Vec<String> {
         payload_of(&golden, name)["tools"]
@@ -170,10 +170,12 @@ fn tool_name_budget_hides_only_behind_discovery_on_claude() {
             .collect()
     };
     let bytes = |names: &[String]| names.iter().map(|n| n.len() + 1).sum::<usize>();
-    let fitted = names("friday-claude-tool-name-budget");
-    assert!(bytes(&fitted) <= 448, "{}", bytes(&fitted));
+    // This older synthetic corpus advertises execute_tools, not the live
+    // execute action; it must not hide optional names behind a legacy pair.
+    let legacy = names("friday-claude-tool-name-budget");
+    assert!(bytes(&legacy) > 448, "{}", bytes(&legacy));
     for floor in ["search_tools", "execute_tools", "poll"] {
-        assert!(fitted.iter().any(|name| name == floor), "{floor}");
+        assert!(legacy.iter().any(|name| name == floor), "{floor}");
     }
     let undiscoverable = names("friday-claude-tool-name-budget-undiscoverable");
     assert!(bytes(&undiscoverable) > 448);

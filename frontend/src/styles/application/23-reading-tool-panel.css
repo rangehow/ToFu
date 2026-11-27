@@ -124,8 +124,9 @@
 
 /* A call row also holds its body's own margins (flow-root): a nested
  * receipt's spacing stays inside the row instead of collapsing through it
- * into an unpainted gap in the card's sides. */
-.conversation-surface .conversation-turn-blocks > .conversation-tool-panel[data-tool-panel-state="open"] ~ .conversation-block[data-turn-zone="process"]:not([hidden]) {
+ * into an unpainted gap in the card's sides. A program-batch fold owns its
+ * member's visibility; opening the surrounding panel must not override it. */
+.conversation-surface .conversation-turn-blocks > .conversation-tool-panel[data-tool-panel-state="open"] ~ .conversation-block[data-turn-zone="process"]:not([hidden]):not([data-program-batch-folded="true"]) {
   display: flow-root;
 }
 

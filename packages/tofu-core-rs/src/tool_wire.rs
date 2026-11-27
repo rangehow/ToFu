@@ -30,9 +30,12 @@ use crate::route::{provider_tool_name, tool_name_budget_bytes, RouteSpec};
 type Msg = Map<String, Value>;
 
 const SEARCH_TOOLS: &str = "search_tools";
+const EXECUTE: &str = "execute";
+// Historical identities remain reserved for replay, not new execution actions.
 const EXECUTE_TOOLS: &str = "execute_tools";
 const EXECUTE_PROGRAM: &str = "execute_program";
-const GATEWAY_TOOL_NAMES: [&str; 3] = [SEARCH_TOOLS, EXECUTE_TOOLS, EXECUTE_PROGRAM];
+const EXECUTION_GATEWAY_NAMES: [&str; 3] = [EXECUTE, EXECUTE_TOOLS, EXECUTE_PROGRAM];
+const GATEWAY_TOOL_NAMES: [&str; 4] = [SEARCH_TOOLS, EXECUTE, EXECUTE_TOOLS, EXECUTE_PROGRAM];
 const BACKGROUND_TOOL_NAMES: [&str; 2] = ["poll", "kill"];
 const CODE_CORE_DIRECT_TOOL_NAMES: [&str; 5] = [
     "read_files",
@@ -370,7 +373,7 @@ fn search_tools_schema() -> Value {
         "type": "function",
         "function": {
             "name": SEARCH_TOOLS,
-            "description": "Find task-available tools absent from this request. This only finds tools; call execute_tools with a result's exact name and arguments_schema.",
+            "description": "Find task-available tools absent from this request. This only finds tools; call execute with a result's exact name and arguments_schema.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -388,12 +391,30 @@ fn search_tools_schema() -> Value {
     })
 }
 
-fn execute_tools_batch_schema() -> Value {
+fn execute_schema(include_program: bool) -> Value {
+    let batch_description = concat!(
+        "Prefer a direct tool for a single action. Execute a JSON calls batch ",
+        "with execution=parallel for independent work, or pass the batch as raw ",
+        "JSON in input. Sequential calls do not substitute prior results: inspect ",
+        "a prerequisite before calling a dependent tool. Use exact names and ",
+        "arguments; search_tools discovers schemas. Permissions and approvals ",
+        "still apply. Do not combine calls with input or repeat completed effects."
+    );
+    let description = if include_program {
+        format!("{batch_description} {PROGRAM_DESCRIPTION}")
+    } else {
+        batch_description.to_owned()
+    };
+    let input_description = if include_program {
+        "Raw JSON batch or async JavaScript body. Do not supply input together with calls."
+    } else {
+        "Raw JSON batch. JavaScript is disabled."
+    };
     serde_json::json!({
         "type": "function",
         "function": {
-            "name": EXECUTE_TOOLS,
-            "description": "Run independent calls with known JSON arguments using execution=parallel. Use direct tools for single actions. Sequential preserves order: inspect prior results before dependent calls. Find exact schemas with search_tools. Never repeat direct calls here. Permissions/approvals apply.",
+            "name": EXECUTE,
+            "description": description,
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -412,7 +433,8 @@ fn execute_tools_batch_schema() -> Value {
                             "additionalProperties": false,
                         },
                     },
-                    "execution": {"type": "string", "enum": ["auto", "sequential", "parallel"], "default": "auto"},
+                    "execution": {"type": "string", "enum": ["auto", "sequential", "parallel"]},
+                    "input": {"type": "string", "minLength": 1, "description": input_description},
                 },
                 "additionalProperties": false,
             },
@@ -420,36 +442,23 @@ fn execute_tools_batch_schema() -> Value {
     })
 }
 
-fn execute_program_schema() -> Value {
-    serde_json::json!({
-        "type": "function",
-        "function": {
-            "name": EXECUTE_PROGRAM,
-            "description": concat!(
-                "Same permissions/approvals. No imports/timers/files/processes/network; ",
-                "external effects use tools.*. ",
-                "Async JS body, no wrapper; return, not console.log. ",
-                "Example: return {sum:1+2+3}; ",
-                "await tools.invoke(name,args) runs NEW calls and stops on failure; Promise.all batches. ",
-                "await tools.call(name,args) returns a receipt: check .status, then await tools.value(receipt). ",
-                "programInput is metadata, NOT a global; paste programInput.read. ",
-                "tools.result(name,args) or tools.result({ref}): retained decoded data only; unavailable hands off. ",
-                "tools.inputs({name,offset:0,limit:16}): {inputs,total,nextOffset}; check inputs.length before inputs[i].ref. ",
-                "Empty page is not empty source. Use input_ refs; artifactRef needs read_tool_artifact. ",
-                "jsonType=type, not coverage. tools.keep(value): computed JSON only. ",
-                "tools.observe(reason,data): unresolved judgment; stops with no resume. ",
-                "tools.parseJSON(text) preserves BigInt; serialize with String(). ",
-                "Never replay completed actions. ",
-                "32KiB code;16 calls/reads/queries/keeps each;1MiB inputs."),
-            "parameters": {
-                "type": "object",
-                "properties": {"code": {"type": "string", "minLength": 1}},
-                "required": ["code"],
-                "additionalProperties": false,
-            },
-        },
-    })
-}
+const PROGRAM_DESCRIPTION: &str = concat!(
+    "Same permissions/approvals. No imports/timers/files/processes/network; ",
+    "external effects use tools.*. ",
+    "Async JS body, no wrapper; return, not console.log. ",
+    "Example: return {sum:1+2+3}; ",
+    "await tools.invoke(name,args) runs NEW calls and stops on failure; Promise.all batches. ",
+    "await tools.call(name,args) returns a receipt: check .status, then await tools.value(receipt). ",
+    "programInput is metadata, NOT a global; paste programInput.read. ",
+    "tools.result(name,args) or tools.result({ref}): retained decoded data only; unavailable hands off. ",
+    "tools.inputs({name,offset:0,limit:16}): {inputs,total,nextOffset}; check inputs.length before inputs[i].ref. ",
+    "Empty page is not empty source. Use input_ refs; artifactRef needs read_tool_artifact. ",
+    "jsonType=type, not coverage. tools.keep(value): computed JSON only. ",
+    "tools.observe(reason,data): unresolved judgment; stops with no resume. ",
+    "tools.parseJSON(text) preserves BigInt; serialize with String(). ",
+    "Never replay completed actions. ",
+    "32KiB code;16 calls/reads/queries/keeps each;1MiB inputs."
+);
 
 // ── schema cost target ─────────────────────────────────────────────────────
 
@@ -493,7 +502,7 @@ fn policy_of<'a>(policy: Option<&'a Map<String, Value>>, name: &str) -> Option<&
 
 fn local_wire_tools(tools: Vec<Value>, surface: &LocalSurface<'_>) -> Result<Vec<Value>> {
     let names = names_of(&tools);
-    let gateways: Vec<Value> = [search_tools_schema(), execute_tools_batch_schema()]
+    let gateways: Vec<Value> = [search_tools_schema(), execute_schema(false)]
         .into_iter()
         .filter(|gateway| !names.contains(provider_tool_name(gateway)))
         .collect();
@@ -571,24 +580,24 @@ fn ptc_local_wire_tools(tools: Vec<Value>, program: bool, exposure: &str) -> Res
     }
     let gateway_only = exposure == "gateway_only";
     let mut out = Vec::with_capacity(tools.len() + 1);
+    let mut added_execute = false;
     for tool in tools {
         if !tool.is_object() {
             continue;
         }
         let name = provider_tool_name(&tool);
-        if name == EXECUTE_TOOLS {
-            if program {
-                out.push(execute_tools_batch_schema());
+        if EXECUTION_GATEWAY_NAMES.contains(&name) {
+            if !added_execute {
+                out.push(execute_schema(program));
+                added_execute = true;
             }
-        } else if name != EXECUTE_PROGRAM && (!gateway_only || is_background(name)) {
+        } else if !gateway_only || is_background(name) {
             out.push(tool);
         }
     }
-    out.push(if program {
-        execute_program_schema()
-    } else {
-        execute_tools_batch_schema()
-    });
+    if !added_execute {
+        out.push(execute_schema(program));
+    }
     Ok(out)
 }
 
@@ -1000,7 +1009,7 @@ pub fn project_tool_wire(body: &mut Msg, protocol: &str, route: &RouteSpec<'_>) 
     if let Some(current) = tools.take() {
         let names = names_of(&current);
         tools = Some(
-            if name_budget != 0 && names.contains(SEARCH_TOOLS) && names.contains(EXECUTE_TOOLS) {
+            if name_budget != 0 && names.contains(SEARCH_TOOLS) && names.contains(EXECUTE) {
                 fit_tool_name_budget(current, name_budget, &floor)
             } else {
                 current
@@ -1044,15 +1053,220 @@ mod tests {
     }
 
     #[test]
+    fn unified_execute_schemas_match_python_byte_for_byte() {
+        use sha2::{Digest, Sha256};
+
+        // Generated independently from the Python oracle using compact JSON
+        // with insertion order and ensure_ascii=False.
+        for (schema, length, digest) in [
+            (
+                search_tools_schema(),
+                634,
+                "8a711d18a2debfffeef037854db795bb9ff2d0707f848a87cb4544aee5363764",
+            ),
+            (
+                execute_schema(false),
+                1078,
+                "ff7c9b15dffb88080b9683aba54669413a91256f040f45a7b2bf8a4f8fc21c2a",
+            ),
+            (
+                execute_schema(true),
+                2139,
+                "c5427ce341006c0c712f8575aafde3944f3f1040eaceb640ae58da2e3dc0f6c0",
+            ),
+        ] {
+            let bytes = compact(&schema);
+            assert_eq!(bytes.len(), length);
+            assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest);
+        }
+        let batch_description = concat!(
+            "Prefer a direct tool for a single action. Execute a JSON calls batch ",
+            "with execution=parallel for independent work, or pass the batch as raw ",
+            "JSON in input. Sequential calls do not substitute prior results: inspect ",
+            "a prerequisite before calling a dependent tool. Use exact names and ",
+            "arguments; search_tools discovers schemas. Permissions and approvals ",
+            "still apply. Do not combine calls with input or repeat completed effects."
+        );
+        let program_description = concat!(
+            "Same permissions/approvals. No imports/timers/files/processes/network; ",
+            "external effects use tools.*. ",
+            "Async JS body, no wrapper; return, not console.log. ",
+            "Example: return {sum:1+2+3}; ",
+            "await tools.invoke(name,args) runs NEW calls and stops on failure; Promise.all batches. ",
+            "await tools.call(name,args) returns a receipt: check .status, then await tools.value(receipt). ",
+            "programInput is metadata, NOT a global; paste programInput.read. ",
+            "tools.result(name,args) or tools.result({ref}): retained decoded data only; unavailable hands off. ",
+            "tools.inputs({name,offset:0,limit:16}): {inputs,total,nextOffset}; check inputs.length before inputs[i].ref. ",
+            "Empty page is not empty source. Use input_ refs; artifactRef needs read_tool_artifact. ",
+            "jsonType=type, not coverage. tools.keep(value): computed JSON only. ",
+            "tools.observe(reason,data): unresolved judgment; stops with no resume. ",
+            "tools.parseJSON(text) preserves BigInt; serialize with String(). ",
+            "Never replay completed actions. ",
+            "32KiB code;16 calls/reads/queries/keeps each;1MiB inputs."
+        );
+        for program in [false, true] {
+            let description = if program {
+                format!("{batch_description} {program_description}")
+            } else {
+                batch_description.to_owned()
+            };
+            let input_description = if program {
+                "Raw JSON batch or async JavaScript body. Do not supply input together with calls."
+            } else {
+                "Raw JSON batch. JavaScript is disabled."
+            };
+            let expected = json!({
+                "type": "function",
+                "function": {
+                    "name": "execute",
+                    "description": description,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "calls": {
+                                "type": "array", "maxItems": 16,
+                                "description": "Tool calls. Use a task-executable exact name and arguments that match its schema; search_tools is optional.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": {"type": "string"},
+                                        "arguments": {"type": "object"},
+                                        "call_id": {"type": "string"},
+                                    },
+                                    "required": ["name", "arguments"],
+                                    "additionalProperties": false,
+                                },
+                            },
+                            "execution": {"type": "string", "enum": ["auto", "sequential", "parallel"]},
+                            "input": {"type": "string", "minLength": 1, "description": input_description},
+                        },
+                        "additionalProperties": false,
+                    },
+                },
+            });
+            // Map equality ignores key order. The serialized comparison also
+            // checks the Python oracle's stable provider-prefix bytes.
+            assert_eq!(compact(&execute_schema(program)), compact(&expected));
+        }
+        assert_eq!(
+            search_tools_schema()["function"]["description"],
+            "Find task-available tools absent from this request. This only finds tools; call execute with a result's exact name and arguments_schema."
+        );
+    }
+
+    #[test]
+    fn program_and_batch_replace_first_gateway_in_place_and_remove_legacy_duplicates() {
+        let tool = |name: &str| json!({"type": "function", "function": {"name": name}});
+        let tools = vec![
+            tool("alpha"),
+            tool("execute_program"),
+            tool("poll"),
+            tool("execute_tools"),
+            tool("execute"),
+            tool("omega"),
+            tool("kill"),
+        ];
+        for program in [false, true] {
+            let projected = ptc_local_wire_tools(tools.clone(), program, "additive").unwrap();
+            assert_eq!(
+                projected.iter().map(provider_tool_name).collect::<Vec<_>>(),
+                ["alpha", "execute", "poll", "omega", "kill"]
+            );
+            assert_eq!(compact(&projected[1]), compact(&execute_schema(program)));
+            assert_eq!(
+                ptc_local_wire_tools(projected.clone(), program, "additive").unwrap(),
+                projected
+            );
+            let only = ptc_local_wire_tools(tools.clone(), program, "gateway_only").unwrap();
+            assert_eq!(
+                only.iter().map(provider_tool_name).collect::<Vec<_>>(),
+                ["execute", "poll", "kill"]
+            );
+        }
+        let projected = ptc_local_wire_tools(vec![tool("alpha")], true, "additive").unwrap();
+        assert_eq!(
+            projected.iter().map(provider_tool_name).collect::<Vec<_>>(),
+            ["alpha", "execute"]
+        );
+    }
+
+    #[test]
+    fn execution_identities_do_not_activate_programmatic_mode_by_themselves() {
+        let tool = |name: &str| json!({"type": "function", "function": {"name": name}});
+        let mut tools: Vec<_> = [
+            "search_tools",
+            "execute",
+            "execute_tools",
+            "execute_program",
+        ]
+        .iter()
+        .map(|name| tool(name))
+        .collect();
+        assert!(!local_programmatic_present(&tools));
+        tools.push(tool("read_files"));
+        assert!(local_programmatic_present(&tools));
+    }
+
+    #[test]
+    fn final_name_budget_requires_the_unified_discovery_pair() {
+        let tool = |name: &str| json!({"type": "function", "function": {"name": name}});
+        let profiles = vec![json!({"hosts": ["example.com"], "traits": {
+            "anthropic_claude_tool_name_budget_bytes": 30
+        }})];
+        let route = RouteSpec {
+            gateway_profiles: &profiles,
+            ..RouteSpec::plain("https://example.com", "")
+        };
+        for (execution, should_hide) in [
+            ("execute", true),
+            ("execute_tools", false),
+            ("execute_program", false),
+        ] {
+            let mut body = json!({"model": "claude", "tools": [
+                tool("search_tools"), tool(execution), tool("optional_tool_with_a_long_name")
+            ]})
+            .as_object()
+            .unwrap()
+            .clone();
+            project_tool_wire(&mut body, "anthropic", &route).unwrap();
+            let names = names_of(body["tools"].as_array().unwrap());
+            assert_eq!(
+                !names.contains("optional_tool_with_a_long_name"),
+                should_hide,
+                "{execution}"
+            );
+            assert!(names.contains("search_tools") && names.contains(execution));
+        }
+    }
+
+    #[test]
+    fn hidden_mcp_keeps_batch_discovery_even_on_a_small_surface() {
+        let tool = |name: &str| json!({"type": "function", "function": {"name": name}});
+        let catalog = vec![tool("alpha"), tool("mcp__docs__lookup")];
+        let mut body = json!({"model": "gpt", "tools": catalog,
+            "_executable_tool_catalog": catalog, "_programmatic_tool_calling": "off"})
+        .as_object()
+        .unwrap()
+        .clone();
+        project_tool_wire(&mut body, "openai", &RouteSpec::plain("", "")).unwrap();
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(
+            tools.iter().map(provider_tool_name).collect::<Vec<_>>(),
+            ["alpha", "search_tools", "execute"]
+        );
+        assert_eq!(compact(&tools[2]), compact(&execute_schema(false)));
+    }
+
+    #[test]
     fn name_budget_keeps_the_floor() {
         let tool = |name: &str| json!({"type": "function", "function": {"name": name}});
         let tools = vec![
             tool("search_tools"),
-            tool("execute_tools"),
+            tool("execute"),
             tool(&"x".repeat(30)),
             tool("poll"),
         ];
-        let floor: HashSet<String> = ["search_tools", "execute_tools", "poll"]
+        let floor: HashSet<String> = ["search_tools", "execute", "poll"]
             .iter()
             .map(|n| n.to_string())
             .collect();

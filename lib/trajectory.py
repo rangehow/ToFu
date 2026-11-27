@@ -374,7 +374,7 @@ def _atif_steps(messages: list[dict]) -> list[dict]:
     return steps
 
 
-_GATEWAY_TOOLS = frozenset({'execute_tools', 'execute_program'})
+_GATEWAY_TOOLS = frozenset({'execute', 'execute_tools', 'execute_program'})
 # ``source`` of a call a gateway ran on the model's behalf (tool_gateway).
 _GATEWAY_CHILD_SOURCES = frozenset({'execute_calls', 'execute_program'})
 

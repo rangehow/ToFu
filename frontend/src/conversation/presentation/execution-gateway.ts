@@ -70,10 +70,13 @@ export function executionGatewayMode(value: unknown): GatewayMode {
   if (text.length > 65_536) return 'unknown';
   try {
     const decoded = record(JSON.parse(text) as unknown);
+    if (decoded && hasDuplicateJsonKey(text)) return 'batch';
     return decoded && (Object.hasOwn(decoded, 'calls') || Object.hasOwn(decoded, 'execution'))
-      && !hasDuplicateJsonKey(text) ? 'batch' : 'program';
+      ? 'batch' : 'program';
   } catch {
-    return 'program';
+    // The gateway reserves malformed double-quoted object text for JSON
+    // rejection; it never retries those bytes as JavaScript.
+    return /^\{\s*"/.test(text) ? 'batch' : 'program';
   }
 }
 

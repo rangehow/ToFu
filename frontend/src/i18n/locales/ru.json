@@ -6417,6 +6417,7 @@
   "toolsInv.tool.desktop_write_file": "Запись файла на подключенном устройстве.",
   "toolsInv.tool.dispatch_project_assignment": "Запуск поручения в рамках уже выданного разрешения.",
   "toolsInv.tool.edit_file": "Применение структурированных правок к существующим файлам.",
+  "toolsInv.tool.execute": "Пакетный вызов инструментов или выполнение программы на JavaScript.",
   "toolsInv.tool.execute_program": "Выполнение кода JavaScript, координирующего доступные инструменты.",
   "toolsInv.tool.execute_tools": "Выполнение вызовов инструментов через общий конвейер выполнения.",
   "toolsInv.tool.fetch_url": "Чтение удаленной веб-страницы, PDF или текстового ресурса.",

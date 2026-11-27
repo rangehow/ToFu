@@ -334,3 +334,141 @@ def test_canonical_schema_return_example_executes_as_documented(world):
     assert 'with no resume' in description
     assert 'offset:0,limit:16' in description
     assert not calls
+
+
+# The model sees one action; the admitted execution lanes and old history stay distinct.
+def test_unified_execution_surface_replaces_both_old_actions():
+    from lib.tools.gateway import execute_tools_schema, ptc_local_wire_tools
+    wire = ptc_local_wire_tools([schema('read_rows'), execute_tools_schema(include_program=False)],
+                                tier='program', eligible=['read_rows'])
+    names = [entry['function']['name'] for entry in wire]
+    assert names.count('execute') == 1
+    assert 'execute_tools' not in names and 'execute_program' not in names
+    action = next(entry for entry in wire if entry['function']['name'] == 'execute')
+    props = action['function']['parameters']['properties']
+    assert 'code' not in props and 'program' not in props
+    assert 'input' in props and 'calls' in props
+
+
+@pytest.mark.parametrize('arguments', [
+    {'calls': [{'name': 'read_rows', 'arguments': {}}], 'execution': 'parallel'},
+    {'input': '{"calls":[{"name":"read_rows","arguments":{}}],"execution":"parallel"}'},
+])
+def test_unified_execute_batch_works_with_programming_off_and_replays_once(world, arguments):
+    task, calls, _, _ = world
+    def run():
+        _, content, aborted = tool_gateway.handle_execute(
+            task, {}, 'execute', 'owned-batch', arguments, 0, {'llmRound': 0},
+            {'tools': {'programmaticCalling': 'off'}}, None, False)
+        assert not aborted
+        return json.loads(content)
+    assert run()['status'] == 'ok'
+    assert run()['status'] == 'ok'
+    assert len(calls) == 1 and not task.get('programRuns')
+
+
+def test_unified_execute_raw_javascript_runs_once(world):
+    task, calls, _, _ = world
+    args = {'input': 'const rows=await tools.read_rows({}); return rows.reduce((s,r)=>s+r.amount,0);'}
+    def run():
+        _, content, aborted = tool_gateway.handle_execute(
+            task, {}, 'execute', 'owned-unified-code', args, 0, {'llmRound': 0},
+            {'tools': {'programmaticCalling': 'on'}}, None, False)
+        assert not aborted
+        return json.loads(content)
+    assert run() == 11 and run() == 11
+    assert len(calls) == 1 and len(task['programRuns']) == 1
+
+
+@pytest.mark.parametrize('arguments', [
+    {'input': 'return 1;', 'calls': [{'name': 'read_rows', 'arguments': {}}]},
+    {'input': '{"calls":[{"name":"read_rows","arguments":{}}],"calls":[]}'},
+    {'input': '{"calls":[{"name":"read_rows","arguments":{}}],"extra":true}'},
+    {'input': '{"calls":[{"name":"read_rows","arguments":{}}]'},
+])
+def test_unified_execute_rejects_ambiguous_or_invalid_batches_before_effects(world, arguments):
+    task, calls, _, _ = world
+    _, content, aborted = tool_gateway.handle_execute(
+        task, {}, 'execute', 'bad-unified', arguments, 0, {'llmRound': 0},
+        {'tools': {'programmaticCalling': 'on'}}, None, False)
+    assert not aborted
+    result = json.loads(content)
+    assert result['status'] == 'error'
+    assert not calls and not task.get('programRuns')
+
+
+def test_unified_execute_does_not_bypass_delegate_or_coordinator_policy(monkeypatch):
+    from lib.tasks_pkg import delegate_mode, coordinator_policy
+    from lib.tools.gateway import normalize_unified_execute_payload
+    batch = {'input': '{"calls":[{"name":"poll","arguments":{}}]}'}
+    code = {'input': 'return await tools.poll({});'}
+    mixed = {'input': 'return 1;', 'calls': [{'name': 'poll', 'arguments': {}}]}
+    monkeypatch.setattr(delegate_mode, 'delegate_mode_active', lambda _task: True)
+    assert delegate_mode.delegate_call_rejection({}, 'execute', batch) is None
+    assert delegate_mode.delegate_call_rejection({}, 'execute', code)
+    assert delegate_mode.delegate_call_rejection({}, 'execute', mixed)
+    monkeypatch.setattr(coordinator_policy, 'coordinator_scope', lambda *_: object())
+    monkeypatch.setattr(coordinator_policy, 'coordinator_tool_ceiling', lambda *_: {'execute', 'poll'})
+    assert coordinator_policy.coordinator_call_rejection({}, 'execute', batch) is None
+    assert coordinator_policy.coordinator_call_rejection({}, 'execute', code)
+    assert coordinator_policy.coordinator_call_rejection({}, 'execute', mixed)
+    assert normalize_unified_execute_payload(batch)['calls'][0]['name'] == 'poll'
+
+
+def test_unified_execute_respects_disabled_program_mode(world, monkeypatch):
+    task, calls, _, _ = world
+    monkeypatch.setattr(tool_gateway, '_execute_program', lambda *a, **kw: pytest.fail('disabled code reached VM'))
+    _, content, _ = tool_gateway.handle_execute(
+        task, {}, 'execute', 'disabled-code', {'input': 'return 1;'}, 0,
+        {'llmRound': 0}, {'tools': {'programmaticCalling': 'off'}}, None, False)
+    result = json.loads(content)
+    assert result['error']['code'] == 'program_disabled'
+    assert not calls and not task.get('programRuns')
+
+
+def test_unified_json_batch_delegates_a_duplicate_direct_sibling(world):
+    from lib.tasks_pkg.tool_dispatch._pipeline import _publish_admitted_gateway_siblings
+    task, calls, _, _ = world
+    args = {'input': '{"calls":[{"name":"read_rows","arguments":{}}]}'}
+    parent = ({}, 'execute', 'outer', args, 0, {'llmRound': 0}, None)
+    direct = ({}, 'read_rows', 'direct', {}, 1, {'llmRound': 0}, None)
+    _publish_admitted_gateway_siblings(task, 0, [parent, direct], [parent, direct])
+    _, content, _ = tool_gateway.handle_execute(
+        task, {}, 'execute', 'outer', args, 0, {'llmRound': 0},
+        {'tools': {'programmaticCalling': 'on'}}, None, False)
+    result = json.loads(content)
+    assert result['results'][0]['status'] == 'delegated'
+    assert result['results'][0]['delegation']['direct_call_id'] == 'direct'
+    assert not calls
+
+
+def test_unified_batch_preserves_unbounded_write_classification():
+    from lib.tasks_pkg.tool_dispatch._pipeline import _unbounded_occurrence
+    args = {'input': '{"calls":[{"name":"write_file","arguments":{"path":"a","content":"b"}}]}'}
+    assert _unbounded_occurrence('execute', args, frozenset({'write_file'}))
+
+
+@pytest.mark.parametrize('arguments', [
+    {'input': 'return 1;'},
+    {'calls': [{'name': 'read_rows', 'arguments': {}}]},
+    {'input': '{"calls":[{"name":"read_rows","arguments":{}}]}'},
+])
+def test_unified_action_is_admitted_by_the_real_tool_ingress(arguments):
+    import threading
+    from lib.tasks_pkg.tool_dispatch.api import parse_tool_calls
+    from lib.tools.contracts import compile_execution_contract_documents
+    from lib.tools.gateway import execute_schema
+    catalog = [schema('read_rows')]
+    documents = compile_execution_contract_documents([*catalog, execute_schema()], namespace='gateway')
+    task = {'id': 'unified-ingress', 'convId': 'unified-ingress-conv', '_userId': 1,
+            'model': 'unit-model', 'events': [], 'events_lock': threading.Lock(),
+            'toolRounds': [], '_executable_tool_catalog': catalog,
+            '_tool_gateway_names': ['execute'], '_toolContractDocumentsByName': documents}
+    assistant = {'content': '', 'tool_calls': [{'id': 'call-unified', 'type': 'function',
+                 'function': {'name': 'execute', 'arguments': json.dumps(arguments)}}]}
+    parsed, _ = parse_tool_calls(assistant, task, round_num=0, tool_round_num=0,
+                                 project_enabled=False)
+    assert len(parsed) == 1
+    assert parsed[0][1] == 'execute'
+    assert parsed[0][3] == arguments
+    assert parsed[0][6] is None

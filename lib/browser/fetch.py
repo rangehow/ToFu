@@ -1,7 +1,10 @@
 """lib/browser/fetch.py — Fetch a URL using the browser extension."""
 
+import re
 import threading
 import time
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 from lib.browser.log_safety import text_for_log, url_for_log
@@ -10,7 +13,62 @@ from lib.log import get_logger
 
 logger = get_logger(__name__)
 
-__all__ = ['fetch_url_via_browser', 'last_browser_fallback']
+__all__ = ['BrowserFetchOutcome', 'browser_fetch_document_http',
+           'fetch_url_via_browser', 'fetch_url_via_browser_outcome',
+           'last_browser_fallback']
+
+
+@dataclass(frozen=True)
+class BrowserFetchOutcome:
+    """One authorized browser attempt; content extraction is not HTTP success."""
+
+    kind: str
+    http_status: int | None = None
+    retry_after: str | None = None
+    content: str | None = None
+    url: str = ''
+    reason: str = ''
+
+
+def browser_fetch_document_http(result):
+    """Validate wire status; caller must authorize the initial and final URLs.
+
+    This preserves the raw HTML consumer's existing policy boundary; the
+    receipt is untrusted until its URL has passed that caller's access checks.
+    """
+    if not isinstance(result, dict) or not isinstance(result.get('url'), str):
+        return None, None
+    try:
+        final = urlsplit(result['url'])
+        if final.scheme.lower() not in ('http', 'https') or not final.hostname:
+            return None, None
+    except ValueError:
+        return None, None
+    if not isinstance(result.get('mainDocument'), dict):
+        return None, None
+    receipt = result['mainDocument']
+    status = receipt.get('status')
+    if type(status) is not int or not 200 <= status <= 599:
+        return None, None
+    value = receipt.get('retryAfter')
+    if isinstance(value, str):
+        if re.fullmatch(r'\d+', value, flags=re.ASCII):
+            digits = value.lstrip('0') or '0'
+            # The extension accepts only JavaScript-safe integer seconds.
+            limit = str(2 ** 53 - 1)
+            if len(digits) < len(limit) or (len(digits) == len(limit) and digits <= limit):
+                return status, digits
+        if re.fullmatch(
+                r'(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} '
+                r'(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) '
+                r'\d{4} \d{2}:\d{2}:\d{2} GMT', value, flags=re.ASCII):
+            try:
+                parsedate_to_datetime(value)
+                return status, value
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return status, None
+
 
 _last_fallbacks = {}
 _last_fallback_lock = threading.Lock()
@@ -203,7 +261,7 @@ def _handoff_completed_transfer(
         detail='file_handoff')
 
 
-def fetch_url_via_browser(
+def fetch_url_via_browser_outcome(
     url,
     max_chars=50000,
     max_bytes=20 * 1024 * 1024,
@@ -219,11 +277,10 @@ def fetch_url_via_browser(
     may be logged in on that site in their browser.  Chrome remains the cookie
     authority; this transport neither extracts nor replays cookies.
 
-    Returns text content on page success. A file response is retained only when
-    ``on_file_transfer(url, transfer_id)`` accepts its exact task handoff, then
-    returns ``None`` so the binary staging branch can consume it. Ordinary
-    unavailable/denied outcomes also return ``None``; transport faults may
-    raise for the host adapter to classify.
+    Returns a request-local outcome with explicit HTTP status or ``None``.
+    Extracted content may exist for ``unknown`` or ``http_error``; it must not
+    be mistaken for an HTTP success. File handoffs retain their exact callback.
+    Transport faults may raise for the host adapter to classify.
     """
     _cid = str(client_id or '').strip()
     owner_user_id = str(owner_user_id or '').strip()
@@ -236,7 +293,7 @@ def fetch_url_via_browser(
             owner_user_id=owner_user_id,
             detail='extension_offline',
         )
-        return None
+        return BrowserFetchOutcome('unavailable', reason='extension_offline')
 
     try:
         from lib.browser.access import require_access
@@ -250,7 +307,7 @@ def fetch_url_via_browser(
         _record_fallback(
             url, ok=False, client_id=_cid,
             owner_user_id=owner_user_id, detail='access_denied')
-        return None
+        return BrowserFetchOutcome('denied', reason='access_denied')
 
     navigation_timeout_ms = max(
         1_000, min(20_000, (max(1, int(timeout)) - 10) * 1_000))
@@ -273,7 +330,7 @@ def fetch_url_via_browser(
         _record_fallback(
             url, ok=False, client_id=_cid,
             owner_user_id=owner_user_id, detail=str(error))
-        return None
+        return BrowserFetchOutcome('unavailable', reason='command_failed')
 
     if completed_transfer:
         _handoff_completed_transfer(
@@ -282,7 +339,7 @@ def fetch_url_via_browser(
             client_id=_cid,
             on_file_transfer=on_file_transfer,
         )
-        return None
+        return BrowserFetchOutcome('file_handoff')
 
     if isinstance(result, dict):
         # ── Login-wall gate: a fetch that landed on an SSO/login page is NOT
@@ -306,7 +363,7 @@ def fetch_url_via_browser(
                     final_url, ok=False, client_id=_cid,
                     owner_user_id=owner_user_id,
                     detail='redirect_access_denied')
-                return None
+                return BrowserFetchOutcome('denied', reason='redirect_access_denied')
             import lib.browser.cookie_capture as cookie_capture
             if cookie_capture.looks_like_login_wall(url, final_url, result.get('title', '') or ''):
                 captured = cookie_capture.handle_login_wall(
@@ -319,7 +376,7 @@ def fetch_url_via_browser(
                     logger.info('[BrowserFetch] login wall for %s (final=%s) — capture '
                                 'flow engaged, failing this round',
                                 url_for_log(url), url_for_log(final_url))
-                    return None
+                    return BrowserFetchOutcome('unavailable', reason='login_wall')
                 logger.info('[BrowserFetch] session captured for %s — retrying fetch inline',
                             url_for_log(url))
                 result, error, completed_transfer = _send_fetch_attempt(
@@ -337,7 +394,7 @@ def fetch_url_via_browser(
                     logger.warning('[BrowserFetch] post-capture retry FAILED url=%s error=%s',
                                    url_for_log(url),
                                    text_for_log(error, max_chars=200))
-                    return None
+                    return BrowserFetchOutcome('unavailable', reason='command_failed')
                 if completed_transfer:
                     _handoff_completed_transfer(
                         url, completed_transfer,
@@ -345,7 +402,7 @@ def fetch_url_via_browser(
                         client_id=_cid,
                         on_file_transfer=on_file_transfer,
                     )
-                    return None
+                    return BrowserFetchOutcome('file_handoff')
                 retry_final = result.get('url', '') or url
                 try:
                     require_access(
@@ -355,7 +412,8 @@ def fetch_url_via_browser(
                     logger.info('[BrowserFetch] post-capture redirect denied '
                                 'url=%s: %s', url_for_log(retry_final),
                                 text_for_log(exc))
-                    return None
+                    return BrowserFetchOutcome('denied', reason='redirect_access_denied')
+                final_url = retry_final
 
         # File handoff and login remediation remain transport-owned above.
         # Every textual browser path now shares the same evidence acceptance.
@@ -364,17 +422,18 @@ def fetch_url_via_browser(
         payload.setdefault('url', url)
         content = collect_content(payload, owner_user_id=owner_user_id,
                                   max_chars=max_chars)
+        status, retry_after = browser_fetch_document_http(result)
+        kind = ('unknown' if status is None else
+                'ok' if 200 <= status < 300 else 'http_error')
+        body = None
         if content['status'] in ('ok', 'partial') and (content['content'] or content['records']):
-            _record_fallback(url, ok=True, client_id=_cid,
-                             owner_user_id=owner_user_id,
-                             detail='content:' + content['status'])
             body = render_content(content, max_chars=max_chars)
             evidence_json = getattr(content, 'evidence_json', '')
             if evidence_json:
                 from lib.tools.result_value import (CapturedToolResult,
                                                     ResultPart,
                                                     TrustedResultText)
-                return TrustedResultText(body, projection_normalized=True,
+                body = TrustedResultText(body, projection_normalized=True,
                                          source_omitted=getattr(content, 'source_omitted', False),
                                          canonical=CapturedToolResult(
                     (ResultPart('text', evidence_json),),
@@ -382,13 +441,25 @@ def fetch_url_via_browser(
                         'partial' if (content.get('coverage') or {}).get('truncated')
                         else 'complete'),
                     retention_coverage='complete'))
-            return body
-        _record_fallback(url, ok=False, client_id=_cid,
-                         owner_user_id=owner_user_id,
-                         detail='content:' + content['status'])
-        return None
+        elif kind == 'ok':
+            kind = 'empty'
+        _record_fallback(url, ok=kind == 'ok', client_id=_cid,
+                         owner_user_id=owner_user_id, detail=kind)
+        return BrowserFetchOutcome(kind, status, retry_after, body, final_url)
 
     _record_fallback(
         url, ok=False, client_id=_cid,
         owner_user_id=owner_user_id, detail='empty')
-    return None
+    return BrowserFetchOutcome('unavailable', reason='empty_result')
+
+
+def fetch_url_via_browser(
+    url, max_chars=50000, max_bytes=20 * 1024 * 1024, timeout=35, *,
+    client_id, owner_user_id, on_file_transfer=None,
+):
+    """Legacy text-only adapter: only a proven 2xx may become success text."""
+    outcome = fetch_url_via_browser_outcome(
+        url, max_chars=max_chars, max_bytes=max_bytes, timeout=timeout,
+        client_id=client_id, owner_user_id=owner_user_id,
+        on_file_transfer=on_file_transfer)
+    return outcome.content if outcome.kind == 'ok' else None

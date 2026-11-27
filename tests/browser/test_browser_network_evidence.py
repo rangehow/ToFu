@@ -263,7 +263,8 @@ def test_fetch_url_can_succeed_from_api_data_when_dom_is_only_a_shell(
 
     def fake_send(command, params, **kwargs):
         seen.update(command=command, params=params, kwargs=kwargs)
-        return _friday_payload(page_text=''), None
+        return {**_friday_payload(page_text=''),
+                'mainDocument': {'status': 200, 'retryAfter': None}}, None
 
     monkeypatch.setattr(browser_fetch, 'send_browser_command', fake_send)
     out = browser_fetch.fetch_url_via_browser(

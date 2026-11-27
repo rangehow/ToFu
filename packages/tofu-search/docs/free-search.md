@@ -148,11 +148,17 @@ calls it but stops waiting once the other engines have answered. This covers a
 cooled-down breaker, which is half-open (one failed probe re-opens it for
 another cooldown, any success closes it), and an engine that failed once before
 tripping, so after a restart only the first search pays for a dead engine. A
-probe that answers in time contributes normally; an abandoned probe is reported
-as `circuit_open` coverage and still settles its breaker in the background.
-When every engine in a wave is probing, the wave waits as before, so a fully
-recovering host still gets results. A healthy engine that fails once loses at
-most the late results of the next search.
+probe that answers in time contributes normally. At the wave boundary, completed
+but not yet consumed futures are collected; an unanswered running probe is
+reported as `engine_unavailable[name] = 'recovery_pending'`, while a queued
+probe cancelled before it starts is `recovery_cancelled`. These are snapshots,
+not the eventual outcomes: a running worker still settles its breaker in the
+background. `circuit_open` is reserved for an actual breaker skip. When every
+engine in a wave is probing, the wave waits as before, so a fully recovering
+host still gets results. A healthy engine that fails once loses at most the
+late results of the next search. The shared network route owner retains its
+existing single-flight probes; the engine breaker itself does not serialize
+concurrent queries or share one query's result with another.
 
 Race-to-N previously waited for twice the requested result count of any fetched
 page, adjusted by a pool-size heuristic. Fast off-topic pages could satisfy it
@@ -165,9 +171,17 @@ the search deadline when fewer exist.
 Alternatives rejected: a shorter engine timeout is a tuned value that also cuts
 off slow healthy engines; removing failing engines from the default set loses
 them when they recover or on hosts where they work; a fixed fraction of answered
-engines is another threshold. `tests/test_recovery_probe_wave.py`, the breaker
-cases in `tests/test_engines.py` and `tests/test_orchestrator_race.py` verify the
-probe, recovery and evidence-counting boundaries.
+engines is another threshold. Reporting a pending request as an open circuit
+also invents an outcome; discarding completed but unconsumed futures loses
+received evidence. `engine_error_facts` adds only safe typed timeout and HTTP
+status facts to the existing per-engine errors. The model formatter shows these
+facts without copying arbitrary exception text, and never infers global routing
+failure from provider refusals. The existing aggregate reason vocabulary and
+list-compatible result are retained for older clients. `tests/test_recovery_observation_truth.py`,
+`tests/test_recovery_probe_wave.py`, the breaker cases in `tests/test_engines.py`,
+`tests/test_orchestrator_race.py`, host handler delivery and the shared-network
+recovery boundary verify these distinctions. No retry, cooldown, limit, route,
+or result-ranking policy is added.
 
 ## Query length admission
 
@@ -202,8 +216,15 @@ original query. Transport success, parsed result count and query echo therefore
 cannot establish useful search coverage.
 
 **Decision:** inspect received result content and preserve failed attempts when
-qualifying a new source, endpoint, region or transport. Compare representative
-queries on the same declared route and retain the original response evidence.
+qualifying a new source, endpoint, region or transport. Every received engine
+batch, including DDG/Brave retries and browser recovery, passes the same
+identifier-based unrelated-SERP admission as the first wave before fetch or
+ranking. A whole unrelated batch is diagnosed and excluded; a mixed batch with
+a real identifier remains eligible under the existing per-result verdicts.
+This does not add an identifier rule or make a lexical match factual proof.
+`tests/test_recovery_unrelated_serp_gate.py` exercises all three recovery paths,
+both wholly unrelated Chinese locale results and mixed batches, with no network.
+Compare representative queries on the same declared route and retain the original response evidence.
 A host alias that redirects to the same service is not an independent source;
 a different serialization of the same listings does not improve coverage.
 Keep transport outcomes separate from lexical uncertainty and factual support.

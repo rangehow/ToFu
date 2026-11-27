@@ -292,6 +292,12 @@ The SDK agent entry accepts `text`, `source_lang`, and `target_lang`, and forwar
 
 The shared work lane starts independent translation and whole-PDF jobs on demand. Fixed worker hints size only idle reuse; local task queues and translation-provider calls have no count admission quota. Fresh PDF results remain available for their retrieval TTL rather than being evicted by a burst. Actual provider health/billing policy, request deadlines and ownership remain authoritative. The lane detaches cancelled not-yet-picked-up jobs under its scheduler lock, then invokes Future callbacks after releasing that lock. Removed jobs complete the executor cancellation notification handshake, so `wait()` and `as_completed()` observe their terminal state even though no worker will consume them. Direct Future cancellation and lane shutdown use the same notification owner; cancellation racing worker pickup is counted once.
 
+An explicit provider input-policy rejection ends the translation chunk on the
+first verdict and preserves the provider error. The translation engine uses
+its existing deterministic failure path. Retrying at the chunk level repeated
+the same input after dispatch had already stopped and hid the provider's
+verdict behind a generic translation error.
+
 Translation separates language/direction detection, segmentation, LLM work, validation, and durable commit. Segment caches key canonical content plus source/target language and relevant policy. A refusal, wrong-language result, truncated, over-generated or dropped-identifier result is invalid and never cacheable. Literal `<think>` mentions in source documents are protected placeholders; only a leading MiniMax reasoning wrapper is stripped from a completion so a documented tag cannot truncate the rest of the translation. Incremental idle retirement and terminal consumption atomically close queue admission; late finalizers are rejected so the coordinator uses its whole-turn fallback instead of acknowledging work without a consumer.
 
 **Truncation tail — Problem:** on 2026-11-19 an EN→ZH assistant reply stopped

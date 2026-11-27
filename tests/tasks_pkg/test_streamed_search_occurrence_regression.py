@@ -17,7 +17,7 @@ from lib.identity import PrincipalContext
 from lib.tasks_pkg.handlers.search import _core, _handlers
 from lib.tasks_pkg.streaming_tool_executor import StreamingToolAccumulator
 from lib.tasks_pkg.tool_dispatch.api import execute_tool_pipeline, parse_tool_calls
-from lib.tools.contracts import compile_execution_contract_documents
+from lib.tools.contracts import adapt_legacy_tool_contract
 from lib.tools.search import build_search_tool
 
 pytestmark = pytest.mark.unit
@@ -90,7 +90,10 @@ def harness(monkeypatch):
     def make(outcomes, *, owner=1):
         backend = FakeSearch(outcomes)
         monkeypatch.setattr(_core, 'perform_web_search', backend)
-        documents = compile_execution_contract_documents([build_search_tool()])
+        # The live read-only declaration, not a legacy document's conservative
+        # reconcile default, is what permits search prefetch in production.
+        documents = {'web_search': adapt_legacy_tool_contract(
+            build_search_tool()).search_document()}
         task = {
             'id': 'search-prefetch-regression', 'convId': 'search-regression-conversation',
             '_userId': owner, '_coordinatorConversationPath': '',
@@ -312,3 +315,144 @@ def test_prefetch_cannot_cross_owner_rebinding(harness, batch):
     for query in queries:
         assert f'RECOVERED {query} #2' in content
         assert f'RECOVERED {query} #1' not in content
+
+
+@pytest.mark.parametrize('limit', [0, 1])
+def test_streaming_respects_one_tool_budget_before_provider_io(harness, limit):
+    task, backend = harness({})
+    task['config']['executionLimits'] = {
+        'max_tool_calls': limit, 'max_tokens': None, 'deadline': None}
+    before_dispatch = []
+    row, content, _ = occurrence(task, search_arguments(False), 0,
+        stream=True, require_prefetch=False,
+        before_dispatch=lambda: before_dispatch.append(list(backend.calls)))
+    if limit == 0:
+        assert backend.calls == [] and before_dispatch == [[]]
+        assert row['status'] != 'done' and 'RECOVERED' not in content
+        assert task.get('_executionLimitReason') == 'execution_tool_budget_exhausted'
+    else:
+        assert len(backend.calls) == 1 and 'RECOVERED alpha' in content
+        assert task.get('_executionToolsAdmitted') == 1
+
+
+def test_reconcile_effect_is_not_speculated_before_common_effect_fence(harness):
+    task, backend = harness({})
+    task['_toolContractDocumentsByName']['web_search']['effectRecovery'] = 'reconcile'
+    before_dispatch = []
+    row, content, _ = occurrence(task, search_arguments(False), 0,
+        stream=True, require_prefetch=False,
+        before_dispatch=lambda: before_dispatch.append(list(backend.calls)))
+    assert before_dispatch == [[]], 'reconcile-class IO started before its effect fence'
+    assert len(backend.calls) == 1 and 'RECOVERED alpha' in content
+    assert row['executionEffect']['recovery'] == 'reconcile'
+
+
+def test_completed_reusable_search_still_runs_hook_before_cache_delivery(harness, monkeypatch):
+    from lib.tasks_pkg import tool_hooks
+
+    task, backend = harness({})
+    first, first_text, _ = occurrence(task, search_arguments(False), 0, stream=False)
+    assert first['status'] == 'done' and 'RECOVERED alpha' in first_text
+    assert Counter(q for q, _ in backend.calls) == Counter(['alpha'])
+    seen = []
+    def block(name, args, _task):
+        seen.append((name, dict(args)))
+        return tool_hooks.HookResult('block', 'fixture forbids cached search')
+    monkeypatch.setattr(tool_hooks, '_pre_hooks', [block])
+    second, second_text, settled = occurrence(task, search_arguments(False), 1, stream=False)
+    assert seen and seen[0][0] == 'web_search', 'cached delivery bypassed the pre-hook'
+    assert second['status'] == 'rejected' and settled.execution_status != 'ok'
+    assert 'fixture forbids cached search' in second_text
+    assert 'RECOVERED' not in second_text
+    assert Counter(q for q, _ in backend.calls) == Counter(['alpha'])
+
+
+def test_cached_search_rewrite_cannot_deliver_original_query(harness, monkeypatch):
+    from lib.tasks_pkg import tool_hooks
+
+    task, backend = harness({})
+    occurrence(task, search_arguments(False), 0, stream=False)
+    seen = []
+    def modify(name, args, _task):
+        seen.append((name, dict(args)))
+        return tool_hooks.HookResult(
+            'modify', modified_args={'query': 'rewritten', 'vertical': 'off'})
+    monkeypatch.setattr(tool_hooks, '_pre_hooks', [modify])
+    row, content, settled = occurrence(task, search_arguments(False), 1, stream=False)
+    assert seen and seen[0][0] == 'web_search'
+    assert Counter(q for q, _ in backend.calls) == Counter(['alpha', 'rewritten'])
+    assert row['status'] == 'done' and 'RECOVERED rewritten' in content
+    assert 'RECOVERED alpha' not in content
+    assert settled.execution_status == 'ok'
+
+
+def test_stop_after_completed_prefetch_does_not_deliver_or_refetch(harness):
+    task, backend = harness({})
+    args = search_arguments(False)
+    call = {'id': 'stopped-search', 'type': 'function', 'function': {
+        'name': 'web_search', 'arguments': json.dumps(args)}}
+    assistant = {'role': 'assistant', 'content': '', 'tool_calls': [call]}
+    accumulator = StreamingToolAccumulator(
+        task, project_path=None, tool_round_num=0, round_num=0)
+    try:
+        accumulator.on_tool_call_ready(call)
+        assert accumulator.submitted_count == 1
+        accumulator.reconcile_announced_rounds(assistant)
+        assert accumulator.inject_into_cache(task) == 1
+        task['aborted'] = True
+        parsed, _ = parse_tool_calls(
+            assistant, task, round_num=0,
+            tool_round_num=accumulator.tool_round_num,
+            project_enabled=False, early_announced=accumulator.announced_tc_map)
+        messages = [assistant]
+        execute_tool_pipeline(
+            task, parsed, cfg=task['config'], project_path=None,
+            project_enabled=False, tool_list=[], messages=messages,
+            all_search_results_text=[], round_num=0, model='fixture')
+        assert len(backend.calls) == 1
+        assert parsed[0][5]['status'] == 'aborted'
+        assert 'RECOVERED' not in str(messages[-1]['content'])
+    finally:
+        accumulator.close(wait=True)
+
+
+def test_completed_prefetch_still_runs_late_hook_before_delivery(harness, monkeypatch):
+    from lib.tasks_pkg import tool_hooks
+
+    task, backend = harness({})
+    seen = []
+    def block(name, args, _task):
+        seen.append((name, dict(args)))
+        return tool_hooks.HookResult('block', 'fixture forbids late prefetch')
+    before_dispatch = lambda: monkeypatch.setattr(
+        tool_hooks, '_pre_hooks', [block])
+    row, content, settled = occurrence(
+        task, search_arguments(False), 0, stream=True,
+        before_dispatch=before_dispatch)
+    assert Counter(q for q, _ in backend.calls) == Counter(['alpha'])
+    assert seen and seen[0][0] == 'web_search', (
+        'a completed prefetch bypassed the current occurrence pre-hook')
+    assert row['status'] == 'rejected' and settled.execution_status != 'ok'
+    assert 'fixture forbids late prefetch' in content
+    assert 'RECOVERED' not in content
+
+
+def test_completed_prefetch_rewrite_never_delivers_original_query(harness, monkeypatch):
+    from lib.tasks_pkg import tool_hooks
+
+    task, backend = harness({})
+    seen = []
+    def modify(name, args, _task):
+        seen.append((name, dict(args)))
+        return tool_hooks.HookResult(
+            'modify', modified_args={'query': 'rewritten', 'vertical': 'off'})
+    before_dispatch = lambda: monkeypatch.setattr(
+        tool_hooks, '_pre_hooks', [modify])
+    row, content, settled = occurrence(
+        task, search_arguments(False), 0, stream=True,
+        before_dispatch=before_dispatch)
+    assert Counter(q for q, _ in backend.calls) == Counter(['alpha', 'rewritten'])
+    assert seen and seen[0][0] == 'web_search'
+    assert row['status'] == 'done' and 'RECOVERED rewritten' in content
+    assert 'RECOVERED alpha' not in content
+    assert settled.execution_status == 'ok'

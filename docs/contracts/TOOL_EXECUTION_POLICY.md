@@ -134,8 +134,10 @@ authority and reusable-result checks), then `tool_dispatch/_execution.py`
 starts every admitted call at once on the shared demand executor; its
 idle-reuse hint never caps concurrency. Approval, the post-approval Stop check,
 human-wait argument injection and pre-hooks run on the call's own worker, so a
-pending human decision delays only that call; one invocation-local lock keeps
-settlement exactly-once while refusals settle from workers. Order survives
+pending human decision delays only that call; the reusable/prefetch hit is
+checked there too, after those decisions, so a completed read never bypasses
+the current occurrence's admission. One invocation-local lock keeps settlement
+exactly-once while refusals settle from workers. Order survives
 only where concurrent starts would silently change what sequential calls meant
 and keeping it is cheap (`tool_dispatch/_ordering.py`):
 
@@ -557,9 +559,19 @@ recycled correlation ID only after verifying this same occurrence. Equal argumen
 or a copied row never authorize consumption by another call.
 
 The ordinary parser, decision gates, hooks, budgets and executor still run. A
-matching occurrence takes priority over reusable observations; the admitted
-domain handler consumes its source result once and uses its existing formatting
-and effect-recovery owner. This preserves unknown-effect operation evidence and
+reusable result hit is evaluated on the call's own worker only after approval,
+the post-approval Stop check and pre-hooks, and after live dispatch authority is
+re-proved; a matching occurrence then takes priority over reusable observations
+The admitted domain handler consumes its source result once and uses its existing formatting
+and effect-recovery owner. Search is stricter: a streamed search result (success,
+empty or partial) is published as a one-use occurrence, consumed by the formal
+occurrence and never retained under its argument key, so a later independent
+search can observe service recovery. A speculative call whose contract is
+reconcile-class or write-like, whose task has finite execution limits, or whose
+pre-hooks include an extension hook that cannot be safely evaluated before IO is
+deferred to ordinary dispatch; the fixed read-only streaming set remains
+prefetchable when no such condition holds. Hooks run once, on the formal worker,
+so speculation neither repeats them nor lets cached evidence bypass them. This preserves unknown-effect operation evidence and
 all successful members of a partially failed batch. A newer concurrent success
 is retained: publication invalidates only the reusable receipt observed at read
 start. Rejected/aborted settlement, provider restart and orphan retirement drop
@@ -568,7 +580,11 @@ the following dispatch. Consumption checks cancellation and closed result
 collection even when the receipt was already withdrawn; settlement never grants
 permission for another source request. Capacity eviction or invalid identity falls through to
 normal dispatch. These transient receipts never survive restore or become retry
-authority; later calls can observe service recovery.
+authority; later calls can observe service recovery. A Stop before adoption
+withdraws the speculative result and never refetches it; a worker failure is
+carried to the formal occurrence as that occurrence's failure instead of being
+replayed as another request. These rules add no TTL, retry count, threshold or
+parameter-addressed sharing of error results.
 
 Alternatives rejected: admitting failures to argument-addressed cache masks
 later recovery and conflates distinct calls; formatting a final failure before

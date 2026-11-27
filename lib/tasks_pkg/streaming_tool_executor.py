@@ -747,9 +747,11 @@ class StreamingToolAccumulator:
         # Remote roots must execute through the addressed project handler so
         # device containment and read-before-write tokens remain authoritative.
         from lib.tasks_pkg.tool_hooks import speculative_pre_hooks_safe
+        from lib.tasks_pkg.tool_dispatch._prefetch import speculative_admission_safe
         prefetch = (
             contract_allows_prefetch and fn_name in _STREAMABLE_TOOLS and fn_args
             and speculative_pre_hooks_safe(fn_name, fn_args, self._task)
+            and speculative_admission_safe(self._task, fn_name)
             and not (fn_name == 'read_files'
                      and fn_args.get('bind_sources') is True)
             and not (fn_name in ('read_files', 'search_files', 'grep_search',

@@ -21,6 +21,44 @@ from lib.tasks_pkg.tool_dispatch._flags import (
 _CONTENT_DIGEST_MEMO = ('prefetch-identity', 'content-sha256')
 
 
+def speculative_admission_safe(task, name):
+    """Only proven read-only calls can run before their common effect fence.
+
+    Finite task/tree authorizations remain with the ordinary executor; a
+    speculative call must not spend or bypass them before its occurrence is
+    formally admitted. An absent or contradictory effect declaration is the
+    existing reconcile policy, not proof of a read-only operation.
+    """
+    from lib.tools.effect_recovery import effect_recovery_policy
+    documents = task.get('_toolContractDocumentsByName')
+    if documents is None:
+        # Legacy standalone callers predate the request-owned contract map;
+        # the streaming set itself is the fixed read-only allow-list.
+        pass
+    else:
+        policy = effect_recovery_policy(documents, name)
+        document = documents.get(name) if isinstance(documents, dict) else None
+        # The streaming set is a fixed read-only capability list. Its live
+        # search declaration may be `idempotent`; only reconcile-class or
+        # write-like declarations must wait for the common handler's effect
+        # fence. A present map with no declaration is not evidence.
+        if (policy not in ('read_only', 'idempotent')
+                or not isinstance(document, dict)
+                or document.get('permission') != 'read'
+                or document.get('idempotency') not in ('read_only', 'idempotent')):
+            return False
+    if task.get('_preparedToolEffects') is not None:
+        return False
+    budget = task.get('_executionBudget')
+    for limits in ((task.get('config') or {}).get('executionLimits'),
+                   getattr(budget, 'limits', None)):
+        if isinstance(limits, dict) and any(
+                limits.get(key) is not None
+                for key in ('max_tokens', 'max_tool_calls', 'deadline')):
+            return False
+    return True
+
+
 def _content(value):
     """An injective stand-in for ``value``: settled rows by memoized digest.
 

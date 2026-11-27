@@ -167,7 +167,12 @@ def speculative_pre_hooks_safe(tool_name: str, args: dict, task: dict) -> bool:
             if tool_name == 'run_command':
                 return False
         elif hook is _blocked_url_hook:
-            if _blocked_url_hook(tool_name, args, task):
+            try:
+                if _blocked_url_hook(tool_name, args, task):
+                    return False
+            except Exception:
+                # The normal hook owner retains its failure policy; speculation
+                # cannot assume an unreadable safety decision is permission.
                 return False
         else:
             return False

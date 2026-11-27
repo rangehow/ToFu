@@ -756,6 +756,12 @@ def execution_root_key(task: dict) -> str:
 
 def ensure_execution_roots(task: dict) -> dict | None:
     """Rehydrate task-owned labels/access/additions; the LRU is not authority."""
+    config = task.get('config') or {}
+    if config.get('projectPath') and str(task.get('convId') or ''):
+        # A lane command may have changed this conversation's binding since the
+        # last tool call. The restore is stat-cheap and only rereads on change.
+        from lib.tasks_pkg.workspace_binding import restore_task_binding
+        restore_task_binding(task, config)
     policy = task.get('_workspaceRootPolicy')
     if (not execution_repositories(task) and policy is None
             and not (task.get('config') or {}).get('projectPath')):
@@ -815,6 +821,11 @@ def route_project_tool_args(task: dict, name: str, arguments: dict) -> dict:
     their literal cross-checkout writes are rejected separately at admission.
     """
     rows = execution_repositories(task)
+    if not rows:
+        binding = task.get('_workspaceBinding') or {}
+        if binding.get('canonical') and binding.get('root'):
+            rows = [{'canonicalRoot': binding['canonical'],
+                     'workspacePath': binding['root']}]
     if not rows:
         return arguments
     def mapped(value):
@@ -962,6 +973,11 @@ def _settle_task_workspaces(task: dict, project_path: str = '', project_paths=No
     """Share registration, outcome, receipt and failure handling across receivers."""
     if (task.get('_transientRuntime') or not task.get('id')
             or task.get('_workspaceDeliveryOwnershipRejected')):
+        return None
+    if task.get('_workspaceBinding') and not execution_repositories(task):
+        # A conversation's lane is landed explicitly with git_land, never by
+        # task completion's managed-workspace delivery. Its canonical root is
+        # read-only and its lane has no task-workspace registration.
         return None
     outcome = workspace_outcome(task)
     if task.get(acknowledgement_key) == outcome:
@@ -1127,7 +1143,7 @@ def checkpoint_roots_without_workspaces(paths: list[str], receipt: dict | None) 
 def workspace_target_refusal(task: dict, path: str) -> str:
     """A symlink/cwd receipt cannot authorize a canonical or peer write."""
     rows = execution_repositories(task)
-    if not rows:
+    if not rows and not task.get('_workspaceBinding'):
         return ''
 
     from lib.project_mod.config import readonly_in_roots, _scoped_root_policy
@@ -1137,6 +1153,8 @@ def workspace_target_refusal(task: dict, path: str) -> str:
         return 'workspace-isolation: target is a READ-ONLY root; no write was performed'
     resolved = _local_path(path)
     if any(Path(resolved).is_relative_to(root) for root in (task.get('config') or {}).get('workspaceRuntimeRoots') or []):
+        return ''
+    if not rows:
         return ''
     info = _checkout(resolved)
     owned = {row['canonicalRoot']: row['workspacePath'] for row in rows}
@@ -1171,7 +1189,7 @@ def command_workspace_refusal(task: dict, command: str, cwd: str) -> str:
     or a separate runner UID with ACLs); this guard does not provide one.
     """
     rows = execution_repositories(task)
-    if not rows:
+    if not rows and not task.get('_workspaceBinding'):
         return ''
     from lib.project_mod.command_analysis import (
         _command_checkout_mutation, command_segment_literal_targets, _split_pipeline,

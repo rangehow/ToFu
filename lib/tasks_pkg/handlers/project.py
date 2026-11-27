@@ -403,6 +403,16 @@ def _admit_project_guidance(task, fn_name, fn_args):
         return fn_args, check_project_guidance(task, fn_name, fn_args)
 
 
+def _admit_project_execution(task, project_path, fn_name, fn_args):
+    """Resolve the task-owned root and map explicit canonical tool paths."""
+    from lib.tasks_pkg.workspace_delivery import (
+        ensure_execution_roots, route_project_tool_args)
+    from lib.tasks_pkg.workspace_binding import active_project_path
+    ensure_execution_roots(task)
+    return (active_project_path(task, project_path),
+            route_project_tool_args(task, fn_name, fn_args))
+
+
 def _execute_repo_map(task, fn_name, tc_id, fn_args, rn, round_entry, project_path,
                       repository_scanner):
     """repo_map: a read-only structural outline of the attached project root.
@@ -491,12 +501,11 @@ def _handle_project_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
                     pass  # Cancelled, expired or changed-scope reads publish no witness.
             return tc_id, tool_content, False
 
-    from lib.tasks_pkg.workspace_delivery import (
-        ensure_execution_roots, execution_root_key, route_project_tool_args)
+    from lib.tasks_pkg.workspace_delivery import execution_root_key
     from lib.tools.execution_timing import timing_phase
     with timing_phase('project_admission'):
-        ensure_execution_roots(task)
-        fn_args = route_project_tool_args(task, fn_name, fn_args)
+        project_path, fn_args = _admit_project_execution(
+            task, project_path, fn_name, fn_args)
     from lib.tasks_pkg.conversation_delivery import deferred_completion_refusal
     deferred_refusal = deferred_completion_refusal(task, fn_name, fn_args)
     if deferred_refusal:

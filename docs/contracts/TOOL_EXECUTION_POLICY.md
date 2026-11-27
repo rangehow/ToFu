@@ -691,8 +691,8 @@ Before submitting speculative IO, the accumulator preflights the task owner,
 any prior typed user-action requirement, the exact approval receipt and
 confirmation policy, and finite/prepared execution fences. An attended, manual,
 unavailable, child, revoked or otherwise unproven approval decision is deferred
-to the ordinary worker; Auto may speculate only when its existing automatic
-receipt policy will mint, and an exact live receipt remains valid. A project
+to the ordinary worker; a confirmation tool is speculated only with an exact
+live receipt, so Auto mode still waits for its formal automatic receipt. A project
 Worker's existing dispatch admission still runs at the start of that worker,
 before its handler or provider. These are the same approval/user-action/
 dispatch authorities the worker uses, not another permission state machine,

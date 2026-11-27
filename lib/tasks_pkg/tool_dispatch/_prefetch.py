@@ -34,13 +34,18 @@ def _speculative_owner_safe(task):
 def _speculative_approval_safe(task, name, call_id, args):
     """Whether existing approval policy permits IO before the formal worker.
 
-    A live exact receipt is sufficient. A confirmation tool without one may
-    only be speculative when Auto mode can mint its existing automatic
-    receipt; every attended/manual decision or unavailable approval waits for
-    the worker. The formal approval gate remains the only authority.
+    A live exact receipt is sufficient. Every confirmation tool without one
+    waits for the formal worker, including Auto mode: its automatic receipt is
+    minted at that gate, not assumed by speculation. The formal approval gate
+    remains the only authority.
     """
     try:
         from lib.tasks_pkg.tool_dispatch._flags import _task_confirmation_tools
+        environment = task.get('_tool_env')
+        if environment is not None:
+            # A failed custom-environment partition is not evidence that a
+            # confirmation name is absent; keep the call for the worker.
+            getattr(environment, 'confirmation_names', ())
         if name not in _task_confirmation_tools(task):
             return True
         from lib.tasks_pkg.invocation import is_child_invocation
@@ -49,16 +54,7 @@ def _speculative_approval_safe(task, name, call_id, args):
             # so it must never spend a provider call speculatively.
             return False
         from lib.tasks_pkg.tool_dispatch._approval import approval_receipt_authority
-        if approval_receipt_authority(task, name, call_id, args) is not None:
-            return True
-        cfg = task.get('config') or {}
-        auto_apply = cfg.get('autoApply')
-        if auto_apply is None:
-            auto_apply = True
-        if not auto_apply or task.get('aborted'):
-            return False
-        from lib.tools.registry import all_specs
-        return any(name in spec.auto_approval_tools for spec in all_specs())
+        return approval_receipt_authority(task, name, call_id, args) is not None
     except Exception:
         # An unreadable policy is not permission; let the worker decide.
         return False

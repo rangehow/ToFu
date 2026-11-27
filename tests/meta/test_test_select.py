@@ -710,3 +710,18 @@ def test_selected_specs_without_a_runner_fail_closed(selection_repo, tmp_path):
                             cwd=selection_repo, text=True, capture_output=True, timeout=60, env=env)
     assert result.returncode != 0
     assert 'npm' in result.stderr and SPEC_RAW in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(('test_path', 'script_path'), [
+    ('tests/meta/test_remote_cargo.py', 'scripts/remote_cargo.py'),
+    ('tests/meta/test_local_rust_differential.py', 'packages/tofu-core-rs/scripts/differential.py'),
+])
+def test_rust_script_change_selects_its_real_executable_specification(test_path, script_path):
+    with open(os.path.join(ROOT, test_path), encoding='utf-8') as stream:
+        refs = ts.refs_of_test_file(stream.read())
+    assert script_path in refs
+    index = {f'tests/contracts/{name}': set() for name in ts.GUARD_CORE_BASENAMES}
+    index[ts.AGENT_WHEEL_BOUNDARY_GUARD] = set()
+    index[test_path] = refs
+    selected, _ = ts.select_tests(index, [script_path])
+    assert test_path in selected

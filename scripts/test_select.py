@@ -38,7 +38,7 @@ UNKNOWN_PLUGIN_INPUT = '::pytest_plugins:unknown'
 PACKAGE_RELATIVE = './'
 
 _LITERAL_REF_RE = re.compile(
-    r"""(?x)['"`]((?:frontend/src|static/vite|lib|routes|docs|scripts|tests|contracts|\.github)/[\w.\-]+(?:/[\w.\-]+)*\.(?:js|mjs|ts|py|md|json|yaml|yml|toml))['"`]""")
+    r"""(?x)['"`]((?:frontend/src|static/vite|lib|routes|docs|scripts|tests|packages|contracts|\.github)/[\w.\-]+(?:/[\w.\-]+)*\.(?:js|mjs|ts|py|md|json|yaml|yml|toml))['"`]""")
 
 # Files whose change invalidates whole FAMILIES of tests — their dependents
 # are structural (eval'd, session-wide, or manifest-driven), so no per-file

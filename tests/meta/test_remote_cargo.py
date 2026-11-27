@@ -14,7 +14,7 @@ import sys
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-WRAPPER = ROOT / 'scripts' / 'remote_cargo.py'
+WRAPPER = ROOT / 'scripts/remote_cargo.py'
 pytestmark = pytest.mark.unit
 
 

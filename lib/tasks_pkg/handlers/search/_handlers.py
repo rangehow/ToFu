@@ -418,10 +418,19 @@ def _handle_fetch_url(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
     # A bare "Failed to fetch" tells the model nothing, so it retries sibling
     # hosts of the same dead origin — the exact loop this reason text kills.
     error_msg = item.get('error_msg')
+    browser_status_unknown = bool(item.get('browser_status_unknown'))
+    unknown_note = (' [HTTP status unknown: the browser did not report the final '
+                    'document status; content is unverified.]'
+                    if browser_status_unknown else '')
     round_entry['_cacheableResult'] = bool(page_content)
-    if item.get('source_truncated'):
+    if item.get('source_truncated') or browser_status_unknown:
         from lib.tools.result_projection import TOOL_RESULT_PRODUCER_METADATA_KEY
-        round_entry[TOOL_RESULT_PRODUCER_METADATA_KEY] = {'truncated': True}
+        metadata = dict(round_entry.get(TOOL_RESULT_PRODUCER_METADATA_KEY) or {})
+        if item.get('source_truncated'):
+            metadata['truncated'] = True
+        if browser_status_unknown:
+            metadata['browserHttpStatusUnknown'] = True
+        round_entry[TOOL_RESULT_PRODUCER_METADATA_KEY] = metadata
 
     # Reader-routed fetches (学城 docs) may carry MCP ImageContent captured
     # before content filtering. Re-attach it to the tool result so the
@@ -440,11 +449,13 @@ def _handle_fetch_url(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
             return _with_images(text)
         from lib.tools.result_value import (CapturedToolResult, ResultPart,
                                             TrustedResultText)
+        coverage = ('unknown' if browser_status_unknown else
+                    'partial' if item.get('source_truncated') else 'complete')
         return TrustedResultText(
             text, source_omitted=True, canonical=CapturedToolResult(
                 (ResultPart('text', f'Content from {target_url} '
                             f'({len(original):,} chars):\n\n{original}'),),
-                source_coverage='partial' if item.get('source_truncated') else 'complete'))
+                source_coverage=coverage))
 
     extract_q = str(fn_args.get('extract') or '').strip()
     if page_content and extract_q:
@@ -461,7 +472,7 @@ def _handle_fetch_url(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
                 owner_user_id=require_user_id(task.get('_userId'), context='fetch extract owner'))
             round_entry['extractMode'] = True
             tool_content = (
-                f"Extract from {target_url} — {extract_q}\n\n{answer}")
+                f"Extract from {target_url} — {extract_q}\n\n{answer}{unknown_note}")
             # The answer is a preview, never the sole retained observation.
             # Keep the fetched source in canonical evidence for artifact
             # continuation (the model need not pay for it inline).
@@ -469,11 +480,13 @@ def _handle_fetch_url(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
                                                 TrustedResultText)
             source_for_retention = item.get('fetched_source') or page_content
             if not item_images:
+                coverage = ('unknown' if browser_status_unknown else
+                            'partial' if item.get('source_truncated') else 'complete')
                 raw = CapturedToolResult(
                     (ResultPart('text', f'Content from {target_url} '
                                 f'({len(source_for_retention):,} chars):\n\n'
                                 f'{source_for_retention}'),),
-                    source_coverage='partial' if item.get('source_truncated') else 'complete')
+                    source_coverage=coverage)
                 return tc_id, TrustedResultText(tool_content, canonical=raw, source_omitted=True), True
             return tc_id, _retain_fetched_source(tool_content), True
         except Exception as _exc:
@@ -483,10 +496,10 @@ def _handle_fetch_url(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
             tool_content = (
                 f"(extract mode unavailable: {_exc} — raw content follows)\n\n"
                 f"Content from {target_url} ({filtered_chars:,} chars):\n\n"
-                f"{page_content}")
+                f"{page_content}{unknown_note}")
             return tc_id, _retain_fetched_source(tool_content), True
 
-    tool_content = (f"Content from {target_url} ({filtered_chars:,} chars):\n\n{page_content}"
+    tool_content = (f"Content from {target_url} ({filtered_chars:,} chars):\n\n{page_content}{unknown_note}"
                     if page_content
                     else f"Failed to fetch {target_url}."
                          + (f' ({error_msg})' if error_msg else ''))

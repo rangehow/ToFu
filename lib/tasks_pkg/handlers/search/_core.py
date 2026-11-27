@@ -843,6 +843,7 @@ def _fetch_url_one(target_url: str, user_question: str, fetch_reason: str = ''):
     asset_sha256 = None
     error_msg = None
     http_failure = None
+    browser_status_unknown = bool(_fetch_diag.get('browser_status_unknown'))
     reason = 'extracted_ok' if page_content else 'fetch_failed'
 
     if irrelevant:
@@ -861,8 +862,12 @@ def _fetch_url_one(target_url: str, user_question: str, fetch_reason: str = ''):
         from lib.tasks_pkg.executor._effects import http_retry_after_action
         page_image_contents = ()
         status = _fetch_diag['http_status']
+        detail = _fetch_diag.get('detail') or f'Server returned HTTP {status}.'
+        browser_body = _fetch_diag.get('browser_body')
+        if browser_body:
+            detail = f"{detail} Browser response body: {text_for_log(browser_body)}"
         http_failure = {'status': status, 'retry_after': _fetch_diag.get('retry_after'),
-                        'detail': _fetch_diag.get('detail') or f'Server returned HTTP {status}.'}
+                        'detail': detail}
         reason = f'fetch_failed:http_{status}'
         error_msg = http_failure['detail']
         if http_failure['retry_after'] is not None:
@@ -915,6 +920,7 @@ def _fetch_url_one(target_url: str, user_question: str, fetch_reason: str = ''):
         'sha256': asset_sha256,
         'image_contents': page_image_contents,
         'source_truncated': bool(_fetch_diag.get('truncated')),
+        'browser_status_unknown': browser_status_unknown,
         'fetched_source': (fetched_source if fetched_source and
                            fetched_source != page_content else None),
     }

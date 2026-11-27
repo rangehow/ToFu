@@ -126,6 +126,69 @@ def test_operator_ban_is_not_avoidable_by_selecting_another_owner(queue_policy):
     assert not _dispatch._commands
 
 
+def test_concurrent_owners_are_isolated_and_recover_after_shared_ban_clears(queue_policy, monkeypatch):
+    _, set_bans = queue_policy
+    set_bans(['localhost'])
+    pairs = [('41', 'device-a'), ('42', 'device-b')]
+    barrier = threading.Barrier(3)
+    blocked = {}
+
+    def denied(owner, device):
+        barrier.wait(timeout=5)
+        blocked[owner] = _dispatch.send_browser_command(
+            'fetch_url', {'url': 'http://127.0.0.1/start', 'skipDomains': []},
+            timeout=5, client_id=device, owner_user_id=owner)
+
+    threads = [threading.Thread(target=denied, args=pair) for pair in pairs]
+    for thread in threads:
+        thread.start()
+    barrier.wait(timeout=5)
+    for thread in threads:
+        thread.join(5)
+        assert not thread.is_alive()
+    assert all(result is None and 'browser_policy_unenforceable' in error
+               for result, error in blocked.values())
+    assert set(blocked) == {'41', '42'} and not _dispatch._commands
+
+    set_bans([])
+    queued = {owner: threading.Event() for owner, _ in pairs}
+    monkeypatch.setattr(_dispatch, '_wake_async_waiters',
+                        lambda _client, owner: queued[owner].set())
+    completed = {}
+    def allowed(owner, device):
+        completed[owner] = _dispatch.send_browser_command(
+            'fetch_url', {'url': f'http://127.0.0.1/{owner}'}, timeout=5,
+            client_id=device, owner_user_id=owner)
+    threads = [threading.Thread(target=allowed, args=pair) for pair in pairs]
+    for thread in threads:
+        thread.start()
+    try:
+        assert all(event.wait(5) for event in queued.values())
+        assert _dispatch.get_pending_commands(client_id='device-a', owner_user_id='42') == []
+        assert _dispatch.get_pending_commands(client_id='device-b', owner_user_id='41') == []
+        claims = {}
+        for owner, device in pairs:
+            commands = _dispatch.get_pending_commands(client_id=device, owner_user_id=owner)
+            assert len(commands) == 1 and commands[0]['params']['url'].endswith('/' + owner)
+            claims[owner] = commands[0]['id']
+        assert claims['41'] != claims['42']
+        assert not _dispatch.resolve_command(claims['41'], client_id='device-b',
+                                             owner_user_id='42', result={'owner': '42'})
+        for owner, device in pairs:
+            assert _dispatch.resolve_command(claims[owner], client_id=device,
+                                             owner_user_id=owner, result={'owner': owner})
+        for thread in threads:
+            thread.join(5)
+            assert not thread.is_alive()
+        assert completed == {'41': ({'owner': '41'}, None), '42': ({'owner': '42'}, None)}
+    finally:
+        with _dispatch._commands_lock:
+            for command in list(_dispatch._commands.values()):
+                command['event'].set()
+        for thread in threads:
+            thread.join(5)
+
+
 def test_policy_updated_after_enqueue_is_rechecked_before_delivery(queue_policy, monkeypatch):
     _, set_bans = queue_policy
     queued = threading.Event()

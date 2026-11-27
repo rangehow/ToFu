@@ -122,6 +122,12 @@ def test_bound_coordinator_role_is_ordinary_root_guidance(setup, monkeypatch):
     assert role == module.COORDINATOR_ROLE_GUIDANCE
     assert 'dispatch-only' in role and 'never perform concrete file reads/edits' in role
     assert 'delegate_project_work in that same turn' in role and 'poll your Workers' in role
+    # A batch of settlements is one poll, one message/board update per Worker,
+    # and a yielded Turn; never a 500-round drain of the whole backlog.
+    assert 'Pass every pending assignment id to one poll call' in role
+    assert 'one message per Worker per batch' in role
+    assert 'yield even if more work remains' in role
+    assert 'default summary view' in role
     # Independent paper outcomes must not collapse into one main-paper lane.
     assert 'one accountable Worker per independent paper or outcome' in role
     assert 'never one main-paper Worker' in role

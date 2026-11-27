@@ -14,10 +14,26 @@ route-window safety boundary with output and compaction reserves. The request
 field `compaction.workingSetTokens` and environment variable
 `TOFU_WORKING_CONTEXT_TOKENS` are retired and cannot alter it; stored old presets
 may retain the field without reactivating early summaries. There is no replacement
-setting. Read-only v1 gauge/receipt economic-target fields remain zero; historical
-receipts keep their original values. Manual compaction, mandatory admission,
+setting. Read-only v1 gauge/receipt economic-target fields remain zero for
+ordinary conversations (the separate Coordinator role policy below records its
+role working set); historical receipts keep their original values. Manual compaction, mandatory admission,
 reactive recovery, source preservation and complete-summary requirements remain.
 No task-age, token-spend or total-round limit is introduced.
+
+**Coordinator working-set policy (2026-11-27, owner decision).** A
+dispatch-only Coordinator's transcript is evidence, not authority: its
+actionable state is the task board, open owner questions, pending Worker
+settlements and the current request. Unlike an ordinary task, its conversation
+lives for months and every round re-sends the working set. Automatic L2
+therefore uses a 180K working-set ceiling for a conversation carrying the
+pinned dispatch scope (or the provision marker before the first tool admission
+pins it), while the route-window safety ceiling remains unchanged and
+authoritative. Ordinary conversations keep the single window trigger. This is a
+role policy, not the retired configurable economic target: it has no request
+field, environment variable or setting, and it never raises a physical limit.
+A Coordinator's mandatory admission, manual, reactive and dispatch-guard paths
+are unchanged; the earlier and the safety trigger are both recorded on the
+receipt.
 
 **Timing, not just break-even.** Positive savings against “never compact” do not
 prove that now is cheaper than waiting. Compare equal future work, including:

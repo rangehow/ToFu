@@ -804,7 +804,11 @@ or idle daemon. At most the existing 128 assignment references are observed per
 call; a news row carries the Worker's whole final answer (`result`), never
 an excerpt ("A lead reads each result once" below). A
 timeout preserves running workers. The same ordinary Coordinator loop then
-reviews evidence and arranges further work under the original request.
+reviews evidence and arranges further work under the original request. The
+role guidance requires one poll carrying every pending assignment id, one
+message and one board update per Worker per batch, and a yield after that batch;
+an unbounded one-call-at-a-time drain of the whole backlog is not a supported
+shape.
 Problem: a valid 1,800 s wait could outlast the task's silent-progress window
 and be force-failed as `worker_lost`. Decision: each completed durable status
 poll refreshes the waiter's existing dispatch heartbeat. A responsive wait
@@ -1324,8 +1328,12 @@ Worker's final answer and the background output delivered into its Turn
 (`content`, `_bgCommandInjects`); telemetry stays in the Worker conversation.
 Every `view_for_coordinator` (assignment reads, review and cancel receipts,
 poll news) uses both, so the view no longer grows with the Worker's rounds
-(specification: 3,526 B at 1 round and at 500; 1,073,166 B at 500 before). A
-poll's news row carries the whole `result`, since it is reported exactly once;
+(specification: 3,526 B at 1 round and at 500; 1,073,166 B at 500 before). The
+`get_project_assignment` tool defaults to a summary projection of that view: it
+keeps the final answer, acceptance checks, review, publication and delivery and
+drops only `execution.result._bgCommandInjects`; `view=full` returns the
+complete service view. A poll's news row is unchanged and still carries the
+whole `result`, since it is reported exactly once;
 the instruction names fields (`workers`, `pending.running`,
 `pending.delivering`, `unchanged`, phase `held`) instead of IDs (replayed over
 the 429 polls: 296,219 to 171,617 instruction bytes).

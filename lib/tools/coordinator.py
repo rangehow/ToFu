@@ -122,9 +122,13 @@ COORDINATOR_TOOLS = [
     _tool('get_project_assignment',
           'Read one owned same-project worker assignment: its brief and acceptance checks, execution '
           'state, the Worker\'s whole final answer (execution.result.content), review, publication and '
-          'delivery. Passive only: never starts, retries, resumes or wakes a task. Its tool rounds and '
-          'reasoning are in the Worker conversation (request.recipientId) through get_conversation.',
-          {'assignment_id': {'type': 'string', 'minLength': 1}}, ['assignment_id']),
+          'delivery. The default summary view keeps all of that and omits background-command output; '
+          'use view=full only when that output is the evidence you must judge. Passive only: never '
+          'starts, retries, resumes or wakes a task. Its tool rounds and reasoning are in the Worker '
+          'conversation (request.recipientId) through get_conversation.',
+          {'assignment_id': {'type': 'string', 'minLength': 1},
+           'view': {'type': 'string', 'enum': ['summary', 'full'], 'default': 'summary'}},
+          ['assignment_id']),
 ]
 
 

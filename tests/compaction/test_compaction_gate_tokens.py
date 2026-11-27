@@ -279,6 +279,32 @@ def test_window_policy_does_not_accept_a_second_economic_target(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(('role_marker', 'effective'), [
+    ({'_coordinatorDispatchScope': {'project_path': '/project'}}, 180_000),
+    ({'config': {'_coordinatorProvision': 'provision'}}, 180_000),
+    ({'config': {'model': 'gpt-6.1-terra'}}, 327_600),
+])
+def test_only_a_dispatch_only_coordinator_gets_a_smaller_working_set(
+        role_marker, effective):
+    task = {'config': {'model': 'gpt-6.1-terra'}, **role_marker}
+    actual, safety, economic = _compaction_trigger_threshold(
+        task, context_limit=500_000)
+    assert safety == 327_600
+    assert actual == effective
+    assert economic == (180_000 if effective == 180_000 else 0)
+
+
+def test_coordinator_working_set_bounds_a_larger_fallback_window():
+    # A 1M fallback route must not expand the same Coordinator transcript to
+    # its 777,600 safety ceiling; the role working set still compacts at 180K.
+    task = {'_coordinatorDispatchScope': {'project_path': '/project'},
+            'config': {'model': 'deepseek-v4.1-flash-1017'}}
+    effective, safety, economic = _compaction_trigger_threshold(
+        task, context_limit=1_000_000)
+    assert (effective, safety, economic) == (180_000, 777_600, 180_000)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(('prompt_tokens', 'expected'), [
     (150_000, False), (300_000, False), (900_000, True),
 ])

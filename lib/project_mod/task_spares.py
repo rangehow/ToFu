@@ -90,23 +90,29 @@ def _scratch_path(checkout: Path) -> Path | None:
     checkout = Path(checkout)
     owner = checkout.parent
     from lib import integration_control as ic
-    local = ic._placed_local_root()
-    if (local is None or not owner.name.startswith('u') or not owner.name[1:].isdigit()
-            or os.path.realpath(owner.parent.parent) != os.path.realpath(local)):
+    # A checkout lives under one of these owners: the placed local root when
+    # placement selected one, the data root's fallback, or an explicit
+    # TOFU_INTEGRATION_WORKSPACE_DIR. Reading only today's placement misses a
+    # checkout created before placement changed, and any data-root checkout.
+    reciprocal = os.path.realpath(owner.parent.parent)
+    if not owner.name.startswith('u') or not owner.name[1:].isdigit() or not any(
+            os.path.realpath(root) == reciprocal for root in ic.task_workspace_roots()):
         return None
     identity = os.path.join(os.path.realpath(owner), checkout.name)
     return scratch_root() / hashlib.sha256(identity.encode('utf-8')).hexdigest()[:12]
 
 
 def checkout_scratch(checkout: Path) -> str | None:
-    """The temporary directory of commands run in a pooled task CHECKOUT, created on demand.
+    """The temporary directory of commands run in a managed task CHECKOUT, created on demand.
 
-    Workers' scratch (``mktemp``, ``tempfile``, build and test temporaries)
-    otherwise landed in the shared ``/tmp`` or beside the checkouts with no
-    owner. It lives outside the tree Git captures, in the private
-    :func:`scratch_root` under a digest of the checkout's path, and goes when
-    the checkout retires (:func:`retire_scratch`), i.e. when its assignment is
-    delivered or discarded. None for any other directory.
+    Workers' scratch (``mktemp``, ``tempfile``, build, package-manager and
+    test caches) otherwise landed in the shared ``/tmp``, beside the checkouts,
+    or in an installer's cache shared with the service. It lives outside the
+    tree Git captures, in the private :func:`scratch_root` under a digest of
+    the checkout's path, and goes when the checkout retires
+    (:func:`retire_scratch`), i.e. when its assignment is delivered or
+    discarded. None for any other directory, including a lane and the shared
+    checkout.
 
     The path stays short because programs bind AF_UNIX sockets under
     ``$TMPDIR`` and ``sun_path`` holds 108 bytes: Chromium aborts with
@@ -121,15 +127,30 @@ def checkout_scratch(checkout: Path) -> str | None:
     try:
         ensure_private_directory(scratch.parent)
         scratch.mkdir(mode=0o700, exist_ok=True)
-    except OSError:
-        return None
+    except OSError as error:
+        # A managed checkout cannot fall back to a shared installer cache when
+        # its own scratch is unavailable; refuse and name the reason instead.
+        raise OSError(f'task command scratch {scratch} is unavailable: {error}') from error
     return str(scratch)
 
 
-def retire_scratch(checkout: Path) -> None:
-    """Remove a retired CHECKOUT's command scratch; called once the checkout is gone."""
+def retire_scratch(checkout: Path, *, task_id: str = '', user_id: int | None = None) -> None:
+    """Remove a retired CHECKOUT's command scratch; called once the checkout is gone.
+
+    A live detached command still owns the scratch until its own process exits;
+    its parent task's settlement is not proof. When the caller supplies the
+    owning task identity, a running command defers removal; the caller retries
+    after the command completes (delivery/discard). A checkout's directory name
+    is not a task identity, so callers must pass ``task_id`` explicitly.
+    """
     scratch = _scratch_path(checkout)
-    if scratch is not None and not Path(checkout).exists():
+    if scratch is None:
+        return
+    if task_id and user_id is not None:
+        from lib.tasks_pkg.background_commands import task_has_running_commands
+        if task_has_running_commands(task_id=str(task_id), user_id=int(user_id)):
+            return
+    if not Path(checkout).exists():
         shutil.rmtree(scratch, ignore_errors=True)
 
 

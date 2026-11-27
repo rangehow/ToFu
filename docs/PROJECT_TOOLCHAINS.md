@@ -63,7 +63,13 @@ same PATH without knowing the project. Example (the knowledge project's
   ones (the poppler case). Both reject absolute entries and `..`.
 - `env` — variables the commands need; `{location}` expands. `PATH`, `HOME`,
   `TMPDIR`, `VIRTUAL_ENV`, `PYTHONHOME` and Tofu's own runtime/toolchain markers
-  are reserved, so a declaration cannot break the command isolation.
+  are reserved, so a declaration cannot break the command isolation. Package
+  cache variables (`UV_CACHE_DIR`, `PIP_CACHE_DIR`, `XDG_CACHE_HOME`,
+  `npm_config_cache`) are not reserved: undeclared, a managed task checkout's
+  caches default under its `$TMPDIR`; a declaration that names one is the
+  explicit request to use that persistent cache or tool directory instead.
+  `UV_PYTHON_INSTALL_DIR`, `UV_TOOL_DIR` and `UV_TOOL_BIN_DIR` are persistent
+  tool-cache values unless the registry declares them.
 - `provides` — executable names a complete install has, reported by `status`.
 - `install` — the shell recipe that recreates `location`. It runs with
   `sh -ec`, `$TOOLCHAIN_LOCATION` set. Run it through `run_command`

@@ -35,12 +35,8 @@ _HARNESS = textwrap.dedent('''
     def no_net(event, args):
         if event.startswith('socket.'):
             attempts[event] += 1
-            # urllib3 probes IPv6 availability at import; that probe creates no
-            # socket object here. Every connection/DNS operation stays blocked.
-            # The probe only asks for the socket family constant; it does not
-            # create a usable socket, and all other socket events stay blocked.
-            if event == 'socket.__new__':
-                raise OSError('socket and DNS are forbidden in this audit')
+            # This includes urllib3's import-time IPv6 probe: no socket object
+            # outside the test process's audit exception is ever created.
             raise OSError('socket and DNS are forbidden in this audit')
     import sys
     sys.addaudithook(no_net)

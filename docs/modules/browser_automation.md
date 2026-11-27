@@ -919,6 +919,46 @@ reconnect-only jitter). Verify
 `tests/tools/test_browser_capability_discovery.py`,
 `tests/conversation/test_conv_config.py` and
 `tests/frontend/test_frontend_browser_extension_dialog.py`.
+## Server-side page-preview operator bans
+
+**Problem.** A server preview is a custom Playwright pool task, not the
+anonymous fetch pipeline. A page route does not cover a popup's first request,
+service-worker traffic, or every other browser network channel. Checking only
+its input URL or filtering its final URL cannot enforce an operator ban before
+network delivery.
+
+**Decision.** `lib/browser/preview.py` reads the current host
+`search.skip_domains` and any call-bound `SearchConfig` before starting the
+pool, again after startup, and in the worker before creating a context. An
+unavailable or malformed policy fails closed. With a nonempty ban, URL and
+active/unproven file previews return the non-retryable V2
+`browser_policy_unenforceable` error; this means enforcement cannot be
+proved, not that a particular URL matched an entry. Do not retry through a
+different network transport. The one offline exception is a UTF-8 local HTML
+document in the deliberately narrow passive, attribute-free tag language:
+no script, CSS, external resources, navigations, `svg`, `math`, `template`,
+`base`, or `meta`. The inspected bytes are pinned for fulfillment, JS and
+service workers are disabled, and path components are opened without following
+symlinks. Local documents requiring richer HTML or JavaScript are refused
+while bans are active, even if their author intended them to be offline.
+Empty-ban preview behavior is unchanged. In that mode the existing file-page
+route only blocks requests it intercepts: it is **not** a complete offline or
+SSRF boundary. No separate URL matcher, route selector, or setting is added.
+
+This admission protects this preview entry point, not arbitrary custom pool
+handlers. It checks the live setting at admission but does not revoke already
+running previews when a setting changes. Preview's current task dispatch does
+not pass the task Stop signal into the renderer; timeout cancellation joins
+owned cleanup, but task-Stop propagation requires its dispatch owner. Neither
+an old extension nor an already-running server is changed by a source update.
+The isolated loopback browser tests in
+`tests/browser/test_browser_page_preview_policy_browser.py` and unit tests in
+`tests/browser/test_browser_page_preview.py` cover this local boundary.
+
+**Alternatives rejected.** A page-only route or final-URL check leaves network
+channels or redirects uncovered; a separate matcher would split the operator
+policy; disabling all pool custom handlers would also break unrelated work.
+
 ## Failure semantics
 - Missing device/protocol/capabilities: reject the poll with HTTP 426 + `Retry-After`; do not register an anonymous or downgraded client. Retain only bounded owner-scoped recovery/cooldown notes needed to direct an installed device to upgrade.
 - Wrong owner/device result: ignore/reject it without settling another task.

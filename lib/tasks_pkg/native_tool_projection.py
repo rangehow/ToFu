@@ -74,13 +74,14 @@ class NativeToolProjection:
             raise ValueError('native wire route owner differs')
         from lib.tasks_pkg.orchestrator._tool_request_metadata import attach_tool_request_metadata
         from lib.llm.tool_wire import project_tool_wire
+        from lib.llm.route_features import native_route_tool_profile
         body = dict(template, tools=self.request.tool_list or [])
         attach_tool_request_metadata(task, body, self.request.messages if messages is None else messages, self.request.tool_list or [],
             model=metadata['logical_model'], round_num=round_num, tid=task_log_tag(self.task_id))
         project_tool_wire(body, api_protocol=metadata['protocol'], base_url=metadata['base_url'],
             oauth='codex' if metadata.get('credential_kind')=='oauth' else '',
             responses_profile=metadata.get('responses_profile') or 'compatible',
-            inference_profile=metadata['inference_profile'])
+            inference_profile=native_route_tool_profile(metadata['inference_profile']))
         self._check()
         tools = body.get('tools') or []
         from lib.tools.gateway import GATEWAY_TOOL_NAMES
@@ -89,7 +90,11 @@ class NativeToolProjection:
                    and (tool.get('function') or {}).get('name') not in GATEWAY_TOOL_NAMES)
                for tool in tools):
             raise ValueError('native wire projection requires declared function tools')
-        return tools
+        # Native consumes portable JSON functions until its stream and replay
+        # implement custom calls; even a pre-marked source stays private.
+        return [{**tool, 'function': {key: value for key, value in tool['function'].items()
+                                     if key != 'x-tofu-freeform'}}
+                if 'x-tofu-freeform' in tool['function'] else tool for tool in tools]
 
     def project(self, metadata, template, catalog, messages, round_num):
         """Called by the owned context worker after injection and admission."""

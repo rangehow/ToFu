@@ -19,6 +19,22 @@ def openai_body_to_chat(body):
     preserve_text_parts = _gateway_honors_cache_markers(
         model, inference_profile=body_route_profile(body))
     projected = strip_internal_request_fields(body)
+    # The Responses-only hint is internal, even if an upstream caller supplied
+    # it on a portable Chat declaration. Never mutate its canonical schema.
+    tools = projected.get('tools')
+    if isinstance(tools, list):
+        cleaned = []
+        changed = False
+        for tool in tools:
+            function = tool.get('function') if isinstance(tool, dict) else None
+            if isinstance(function, dict) and 'x-tofu-freeform' in function:
+                function = {key: value for key, value in function.items()
+                            if key != 'x-tofu-freeform'}
+                tool = {**tool, 'function': function}
+                changed = True
+            cleaned.append(tool)
+        if changed:
+            projected['tools'] = cleaned
     from lib.llm_sanitize.lineage import ProjectionLineage
     lineage = ProjectionLineage(body, 'chat_projection')
     messages = []

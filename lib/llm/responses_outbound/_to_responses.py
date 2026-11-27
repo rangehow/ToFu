@@ -45,7 +45,7 @@ from lib.llm.conversion import (
     stop_sequences, tool_name_reverse, validate_request,
 )
 from lib.llm.responses_outbound._message_phase import replay_phase_messages
-from lib.llm.responses_replay import ReplayOrderError, ordered_replay
+from lib.llm.responses_replay import ReplayOrderError, custom_call_indices, ordered_replay
 from lib.llm.tool_call_ids import tool_call_id_contract, wire_tool_call_ids
 from lib.log import get_logger
 from lib.tool_results.tool_history_pairing import adjacent_tool_call_result_pairs
@@ -332,6 +332,14 @@ def _convert_body_to_responses(body: dict, *, profile: str = 'default',
         return legacy if declared is None else declared
 
     replay_enabled = responses_reasoning_replay(body, profile=profile)
+    # No provider/model inference: both the selected route and this exact
+    # trusted canonical function declaration must independently opt in.
+    custom_execute = (supports('responses_custom_tool', False) and any(
+        isinstance(tool, dict) and tool.get('type') == 'function'
+        and isinstance(tool.get('function'), dict)
+        and tool['function'].get('name') == 'execute'
+        and tool['function'].get('x-tofu-freeform') is True
+        for tool in body.get('tools') or ()))
 
     summary_enabled = supports(
         'responses_reasoning_summary', profile == 'codex' or legacy_public)
@@ -538,6 +546,7 @@ def _convert_body_to_responses(body: dict, *, profile: str = 'default',
         replay_response_items=replay_enabled,
         allow_compaction=compaction_enabled,
         programmatic_tool_names=programmatic_names,
+        custom_execute=custom_execute,
         lineage=lineage,
         default_image_detail=(
             'original' if (supports('responses_image_detail')
@@ -554,6 +563,8 @@ def _convert_body_to_responses(body: dict, *, profile: str = 'default',
     tools = body.get('tools')
     if tools:
         out['tools'] = _convert_tools(tools, reverse)
+        if custom_execute:
+            out['tools'] = _custom_execute_tools(tools, out['tools'])
         if programmatic_enabled:
             out['tools'] = _enable_programmatic_tools(
                 out['tools'], eligible=programmatic_names)
@@ -572,7 +583,7 @@ def _convert_body_to_responses(body: dict, *, profile: str = 'default',
                            'implicit mode for this request')
     choice = body.get('tool_choice')
     if choice:
-        out['tool_choice'] = _convert_tool_choice(choice, reverse)
+        out['tool_choice'] = _convert_tool_choice(choice, reverse, custom_execute=custom_execute)
 
     report = conversion_report(
         body, 'responses', replay_reasoning=replay_enabled,
@@ -604,11 +615,15 @@ def _input_image_part(block: dict, default_image_detail: str) -> dict:
 
 
 def _function_call_items(msg: dict, reverse: dict,
-                         wire_ids: dict | None = None) -> list[dict]:
+                         wire_ids: dict | None = None, *, custom_execute=False) -> list[dict]:
     """Compile current canonical calls once; native order cannot override them."""
     wire_ids = wire_ids or {}
     calls = []
-    for tc in msg.get('tool_calls') or []:
+    try:
+        custom_indices = custom_call_indices(msg)
+    except ReplayOrderError as error:
+        raise ProtocolConversionError(error.code) from None
+    for index, tc in enumerate(msg.get('tool_calls') or []):
         if tc.get('type', 'function') != 'function':
             continue
         func = tc.get('function') or {}
@@ -620,6 +635,12 @@ def _function_call_items(msg: dict, reverse: dict,
                           if isinstance(func.get('arguments', '{}'), str)
                           else json.dumps(object_arguments(func.get('arguments')))),
         }
+        if custom_execute and index in custom_indices:
+            arguments = object_arguments(func.get('arguments'))
+            if func.get('name') != 'execute' or set(arguments) != {'input'} or not isinstance(arguments['input'], str):
+                raise ProtocolConversionError('native_replay_projection_mismatch')
+            function_call = {'type': 'custom_tool_call', 'call_id': function_call['call_id'],
+                             'name': function_call['name'], 'input': arguments['input']}
         caller = tc.get('caller')
         if isinstance(caller, dict):
             if caller.get('type') == 'multi_agent' and caller.get('agent_name'):
@@ -637,6 +658,7 @@ def _messages_to_input(messages: list, reverse: dict, *,
                        replay_response_items: bool = False,
                        allow_compaction: bool = False,
                        programmatic_tool_names: set[str] | None = None,
+                       custom_execute: bool = False,
                        default_image_detail: str = '', lineage=None) -> list:
     """OpenAI messages[] → Responses input[] items."""
     items: list = []
@@ -648,7 +670,21 @@ def _messages_to_input(messages: list, reverse: dict, *,
     # positional-id models can reuse ``call_0`` in later rounds.
     call_name_by_result_object: dict[int, str] = {}
     call_caller_by_result_object: dict[int, dict] = {}
+    custom_call_objects = set()
+    for message in messages:
+        if not isinstance(message, dict) or message.get('role') != 'assistant':
+            continue
+        try:
+            indices = custom_call_indices(message)
+        except ReplayOrderError as error:
+            raise ProtocolConversionError(error.code) from None
+        if custom_execute:
+            custom_call_objects.update(id(call) for index, call in enumerate(message.get('tool_calls') or ())
+                                       if index in indices)
+    custom_results = set()
     for tool_call, result in adjacent_tool_call_result_pairs(messages):
+        if id(tool_call) in custom_call_objects:
+            custom_results.add(id(result))
         function = tool_call.get('function') or {}
         name = (str(function.get('name') or '')
                 if isinstance(function, dict) else '')
@@ -682,21 +718,24 @@ def _messages_to_input(messages: list, reverse: dict, *,
                 and role not in ('system', 'developer')):
             continue
 
-        function_calls = (_function_call_items(msg, reverse, wire_ids)
+        function_calls = (_function_call_items(msg, reverse, wire_ids, custom_execute=custom_execute)
                           if role == 'assistant' else [])
-        if replay_response_items and role == 'assistant':
+        if role == 'assistant' and (replay_response_items or custom_call_indices(msg)):
             try:
                 native_order = ordered_replay(
                     msg, function_calls,
-                    allowed_types=_REPLAY_RESPONSE_ITEM_TYPES | (
-                        {'compaction'} if allow_compaction else set()))
+                    allowed_types=(_REPLAY_RESPONSE_ITEM_TYPES | (
+                        {'compaction'} if allow_compaction else set())
+                        if replay_response_items else set()),
+                    omit_unencrypted_reasoning=not replay_response_items)
             except ReplayOrderError as error:
                 raise ProtocolConversionError(error.code) from None
             if native_order is not None:
                 items.extend(native_order)
                 continue
-            items.extend(_response_items(
-                msg, allow_compaction=allow_compaction))
+            if replay_response_items:
+                items.extend(_response_items(
+                    msg, allow_compaction=allow_compaction))
 
         if role == 'tool':
             # Tool results join their call by occurrence inside the adjacent
@@ -748,7 +787,8 @@ def _messages_to_input(messages: list, reverse: dict, *,
                     program_output_bytes[caller_id] = (
                         program_output_bytes.get(caller_id, 0) + consumed)
             tool_output = {
-                'type': 'function_call_output',
+                'type': ('custom_tool_call_output' if id(msg) in custom_results
+                         else 'function_call_output'),
                 'call_id': call_id,
                 'output': output,
             }
@@ -802,6 +842,21 @@ def _messages_to_input(messages: list, reverse: dict, *,
 _RESPONSES_TOOL_KEY = ('responses-outbound', 'function-tool')
 
 
+def _custom_execute_tools(source, converted):
+    """Change only the marked canonical execute declaration after flattening."""
+    result = []
+    for tool, wire in zip(source, converted):
+        function = tool.get('function') if isinstance(tool, dict) else None
+        if (isinstance(function, dict) and function.get('name') == 'execute'
+                and function.get('x-tofu-freeform') is True and wire.get('type') == 'function'):
+            custom = {'type': 'custom', 'name': wire['name']}
+            if wire.get('description'):
+                custom['description'] = wire['description']
+            wire = custom
+        result.append(wire)
+    return result
+
+
 def _convert_tools(tools: list, reverse: dict) -> list:
     """Chat-Completions tools[] → Responses tools[] (flattened function).
 
@@ -841,11 +896,11 @@ def _convert_tools(tools: list, reverse: dict) -> list:
     return converted
 
 
-def _convert_tool_choice(choice, reverse: dict):
+def _convert_tool_choice(choice, reverse: dict, *, custom_execute=False):
     if isinstance(choice, str):
         return 'required' if choice == 'any' else choice
     if isinstance(choice, dict) and choice.get('type') == 'function':
-        return {'type': 'function',
-                'name': _truncate_name(
-                    (choice.get('function') or {}).get('name', ''), reverse)}
+        name = (choice.get('function') or {}).get('name', '')
+        return {'type': 'custom' if custom_execute and name == 'execute' else 'function',
+                'name': _truncate_name(name, reverse)}
     return choice

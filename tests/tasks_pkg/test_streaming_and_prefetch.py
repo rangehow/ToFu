@@ -29,6 +29,7 @@ class TestStreamingToolAccumulator:
     def _make_task(self, tid='test-task-1234'):
         return {
             'id': tid,
+            '_userId': 1,
             'aborted': False,
             'lastUserQuery': 'test query',
             '_tool_result_cache': {},
@@ -1248,6 +1249,7 @@ class TestStreamingIntegration:
 
         task = {
             'id': 'test-full-cycle',
+            '_userId': 1,
             'aborted': False,
             'lastUserQuery': 'find imports',
             '_tool_result_cache': {},

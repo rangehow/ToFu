@@ -73,6 +73,15 @@ to the standalone package as `tofu_search/generated_url_blocklist.py` by
   stripping `www`, ports, path case, or single-label hosts. Unblock removes
   only the same rule scope (case and ignored scheme do not distinguish it).
   The optimizer's separate fetch-quality list retains its own normalization.
+  A Settings Save of the whole Search tab preserves every saved `search`
+  member its body omits: updating only `gateway` (an older client, or a
+  partial save) must not silently delete `skip_domains`, `skip_domains_schema`
+  or the optimizer-owned `fetch_skip_domains`. An explicitly present
+  `skip_domains: []` is still an authorized clear. Other settings sections
+  and unrelated saved fields are likewise untouched by a partial save. This
+  is an omission rule inside the one Settings writer, not a second policy or
+  permission bypass: an authenticated Settings Save that sends an explicit
+  clear still clears, per the existing route authorization.
 
 **Problem:** Requests and WHATWG prepare URLs differently from raw user input,
 so Unicode, escaped paths, normalized dot segments, IPv6 spelling and omitted

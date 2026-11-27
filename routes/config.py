@@ -741,24 +741,26 @@ def apply_server_config(data: dict):
 
         if 'search' in data and isinstance(data['search'], dict):
             prior_search = existing.get('search')
-            prior_gateway = prior_search.get('gateway') if isinstance(prior_search, dict) else None
-            prior_fetch_skips = (prior_search.get('fetch_skip_domains')
-                                 if isinstance(prior_search, dict) else None)
-            # Retired tuning keys from an older client or an imported export
-            # are dropped: only these two search keys are saved settings.
-            existing['search'] = {key: data['search'][key]
-                                  for key in ('skip_domains', 'gateway')
-                                  if key in data['search']}
-            if isinstance(existing['search'].get('skip_domains'), list):
+            prior_search = prior_search if isinstance(prior_search, dict) else {}
+            incoming_search = data['search']
+            # This is a Settings Save of the whole Search tab. An omitted saved
+            # member means "leave it as saved", never "remove it": a partial
+            # gateway save previously rebuilt the section and silently dropped
+            # operator bans. Only a present member is replaced, so an explicit
+            # [] still clears. Retired tuning keys in the payload are ignored.
+            updated_search = dict(prior_search)
+            if 'skip_domains' in incoming_search:
+                updated_search['skip_domains'] = incoming_search['skip_domains']
+            if 'gateway' in incoming_search:
+                updated_search['gateway'] = incoming_search['gateway']
+            if isinstance(updated_search.get('skip_domains'), list):
                 from lib.search.saved_domain_lists import store_skip_domains
-                store_skip_domains(existing['search'], existing['search']['skip_domains'])
-            # A payload without the gateway section (older clients, the agent
-            # settings tool) must not silently disable a configured gateway.
-            if 'gateway' not in existing['search'] and isinstance(prior_gateway, dict):
-                existing['search']['gateway'] = prior_gateway
+                store_skip_domains(updated_search, updated_search['skip_domains'])
             # The Daily Optimizer owns the fetch-quality skips; Settings never edits them.
+            prior_fetch_skips = prior_search.get('fetch_skip_domains')
             if isinstance(prior_fetch_skips, list):
-                existing['search']['fetch_skip_domains'] = prior_fetch_skips
+                updated_search['fetch_skip_domains'] = prior_fetch_skips
+            existing['search'] = updated_search
             changes.append('search.*')
 
         if 'hidden_models' in data and isinstance(data['hidden_models'], list):

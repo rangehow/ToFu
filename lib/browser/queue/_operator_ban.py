@@ -9,7 +9,11 @@ from __future__ import annotations
 
 from lib.config_dir import config_path
 from lib.json_store import read_json
-from lib.search.saved_domain_lists import saved_skip_domains
+from lib.search.saved_domain_lists import (
+    SKIP_DOMAINS_SCHEMA,
+    SKIP_DOMAINS_SCHEMA_KEY,
+    saved_skip_domains,
+)
 
 # Explicitly safe commands do not initiate navigation, execute arbitrary page
 # code, trigger page interaction or start downloads. Unknown commands fail
@@ -30,6 +34,37 @@ _REFUSAL = (
 )
 
 
+def _strict_saved_bans(settings):
+    """Read saved bans without turning a malformed policy into an empty one.
+
+    The generic package reader intentionally maps malformed lists to empty
+    sets for non-security consumers. At the queue owner that would be a
+    fail-open, so this boundary enforces the saved-data contract instead:
+    absent ``search``/``skip_domains`` and an explicit ``[]`` are legal empty
+    policies; a schema-1 list without a schema key keeps its documented
+    migration; any other shape or entry is uninterpretable and is refused by
+    the caller. Values are never returned in the refusal.
+    """
+    if not isinstance(settings, dict):
+        raise ValueError('settings store must be an object')
+    if 'search' not in settings or settings['search'] is None:
+        return set()
+    search = settings['search']
+    if not isinstance(search, dict):
+        raise ValueError('search settings must be an object')
+    if 'skip_domains' not in search:
+        return set()
+    entries = search['skip_domains']
+    if not isinstance(entries, list) or any(not isinstance(entry, str) for entry in entries):
+        raise ValueError('search.skip_domains must be a list of strings')
+    if SKIP_DOMAINS_SCHEMA_KEY in search:
+        schema = search[SKIP_DOMAINS_SCHEMA_KEY]
+        if (isinstance(schema, bool) or not isinstance(schema, int)
+                or schema != SKIP_DOMAINS_SCHEMA):
+            raise ValueError('search.skip_domains_schema is not supported')
+    return saved_skip_domains(search)
+
+
 def _effective_operator_bans():
     """Read saved policy at the queue owner, including explicit runtime overrides.
 
@@ -41,22 +76,21 @@ def _effective_operator_bans():
     """
     import lib
     saved = read_json(config_path('server_config.json'), default={}, strict=True)
-    if not isinstance(saved, dict):
-        raise ValueError('settings store must be an object')
-    search = saved.get('search')
-    if search is not None and not isinstance(search, dict):
-        raise ValueError('search settings must be an object')
-    persisted = saved_skip_domains(search)
+    persisted = _strict_saved_bans(saved)
     prior = getattr(lib, '_SAVED_CONFIG', {})
-    if not isinstance(prior, dict):
-        raise ValueError('previous settings snapshot must be an object')
-    prior_bans = saved_skip_domains(prior.get('search'))
-    current = set(getattr(lib, 'SKIP_DOMAINS', ()) or ())
+    prior_bans = _strict_saved_bans(prior)
+    current_raw = getattr(lib, 'SKIP_DOMAINS', ())
+    if (not isinstance(current_raw, (set, frozenset, list, tuple))
+            or any(not isinstance(entry, str) for entry in current_raw)):
+        raise ValueError('in-memory search.skip_domains is invalid')
+    current = set(current_raw)
     return persisted | (current if current != prior_bans else set())
 
 
 def browser_command_policy_refusal(command_type):
     """Return an explicit unavailable reason, never a guessed HTTP status."""
+    if not isinstance(command_type, str):
+        return _REFUSAL
     if command_type in _PASSIVE_COMMANDS:
         return None
     try:

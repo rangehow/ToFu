@@ -364,7 +364,12 @@ symptom. After a VPN drop or sleep, the IDE can keep an existing forwarded port
 accepting local TCP while its tunnel carries no bytes; the browser stays on a
 spinner and `logs/access.log` receives no request at all. The server cannot see
 that listener, so restarting the worker does not rebuild it and health stays
-green. `serverctl status` therefore reads the last real browser load of the
+green. The browser side bounds the push handshake with the same liveness
+ceiling it applies to inbound silence (`PING_TIMEOUT_MAX_MS` in
+`frontend/src/runtime/sections/push.js`): a socket still `CONNECTING` at expiry
+is retired with `downReason=handshake` and retried, so the badge names the
+proxy/handshake failure instead of spinning forever. `serverctl status`
+therefore reads the last real browser load of the
 HTML shell (probes, `curl`, and headless clients excluded) and prints a
 `Clients:` warning when it predates the running worker; the warning names the
 stale client-side forward and the recovery. First try `Developer: Reload

@@ -1076,7 +1076,7 @@ class StreamingToolAccumulator:
                 # attributes the same steps as ordinary dispatch.
                 from lib.tools.execution_timing import timing_phase
                 with timing_phase('project_admission'):
-                    ensure_execution_roots(self._task)
+                    _policy = ensure_execution_roots(self._task)
                     _conv_id = execution_root_key(self._task)
                     fn_args = route_project_tool_args(self._task, fn_name, fn_args)
                 # This pre-exec path bypasses _handle_project_tool (its result
@@ -1089,7 +1089,8 @@ class StreamingToolAccumulator:
                     from lib.tasks_pkg.project_guidance import check_project_guidance
                     with timing_phase('project_admission'):
                         check_project_guidance(self._task, fn_name, fn_args)
-                _base = self._project_path or '.'
+                _base = ((_policy or {}).get('primaryPath')
+                         or self._project_path or '.')
                 _projection_items = [] if fn_name == 'read_files' else None
 
                 _read_observations = []

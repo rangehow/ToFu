@@ -8,7 +8,7 @@ verification.
 - A platform Worker, or any task bound to its own task worktree (its start
   directory), works and commits there and saves with `integration_checkpoint`:
   workspace isolation refuses its writes to every other checkout, a lane
-  included, and `scripts/lane.py` new/restore/save refuse inside it. Before
+  included, and `scripts/lane.py` new/restore/use/save refuse inside it. Before
   editing, and again before saving, it merges the shared checkout's branch into
   that worktree when `git merge-base --is-ancestor <branch> HEAD` fails. The
   lane and `git_land.py` workflow below serves agents working in the shared
@@ -21,10 +21,16 @@ verification.
   <branch>`, `git switch`, `git restore`, `git stash`, `git reset --hard`,
   or `git clean`: they can silently discard concurrent edits. Create each worktree
   with `python3 scripts/lane.py new <branch>`: it creates the
-  branch on a fast local disk and recycles a landed lane's checkout, so a new
-  lane costs about a second rather than minutes on the network volume. Resume
-  a lane whose checkout is gone with `python3 scripts/lane.py restore <branch>`;
-  settlement saves its uncommitted work at `refs/tofu/lanes/<branch>`.
+  branch on a fast local disk, recycles a landed lane's checkout, and binds
+  this conversation's project tools to the lane. Relative paths, the default
+  search/find root and `run_command`'s start directory resolve there from the
+  next tool call on; the shared checkout stays a read-only extra root, so an
+  explicit absolute canonical path is mapped to the lane (use `ToFu:path` to
+  read the shared copy). `python3 scripts/lane.py release` returns to the shared
+  checkout, `lane.py use <branch>` binds an existing lane, and `lane.py status`
+  shows the binding. Resume a lane whose checkout is gone with
+  `python3 scripts/lane.py restore <branch>`; settlement saves its uncommitted
+  work at `refs/tofu/lanes/<branch>`.
   Commits made in an isolated worktree
   never reach the current branch by themselves: the
   executing agent (the model — never the human user) must land them itself,

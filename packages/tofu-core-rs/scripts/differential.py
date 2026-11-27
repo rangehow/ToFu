@@ -33,8 +33,8 @@ def main():
         ([sys.executable, str(CRATE / 'scripts' / 'gen_tool_schema_golden.py'), '--check'], ROOT),
         ([sys.executable, str(CRATE / 'scripts' / 'gen_tool_search_golden.py'), '--check'], ROOT),
         ([sys.executable, str(CRATE / 'scripts' / 'gen_recorded_golden.py'), '--check'], ROOT),
-        (['cargo', 'test', '--locked', '--offline'], CRATE),
-        (['cargo', 'clippy', '--locked', '--offline', '--all-targets', '--', '-D', 'warnings'], CRATE),
+        ([cargo, 'test', '--locked', '--offline'], CRATE),
+        ([cargo, 'clippy', '--locked', '--offline', '--all-targets', '--', '-D', 'warnings'], CRATE),
         ([cargo, 'fmt', '--check'], CRATE),
     ]
     for command, cwd in steps:

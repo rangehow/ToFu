@@ -67,7 +67,7 @@ crate's default target directory, from the repository root:
 ```sh
 (cd packages/tofu-core-rs && cargo build --locked --offline --release --bin tofu-engine)
 PYTHONPATH=$PWD .venv/bin/python3 -m tests.rust_parity_engine.shared_harness \
-  --rust "$PWD/packages/tofu-core-rs/target/release/tofu-engine" --report "$TMPDIR/engine-parity.json"
+  --rust "$PWD/packages/tofu-core-rs/target/release/tofu-engine"
 ```
 
 This alternative has not established the former gate's source provenance; use

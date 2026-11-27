@@ -28,6 +28,39 @@ it('normalizes exact raw history without changing durable evidence or guessing s
   expect(JSON.stringify(raw)).toBe(before);
   expect(normalizeProgramPresentation({ ...raw, _programSynthetic: true })).toEqual({ ...raw, _programSynthetic: true });
 });
+it.each([
+  { input: code }, JSON.stringify({ input: code }),
+  { input: '{"other": 1}' },
+  { input: '{"other":1,"calls":[],"calls":[]}' },
+  { input: '{"other":{"x":1,"x":2},"calls":[]}' },
+])('renders unified JavaScript gateway input as a program (%j)', toolArgs => {
+  const row = { ...raw, toolName: 'execute', toolArgs };
+  const expectedCode = typeof toolArgs === 'string' ? JSON.parse(toolArgs).input : toolArgs.input;
+  expect(isProgramToolRound(row)).toBe(true);
+  expect(card(row).querySelector('.ptc-code code')?.textContent).toBe(expectedCode);
+  for (const round of [row, undefined]) {
+    const block = { kind: 'tool', blockId: 'new', toolCallId: 'new', name: 'execute',
+      input: toolArgs, result: { status: 'done', content: output }, round } as unknown as Extract<ConversationBlockViewModel, { kind: 'tool' }>;
+    for (const render of [(node: HTMLElement) => renderDefaultBlock(node, block),
+      (node: HTMLElement) => renderToolBlock(node, block, {} as ConversationTurnViewModel, { renderSafeMarkdownHtml: () => '' })]) {
+      const node = document.createElement('div'); render(node);
+      expect(node.querySelectorAll('.ptc-card')).toHaveLength(1);
+      expect(node.querySelector('.ptc-code code')?.textContent).toBe(expectedCode);
+    }
+  }
+});
+it.each([
+  { calls: [{ name: 'read_files', arguments: {} }] },
+  { input: '{"calls":[{"name":"read_files","arguments":{}}]}' },
+  { input: '{"execution":"parallel", "calls": []}' },
+  { input: '{"extra":1, "calls":[]}' },
+  { input: '{"calls":[], "calls":[]}' },
+  { input: '{"calls": [' },
+  { input: code, calls: [] },
+])('does not mistake unified JSON batch or rejected arguments for a program (%j)', toolArgs => {
+  expect(isProgramToolRound({ ...raw, toolName: 'execute', toolArgs })).toBe(false);
+});
+
 it('maps an unanswered in-flight gateway to waiting: only a synthetic parent says a program started', () => {
   for (const status of ['pending', 'queued', 'searching']) {
     expect(normalizeProgramPresentation({ ...raw, status, toolContent: undefined }).programStatus).toBe('waiting');
@@ -89,6 +122,30 @@ it('uses the same core card in retained grouped and unified panels without batch
     expect(node.querySelector('.ptc-code code')?.textContent).toBe(code);
   }
 });
+it('uses the shared program card in retained grouped panels for execute and suppresses batch shells', async () => {
+  const { createToolGroupPresentation } = await import('./tool-groups');
+  const ui = createToolGroupPresentation({
+    text: key => key, icon: () => '', markdown: value => value, cleanTranslation: value => value,
+    renderLine: row => `<span class="ordinary">${row.toolName}</span>`,
+    renderSwarm: () => null, renderProgram: row => programExecutionCardHtml(row),
+    debugEnabled: () => false, taskIdForRound: () => '', debugLog: () => {},
+  });
+  const gateway = { ...raw, toolName: 'execute', toolArgs: { input: code }, llmRound: 17, roundNum: 17 };
+  const parent = { _programSynthetic: true, _programCallId: 'old', programSource: 'execute_program',
+    programBackend: 'local_javascript', programCode: code, programStatus: 'completed', llmRound: 17, roundNum: 18 };
+  const batch = { ...gateway, toolCallId: 'batch', toolArgs: { calls: [{ name: 'read_files', arguments: {} }] }, roundNum: 19 };
+  const child = { toolName: 'read_files', toolCallId: 'child', llmRound: 17, roundNum: 20 };
+  const rows = [gateway, parent, batch, child];
+  for (const html of [ui.renderPanel(rows), ui.createSession(rows).renderGroups(rows)]) {
+    const node = document.createElement('div'); node.innerHTML = html;
+    expect(node.querySelectorAll('.ptc-card')).toHaveLength(1);
+    expect(node.querySelectorAll('.ordinary')).toHaveLength(1);
+    expect(node.querySelector('.ordinary')?.textContent).toBe('read_files');
+    expect(node.querySelector('.ptc-code code')?.textContent).toBe(code);
+  }
+  expect(ui.renderSlot(batch, rows)).toBe('');
+});
+
 it('hydrates referenced raw output with the existing lazy result owner', async () => {
   const reference = { conversationId: 'c', turnId: 't', toolCallId: 'old', roundIndex: 0,
     projectionRevision: 1, ownerScope: 'main', preview: '{"inputs":', chars: output.length };

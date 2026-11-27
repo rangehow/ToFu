@@ -73,6 +73,20 @@ every domain it auto-blocks; telling a transfer from a mere mention in shell
 text cannot be done reliably, so the hook refuses any banned absolute URL and
 stays exact only because the list holds nothing but operator bans.
 
+For server-side anonymous fetches, every HTTP redirect target is checked by the
+same request adapter *before* shared route admission and network delivery.
+A banned hop terminates the page read with `skip_domain`; the host must not
+replay that refusal through binary staging or browser fallback. Byte downloads
+apply the same rule to both their initial URL and every redirect. A final-URL
+check also prevents a custom transport seam from publishing banned content,
+but cannot undo a request already made by such a seam. This adds no route,
+retry, proxy or configuration policy. **Problem:** checking only the requested
+URL allowed an apparently permitted redirector to deliver a banned source.
+**Alternative rejected:** checking only the final response prevents publication
+but still contacts the forbidden target. Loopback and host tests:
+`packages/tofu-search/tests/test_fetch_redirect_bans.py` and
+`tests/tasks_pkg/test_fetch_redirect_policy.py`.
+
 A ban is enforced at every place the assistant obtains remote content:
 
 | Surface | Enforcement |

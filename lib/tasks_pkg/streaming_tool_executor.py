@@ -1145,10 +1145,12 @@ class StreamingToolAccumulator:
                     _vertical_to_sse_payload,
                 )
                 user_question = self._task.get('lastUserQuery', '')
+                task_config = self._task.get('config') or {}
+                ui_language = str(task_config.get('uiLang') or '')
+                search_context = {'ui_language': ui_language} if ui_language else {}
                 from lib.search.browser_scope import select_search_browser
                 from lib.site_doctor.ownership import search_knowledge_scope
-                configured_client_id = (
-                    (self._task.get('config') or {}).get('browserClientId') or '')
+                configured_client_id = task_config.get('browserClientId') or ''
 
                 # Resolve an unselected browser once, then bind that exact
                 # owner/device inside every worker thread. ContextVars do not
@@ -1183,7 +1185,7 @@ class StreamingToolAccumulator:
                         with selected_binding.activate(), search_knowledge_scope(
                                 self._task, selected_binding) as knowledge:
                             results, search_diag, breakdown, vertical_result = search_core._web_search_one(
-                                q, user_question, f, vertical=v)
+                                q, user_question, f, vertical=v, **search_context)
                             if knowledge is not None and knowledge.observed_drift:
                                 observed_drift.set()
                         return (results, search_diag, breakdown, vertical_result)
@@ -1239,7 +1241,8 @@ class StreamingToolAccumulator:
                 with selected_binding.activate(), search_knowledge_scope(
                         self._task, selected_binding) as knowledge:
                     results, search_diag, engine_breakdown, vertical_result = search_core._web_search_one(
-                        query, user_question, freshness, vertical=vertical_param)
+                        query, user_question, freshness, vertical=vertical_param,
+                        **search_context)
                 formatted_text = format_search_observations([
                     search_observation(query, results, search_diag,
                                        engine_breakdown, vertical_result)],
@@ -1271,7 +1274,7 @@ class StreamingToolAccumulator:
                 from lib.tasks_pkg.handlers.search._core import _fetch_url_one
                 from lib.tasks_pkg.handlers.search._display import _format_fetch_display
                 from lib.tasks_pkg.handlers.search._presentation import (
-                    fetch_failure_text, join_fetch_results,
+                    fetch_failure_text, join_fetch_results, retain_fetch_sources,
                 )
                 from lib.tasks_pkg.tool_display import _short_url
                 user_question = self._task.get('lastUserQuery', '')
@@ -1345,9 +1348,12 @@ class StreamingToolAccumulator:
                                 parts[idx] = fetch_failure_text(item, task=self._task)
                             display_results[idx] = _format_fetch_display(item, _short_url)
                             image_groups[idx] = tuple(item.get('image_contents') or ())
-                    formatted = _ContentWithDisplayResults(
+                    text = retain_fetch_sources(
                         join_fetch_results([p for p in parts if p]),
-                        [d for d in display_results if d is not None],
+                        [(url, item, part) for url, item, part in
+                         zip(url_list, source_items, parts)])
+                    formatted = _ContentWithDisplayResults(
+                        text, [d for d in display_results if d is not None],
                         cacheable=all(fetched),
                     )
                     if not all(fetched):
@@ -1365,9 +1371,10 @@ class StreamingToolAccumulator:
                 page_content = item.get('page_content')
                 filtered_chars = item.get('filtered_chars', 0)
                 if page_content:
+                    text = (f"Content from {url} "
+                            f"({filtered_chars:,} chars):\n\n{page_content}")
                     formatted = _ContentWithDisplayResults(
-                        f"Content from {url} "
-                        f"({filtered_chars:,} chars):\n\n{page_content}",
+                        retain_fetch_sources(text, [(url, item, text)]),
                         [_format_fetch_display(item, _short_url)],
                     )
                     if item.get('source_truncated'):

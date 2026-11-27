@@ -867,6 +867,10 @@ def _fetch_url_one(target_url: str, user_question: str, fetch_reason: str = ''):
         error_msg = http_failure['detail']
         if http_failure['retry_after'] is not None:
             error_msg += ' ' + http_retry_after_action(http_failure['retry_after'])
+    elif not page_content and _fetch_diag.get('reason') == 'skip_domain':
+        # A ban is final; asset staging or a browser handoff must not bypass it.
+        reason = 'rejected'
+        error_msg = _fetch_diag.get('detail')
     elif not page_content:
         # Binary-asset staging replaces the page text with a staged-file note;
         # any reader images belong to the dropped text, not to the asset.

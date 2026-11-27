@@ -31,6 +31,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import re
 import threading
 import time
 from urllib.parse import urlsplit, urlunsplit
@@ -46,6 +47,7 @@ from lib.llm.llm_errors import (
     EndpointUnreachableError,
     ModelAdmissionRefused,
     PROVIDER_RESPONSE_ERRORS,
+    ProviderInputPolicyError,
     RetryableAPIError,
 )
 from lib.log import get_logger
@@ -502,6 +504,32 @@ def _log_first_codex_frame(trace_id, receipt):
         bounded.get('full_reason') or '-')
 
 
+def _loggable_provider_id(value) -> str:
+    """Accept only bounded, single-token provider correlation identifiers."""
+    if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', value):
+        return value
+    return '-'
+
+
+def _feed_response_event(acc, message, event, frame, previous_response_id):
+    try:
+        return acc.feed_payload(message, count_event=True)
+    except ProviderInputPolicyError:
+        response = event.get('response')
+        response = response if isinstance(response, dict) else {}
+        logger.warning(
+            '%s [ResponsesWS] input policy rejection trace=%s '
+            'frame_kind=%s frame_reason=%s frame_sha256=%s frame_bytes=%s '
+            'logical_items=%s sent_items=%s previous_response_id=%s '
+            'response_id=%s provider_request_id=%s',
+            acc.log_prefix, acc.trace_id, frame.kind, frame.reason or '-',
+            frame.sha256, frame.byte_length, frame.logical_items, frame.sent_items,
+            _loggable_provider_id(previous_response_id),
+            _loggable_provider_id(response.get('id')),
+            _loggable_provider_id(event.get('request_id')))
+        raise
+
+
 def _exchange(plan, key, session, payload, request, *, first_dispatch,
               conversation_key, reused_idle_socket, full_reason, on_thinking,
               on_content, on_tool_call_ready, abort_check, log_prefix,
@@ -642,7 +670,8 @@ def _exchange(plan, key, session, payload, request, *, first_dispatch,
                     raise _ChainReset(reason)
             if event_type not in _PRE_OUTPUT_EVENTS:
                 output_started = True
-            if acc.feed_payload(message, count_event=True):
+            if _feed_response_event(acc, message, event, frame_evidence,
+                                    payload.get('previous_response_id')):
                 break
 
         acc.fire_final_tool_callback()

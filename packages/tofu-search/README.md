@@ -790,7 +790,8 @@ engine/proxy, content extraction and MCP delivery suites.
 `SearchConfig` accepts three optional provider ports. Standalone defaults remain
 unchanged. `requests_transport(adapter, wire_send, prepared_request,
 explicit_proxy=..., **send_options)` runs after preparation and per-hop SSRF
-validation; it must preserve response ownership and explicit proxy intent.
+and `skip_domains` validation; it must preserve response ownership and explicit
+proxy intent.
 `httpx_client_factory(**client_options)` supplies an owned HTTPX client (including
 HTTP/2); `automatic` distinguishes shared routing from an explicit request proxy.
 `browser_proxy_resolver(url)` returns a Requests proxy mapping for the initial

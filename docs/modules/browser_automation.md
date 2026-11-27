@@ -480,6 +480,64 @@ can detect replaced files; protocol version and permissions are unchanged. Permi
 probes cover retirement, replay, pairing, teardown and HTTP failures; the opt-in
 Chromium package test verifies actual MV3 registration and popup messaging.
 
+### Browser fetch main-document HTTP receipts
+
+Problem: DOM extraction and captured API bodies can succeed even when the
+navigation delivered an HTTP error. A text-only fetch provider treated any
+nonempty extraction as HTTP success; API error JSON was therefore reported as
+a fetched page. Document responses are deliberately excluded from ordinary
+API-body capture and cannot be reconstructed from that inventory.
+
+Decision: extension 5.9.1 records Document request/response identities separately
+inside the existing per-tab CDP capture, before resource/body filtering. Redirect
+hops invalidate the prior response for their request ID; failed requests clear
+it. Only one response matching the main frame and loader from `Page.getFrameTree`,
+the request ID and final URL, and the exact Chrome document ID bracketing DOM
+extraction is published as `mainDocument: {status, retryAfter}`. Both fields
+are null when attachment, identity, events or extraction cannot establish that
+association. The status is Chromium's effective response status (cache or service
+worker responses may differ from an origin's raw wire status), not the status of
+the separate file-classification fetch. Only syntactically valid delta-seconds
+or IMF-fixdate Retry-After is exposed; no other response headers are retained.
+CDP and webNavigation use the existing debugger lease, tab, and permissions;
+no routing, retry, configuration or new network request is introduced.
+
+`lib.browser.fetch.fetch_url_via_browser_outcome` returns a request-local
+`BrowserFetchOutcome(kind, http_status, retry_after, content, url, reason)`.
+Kinds are `ok`, `http_error`, `unknown`, `unavailable`, `denied`,
+`file_handoff`, and `empty`. Unknown/HTTP-error outcomes can contain authorized,
+cleaned content as evidence; consumers must project the kind and status rather
+than treating nonempty content as successful HTTP. Status is null for an old
+extension or an unproven response, not 200. Initial/final browser read policy,
+file handoff ownership, and the caller's network/skip-domain admission remain
+independent. **Known enforcement gap:** the browser command does not receive
+`skip_domains`; its file probe and navigation can follow a redirect to a banned
+host, and the page can request subresources, before a server-side final-URL
+check. Status receipts do not close this gap; pre-request browser enforcement
+is required before claiming that the operator ban covers those requests.
+The legacy `fetch_url_via_browser` text-only API returns text only
+for proven 2xx and returns `None` for non-2xx or unknown: this temporarily makes
+older extensions unable to supply that legacy text-only fallback. A consumer
+that needs unknown content must use the structured interface and label it as
+unknown. The browser and direct server requests are separate identity attempts;
+none's status proves anything about the other. For a raw HTML consumer, the
+unchanged `fetch_url` command result retains `html` and `url` alongside the
+receipt. After checking initial and final URL access, it can call
+`browser_fetch_document_http(result)` to validate the status and Retry-After;
+the helper does not grant or check access. The raw HTML search provider is a
+separate consumer and must inspect the receipt before claiming success.
+
+Alternatives rejected: guessing from JSON/error words; selecting the last network
+row or any response with a matching URL; treating the file-probe response as the
+navigation; guessing 200 for an old extension or a detached debugger; replaying
+or routing a second independent request. Deterministic tests in
+`tests/browser/test_browser_main_document_status.py` and
+`tests/browser/test_browser_fetch_outcome.py` cover the protocol. The opt-in
+`test_browser_main_document_chromium.py` exercises a packaged worker against a
+controlled loopback site when a local Chromium installation is available.
+The extension's files must be updated and its worker reloaded; the server process
+that owns browser fetch must restart before its Python transport change is live.
+
 ### Command lifecycle
 
 1. Bridge middleware authenticates an owner-scoped device credential.

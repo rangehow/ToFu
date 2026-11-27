@@ -814,7 +814,10 @@ def budget_tool_result_v2(tool_name, content, *, user_id, **kwargs):
     projected_source = project_model_source(tool_name, source)
     projection_changed = projected_source is not source
     source = TrustedResultText(projected_source, canonical=canonical)
-    hidden_source = (int(user_id or 0) > 0 and not canonical.private_children
+    # Omission is a property of the view, not of the caller's ability to
+    # persist it. An ownerless/transient invocation must report unavailable
+    # retention rather than silently calling the shortened view complete.
+    hidden_source = (not canonical.private_children
                      and canonical.source_omitted is True)
     producer_lost_tail = bool((kwargs.get('producer_metadata') or {}).get('truncated'))
     retain_formatted_source = int(user_id or 0) > 0 and not canonical.private_children and (

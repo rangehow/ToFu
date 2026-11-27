@@ -19,6 +19,14 @@ availability or drop accepted tool history. Exact matching, alternatives,
 checkpoint semantics and executable specifications are in the
 [turn-settlement contract](../contracts/TURN_SETTLEMENT.md#content-filter-outcomes).
 
+When a Responses WebSocket rejects assembled input, the transport logs one
+correlation record before the typed rejection unwinds the stream. It includes
+the local trace, the actual sent frame's kind, hash, byte length and item
+counts, the prior response ID for a continuation, and bounded response and
+request IDs when the provider supplies them in the error event. A rejected
+stream never reaches the success receipt path. This record closes that gap
+without retaining prompts or tool results, and it does not resend the frame.
+
 **Model route unavailable is not a malformed prompt.** Problem: an explicit
 `ModelRouteMissingError` inherits `BadRequestError` for existing wire/envelope
 compatibility, so the turn-level payload guard previously stopped a configured

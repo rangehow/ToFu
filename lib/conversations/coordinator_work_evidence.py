@@ -82,16 +82,16 @@ def read_evidence(owner, project, scope, head, *, client, bindings, principal, w
                 and row['grant'].get('bindingRevision') == scope['bindingRevision']
                 and row['request'].get('delegation', {}).get('policy', {}).get('requestBudgetId') == request['id']
                 and row['request'].get('profile', {}).get('mode') != 'coordinator']
+        linked = [row for row in rows
+                  if any(key in keys for key in row['request'].get('boardTaskKeys', ()))]
         service = ProjectDispatchService(repository)
         try:
-            evidence = service.settlement_evidence(rows)
+            evidence = service.settlement_evidence(linked)
         except Exception:
             logger.debug('Task-board request evidence batch unavailable', exc_info=True)
             evidence = None
-        for row in rows:
+        for row in linked:
             task_keys = list(dict.fromkeys(key for key in row['request'].get('boardTaskKeys', ()) if key in keys))
-            if not task_keys:
-                continue
             phase = 'unknown'
             try:
                 phase = _phase(service._view(row, settlement_only=True, diagnostic_receipts=True,

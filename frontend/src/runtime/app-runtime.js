@@ -22064,9 +22064,9 @@ let backgroundConversationActivity = new Map();
     if (!root || !api) return null;
     // Every surface reads through one join: identical reads in one task share a request.
     function sharedRead(endpoint, args, signal) {
-      return joinRead([endpoint].concat(args), signal, function (shared) {
+      return joinRead([projectReadEpoch, endpoint].concat(args), signal, function (shared) {
         return api[endpoint].apply(api, args.concat([shared]));
-      });
+      }, projectReadRecovery);
     }
     return {
           path: root, currentConversationId: conv?.id || '', currentPath: resolvePath,
@@ -22081,9 +22081,9 @@ let backgroundConversationActivity = new Map();
               coordinatorId: item._coordinatorSource || null }; });
           },
           subscribe: function (refresh) {
-            pushSubscribe('project', '*', refresh);
-            var stopReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(refresh) : null;
-            return function () { pushUnsubscribe('project', '*', refresh); stopReconnect?.(); };
+            wireProjectReadOwner();
+            projectReadListeners.add(refresh);
+            return function () { projectReadListeners.delete(refresh); };
           },
           binding: function (path, signal) { return sharedRead('coordination', [path], signal); },
 
@@ -22218,6 +22218,36 @@ let backgroundConversationActivity = new Map();
   var list = document.getElementById('convList');
   if (!host || !list) return;
   var joinRead = createSameTaskReadJoin();
+  var projectReadEpoch = 0;
+  var projectReadRecovery = false;
+  var projectReadListeners = new Set();
+  var projectReadOwnerWired = false;
+  var projectReadPushHandler = null;
+  var stopProjectReadPush = null, stopProjectReadReconnect = null;
+  function wireProjectReadOwner() {
+    if (projectReadOwnerWired) return;
+    projectReadOwnerWired = true;
+    projectReadPushHandler = function (frame) {
+      // A frame is newer than every read it precedes; do not let a read from
+      // before the frame satisfy one started after it.
+      projectReadEpoch++; projectReadRecovery = false; joinRead.beginEpoch();
+      for (var listener of Array.from(projectReadListeners)) listener('frame');
+    };
+    var subscribed = pushSubscribe('project', '*', projectReadPushHandler);
+    stopProjectReadPush = typeof subscribed === 'function' ? subscribed : function () {
+      if (typeof pushUnsubscribe === 'function' && projectReadPushHandler) {
+        pushUnsubscribe('project', '*', projectReadPushHandler);
+      }
+      projectReadPushHandler = null;
+    };
+    stopProjectReadReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(function () {
+      // One connection generation for both surfaces: stale joined reads are
+      // retired here, before either surface's synchronous reconnect refresh.
+      projectReadEpoch++; projectReadRecovery = true;
+      joinRead.beginEpoch();
+      for (var listener of Array.from(projectReadListeners)) listener('reconnect');
+    }) : null;
+  }
   var sidebar = document.createElement('div');
   sidebar.id = 'projectCoordinatorEntry';
   var column = document.createElement('div');
@@ -22426,6 +22456,8 @@ let backgroundConversationActivity = new Map();
   window.addEventListener('pagehide', function (event) {
     if (!event.persisted) {
       delete runtimeScope.recoverProjectCoordination;
+      stopProjectReadReconnect?.(); stopProjectReadPush?.();
+      projectReadListeners.clear();
       surface.destroy(); sidebarSurface.destroy(); globalRouter.destroy(); routerWatchdog.destroy();
       coordinatorConversationGroups.destroy();
     }

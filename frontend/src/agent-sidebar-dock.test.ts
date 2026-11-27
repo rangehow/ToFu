@@ -2,9 +2,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { backgroundAgentContextHost, createAgentSidebarDock, type AgentDockItem } from './agent-sidebar-dock';
 import { createConversationSurface } from './conversation/ui/conversation-surface';
+import { createTurnState } from './conversation/domain/turn-store';
+import { selectConversationViewModel } from './conversation/presentation/conversation-view-model';
+import { metadataFrom } from './conversation/presentation/view-model/turn-metadata';
 const translate = (_: string, fallback: string, vars?: Record<string, string | number>) => fallback.replace(/\{(\w+)\}/g, (match, name) => String(vars?.[name] ?? match));
 const item = (key: string, status = 'running'): AgentDockItem => ({ key, name: `Agent ${key}`, status, revision: '1', render: vi.fn(async () => '<details data-rich-key="call-1"><summary>read_files</summary><pre>source</pre></details>') });
 const settle = async () => { await Promise.resolve(); await Promise.resolve(); };
+// Synthetic Surface fixtures must carry the same metadata as the real Turn projection.
+const noTranslationMetadata = () => metadataFrom({}, [], 'original');
 
 const execution = (key: string, producerTask = 'producer', workerTask = '', scope = 'turn/attempt/run/agent'): AgentDockItem => ({
   ...item(key), identity: { scope, producerTask, workerTask },
@@ -49,7 +54,7 @@ describe('background agent dock', () => {
     const vm = (model: string): any => ({ conversationId:'one', conversationRevision:model.length, transport:'live', orphanLanes:[], queue:[],
       mainLane:{laneId:'main', parentTurnId:null, title:'Conversation', kind:'main', turns:[{
         turnId:'human',laneId:'main',parentTurnId:null,ordinal:1,actor:'human',role:'user',kind:'input',status:'completed',
-        attemptId:null,projectionRevision:model.length,subtreeRevisionKey:model,commandPending:null,finish:null,branches:[],actions:[],metadata:{},source:{},
+        attemptId:null,projectionRevision:model.length,subtreeRevisionKey:model,commandPending:null,finish:null,branches:[],actions:[],metadata:noTranslationMetadata(),source:{},
         blocks:[{kind:'context',blockId:'ctx',identitySource:'contract',source:{model},value:{snapshot:{model}}}],
       }]}});
     const surface = createConversationSurface(container, { renderTurnContextRail(node, block) {
@@ -75,12 +80,60 @@ describe('background agent dock', () => {
     dock.mount(rail); expect(rail.querySelector('.agent-dock-agent')).toBe(row);
     dock.dispose(); surface.dispose();
   });
+  it('keeps the dock mounted while a real input projection gains and retries a translation failure', async () => {
+    const container = document.createElement('main'); document.body.append(container);
+    const surface = createConversationSurface(container, { renderTurnContextRail(node, block) {
+      node.replaceChildren(); node.textContent = String(block?.value.snapshot.model || ''); node.hidden = !block;
+    } });
+    const state = createTurnState('one');
+    state.turnsById.human = {
+      turnId: 'human', presentationId: 'human', runId: '', conversationId: 'one', laneId: 'main',
+      ordinal: 1, actor: 'human', kind: 'input', status: 'completed', currentAttemptId: null,
+      projectionRevision: 1, createdAt: 1, updatedAt: 1, settlement: {},
+      projection: { content: 'question', contextSnapshot: { blockId: 'ctx', snapshot: { model: 'opus' } } },
+    };
+    state.laneOrder.main = ['human'];
+    const original = selectConversationViewModel(state);
+    expect(original.mainLane.turns[0].metadata.translation).toEqual({
+      completed: false, available: false, displayMode: 'original', pending: false, failed: false,
+    });
+    surface.render(original);
+    const rail = backgroundAgentContextHost(container, 'one', 'human')!;
+    const dock = createAgentSidebarDock({ host: rail, translate }); dock.update('one', [item('a')]);
+    const row = rail.querySelector<HTMLDetailsElement>('.agent-dock-agent')!;
+    row.open = true; row.dispatchEvent(new Event('toggle')); await settle();
+    const summary = row.querySelector('summary')!; summary.focus();
+    expect(container.querySelector('.translation-failed')).toBeNull();
+
+    const cause = 'Upstream translation unavailable';
+    const previous = state.turnsById.human!;
+    state.turnsById.human = { ...previous, projectionRevision: 2,
+      projection: { ...previous.projection, translation: { status: 'failed', error: { message: cause } } } };
+    const failed = selectConversationViewModel(state);
+    expect(failed.mainLane.turns[0].metadata.translation).toMatchObject({ failed: true, failureDetail: cause });
+    surface.render(failed);
+    const tag = container.querySelector<HTMLElement>('.translation-failed')!;
+    expect(tag.textContent).toBe('Translation failed'); expect(tag.title).toBe(cause);
+    expect(backgroundAgentContextHost(container, 'one', 'human')).toBe(rail);
+    expect(rail.querySelector('.agent-dock-agent')).toBe(row);
+    expect(row.open).toBe(true); expect(document.activeElement).toBe(summary);
+
+    const failedTurn = state.turnsById.human!;
+    state.turnsById.human = { ...failedTurn, projectionRevision: 3,
+      projection: { ...failedTurn.projection, translation: { status: 'pending', taskId: 'retry' } } };
+    const retry = selectConversationViewModel(state);
+    expect(retry.mainLane.turns[0].metadata.translation).toMatchObject({ pending: true, failed: false });
+    surface.render(retry);
+    expect(container.querySelector('.translation-failed')).toBeNull();
+    expect(rail.querySelector('.agent-dock-agent')).toBe(row); expect(row.open).toBe(true);
+    dock.dispose(); surface.dispose();
+  });
   it('hosts the section in the rail that covers a latest input persisted without context', () => {
     const container = document.createElement('div'); document.body.append(container);
     const turn = (turnId: string, ordinal: number, actor: 'human' | 'assistant', model = ''): any => ({
       turnId, laneId: 'main', parentTurnId: null, ordinal, actor, role: actor === 'human' ? 'user' : 'assistant',
       kind: actor === 'human' ? 'input' : 'reply', status: 'completed', attemptId: null, projectionRevision: 1,
-      subtreeRevisionKey: turnId, commandPending: null, finish: null, branches: [], actions: [], metadata: {}, source: {},
+      subtreeRevisionKey: turnId, commandPending: null, finish: null, branches: [], actions: [], metadata: noTranslationMetadata(), source: {},
       blocks: model ? [{ kind: 'context', blockId: `${turnId}-ctx`, identitySource: 'contract', source: { model }, value: { snapshot: { model } } }] : [],
     });
     const surface = createConversationSurface(container, { renderTurnContextRail(node, block) {
@@ -103,7 +156,7 @@ describe('background agent dock', () => {
     const turn = (turnId: string, ordinal: number, actor: 'human' | 'assistant' | 'virtual_user' | 'critic', model = ''): any => ({
       turnId, laneId: 'main', parentTurnId: null, ordinal, actor, role: actor === 'assistant' ? 'assistant' : 'user',
       kind: actor === 'assistant' ? 'reply' : 'input', status: 'completed', attemptId: null, projectionRevision: 1,
-      subtreeRevisionKey: turnId, commandPending: null, finish: null, branches: [], actions: [], metadata: {}, source: {},
+      subtreeRevisionKey: turnId, commandPending: null, finish: null, branches: [], actions: [], metadata: noTranslationMetadata(), source: {},
       blocks: model ? [{ kind: 'context', blockId: `${turnId}-ctx`, identitySource: 'contract', source: { model }, value: { snapshot: { model } } }] : [],
     });
     const surface = createConversationSurface(container, { renderTurnContextRail(node, block) {

@@ -347,7 +347,7 @@ def test_cache_forgets_removed_files_and_rebuilds_invalid_entries(selection_repo
     assert set(changed) == {keep.relative_to(root).as_posix()}
     assert _p('lib', 'after.py') in next(iter(changed.values()))['refs']
     assert ts.build_index(str(root / 'tests'), str(cache)) == changed
-    cache.write_text(json.dumps({'version': 4, 'index': []}))
+    cache.write_text(json.dumps({'version': ts._INDEX_CACHE_VERSION, 'index': []}))
     assert ts.build_index(str(root / 'tests'), str(cache)) == changed
     cache.write_text('{')
     assert ts.build_index(str(root / 'tests'), str(cache)) == changed
@@ -725,3 +725,18 @@ def test_rust_script_change_selects_its_real_executable_specification(test_path,
     index[test_path] = refs
     selected, _ = ts.select_tests(index, [script_path])
     assert test_path in selected
+
+
+def test_old_reference_cache_cannot_hide_package_path_inputs(selection_repo):
+    import json
+    root = selection_repo
+    source = "SCRIPT = 'packages/tofu-core-rs/scripts/differential.py'\n"
+    path = write_test(root, _p('tests', 'domain/test_package_path.py'), source)
+    stat = path.stat()
+    relative = path.relative_to(root).as_posix()
+    cache = root / 'cache.json'
+    cache.write_text(json.dumps({'version': 4, 'index': {
+        relative: {'fingerprint': [stat.st_mtime_ns, stat.st_size], 'refs': []},
+    }}))
+    assert 'packages/tofu-core-rs/scripts/differential.py' in ts.build_index(
+        str(root / 'tests'), str(cache))[relative]['refs']

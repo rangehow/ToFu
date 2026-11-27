@@ -1,0 +1,2 @@
+seccomp verified: all socket() families denied; only unnamed AF_UNIX socketpair allowed
+Node IPv4 and UNIX socket creation denied with EPERM

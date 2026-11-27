@@ -1,0 +1,1 @@
+NETWORK_TRACE_SUMMARY={"foreign_or_unresolved_ip": 0, "limits": "kernel trace records observed calls; inherited fd and payload identity need separate proof", "syscalls": {"bind": 1, "connect": 4, "ipv4_loopback_bind": 1, "ipv4_loopback_connect": 4, "sendto": 500}, "trace_lines": 2310, "undecoded_connects": 0}

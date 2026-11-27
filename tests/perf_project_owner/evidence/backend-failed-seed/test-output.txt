@@ -1,0 +1,45 @@
+ISOLATION_PREFLIGHT={"features_config": "/tmp/tofu-1000-tmp/426dce45b812/owner-eval-QFprugu1/root/xdg/Tofu/data/config/features.json", "lib_file": "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/lib/__init__.py", "network": "Python audit: owned IPv4 loopback bind/connect only; native code not confined", "outside_open_stat_and_network_canaries_denied": true, "preimport_guard": true, "pytest_temp_pin_override": true, "repo": "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d", "root": "/tmp/tofu-1000-tmp/426dce45b812/owner-eval-QFprugu1/root", "seccomp": "AF_UNIX plus IPv4 stream only; destination separately guarded", "server_config": "/tmp/tofu-1000-tmp/426dce45b812/owner-eval-QFprugu1/root/xdg/Tofu/data/config/server_config.json", "synthetic_config_canaries": true, "sys_path": ["/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/perf_project_owner/isolation", "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/perf_project_owner/isolation", "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d", "/mnt/rangehow/miniconda3/lib/python312.zip", "/mnt/rangehow/miniconda3/lib/python3.12", "/mnt/rangehow/miniconda3/lib/python3.12/lib-dynload", "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/.venv/lib/python3.12/site-packages", "/mnt/rangehow/github-recovery-2026-11/ToFu/.venv/lib/python3.12/site-packages"]}
+20:29:20 INFO    [tofu_search.native_kernels] [NativeKernels] backend=python reason=unsupported-interpreter interpreter=3.12.2 extension=None
+20:29:20 INFO    [tofu_search.fetch.readers] [Reader] registered twitter
+============================= test session starts ==============================
+platform linux -- Python 3.12.2, pytest-9.1.1, pluggy-1.6.0
+rootdir: /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d
+configfile: pyproject.toml
+plugins: cov-7.1.0, xdist-3.8.0, hypothesis-6.168.0
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collected 1 item
+
+tests/perf_project_owner/backend_interleaved.py 2026-11-27 20:29:29,799 INFO tofu.storage.sidecar.sqlite [deferred-schema] installed 9 index(es) on fresh authority
+[boot] mlockall skipped — disabled via TOFU_MLOCK=0
+[36m[boot +  0.0s][0m 🫧 Tofu async bootstrap — importing core libraries…
+[boot] libstdc++ soname -> mapped=/mnt/rangehow/miniconda3/lib/libstdc++.so.6.0.33 | LD_PRELOAD=<unset> | LD_LIBRARY_PATH=<unset>
+[36m[boot +  0.4s][0m 🫧 Tofu (async) starting up — loading core modules…
+2026-11-27 20:30:19,931 INFO tofu.storage.sidecar.sqlite SQLite writer refused a domain request (op=turn.append_settled priority=user code=database_conflict): StorageError: command_id was reused for a different request
+F
+
+=================================== FAILURES ===================================
+___________________ test_interleaved_assignment_measurement ____________________
+lib/turn_lifecycle.py:805: in append_settled_turn
+    _turn_client(write=True).command(
+lib/storage/client.py:597: in command
+    result = self._call(
+lib/storage/client.py:296: in _call
+    result = self._attempt(
+lib/storage/client.py:449: in _attempt
+    raise StorageError.from_payload(error)
+E   lib.agent_core.storage_errors.StorageError: command_id was reused for a different request
+
+The above exception was the direct cause of the following exception:
+tests/perf_project_owner/backend_interleaved.py:360: in test_interleaved_assignment_measurement
+    arms = {name: seed_arm(str(tmp_path / f'synthetic-{name}-project'), name) for name in ARMS}
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/perf_project_owner/backend_interleaved.py:269: in seed_arm
+    source = append_settled_turn(coordinator, command_id='fixture-human', actor='human',
+lib/turn_lifecycle.py:812: in append_settled_turn
+    raise LifecycleConflict(exc.code, str(exc)) from exc
+E   lib.turn_lifecycle.LifecycleConflict: command_id was reused for a different request
+=========================== short test summary info ============================
+FAILED tests/perf_project_owner/backend_interleaved.py::test_interleaved_assignment_measurement
+========================= 1 failed in 82.83s (0:01:22) =========================

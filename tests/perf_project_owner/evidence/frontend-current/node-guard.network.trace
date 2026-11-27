@@ -1,0 +1,22 @@
+1977810 socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0) = -1 EPERM (Operation not permitted)
+1977810 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1977810 socket(AF_INET6, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1977810 socket(AF_NETLINK, SOCK_STREAM|SOCK_CLOEXEC, NETLINK_ROUTE) = -1 EPERM (Operation not permitted)
+1977810 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [...]) = 0
+1977810 getsockname(3, {sa_family=AF_UNIX}, [128 => 2]) = 0
+1977810 getsockname(4, {sa_family=AF_UNIX}, [128 => 2]) = 0
+1977810 socketpair(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, 0, 0x7ffc14b4e3a8) = -1 EPERM (Operation not permitted)
+1977810 connect(-1, NULL, 0)            = -1 EPERM (Operation not permitted)
+1977810 bind(-1, NULL, 0)               = -1 EPERM (Operation not permitted)
+1977810 listen(-1, 0)                   = -1 EPERM (Operation not permitted)
+1977810 accept(-1, NULL, NULL)          = -1 EPERM (Operation not permitted)
+1977810 accept4(-1, NULL, NULL, 0)      = -1 EPERM (Operation not permitted)
+1977810 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1977810 socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0) = -1 EPERM (Operation not permitted)
+1977821 +++ exited with 0 +++
+1977819 +++ exited with 0 +++
+1977820 +++ exited with 0 +++
+1977818 +++ exited with 0 +++
+1977817 +++ exited with 0 +++
+1977829 +++ exited with 0 +++
+1977810 +++ exited with 0 +++

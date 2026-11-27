@@ -1,0 +1,11 @@
+1867997 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = 5
+1867997 socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1867997 socket(AF_INET6, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1867997 socket(AF_INET6, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1869468 +++ exited with 0 +++
+1867997 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1869468, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+1869471 +++ exited with 0 +++
+1867997 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1869471, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+1869473 +++ exited with 0 +++
+1867997 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1869473, si_uid=1000, si_status=0, si_utime=1 /* 0.01 s */, si_stime=0} ---
+1867997 +++ exited with 4 +++

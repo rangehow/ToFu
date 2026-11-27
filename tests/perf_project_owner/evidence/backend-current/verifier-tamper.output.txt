@@ -1,0 +1,9 @@
+seccomp verified: all socket() families denied; only unnamed AF_UNIX socketpair allowed
+Traceback (most recent call last):
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/perf_project_owner/isolation/verify_record.py", line 68, in <module>
+    run()
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/perf_project_owner/isolation/verify_record.py", line 42, in run
+    require(result['summary'][label] == calculated, f'{label} percentile mismatch')
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/perf_project_owner/isolation/verify_record.py", line 16, in require
+    raise RuntimeError(message)
+RuntimeError: shared_observed percentile mismatch

@@ -1,0 +1,16 @@
+1899540 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = 5
+1899540 socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1899540 socket(AF_INET6, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1899540 socket(AF_INET6, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1900356 +++ exited with 0 +++
+1899540 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1900356, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+1900358 +++ exited with 0 +++
+1899540 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1900358, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+1900360 +++ exited with 0 +++
+1899540 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1900360, si_uid=1000, si_status=0, si_utime=1 /* 0.01 s */, si_stime=0} ---
+1900644 +++ exited with 0 +++
+1900642 --- SIGTERM {si_signo=SIGTERM, si_code=SI_USER, si_pid=1899540, si_uid=1000} ---
+1900642 +++ killed by SIGTERM +++
+1900643 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_KILLED, si_pid=1900642, si_uid=1000, si_status=SIGTERM, si_utime=79 /* 0.79 s */, si_stime=28 /* 0.28 s */} ---
+1900643 +++ exited with 0 +++
+1899540 +++ exited with 1 +++

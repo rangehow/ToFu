@@ -1,0 +1,40 @@
+ISOLATION_PREFLIGHT={"features_config": "/tmp/tofu-1000-tmp/426dce45b812/owner-eval-3aK4GHfn/root/xdg/Tofu/data/config/features.json", "lib_file": "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/lib/__init__.py", "network": "Python audit: owned IPv4 loopback bind/connect only; native code not confined", "outside_open_stat_and_network_canaries_denied": true, "preimport_guard": true, "pytest_temp_pin_override": true, "repo": "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d", "root": "/tmp/tofu-1000-tmp/426dce45b812/owner-eval-3aK4GHfn/root", "seccomp": "AF_UNIX plus IPv4 stream only; destination separately guarded", "server_config": "/tmp/tofu-1000-tmp/426dce45b812/owner-eval-3aK4GHfn/root/xdg/Tofu/data/config/server_config.json", "synthetic_config_canaries": true, "sys_path": ["/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/perf_project_owner/isolation", "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/perf_project_owner/isolation", "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d", "/mnt/rangehow/miniconda3/lib/python312.zip", "/mnt/rangehow/miniconda3/lib/python3.12", "/mnt/rangehow/miniconda3/lib/python3.12/lib-dynload", "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/.venv/lib/python3.12/site-packages", "/mnt/rangehow/github-recovery-2026-11/ToFu/.venv/lib/python3.12/site-packages"]}
+20:22:15 INFO    [tofu_search.native_kernels] [NativeKernels] backend=python reason=unsupported-interpreter interpreter=3.12.2 extension=None
+20:22:15 INFO    [tofu_search.fetch.readers] [Reader] registered twitter
+ERROR: found no collectors for /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/perf_project_owner/backend_selftest.py
+
+============================= test session starts ==============================
+platform linux -- Python 3.12.2, pytest-9.1.1, pluggy-1.6.0
+rootdir: /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d
+configfile: pyproject.toml
+plugins: cov-7.1.0, xdist-3.8.0, hypothesis-6.168.0
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collected 0 items / 1 error
+
+==================================== ERRORS ====================================
+______________________________ ERROR collecting . ______________________________
+../../../../../../.venv/lib/python3.12/site-packages/pluggy/_hooks.py:512: in __call__
+    return self._hookexec(self.name, self._hookimpls.copy(), kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../../../../.venv/lib/python3.12/site-packages/pluggy/_manager.py:120: in _hookexec
+    return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+../../../../../../.venv/lib/python3.12/site-packages/_pytest/main.py:467: in pytest_ignore_collect
+    if collection_path.is_dir():
+       ^^^^^^^^^^^^^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/pathlib.py:875: in is_dir
+    return S_ISDIR(self.stat().st_mode)
+                   ^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/pathlib.py:840: in stat
+    return os.stat(self, follow_symlinks=follow_symlinks)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/perf_project_owner/isolation/sitecustomize.py:108: in _stat
+    _check_path(path, metadata=True)
+tests/perf_project_owner/isolation/sitecustomize.py:104: in _check_path
+    raise PermissionError(errno.EACCES, 'assessment isolation forbids path outside synthetic roots')
+E   PermissionError: [Errno 13] assessment isolation forbids path outside synthetic roots
+=========================== short test summary info ============================
+ERROR . - PermissionError: [Errno 13] assessment isolation forbids path outsi...
+=============================== 1 error in 5.15s ===============================

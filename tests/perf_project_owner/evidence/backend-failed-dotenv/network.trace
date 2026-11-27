@@ -1,0 +1,148 @@
+1936299 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = 5
+1936299 socket(AF_INET, SOCK_DGRAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1936299 socket(AF_INET6, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1936299 socket(AF_INET6, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = -1 EPERM (Operation not permitted)
+1936984 +++ exited with 0 +++
+1936299 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1936984, si_uid=1000, si_status=0, si_utime=0, si_stime=1 /* 0.01 s */} ---
+1936989 +++ exited with 0 +++
+1936299 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1936989, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+1936992 +++ exited with 0 +++
+1936299 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1936992, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+1937318 +++ exited with 0 +++
+1937317 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1937318, si_uid=1000, si_status=0, si_utime=20 /* 0.20 s */, si_stime=4 /* 0.04 s */} ---
+1937351 +++ exited with 0 +++
+1937317 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1937351, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+1937355 +++ exited with 0 +++
+1937354 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1937355, si_uid=1000, si_status=0, si_utime=1 /* 0.01 s */, si_stime=1 /* 0.01 s */} ---
+1937354 +++ exited with 0 +++
+1937317 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1937354, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+1937317 +++ exited with 0 +++
+1937183 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1937317, si_uid=1000, si_status=0, si_utime=0, si_stime=0} ---
+1937183 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_IP) = 16
+1937183 bind(16, {sa_family=AF_INET, sin_port=htons(0), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+1937183 getsockname(16, {sa_family=AF_INET, sin_port=htons(58775), sin_addr=inet_addr("127.0.0.1")}, [16]) = 0
+1937183 getsockname(16, {sa_family=AF_INET, sin_port=htons(58775), sin_addr=inet_addr("127.0.0.1")}, [16]) = 0
+1937183 listen(16, 65535)               = 0
+1937185 +++ exited with 0 +++
+1936299 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_TCP) = 7
+1936299 connect(7, {sa_family=AF_INET, sin_port=htons(58775), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS (Operation now in progress)
+1937183 accept4(16,  <unfinished ...>
+1936299 getsockopt(7, SOL_SOCKET, SO_ERROR,  <unfinished ...>
+1937183 <... accept4 resumed>{sa_family=AF_INET, sin_port=htons(43338), sin_addr=inet_addr("127.0.0.1")}, [16], SOCK_CLOEXEC) = 17
+1936299 <... getsockopt resumed>[0], [4]) = 0
+1936299 setsockopt(7, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+1937183 getsockname(17,  <unfinished ...>
+1936299 <... setsockopt resumed>)       = 0
+1937183 <... getsockname resumed>{sa_family=AF_INET, sin_port=htons(58775), sin_addr=inet_addr("127.0.0.1")}, [128 => 16]) = 0
+1936299 setsockopt(7, SOL_TCP, TCP_NODELAY, [1], 4) = 0
+1936299 sendto(7, ""..., 259, 0, NULL, 0) = 259
+1937445 recvfrom(17, ""..., 4, 0, NULL, NULL) = 4
+1937445 recvfrom(17, ""..., 255, 0, NULL, NULL) = 255
+1937445 sendto(17, ""..., 1574, 0, NULL, 0) = 1574
+1936299 recvfrom(7, ""..., 4, 0, NULL, NULL) = 4
+1937446 +++ exited with 0 +++
+1936299 recvfrom(7, ""..., 1570, 0, NULL, NULL) = 1570
+1936299 recvfrom(7, 0x74db9b130890, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+1936299 sendto(7, ""..., 259, 0, NULL, 0) = 259
+1937445 recvfrom(17, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+1937452 socket(AF_INET, SOCK_STREAM|SOCK_CLOEXEC, IPPROTO_TCP <unfinished ...>
+1937445 recvfrom(17,  <unfinished ...>
+1937452 <... socket resumed>)           = 10
+1937445 <... recvfrom resumed>""..., 4, 0, NULL, NULL) = 4
+1937445 recvfrom(17, ""..., 255, 0, NULL, NULL) = 255
+1937452 connect(10, {sa_family=AF_INET, sin_port=htons(58775), sin_addr=inet_addr("127.0.0.1")}, 16) = -1 EINPROGRESS (Operation now in progress)
+1937183 accept4(16,  <unfinished ...>
+1937452 getsockopt(10, SOL_SOCKET, SO_ERROR,  <unfinished ...>
+1937183 <... accept4 resumed>{sa_family=AF_INET, sin_port=htons(43348), sin_addr=inet_addr("127.0.0.1")}, [16], SOCK_CLOEXEC) = 18
+1937452 <... getsockopt resumed>[0], [4]) = 0
+1937452 setsockopt(10, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+1937183 getsockname(18,  <unfinished ...>
+1937452 <... setsockopt resumed>)       = 0
+1937452 setsockopt(10, SOL_TCP, TCP_NODELAY, [1], 4 <unfinished ...>
+1937183 <... getsockname resumed>{sa_family=AF_INET, sin_port=htons(58775), sin_addr=inet_addr("127.0.0.1")}, [128 => 16]) = 0
+1937452 <... setsockopt resumed>)       = 0
+1937452 sendto(10, ""..., 259, 0, NULL, 0) = 259
+1937453 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+1937453 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+1937445 sendto(17, ""..., 1574, 0, NULL, 0) = 1574
+1936299 recvfrom(7, ""..., 4, 0, NULL, NULL) = 4
+1936299 recvfrom(7, ""..., 1570, 0, NULL, NULL) = 1570
+1937453 sendto(18, ""..., 1574, 0, NULL, 0) = 1574
+1937452 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+1937452 recvfrom(10, ""..., 1570, 0, NULL, NULL) = 1570
+1937452 +++ exited with 0 +++
+1937465 +++ exited with 0 +++
+1936299 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1937465, si_uid=1000, si_status=0, si_utime=1 /* 0.01 s */, si_stime=4 /* 0.04 s */} ---
+1937623 recvfrom(10, 0x74db9a7a3c50, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+1937623 sendto(10, ""..., 259, 0, NULL, 0) = 259
+1937453 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+1937453 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+1937453 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+1937453 sendto(18, ""..., 1574, 0, NULL, 0) = 1574
+1937623 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+1937623 recvfrom(10, ""..., 1570, 0, NULL, NULL) = 1570
+1937623 +++ exited with 0 +++
+1937692 recvfrom(10, 0x74db9a7e3bf0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+1937692 sendto(10, ""..., 259, 0, NULL, 0) = 259
+1937453 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+1937453 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+1937453 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+1937453 sendto(18, ""..., 1574, 0, NULL, 0) = 1574
+1937692 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+1937692 recvfrom(10, ""..., 1570, 0, NULL, NULL) = 1570
+1937692 +++ exited with 0 +++
+1937795 recvfrom(10, 0x74db9a7ec0b0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+1937795 sendto(10, ""..., 259, 0, NULL, 0) = 259
+1937453 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+1937453 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+1937453 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+1937453 sendto(18, ""..., 1574, 0, NULL, 0 <unfinished ...>
+1937795 recvfrom(10,  <unfinished ...>
+1937453 <... sendto resumed>)           = 1574
+1937795 <... recvfrom resumed>""..., 4, 0, NULL, NULL) = 4
+1937795 recvfrom(10, ""..., 1570, 0, NULL, NULL) = 1570
+1937795 +++ exited with 0 +++
+1937939 recvfrom(10, 0x74db9a7ec0b0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+1937939 sendto(10, ""..., 259, 0, NULL, 0) = 259
+1937453 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+1937453 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+1937453 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+1937453 sendto(18, ""..., 1574, 0, NULL, 0) = 1574
+1937939 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+1937939 recvfrom(10, ""..., 1570, 0, NULL, NULL) = 1570
+1937939 +++ exited with 0 +++
+1937445 shutdown(17, SHUT_WR)           = 0
+1937445 +++ exited with 0 +++
+1938087 recvfrom(10, 0x74db9a7ec0b0, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+1938087 sendto(10, ""..., 259, 0, NULL, 0) = 259
+1937453 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+1937453 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+1937453 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+1937453 sendto(18, ""..., 1574, 0, NULL, 0) = 1574
+1938087 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+1938087 recvfrom(10, ""..., 1570, 0, NULL, NULL) = 1570
+1938087 +++ exited with 0 +++
+1938175 recvfrom(10, 0x74db9a7e3e90, 1, MSG_PEEK, NULL, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+1938175 sendto(10, ""..., 259, 0, NULL, 0) = 259
+1937453 recvfrom(18, ""..., 1, MSG_PEEK, NULL, NULL) = 1
+1937453 recvfrom(18, ""..., 4, 0, NULL, NULL) = 4
+1937453 recvfrom(18, ""..., 255, 0, NULL, NULL) = 255
+1937453 sendto(18, ""..., 1574, 0, NULL, 0) = 1574
+1938175 recvfrom(10, ""..., 4, 0, NULL, NULL) = 4
+1938175 recvfrom(10, ""..., 1570, 0, NULL, NULL) = 1570
+1938175 +++ exited with 0 +++
+1937453 recvfrom(18, "", 1, MSG_PEEK, NULL, NULL) = 0
+1937453 shutdown(18, SHUT_WR)           = 0
+1937183 --- SIGTERM {si_signo=SIGTERM, si_code=SI_USER, si_pid=1936299, si_uid=1000} ---
+1937453 +++ exited with 0 +++
+1937444 +++ exited with 0 +++
+1938253 +++ exited with 0 +++
+1937431 +++ exited with 0 +++
+1937413 +++ exited with 0 +++
+1937414 +++ exited with 0 +++
+1937415 +++ exited with 0 +++
+1937183 +++ exited with 0 +++
+1936299 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=1937183, si_uid=1000, si_status=0, si_utime=79 /* 0.79 s */, si_stime=30 /* 0.30 s */} ---
+1937184 +++ exited with 0 +++
+1937451 +++ exited with 1 +++
+1936299 +++ exited with 1 +++

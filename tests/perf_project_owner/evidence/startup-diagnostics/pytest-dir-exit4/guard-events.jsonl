@@ -1,0 +1,9 @@
+{"pid":1867997,"event":"guard_started"}
+{"pid":1867997,"event":"denied_path"}
+{"pid":1867997,"event":"denied_path"}
+{"pid":1867997,"event":"denied_network"}
+{"pid":1867997,"event":"self_test_passed"}
+{"pid":1867997,"event":"denied_path"}
+{"pid":1867997,"event":"denied_path"}
+{"pid":1867997,"event":"denied_path"}
+{"pid":1872069,"event":"guard_started"}

@@ -3,10 +3,10 @@
 The persistent operator list is deployment-wide; these tests use a synthetic
 dispatcher standing in for every network-capable browser surface. A denied
 destination must receive ZERO dispatches (not merely an empty result), while
-an unblocked destination is still served. The browser layers that cannot prove
-this property (legacy extension, pool service workers/WebSockets, custom pool
-handlers) are asserted to refuse, so a future selective implementation cannot
-pass by weakening that refusal.
+an unblocked destination is still served. The legacy extension and the pool's
+built-in fetch kinds are asserted to refuse; the one production custom handler,
+``page_preview``, is separately verified. Other third-party/custom pool handlers
+are not covered by these tests and must enforce their own policy.
 
 These tests only replace Python socket names; that is not an OS/process
 isolation boundary. The recorded run additionally used an external,
@@ -16,6 +16,7 @@ is part of these cases.
 """
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import types
@@ -30,6 +31,13 @@ from tofu_search.config import SearchConfig, bind_call_config
 from tofu_search.fetch.playwright_pool import PlaywrightPolicyRefusal, PlaywrightPool
 
 pytestmark = pytest.mark.unit
+
+# The nine hosts every pre-split writer seeded as fetch-quality defaults. A
+# schema-1 list (no schema key) drops exactly these; an operator entry remains.
+SCHEMA_1_SEEDED = [
+    'discord.com', 'facebook.com', 'instagram.com', 'linkedin.com',
+    'tiktok.com', 'twitter.com', 'x.com', 'youtu.be', 'youtube.com',
+]
 
 
 @pytest.fixture(autouse=True)
@@ -192,6 +200,18 @@ def _send(command, params=None):
         command, params or {}, timeout=1, client_id='device-a', owner_user_id='41')
 
 
+def _dispatch_allowed(monkeypatch, url='https://allowed.example/'):
+    calls = []
+
+    def settle(_event, timeout, _cancel):
+        calls.append(timeout)
+        next(iter(_dispatch._commands.values()))['result'] = {'accepted': True}
+        return True
+
+    monkeypatch.setattr(_dispatch, '_wait_for_result', settle)
+    return _send('fetch_url', {'url': url}), calls
+
+
 def _fail_after_admission(monkeypatch):
     """Fail on every mutation/action that must not follow a policy refusal."""
     reached = {'notify': False, 'wake': False, 'wait': False}
@@ -242,6 +262,113 @@ def test_removing_the_refusal_fails_at_mapping_insertion(queue_policy, monkeypat
         _send('fetch_url', {'url': 'https://blocked.example/'})
     assert commands == {}
     assert reached == {'notify': False, 'wake': False, 'wait': False}
+
+
+@pytest.mark.parametrize('document', [
+    {},
+    {'search': None},
+    {'search': {}},
+    {'search': {'skip_domains': []}},
+    {'search': {'skip_domains': [], 'skip_domains_schema': 2}},
+    {'search': {'skip_domains': SCHEMA_1_SEEDED}},
+])
+def test_legal_absent_empty_and_schema1_defaults_still_dispatch(
+        queue_policy, monkeypatch, document):
+    path, _ = queue_policy
+    path.write_text(json.dumps(document))
+    outcome, calls = _dispatch_allowed(monkeypatch)
+    assert outcome == ({'accepted': True}, None)
+    assert calls
+
+
+def test_schema1_operator_entry_survives_migration_and_refuses(queue_policy, monkeypatch):
+    path, _ = queue_policy
+    path.write_text(json.dumps({'search': {
+        'skip_domains': SCHEMA_1_SEEDED + ['blocked.example']}}))
+    commands = RefusingCommands()
+    monkeypatch.setattr(_dispatch, '_commands', commands)
+    reached = _fail_after_admission(monkeypatch)
+    result, error = _send('fetch_url', {'url': 'https://allowed.example/'})
+    assert result is None
+    assert error == _operator_ban._REFUSAL
+    assert commands == {}
+    assert reached == {'notify': False, 'wake': False, 'wait': False}
+
+
+@pytest.mark.parametrize('document', [
+    {'search': 'not-an-object'},
+    {'search': []},
+    {'search': {'skip_domains': 'blocked.example'}},
+    {'search': {'skip_domains': None}},
+    {'search': {'skip_domains': 1}},
+    {'search': {'skip_domains': [123]}},
+    {'search': {'skip_domains': [None]}},
+    {'search': {'skip_domains': [], 'skip_domains_schema': '2'}},
+    {'search': {'skip_domains': [], 'skip_domains_schema': True}},
+    {'search': {'skip_domains': [], 'skip_domains_schema': 1}},
+    {'search': {'skip_domains': [], 'skip_domains_schema': 3}},
+])
+def test_uninterpretable_saved_policy_refuses_before_side_effects(
+        queue_policy, monkeypatch, document):
+    path, _ = queue_policy
+    path.write_text(json.dumps(document))
+    commands = RefusingCommands()
+    monkeypatch.setattr(_dispatch, '_commands', commands)
+    reached = _fail_after_admission(monkeypatch)
+    result, error = _send('fetch_url', {'url': 'https://allowed.example/'})
+    assert result is None
+    assert error == _operator_ban._REFUSAL
+    assert commands == {}
+    assert reached == {'notify': False, 'wake': False, 'wait': False}
+
+
+def test_uninterpretable_prior_snapshot_refuses_before_side_effects(queue_policy, monkeypatch):
+    path, _ = queue_policy
+    path.write_text(json.dumps({'search': {'skip_domains': []}}))
+    monkeypatch.setattr(lib, '_SAVED_CONFIG', {'search': {'skip_domains': 'bad.example'}})
+    commands = RefusingCommands()
+    monkeypatch.setattr(_dispatch, '_commands', commands)
+    reached = _fail_after_admission(monkeypatch)
+    result, error = _send('fetch_url', {'url': 'https://allowed.example/'})
+    assert result is None and error == _operator_ban._REFUSAL
+    assert commands == {}
+    assert reached == {'notify': False, 'wake': False, 'wait': False}
+
+
+def test_uninterpretable_runtime_override_refuses_before_side_effects(queue_policy, monkeypatch):
+    path, _ = queue_policy
+    path.write_text(json.dumps({'search': {'skip_domains': []}}))
+    monkeypatch.setattr(lib, 'SKIP_DOMAINS', 'bad.example')
+    commands = RefusingCommands()
+    monkeypatch.setattr(_dispatch, '_commands', commands)
+    reached = _fail_after_admission(monkeypatch)
+    result, error = _send('fetch_url', {'url': 'https://allowed.example/'})
+    assert result is None and error == _operator_ban._REFUSAL
+    assert commands == {}
+    assert reached == {'notify': False, 'wake': False, 'wait': False}
+
+
+def test_malformed_policy_after_enqueue_refuses_before_claim(queue_policy, monkeypatch):
+    path, _ = queue_policy
+    queued = threading.Event()
+    monkeypatch.setattr(_dispatch, '_wake_async_waiters', lambda *_a: queued.set())
+    outcome = []
+    thread = threading.Thread(target=lambda: outcome.append(
+        _send('fetch_url', {'url': 'https://allowed.example/'})))
+    thread.start()
+    try:
+        assert queued.wait(2)
+        path.write_text(json.dumps({'search': {'skip_domains': 'blocked.example'}}))
+        assert _dispatch.get_pending_commands(
+            client_id='device-a', owner_user_id='41') == []
+        thread.join(2)
+        assert not thread.is_alive()
+        assert outcome == [(None, _operator_ban._REFUSAL)]
+        assert _dispatch._commands == {}
+    finally:
+        for command in list(_dispatch._commands.values()):
+            command['event'].set()
+        thread.join(2)
 
 
 @pytest.mark.parametrize('command', [None, ['fetch_url'], {'type': 'fetch_url'}])

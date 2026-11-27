@@ -64,8 +64,19 @@ fetch kinds before acquiring a browser. The host `page_preview` custom-handler
 surface refuses network, active or unproven previews before submitting to the
 pool, while a passive local static document that passes its narrow
 attribute-free proof remains the designed offline exception. Tests cover that
-allowed document plus refused URL and script documents. A non-string command
-type is treated as unknown and refused rather than raising a queue error.
+allowed document plus refused URL and script documents. Other third-party or
+custom pool handlers are outside this test and outside the pool's built-in
+admission; they must enforce their own policy, and no new permission is added
+here. A non-string command type is treated as unknown and refused rather than
+raising a queue error.
+
+At the queue boundary the persisted policy shape is validated before use.
+Absent `search`/`skip_domains` and an explicit `[]` are legal empty policies; a
+schema-1 list without a schema key keeps its documented seeded-host migration;
+non-list or non-string `skip_domains`, or an unsupported schema field, are
+uninterpretable and produce the typed refusal before mapping insertion, notify,
+wake or wait. The generic package reader still maps malformed lists to empty
+for non-security consumers; the queue does not treat that result as permission.
 
 The tests themselves only replace Python socket names; that is not an OS or
 process isolation boundary. The recorded run additionally used an external,
@@ -75,24 +86,26 @@ canaries. That guard is a run condition, not shipped with the test, and this
 document does not claim that the test enforces it.
 
 Revision provenance: the original candidate `0bb00e12` has parent
-`9f88ca21`; its merge `b17413f` and this rework `bd1daa56` are private
+`9f88ca21`; its merge `b17413f`, `bd1daa56`, and `106e3efe` are private
 checkpoint-branch commits, not commits on the shared `main`. This worktree
-merged shared `main` at `032325d7` for verification only. The identifier
+merged shared `main` at `ed177b42` for verification only. The identifier
 `98a9ea2` from the earlier task text is not a Git object in this repository
 and is not a valid reference for this work.
 
-Verification at this rework: the focused isolated run passed 203 tests with
-zero non-loopback socket/DNS guard events; the broader adjacent run had 476
+Verification at this rework: the focused isolated run passed 224 tests with
+zero non-loopback socket/DNS guard events; the broader adjacent run had 497
 passed, 11 skipped, 4 deselected and one pre-existing failure,
 `test_browser_task_queue_stop.py::test_success_and_extension_failure_without_stop`,
-reproduced unchanged in a clean checkout of shared `main` at `032325d7` (the
+reproduced unchanged in a clean checkout of shared `main` at `ed177b42` (the
 test still expects the raw extension error text while the handler now returns
 a redacted typed error). The old false-positive baseline was reproduced from
 `0bb00e12`: with a plugin removing `browser_command_policy_refusal`, the old
 `result is None` assertion passed after the queue timeout (`1 passed`, 4.44 s).
 The reworked test fails at the mapping insertion itself under the same removal,
-before notify, wake or wait. No real browser was launched; visual browser
-coverage remains unknown.
+before notify, wake or wait. Replacing the strict persisted-policy reader with
+the generic empty-set reader made the malformed-policy case fail at mapping
+insertion (`exit 1`), so that control is not vacuous. No real browser was
+launched; visual browser coverage remains unknown.
 
 ## Observations
 

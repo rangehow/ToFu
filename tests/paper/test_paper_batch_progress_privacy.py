@@ -39,9 +39,10 @@ ALL_SECRETS = (SECRET_CODE, SECRET_STATE, SECRET_FRAGMENT,
 
 
 class SecretSearch:
-    def __init__(self, *, fail=()):
+    def __init__(self, *, fail=(), outcomes=None):
         self.calls = []
         self.fail = set(fail)
+        self.outcomes = dict(outcomes or {})
         self.lock = threading.Lock()
 
     def search(self, query, user_question, freshness, vertical='auto'):
@@ -49,6 +50,8 @@ class SecretSearch:
             self.calls.append(query)
         if query in self.fail:
             raise RuntimeError('synthetic provider failure')
+        if query in self.outcomes:
+            return self.outcomes[query]
         return ([{'title': 'synthetic result'}], None, None, None)
 
     def backend(self):
@@ -318,3 +321,107 @@ def test_two_owners_keep_safe_ordinals_and_do_not_cross(monkeypatch):
         assert {event['batchItem'] for event in frames} == {'item 1', 'item 2'}
         for event in frames:
             assert_label_free(event)
+
+
+def test_failure_before_stop_is_failed_not_cancelled(monkeypatch):
+    stop = threading.Event()
+    fake = SecretSearch(fail={SECRET_QUERY})
+    real_abort_probe = tools._paper_batch_aborted
+
+    def abort_after_failure(abort):
+        # The provider has already raised; Stop arrives only now. The failure
+        # must keep its own classification instead of inheriting the later Stop.
+        stop.set()
+        return real_abort_probe(abort)
+
+    monkeypatch.setattr(tools, '_paper_batch_aborted', abort_after_failure)
+    execute, call, task, messages, events = invoke_task(
+        monkeypatch, fake, {'queries': [{'query': SECRET_QUERY}]}, abort=stop)
+    assert execute(0, call) is None
+    assert fake.calls == [SECRET_QUERY]
+    frames = progress(events)
+    assert len(frames) == 1
+    assert frames[0]['batchOk'] is False
+    assert frames[0]['batchItem'] == 'item 1'
+    assert frames[0]['detail'].endswith(' · failed')
+    assert not any(event['type'] == 'tool_done' for event in events)
+
+
+def test_malformed_or_unknown_search_diagnostics_fail_closed(monkeypatch):
+    fake = SecretSearch(outcomes={
+        'bad-int': ([], {'reason': 123}, None, None),
+        'bad-none': ([], {'reason': None}, None, None),
+        'bad-list': ([], {'reason': ['synthetic']}, None, None),
+        'bad-diag': ([], 'synthetic_unknown_reason', None, None),
+        'empty-none': ([], None, None, None),
+        'real-meta': ([{'title': 'synthetic result'}],
+                      {'engine_ok': ['synthetic'], 'usable_count': 1},
+                      None, None),
+        'real-none': ([{'title': 'synthetic result'}], None, None, None),
+    })
+    queries = ['bad-int', 'bad-none', 'bad-list', 'bad-diag', 'empty-none',
+               'real-meta', 'real-none']
+    execute, call, task, messages, events = invoke_task(
+        monkeypatch, fake, {'queries': [{'query': query} for query in queries]})
+    execute(0, call)
+
+    frames = {event['batchItem']: event for event in progress(events)}
+    assert set(frames) == {f'item {index}' for index in range(1, 8)}
+    for index in range(1, 6):
+        assert frames[f'item {index}']['batchOk'] is False
+        assert frames[f'item {index}']['detail'].endswith(' · failed')
+    for index in range(6, 8):
+        assert frames[f'item {index}']['batchOk'] is True
+        assert frames[f'item {index}']['detail'].endswith(' · ok')
+    encoded = json.dumps(progress(events), ensure_ascii=False)
+    assert 'synthetic_unknown_reason' not in encoded
+    assert sorted(fake.calls) == sorted(queries)
+
+
+@pytest.mark.parametrize('lane', ['paper', 'research'])
+def test_stale_producer_cannot_append_to_replaced_owner(monkeypatch, lane):
+    import uuid
+
+    from lib.paper import recommend_runtime, report_runtime
+
+    runtime = (report_runtime._report_runtime if lane == 'paper'
+               else recommend_runtime._recommend_runtime)
+    append = (report_runtime._append_report_event if lane == 'paper'
+              else recommend_runtime._append_recommend_event)
+    task_id = f'privacy-stale-{lane}-{uuid.uuid4().hex}'
+    old = runtime.create(user_id=771, task_id=task_id)
+    runtime.update_fields(task_id, fields={
+        'task_id': task_id, 'round_counter': 0, 'tool_rounds': []})
+    fake = SecretSearch()
+    monkeypatch.setattr(tools, 'load_paper_search_backend', fake.backend)
+    _, documents = tools.freeze_paper_tool_epoch(
+        tools.build_research_tool_schemas())
+    messages = []
+    if lane == 'paper':
+        execute = tools.make_paper_task_tool_executor(
+            old, messages, user_question='synthetic',
+            abort_signal=threading.Event(),
+            exec_shim={'_toolContractDocumentsByName': documents},
+            result_budget=tools.PaperToolResultBudgetV2(),
+            paper_tool_executor=tools.execute_paper_tool,
+            on_tool_event=lambda event: append(old, event),
+            log_prefix='[Paper:Privacy]')
+    else:
+        execute = tools.make_research_tool_executor(
+            messages, user_question='synthetic',
+            abort_signal=AbortSignal.never(),
+            result_budget=tools.PaperToolResultBudgetV2(),
+            paper_tool_executor=tools.execute_paper_tool,
+            on_tool_event=lambda event: append(old, event),
+            contract_documents_for_round=lambda _round: documents)
+    runtime.finish(task_id, result='synthetic terminal')
+    replacement = runtime.create(user_id=772, task_id=task_id)
+    runtime.update_fields(task_id, fields={
+        'task_id': task_id, 'round_counter': 0, 'tool_rounds': []})
+    execute(0, {'id': 'stale-call', 'function': {
+        'name': 'web_search',
+        'arguments': json.dumps({'queries': [{'query': 'synthetic'}]})}})
+
+    assert runtime.get_owned(task_id, user_id=772) is replacement
+    assert [event for event in runtime.poll(task_id, 0)['events']
+            if event.get('type') == 'tool_progress'] == []

@@ -66,8 +66,23 @@ def _new_recommend_task(task_id, description, max_results, *, user_id: int):
 
 
 def _append_recommend_event(task, event):
-    """Append an event to the recommend task's log (thread-safe; auto-pushes)."""
-    _recommend_runtime.append_event(task['task_id'], event)
+    """Append an event to the recommend task's log (thread-safe; auto-pushes).
+
+    A stale producer whose task id was recycled for another owner is fenced
+    out, so its late events cannot reach the replacement task's replay/push.
+    """
+    task_id = task.get('task_id')
+    owner = task.get('_userId')
+    if not isinstance(task_id, str) or not task_id:
+        return
+    if isinstance(owner, int) and not isinstance(owner, bool) and owner > 0:
+        try:
+            current = _recommend_runtime.get_owned(task_id, user_id=owner)
+        except (TypeError, ValueError):
+            return
+        if current is not task:
+            return
+    _recommend_runtime.append_event(task_id, event)
 
 
 def _cleanup_stale_recommend_tasks():

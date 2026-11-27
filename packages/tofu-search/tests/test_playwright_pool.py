@@ -14,7 +14,11 @@ import types
 
 import pytest
 
-from tofu_search.fetch.playwright_pool import _DEFAULT_UA, PlaywrightPool
+from tofu_search.fetch.playwright_pool import (
+    _DEFAULT_UA,
+    PlaywrightPolicyRefusal,
+    PlaywrightPool,
+)
 
 # ── Fakes ──
 
@@ -203,6 +207,58 @@ def test_register_task_kind_rejects_builtin_and_conflicting_handlers():
     pool.register_task_kind('page_x', handler)  # same handler → idempotent
     with pytest.raises(ValueError):
         pool.register_task_kind('page_x', lambda b, p: {'ok': False})
+
+
+def test_unguarded_custom_kind_refuses_before_runtime_under_ban(monkeypatch):
+    from tofu_search.config import SearchConfig, bind_call_config
+
+    pool = PlaywrightPool()
+    pool.register_task_kind('custom_unproven', lambda browser, payload: {'ok': True})
+    monkeypatch.setattr(pool, '_get_runtime',
+                        lambda: pytest.fail('unguarded custom kind acquired a browser'))
+    with bind_call_config(SearchConfig(skip_domains={'blocked.example'})):
+        with pytest.raises(PlaywrightPolicyRefusal):
+            pool.submit_task('custom_unproven', {})
+
+
+def test_custom_kind_policy_guard_is_called_before_runtime(monkeypatch):
+    pool = PlaywrightPool()
+    seen = []
+
+    def guard(payload):
+        seen.append(dict(payload))
+        return False
+
+    pool.register_task_kind('custom_guarded', lambda browser, payload: None,
+                            policy_guard=guard)
+    monkeypatch.setattr(pool, '_get_runtime',
+                        lambda: pytest.fail('refused custom kind acquired a browser'))
+    with pytest.raises(PlaywrightPolicyRefusal):
+        pool.submit_task('custom_guarded', {'url': 'https://blocked.example/'})
+    assert seen == [{'url': 'https://blocked.example/'}]
+
+
+def test_custom_kind_guard_true_reaches_only_the_owned_runtime(monkeypatch):
+    class FakeRuntime:
+        def submit(self, action, needs_resource=True):
+            return 'fake-call'
+
+    pool = PlaywrightPool()
+    pool.register_task_kind('custom_admitted', lambda browser, payload: None,
+                            policy_guard=lambda payload: True)
+    monkeypatch.setattr(pool, '_get_runtime', lambda: FakeRuntime())
+    assert pool.submit_task('custom_admitted', {}) == 'fake-call'
+
+
+def test_registration_guard_is_part_of_the_idempotency_contract():
+    pool = PlaywrightPool()
+    handler = lambda browser, payload: None  # noqa: E731
+    guard = lambda payload: True  # noqa: E731
+    pool.register_task_kind('custom_guard_contract', handler, policy_guard=guard)
+    pool.register_task_kind('custom_guard_contract', handler, policy_guard=guard)
+    with pytest.raises(ValueError):
+        pool.register_task_kind('custom_guard_contract', handler,
+                                policy_guard=lambda payload: False)
 
 
 def test_worker_loop_dispatches_registered_kind(fake_playwright_module):

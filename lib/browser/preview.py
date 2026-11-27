@@ -394,6 +394,17 @@ _registered = False
 _register_lock = threading.Lock()
 
 
+def _preview_pool_policy_guard(payload):
+    """Pool-side pre-start guard for the production preview custom kind.
+
+    This is the same host policy check used before submission. It permits the
+    already-pinned passive local document under a ban and refuses URL/active
+    payloads. It is intentionally synchronous; the pool calls it before
+    acquiring any browser resource.
+    """
+    return _preview_policy_problem(payload, capture_local=False) is None
+
+
 def _register_once():
     """Register the task kind on the shared pool exactly once.
 
@@ -411,7 +422,19 @@ def _register_once():
         prepare_search_dependency_import()
         from tofu_search import get_playwright_pool
         _pw_pool = get_playwright_pool()
-        _pw_pool.register_async_task_kind(_TASK_KIND, _do_page_preview)
+        register = _pw_pool.register_async_task_kind
+        try:
+            supports_guard = 'policy_guard' in inspect.signature(register).parameters
+        except (TypeError, ValueError):
+            supports_guard = False
+        if supports_guard:
+            register(_TASK_KIND, _do_page_preview,
+                     policy_guard=_preview_pool_policy_guard)
+        else:
+            # Older package: its pool has no pre-start custom-kind guard. The
+            # host still checks before registration, after readiness, and in
+            # the worker; keep the feature compatible rather than failing it.
+            register(_TASK_KIND, _do_page_preview)
         _registered = True
 
 

@@ -364,7 +364,18 @@ ordinary timeout/cancellation semantics. Omit it and readiness stays unchanged.
 
 Hosts register async callbacks with `register_async_task_kind`. Existing
 `register_task_kind` synchronous callbacks keep their sync browser API in a
-demand worker that owns and closes its own browser. `shutdown()` stops admission,
+demand worker that owns and closes its own browser. Custom kinds are
+policy-gated at the pool entrance: a registration may supply a synchronous
+`policy_guard(payload)` that returns true only for a payload already proven
+safe under the current operator policy. The guard runs before any browser
+resource is acquired; false or an exception is a typed
+`PlaywrightPolicyRefusal`. An unguarded custom kind consults the deployment
+`search.skip_domains` policy and refuses when it is non-empty. The host
+`page_preview` kind supplies the preview policy guard so the verified passive
+local document remains usable; URL and active previews remain refused. A host
+using an older pool that does not accept `policy_guard` falls back to the
+legacy registration and keeps its own pre/post policy checks; the pool-level
+guard is an additive hardening, not a requirement for the old API. `shutdown()` stops admission,
 cancels active calls, drains physical helpers, then closes the shared browser,
 driver and loop. Unused pools create no browser or owner thread. Browser launch
 failure remains an unavailable capability with its existing retry cooldown.

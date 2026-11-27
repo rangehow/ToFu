@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Registered browser task kinds are now policy-gated at the pool entrance.
+  `register_task_kind`/`register_async_task_kind` accept an optional synchronous
+  `policy_guard(payload)`; it runs before any browser resource is acquired and
+  false/exception is a typed `PlaywrightPolicyRefusal`. An unguarded custom kind
+  refuses while the deployment `search.skip_domains` policy is non-empty. The
+  host `page_preview` kind supplies its existing preview guard, preserving the
+  verified passive local document while URL/active previews stay refused.
 - The pure rerank helpers now run in the native extension: `_build_doc_text`,
   `build_scoring_texts`, `_domain_key`, `_diversify_by_entity` and
   `_diversify_by_domain` keep their Python bodies in `PYTHON_KERNELS` as the

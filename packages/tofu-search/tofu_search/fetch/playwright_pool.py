@@ -247,6 +247,7 @@ class PlaywrightPool:
         self._missing_binary = False
         self._kind_handlers = {}
         self._async_kind_handlers = {}
+        self._policy_guards = {}
 
     @staticmethod
     def _launch_args():
@@ -336,6 +337,27 @@ class PlaywrightPool:
             config = get_config()
             config = config.copy(skip_domains=set(config.skip_domains or ()))
             _check_render_policy(config)
+        if kind not in self._BUILTIN_KINDS:
+            with self._lock:
+                guard = self._policy_guards.get(kind)
+            if guard is None:
+                from tofu_search.config import get_config
+                _check_render_policy(get_config())
+            else:
+                try:
+                    admitted = guard(body)
+                except Exception:
+                    raise PlaywrightPolicyRefusal(
+                        'Browser rendering is unavailable: the registered task-kind '
+                        'policy guard could not verify this call. This render was '
+                        'not started.'
+                    ) from None
+                if not admitted:
+                    raise PlaywrightPolicyRefusal(
+                        'Browser rendering is unavailable for this registered task '
+                        'kind under the current operator policy. This render was '
+                        'not started.'
+                    )
         runtime = self._get_runtime()
         with self._lock:
             legacy = self._kind_handlers.get(kind)
@@ -672,20 +694,26 @@ class PlaywrightPool:
     #: Kinds the pool itself implements; register_task_kind refuses these.
     _BUILTIN_KINDS = frozenset({'fetch', 'pdf_render', 'auth_fetch', 'auth_search'})
 
-    def register_task_kind(self, kind, handler):
+    def register_task_kind(self, kind, handler, *, policy_guard=None):
         """Register an extra task kind dispatched on the pool worker thread.
 
         ``handler`` is called as ``handler(browser, payload) -> result`` ON the
         dedicated Playwright thread, so it may use the sync Playwright API
-        directly. Registration is process-global and idempotent ONLY for the
-        same handler object: re-registering a kind with a DIFFERENT handler
-        raises ValueError (a silent swap would mask a double-registration
-        bug), and built-in kinds can never be overridden.
+        directly. ``policy_guard(payload)`` is an optional synchronous callback
+        invoked before any browser resource is acquired; it must return true
+        only when that exact payload is safe under the current operator policy.
+        An unguarded custom kind consults the deployment ban before startup and
+        refuses when non-empty. Registration is process-global and idempotent
+        ONLY for the same handler/guard objects; built-in kinds cannot be
+        overridden. A guard exception or false result is a typed refusal.
         """
         if not kind or not isinstance(kind, str):
             raise ValueError(f'kind must be a non-empty str, got {kind!r}')
         if not callable(handler):
             raise ValueError(f'handler for kind={kind!r} must be callable')
+        if policy_guard is not None and (not callable(policy_guard)
+                                         or inspect.iscoroutinefunction(policy_guard)):
+            raise ValueError('policy_guard must be a synchronous callable')
         if kind in self._BUILTIN_KINDS:
             raise ValueError(
                 f'kind={kind!r} is a built-in pool kind and cannot be overridden')
@@ -693,22 +721,38 @@ class PlaywrightPool:
             if kind in self._async_kind_handlers:
                 raise ValueError(f'kind={kind!r} already registered with an async handler')
             existing = self._kind_handlers.get(kind)
-            if existing is not None and existing is not handler:
+            existing_guard = self._policy_guards.get(kind)
+            if existing is not None and (existing is not handler
+                                         or existing_guard is not policy_guard):
                 raise ValueError(
-                    f'kind={kind!r} already registered with a different handler')
+                    f'kind={kind!r} already registered with a different handler or guard')
             self._kind_handlers[kind] = handler
+            self._policy_guards[kind] = policy_guard
 
-    def register_async_task_kind(self, kind, handler):
-        """Register an async browser callback sharing the process-owned browser."""
+    def register_async_task_kind(self, kind, handler, *, policy_guard=None):
+        """Register an async browser callback sharing the process-owned browser.
+
+        ``policy_guard`` has the same pre-start, fail-closed semantics as
+        :meth:`register_task_kind`. ``page_preview`` uses the host preview
+        policy guard; third-party kinds must supply their own guard or remain
+        refused while an operator ban is active.
+        """
         if not isinstance(kind, str) or not kind or not inspect.iscoroutinefunction(handler):
             raise ValueError('async task kind requires a name and async handler')
+        if policy_guard is not None and (not callable(policy_guard)
+                                         or inspect.iscoroutinefunction(policy_guard)):
+            raise ValueError('policy_guard must be a synchronous callable')
         if kind in self._BUILTIN_KINDS:
             raise ValueError('built-in pool kinds cannot be overridden')
         with self._lock:
             existing = self._async_kind_handlers.get(kind)
-            if kind in self._kind_handlers or (existing is not None and existing is not handler):
-                raise ValueError('task kind already registered with a different handler')
+            existing_guard = self._policy_guards.get(kind)
+            if (kind in self._kind_handlers
+                    or (existing is not None and (existing is not handler
+                                                  or existing_guard is not policy_guard))):
+                raise ValueError('task kind already registered with a different handler or guard')
             self._async_kind_handlers[kind] = handler
+            self._policy_guards[kind] = policy_guard
 
     def _ensure_thread(self, *, wait_call=None):
         if not HAS_PLAYWRIGHT:

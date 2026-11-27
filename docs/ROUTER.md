@@ -1976,9 +1976,9 @@ work.
 - Digest, at the owner's digest time and never when empty, most valuable
   first: open decisions (blocking first, then oldest), overdue commitments,
   open faults, verified deliveries, projects that were active but sent no
-  update since the last digest, then daily figures. Delivered to every
-  enabled command chat (大象, 微信, …); enabling or disabling a channel
-  account chooses it.
+  update since the last digest, then daily figures. Attempts outbox enqueue
+  for every enabled command chat (大象, 微信, …); enabling or disabling a
+  channel account chooses it.
 - Silent: routine status changes, duplicate relays, acknowledgements
   (`[SILENT]`, R3).
 - Quiet hours: urgent items only. Report and question relays that arrive in
@@ -1988,6 +1988,24 @@ work.
   only what cannot wait.
 - Every message: conclusion first, numbers, verified and unverified marked,
   and the exact action needed from him. Related decisions go in one card.
+
+**Digest delivery status.** The returned outbox state is a snapshot, not a
+recipient receipt: `draft`, `queued`, `sending` and `unknown` are not delivery;
+`sent` means only *marked sent*. A known `failed` or `discarded` item, or an
+enqueue exception, is labelled `FAILED` in the result. An enqueue exception
+can occur after a record committed, so it does not prove that nothing was
+recorded or sent. The existing in-app fallback is attempted only when there are
+no eligible chats or every enqueue call raises. A returning enqueue call,
+including a failed item, prevents fallback. Lookup and fallback-publication
+exceptions still propagate. The legacy boolean reflects a returning enqueue,
+an in-app publish, or an empty skip; it can be true when the result says
+`FAILED`.
+
+For an explicitly injected client, the current account lookup, enqueue, and
+asynchronous executor are not proven to use the same authority. This diagnostic
+change does not fix that scope mismatch, an account-rebinding race, possible
+unknown-result resends, scheduler success accounting, or a delivery-confirmed
+watermark; `last_run` is not such a watermark.
 
 **Digest message.** `assemble_digest` writes its own copy in the owner's UI
 language: the `uiLang` recorded on the owner's most recently updated

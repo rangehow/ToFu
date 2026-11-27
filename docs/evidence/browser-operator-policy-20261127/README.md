@@ -55,9 +55,9 @@ cannot claim complete coverage while those channels exist. The legacy
 extension queue refuses banned and even otherwise-allowed network commands
 before enqueue and claim; this suite's synthetic mapping covers the enqueue
 path, while the adjacent dispatch suite covers claim. Its mapping raises on the
-first insertion itself, so the positive test proves no mapping write, notify,
-wake or wait was reached; its negative control removes the refusal and fails at
-that insertion before any later side effect. The test also asserts the exact typed
+first insertion itself, so the positive test proves no mapping write occurred
+and no command was returned; its negative control removes the refusal and fails
+at that insertion. The test also asserts the exact typed
 `browser_policy_unenforceable` prefix; the old `result is None` assertion would
 have passed after a timeout under that removal. The pool refuses its built-in
 fetch kinds before acquiring a browser. The host `page_preview` custom-handler
@@ -77,8 +77,7 @@ explicit `[]` are legal empty policies; a schema-1 list without a schema key
 keeps its documented seeded-host migration; schema 2 without a list is an
 empty policy. Non-list or non-string `skip_domains`, an unknown or malformed
 schema field, and a schema field with no list are uninterpretable and produce
-the typed refusal before queue mapping/notify/wake/wait and before preview pool
-submission. The generic package reader still maps malformed lists to empty for
+the typed refusal before queue mapping/claim and before preview pool submission. The generic package reader still maps malformed lists to empty for
 non-security consumers; neither security entry point treats that as permission.
 Tests cover legal absence/empty/schema-1 defaults, schema-1 operator entries,
 unsupported/malformed schemas with and without a list, and the passive-local
@@ -86,20 +85,31 @@ preview exception.
 
 Claim re-checks caller Stop after the policy read under the same queue lock; a
 forced interleaving test sets the Stop event during that read and proves no
-claim, notify, delivery or wait. A Stop after that final check is ordered after
+claim and no returned command. A Stop after that final check is ordered after
 the claim and cannot retract an external action already claimed, matching the
-existing queue contract. The policy read is under the queue lock, but there is
-no shared configuration generation or cross-process lock with the Settings
-writer: atomic file replacement makes a read see a complete old or new document,
-and a write committing after that read is ordered after this claim's policy
-decision. No cross-process global lock or new authorization default was added.
+existing queue contract. The same final boundary also re-evaluates the caller's
+existing `created_at + timeout` deadline with a fresh clock: the initial filter
+samples `now` before the policy read, so a blocked read could otherwise publish
+a claim after the caller had already timed out. A controlled real-sender test
+holds the policy read past that deadline and proves no claim; freezing the
+queue clock reproduces the old claimed command (`exit 1`). No timeout or tuning
+parameter was added, and already-claimed work is untouched. The policy read is
+under the queue lock, but there is no shared configuration generation or
+cross-process lock with the Settings writer: atomic file replacement makes a
+read see a complete old or new document, and a write committing after that read
+is ordered after this claim's policy decision. No cross-process global lock or
+new authorization default was added.
 
 The tests themselves only replace Python socket names; that is not an OS or
 process isolation boundary. The recorded run additionally used an external,
 author-supplied `sitecustomize` guard under `env -i` and a scratch data root
 that allowed only literal loopback and refused the real deployment config
 canaries. That guard is a run condition, not shipped with the test, and this
-document does not claim that the test enforces it.
+document does not claim that the test enforces it. Earlier ordinary pytest runs
+whose command line did not show `env -i` are not retroactively covered by this
+guard: their pre-import isolation and whether they read the real configuration
+are **unknown**. Only the `env -i` scratch runs recorded here are asserted
+isolated; no real data or logs were opened for this evidence.
 
 Revision provenance: the original candidate `0bb00e12` has parent
 `9f88ca21`; its merge `b17413f`, `bd1daa56`, `106e3efe`, `4fc35276`, and
@@ -118,7 +128,7 @@ a redacted typed error). The old false-positive baseline was reproduced from
 `0bb00e12`: with a plugin removing `browser_command_policy_refusal`, the old
 `result is None` assertion passed after the queue timeout (`1 passed`, 4.44 s).
 The reworked test fails at the mapping insertion itself under the same removal,
-before notify, wake or wait. Replacing the strict persisted-policy reader with
+before returning a command. Replacing the strict persisted-policy reader with
 the generic empty-set reader made the malformed-policy case fail at mapping
 insertion (`exit 1`), so that control is not vacuous. Disabling the second Stop
 recheck made the forced policy-read interleaving return the command (`exit 1`).

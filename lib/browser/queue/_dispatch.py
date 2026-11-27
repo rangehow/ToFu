@@ -225,11 +225,17 @@ def get_pending_commands(*, client_id, owner_user_id):
                 cmd['error'] = refusal
                 cmd['event'].set()
                 continue
-            # The policy read above can open a watched settings store. Stop can
-            # arrive during that wait even though the first check ran before it.
-            # Re-check under this same queue lock before publishing the claim;
-            # this check is the claim's linearization point. A Stop after it is
-            # ordered after the claim and cannot retract an external action.
+            # The policy read can wait on a watched settings store longer than
+            # the caller's own delivery window. Re-evaluate that existing
+            # deadline from a fresh clock before publishing a claim; the `now`
+            # sampled for the cheap pre-filter may already be stale.
+            if time.time() - cmd['created_at'] > cmd.get('timeout', 30):
+                continue
+            # Stop can also arrive during the policy read even though the first
+            # check ran before it. Re-check under this same queue lock before
+            # publishing the claim; this check is the claim's linearization
+            # point. A Stop after it is ordered after the claim and cannot
+            # retract an external action.
             if _withdraw_cancelled_command(cmd):
                 continue
             cmd['picked_up'] = True

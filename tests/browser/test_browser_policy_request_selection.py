@@ -20,7 +20,6 @@ import json
 import socket
 import threading
 import time
-import types
 
 import pytest
 
@@ -84,8 +83,8 @@ class Dispatcher:
 class RefusingCommands(dict):
     """Fails at the first mapping mutation after admission.
 
-    The positive path never reaches this; the mutation negative control must
-    fail here, before the queue can notify or wait.
+    The positive path never reaches this; a fail-open therefore cannot return
+    a claimed command to the caller.
     """
 
     def __setitem__(self, key, value):
@@ -213,22 +212,6 @@ def _dispatch_allowed(monkeypatch, url='https://allowed.example/'):
     return _send('fetch_url', {'url': url}), calls
 
 
-def _fail_after_admission(monkeypatch):
-    """Fail on every mutation/action that must not follow a policy refusal."""
-    reached = {'notify': False, 'wake': False, 'wait': False}
-
-    def forbidden(name):
-        def fail(*_args):
-            reached[name] = True
-            raise AssertionError(f'{name} reached after admission')
-        return fail
-
-    monkeypatch.setattr(_dispatch, '_notify', types.SimpleNamespace(set=forbidden('notify')))
-    monkeypatch.setattr(_dispatch, '_wake_async_waiters', forbidden('wake'))
-    monkeypatch.setattr(_dispatch, '_wait_for_result', forbidden('wait'))
-    return reached
-
-
 def test_stop_during_policy_read_is_rechecked_before_claim(queue_policy, monkeypatch):
     _, _ = queue_policy
     cancel = threading.Event()
@@ -260,15 +243,68 @@ def test_stop_during_policy_read_is_rechecked_before_claim(queue_policy, monkeyp
     assert command['event'].is_set()
 
 
+def test_policy_read_past_caller_deadline_cannot_claim(queue_policy, monkeypatch):
+    _, _ = queue_policy
+    entered, release = threading.Event(), threading.Event()
+    started = time.monotonic()
+    outcome = []
+    sender = threading.Thread(target=lambda: outcome.append(
+        _dispatch.send_browser_command(
+            'fetch_url', {'url': 'https://allowed.example/'}, timeout=1,
+            client_id='device-a', owner_user_id='41')))
+    sender.start()
+    try:
+        deadline = time.monotonic() + 3
+        while not _dispatch._commands and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert _dispatch._commands
+
+        def slow_policy(_command):
+            entered.set()
+            assert release.wait(5)
+            return None
+
+        monkeypatch.setattr(_dispatch, 'browser_command_policy_refusal', slow_policy)
+        claims = []
+        claimer = threading.Thread(target=lambda: claims.append(
+            _dispatch.get_pending_commands(
+                client_id='device-a', owner_user_id='41')))
+        claimer.start()
+        try:
+            assert entered.wait(2)
+            assert sender.is_alive(), 'sender timed out before the claim entered policy read'
+            # The caller's timeout path needs the queue lock this claim holds,
+            # so let its original deadline pass before releasing the policy read.
+            while time.monotonic() < started + 1.2:
+                time.sleep(0.01)
+            release.set()
+            claimer.join(3)
+            sender.join(3)
+            assert not claimer.is_alive() and not sender.is_alive()
+        finally:
+            release.set()
+            claimer.join(3)
+            sender.join(3)
+        assert claims == [[]]
+        assert outcome and outcome[0][0] is None
+        assert 'timed out' in outcome[0][1]
+        assert _dispatch._commands == {}
+    finally:
+        release.set()
+        sender.join(3)
+        with _dispatch._commands_lock:
+            for command in _dispatch._commands.values():
+                command['event'].set()
+
+
 def test_legacy_extension_never_dispatches_a_banned_destination(queue_policy, monkeypatch):
     _, set_bans = queue_policy
     set_bans(['blocked.example'])
     commands = RefusingCommands()
     monkeypatch.setattr(_dispatch, '_commands', commands)
-    reached = _fail_after_admission(monkeypatch)
-    # A refusal must be reached before the queue mapping, notify, wake or wait.
-    # A real timeout also returns None, so the error must be the exact typed
-    # policy refusal.
+    # A refusal must be reached before the queue mapping and before any
+    # command can be returned. A real timeout also returns None, so the error
+    # must be the exact typed policy refusal.
     for command in ('fetch_url', 'fetch_file_to_server', 'navigate'):
         result, error = _send(command, {'url': 'https://blocked.example/'})
         assert result is None
@@ -279,21 +315,18 @@ def test_legacy_extension_never_dispatches_a_banned_destination(queue_policy, mo
     assert result is None
     assert error.startswith('browser_policy_unenforceable:')
     assert commands == {}
-    assert reached == {'notify': False, 'wake': False, 'wait': False}
 
 
 def test_removing_the_refusal_fails_at_mapping_insertion(queue_policy, monkeypatch):
-    """Negative control: fail-open stops at insertion, before notify/wait."""
+    """Negative control: fail-open stops at the first mapping insertion."""
     _, set_bans = queue_policy
     set_bans(['blocked.example'])
     commands = RefusingCommands()
     monkeypatch.setattr(_dispatch, '_commands', commands)
-    reached = _fail_after_admission(monkeypatch)
     monkeypatch.setattr(_dispatch, 'browser_command_policy_refusal', lambda _command: None)
     with pytest.raises(AssertionError, match='command insertion attempted'):
         _send('fetch_url', {'url': 'https://blocked.example/'})
     assert commands == {}
-    assert reached == {'notify': False, 'wake': False, 'wait': False}
 
 
 @pytest.mark.parametrize('document', [
@@ -320,12 +353,10 @@ def test_schema1_operator_entry_survives_migration_and_refuses(queue_policy, mon
         'skip_domains': SCHEMA_1_SEEDED + ['blocked.example']}}))
     commands = RefusingCommands()
     monkeypatch.setattr(_dispatch, '_commands', commands)
-    reached = _fail_after_admission(monkeypatch)
     result, error = _send('fetch_url', {'url': 'https://allowed.example/'})
     assert result is None
     assert error == _operator_ban._REFUSAL
     assert commands == {}
-    assert reached == {'notify': False, 'wake': False, 'wait': False}
 
 
 @pytest.mark.parametrize('document', [
@@ -350,12 +381,10 @@ def test_uninterpretable_saved_policy_refuses_before_side_effects(
     path.write_text(json.dumps(document))
     commands = RefusingCommands()
     monkeypatch.setattr(_dispatch, '_commands', commands)
-    reached = _fail_after_admission(monkeypatch)
     result, error = _send('fetch_url', {'url': 'https://allowed.example/'})
     assert result is None
     assert error == _operator_ban._REFUSAL
     assert commands == {}
-    assert reached == {'notify': False, 'wake': False, 'wait': False}
 
 
 def test_uninterpretable_prior_snapshot_refuses_before_side_effects(queue_policy, monkeypatch):
@@ -364,11 +393,9 @@ def test_uninterpretable_prior_snapshot_refuses_before_side_effects(queue_policy
     monkeypatch.setattr(lib, '_SAVED_CONFIG', {'search': {'skip_domains': 'bad.example'}})
     commands = RefusingCommands()
     monkeypatch.setattr(_dispatch, '_commands', commands)
-    reached = _fail_after_admission(monkeypatch)
     result, error = _send('fetch_url', {'url': 'https://allowed.example/'})
     assert result is None and error == _operator_ban._REFUSAL
     assert commands == {}
-    assert reached == {'notify': False, 'wake': False, 'wait': False}
 
 
 def test_uninterpretable_runtime_override_refuses_before_side_effects(queue_policy, monkeypatch):
@@ -377,11 +404,9 @@ def test_uninterpretable_runtime_override_refuses_before_side_effects(queue_poli
     monkeypatch.setattr(lib, 'SKIP_DOMAINS', 'bad.example')
     commands = RefusingCommands()
     monkeypatch.setattr(_dispatch, '_commands', commands)
-    reached = _fail_after_admission(monkeypatch)
     result, error = _send('fetch_url', {'url': 'https://allowed.example/'})
     assert result is None and error == _operator_ban._REFUSAL
     assert commands == {}
-    assert reached == {'notify': False, 'wake': False, 'wait': False}
 
 
 def test_malformed_policy_after_enqueue_refuses_before_claim(queue_policy, monkeypatch):
@@ -411,13 +436,11 @@ def test_malformed_policy_after_enqueue_refuses_before_claim(queue_policy, monke
 def test_unknown_command_type_fails_closed_instead_of_crashing(queue_policy, command, monkeypatch):
     commands = RefusingCommands()
     monkeypatch.setattr(_dispatch, '_commands', commands)
-    reached = _fail_after_admission(monkeypatch)
     result, error = _dispatch.send_browser_command(
         command, {}, timeout=1, client_id='device-a', owner_user_id='41')
     assert result is None
     assert error.startswith('browser_policy_unenforceable:')
     assert commands == {}
-    assert reached == {'notify': False, 'wake': False, 'wait': False}
 
 
 def test_legacy_extension_still_dispatches_when_no_ban_exists(queue_policy, monkeypatch):

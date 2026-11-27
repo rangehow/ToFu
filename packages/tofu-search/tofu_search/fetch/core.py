@@ -25,10 +25,11 @@ from tofu_search.fetch.declared_alternates import (
 from tofu_search.fetch.html_extract import extract_html_publish_date
 from tofu_search.fetch.html_extract import extract_html_text as _extract_html_text
 from tofu_search.fetch.html_rendering import empty_application_main
+from tofu_search.fetch.http import BrowserFetchResult, normalize_browser_result
 from tofu_search.fetch.http import HttpError as _HttpError
 from tofu_search.fetch.http import do_request as _do_request
 from tofu_search.fetch.http import try_authenticated_fetch as _try_authenticated_fetch
-from tofu_search.fetch.http import try_browser_fetch as _try_browser_fetch
+from tofu_search.fetch.http import try_browser_fetch_outcome as _try_browser_fetch
 from tofu_search.fetch.http import try_playwright_fallback as _try_playwright_fallback
 from tofu_search.fetch.pdf_extract import PDFExtractionError
 from tofu_search.fetch.pdf_extract import extract_pdf_text as _extract_pdf_text
@@ -85,7 +86,7 @@ def _mk_deadline_browser(budget_blown):
     def _wrapped(url, max_chars, reason='unknown'):
         if budget_blown():
             logger.info('[Fetch] skip browser fallback (per-URL deadline) — %s', url[:80])
-            return None
+            return BrowserFetchResult(reason='deadline')
         return _try_browser_fetch(url, max_chars, reason=reason)
     return _wrapped
 
@@ -178,15 +179,28 @@ def _fetch_page_content(url, max_chars=None, pdf_max_chars=None, timeout=None,
     cfg = get_config()
     if deadline_secs is None:
         deadline_secs = getattr(cfg, 'fetch_url_deadline_secs', 0) or 0
-    with page_budget(deadline_secs):
-        return _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg)
+    try:
+        with page_budget(deadline_secs):
+            return _fetch_page_with_budget(
+                url, max_chars, pdf_max_chars, timeout, diag, cfg)
+    except Exception as exc:
+        # A policy refusal is a typed answer, not an empty render that may be
+        # retried through another unprotected browser transport.
+        if getattr(exc, 'reason', None) == 'browser_policy_unenforceable':
+            if diag is not None:
+                diag['reason'] = 'browser_policy_unenforceable'
+                diag['detail'] = str(exc)
+            return None
+        raise
 
 
 def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
     """Run one raw page pipeline inside its caller-owned elapsed allowance."""
     if diag is not None:
         for key in ('reason', 'detail', 'truncated', 'http_status', 'retry_after',
-                    'strategy', 'alternate_url'):
+                    'strategy', 'alternate_url', 'browser_status_unknown',
+                    'browser_http_status', 'browser_retry_after', 'browser_body',
+                    'browser_url'):
             diag.pop(key, None)
 
     def _diag(reason, detail):
@@ -253,6 +267,55 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
 
     if _page_budget_exhausted():
         return None
+
+    def _browser_text(result):
+        """Return usable text and mark unknown status; never a failed body."""
+        result = normalize_browser_result(result)
+        if result.kind in ('ok', 'unknown') and result.text:
+            if result.kind == 'unknown':
+                if diag is not None:
+                    diag['browser_status_unknown'] = True
+                    diag['browser_url'] = result.url or url
+                logger.info('[Fetch] Browser content has unknown HTTP status — %s', url[:80])
+            return result.text
+        return None
+
+    def _browser_failure(result):
+        """Typed status/policy failure from the browser, when it owns the result."""
+        result = normalize_browser_result(result)
+        if result.kind == 'http_error' and type(result.http_status) is int:
+            if diag is not None:
+                diag['http_status'] = result.http_status
+                if result.retry_after is not None:
+                    diag['retry_after'] = result.retry_after
+                if result.text:
+                    diag['browser_body'] = result.text
+                if result.url:
+                    diag['browser_url'] = result.url
+            _diag('http_%d' % result.http_status,
+                  'Browser returned HTTP %d.' % result.http_status)
+            return True
+        if result.kind == 'denied' and result.reason in {
+                'skip_domain', 'skip_domain_post_response', 'policy_unavailable'}:
+            reason = ('browser_policy_unenforceable'
+                      if result.reason == 'policy_unavailable' else 'skip_domain')
+            _diag(reason, 'Browser policy refused the target before publishing content.')
+            return True
+        if result.kind == 'unavailable' and result.reason in {
+                'browser_policy_unenforceable', 'policy_unavailable'}:
+            _diag(
+                'browser_policy_unenforceable',
+                'Browser fallback is unavailable because its source-ban policy '
+                'cannot be enforced safely; direct HTTP remains a separate path. '
+                'No unguarded browser request will be attempted.')
+            return True
+        if result.kind == 'denied':
+            _diag(
+                'browser_access_denied',
+                'The browser refused this read under the current owner/device policy.')
+            return True
+        return False
+
     domain = urlparse(url).netloc.lower()
 
     # ── Reader tier (public no-login data endpoints) ──
@@ -305,6 +368,7 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
         logger.debug('[Fetch] auth-source match domain=%s strategy=%s — %s',
                      _auth_src.get('domain'), strategy, url[:80])
         _auth_wall = False
+        _browser_failure_result = None
         _browser_reason = ('auth_source_browser_fallback'
                            if strategy == 'cookies_replay'
                            else 'auth_source_browser_first')
@@ -313,11 +377,16 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
             # Live-session: the host browser rides the user's own logged-in
             # session (native request signing, same IP/fingerprint as the
             # site's trust decisions).
-            text = _try_browser_fetch(url, max_chars, reason=_browser_reason)
+            nonlocal _browser_failure_result
+            result = normalize_browser_result(
+                _try_browser_fetch(url, max_chars, reason=_browser_reason))
+            text = _browser_text(result)
             if text:
                 logger.info('[Fetch] Browser OK for auth-source domain=%s — '
                             '%s (%d chars)', _auth_src.get('domain'),
                             url[:80], len(text))
+            else:
+                _browser_failure_result = result
             return text
 
         def _replay():
@@ -359,6 +428,10 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
             text = _browser() or _replay()
         if text:
             return text
+        if _browser_failure_result is not None:
+            failure = _browser_failure(_browser_failure_result)
+            if failure:
+                return None
         logger.info('[Fetch] auth-source fetch yielded nothing, falling back '
                     'to anonymous pipeline — %s', url[:80])
         # An unrescued wall here means neither identity path could take over.
@@ -398,10 +471,14 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
         # that path unreachable. Other gates (scheme, download size, explicit
         # skip-domain, circuit) remain server-side refusals.
         if _gate.get('reason') == 'ssrf_blocked':
-            browser_text = _try_browser_fetch(
-                url, max_chars, reason='server_ssrf_browser_bypass')
+            browser = normalize_browser_result(_try_browser_fetch(
+                url, max_chars, reason='server_ssrf_browser_bypass'))
+            browser_text = _browser_text(browser)
             if browser_text:
                 return browser_text
+            failure = _browser_failure(browser)
+            if failure:
+                return None
         return _diag(_gate.get('reason', 'refused'),
                      _gate.get('detail', 'URL refused before any request was made.'))
 
@@ -413,7 +490,13 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
             return pw_text
         # Anonymous render got nothing (e.g. a login wall only a logged-in
         # session can pass) — give the host browser a shot before giving up.
-        return _try_browser_fetch(url, max_chars, reason='known_spa')
+        browser = normalize_browser_result(
+            _try_browser_fetch(url, max_chars, reason='known_spa'))
+        browser_text = _browser_text(browser)
+        if browser_text:
+            return browser_text
+        _browser_failure(browser)
+        return None
 
     result = None
     is_pdf = False
@@ -435,19 +518,29 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                      406: 'not acceptable', 410: 'gone', 413: 'too large'}.get(e.status_code, '')
             logger.debug('HTTP %d (%s) — %s', e.status_code, label, url[:120])
             if e.status_code in (401, 403, 406):
-                browser_text = _try_browser_fetch(url, max_chars, reason='HTTP %d' % e.status_code)
+                browser = normalize_browser_result(
+                    _try_browser_fetch(url, max_chars, reason='HTTP %d' % e.status_code))
+                browser_text = _browser_text(browser)
                 if browser_text:
                     return browser_text
+                failure = _browser_failure(browser)
+                if failure:
+                    return None
             return _http_diag(e, 'Server returned HTTP %d (%s).' % (e.status_code, label))
         else:
             _circuit.record_failure(url)
             logger.warning('HTTP %d — %s', e.status_code, url[:120])
             if e.status_code in (429, 500, 502, 503, 504):
-                browser_text = _try_browser_fetch(url, max_chars, reason='HTTP %d' % e.status_code)
+                browser = normalize_browser_result(
+                    _try_browser_fetch(url, max_chars, reason='HTTP %d' % e.status_code))
+                browser_text = _browser_text(browser)
                 if browser_text:
                     logger.info('[Fetch] Browser fallback OK after HTTP %d — %s (%d chars)',
                                 e.status_code, url[:80], len(browser_text))
                     return browser_text
+                failure = _browser_failure(browser)
+                if failure:
+                    return None
         return _http_diag(e, 'Server returned HTTP %d.' % e.status_code)
     except requests.exceptions.SSLError as e:
         is_legacy_renegotiation = 'UNSAFE_LEGACY_RENEGOTIATION' in str(e)
@@ -491,11 +584,16 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
     except (requests.exceptions.Timeout, requests.exceptions.ReadTimeout):
         _circuit.record_failure(url)
         logger.warning('Timeout (%ds) — %s', timeout, url[:80], exc_info=True)
-        browser_text = _try_browser_fetch(url, max_chars, reason='timeout')
+        browser = normalize_browser_result(
+            _try_browser_fetch(url, max_chars, reason='timeout'))
+        browser_text = _browser_text(browser)
         if browser_text:
             logger.info('[Fetch] Browser fallback OK after timeout — %s (%d chars)',
                         url[:80], len(browser_text))
             return browser_text
+        failure = _browser_failure(browser)
+        if failure:
+            return None
         return _diag('timeout', 'Host did not respond within %ds.' % timeout)
     except requests.exceptions.ConnectionError as e:
         err_str = str(e).lower()
@@ -509,29 +607,40 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
         else:
             _circuit.record_failure(url)
             logger.warning('ConnectionError — %s: %s', url[:80], e, exc_info=True)
-        browser_text = _try_browser_fetch(url, max_chars, reason='ConnectionError')
+        browser = normalize_browser_result(
+            _try_browser_fetch(url, max_chars, reason='ConnectionError'))
+        browser_text = _browser_text(browser)
         if browser_text:
             logger.info('[Fetch] Browser fallback OK after ConnectionError — %s (%d chars)',
                         url[:80], len(browser_text))
             return browser_text
+        failure = _browser_failure(browser)
+        if failure:
+            return None
         return _diag('connection_error', 'Could not connect to the host: %s' % str(e)[:200])
     except requests.exceptions.ContentDecodingError as e:
         _circuit.record_failure(url)
         logger.warning('ContentDecodingError (both attempts failed) — %s: %s', url[:80], e)
-        browser_text = _try_browser_fetch(url, max_chars, reason='ContentDecodingError')
+        browser = normalize_browser_result(
+            _try_browser_fetch(url, max_chars, reason='ContentDecodingError'))
+        browser_text = _browser_text(browser)
         if browser_text:
             logger.info('[Fetch] Browser fallback OK after ContentDecodingError — %s (%d chars)',
                         url[:80], len(browser_text))
             return browser_text
+        _browser_failure(browser)
         return None
     except Exception as e:
         _circuit.record_failure(url)
         logger.warning('%s — %s: %s', type(e).__name__, url[:80], e, exc_info=True)
-        browser_text = _try_browser_fetch(url, max_chars, reason=type(e).__name__)
+        browser = normalize_browser_result(
+            _try_browser_fetch(url, max_chars, reason=type(e).__name__))
+        browser_text = _browser_text(browser)
         if browser_text:
             logger.info('[Fetch] Browser fallback OK after %s — %s (%d chars)',
                         type(e).__name__, url[:80], len(browser_text))
             return browser_text
+        _browser_failure(browser)
         return None
 
     # A custom request seam must not publish a banned final destination either.
@@ -604,7 +713,13 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                 pw_text = _try_playwright_fallback(url, max_chars, timeout)
                 if pw_text:
                     return pw_text
-                return _try_browser_fetch(url, max_chars, reason='login_wall')
+                browser = normalize_browser_result(
+                    _try_browser_fetch(url, max_chars, reason='login_wall'))
+                browser_text = _browser_text(browser)
+                if browser_text:
+                    return browser_text
+                _browser_failure(browser)
+                return None
             html_for_spa_check = html
             _html_head_cache.put(url, html[:20480])
             result = _extract_html_text(html, extraction_limit, url=url, scope=html_scope)
@@ -630,9 +745,14 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
         pw_result = _try_playwright_fallback(url, max_chars, timeout)
         if pw_result:
             return pw_result
-        browser_text = _try_browser_fetch(url, max_chars, reason='login_wall')
+        browser = normalize_browser_result(
+            _try_browser_fetch(url, max_chars, reason='login_wall'))
+        browser_text = _browser_text(browser)
         if browser_text:
             return browser_text
+        failure = _browser_failure(browser)
+        if failure:
+            return None
         logger.debug('Playwright also failed for bot page — %s', url[:80])
         return _diag('bot_wall',
                      'Blocked by bot protection / a login wall; JS rendering and the '
@@ -653,11 +773,16 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
             return pw_result
         # 200 + SPA shell: the anonymous chain got a shell, not content — the
         # user's browser (with its live sessions) is the last identity path.
-        browser_text = _try_browser_fetch(url, max_chars, reason='spa_shell')
+        browser = normalize_browser_result(
+            _try_browser_fetch(url, max_chars, reason='spa_shell'))
+        browser_text = _browser_text(browser)
         if browser_text:
             logger.info('[Fetch] Browser fallback OK after SPA shell — %s (%d chars)',
                         url[:80], len(browser_text))
             return browser_text
+        failure = _browser_failure(browser)
+        if failure:
+            return None
         if result and len(result) > 50 and not empty_application_main(html_scope.get('rendering')):
             if max_chars: _fetch_cache.put(url, result)
             if max_chars and len(result) > max_chars:

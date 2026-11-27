@@ -86,6 +86,30 @@ class BrowserProvider:
         """Fetch ``url`` through the host browser; return extracted text or None."""
         return None
 
+    def fetch_url_outcome(self, url: str, *, max_chars: int | None = None,
+                          timeout: int = 15):
+        """Optional structured fetch outcome; default delegates to text.
+
+        A host that can report the final main-document status returns an
+        outcome object with ``kind`` (``ok``, ``http_error``, ``unknown``,
+        ``unavailable``, ``denied``, ``file_handoff`` or ``empty``),
+        ``http_status``, ``retry_after``, ``content``, ``url`` and ``reason``.
+        Returning ``None`` keeps the historical :meth:`fetch_url` seam.
+        Content in an ``http_error`` or ``unknown`` outcome is evidence, not
+        proof of a successful HTTP response.
+        """
+        return None
+
+    def fetch_html_outcome(self, url: str, *, timeout: int = 20):
+        """Optional structured raw-HTML outcome; default delegates to text.
+
+        The returned object has the same fields as :meth:`fetch_url_outcome`
+        with ``content`` holding the unmodified HTML. A missing document
+        status is ``kind='unknown'``; consumers must preserve the HTML only as
+        explicitly unverified search evidence, never parse it as a 2xx result.
+        """
+        return None
+
     def fetch_html(self, url: str, *, timeout: int = 20) -> Optional[str]:
         """Fetch the RAW HTML of ``url`` through the host browser.
 

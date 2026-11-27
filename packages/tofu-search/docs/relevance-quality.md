@@ -856,7 +856,10 @@ relevance. The original query, operators and quotes still go to the engines.
 
 A quoted subject remains a literal lexical constraint: absent or reordered
 quoted text cannot be upgraded to a lexical match by generic term coverage.
-Simple OR alternatives are evaluated separately. When a phrase's translation or
+Simple OR alternatives are evaluated separately. Symbolic programming-language
+identifiers such as `C++` and `C#` must occur in the source being judged: a
+shared generic word, a destination URL or an appended Page Links inventory
+cannot substitute for the requested symbol. When a phrase's translation or
 paraphrase lacks the literal, the result is an explicitly unverified candidate,
 not a verified match or evidence for a claim; a completely unrelated page can be
 indistinguishable and gets the same cautious label. Quote-aware site parsing
@@ -868,6 +871,21 @@ its DDG/Brave retry and browser fallback; an explicit engine selection stays
 an authority boundary and returns no rows with the explanation instead. Each
 delivered row carries `relevance_evidence.provider`, `.query` and the lexical
 matched/query terms, so a verdict is diagnosable without the original call.
+
+The zero-fetch decision has a known recall limit: when a relevant page names
+its identifier only in its not-yet-received body, its listing is
+indistinguishable at this gate from an unrelated listing with the same SERP
+fields. Neither the rejection nor the missing body proves that the requested
+subject is absent. When the engine already supplies the body, the existing gate
+can use its identifier, and the per-row classifier still judges the body before
+it becomes evidence; a snippet naming the identifier also works without a page
+fetch. These are lexical observations, not factual verification. The three
+strict expected failures in `tests/test_quoted_natural_serp_uncertainty.py`
+record the unresolved body-only case; `tests/test_existing_body_evidence_safety.py`
+checks received-body and snippet paths, no extra HTTP request, negative controls
+and operator bans. `fetch_page_content` is not a cache-only lookup: on a miss it
+can proceed to reader, authentication, browser and HTTP paths. Reading a shared
+cache directly is not a substitute for proving owner scope and admission.
 
 Bing's `mkt`/`setlang` and `Accept-Language` now follow
 `SearchConfig.search_language`, set from the conversation's `uiLang` by the

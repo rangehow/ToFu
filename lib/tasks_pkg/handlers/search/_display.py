@@ -54,14 +54,17 @@ def _format_fetch_display(item, _short_url) -> dict:
             'fetched': bool(page_content),
             'fetchedChars': filtered_chars,
         }
+    unknown = bool(item.get('browser_status_unknown'))
     return {
         'title': f'{"PDF" if is_pdf else "Page"}: {_short_url(target_url)}',
         'snippet': (
             f'{filtered_chars:,} chars'
             + (f' (filtered from {raw_chars:,})' if filtered_chars < raw_chars else '')
+            + (' — browser HTTP status unknown' if unknown else '')
         ) if page_content else 'Failed',
         'url': target_url,
-        'source': 'PDF' if is_pdf else 'Direct Fetch',
+        'source': ('PDF' if is_pdf else
+                   'Browser (HTTP status unknown)' if unknown else 'Direct Fetch'),
         'fetched': bool(page_content),
         'fetchedChars': filtered_chars,
     }

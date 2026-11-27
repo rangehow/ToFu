@@ -1,0 +1,212 @@
+AUDIT_REV=candidate Node=v22.6.0 jsdom=25.0.1 esbuild=0.28.1
+FAIL first office snapshot hangs; reconnect retires it, late old response cannot roll back
+TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:130:11
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:234:23
+    at Object.<anonymous> (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:243:3)
+    at Module._compile (node:internal/modules/cjs/loader:1546:14)
+    at Module._extensions..js (node:internal/modules/cjs/loader:1691:10)
+    at Module.load (node:internal/modules/cjs/loader:1317:32)
+COUNTEREXAMPLE_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:238:71
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+CLEANUP_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:239:34
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+FAIL ordered delta applies once; duplicate and old seq cannot erase it
+TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:143:11
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:234:23
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+COUNTEREXAMPLE_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:238:71
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+CLEANUP_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:239:34
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+FAIL duplicate reconnects are bounded while recovery is pending
+TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:154:11
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:234:23
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+COUNTEREXAMPLE_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:238:71
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+CLEANUP_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:239:34
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+FAIL journal reconnect replaces hung read; stale generation cannot overwrite recovered report
+TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:164:11
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:234:23
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+COUNTEREXAMPLE_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:238:71
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+CLEANUP_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:239:34
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+FAIL close and reopen starts a new journal and fences the old one
+TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:178:11
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:234:23
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+COUNTEREXAMPLE_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:238:71
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+CLEANUP_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:239:34
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+FAIL journal cancel and disposal abort pending work, ignore late replies and unsubscribe
+TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:189:11
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:234:23
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+COUNTEREXAMPLE_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:238:71
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+CLEANUP_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:239:34
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+FAIL journal 503 warning survives identical repaint and retains retry DOM/focus
+TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:203:11
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:234:23
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+COUNTEREXAMPLE_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:238:71
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+CLEANUP_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:239:34
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+FAIL empty journal is not represented as an HTTP failure
+TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:213:11
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:234:23
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+COUNTEREXAMPLE_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:238:71
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+CLEANUP_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:239:34
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+FAIL discovery outage must not be represented as an ordinary empty office
+TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:220:11
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:234:23
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+COUNTEREXAMPLE_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:238:71
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+CLEANUP_ERROR TypeError: Invalid URL
+    at new URL (node:internal/url:816:29)
+    at eval (eval at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:3), <anonymous>:11289:16)
+    at runtime (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:97:54)
+    at Object.get (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:233:85)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-studio/studio-audit.cjs:239:34
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5)
+RESULT candidate: 0 passed; 18 failed

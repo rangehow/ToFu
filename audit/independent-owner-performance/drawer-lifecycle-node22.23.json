@@ -1,0 +1,377 @@
+{
+  "node": "v22.23.5",
+  "jsdom": "25.0.1",
+  "esbuild": "0.28.1",
+  "commits": {
+    "old": "b60c9dbdebfa7ad174dd14752caec10a8103411d",
+    "candidate": "a6ff46ec93155332991e34e5b3e4d06c5345900e"
+  },
+  "results": [
+    {
+      "case": "binding-500-vs-hung-work",
+      "version": "old",
+      "errorBeforeOld": false,
+      "pendingAtError": true,
+      "firstAbort": false,
+      "staleVisibleAfterRecovery": false,
+      "checks": {
+        "error_before_old_work_settles": false,
+        "old_work_does_not_repaint": true
+      },
+      "calls": [
+        {
+          "path": "/api/v4/project/board",
+          "phase": "initial",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "initial",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination",
+          "phase": "initial",
+          "status": 500,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/board",
+          "phase": "recovery",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "recovery",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination",
+          "phase": "recovery",
+          "status": 200,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "case": "draft-denial-reauthorization-owner-switch",
+      "version": "old",
+      "denied": {
+        "fieldStillMounted": true,
+        "protected": false,
+        "value": "fixture draft A",
+        "retryFocused": false
+      },
+      "recovered": {
+        "sameField": true,
+        "value": "fixture draft A",
+        "protected": false
+      },
+      "replaced": {
+        "sameField": true,
+        "value": "fixture draft A",
+        "protected": true,
+        "warning": true
+      },
+      "reopened": {
+        "oldDetached": true,
+        "freshField": true,
+        "value": ""
+      },
+      "writes": 0,
+      "checks": {
+        "denial_hides_old_draft": false,
+        "same_owner_restores_exact_draft": true,
+        "changed_owner_disables_old_draft": true,
+        "no_grant_after_changed_owner": true,
+        "reopened_owner_starts_without_old_draft": true
+      },
+      "calls": [
+        {
+          "path": "/api/v4/project/board",
+          "phase": "initial",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "initial",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination",
+          "phase": "initial",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "initial",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/board",
+          "phase": "denied",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination",
+          "phase": "denied",
+          "status": 403,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/board",
+          "phase": "same-owner",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "same-owner",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination",
+          "phase": "same-owner",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/board",
+          "phase": "replaced",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "replaced",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination",
+          "phase": "replaced",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/board",
+          "phase": "replaced",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "replaced",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination",
+          "phase": "replaced",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "replaced",
+          "status": 200,
+          "aborted": false
+        }
+      ],
+      "note": "Synthetic principal and UI, inert evaluated structurally; programmatic submit tests JS revision guard, not native browser inert."
+    },
+    {
+      "case": "binding-500-vs-hung-work",
+      "version": "candidate",
+      "errorBeforeOld": true,
+      "pendingAtError": true,
+      "firstAbort": true,
+      "staleVisibleAfterRecovery": false,
+      "checks": {
+        "error_before_old_work_settles": true,
+        "old_work_does_not_repaint": true
+      },
+      "calls": [
+        {
+          "path": "/api/v4/project/board",
+          "phase": "initial",
+          "status": 200,
+          "aborted": true
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "initial",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination",
+          "phase": "initial",
+          "status": 500,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/board",
+          "phase": "recovery",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "recovery",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination",
+          "phase": "recovery",
+          "status": 200,
+          "aborted": false
+        }
+      ]
+    },
+    {
+      "case": "draft-denial-reauthorization-owner-switch",
+      "version": "candidate",
+      "denied": {
+        "fieldStillMounted": true,
+        "protected": true,
+        "value": "fixture draft A",
+        "retryFocused": true
+      },
+      "recovered": {
+        "sameField": true,
+        "value": "fixture draft A",
+        "protected": false
+      },
+      "replaced": {
+        "sameField": true,
+        "value": "fixture draft A",
+        "protected": true,
+        "warning": true
+      },
+      "reopened": {
+        "oldDetached": true,
+        "freshField": true,
+        "value": ""
+      },
+      "writes": 0,
+      "checks": {
+        "denial_hides_old_draft": true,
+        "same_owner_restores_exact_draft": true,
+        "changed_owner_disables_old_draft": true,
+        "no_grant_after_changed_owner": true,
+        "reopened_owner_starts_without_old_draft": true
+      },
+      "calls": [
+        {
+          "path": "/api/v4/project/board",
+          "phase": "initial",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "initial",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination",
+          "phase": "initial",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "initial",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/board",
+          "phase": "denied",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination",
+          "phase": "denied",
+          "status": 403,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/board",
+          "phase": "same-owner",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "same-owner",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination",
+          "phase": "same-owner",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/board",
+          "phase": "replaced",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "replaced",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination",
+          "phase": "replaced",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/board",
+          "phase": "replaced",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "replaced",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination",
+          "phase": "replaced",
+          "status": 200,
+          "aborted": false
+        },
+        {
+          "path": "/api/v4/project/coordination/assignments",
+          "phase": "replaced",
+          "status": 200,
+          "aborted": false
+        }
+      ],
+      "note": "Synthetic principal and UI, inert evaluated structurally; programmatic submit tests JS revision guard, not native browser inert."
+    }
+  ]
+}

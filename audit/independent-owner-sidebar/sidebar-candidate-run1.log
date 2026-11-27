@@ -1,0 +1,15 @@
+revision=a6ff46ec93155332991e34e5b3e4d06c5345900e kind=candidate
+node=v22.6.0 jsdom=25.0.1 esbuild=0.28.1
+owners=git-tree presence.js, project-coordination-surface.ts, project-coordination-read-join.ts, project endpoint facade, HTTP transport
+boundary=synthetic fetch+DOM; Router and conversation-group neighbors stubbed; no real network
+/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:75
+    cancel() { if (!slot.settled) { slot.settled = true; reject(new Error('synthetic harness cleanup')); } },
+                                                                ^
+
+Error: synthetic harness cleanup
+    at Object.cancel (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:75:65)
+    at Object.close (/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:153:38)
+    at /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:189:23
+    at async /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-c919f5b7-10af-5c5e-a089-368b8ce8d-fde84fd9dd/audit/independent-owner-sidebar/sidebar-audit.cjs:323:11
+
+Node.js v22.6.0

@@ -277,6 +277,10 @@ def tool_round_label(fn_name, fn_args, *, user_id=None):
         The display string. Falls back to the tool name on any handler error.
     """
     handler = _TOOL_DISPLAY_DISPATCH.get(fn_name, _tool_display_generic)
+    # This convenience entry has no task/tenant authority. Browser labels
+    # therefore use the ownerless, conservative URL projection.
+    if handler is _tool_display_browser:
+        user_id = None
     try:
         display_query, extra = _invoke_display(handler, fn_name, fn_args, '', '', user_id=user_id)
     except Exception as e:
@@ -326,8 +330,15 @@ def _build_tool_round_entry(fn_name, fn_args, tc_id, tc_args_str, tool_round_num
                 and not (handler is _tool_display_browser and fn_name in PAGE_PREVIEW_TOOL_NAMES)):
             from lib.tasks_pkg.manager import task_user_id
             owner_user_id = task_user_id(task)
-        display_query, extra = _invoke_display(
-            handler, fn_name, display_args, tc_id, tc_args_str, user_id=owner_user_id)
+        if (task is not None and handler is _tool_display_browser
+                and fn_name not in PAGE_PREVIEW_TOOL_NAMES):
+            from lib.browser.presentation import task_browser_presentation_scope
+            with task_browser_presentation_scope(task):
+                display_query, extra = _invoke_display(
+                    handler, fn_name, display_args, tc_id, tc_args_str, user_id=owner_user_id)
+        else:
+            display_query, extra = _invoke_display(
+                handler, fn_name, display_args, tc_id, tc_args_str, user_id=owner_user_id)
     except Exception as e:
         logger.warning('[ToolDisplay] handler for %s raised: %s', fn_name, e)
         display_query = fn_name

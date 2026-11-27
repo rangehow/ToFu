@@ -8,7 +8,8 @@ disagree about one URL.
 
 Entry points: :func:`blocked_url_message`, :func:`blocked_text_message`,
 :func:`url_argument_blocklist_hook` (registered by ``tool_hooks``).
-Dependencies: ``lib`` (the saved setting), ``lib.search.url_blocklist``.
+Dependencies: ``lib`` (the saved setting), ``lib.search.url_blocklist``;
+refusal display lazily uses the browser URL/credential projection.
 """
 
 from __future__ import annotations
@@ -33,6 +34,10 @@ def blocked_url_message(url: str, *, owner_user_id=None) -> str | None:
     entry = blocked_url(url, _entries())
     if entry is None:
         return None
+    return _format_blocked_url(url, entry, owner_user_id=owner_user_id)
+
+
+def _format_blocked_url(url, entry, *, owner_user_id=None):
     from lib.browser.presentation import BrowserPresentation
     presentation = BrowserPresentation(owner_user_id)
     shown_entry = presentation.text(entry)
@@ -52,13 +57,20 @@ def blocked_url_message(url: str, *, owner_user_id=None) -> str | None:
     )
 
 
+def _first_blocked_url(text):
+    for match in _URL_TOKEN.finditer(text or ''):
+        original_url = match.group(0)
+        entry = blocked_url(original_url, _entries())
+        if entry is not None:
+            return original_url, entry
+    return None
+
+
 def blocked_text_message(text: str, *, owner_user_id=None) -> str | None:
     """Refusal for the first blocked absolute URL appearing in free text."""
-    for match in _URL_TOKEN.finditer(text or ''):
-        refusal = blocked_url_message(match.group(0), owner_user_id=owner_user_id)
-        if refusal:
-            return refusal
-    return None
+    blocked = _first_blocked_url(text)
+    return (_format_blocked_url(*blocked, owner_user_id=owner_user_id)
+            if blocked is not None else None)
 
 
 def url_argument_blocklist_hook(tool_name: str, args: dict, task: dict):
@@ -76,14 +88,19 @@ def url_argument_blocklist_hook(tool_name: str, args: dict, task: dict):
     if tool_name not in _GUARDED_TOOLS:
         return None
     text = ' '.join(str(args.get(key) or '') for key in _GUARDED_TOOLS[tool_name])
-    try:
-        from lib.tasks_pkg.manager import task_user_id
-        owner_user_id = task_user_id(task)
-    except (TypeError, ValueError):
-        owner_user_id = None
-    refusal = blocked_text_message(text, owner_user_id=owner_user_id)
-    if refusal is None:
+    blocked = _first_blocked_url(text)  # match exactly once on the original
+    if blocked is None:
         return None
+    try:
+        from lib.browser.presentation import task_browser_presentation_scope
+        from lib.tasks_pkg.manager import task_user_id
+        with task_browser_presentation_scope(task):
+            refusal = _format_blocked_url(*blocked, owner_user_id=task_user_id(task))
+    except Exception:
+        # The ban remains in force even if its display identity cannot be
+        # proven. Do not echo any part of the untrusted input in that case.
+        refusal = ('Error: URL blocked by the search.skip_domains setting; '
+                   'source details withheld because display protection is unavailable.')
     from lib.tasks_pkg.tool_hooks import HookResult
     return HookResult(action='block', message=refusal,
                       additional_context=(

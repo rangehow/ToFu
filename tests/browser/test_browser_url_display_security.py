@@ -71,6 +71,7 @@ def browser_world(tmp_path, monkeypatch):
     from lib.search import url_access
     blocked_url_message = url_access.blocked_url_message
     monkeypatch.setattr(url_access, 'blocked_url_message', lambda url, **kwargs: None)
+    monkeypatch.setattr(url_access, '_entries', lambda: [])
 
     events = []
     def record(_task, event):
@@ -134,11 +135,12 @@ def _run(world, name='browser_list_tabs', args=None, envelope='legacy', owner=OW
             '_dispatch_heartbeat': 0.0, '_t_last_event': 0.0, '_attended': False,
             'config': {'tools': {'resultEnvelope': envelope}}}
     task.update(task_extra or {})
+    serialized_args = json.dumps(args, ensure_ascii=False)
     _, row, world['start_event'] = _build_tool_round_entry(
-        name, args, call_id, '{}', 1, False, task=task)
+        name, args, call_id, serialized_args, 1, False, task=task)
     assert tool_registry.lookup(name, row) is not None, 'real browser handler must be registered'
     call = {'id': call_id, 'type': 'function', 'function': {
-        'name': name, 'arguments': json.dumps(args)}}
+        'name': name, 'arguments': serialized_args}}
     parsed = (call, name, call_id, args, row['roundNum'], row, None)
     sink = _Sink()
     messages = []

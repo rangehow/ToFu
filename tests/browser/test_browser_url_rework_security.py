@@ -263,7 +263,8 @@ def test_cached_title_owner_device_ambiguity_revocation_and_raw_policy(browser_w
 
 @pytest.mark.parametrize('bad_url', [
     '', None, 'https://a.test/%ZZ', 'https://[broken', 'javascript:alert(1)',
-    'https://a.test/\npath', 'https:///missing-host',
+    'https://a.test/\npath', 'https:///missing-host', 'https://user%40host/',
+    'https://host with space/', 'https://host\\@a.test/',
 ])
 def test_cached_title_with_missing_or_unparseable_original_url_is_withheld(
         browser_world, monkeypatch, bad_url):
@@ -437,6 +438,19 @@ def test_real_known_redactor_factory_preserves_task_tenant_and_integer_owner(
         for text in _surfaces(row, events, messages, canonical).values():
             assert secret not in text
         assert (int(OWNER), tenant, repository) in seen
+        # Also prove a pre-hook can bind the task tenant without relying on an
+        # ambient worker context, while still rejecting the original URL.
+        from lib.search import url_access
+        with monkeypatch.context() as local:
+            local.setattr(url_access, '_entries', lambda: ['denied.example'])
+            local.setattr(url_access, 'blocked_url_message', world['blocked_url_message'])
+            raw = f'https://denied.example/path?q={secret}'
+            row, events, messages, canonical = _run(
+                world, 'browser_navigate', {'url': raw, 'tab_id': 7},
+                envelope=envelope, task_extra=task_scope)
+        for text in _surfaces(row, events, messages, canonical).values():
+            assert secret not in text
+        assert 'skip_domains' in canonical.text()
 
 
 def test_unbound_label_does_not_echo_unverified_query():
@@ -444,3 +458,279 @@ def test_unbound_label_does_not_echo_unverified_query():
     label = browser_tool_display('browser_navigate', {
         'url': f'https://a.test/path?q={KNOWN}'})
     assert KNOWN not in label and 'https://a.test/path' in label
+
+
+def test_credential_scope_restores_after_reuse_exception_cancel_and_parallel_owners(
+        browser_world, monkeypatch, tmp_path):
+    """Exercise real scope/factory on reusable threads, with synthetic sources."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from lib.identity import PrincipalContext
+    from lib.llm.llm_errors import AbortedError
+    from lib.model_routing import OwnerBoundary, request_authority
+    from lib.tasks_pkg.handlers import browser as browser_handler
+    from lib.tool_results import credential_redaction as redaction
+
+    world, _ = browser_world
+    monkeypatch.setattr(redaction, 'known_credential_redactor', world['original_redactor_factory'])
+    monkeypatch.setattr(redaction, '_source_identity', lambda owner: ('synthetic', owner))
+    monkeypatch.setattr(redaction, '_server_config_path', lambda: str(tmp_path / 'empty'))
+    monkeypatch.setattr(redaction, '_server_config_values', lambda path: [])
+    monkeypatch.setattr(redaction, '_vault_values', lambda: [])
+    keys = {(owner, tenant): f'KEY_{owner}_{tenant}_SYNTHETIC'
+            for owner in (4198, 4199) for tenant in ('tenant-a', 'tenant-b')}
+    repos = {key: object() for key in keys}
+    def source(boundary, *, repository=None):
+        key = (boundary.owner_user_id, boundary.tenant_id)
+        assert repository is repos[key]
+        return [('scope', keys[key])]
+    monkeypatch.setattr(redaction, '_model_routing_values', source)
+
+    def make_task(owner, tenant):
+        task = {'_userId': owner, '_tenant_id': tenant,
+                '_principalContext': PrincipalContext.user(
+                    subject_id=f'user:{owner}', owner_user_id=owner,
+                    tenant_id=tenant).to_payload()}
+        request_authority.bind_request_routing_authority(
+            task, repos[(owner, tenant)], OwnerBoundary.create(owner, tenant))
+        return task
+
+    barrier = threading.Barrier(4)
+    def fake_execute(_name, args, **kwargs):
+        active = redaction._scope.get()
+        expected = tuple(args['synthetic_boundary'])
+        assert (active.boundary.owner_user_id, active.boundary.tenant_id) == expected
+        assert active.repository is repos[expected]
+        if args.get('parallel'):
+            barrier.wait(timeout=5)
+        if args.get('failure') == 'cancel':
+            raise AbortedError('synthetic cancel')
+        if args.get('failure') == 'error':
+            raise RuntimeError('synthetic error')
+        return f'Tab 7: https://a.test/?q={keys[expected]}'
+    monkeypatch.setattr('lib.browser.dispatch.execute_browser_tool', fake_execute)
+    monkeypatch.setattr(browser_handler, '_finalize_tool_round', lambda *args, **kw: None)
+
+    def invoke(owner, tenant, *, failure='', parallel=False):
+        expected = (owner, tenant)
+        task = make_task(*expected)
+        return browser_handler._handle_browser_tool(
+            task, None, 'browser_list_tabs', 'call',
+            {'synthetic_boundary': expected, 'failure': failure, 'parallel': parallel},
+            1, {}, {}, None, False)[1]
+
+    def nested_then_reuse():
+        outer = make_task(4199, 'tenant-b')
+        with redaction.credential_redaction_scope(task=outer, owner_user_id=4199):
+            saved = redaction._scope.get()
+            for failure, error in [('error', RuntimeError), ('cancel', AbortedError)]:
+                with pytest.raises(error):
+                    invoke(4198, 'tenant-a', failure=failure)
+                assert redaction._scope.get() is saved
+            value = invoke(4198, 'tenant-b')
+            assert keys[(4198, 'tenant-b')] not in str(value)
+            assert redaction._scope.get() is saved
+        assert redaction._scope.get() is None
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(nested_then_reuse).result()
+        assert pool.submit(lambda: redaction._scope.get() is None).result()
+        result = pool.submit(invoke, 4199, 'tenant-a').result()
+        assert keys[(4199, 'tenant-a')] not in str(result)
+        assert pool.submit(lambda: redaction._scope.get() is None).result()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(invoke, owner, tenant, parallel=True) for owner, tenant in keys]
+        for key, future in zip(keys, futures):
+            assert keys[key] not in str(future.result())
+
+
+def test_invalid_principal_tenant_fails_before_dispatch_without_reflecting_args(
+        browser_world, monkeypatch):
+    from lib.identity import PrincipalContext
+    from lib.tasks_pkg.handlers import browser as browser_handler
+    world, _ = browser_world
+    sent, events = [], []
+    monkeypatch.setattr('lib.browser.dispatch.execute_browser_tool',
+                        lambda *a, **kw: sent.append((a, kw)))
+    monkeypatch.setattr(browser_handler, '_finalize_tool_round',
+                        lambda *a, **kw: events.append((a, kw)))
+    task = {'_userId': int(OWNER), '_tenant_id': 'tenant-b',
+            '_principalContext': PrincipalContext.user(
+                subject_id='synthetic', owner_user_id=int(OWNER),
+                tenant_id='tenant-a').to_payload()}
+    result = browser_handler._handle_browser_tool(
+        task, None, 'browser_navigate', 'call', {'url': URL}, 1, {}, {}, None, False)
+    assert not sent
+    assert 'browser_presentation_unavailable' in str(result[1])
+    assert CODE not in json.dumps(events, default=str)
+    assert STATE not in json.dumps(events, default=str)
+
+
+def test_mismatched_request_repository_and_unavailable_redactor_fail_closed(
+        browser_world, monkeypatch):
+    from lib.identity import PrincipalContext
+    from lib.model_routing import OwnerBoundary, request_authority
+    from lib.tasks_pkg.handlers import browser as browser_handler
+    world, _ = browser_world
+    sent, events = [], []
+    monkeypatch.setattr('lib.browser.dispatch.execute_browser_tool',
+                        lambda *a, **kw: sent.append((a, kw)))
+    monkeypatch.setattr(browser_handler, '_finalize_tool_round',
+                        lambda *a, **kw: events.append((a, kw)))
+    def make_task():
+        return {'_userId': int(OWNER), '_tenant_id': 'tenant-a',
+                '_principalContext': PrincipalContext.user(
+                    subject_id='synthetic', owner_user_id=int(OWNER),
+                    tenant_id='tenant-a').to_payload()}
+    wrong = make_task()
+    request_authority.bind_request_routing_authority(
+        wrong, object(), OwnerBoundary.create(int(OWNER), 'tenant-b'))
+    result = browser_handler._handle_browser_tool(
+        wrong, None, 'browser_navigate', 'call', {'url': URL}, 1, {}, {}, None, False)
+    assert 'browser_presentation_unavailable' in str(result[1]) and not sent
+    def unavailable(**kwargs):
+        raise RuntimeError('EXCEPTION_SYNTHETIC_CREDENTIAL')
+    monkeypatch.setattr('lib.tool_results.credential_redaction.known_credential_redactor', unavailable)
+    result = browser_handler._handle_browser_tool(
+        make_task(), None, 'browser_navigate', 'call', {'url': URL}, 1, {}, {}, None, False)
+    assert 'browser_presentation_unavailable' in str(result[1]) and not sent
+    assert all(value not in json.dumps(events, default=str) for value in
+               ('EXCEPTION_SYNTHETIC_CREDENTIAL', CODE, STATE))
+
+
+@pytest.mark.parametrize(('raw', 'secret'), [
+    ('https://denied.example/private?%2563ode=ENCODED_BAN_SYNTHETIC', 'ENCODED_BAN_SYNTHETIC'),
+    ('https://denied.example/private?co%ZZde=MALFORMED_BAN_SYNTHETIC', 'MALFORMED_BAN_SYNTHETIC'),
+    ('https://user:pass@denied.example/private#FRAGMENT_BAN_SYNTHETIC', 'FRAGMENT_BAN_SYNTHETIC'),
+])
+def test_operator_refusal_handles_encoded_and_malformed_urls_without_echo(
+        browser_world, monkeypatch, raw, secret):
+    from lib.search import url_access
+    world, _ = browser_world
+    monkeypatch.setattr(url_access, '_entries', lambda: ['denied.example/private'])
+    refusal = world['blocked_url_message'](raw, owner_user_id=int(OWNER))
+    assert refusal and 'skip_domains' in refusal and secret not in refusal
+    assert 'user:pass@' not in refusal
+
+
+def test_operator_refusal_keeps_ordinary_host_path_and_omits_query(browser_world, monkeypatch):
+    from lib.search import url_access
+    world, _ = browser_world
+    monkeypatch.setattr(url_access, '_entries', lambda: ['denied.example/private'])
+    refusal = world['blocked_url_message'](
+        'https://denied.example/private?q=ordinary&page=2', owner_user_id=int(OWNER))
+    assert 'denied.example/private' in refusal and 'skip_domains' in refusal
+    assert 'q=ordinary' not in refusal and '[query withheld]' in refusal
+    assert world['blocked_url_message']('https://a.test/allowed', owner_user_id=int(OWNER)) is None
+
+
+def test_operator_ban_with_invalid_tenant_still_blocks_and_withholds_raw_args(
+        browser_world, monkeypatch):
+    from lib.identity import PrincipalContext
+    from lib.search import url_access
+    world, _ = browser_world
+    monkeypatch.setattr(url_access, '_entries', lambda: ['denied.example'])
+    extra = {'_tenant_id': 'tenant-b', '_principalContext': PrincipalContext.user(
+        subject_id='synthetic', owner_user_id=int(OWNER), tenant_id='tenant-a').to_payload()}
+    raw = f'https://denied.example/private?code={CODE}&q={KNOWN}'
+    row, events, messages, canonical = _run(world, 'browser_navigate',
+        {'url': raw, 'tab_id': 7}, task_extra=extra)
+    for text in _surfaces(row, events, messages, canonical).values():
+        assert CODE not in text and KNOWN not in text
+    assert 'skip_domains' in canonical.text()
+    assert not any(cmd in ('navigate', 'create_tab') for cmd, _, _ in world['calls'])
+
+
+@pytest.mark.parametrize(('title', 'secret'), [
+    ('Continue at /callback?code=RELATIVE_TITLE_SYNTHETIC', 'RELATIVE_TITLE_SYNTHETIC'),
+    ('OAuth result ?state=STATE_TITLE_SYNTHETIC', 'STATE_TITLE_SYNTHETIC'),
+    ('Return #access_token=FRAGMENT_TITLE_SYNTHETIC', 'FRAGMENT_TITLE_SYNTHETIC'),
+])
+def test_relative_url_bearing_title_does_not_echo_credential(browser_world, title, secret):
+    world, _ = browser_world
+    world['tabs'][0] = {'id': 7, 'title': title,
+                        'url': 'https://a.test/ordinary?q=hello&page=2'}
+    row, events, messages, canonical = _run(world)
+    for value in _surfaces(row, events, messages, canonical).values():
+        assert secret not in value
+    assert 'q=hello&page=2' in canonical.text()
+
+
+@pytest.mark.parametrize('form', ['raw', 'percent', 'plus'])
+def test_known_unicode_and_escaped_value_is_redacted_before_any_projection(
+        browser_world, monkeypatch, form):
+    from urllib.parse import quote, quote_plus
+    from lib.tool_results.credential_redaction import KnownCredentialRedactor
+    world, _ = browser_world
+    secret = '合成 secret+"UNIQUE"'
+    known = KnownCredentialRedactor.build([('synthetic', secret)])
+    monkeypatch.setattr('lib.tool_results.credential_redaction.known_credential_redactor',
+                        lambda **kwargs: known)
+    value = {'raw': secret, 'percent': quote(secret, safe=''),
+             'plus': quote_plus(secret)}[form]
+    world['tabs'][0] = {'id': 7, 'title': f'普通标题 {secret}',
+                        'url': f'https://a.test/?q={value}&page=2'}
+    row, events, messages, canonical = _run(world)
+    for text in _surfaces(row, events, messages, canonical).values():
+        assert secret not in text and value not in text
+    assert '普通标题' in canonical.text() and 'page=2' in canonical.text()
+
+
+def test_ban_refusal_hides_partially_tokenized_known_query_value(browser_world, monkeypatch):
+    from lib.search import url_access
+    from lib.tool_results.credential_redaction import KnownCredentialRedactor
+    world, _ = browser_world
+    secret = 'PARTIAL_SYNTHETIC)REMAINDER'
+    known = KnownCredentialRedactor.build([('synthetic', secret)])
+    monkeypatch.setattr('lib.tool_results.credential_redaction.known_credential_redactor',
+                        lambda **kwargs: known)
+    monkeypatch.setattr(url_access, '_entries', lambda: ['denied.example/private'])
+    raw = f'https://denied.example/private?q={secret}&page=2'
+    row, events, messages, canonical = _run(world, 'browser_navigate',
+                                           {'tab_id': 7, 'url': raw})
+    for text in _surfaces(row, events, messages, canonical).values():
+        assert 'PARTIAL_SYNTHETIC' not in text and 'REMAINDER' not in text
+    assert 'denied.example/private' in canonical.text() and 'skip_domains' in canonical.text()
+    assert not world['calls']
+
+
+def test_known_value_with_query_separator_is_redacted_before_url_shape_projection(
+        browser_world, monkeypatch):
+    from lib.tool_results.credential_redaction import KnownCredentialRedactor
+    world, _ = browser_world
+    secret = 'ALPHA_SYNTHETIC&segment=BETA_SYNTHETIC'
+    known = KnownCredentialRedactor.build([('synthetic', secret)])
+    monkeypatch.setattr('lib.tool_results.credential_redaction.known_credential_redactor',
+                        lambda **kwargs: known)
+    world['tabs'][0] = {'id': 7, 'title': f'Login https://a.test/?code={secret}',
+                        'url': f'https://a.test/?code={secret}&page=2'}
+    row, events, messages, canonical = _run(world)
+    for text in _surfaces(row, events, messages, canonical).values():
+        assert 'ALPHA_SYNTHETIC' not in text and 'BETA_SYNTHETIC' not in text
+
+
+def test_list_policy_failure_does_not_report_empty_or_reflect_error(browser_world, monkeypatch):
+    import lib.browser.access as access
+    world, _ = browser_world
+    def unavailable(*args, **kwargs):
+        raise RuntimeError(f'POLICY_ERROR_SYNTHETIC {URL}')
+    monkeypatch.setattr(access, 'is_read_allowed', unavailable)
+    row, events, messages, canonical = _run(world)
+    assert 'browser_tab_policy_unavailable' in canonical.text()
+    assert 'Open tabs (0 total)' not in canonical.text()
+    for text in _surfaces(row, events, messages, canonical).values():
+        assert 'POLICY_ERROR_SYNTHETIC' not in text and CODE not in text and STATE not in text
+
+
+def test_invalid_tenant_fails_closed_through_registered_pipeline(browser_world):
+    from lib.identity import PrincipalContext
+    world, _ = browser_world
+    extra = {'_tenant_id': 'tenant-b', '_principalContext': PrincipalContext.user(
+        subject_id='synthetic', owner_user_id=int(OWNER), tenant_id='tenant-a').to_payload()}
+    row, events, messages, canonical = _run(world, 'browser_navigate',
+        {'url': URL, 'tab_id': 7}, task_extra=extra)
+    assert not world['calls']
+    assert 'browser_presentation_unavailable' in canonical.text()
+    for text in _surfaces(row, events, messages, canonical).values():
+        assert CODE not in text and STATE not in text
+    assert CODE not in str(world['start_event']['query'])

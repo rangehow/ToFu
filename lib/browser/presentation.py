@@ -7,6 +7,7 @@ credential-redaction authority.  This module never authorizes or navigates.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import html
 import json
 import re
@@ -19,8 +20,33 @@ from .network_evidence import redact_url
 _URL = re.compile(
     r'''(?i)\b(?:https?|wss?)(?::|%(?:25)*3a|&#(?:0*58|x0*3a);)'''
     r'''(?:(?:\\/|/|%(?:25)*2f|&#(?:0*47|x0*2f);)){2}[^\s"'<>]*''')
+_RELATIVE_URL = re.compile(
+    r'''(?i)(?<![\w:/])(?:/(?!/)[^\s"'<>]*\?[^\s"'<>]*'''
+    r'''|\?[^\s"'<>]*=[^\s"'<>]*|\#[^\s"'<>]*(?:=|%3d|\?)[^\s"'<>]*)''')
 _WITHHELD = '[Browser display withheld]'
 _INVALID_ESCAPE = re.compile(r'%(?![0-9a-fA-F]{2})')
+
+
+@contextmanager
+def task_browser_presentation_scope(task):
+    """Rebind the registered task's proven owner, tenant and request source."""
+    from lib.identity import PrincipalContext, tenant_scope
+    from lib.tasks_pkg.manager import task_user_id
+    from lib.tool_results.credential_redaction import credential_redaction_scope
+
+    owner = task_user_id(task)
+    principal = PrincipalContext.from_payload(task['_principalContext'])
+    tenant = task.get('_tenant_id')
+    if ((tenant is not None and not isinstance(tenant, str))
+            or tenant_scope(principal.tenant_id) != tenant_scope(tenant)):
+        raise ValueError('browser task tenant does not match its principal')
+    # The existing scope verifies a bound request repository against exactly
+    # this owner/tenant and restores the previous context on every exit.
+    with credential_redaction_scope(task=task, owner_user_id=owner):
+        presentation = BrowserPresentation(owner)
+        if not presentation.available:
+            raise RuntimeError('browser presentation authority unavailable')
+        yield presentation
 
 
 def page_display_allowed(owner_user_id, raw_url):
@@ -33,6 +59,10 @@ def page_display_allowed(owner_user_id, raw_url):
             return False
         parsed = urlsplit(raw_url)
         if parsed.scheme.lower() not in ('http', 'https') or not parsed.hostname:
+            return False
+        host = unquote(parsed.hostname, errors='strict')
+        if (any(c.isspace() or c in '@\\/?#' for c in host)
+                or '\\' in parsed.netloc):
             return False
         _ = parsed.port
         from lib.browser.access import is_read_allowed
@@ -70,7 +100,10 @@ class BrowserPresentation:
     def url(self, value):
         if not self.available or not isinstance(value, str):
             return '[URL withheld]'
-        safe = redact_url(value)
+        # Exact known values may themselves contain '&' or other URL syntax;
+        # redact them before parsing splits the value into unrelated pieces.
+        source = self._known.redact(value) if self._known is not None else value
+        safe = redact_url(source)
         if self._known is None:
             # No owner scope means owner-specific known values cannot be ruled
             # out; retain the path but do not echo an unverified query.
@@ -105,13 +138,17 @@ class BrowserPresentation:
             # partially decoded pseudo-navigation URL from sensitive text.
             return '[URL withheld]' if self.url(normal) != normal else raw
 
-        safe = _URL.sub(replace, value)
+        source = self._known.redact(value) if self._known is not None else value
+        safe = _URL.sub(replace, source)
+        safe = _RELATIVE_URL.sub(
+            lambda match: '[fragment withheld]' if match.group(0).startswith('#')
+            else self.url(match.group(0)), safe)
         # Entirely encoded/HTML-escaped URL prefixes are ambiguous. Decode for
         # detection only; never print a decoded representation as authority.
-        if safe == value and ('%' in value or '&' in value or '\\u' in value):
+        if safe == source and ('%' in source or '&' in source or '\\u' in source):
             try:
-                decoded = html.unescape(unquote(value, errors='strict'))
-                if decoded != value:
+                decoded = html.unescape(unquote(source, errors='strict'))
+                if decoded != source:
                     for match in _URL.finditer(decoded):
                         if self.url(match.group(0)) != match.group(0):
                             return _WITHHELD

@@ -130,24 +130,12 @@ def _handle_browser_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
     # existing task-bound owner/tenant credential authority on that worker;
     # never derive a scope from model args, browser tabs or a default tenant.
     from contextlib import ExitStack
-    from lib.browser.presentation import BrowserPresentation
-    from lib.identity import PrincipalContext, tenant_scope
-    from lib.tasks_pkg.manager import task_user_id
-    from lib.tool_results.credential_redaction import credential_redaction_scope
+    from lib.browser.presentation import task_browser_presentation_scope
     from lib.tools.result_envelope import typed_tool_error
 
     stack = ExitStack()
     try:
-        owner = task_user_id(task)
-        principal = PrincipalContext.from_payload(task['_principalContext'])
-        tenant = task.get('_tenant_id')
-        if ((tenant is not None and not isinstance(tenant, str))
-                or tenant_scope(principal.tenant_id) != tenant_scope(tenant)):
-            raise ValueError('browser task tenant does not match its principal')
-        stack.enter_context(credential_redaction_scope(task=task, owner_user_id=owner))
-        presentation = BrowserPresentation(owner)
-        if not presentation.available:
-            raise RuntimeError('browser presentation authority unavailable')
+        presentation = stack.enter_context(task_browser_presentation_scope(task))
     except Exception:
         stack.close()
         withheld = typed_tool_error(

@@ -599,26 +599,43 @@ to the known-credential store. Returning the URL before handler presentation
 publishes it to the timeline as well as model and canonical result. Query
 normalization also altered ordinary Unicode and escaped URLs.
 
-Decision: the existing `network_evidence.redact_url` is the shared URL-display
-projection used by tab-list, navigation-result and legacy read-result formatting,
-and by the existing network inventory, content evidence, research analysis and
-DevTools URL call sites. It strips userinfo and all fragments, masks recognized
-credential, OAuth and vendor-signature query values including repeated and
-encoded names and recognizable nested assignments, and withholds malformed or
-ambiguous URL components. Other query bytes and ordinary titles and tab IDs are
-preserved. This is a **display value, not a navigable credential**. Owner/domain
-policy, navigation, tab selection and change comparison use the original URL;
-no redacted URL authorizes a response or supplies a browser navigation target.
+Decision: `network_evidence.redact_url` is the URL-display projection used by
+the existing network inventory, content evidence, research analysis and DevTools
+URL call sites. It strips userinfo and fragments, masks recognized credential,
+OAuth and vendor-signature query values including repeated or encoded names and
+recognizable nested assignments, and withholds malformed or ambiguous components.
+`browser.presentation.BrowserPresentation` composes that projection with the
+existing owner/tenant-scoped known-credential authority for browser display text
+and independent canonical parts. The browser task handler applies it **before**
+the result event, snippet clipping and canonical settlement for tab, page, JS,
+history, cookie and interaction tools; input-derived browser labels project a
+copy before clipping. The task's authenticated principal, tenant and any bound
+request repository are validated when re-establishing the credential scope in a
+bounded worker; invalid identity or a reported scope/display failure withholds the
+result before browser execution. Nested scopes restore their prior context. The
+known-credential authority's own durable-source fallback can return a partial or
+cached set, so it does not guarantee discovery of every known credential.
 
-Alternatives rejected: relying on a known-value redactor misses freshly issued
-values and runs too late for handler presentation; redacting all queries loses
-ordinary search and pagination; widening text redaction to all business data
-would change unrelated data. This projection recognizes named shapes, not every
-possible opaque or provider-specific signature. It is not a global URL scrubber:
-input-derived timeline labels, action receipts, history and other handlers must
-apply their own boundaries; `content.observed_url` independently decides whether
-an observed link is admitted as navigable. Verify the synthetic registered-handler
-and network-evidence cases in `tests/browser/test_browser_url_display_security.py`.
+Action receipts compare the original URLs and preserve the selected tab ID,
+but check the current read policy on the original destination before displaying
+its title/URL. Cached titles likewise require a current owner/device match and a
+parseable original URL allowed by live policy; an unprovable title is withheld,
+not an authorization for a new read. Ordinary titles and query bytes remain
+intact when safe. This is a **display value, not a navigable credential**:
+authorization, navigation, tab selection and change comparison use the original
+URL. A changed URL is not published as a source link or suggested as a redacted
+navigation target. Preview/screenshot presentation is a separate owner.
+
+Alternatives rejected: relying on known values misses freshly issued OAuth
+values and runs too late for early events; redacting all ordinary queries loses
+search and pagination; widening text redaction to all business data changes
+unrelated behavior. Named-shape and known-value projection cannot identify every
+opaque path, provider-specific signature, or unknown value in an ordinary field.
+`content.observed_url` independently decides whether observed links are admitted
+as navigable; this display policy does not expand that authority. Verify the
+synthetic registered-handler, canonical and network-evidence cases in
+`tests/browser/test_browser_url_display_security.py` and
+`tests/browser/test_browser_url_rework_security.py`.
 
 ## Adapter contract
 

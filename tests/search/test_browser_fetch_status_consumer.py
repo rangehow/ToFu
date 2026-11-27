@@ -35,6 +35,7 @@ def browser(monkeypatch):
         'statuses': {URL: 200, SIBLING: 200},
         'htmls': {},
         'calls': [],
+        'routes': [],
     }
 
     monkeypatch.setattr(browser_fetch, 'is_extension_connected', lambda *a, **k: True)
@@ -62,6 +63,7 @@ def browser(monkeypatch):
     def send(command, params, **kwargs):
         target = params['url']
         state['calls'].append(target)
+        state['routes'].append((kwargs.get('client_id'), kwargs.get('owner_user_id')))
         text = state['pages'].get(target, BODY)
         status = state['statuses'].get(target, state['status'])
         result = {'url': target, 'title': 'fixture', 'text': text,
@@ -113,6 +115,11 @@ def test_429_keeps_retry_after_and_error_body_as_evidence(browser, monkeypatch):
     assert diagnostics['retry_after'] == '60'
     assert 'rate limit' in diagnostics['browser_body']
     assert diagnostics['reason'] == 'http_429'
+
+
+def test_browser_route_identity_is_preserved(browser, monkeypatch):
+    _fetch(browser, monkeypatch, status=200)
+    assert browser['routes'] == [('fixture-browser', '1')]
 
 
 def test_200_body_text_is_not_used_to_guess_status(browser, monkeypatch):

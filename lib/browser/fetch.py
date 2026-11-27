@@ -261,6 +261,12 @@ def _handoff_completed_transfer(
         detail='file_handoff')
 
 
+def _browser_command_failure_reason(error):
+    if str(error or '').startswith('browser_policy_unenforceable:'):
+        return 'browser_policy_unenforceable'
+    return 'command_failed'
+
+
 def fetch_url_via_browser_outcome(
     url,
     max_chars=50000,
@@ -330,7 +336,7 @@ def fetch_url_via_browser_outcome(
         _record_fallback(
             url, ok=False, client_id=_cid,
             owner_user_id=owner_user_id, detail=str(error))
-        return BrowserFetchOutcome('unavailable', reason='command_failed')
+        return BrowserFetchOutcome('unavailable', reason=_browser_command_failure_reason(error))
 
     if completed_transfer:
         _handoff_completed_transfer(
@@ -394,7 +400,7 @@ def fetch_url_via_browser_outcome(
                     logger.warning('[BrowserFetch] post-capture retry FAILED url=%s error=%s',
                                    url_for_log(url),
                                    text_for_log(error, max_chars=200))
-                    return BrowserFetchOutcome('unavailable', reason='command_failed')
+                    return BrowserFetchOutcome('unavailable', reason=_browser_command_failure_reason(error))
                 if completed_transfer:
                     _handoff_completed_transfer(
                         url, completed_transfer,

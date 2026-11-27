@@ -96,7 +96,7 @@ class TestFetchUrlHtmlPrimary:
 
         def fake_send(*args, client_id=None, owner_user_id=None, **kwargs):
             seen['route'] = (client_id, owner_user_id)
-            return payload, None
+            return {**payload, 'mainDocument': {'status': 200, 'retryAfter': None}}, None
 
         monkeypatch.setattr(bfetch, 'is_extension_connected', fake_connected)
         monkeypatch.setattr(bfetch, 'send_browser_command', fake_send)
@@ -124,7 +124,7 @@ class TestFetchUrlHtmlPrimary:
 
         def fake_send(*args, client_id=None, owner_user_id=None, **kwargs):
             seen['route'] = (client_id, owner_user_id)
-            return payload, None
+            return {**payload, 'mainDocument': {'status': 200, 'retryAfter': None}}, None
 
         monkeypatch.setattr(bfetch, 'is_extension_connected', fake_connected)
         monkeypatch.setattr(bfetch, 'send_browser_command', fake_send)

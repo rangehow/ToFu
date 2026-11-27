@@ -164,6 +164,12 @@ def _execute_task_invocation(
             if conversation_presentation:
                 cfg = run_turn_prelude(task, cfg, tid)
 
+            # A lane command binds this conversation before the turn starts;
+            # resolve the model and assemble tools against that root so every
+            # default path in this Turn is the lane, not the shared checkout.
+            from lib.tasks_pkg.workspace_binding import restore_task_binding
+            cfg = restore_task_binding(task, cfg, force=True)
+
             # ── Provider binding: hard pin + conv affinity
             #    (slice 31 → _provider_binding; cleared in finally).
             bind_provider_and_affinity(task, tid)

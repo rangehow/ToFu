@@ -55,6 +55,30 @@ def _delegate(r, identity):
     return row
 
 
+def test_assignment_point_rows_share_one_storage_exchange(evidence, monkeypatch):
+    from lib.storage import port
+    r, _, _, _ = evidence
+    first = _delegate(r, 'point-one')
+    second = _delegate(r, 'point-two')
+    batches = []
+    original = port.query_many
+
+    def many(client, requests, **kwargs):
+        requests = list(requests)
+        batches.append(requests)
+        return original(client, requests, **kwargs)
+
+    monkeypatch.setattr(port, 'query_many', many)
+    rows = r.c.repo.read_points([first['id'], second['id'], 'missing-assignment'])
+    assert {ident: row[0]['id'] if row else None for ident, row in rows.items()} == {
+        first['id']: first['id'], second['id']: second['id'], 'missing-assignment': None}
+    assignment_batches = [batch for batch in batches if batch and all(
+        operation == 'project.dispatch.get' and payload.get('collection') == 'assignments'
+        for operation, payload in batch)]
+    assert len(assignment_batches) == 1
+    assert len(assignment_batches[0]) == 3
+
+
 def test_latest_request_preserved_with_separate_positive_previous_request(evidence, monkeypatch):
     r, progress, _, keys = evidence
     def forbidden(*args, **kwargs):
@@ -282,9 +306,11 @@ def test_receipt_hydration_is_one_admission_ordered_storage_batch(evidence, monk
     observed = []
     original = ProjectDispatchService._view
     def view(service, row, **kwargs):
+        evidence = kwargs.pop('evidence', None)
         assert kwargs == {'settlement_only': True, 'diagnostic_receipts': True}
         observed.append(row['id'])
-        return original(service, row, **kwargs)
+        return original(service, row, evidence=evidence)
+
     monkeypatch.setattr(ProjectDispatchService, '_view', view)
     result = progress.read(principal=r.c.principal)['workEvidence']
     eligible = rows[:SPEC['limits']['pageRows']]

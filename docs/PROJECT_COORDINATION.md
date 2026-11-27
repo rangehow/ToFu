@@ -2635,8 +2635,17 @@ and links no Worker. `stalledTaskKeys` lists the in-progress
 or assignment is changed, and no row is deleted or restatused.
 
 The board head is already in hand and only open linked rows hydrate assignment,
-Attempt and Turn metadata, never full transcript bodies. Task history still pages
-all recorded task identities; it is not a point-only read. The same owning
+Attempt and Turn metadata, never full transcript bodies. Those Attempt, Turn and
+delivery-workspace reads are batched kind by kind for the whole board read (the
+same `service._HistoryEvidence` batch a history page uses), not issued once per
+task; a repository with injected single-read ports keeps its row-by-row reads.
+Assignment links the work-evidence page does not already hold are read in one
+point batch with their exact versions, then admitted to the same final version
+witness; a missing row stays a missing link, not a witness failure. A requester
+that disconnects stops the read before its next row or exchange, so
+a frontend retry starts fresh work instead of leaving the old projection running
+beside it. Task history still pages all recorded task identities; it is not a
+point-only read. The same owning
 `chat`-scoped principal and exact grant tenant that gate `workEvidence` gate
 those hydrated fields; without them a linked row keeps its board-derived link and
 reads `phase=unknown`, never a phase or time the caller may not see. A closed

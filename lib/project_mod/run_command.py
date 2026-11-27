@@ -451,6 +451,17 @@ def _get_cmd_env(cwd=None, credential_env=None, strip_credential_vars=None,
     env['PYTHONUNBUFFERED'] = '1'
     if os.name != 'nt':
         env.setdefault('TERM', 'dumb')
+    # The lane CLI binds a lane to the conversation that created it; the task
+    # layer restores that record on the next tool call. These are command
+    # identity, never authority: the binding only changes this conversation's
+    # project roots and is revalidated against the repository's lane registry.
+    if task:
+        conversation = str(task.get('convId') or '')
+        if conversation:
+            env['TOFU_CONV_ID'] = conversation
+        task_id = str(task.get('id') or '')
+        if task_id:
+            env['TOFU_TASK_ID'] = task_id
 
     # The caller resolved this additional set from the same strict vault
     # snapshot as the selected overlay. No vault I/O happens here.

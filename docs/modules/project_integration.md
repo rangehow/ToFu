@@ -2031,6 +2031,35 @@ delivery, duplicating the bound worktree); creating the lane from the task workt
 `test_literal_cross_checkout_shell_write_is_refused` and
 `test_owned_checkout_commands_still_admitted` in `tests/tasks_pkg/test_workspace_delivery.py`.
 
+**A lane command binds the conversation's project tools (2026-11-27).** Problem: an agent
+that created a lane still edited the shared checkout. Project tools resolve relative paths
+against the task's project root, which stayed canonical; a `cd <lane>` in `run_command`
+affects only that one command; the lane lives under `.tofu/worktrees`, which the default
+Git-view file index ignores. The model had to repeat the lane path in every call, and one
+omission wrote the shared tree. Decision: `lane.py new`/`restore`/`use` record the lane for
+the invoking conversation under `<git-common-dir>/tofu-workspaces/<conversation digest>.json`;
+the task command environment carries `TOFU_CONV_ID`/`TOFU_TASK_ID` for that purpose.
+`lib.project_mod.workspace_binding` owns the record. `lib.tasks_pkg.workspace_binding`
+restores it before model/tool resolution at Turn start and, stat-cheap, at every project-tool
+admission: `config['projectPath']` and the task-owned root policy move to the lane, the
+canonical checkout becomes a read-only extra root, and `route_project_tool_args` maps
+canonical absolute paths to the lane. `run_command` starts in the lane and its existing
+environment builder selects the lane's `.venv`/current directory; `lane.py release` clears
+the record and returns to canonical. `lane.py status`/`list` show the binding (the list marks
+it with `*`). A platform Worker's own task checkout is never rebound, and task completion
+never settles a conversation lane as a managed workspace. `lane.py new`/`restore`/`use`
+clear older records for a reused checkout path, and a record whose lane root disappeared is
+retired on the next restore, so a recycled spare never inherits another conversation's
+binding. Alternatives rejected: requiring
+every tool call to name the lane (the status quo; one omission writes canonical); a new
+model-facing `workspace` tool (a new schema/tool epoch and another call, when `lane.py` is
+already the documented entry point); indexing `.tofu/worktrees` from the canonical root
+(duplicates every file and hides which checkout is authoritative); copying `.venv` and
+`node_modules` per lane (disk/time cost; the existing dependency links and `run_command`'s
+PYTHONPATH reset already select the lane). Specifications:
+`tests/project_mod/test_lane_workspace_binding.py` and
+`tests/tasks_pkg/test_workspace_binding.py`.
+
 **A lane that holds no work is removed with `lane.py remove` (2026-11-13).** Problem: a lane
 created by mistake (platform Workers left empty ones on 2026-11-13) had no supported removal:
 `git_land` deletes a lane only as the cleanup of a landing, and by hand `git branch -D` drops

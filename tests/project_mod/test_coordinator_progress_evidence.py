@@ -106,6 +106,32 @@ def test_unverified_and_limit_rows_are_not_called_running(linked):
     assert 'assignmentId' not in _evidence(state, unlinked)
 
 
+def test_board_read_stops_when_the_requester_disconnects(linked, monkeypatch):
+    from lib.identity import PrincipalContext
+    from lib.project_dispatch.service import HistoryBuildCancelled
+    from lib.conversations import coordinator_progress_evidence, coordinator_work_evidence
+    r = linked
+    disconnected = False
+    progress_calls = []
+
+    def work_evidence(*args, **kwargs):
+        nonlocal disconnected
+        disconnected = True
+        return coordinator_work_evidence.unknown_evidence()
+
+    def progress_evidence(*args, **kwargs):
+        progress_calls.append(True)
+        return [], [], []
+
+    monkeypatch.setattr(coordinator_work_evidence, 'read_evidence', work_evidence)
+    monkeypatch.setattr(coordinator_progress_evidence, 'read_progress_evidence', progress_evidence)
+    with pytest.raises(HistoryBuildCancelled):
+        r.progress.read(principal=PrincipalContext(
+            kind='user', subject_id='7', owner_user_id=7, tenant_id='tenant-a',
+            scopes=frozenset({'chat'})), cancelled=lambda: disconnected)
+    assert progress_calls == []
+
+
 def test_without_chat_scope_the_link_is_visible_but_dispatch_evidence_is_not(linked):
     r = linked
     result = r.call('delegate_project_work', **r.args)

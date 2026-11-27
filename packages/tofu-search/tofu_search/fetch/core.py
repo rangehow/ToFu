@@ -37,6 +37,7 @@ from tofu_search.fetch.request_budget import page_budget, page_budget_expired
 from tofu_search.fetch.utils import (
     _CACHE_EXTRACT_LIMIT,
     _HAS_LEGACY_SSL,
+    FetchDomainBlocked,
     _URL_RE,
     SKIP_DOMAIN_DETAIL,
     _circuit,
@@ -422,6 +423,10 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
 
     try:
         resp, raw = _do_request(url, timeout, **transport)
+    except FetchDomainBlocked as e:
+        # A source ban is terminal, including on redirect hops: never retry it
+        # through a browser or treat the refusal as a binary download.
+        return _diag('skip_domain', str(e))
     except _HttpError as e:
         # 401/403/404/410/413 = URL-specific (auth/permission/missing/oversize),
         # not a domain fault → don't trip the circuit breaker.
@@ -456,6 +461,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                     _circuit.record_failure(url)
                 logger.warning('SSL-legacy-fallback HTTP %d — %s', e2.status_code, url[:120])
                 return None
+            except FetchDomainBlocked as e2:
+                return _diag('skip_domain', str(e2))
             except Exception as e2:
                 _circuit.record_failure(url)
                 logger.error('SSL-legacy-fallback also failed — %s: %s', url[:80], e2, exc_info=True)
@@ -475,6 +482,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                     _circuit.record_failure(url)
                 logger.warning('SSL-fallback HTTP %d — %s', e2.status_code, url[:120])
                 return None
+            except FetchDomainBlocked as e2:
+                return _diag('skip_domain', str(e2))
             except Exception as e2:
                 _circuit.record_failure(url)
                 logger.error('SSL-fallback also failed — %s: %s', url[:80], e2, exc_info=True)
@@ -524,6 +533,11 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg):
                         type(e).__name__, url[:80], len(browser_text))
             return browser_text
         return None
+
+    # A custom request seam must not publish a banned final destination either.
+    banned_final = blocked_url(getattr(resp, 'url', None) or url, cfg.skip_domains)
+    if banned_final:
+        return _diag('skip_domain', SKIP_DOMAIN_DETAIL % banned_final)
 
     # ── Connection succeeded → clear the domain's failure count ──
     _circuit.record_success(url)
@@ -705,6 +719,8 @@ def fetch_url_bytes(url, timeout=None, max_bytes=None):
     if p.scheme not in ('http', 'https') or not p.netloc:
         logger.debug('[Fetch] bytes: rejected non-HTTP URL — %.80s', url)
         return None
+    if blocked_url(url, cfg.skip_domains):
+        return None
     if cfg.block_private_addresses and not _host_is_safe(p.hostname or ''):
         logger.warning('[Fetch] bytes: SSRF guard blocked internal address — %s', url[:80])
         return None
@@ -718,6 +734,8 @@ def fetch_url_bytes(url, timeout=None, max_bytes=None):
         logger.warning('[Fetch] bytes: download failed — %s: %s: %s', url[:80], type(e).__name__, e)
         return None
 
+    if blocked_url(getattr(resp, 'url', None) or url, cfg.skip_domains):
+        return None
     if not raw:
         return None
     if len(raw) > max_bytes:

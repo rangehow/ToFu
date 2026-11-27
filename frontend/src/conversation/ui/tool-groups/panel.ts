@@ -1,10 +1,12 @@
 /** Settled/live panel count, attention and complete grouped projection; no DOM or transport work. */
 import { escapeHtml } from '../../../html-safety';
 import { presentToolExecutionPanel } from '../../presentation/tool-execution-groups';
+import { isBatchExecutionGateway } from '../../presentation/execution-gateway';
 import { narrationByRound } from './narration';
 import type { ToolGroupRound, ToolNarrationSegment, ToolGroupPorts, ToolGroupSession } from './contracts';
 export function renderToolPanel(allRounds: readonly ToolGroupRound[], segments: readonly ToolNarrationSegment[] | undefined, ports: ToolGroupPorts, session: ToolGroupSession): string {
-  const anyActive = allRounds.some((r) => r.status === "searching" || r.status === "queued" || r._swarmActive);
+  const visibleRounds = allRounds.filter(round => !isBatchExecutionGateway(round));
+  const anyActive = visibleRounds.some((r) => r.status === "searching" || r.status === "queued" || r._swarmActive);
   /* The header counts REAL tool rounds only — never the display-only
    *   inject chips (swarm-inbox / peer / steer / stall-nudge) that ride the
    *   panel for chronological context. They are not calls the model made, and
@@ -16,10 +18,10 @@ export function renderToolPanel(allRounds: readonly ToolGroupRound[], segments: 
    *   which already counts realRounds only. When ONLY chips remain the count
    *   header is omitted entirely — "0 tools used" is not a useful claim; the
    *   trimmed-activity affordance below the panel carries the real count. */
-  const realRounds = allRounds.filter((r) => r && !r._inboxInject
+  const realRounds = visibleRounds.filter((r) => r && !r._inboxInject
     && !r._peerInject && !r._userSteerInject && !r._bgCommandInject && !r._stallNudge
     && !r._programSynthetic);
-  const panel = presentToolExecutionPanel(realRounds, allRounds, anyActive, ports.text, escapeHtml, ports.icon('chevronDown', 16));
+  const panel = presentToolExecutionPanel(realRounds, visibleRounds, anyActive, ports.text, escapeHtml, ports.icon('chevronDown', 16));
   const headerHtml = realRounds.length ? panel.html : "";
   /* Per-round narration (translated-in-place) for the SETTLED grouped panel.
    * The map is empty when callers do not supply segments. */

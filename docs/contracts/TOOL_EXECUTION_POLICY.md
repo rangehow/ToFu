@@ -1310,6 +1310,14 @@ Owner and contract: `lib/project_mod/toolchains.py`,
 [RESOURCE_CONTROL.md](../RESOURCE_CONTROL.md), "Worker command scratch and
 package caches".
 
+A task checkout's scratch survives a parent Stop or settlement while any
+`run_command(background=true)` child of that task is still running: delivery
+and discard hold on `background_commands.task_has_running_commands`, and the
+next pass after the last child exits reclaims the checkout and scratch. The
+parent's exit is not proof that the child stopped, and sibling commands share
+the task scratch. Verify
+`tests/storage/test_task_command_background_lifecycle.py`.
+
 ## Write and project boundaries
 
 Large or binary outputs follow the producing tool's recovery policy; they are

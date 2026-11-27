@@ -3838,7 +3838,8 @@ Specs: `project-coordination-surface.test.ts` and
 The sidebar work headline is independently paintable once binding and progress
 answer; a slower report cannot keep completed board data labelled loading.
 The report still reads to completion and its unread title replaces the headline
-when it arrives. A report failure remains visible with Retry; it is not an empty
+when it arrives. An identical non-unread completion leaves the row node and
+focus unchanged. A report failure remains visible with Retry; it is not an empty
 report. A 401/403 report removes its previously shown title at once, independent
 of a slower board read, while a retryable 500 keeps the last authorized report
 and exposes the failure. Board and report evidence must match the requested

@@ -332,8 +332,8 @@ def test_failure_before_stop_is_failed_not_cancelled(monkeypatch):
     real_abort_probe = tools._paper_batch_aborted
 
     def abort_after_failure(abort):
-        # The provider has already raised; Stop arrives only now. The failure
-        # must keep its own classification instead of inheriting the later Stop.
+        # Place Stop at whole-search settlement, after the provider failure.
+        # The independent collector interleaving is covered by the batch tests.
         stop.set()
         return real_abort_probe(abort)
 
@@ -460,11 +460,12 @@ def _real_lane_progress(monkeypatch, lane, call_id):
     task = runtime.create(user_id=771, task_id=task_id)
     runtime.update_fields(task_id, fields={
         'task_id': task_id, 'round_counter': 0, 'tool_rounds': []})
+    query = f'{SECRET_QUERY}&marker=SYNTH_CODE'
     fake = SecretSearch(
         outcomes={
             'diag': ([], {
                 'reason': 'network_error',
-                'reason_detail': (f'upstream {SECRET_CODE} state={SECRET_STATE} '
+                'reason_detail': (f'upstream SYNTH_CODE {SECRET_CODE} state={SECRET_STATE} '
                                   f'fragment={SECRET_FRAGMENT}'),
                 'engine_errors': {'synthetic-engine': (
                     f'{SECRET_USERINFO} q={SECRET_Q}')},
@@ -473,7 +474,7 @@ def _real_lane_progress(monkeypatch, lane, call_id):
             }, None, None),
         },
         errors={
-            'boom': (f'synthetic provider error {SECRET_CODE} {SECRET_STATE} '
+            'boom': (f'synthetic provider error SYNTH_CODE {SECRET_CODE} {SECRET_STATE} '
                      f'{SECRET_USERINFO}'),
         },
     )
@@ -501,17 +502,17 @@ def _real_lane_progress(monkeypatch, lane, call_id):
     execute(0, {'id': call_id, 'function': {
         'name': 'web_search',
         'arguments': json.dumps({'queries': [
-            {'query': SECRET_QUERY}, {'query': 'diag'}, {'query': 'boom'}]})}})
+            {'query': query}, {'query': 'diag'}, {'query': 'boom'}]})}})
     events = runtime.poll(task_id, 0)['events']
-    return task, fake, events
+    assert sorted(fake.calls) == sorted([query, 'diag', 'boom'])
+    return events, messages
 
 
 @pytest.mark.parametrize('lane', ['paper', 'research'])
 def test_non_secret_call_id_keeps_entire_progress_event_clean(monkeypatch, lane):
     """Positive control: secrets in args/diagnostic/provider error stay out."""
     with _quiet_logs():
-        task, fake, events = _real_lane_progress(
-            monkeypatch, lane, 'call-synthetic-id')
+        events, messages = _real_lane_progress(monkeypatch, lane, 'call-synthetic-id')
     frames = [event for event in events if event.get('type') == 'tool_progress']
     assert len(frames) == 3
     assert {event['batchItem'] for event in frames} == {
@@ -519,14 +520,14 @@ def test_non_secret_call_id_keeps_entire_progress_event_clean(monkeypatch, lane)
     for event in frames:
         assert event['toolCallId'] == 'call-synthetic-id'
         encoded = json.dumps(event, ensure_ascii=False)
-        for secret in ALL_SECRETS:
+        for secret in (*ALL_SECRETS, 'SYNTH_CODE'):
             assert secret not in encoded, encoded
         assert 'reason_detail' not in event
         assert 'engine_errors' not in event
-    assert sorted(fake.calls) == sorted([SECRET_QUERY, 'diag', 'boom'])
     start = next(event for event in events if event.get('type') == 'tool_start')
     done = next(event for event in events if event.get('type') == 'tool_done')
     assert start['toolCallId'] == done['toolCallId'] == 'call-synthetic-id'
+    assert messages[-1]['tool_call_id'] == 'call-synthetic-id'
 
 
 @pytest.mark.parametrize('lane', ['paper', 'research'])
@@ -537,16 +538,15 @@ def test_secret_bearing_call_id_is_paired_and_residual_is_explicit(monkeypatch, 
     query, URL, diagnostic or provider error. Paper preserves it verbatim so
     progress pairs with tool_start/tool_done; excluding it from progress alone
     would break that pair without removing the same identity from the existing
-    surfaces. The correct remedy is upstream ID admission/sanitization with a
-    stable alias applied to every event surface (and the model tool message),
-    or accepting the opaque ID as trusted identity. This test deliberately does
+    surfaces. A presentation alias would have to pair every event of the same
+    occurrence; the provider's original model-message pair is a separate
+    protocol identity and must remain valid. This test deliberately does
     NOT claim the whole progress event is secret-free when the ID itself is
     malicious.
     """
     malicious_id = 'call-SYNTH_CODE'
     with _quiet_logs():
-        task, fake, events = _real_lane_progress(
-            monkeypatch, lane, malicious_id)
+        events, messages = _real_lane_progress(monkeypatch, lane, malicious_id)
     frames = [event for event in events if event.get('type') == 'tool_progress']
     assert len(frames) == 3
     assert all(event['toolCallId'] == malicious_id for event in frames)
@@ -554,11 +554,11 @@ def test_secret_bearing_call_id_is_paired_and_residual_is_explicit(monkeypatch, 
         without_identity = {
             key: value for key, value in event.items() if key != 'toolCallId'}
         encoded = json.dumps(without_identity, ensure_ascii=False)
-        for secret in ALL_SECRETS:
+        for secret in (*ALL_SECRETS, 'SYNTH_CODE'):
             assert secret not in encoded, encoded
         assert event['batchItem'].startswith('item ')
     assert any('SYNTH_CODE' in event['toolCallId'] for event in frames)
     start = next(event for event in events if event.get('type') == 'tool_start')
     done = next(event for event in events if event.get('type') == 'tool_done')
     assert start['toolCallId'] == done['toolCallId'] == malicious_id
-    assert sorted(fake.calls) == sorted([SECRET_QUERY, 'diag', 'boom'])
+    assert messages[-1]['tool_call_id'] == malicious_id

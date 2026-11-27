@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from lib.log import audit_log, get_logger
-from lib.tasks_pkg.handlers._adapter import run_batch_concurrent
+from lib.tasks_pkg.handlers._adapter import BatchItemOutcome, run_batch_concurrent
 # Reuse chat's canonical seams — DON'T reimplement them here:
 #   • parse_and_repair_tool_args → JSON-decode + schema repair (the
 #     bare-string-`queries` → single-element-array fix lives in ONE place,
@@ -972,71 +972,28 @@ from lib.search.search_budget import budgeted_search_tool
 
 
 def _paper_batch_aborted(abort):
-    """Mirror the shared runner's predicate policy (a raise means not aborted)."""
-    if abort is None:
-        return False
+    """Check Stop for whole-search settlement after the shared runner joins."""
     try:
-        return bool(abort())
+        return bool(abort and abort())
     except Exception:
-        return False
+        return False  # match the shared runner's predicate exception policy
 
 
 _BATCH_PROGRESS_STATUSES = frozenset({'ok', 'failed', 'invalid', 'cancelled'})
 
 
-class _PaperBatchJob:
-    """One runnable occurrence and whether its provider actually started/failed.
+def _paper_batch_outcome(result, outcome: BatchItemOutcome, *, kind):
+    """Project a runner receipt and provider evidence to a closed status.
 
-    The shared runner reports ``None`` for both a worker exception and an
-    unstarted Stop-skipped slot. Recording the worker's own start/failure here
-    keeps a provider failure that happened before Stop classified as
-    ``failed``; only a slot that never started can be ``cancelled``.
+    Only a Stop observed at worker entry skips an occurrence; submit and
+    worker failures do not become cancellations when Stop arrives later.
+    A normal return still needs search diagnostic or fetch content evidence.
+    Unknown shapes never claim success. No provider text enters progress.
     """
-
-    __slots__ = ('spec', 'started', 'failed')
-
-    def __init__(self, spec):
-        self.spec = spec
-        self.started = False
-        self.failed = False
-
-
-class _PaperFetchJob(str):
-    """A fetch URL occurrence with its own started/failed classification.
-
-    Subclasses ``str`` so the shared runner still receives the declared URL as
-    the item (existing executor seams compare or submit the URL), while the
-    per-occurrence state stays attached for truthful progress classification.
-    """
-
-    __slots__ = ('started', 'failed')
-
-    def __new__(cls, value):
-        job = super().__new__(cls, value)
-        job.started = False
-        job.failed = False
-        return job
-
-
-def _paper_batch_outcome(result, runner_ok, *, kind, aborted, started=True,
-                         failed=False):
-    """Map one shared-runner slot to a truthful ``(ok, controlled status)``.
-
-    The progress status vocabulary is closed: ``ok``, ``failed``,
-    ``cancelled``. A worker failure that already happened wins over a later
-    Stop sample; only an accepted-but-unstarted slot can be ``cancelled``. A
-    search diagnostic other than ``no_matches`` is a failure even though the
-    worker returned normally; a fetch row without delivered page content is a
-    failure even though the helper returned. A malformed/unknown diagnostic
-    (non-dict, non-string/empty ``reason``) fails closed. The real successful
-    search diagnostic may omit ``reason`` when it carries results; that shape
-    stays ``ok``. Unknown shapes never claim success. Provider diagnostics,
-    queries and URLs stay out of this progress surface.
-    """
-    if failed:
+    if outcome is BatchItemOutcome.STOP_SKIPPED:
+        return False, 'cancelled'
+    if outcome is not BatchItemOutcome.RETURNED or result is None:
         return False, 'failed'
-    if not runner_ok or result is None:
-        return False, 'cancelled' if (aborted and not started) else 'failed'
     if kind == 'search':
         if not isinstance(result, tuple) or len(result) != 5:
             return False, 'failed'
@@ -1240,8 +1197,7 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
             if spec is not None:
                 query_specs.append(spec)
 
-        query_jobs = [_PaperBatchJob(spec) for spec in query_specs]
-        single = len(query_slots) == 1 and len(query_jobs) == 1
+        single = len(query_slots) == 1 and len(query_specs) == 1
         runnable_positions = [index for index, spec in enumerate(query_slots)
                               if spec is not None]
         batch_progress = _PaperBatchProgress(len(query_slots), on_batch_item)
@@ -1249,45 +1205,30 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
             if spec is None:
                 batch_progress.report(index, False, 'invalid')
 
-        def _search_one(job):
-            job.started = True
-            q, f, v = job.spec
-            try:
-                logger.info('[Paper:Report:Tool] web_search query=%r', q[:100])
-                # Reuse chat's helper so vertical search runs CONCURRENTLY (zero
-                # added latency) and we get the engine breakdown for free.
-                results, search_diag, engine_breakdown, vertical_result = backend.web_search_one(
-                    q, user_question, f, vertical=v)
-                formatted = backend.format_search_response(
-                    results, search_diag=search_diag, query=q)
-                if vertical_result:
-                    formatted = backend.vertical_header_for_llm(vertical_result) + formatted
-                display = backend.format_search_display(results)
-                return (formatted, display, search_diag, engine_breakdown, vertical_result)
-            except Exception:
-                job.failed = True
-                raise
+        def _search_one(spec):
+            q, f, v = spec
+            logger.info('[Paper:Report:Tool] web_search query=%r', q[:100])
+            # Reuse chat's helper for concurrent vertical search and diagnostics.
+            results, search_diag, engine_breakdown, vertical_result = backend.web_search_one(
+                q, user_question, f, vertical=v)
+            formatted = backend.format_search_response(
+                results, search_diag=search_diag, query=q)
+            if vertical_result:
+                formatted = backend.vertical_header_for_llm(vertical_result) + formatted
+            display = backend.format_search_display(results)
+            return formatted, display, search_diag, engine_breakdown, vertical_result
 
-        def _on_search_item(runnable_index, job, result, runner_ok):
-            batch_progress.report(
-                runnable_positions[runnable_index],
-                *_paper_batch_outcome(
-                    result, runner_ok, kind='search',
-                    aborted=_paper_batch_aborted(abort),
-                    started=job.started, failed=job.failed))
+        def _on_search_item(runnable_index, _spec, result, outcome):
+            batch_progress.report(runnable_positions[runnable_index],
+                                  *_paper_batch_outcome(result, outcome, kind='search'))
 
-        ordered = run_batch_concurrent(query_jobs, _search_one, max_workers=2, tag='PaperSearch', abort=abort,
-            on_item=_on_search_item,
-            **({'inherit_context': True} if model_budget_admit is not None else {}))
+        ordered = run_batch_concurrent(
+            query_specs, _search_one, max_workers=2, tag='PaperSearch', abort=abort,
+            on_item_outcome=_on_search_item, inherit_context=model_budget_admit is not None)
 
-        # The shared runner joins accepted work and uses None for skipped or
-        # failed items. A Stop belongs to the workflow's existing abort path,
-        # not to a synthetic successful tool_done event or model feedback.
-        try:
-            cancelled = bool(abort and abort())
-        except Exception:
-            cancelled = False  # match the shared runner's predicate policy
-        if cancelled:
+        # Stop still belongs to whole-tool settlement after the join, not to
+        # any individual receipt or a synthetic successful tool_done event.
+        if _paper_batch_aborted(abort):
             from lib.tools.result_value import TrustedResultText, capture_result
             text = 'Search batch cancelled; no search results were delivered.'
             content = TrustedResultText(
@@ -1387,32 +1328,18 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
         if not url_list:
             return 'Error: no valid url provided', [], None, None, None
 
-        url_jobs = [_PaperFetchJob(url) for url in url_list]
+        def _fetch_one(url):
+            logger.info('[Paper:Report:Tool] fetch_url url=%.100s', url)
+            # Reuse chat's asset staging, content filtering and URL handling.
+            return backend.fetch_url_one(url, user_question, fetch_reason='')
 
-        def _fetch_one(job):
-            job.started = True
-            u = str(job)
-            try:
-                logger.info('[Paper:Report:Tool] fetch_url url=%.100s', u)
-                # Reuse chat's helper so binary-asset staging, content filtering,
-                # rejected-scheme handling and filtered-vs-raw char counts all
-                # match chat exactly.
-                return backend.fetch_url_one(u, user_question, fetch_reason='')
-            except Exception:
-                job.failed = True
-                raise
+        def _on_fetch_item(runnable_index, _url, result, outcome):
+            batch_progress.report(runnable_positions[runnable_index],
+                                  *_paper_batch_outcome(result, outcome, kind='fetch'))
 
-        def _on_fetch_item(runnable_index, job, result, runner_ok):
-            batch_progress.report(
-                runnable_positions[runnable_index],
-                *_paper_batch_outcome(
-                    result, runner_ok, kind='fetch',
-                    aborted=_paper_batch_aborted(abort),
-                    started=job.started, failed=job.failed))
-
-        ordered = run_batch_concurrent(url_jobs, _fetch_one, max_workers=3, tag='PaperFetch', abort=abort,
-            on_item=_on_fetch_item,
-            **({'inherit_context': True} if model_budget_admit is not None else {}))
+        ordered = run_batch_concurrent(
+            url_list, _fetch_one, max_workers=3, tag='PaperFetch', abort=abort,
+            on_item_outcome=_on_fetch_item, inherit_context=model_budget_admit is not None)
 
         all_parts = []
         all_display = []

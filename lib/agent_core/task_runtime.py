@@ -69,7 +69,7 @@ quality dimensions get a new KEY inside ``artifact_quality`` — never a new
 """
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from lib.agent_core.publication import publication_commit, check_publication
 from copy import deepcopy
@@ -824,7 +824,9 @@ class TaskRuntime:
 
     def append_event(self, task_id: str, event: dict,
                      *, before_push: Optional[Callable[[int], None]] = None,
-                     deliver_push: bool = True) -> Optional[int]:
+                     deliver_push: bool = True,
+                     expected_task: dict | None = None,
+                     user_id: int | None = None) -> Optional[int]:
         """Append an event to the task. Auto-assigns 'seq'.
 
         Also pushes to the WebSocket channel (non-blocking, thread-safe).
@@ -846,11 +848,24 @@ class TaskRuntime:
         provider ingress: callers own the visibility cursor and durability
         fences, so observers cannot delay each ordinary executor emission.
 
-        Tolerant of legacy task dicts inserted directly into ``_tasks``
-        (e.g. older test code) that may not have all the standard fields.
+        Process-local producers may supply both ``expected_task`` (their exact
+        carrier, not a copy) and ``user_id``. A replaced or retired carrier
+        returns None without appending or pushing. Accepted events retain
+        the bound owner even if push delivery is delayed. This is not durable
+        attempt authority and cannot be combined with ``before_push``.
+
+        Legacy id-only callers retain their existing publication contract.
         """
         check_publication()
-        task = self.get(task_id)
+        if expected_task is not None:
+            if before_push is not None:
+                raise ValueError('Owned replay append cannot run a persistence callback')
+            user_id = require_user_id(user_id, context='TaskRuntime.append_event')
+            task = expected_task
+        else:
+            if user_id is not None:
+                raise ValueError('Owned replay append requires the exact task carrier')
+            task = self.get(task_id)
         if not task:
             return None
         # Standard event envelope. These fields are additive and stable across
@@ -860,16 +875,12 @@ class TaskRuntime:
         request_id = task.get('_requestId') or (task.get('meta') or {}).get('requestId')
         if request_id:
             event.setdefault('requestId', request_id)
-        # The stall-reap clock: every event is proof of life.
-        trimmed = 0
         oversized_event_bytes = 0
         serialization_error = None
         with task['events_lock'], publication_commit():
-
-            task['updated_at'] = time.time()
-            events = task.setdefault('events', [])
-            retained_sizes, retained_bytes = self._reconcile_event_retention(
-                task, events)
+            if user_id is None:
+                task['updated_at'] = time.time()  # legacy liveness timing
+            events = task.get('events', [])
             try:
                 hinted_next_seq = int(task.get('_eventNextSeq') or 0)
             except (TypeError, ValueError, OverflowError, RecursionError) as exc:
@@ -906,48 +917,61 @@ class TaskRuntime:
                 # their normal typed failure and reconciliation behavior.
                 event_bytes = self.max_event_bytes + 1
                 serialization_error = exc
-            events.append(event)
-            retained_sizes.append(event_bytes)
-            retained_bytes += event_bytes
-            seq = next_seq
-            task['_eventNextSeq'] = seq + 1
-            if event_bytes > self.max_event_bytes:
-                # A rolling replay window must remain one contiguous suffix.
-                # Dropping only the newest event would make next_cursor move
-                # backwards, so an individually oversized event resets the
-                # entire reconstructible window at its next absolute seq.
-                oversized_event_bytes = event_bytes
-                trimmed = len(events)
-                events.clear()
-                retained_sizes.clear()
-                retained_bytes = 0
-            else:
-                trimmed = max(0, len(events) - self.max_events)
-                retained_after_trim = retained_bytes - sum(
-                    retained_sizes[:trimmed])
-                # Keep at least the newest valid event intact even when it is
-                # larger than the ordinary tail target. Its separate finite
-                # single-event ceiling remains the hard per-task bound.
-                while (retained_after_trim > self.max_event_buffer_bytes
-                       and trimmed < len(events) - 1):
-                    retained_after_trim -= retained_sizes[trimmed]
-                    trimmed += 1
-                if trimmed:
-                    del retained_sizes[:trimmed]
-                    retained_bytes = retained_after_trim
-                del events[:trimmed]
-            task['_eventRetainedBytes'] = retained_bytes
-            if events:
-                try:
-                    task['_eventBaseSeq'] = int(events[0].get(
-                        TASK_REPLAY_EVENT_SEQUENCE_FIELD, seq + 1 - len(events)))
-                except (AttributeError, TypeError, ValueError) as exc:
-                    logger.debug('[TaskRuntime:%s] invalid retained base '
-                                 'sequence task=%s: %s',
-                                 self.kind, task_log_tag(task_id), exc)
-                    task['_eventBaseSeq'] = seq + 1 - len(events)
-            else:
-                task['_eventBaseSeq'] = seq + 1
+            # Use the exact carrier as the local generation. Registry
+            # membership and replay mutation share create/remove/eviction's
+            # lock. New-frame serialization, persistence, and push stay out.
+            with (self._lock if user_id is not None else nullcontext()):
+                if user_id is not None:
+                    if self._tasks.get(task_id) is not task or task.get('_userId') != user_id:
+                        return None
+                    task['updated_at'] = time.time()  # only accepted events prove liveness
+                task.setdefault('events', events)
+                retained_sizes, retained_bytes = self._reconcile_event_retention(
+                    task, events)
+                events.append(event)
+                retained_sizes.append(event_bytes)
+                retained_bytes += event_bytes
+                seq = next_seq
+                task['_eventNextSeq'] = seq + 1
+                if event_bytes > self.max_event_bytes:
+                    # A rolling replay window must remain one contiguous suffix.
+                    # Dropping only the newest event would make next_cursor move
+                    # backwards, so an individually oversized event resets the
+                    # entire reconstructible window at its next absolute seq.
+                    oversized_event_bytes = event_bytes
+                    trimmed = len(events)
+                    events.clear()
+                    retained_sizes.clear()
+                    retained_bytes = 0
+                else:
+                    trimmed = max(0, len(events) - self.max_events)
+                    retained_after_trim = retained_bytes - sum(
+                        retained_sizes[:trimmed])
+                    # Keep at least the newest valid event intact even when it is
+                    # larger than the ordinary tail target. Its separate finite
+                    # single-event ceiling remains the hard per-task bound.
+                    while (retained_after_trim > self.max_event_buffer_bytes
+                           and trimmed < len(events) - 1):
+                        retained_after_trim -= retained_sizes[trimmed]
+                        trimmed += 1
+                    if trimmed:
+                        del retained_sizes[:trimmed]
+                        retained_bytes = retained_after_trim
+                    del events[:trimmed]
+                task['_eventRetainedBytes'] = retained_bytes
+                if events:
+                    try:
+                        task['_eventBaseSeq'] = int(events[0].get(
+                            TASK_REPLAY_EVENT_SEQUENCE_FIELD, seq + 1 - len(events)))
+                    except (AttributeError, TypeError, ValueError) as exc:
+                        logger.debug('[TaskRuntime:%s] invalid retained base '
+                                     'sequence task=%s: %s',
+                                     self.kind, task_log_tag(task_id), exc)
+                        task['_eventBaseSeq'] = seq + 1 - len(events)
+                else:
+                    task['_eventBaseSeq'] = seq + 1
+                if user_id is not None and task.get('status') == 'pending':
+                    task['status'] = 'running'
             if oversized_event_bytes and not task.get('_eventOversizeWarned'):
                 task['_eventOversizeWarned'] = True
                 if serialization_error is not None:
@@ -970,7 +994,7 @@ class TaskRuntime:
                              self.kind, exc)
         # Auto-transition pending → running on first event. Skip silently
         # for legacy dicts that have no 'status' key.
-        if task.get('status') == 'pending':
+        if user_id is None and task.get('status') == 'pending':
             with self._lock:
                 if task.get('status') == 'pending':
                     task['status'] = 'running'
@@ -1047,7 +1071,9 @@ class TaskRuntime:
                     self.push_channel,
                     task_id,
                     event,
-                    user_id=int(task['_userId']),
+                    # Route the accepted publication, not whoever owns this
+                    # text id at delivery time.
+                    user_id=user_id if user_id is not None else int(task['_userId']),
                 )
             except Exception as e:
                 logger.debug('[TaskRuntime:%s] push_event failed task=%s: %s',

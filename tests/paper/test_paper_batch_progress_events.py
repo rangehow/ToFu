@@ -536,3 +536,224 @@ report();
     run_harness(
         target_js=os.path.join(JS_DIR, 'ui', 'tool_rounds.js'),
         body_js=body, expect_pass=2, label='paper batch retained renderer')
+
+
+@pytest.fixture(params=['report', 'recommend'])
+def paper_progress_lane(request, monkeypatch):
+    """Bind both real event sinks to a disposable registry, not the service bus."""
+    from lib.agent_core import push, task_abort_signal
+    from lib.agent_core.task_runtime import TaskRuntime
+    from lib.paper import recommend_runtime, report_runtime
+
+    lane = request.param
+    runtime = TaskRuntime(f'paper-{lane}', push_channel='paper')
+    monkeypatch.setattr(task_abort_signal, 'ensure_watcher', lambda: None)
+    if lane == 'report':
+        monkeypatch.setattr(report_runtime, '_report_runtime', runtime)
+        append = report_runtime._append_report_event
+    else:
+        monkeypatch.setattr(recommend_runtime, '_recommend_runtime', runtime)
+        append = recommend_runtime._append_recommend_event
+
+    pushed = []
+
+    def capture(channel, task_id, event, *, user_id):
+        pushed.append((channel, task_id, user_id, dict(event)))
+
+    monkeypatch.setattr(push, 'push_event', capture)
+
+    def bind(task, backend):
+        monkeypatch.setattr(tools, 'load_paper_search_backend', backend.backend)
+        _, documents = tools.freeze_paper_tool_epoch(tools.build_research_tool_schemas())
+        messages = []
+        kwargs = dict(user_question='synthetic context', abort_signal=task['abort_event'],
+                      result_budget=tools.PaperToolResultBudgetV2(),
+                      on_tool_event=lambda event: append(task, event),
+                      paper_tool_executor=tools.execute_paper_tool)
+        if lane == 'report':
+            execute = tools.make_paper_task_tool_executor(
+                task, messages, exec_shim={'_toolContractDocumentsByName': documents},
+                log_prefix='synthetic', include_llm_round=True, **kwargs)
+        else:
+            execute = tools.make_research_tool_executor(
+                messages, contract_documents_for_round=lambda _round: documents, **kwargs)
+        return execute, messages
+
+    return runtime, bind, pushed
+
+
+def _new_progress_carrier(runtime, owner, task_id=None):
+    task = runtime.create(task_id=task_id, user_id=owner)
+    runtime.update_fields(task['id'], fields={
+        'task_id': task['id'], 'round_counter': 0, 'tool_rounds': []})
+    return task
+
+
+def _synthetic_call(call_id, name, values):
+    batch_key, item_key = ('queries', 'query') if name == 'web_search' else ('urls', 'url')
+    args = {batch_key: [{item_key: value} for value in values]}
+    return {'id': call_id, 'function': {'name': name, 'arguments': json.dumps(args)}}
+
+
+@pytest.mark.parametrize('tool_name', ['web_search', 'fetch_url'])
+def test_submit_failure_keeps_its_outcome_after_owned_stop(
+        monkeypatch, paper_progress_lane, tool_name):
+    from lib.observability import InstrumentedThreadPoolExecutor
+
+    runtime, bind, pushed = paper_progress_lane
+    task = _new_progress_carrier(runtime, 771)
+    task_id = task['id']
+    values = ['rejected-by-pool', 'ok', 'worker-failed', 'stop-skipped']
+    if tool_name == 'web_search':
+        backend = FakeSearch({(values[2], ''): RuntimeError('synthetic provider failure')})
+    else:
+        values = [f'https://example.invalid/{value}' for value in values]
+        backend = FakeFetch(fail=[values[2]])
+    execute, messages = bind(task, backend)
+    real_submit = InstrumentedThreadPoolExecutor.submit
+    submitted, entered = [], []
+
+    def submit(pool, fn, *args, **kwargs):
+        submitted.append(len(submitted) + 1)
+        if submitted[-1] == 1:
+            assert not task['abort_event'].is_set()
+            raise RuntimeError('synthetic submission refusal')
+        if submitted[-1] == 4:
+            # Complete both genuinely admitted workers before Stop; the
+            # shared collector has not consumed any receipts yet.
+            entered[0].result(timeout=5)
+            assert type(entered[1].exception(timeout=5)) is RuntimeError
+            assert runtime.abort_owned(task_id, user_id=771, expected_task=task)
+        future = real_submit(pool, fn, *args, **kwargs)
+        entered.append(future)
+        return future
+
+    monkeypatch.setattr(InstrumentedThreadPoolExecutor, 'submit', submit)
+    call_id = 'call-synthetic-id'
+    execute(0, _synthetic_call(call_id, tool_name, values))
+
+    assert submitted == [1, 2, 3, 4] and len(entered) == 3
+    calls = [call[0] for call in backend.calls] if tool_name == 'web_search' else backend.calls
+    assert sorted(calls) == sorted(values[1:3])
+    events = runtime.poll(task_id, 0)['events']
+    frames = progress(events)
+    assert [event['batchDone'] for event in frames] == [1, 2, 3, 4]
+    assert all(event['batchTotal'] == 4 and event['toolCallId'] == call_id
+               and event['roundNum'] == 1 for event in frames)
+    assert {event['batchItem']: (event['batchOk'], event['detail'].rsplit(' · ', 1)[1])
+            for event in frames} == {
+                'item 1': (False, 'failed'), 'item 2': (True, 'ok'),
+                'item 3': (False, 'failed'), 'item 4': (False, 'cancelled')}
+    assert frames == [event for _, tid, owner, event in pushed
+                      if tid == task_id and owner == 771 and event['type'] == 'tool_progress']
+    if tool_name == 'web_search':
+        assert not messages and not any(event['type'] == 'tool_done' for event in events)
+
+
+@pytest.mark.parametrize('pause_at', ['append_entry', 'event_lock', 'replay_write', 'push'])
+def test_progress_publication_uses_the_registered_owner_and_generation(
+        monkeypatch, paper_progress_lane, pause_at):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from lib.agent_core import push
+
+    runtime, bind, pushed = paper_progress_lane
+    old = _new_progress_carrier(runtime, 771)
+    task_id = old['id']
+    fake = FakeSearch()
+    execute, messages = bind(old, fake)
+    original_append = runtime.append_event
+    original_push = push.push_event
+    original_lock = old['events_lock']
+    paused, resume = threading.Event(), threading.Event()
+    caller = threading.local()
+    old_id = 'old-synthetic-call'
+
+    def old_progress(event):
+        return event.get('type') == 'tool_progress' and event.get('toolCallId') == old_id
+
+    def wait_for_replacement():
+        paused.set()
+        assert resume.wait(10), 'synthetic replacement was not released'
+
+    def append_event(tid, event, **kwargs):
+        if not old_progress(event):
+            return original_append(tid, event, **kwargs)
+        if pause_at == 'append_entry':
+            # The candidate's sink has already returned from get_owned here.
+            wait_for_replacement()
+        caller.appending = True
+        try:
+            return original_append(tid, event, **kwargs)
+        finally:
+            caller.appending = False
+
+    class ObservedEventLock:
+        def __enter__(self):
+            if pause_at == 'event_lock' and getattr(caller, 'appending', False):
+                # The candidate has also taken its own get() snapshot here.
+                # Moving the ordinary lookup into append_event isn't enough.
+                wait_for_replacement()
+            return original_lock.__enter__()
+
+        def __exit__(self, *error):
+            return original_lock.__exit__(*error)
+
+    class ObservedReplay(list):
+        def append(self, event):
+            if pause_at == 'replay_write' and old_progress(event):
+                wait_for_replacement()
+            return super().append(event)
+
+    def capture(channel, tid, event, *, user_id):
+        if pause_at == 'push' and old_progress(event):
+            wait_for_replacement()
+        return original_push(channel, tid, event, user_id=user_id)
+
+    monkeypatch.setattr(runtime, 'append_event', append_event)
+    monkeypatch.setitem(old, 'events_lock', ObservedEventLock())
+    monkeypatch.setitem(old, 'events', ObservedReplay())
+    monkeypatch.setattr(push, 'push_event', capture)
+
+    with ThreadPoolExecutor(max_workers=1) as conductor:
+        worker = conductor.submit(execute, 0, _synthetic_call(old_id, 'web_search', ['old query']))
+        try:
+            assert paused.wait(10), 'real producer failed to reach the publication boundary'
+            if pause_at == 'replay_write':
+                # At the actual list mutation, this other thread must not be
+                # able to acquire the same lock that authorizes replacement.
+                # An ordinary re-read, even just before mutation, fails this.
+                could_replace = runtime._lock.acquire(blocking=False)
+                if could_replace:
+                    runtime._lock.release()
+                assert not could_replace, 'registry is unguarded during replay mutation'
+                resume.set()
+                worker.result(timeout=10)
+            assert runtime.get_owned(task_id, user_id=771) is old
+            assert runtime.finish(task_id, expected_task=old, result='synthetic terminal')
+            replacement = _new_progress_carrier(runtime, 772, task_id)
+            assert runtime.get_owned(task_id, user_id=772) is replacement
+        finally:
+            resume.set()
+        worker.result(timeout=10)
+
+    assert fake.calls == [('old query', '', 'auto')]
+    assert messages[-1]['tool_call_id'] == old_id  # publishing is not execution admission
+    assert runtime.poll(task_id, 0)['events'] == []
+    # An append accepted before replacement is not dropped: its delayed push
+    # still belongs to owner 771. A post-replacement append is never accepted.
+    old_pushed = [(channel, tid, owner, event) for channel, tid, owner, event in pushed
+                  if old_progress(event)]
+    if pause_at in {'push', 'replay_write'}:
+        assert old_pushed == [('paper', task_id, 771, progress(old['events'])[0])]
+    else:
+        assert progress(old['events']) == []
+        assert old_pushed == []
+
+    new_execute, _ = bind(replacement, fake)
+    new_execute(0, _synthetic_call('new-synthetic-call', 'web_search', ['new query']))
+    new_frames = progress(runtime.poll(task_id, 0)['events'])
+    assert [event['toolCallId'] for event in new_frames] == ['new-synthetic-call']
+    assert [(tid, owner, event) for _, tid, owner, event in pushed
+            if event.get('type') == 'tool_progress' and not old_progress(event)] == [
+                (task_id, 772, new_frames[0])]

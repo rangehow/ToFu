@@ -137,23 +137,15 @@ def _append_report_event(task, event):
     """Append an event to the task's event log. Thread-safe.
 
     Every event gets a monotonic `seq` so pollers can resume from a cursor.
-    Also pushes to the global WebSocket channel for real-time delivery
-    (handled by TaskRuntime when push_channel='paper'). A stale producer whose
-    task id was recycled for another owner is fenced out: its late events must
-    not reach the replacement task's replay or push surfaces.
+    TaskRuntime commits replay against this exact carrier and owner, then
+    routes push to the same owner without looking up the text id again.
+    This permits postpasses on the retained report, not on a replacement.
     """
     task_id = task.get('task_id')
     owner = task.get('_userId')
-    if not isinstance(task_id, str) or not task_id:
+    if not isinstance(task_id, str) or not task_id or type(owner) is not int or owner < 1:
         return
-    if isinstance(owner, int) and not isinstance(owner, bool) and owner > 0:
-        try:
-            current = _report_runtime.get_owned(task_id, user_id=owner)
-        except (TypeError, ValueError):
-            return
-        if current is not task:
-            return
-    _report_runtime.append_event(task_id, event)
+    _report_runtime.append_event(task_id, event, expected_task=task, user_id=owner)
 
 
 def _cleanup_stale_report_tasks():

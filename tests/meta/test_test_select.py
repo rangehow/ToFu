@@ -9,7 +9,7 @@ pytestmark = pytest.mark.unit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-_SCRIPT = os.path.join(ROOT, 'scripts', 'test_select.py')
+_SCRIPT = os.path.join(ROOT, 'scripts/test_select.py')
 
 
 def _load():
@@ -713,10 +713,11 @@ def test_selected_specs_without_a_runner_fail_closed(selection_repo, tmp_path):
 
 
 @pytest.mark.parametrize(('test_path', 'script_path'), [
+    ('tests/meta/test_test_select.py', _p('scripts', 'test_select.py')),
     ('tests/meta/test_remote_cargo.py', 'scripts/remote_cargo.py'),
     ('tests/meta/test_local_rust_differential.py', 'packages/tofu-core-rs/scripts/differential.py'),
 ])
-def test_rust_script_change_selects_its_real_executable_specification(test_path, script_path):
+def test_script_change_selects_its_real_executable_specification(test_path, script_path):
     with open(os.path.join(ROOT, test_path), encoding='utf-8') as stream:
         refs = ts.refs_of_test_file(stream.read())
     assert script_path in refs

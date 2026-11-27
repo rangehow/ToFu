@@ -112,17 +112,17 @@ are **unknown**. Only the `env -i` scratch runs recorded here are asserted
 isolated; no real data or logs were opened for this evidence.
 
 Revision provenance: the original candidate `0bb00e12` has parent
-`9f88ca21`; its merge `b17413f`, `bd1daa56`, `106e3efe`, `4fc35276`, and
-`0c9dd72e` are private checkpoint-branch commits, not commits on the shared
-`main`. This worktree merged shared `main` at `940babe9` for verification only.
-The identifier `98a9ea2` from the earlier task text is not a Git object in this
-repository and is not a valid reference for this work.
+`9f88ca21`; its merge `b17413f`, `bd1daa56`, `106e3efe`, `4fc35276`,
+`0c9dd72e`, and this rework are private checkpoint-branch commits, not commits
+on shared `main`. This worktree merged shared `main` at `519d39ed` for
+verification only. The identifier `98a9ea2` from the earlier task text is not a
+Git object in this repository and is not a valid reference for this work.
 
-Verification at this rework: the focused isolated run passed 264 tests with
-zero non-loopback socket/DNS guard events; the broader adjacent run had 537
+Verification at this rework: the focused isolated run passed 265 tests with
+zero non-loopback socket/DNS guard events; the broader adjacent run had 538
 passed, 11 skipped, 4 deselected and one pre-existing failure,
 `test_browser_task_queue_stop.py::test_success_and_extension_failure_without_stop`,
-reproduced unchanged in a clean checkout of shared `main` at `940babe9` (the
+reproduced unchanged in a clean checkout of shared `main` at `519d39ed` (the
 test still expects the raw extension error text while the handler now returns
 a redacted typed error). The old false-positive baseline was reproduced from
 `0bb00e12`: with a plugin removing `browser_command_policy_refusal`, the old

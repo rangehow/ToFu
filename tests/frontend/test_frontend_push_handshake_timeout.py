@@ -34,6 +34,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tempfile
 
 import pytest
 
@@ -152,19 +153,16 @@ console.log(out.join('\n'));
 
 
 def _run_harness(push_js_path: str) -> subprocess.CompletedProcess:
-    harness = os.path.join(HERE, '_push_handshake_timeout_harness.js')
-    with open(harness, 'w') as f:
-        f.write(_HARNESS)
-    try:
+    # A unique scratch dir keeps parallel workers (and repeated runs) from
+    # removing each other's harness while node is still loading it.
+    with tempfile.TemporaryDirectory(prefix='tofu-push-handshake-') as scratch:
+        harness = os.path.join(scratch, 'harness.js')
+        with open(harness, 'w') as f:
+            f.write(_HARNESS)
         return subprocess.run(
             ['node', harness, push_js_path],
             capture_output=True, text=True, timeout=60,
         )
-    finally:
-        try:
-            os.remove(harness)
-        except OSError:
-            pass
 
 
 @pytest.mark.skipif(not _node_available(), reason='node not installed')

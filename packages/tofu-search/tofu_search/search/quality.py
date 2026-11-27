@@ -231,6 +231,10 @@ def _classify_text(query, text):
     anchors = [s for s in subjects if _contains_subject(s, text)]
     identifier_subjects = [s for s in subjects if any(c.isdigit() for c in s)]
     identifier_present = not identifier_subjects or any(s in anchors for s in identifier_subjects)
+    # A generic shared term such as "atomics" cannot verify a different
+    # symbolic language. Evaluate in this source, not the URL or Page Links.
+    symbolic = _SYMBOLIC_IDENTIFIER.findall(query_subject(_serp_identifier_query(query)))
+    symbolic_present = not symbolic or any(_contains_subject(s, text) for s in symbolic)
     quoted = set(_quoted_subjects(query))
     # Bare all-caps generic acronyms (API, CPU, ...) cannot independently
     # establish a substantive multi-term subject. Concrete model IDs, quoted
@@ -244,7 +248,7 @@ def _classify_text(query, text):
     # Term overlap cannot establish a quoted phrase when its literal is absent
     # or reordered. Alternative OR branches are assessed separately below.
     quoted_present = all(_contains_subject(subject, text) for subject in quoted)
-    strong = identifier_present and quoted_present and (subject_present or bool(matched and (
+    strong = identifier_present and symbolic_present and quoted_present and (subject_present or bool(matched and (
         (len(terms) <= 2 and not quoted) or
         (len(matched) >= 2 and coverage >= 0.4 and
          (len(terms) < 4 or matched - _GENERIC_TERMS)))))

@@ -114,6 +114,16 @@ def test_url_safety_hook_exception_blocks_without_echo(monkeypatch):
     _assert_fail_closed(result)
 
 
+def test_unreadable_url_settings_blocks_without_echo(monkeypatch):
+    def unreadable():
+        raise OSError('synthetic unreadable settings with https://private.example/query')
+
+    monkeypatch.setattr('lib.search.url_access._entries', unreadable)
+    result = tool_hooks._blocked_url_hook(
+        'fetch_url', {'url': 'https://private.example/query'}, {})
+    _assert_fail_closed(result)
+
+
 def test_direct_safety_hook_policy_exception_blocks_without_echo(monkeypatch):
     monkeypatch.setattr('lib.search.url_access.blocked_text_message', _fail_policy)
     result = tool_hooks._blocked_url_hook(

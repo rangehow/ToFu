@@ -70,6 +70,21 @@ def test_failed_status_write_does_not_leave_a_ghost_bridge(local_bridge, store, 
         assert session.stop()
 
 
+def test_unregister_is_scoped_to_owner_and_channel(local_bridge):
+    wake = lambda: None
+    outbox.register_executor(OWNER, wake, channel='wechat')
+    outbox.register_executor(OWNER + 1, wake, channel='wechat')
+    outbox.register_executor(OWNER, wake, channel='qq')
+
+    assert outbox.unregister_executor(OWNER, wake, channel='wechat') is True
+    assert not outbox.local_executor(OWNER, 'wechat')
+    assert outbox.local_executor(OWNER + 1, 'wechat')
+    assert outbox.local_executor(OWNER, 'qq')
+    assert outbox.unregister_executor(OWNER, wake, channel='wechat') is False
+    assert outbox.local_executor(OWNER + 1, 'wechat')
+    assert outbox.local_executor(OWNER, 'qq')
+
+
 def test_an_old_session_cannot_unregister_a_replacement_bridge(local_bridge, store):
     entered, release = threading.Event(), threading.Event()
 

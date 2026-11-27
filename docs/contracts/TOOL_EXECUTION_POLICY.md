@@ -238,6 +238,18 @@ matched; the direct HTTP path may still be used under the canonical matcher.
 Matching is configuration, not a new tuning knob: no threshold, count or
 sampling behaviour was added.
 
+**Pre-tool safety hooks fail closed.** `register_pre_hook(..., fail_closed=True)`
+marks a safety-enforcement hook. If its policy cannot be
+read or evaluated, or it raises an ordinary exception, the common
+`run_pre_hooks` owner returns a safe blocking result before the handler,
+provider or browser/command queue; it does not log or expose the exception
+body, which may contain a URL. A cancellation still propagates as cancellation.
+The registered URL hook is marked this way, and its exception path returns the
+same observable refusal. Ordinary extension hooks without the marker retain
+the existing logged-continue contract, and an explicit allow, explicit block,
+empty rule set and normal ban change keep their existing results. The marker is
+part of hook registration policy, not a runtime setting or retry/tuning knob.
+
 **Alternatives rejected.** Keeping host-only matching and adding a second
 `skip_url_prefixes` setting would split one operator intent across two lists
 and require every consumer to learn both; blocking whole hosts would break
@@ -248,7 +260,9 @@ pages would leak the URL and snippet before filtering and cost a page read.
 (grammar, boundary and precedence, run against the generated copy) and
 `test_url_blocklist_surfaces.py` and `test_reader_handlers.py` (bans versus
 fetch-quality skips), `tests/tasks_pkg/test_url_blocklist_hook.py` (shell and
-browser refusals), `tests/search/test_saved_domain_lists.py` (schema-1 read,
+browser refusals), `tests/tasks_pkg/test_prehook_safety_fail_closed.py`
+(policy-reader failures, zero provider/queue effects, cancellation and ordinary
+optional-hook tolerance), `tests/search/test_saved_domain_lists.py` (schema-1 read,
 import-time lists and the shell hook), `tests/search/test_search_settings.py`
 (entry normalisation), `tests/optimizer/test_optimizer.py` (the optimizer
 writes fetch-quality skips only), `tests/evaluations/test_tb_source_guard.py`

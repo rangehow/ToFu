@@ -282,6 +282,20 @@ def test_a_connected_account_without_a_hosted_bridge_is_never_sendable():
     assert unknown['send_refusal']['code'] == 'channel_bridge_unverified'
 
 
+@pytest.mark.parametrize('state', ['error', 'disconnected', 'starting'])
+def test_a_recovering_bot_does_not_tell_the_owner_to_reconnect(state):
+    from lib.router.watchdog.snapshot import channel_health
+    account = {'enabled': True, 'status': {
+        'state': state, 'detail': 'session failed: NetworkRoutesExhausted'}}
+    view = channel_health('wechat', account, 'not_hosted')
+    assert not view['can_send']
+    assert view['detail'] == 'session failed: NetworkRoutesExhausted'
+    assert view['send_refusal']['code'] == 'channel_bridge_not_hosted'
+    recovery = view['send_refusal']['recovery']
+    assert 'supervisor' in recovery and 'not proof' in recovery
+    assert 'Ask the owner to reconnect' not in recovery
+
+
 def test_a_not_hosted_bridge_makes_the_channel_unhealthy():
     from lib.router.watchdog.snapshot import channel_health, needs_review
     account = {'enabled': True, 'status': {'state': 'connected'}}

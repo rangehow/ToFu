@@ -744,11 +744,14 @@ def test_report_missing_markdown_renderer_falls_back_without_stranded_focus(brow
     context, page, requests, errors = _page(browser, owners, application_css, report_source, 'report-final')
     try:
         header = page.locator('.ptool-panel-header'); header.focus(); header.press('Enter')
+        page.evaluate('window.previousHeader=document.querySelector(".ptool-panel-header")')
         page.evaluate("""() => {setReportRenderer(null); reportStream.fullText='<synthetic>';
           reportStream._lastRenderedLen=-1; paintReport();}""")
         assert page.locator('#paperReportContent pre').text_content() == '<synthetic>'
         assert page.locator('#paperReportContent pre synthetic').count() == 0
-        assert page.locator('#paperReportContent').evaluate('(node)=>document.activeElement===node')
+        assert page.evaluate('document.querySelector(".ptool-panel-header")===previousHeader')
+        assert _expanded_ax(_header_ax(context, page)) == ('button', True, True)
+        assert page.locator('.ptool-panel [data-prn]').count() == 4
         assert not requests and not errors
     finally:
         context.close()

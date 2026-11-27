@@ -197,23 +197,28 @@ function reconcilePaperQAMessage(root: QAElement, html: string, rounds: QAToolRo
     const key = String(round.roundNum);
     owners.set(key, owners.has(key) ? undefined : round);
   }
-  type Batch = { node: HTMLElement; key: string; ids: (QAToolRound | undefined)[]; valid: boolean };
+  type Batch = { node: HTMLElement; key: string; slots: QASlot[]; ids: (QAToolRound | undefined)[]; valid: boolean; ambiguous: boolean };
   const collect = (parent: ParentNode, existing: boolean): Batch[] => {
     const entries = Array.from(parent.querySelectorAll<HTMLElement>('.ptool-turn'))
-      .map(node => ({ node, key: node.dataset.llmRound ?? '',
-        ids: Array.from(node.querySelectorAll<QASlot>('[data-prn]'))
-          .filter(slot => slot.closest('.ptool-turn') === node)
-          .map(slot => existing ? slot._paperRoundOwner : owners.get(slot.dataset.prn ?? '')), valid: true }));
+      .map(node => {
+        const slots = Array.from(node.children).filter(child => child.hasAttribute('data-prn')) as QASlot[];
+        return { node, key: node.dataset.llmRound ?? '', slots,
+          ids: slots.map(slot => existing ? slot._paperRoundOwner : owners.get(slot.dataset.prn ?? '')),
+          valid: true, ambiguous: false };
+      });
     const counts = new Map<QAToolRound | undefined, number>();
     for (const entry of entries) for (const id of entry.ids) counts.set(id, (counts.get(id) ?? 0) + 1);
-    for (const entry of entries) entry.valid = Boolean(entry.key) && !/#\d+$/.test(entry.key)
-      && entry.ids.length > 0 && entry.ids.every(id => Boolean(id) && counts.get(id) === 1);
+    for (const entry of entries) {
+      const unique = (id: QAToolRound | undefined) => Boolean(id) && counts.get(id) === 1;
+      entry.valid = Boolean(entry.key) && !/#\d+$/.test(entry.key) && entry.ids.some(unique);
+      entry.ambiguous = !entry.valid || !entry.ids.every(unique);
+    }
     return entries;
   };
   const old = collect(root, true), next = collect(template.content, false);
   const protectedKeys = [root, template.content].flatMap(parent =>
     Array.from(parent.querySelectorAll<HTMLElement>('[data-rich-key]')))
-    .filter(node => !node.hasAttribute('data-paper-batch-keyed'))
+    .filter(node => !node.hasAttribute('data-paper-batch-keyed') && !node.hasAttribute('data-paper-member-keyed'))
     .map(node => node.dataset.richKey ?? '');
   let prefix = 'paper-batch:';
   while (protectedKeys.some(key => key.startsWith(prefix))) prefix = '_' + prefix;
@@ -227,25 +232,64 @@ function reconcilePaperQAMessage(root: QAElement, html: string, rounds: QAToolRo
     return result;
   };
   const oldIndex = index(old), nextIndex = index(next);
-  root._qaBatchAmbiguous = next.some(entry => !entry.valid
+  const originalBatchKey = (node: HTMLElement) => node.hasAttribute('data-paper-batch-keyed')
+    ? node.dataset.paperBatchOriginalKey ?? '' : node.dataset.richKey ?? '';
+  root._qaBatchAmbiguous = next.some(entry => entry.ambiguous
     || (nextIndex.get(entry.key.replace(/#\d+$/, ''))?.length ?? 0) !== 1);
   for (const [side, entries, ownIndex, otherIndex] of
     [['old', old, oldIndex, nextIndex], ['new', next, nextIndex, oldIndex]] as const) {
     for (const entry of entries) {
-      if (entry.node.hasAttribute('data-rich-key') && !entry.node.hasAttribute('data-paper-batch-keyed')) continue;
       const base = entry.key.replace(/#\d+$/, '');
       const peers = ownIndex.get(base) ?? [], matches = otherIndex.get(base) ?? [];
       const match = matches[0];
       const shared = new Set(match?.ids ?? []);
       const stable = entry.valid && peers.length === 1 && matches.length === 1 && match.valid
-        && entry.key === match.key && entry.ids.some(id => shared.has(id));
+        && entry.key === match.key && originalBatchKey(entry.node) === originalBatchKey(match.node)
+        && entry.ids.some(id => Boolean(id) && shared.has(id));
+      entry.node.dataset.paperBatchOriginalKey = originalBatchKey(entry.node);
       entry.node.dataset.richKey = prefix + (stable ? 'stable:' + entry.key : side);
       entry.node.dataset.paperBatchKeyed = 'true';
     }
   }
+  // A surviving sibling justifies retaining the batch, not another slot.
+  // Reuse a member only if the same uniquely addressed object occurs on both
+  // sides; a same-number replacement receives a disjoint reconciliation key.
+  const members = (entries: Batch[]) => {
+    const result = new Map<QAToolRound, QASlot | null>();
+    for (const entry of entries) entry.ids.forEach((id, index) => {
+      if (id) result.set(id, result.has(id) ? null : entry.slots[index]);
+    });
+    return result;
+  };
+  const oldMembers = members(old), nextMembers = members(next);
+  // Keep any presenter-supplied explicit key as an additional identity fence.
+  const originalKey = (slot: QASlot) => slot.hasAttribute('data-paper-member-keyed')
+    ? slot.dataset.paperMemberOriginalKey ?? '' : slot.dataset.richKey ?? '';
+  const memberKeys = new Map<QAToolRound, string>();
+  for (const [id, previous] of oldMembers) {
+    const upcoming = nextMembers.get(id);
+    if (previous && upcoming && previous.dataset.prn === upcoming.dataset.prn
+        && originalKey(previous) === originalKey(upcoming)) {
+      memberKeys.set(id, prefix + 'member:stable:' + memberKeys.size);
+    }
+  }
+  for (const [side, entries] of [['old', old], ['new', next]] as const) {
+    let ordinal = 0;
+    for (const entry of entries) entry.slots.forEach((slot, index) => {
+      const id = entry.ids[index];
+      slot.dataset.paperMemberOriginalKey = originalKey(slot);
+      slot.dataset.richKey = (id && memberKeys.get(id)) || prefix + 'member:' + side + ':' + ordinal++;
+      slot.dataset.paperMemberKeyed = 'true';
+    });
+  }
   reconcileRichCardHtml(root, template.innerHTML);
-  root.querySelectorAll<QASlot>('.ptool-turn [data-prn]').forEach(slot => {
-    slot._paperRoundOwner = owners.get(slot.dataset.prn ?? '');
+  root.querySelectorAll<HTMLElement>('.ptool-turn').forEach(group => {
+    Array.from(group.children).forEach(child => {
+      if (child.hasAttribute('data-prn')) {
+        const slot = child as QASlot;
+        slot._paperRoundOwner = owners.get(slot.dataset.prn ?? '');
+      }
+    });
   });
   root._qaRoundOwners = rounds.slice();
 }

@@ -1122,17 +1122,26 @@ projection rather than counts, so same-count progress and results still paint;
 a `delta_reset` removes the discarded draft. An unavailable focused descendant
 falls back synchronously to its retained panel button, or the owning view
 container, only if focus has not already moved elsewhere. A new paper, message
-or stream cannot inherit an old disclosure. A grouped batch is retained only if its projected group key is
-unique on both sides and the same uniquely addressed projected round object
-survives; repeated, missing, rehydrated or fully replaced identities remount
-rather than borrowing a neighbour's state. This conservative rule can lose a
-nested fold on a reconstructed snapshot; it never invents identity from
-position. Stop retains its existing stopped/partial-report semantics.
+or stream cannot inherit an old disclosure. A grouped batch is retained only if
+its projected group key is unique on both sides and a uniquely addressed round
+object survives. Each direct round slot independently requires the same object,
+unchanged unique round address and compatible presenter key: one surviving
+sibling never authorizes state reuse for a replacement. Missing, duplicated or
+rehydrated member identities remount without discarding provably surviving
+siblings; nested `data-prn` in a tool card is not a round slot. Synthetic group
+keys for rounds without an LLM-round value are still scoped by the surviving
+object. This conservative rule can lose a nested fold on a reconstructed
+snapshot; it never invents identity from position. A final report retains its
+tools even without a Markdown renderer. Stop remains read-only and non-persistent,
+but a later authoritative partial snapshot repaints the stopped view, including
+same-length replacements; the existing replay cursor rejects older snapshots.
 Alternatives rejected: positional or label-based carryover can leak a choice to
 another message; saving another disclosure state or replacing the shared panel
 owner would create a competing authority. Offline Chromium exercises real Paper
 push/projection paths, AX state, focus, repeated identities, 101-round
-endpoints and lifecycle transitions in `tests/visual/test_visual_paper_panel_repaint.py`.
+endpoints and lifecycle transitions in `tests/visual/test_visual_paper_panel_repaint.py`;
+`tests/frontend/test_frontend_paper_repaint_identity.py` specifies per-member
+identity, plain-text fallback, stop/poll and reset focus in synthetic jsdom.
 
 ## Identity and ordering
 

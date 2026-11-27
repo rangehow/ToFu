@@ -553,15 +553,17 @@ function _reconcilePaperReportTools(root, html, rounds) {
   });
   function collect(parent, existing) {
     var entries = Array.from(parent.querySelectorAll('.ptool-turn')).map(function (node) {
-      return { node: node, key: node.dataset.llmRound || '', ids: Array.from(node.querySelectorAll('[data-prn]'))
-        .filter(function (slot) { return slot.closest('.ptool-turn') === node; })
-        .map(function (slot) { return existing ? slot._paperRoundOwner : owners.get(slot.dataset.prn || ''); }), valid: true };
+      var slots = Array.from(node.children).filter(function (child) { return child.hasAttribute('data-prn'); });
+      return { node: node, key: node.dataset.llmRound || '', slots: slots,
+        ids: slots.map(function (slot) { return existing ? slot._paperRoundOwner : owners.get(slot.dataset.prn || ''); }),
+        valid: true, ambiguous: false };
     });
     var counts = new Map();
     entries.forEach(function (entry) { entry.ids.forEach(function (id) { counts.set(id, (counts.get(id) || 0) + 1); }); });
     entries.forEach(function (entry) {
-      entry.valid = !!entry.key && !/#\d+$/.test(entry.key) && entry.ids.length > 0
-        && entry.ids.every(function (id) { return !!id && counts.get(id) === 1; });
+      function unique(id) { return !!id && counts.get(id) === 1; }
+      entry.valid = !!entry.key && !/#\d+$/.test(entry.key) && entry.ids.some(unique);
+      entry.ambiguous = !entry.valid || !entry.ids.every(unique);
     });
     return entries;
   }
@@ -574,29 +576,65 @@ function _reconcilePaperReportTools(root, html, rounds) {
     return result;
   }
   var old = collect(root, true), next = collect(template.content, false), oldIndex = index(old), nextIndex = index(next);
+  function originalBatchKey(node) {
+    return node.hasAttribute('data-paper-batch-keyed') ? (node.dataset.paperBatchOriginalKey || '') : (node.dataset.richKey || '');
+  }
   root._paperBatchAmbiguous = next.some(function (entry) {
-    return !entry.valid || (nextIndex.get(entry.key.replace(/#\d+$/, '')) || []).length !== 1;
+    return entry.ambiguous || (nextIndex.get(entry.key.replace(/#\d+$/, '')) || []).length !== 1;
   });
   var protectedKeys = [root, template.content].flatMap(function (parent) {
     return Array.from(parent.querySelectorAll('[data-rich-key]'));
-  }).filter(function (node) { return !node.hasAttribute('data-paper-batch-keyed'); })
-    .map(function (node) { return node.dataset.richKey || ''; });
+  }).filter(function (node) {
+    return !node.hasAttribute('data-paper-batch-keyed') && !node.hasAttribute('data-paper-member-keyed');
+  }).map(function (node) { return node.dataset.richKey || ''; });
   var prefix = 'paper-batch:';
   while (protectedKeys.some(function (key) { return key.startsWith(prefix); })) prefix = '_' + prefix;
   [['old', old, oldIndex, nextIndex], ['new', next, nextIndex, oldIndex]].forEach(function (side) {
     side[1].forEach(function (entry) {
-      if (entry.node.hasAttribute('data-rich-key') && !entry.node.hasAttribute('data-paper-batch-keyed')) return;
       var base = entry.key.replace(/#\d+$/, ''), peers = side[2].get(base) || [], matches = side[3].get(base) || [];
       var match = matches[0], shared = new Set(match ? match.ids : []);
       var stable = entry.valid && peers.length === 1 && matches.length === 1 && match.valid
-        && entry.key === match.key && entry.ids.some(function (id) { return shared.has(id); });
+        && entry.key === match.key && originalBatchKey(entry.node) === originalBatchKey(match.node)
+        && entry.ids.some(function (id) { return !!id && shared.has(id); });
+      entry.node.dataset.paperBatchOriginalKey = originalBatchKey(entry.node);
       entry.node.dataset.richKey = prefix + (stable ? 'stable:' + entry.key : side[0]);
       entry.node.dataset.paperBatchKeyed = 'true';
     });
   });
+  // Batch continuity does not authorize reusing a replaced member. Pair
+  // only the same unique projected object at the same task-local address.
+  function members(entries) {
+    var result = new Map();
+    entries.forEach(function (entry) { entry.ids.forEach(function (id, index) {
+      if (id) result.set(id, result.has(id) ? null : entry.slots[index]);
+    }); });
+    return result;
+  }
+  var oldMembers = members(old), nextMembers = members(next), memberKeys = new Map();
+  function originalKey(slot) {
+    return slot.hasAttribute('data-paper-member-keyed') ? (slot.dataset.paperMemberOriginalKey || '') : (slot.dataset.richKey || '');
+  }
+  oldMembers.forEach(function (previous, id) {
+    var upcoming = nextMembers.get(id);
+    if (previous && upcoming && previous.dataset.prn === upcoming.dataset.prn
+        && originalKey(previous) === originalKey(upcoming)) {
+      memberKeys.set(id, prefix + 'member:stable:' + memberKeys.size);
+    }
+  });
+  [['old', old], ['new', next]].forEach(function (side) {
+    var ordinal = 0;
+    side[1].forEach(function (entry) { entry.slots.forEach(function (slot, index) {
+      var id = entry.ids[index];
+      slot.dataset.paperMemberOriginalKey = originalKey(slot);
+      slot.dataset.richKey = (id && memberKeys.get(id)) || prefix + 'member:' + side[0] + ':' + ordinal++;
+      slot.dataset.paperMemberKeyed = 'true';
+    }); });
+  });
   reconcileRichCardHtml(root, template.innerHTML);
-  root.querySelectorAll('.ptool-turn [data-prn]').forEach(function (slot) {
-    slot._paperRoundOwner = owners.get(slot.dataset.prn || '');
+  root.querySelectorAll('.ptool-turn').forEach(function (group) {
+    Array.from(group.children).forEach(function (slot) {
+      if (slot.hasAttribute('data-prn')) slot._paperRoundOwner = owners.get(slot.dataset.prn || '');
+    });
   });
   root._paperRoundOwners = rounds.slice();
 }
@@ -648,6 +686,40 @@ function _restorePaperReportFocus(container, focused) {
   container.focus({ preventScroll: true });
 }
 
+/* A final article, including the plain-text fallback, keeps the same stream's
+ * tool zone. Reopened cached reports have no stream and therefore no timeline. */
+function _preparePaperReportFinalTools(container, view) {
+  var stream = view.stream, timelineHtml = '';
+  try {
+    if (stream) timelineHtml = _paperReportToolHtml(stream, false);
+  } catch (error) {
+    console.warn('[Paper:Report] timeline render failed (non-fatal):', error);
+  }
+  var toolZone = Array.from(container.children).find(function (child) {
+    return child.classList.contains('paper-report-tools');
+  });
+  var scope = stream ? _paperReportScope(stream, view) : '';
+  var sameStream = !!(stream && toolZone && toolZone._paperReportStream === stream
+    && toolZone._paperReportScope === scope);
+  if (timelineHtml) {
+    if (!sameStream) {
+      toolZone = document.createElement('div');
+      toolZone.className = 'paper-report-tools';
+      toolZone.id = view.idPrefix + 'ToolZone';
+      toolZone._paperReportStream = stream;
+      toolZone._paperReportScope = scope;
+    }
+    _reconcilePaperReportTools(toolZone, timelineHtml, stream.toolRounds);
+    toolZone._paperToolHtml = timelineHtml;
+  } else {
+    toolZone = null;
+  }
+  for (var child of Array.from(container.children)) {
+    if (child !== toolZone) child.remove();
+  }
+  if (toolZone && toolZone.parentElement !== container) container.prepend(toolZone);
+}
+
 /** Render a FINAL report into `container`: markdown + TOC sidebar + callouts +
  *  framed figures + finish-tag badge. `container` is the scroll element
  *  (.paper-report-content or #reportBodyContent). `meta` (optional) drives the
@@ -662,7 +734,10 @@ function _renderFinalReport(container, text, meta, view) {
   if (typeof renderMarkdown !== 'function') {
     var fallbackFocus = container.contains(container.ownerDocument.activeElement)
       ? container.ownerDocument.activeElement : null;
-    container.innerHTML = '<pre>' + escapeHtml(text || '') + '</pre>';
+    _preparePaperReportFinalTools(container, view);
+    var fallbackBody = document.createElement('pre');
+    fallbackBody.textContent = text || '';
+    container.appendChild(fallbackBody);
     _restorePaperReportFocus(container, fallbackFocus);
     return;
   }
@@ -709,47 +784,10 @@ function _renderFinalReport(container, text, meta, view) {
   syncReportFinishTag(article, meta);
   var tocHTML = buildReportTableOfContents(entries, t('paper.reportTocLabel'));
 
-  // Inline tool timeline (live session only): a freshly finished generation
-  // keeps its tool/thinking timeline ABOVE the final body, exactly like a
-  // settled chat agent bubble keeps its tool panel above the deliverable.
-  // Reopened/cached reports have no live stream — no timeline (segments are
-  // not persisted; accepted simplification).
-  var _timelineHtml = '';
-  try {
-    var _st = view.stream;
-    if (_st) _timelineHtml = _paperReportToolHtml(_st, false);
-  } catch (e) {
-    console.warn('[Paper:Report] timeline render failed (non-fatal):', e);
-  }
-
-  // Reconcile the same stream's tool zone in place. Retaining this direct
-  // child across the streaming/final boundary preserves the real panel and
-  // focused controls; a new stream must never inherit another one's choice.
-  var toolZone = Array.from(container.children).find(function (child) {
-    return child.classList.contains('paper-report-tools');
-  });
-  var scope = _st ? _paperReportScope(_st, view) : '';
-  var sameStream = !!(_st && toolZone && toolZone._paperReportStream === _st
-    && toolZone._paperReportScope === scope);
+  // Retain the tool zone across streaming/final and article repaints.
   var focused = container.contains(container.ownerDocument.activeElement)
     ? container.ownerDocument.activeElement : null;
-  if (_timelineHtml) {
-    if (!sameStream) {
-      toolZone = document.createElement('div');
-      toolZone.className = 'paper-report-tools';
-      toolZone.id = view.idPrefix + 'ToolZone';
-      toolZone._paperReportStream = _st;
-      toolZone._paperReportScope = scope;
-    }
-    _reconcilePaperReportTools(toolZone, _timelineHtml, _st.toolRounds);
-    toolZone._paperToolHtml = _timelineHtml;
-  } else {
-    toolZone = null;
-  }
-  for (var child of Array.from(container.children)) {
-    if (child !== toolZone) child.remove();
-  }
-  if (toolZone && toolZone.parentElement !== container) container.prepend(toolZone);
+  _preparePaperReportFinalTools(container, view);
 
   container.classList.add('paper-report-enhanced');
   // Reading-time bar: sticky at the top of the scroll container, above the
@@ -848,13 +886,9 @@ function _paintReportFromState(view) {
   // Terminal: aborted → freeze the partial report (if any) under a "stopped"
   // banner. Never persisted; a Regenerate is required to produce a full report.
   if (s.status === 'aborted') {
-    if (s._lastRenderedStatus !== 'aborted') {
-      var abortZone = Array.from(container.children).find(function (child) {
-        return child.classList.contains('paper-report-tools');
-      });
-      var abortFocus = abortZone && abortZone._paperReportStream === s
-        && abortZone._paperReportScope === _paperReportScope(s, view)
-        && container.contains(container.ownerDocument.activeElement)
+    if (s._lastRenderedStatus !== 'aborted' || s._lastRenderedAbortText !== s.fullText
+        || s._lastRenderedAbortContentStarted !== s.contentStarted) {
+      var abortFocus = container.contains(container.ownerDocument.activeElement)
         ? container.ownerDocument.activeElement : null;
       releaseReportArticle(container);
       var bannerHtml =
@@ -874,6 +908,8 @@ function _paintReportFromState(view) {
           '</div>';
       }
       s._lastRenderedStatus = 'aborted';
+      s._lastRenderedAbortText = s.fullText;
+      s._lastRenderedAbortContentStarted = s.contentStarted;
       _restorePaperReportFocus(container, abortFocus);
     }
     return;
@@ -932,6 +968,8 @@ function _paintReportFromState(view) {
   // Report body — only re-render when content actually changed
   var bodyEl = document.getElementById(px + 'BodyContent');
   if (bodyEl) {
+    var bodyFocus = bodyEl.contains(container.ownerDocument.activeElement)
+      ? container.ownerDocument.activeElement : null;
     if (s.contentStarted) {
       if (s._lastRenderedLen !== s.fullText.length) {
         bodyEl.innerHTML = typeof renderMarkdown === 'function' ? renderMarkdown(s.fullText) : '<pre>' + escapeHtml(s.fullText) + '</pre>';
@@ -945,6 +983,7 @@ function _paintReportFromState(view) {
       bodyEl.replaceChildren();
     }
     // Otherwise keep the loading spinner from the skeleton
+    _restorePaperReportFocus(container, bodyFocus);
   }
 }
 

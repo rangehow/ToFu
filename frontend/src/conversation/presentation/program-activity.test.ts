@@ -40,6 +40,14 @@ describe('gateway ownership', () => {
       expect(programOwnsGateway(gateway,context)).toBe(false);
     expect(programOwnsGateway({...gateway,toolName:'read'},[parent])).toBe(false);
   });
+  it('uses the same scoped occurrence and explicit alias rules for execute', () => {
+    const unified = { ...gateway, toolName: 'execute', toolArgs: { input: 'return []' } };
+    expect(programOwnsGateway(unified, [parent])).toBe(true);
+    expect(programOwnsGateway(unified, [{ ...parent, _programCallId: 'call__tofu_local_2',
+      programBackend: 'local_javascript', programSource: 'execute_program' }])).toBe(true);
+    expect(programOwnsGateway(unified, [{ ...parent, attemptId: 'other' }])).toBe(false);
+    expect(programOwnsGateway(unified, [parent, { ...parent }])).toBe(false);
+  });
   it('preserves an unowned admission failure', () => {
     expect(programOwnsGateway({...gateway,toolCallId:'unknown',toolArgs:{code:'broken'}},[parent])).toBe(false);
   });

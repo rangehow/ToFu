@@ -64,12 +64,14 @@ it('still opens structured actionable errors and active evidence on first paint'
  * The real view model, Surface and classic renderers run; only the Turn is synthetic. */
 const scope = { taskId: 'task', attemptId: 'attempt' };
 const source = (id: string) => `const doc = await tools.invoke('mcp__xuecheng__read_doc', {doc: '${id}'}); return doc;`;
-const gatewaySegment = (id: string, llmRound: number, status: string | null) => ({
-  ...scope, type: 'tool_use', blockId: `tool:${id}`, id, name: 'execute_program', llmRound,
-  input: { code: source(id) },
-  ...(status === null ? {} : { _round: { ...scope, toolCallId: id, toolName: 'execute_program',
-    llmRound, status, toolArgs: { code: source(id) } } }),
-});
+const gatewaySegment = (id: string, llmRound: number, status: string | null, name = 'execute_program') => {
+  const input = name === 'execute' ? { input: source(id) } : { code: source(id) };
+  return {
+    ...scope, type: 'tool_use', blockId: `tool:${id}`, id, name, llmRound, input,
+    ...(status === null ? {} : { _round: { ...scope, toolCallId: id, toolName: name,
+      llmRound, status, toolArgs: input } }),
+  };
+};
 const programRow = (id: string, llmRound: number, roundNum: number, fields: Record<string, unknown>) => ({
   ...scope, roundNum, llmRound, _programSynthetic: true, _programCallId: id,
   programSource: 'execute_program', programBackend: 'local_javascript', programCode: source(id),
@@ -97,7 +99,7 @@ const ports = { renderSafeMarkdownHtml: (value: string) => `<p>${value}</p>`,
     fallback.replace(/\{(\w+)\}/g, (token, name: string) => String(values?.[name] ?? token)) };
 
 function mountTurn(status: 'running' | 'completed', programs: ReadonlyArray<[string, Record<string, unknown>]>,
-  pending: number, solo: Record<string, unknown> = handedBack) {
+  pending: number, solo: Record<string, unknown> = handedBack, gatewayName = 'execute_program') {
   const container = document.createElement('main'); document.body.append(container);
   const surface = createConversationSurface(container, {
     ...createClassicConversationRenderers(ports), roundOutlineLabel: translate,
@@ -113,7 +115,7 @@ function mountTurn(status: 'running' | 'completed', programs: ReadonlyArray<[str
         segments: [
           { ...scope, type: 'text', blockId: 'narration', llmRound: 36, text: 'Reading the documents.' },
           ...ids.slice(0, rows.length + queued).map(id => gatewaySegment(id, 36,
-            started.has(id) ? 'done' : 'searching')),
+            started.has(id) ? 'done' : 'searching', gatewayName)),
           child('call-1', 1), child('call-2', 2, 'error'),
           { ...scope, type: 'tool_use', blockId: 'tool:solo', id: 'solo', name: 'execute_program',
             llmRound: 37, input: { code: source('solo') }, _round: { ...scope, toolCallId: 'solo',
@@ -139,6 +141,22 @@ const blockNode = (container: HTMLElement, id: string) => [...container.querySel
 const folded = (container: HTMLElement) => [...container.querySelectorAll<HTMLElement>(
   '[data-program-batch-folded="true"]')].map(node => node.dataset.blockId);
 const memberIds = [...ids.map(id => `program:${id}`), 'tool:child-1', 'tool:child-2'];
+
+it('groups unified execute programs while live calls become replayed parents', () => {
+  const { container, surface, render } = mountTurn('running', [['call-1', running]], 2, running, 'execute');
+  try {
+    const [head] = heads(container);
+    expect(head.textContent).toBe('Programs: 3 · 1 running · 2 waiting');
+    expect(cards(container)).toHaveLength(3);
+    head.click();
+    render('completed', ids.slice(0, 3).map(id => [id, completed]), 0, completed);
+    expect(heads(container)).toEqual([head]);
+    expect(head.textContent).toBe('Programs: 3 · 3 completed');
+    expect(head.getAttribute('aria-expanded')).toBe('true');
+    expect(cards(container)).toHaveLength(3);
+    expect(container.querySelectorAll('[data-block-id="tool:call-1"]')).toHaveLength(0);
+  } finally { surface.dispose(); container.remove(); }
+});
 
 it('folds a model round of sibling programs under one batch head; a lone program keeps its card', () => {
   const { container, surface, render } = mountTurn('completed',

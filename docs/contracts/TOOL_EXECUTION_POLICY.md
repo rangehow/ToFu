@@ -39,7 +39,40 @@ to the standalone package as `tofu_search/generated_url_blocklist.py` by
 * ``*/<path pattern>`` — a ``*`` host matches every host; a bare ``*`` is
   ignored rather than refusing every URL.
 * Scheme optional; case-insensitive; query/fragment ignored; a port in the
-  entry pins the port. Non-HTTP(S) URLs never match.
+  entry pins the **effective** port (therefore `:443` also matches an HTTPS URL
+  with its default port omitted, and `:80` similarly for HTTP). A rule without
+  a port covers all ports. Non-HTTP(S) URLs never match.
+* Both the entry and request use the same policy representation: Unicode
+  domains are compared with their UTS #46/IDNA ASCII form, IPv6 literals use
+  bracketed entry syntax and compare by address, and case-insensitive paths
+  are checked both as written and with percent decoding and dot-segment
+  resolution. The path variants also account for backslash separators and
+  servers that decode encoded separators; encoded stars in entries remain
+  literal, not globs. This deliberately refuses an ambiguous encoded path if
+  a server could interpret it as a banned path; it does not assert that all
+  servers perform that decoding. Query and fragment do not become paths.
+* The original URL and the actual prepared/browser request URL must each be
+  checked. Resolve each relative redirect against its response URL before
+  checking the resulting absolute URL. The Requests adapter checks before
+  shared route admission; browser owners must either call the same Python
+  policy at their own pre-request boundary or refuse the operation when they
+  cannot enforce it, rather than implementing a second matcher. If an active
+  ban cannot safely be compared (for example invalid UTF-8 in a
+  path, an ambiguous numeric address, or unavailable IDNA processing), the
+  policy returns an explicit indeterminate reason and refuses the request.
+  Empty lists, blank entries and the bare `*` retain their existing meaning.
+* Settings and `update_search_settings` write the same operator list without
+  stripping `www`, ports, path case, or single-label hosts. Unblock removes
+  only the same rule scope (case and ignored scheme do not distinguish it).
+  The optimizer's separate fetch-quality list retains its own normalization.
+
+**Problem:** Requests and WHATWG prepare URLs differently from raw user input,
+so Unicode, escaped paths, normalized dot segments, IPv6 spelling and omitted
+default ports could evade a literal comparison. **Decision:** compare both
+sides in this one policy before each actual request; when several server path
+interpretations are possible, refuse if any matches. **Alternatives rejected:**
+rejecting all IDNs or ports, relying only on the final response (already sent),
+or duplicating browser-specific matching rules.
 
 The glob forms exist because a benchmark copy is often nested deep inside an
 unrelated repository or proxied through another host
@@ -70,8 +103,8 @@ afterwards are honoured as written. *Alternatives rejected:* dropping the nine
 hosts on every read would make a deliberate operator ban of them impossible;
 keeping the optimizer on the ban list would reproduce the same refusal for
 every domain it auto-blocks; telling a transfer from a mere mention in shell
-text cannot be done reliably, so the hook refuses any banned absolute URL and
-stays exact only because the list holds nothing but operator bans.
+text cannot be done reliably, so the hook refuses matching literal lowercase
+HTTP(S) URL tokens and is limited to the operator-ban list.
 
 For server-side anonymous fetches, every HTTP redirect target is checked by the
 same request adapter *before* shared route admission and network delivery.
@@ -135,14 +168,14 @@ browser owners must enforce their policy. Executable loopback Chromium and
 cleanup specifications: `packages/tofu-search/tests/test_playwright_blocklist_boundary.py`
 and `tests/search/test_playwright_pool_owner_policy.py`.
 
-A ban is enforced at every place the assistant obtains remote content:
+Enforcement and current limits by surface:
 
 | Surface | Enforcement |
 |---|---|
 | `fetch_url`, search page fetches, one-hop deepening | `tofu_search.fetch.core` before the cache, reader and auth tiers, and `fetch.utils._should_fetch` (`reason: skip_domain`) |
 | `web_search` listings (title/snippet/fetched excerpts) | `CandidateAccumulator.add_batch` refuses the row, so its URL and text never reach the model |
 | Browser navigation, fetch, file export, and network-affecting commands | Pre-tool URL checks plus conservative refusal at the browser queue owner while operator bans exist; no selective per-hop browser enforcement yet |
-| `run_command` (curl/wget/urlopen/git clone) | pre-tool hook `_blocked_url_hook` in `lib/tasks_pkg/tool_hooks.py`, matching absolute http(s) URLs in the command |
+| `run_command` (curl/wget/urlopen/git clone) | pre-tool hook in `lib/tasks_pkg/tool_hooks.py` scans literal lowercase absolute `http(s)` URL tokens in command text. This is **not** a per-request network sandbox: dynamic URLs, uppercase schemes, redirects and other forms can bypass the scan. |
 
 A refusal for a matched URL names the entry and tells the model not to retry
 that URL by another transport; it is not a request for user approval. A
@@ -167,7 +200,12 @@ import-time lists and the shell hook), `tests/search/test_search_settings.py`
 (entry normalisation), `tests/optimizer/test_optimizer.py` (the optimizer
 writes fetch-quality skips only), `tests/evaluations/test_tb_source_guard.py`
 (the evaluation projection refuses exactly the URLs the other arms refuse),
-and the
+`packages/tofu-search/tests/test_url_blocklist_canonical.py` (original,
+Requests-prepared and WHATWG URL forms, ambiguous-path refusals, scoped
+configurations and a controlled transport),
+`tests/search/test_operator_ban_roundtrip.py` (scratch Settings API and tool
+round-trip), `tests/tasks_pkg/test_operator_ban_real_tool.py` (actual search
+and fetch handlers, including relative redirects), and the
 in-container canary in
 `evaluations/terminal_bench/source_guard.py::guard_check_program`.
 
@@ -185,8 +223,10 @@ authority and reusable-result checks), then `tool_dispatch/_execution.py`
 starts every admitted call at once on the shared demand executor; its
 idle-reuse hint never caps concurrency. Approval, the post-approval Stop check,
 human-wait argument injection and pre-hooks run on the call's own worker, so a
-pending human decision delays only that call; one invocation-local lock keeps
-settlement exactly-once while refusals settle from workers. Order survives
+pending human decision delays only that call; the reusable/prefetch hit is
+checked there too, after those decisions, so a completed read never bypasses
+the current occurrence's admission. One invocation-local lock keeps settlement
+exactly-once while refusals settle from workers. Order survives
 only where concurrent starts would silently change what sequential calls meant
 and keeping it is cheap (`tool_dispatch/_ordering.py`):
 
@@ -608,9 +648,19 @@ recycled correlation ID only after verifying this same occurrence. Equal argumen
 or a copied row never authorize consumption by another call.
 
 The ordinary parser, decision gates, hooks, budgets and executor still run. A
-matching occurrence takes priority over reusable observations; the admitted
-domain handler consumes its source result once and uses its existing formatting
-and effect-recovery owner. This preserves unknown-effect operation evidence and
+reusable result hit is evaluated on the call's own worker only after approval,
+the post-approval Stop check and pre-hooks, and after live dispatch authority is
+re-proved; a matching occurrence then takes priority over reusable observations.
+The admitted domain handler consumes its source result once and uses its existing
+formatting and effect-recovery owner. Search is stricter: a streamed search result (success,
+empty or partial) is published as a one-use occurrence, consumed by the formal
+occurrence and never retained under its argument key, so a later independent
+search can observe service recovery. A speculative call whose contract is
+reconcile-class or write-like, whose task has finite execution limits, or whose
+pre-hooks include an extension hook that cannot be safely evaluated before IO is
+deferred to ordinary dispatch; the fixed read-only streaming set remains
+prefetchable when no such condition holds. Hooks run once, on the formal worker,
+so speculation neither repeats them nor lets cached evidence bypass them. This preserves unknown-effect operation evidence and
 all successful members of a partially failed batch. A newer concurrent success
 is retained: publication invalidates only the reusable receipt observed at read
 start. Rejected/aborted settlement, provider restart and orphan retirement drop
@@ -619,7 +669,11 @@ the following dispatch. Consumption checks cancellation and closed result
 collection even when the receipt was already withdrawn; settlement never grants
 permission for another source request. Capacity eviction or invalid identity falls through to
 normal dispatch. These transient receipts never survive restore or become retry
-authority; later calls can observe service recovery.
+authority; later calls can observe service recovery. A Stop before adoption
+withdraws the speculative result and never refetches it; a streamed-search
+worker failure is carried to the formal occurrence as that occurrence's failure
+instead of being replayed as another request. These rules add no TTL, retry
+count, threshold or parameter-addressed sharing of error results.
 
 Alternatives rejected: admitting failures to argument-addressed cache masks
 later recovery and conflates distinct calls; formatting a final failure before

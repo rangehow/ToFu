@@ -1,100 +1,70 @@
-# Rust builds run off the production pod
+# Rust builds run locally
 
-Owner: `scripts/remote_cargo.py` (entry point), `scripts/cargo_footprint.py`
-(read-only census). Specifications: `tests/meta/test_remote_cargo.py`,
-`tests/meta/test_cargo_footprint.py`. Rule for agents: root `AGENTS.md`.
+Owner: the owning crate and its Cargo invocation. The retired compatibility
+entry is `scripts/remote_cargo.py` (specification: `tests/meta/test_remote_cargo.py`);
+`scripts/cargo_footprint.py` remains a read-only census. Root `AGENTS.md` is the
+agent rule.
 
-## Entry point
+## Decision and ordinary verification
 
-```sh
-python3 scripts/remote_cargo.py -C <crate dir> <cargo arguments>
-# e.g. python3 scripts/remote_cargo.py -C packages/tofu-db test --offline --lib turn::
-```
-
-Run it from any directory inside a checkout (task checkout, lane or the shared
-checkout). It snapshots the checkout as Git sees it (`git ls-files -co
---exclude-standard`: tracked and untracked files with their current contents,
-uncommitted edits included, ignored and deleted files excluded), runs exactly
-those cargo arguments in `<crate dir>` on one Hope CPU node, streams cargo's
-output and exits with cargo's exit status. Setup failures (queue policy, no
-Hope token, a job that ends without a status) exit 125 with the reason.
-Interrupting the command stops its own Hope job.
-
-`cargo fmt`, and builds whose artifact the pod itself executes (engine
-preparation and certification by `serverctl_pkg.native_engine`, native test
-lanes' `TOFU_TEST_TOFUDB_BIN`), stay local. The remote path returns output and
-an exit status, not downloadable build artifacts.
-
-### When remote builds are unavailable
-
-The wrapper checks its remote prerequisites before it snapshots or submits
-anything and exits 125 with every missing item, instead of falling back to a
-local build: the Hope CLI (`HOPE_BIN` or `hope` on `PATH`) with a logged-in
-token at `$HOPE_HOME_DIR/.hope/.token`, a Git common directory on DolphinFS
-(`/mnt/dolphinfs/`) for the node to read, and `zstd` installed on DolphinFS so
-the node runs the same binary.
-
-A checkout outside the production pod can lack all of them. There the only
-fallback is one direct local cargo run in a single crate, recorded as a local
-run:
+On 2026-11-27 the owner decided: “我们Rust不要采用远端构建了，以后就本地构建就好了。”
+Run `cargo build`, `test`, `check`, `clippy`, and `fmt` on the local host in
+the crate's own directory, using the task's authorized checkout. The old
+mandatory Hope/DolphinFS placement and remote rerun requirement are revoked.
+For reproducible verification use the crate's lockfile; where network use is
+not authorized, also pass `--offline` and report missing dependencies rather
+than fetching them:
 
 ```sh
-cd packages/<crate> && cargo test --offline [--lib <filter>]
+cd packages/tofu-contracts
+cargo test --locked --offline --test api_contract operations_match_the_endpoint_index
+cargo fmt --check
 ```
 
-Local cargo is not the contract: on the production pod it competes with the
-server's CPU quota (the reason this wrapper exists), so keep such a run to one
-small crate and do not start concurrent builds. Do not choose a shared
-`CARGO_TARGET_DIR`. Run the same test through `remote_cargo.py` again when the
-prerequisites are available.
+This runs a small test, not a full suite or a deployment certificate. Do not
+remove or clean user target directories, caches or data. A local Cargo command
+executes trusted build scripts, tests and plugins with the caller's permissions;
+it is not an OS, network or credential sandbox. Continue to respect existing
+storage, authentication, and test isolation requirements.
 
-### Run an existing oracle next to a fresh binary
+## Legacy compatibility and pending post-build oracles
 
-```sh
-python3 scripts/remote_cargo.py -C <crate dir> \
-  --after-build <target-relative-binary> <checkout-relative-runner.sh> \
-  build --locked --offline --release --bin <binary-name>
-```
+`scripts/remote_cargo.py` never submits Hope jobs. It accepts literal `build`,
+`test` and `check` with the legacy `-C DIR` option and optional `--`, executing
+local Cargo with the original Cargo arguments, working directory, environment and exit
+status. As in the old entry, `-C` before `--` selects the directory even when
+it follows the verb; arguments after `--` are left to Cargo. For `clippy`, it inspects `cargo --list` first, refuses configured
+aliases or an ambiguous result, then calls the local `cargo-clippy clippy ...`
+plugin directly: this prevents a later alias change from redirecting execution.
+The plugin receives the same arguments; Cargo supplies its own `CARGO` path to
+plugins, and this compatibility path sets it to the local Cargo executable.
+The ordinary direct `cargo clippy ...` command remains available to authorized
+callers, including their own aliases and configuration; no configuration is
+modified or globally blocked.
 
-For a release binary, the first path is normally `release/<binary-name>`.
-The second path names a regular shell script included in the source snapshot,
-with the same trusted-code boundary as the Cargo build. Both paths must be
-normalized and relative to their designated roots. The job verifies the exact
-submitted archive's SHA-256 on the node and removes the selected executable
-from any restored seed before calling cargo. After a successful build it
-requires a regular, executable output at that path and logs the snapshot
-and executable SHA-256 values. This identifies the inputs and the executable
-of that run; it is not a native deployment certificate.
+The legacy wrapper returns 125 and prints the original invocation when it
+cannot safely preserve the old behavior: `clean`, other subcommands or aliases,
+leading global Cargo options, and `--after-build`/`--clean-source`. No build,
+test, check or clippy is run in those cases. An authorized caller can inspect
+an alias and invoke it directly with Cargo; a direct `cargo clean` can delete a
+real target and needs separate authorization and target inspection. Refusal here
+is an execution safety boundary, **not** a hardware limit or tuning setting.
 
-Add `--clean-source` before `build` to require an empty tracked/staged/untracked
-status and archive the immutable `HEAD` with `git archive` rather than packing
-worktree files. The job logs that commit and tree, in addition to the verified
-archive hash. The runner receives `TOFU_REMOTE_SOURCE_COMMIT` and
-`TOFU_REMOTE_SOURCE_TREE` (empty without `--clean-source`),
-`TOFU_REMOTE_SOURCE_SHA256` (the verified archive), and
-`TOFU_REMOTE_BINARY_SHA256` (measured just after building, before running the
-oracle). These are runner metadata, not product configuration. Use the supplied
-expected digest to check the bytes of the running child, not a fresh hash of
-its launch path.
+The former `--after-build` coupled a verified source snapshot, fresh binary,
+source and binary hashes, a constrained runner environment, and oracle-specific
+identity checks. It is temporarily unavailable, not silently replaced by a
+local build plus shell. As a non-equivalent debugging step one may run the
+original `build ...` locally in its crate and explicitly supply the resulting
+binary to a suitable test; this does **not** prove snapshot provenance,
+identity continuity or parity. The parity/SQL post-build gates remain pending
+until a separately reviewed local source-bound runner provides those properties
+without claiming host OS isolation. Do not rewrite historic remote receipts.
 
-The job invokes the script with `sh` from the unpacked checkout root, passing
-only the absolute executable path as `$1`. It supplies the job's `PATH`,
-scratch `HOME` and `TMPDIR`, and snapshot `PYTHONPATH`; it does not inherit
-caller or job credentials, live storage configuration, or other environment
-variables. The script must use an already available, authorized Python runtime
-and dependencies (nothing is installed by the wrapper), pass `$1` to the
-existing suite's binary override, and use disposable fixtures. For Python
-oracles, `TOFU_REMOTE_PYTHON` names the shared checkout's existing
-`.venv/bin/python3` on DolphinFS (not the task worktree's ignored `.venv`).
-The runner can explicitly use that interpreter with `"$TOFU_REMOTE_PYTHON"`;
-a missing or incompatible runtime is a runner failure, not a reason to
-install packages or fall back to the production pod.
-A failed Cargo invocation keeps its exit status and never starts the runner;
-otherwise the runner's output is streamed and its exit status is returned.
-Verification/setup failures return 125. There is no change without opt-in,
-and no additional job, queue, network relay, or executable export.
+## Historical remote design (superseded 2026-11-27)
 
-## How a run works
+The following sections describe the former implementation and measurements;
+they are historical evidence, not the current entry point or an available
+remote service.
 
 1. The queue is checked against the owner's Hope queue policy
    (`lib/tools/hope_queue_policy.py`, the file named by
@@ -287,7 +257,7 @@ running in both windows, so B's throttling is theirs.
 The remote builds' share of pod CPU is the wrapper's: 3.2-6.9 CPU-seconds
 each (snapshot, packs, polling).
 
-## Decision record
+## Historical decision record (superseded)
 
 **Problem.** About 14 Rust Workers ran cargo on the production pod at once.
 Cargo's default `-j` follows the CPU count, so concurrent builds oversubscribed

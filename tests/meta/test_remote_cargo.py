@@ -1,133 +1,162 @@
-"""Executable specification of ``scripts/remote_cargo.py``.
+"""Legacy Cargo CLI: local-only ordinary commands, explicit refusal for unsafe migration.
 
-The remote path needs the production pod's Hope queue and DolphinFS. A host
-without them must learn exactly what is missing before anything is snapshotted
-or submitted; these tests pin that boundary and the pure helpers that prepare
-a remote job.
+Every executable below is a fake: no test runs Cargo, Hope, a network request,
+or changes a real target directory.
 """
-
 from __future__ import annotations
 
-import argparse
+import json
+import os
+from pathlib import Path
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
-
-import remote_cargo  # noqa: E402
-
+ROOT = Path(__file__).resolve().parents[2]
+WRAPPER = ROOT / 'scripts' / 'remote_cargo.py'
 pytestmark = pytest.mark.unit
 
 
-def make_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    (repo / 'packages' / 'demo' / 'src').mkdir(parents=True)
-    (repo / 'packages' / 'demo' / 'Cargo.toml').write_text('[workspace]\n')
-    (repo / 'packages' / 'demo' / 'src' / 'lib.rs').write_text('')
-    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
-    return repo
+@pytest.fixture
+def harness(tmp_path: Path):
+    crate = tmp_path / 'project with spaces' / 'crate'
+    crate.mkdir(parents=True)
+    target = crate / 'target'
+    target.mkdir()
+    (target / 'keep').write_text('real-target-is-not-a-scratch-directory')
+    binary = tmp_path / 'bin'
+    binary.mkdir()
+    log = tmp_path / 'calls.jsonl'
+    (binary / 'cargo').write_text(
+        f'#!{sys.executable}\n'
+        'import json, os, sys\n'
+        'with open(os.environ["CALLS"], "a") as f:\n'
+        ' f.write(json.dumps({"executable": os.path.basename(sys.argv[0]), '
+        '"argv": sys.argv[1:], "cwd": os.getcwd(), '
+        '"target": os.environ.get("CARGO_TARGET_DIR"), '
+        '"marker": os.environ.get("TEST_MARKER")}) + "\\n")\n'
+        'if sys.argv[1:] == ["--list", "--color=never"]:\n'
+        ' print("Installed Commands:")\n'
+        ' print(os.environ.get("CLIPPY_ROW", "    clippy   Formats the crate"))\n'
+        ' sys.exit(int(os.environ.get("LIST_STATUS", "0")))\n'
+        'sys.exit(int(os.environ.get("CARGO_STATUS", "0")))\n'
+    )
+    (binary / 'cargo').chmod(0o755)
+    # Cargo normally runs this plugin with 'clippy' as argv[1].  Its separate
+    # fake proves that a late alias change cannot redirect the actual action.
+    (binary / 'cargo-clippy').write_text((binary / 'cargo').read_text())
+    (binary / 'cargo-clippy').chmod(0o755)
+    (binary / 'hope').write_text(
+        f'#!{sys.executable}\n'
+        'import os\n'
+        'open(os.environ["HOPE_CALLED"], "w").write("UNEXPECTED")\n'
+    )
+    (binary / 'hope').chmod(0o755)
+    env = dict(os.environ)
+    env.update(PATH=f'{binary}{os.pathsep}{env.get("PATH", "")}', CALLS=str(log),
+               HOPE_CALLED=str(tmp_path / 'hope-called'), TEST_MARKER='value with spaces',
+               CARGO_TARGET_DIR=str(target), HOME=str(tmp_path / 'home'),
+               CARGO_HOME=str(tmp_path / 'cargo-home'), HOPE_HOME_DIR=str(tmp_path / 'hope-home'))
+    for name in ('CARGO_STATUS', 'LIST_STATUS', 'CLIPPY_ROW'):
+        env.pop(name, None)
+
+    def run(args, **updates):
+        result = subprocess.run([sys.executable, str(WRAPPER), '-C', str(crate), *args],
+                                cwd=tmp_path, env={**env, **updates}, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        assert (target / 'keep').read_text() == 'real-target-is-not-a-scratch-directory'
+        assert not Path(env['HOPE_CALLED']).exists()
+        return result, calls
+
+    return crate, target, run
 
 
-def offline_environment(tmp_path: Path) -> dict[str, str]:
-    return {'PATH': str(tmp_path / 'no-tools'), 'HOPE_HOME_DIR': str(tmp_path / 'home')}
+@pytest.mark.parametrize('args', [
+    ['build', '--locked', '--offline', '--features', 'one,two'],
+    ['test', '--offline', '--locked', '--lib', 'my filter', '--', '--nocapture'],
+    ['check', '--offline', '--all-targets'],
+    ['clippy', '--offline', '--all-targets', '--', '-D', 'warnings'],
+])
+@pytest.mark.parametrize('status', [0, 37])
+def test_routine_commands_are_local_and_preserve_arguments_cwd_environment_status(harness, args, status):
+    crate, target, run = harness
+    result, calls = run(args, CARGO_STATUS=str(status))
+    assert result.returncode == status
+    if args[0] == 'clippy':
+        assert calls[0]['argv'] == ['--list', '--color=never']
+        calls = calls[1:]
+    assert calls == [{'executable': 'cargo-clippy' if args[0] == 'clippy' else 'cargo',
+                      'argv': args, 'cwd': str(crate), 'target': str(target),
+                      'marker': 'value with spaces'}]
+    assert 'local' in result.stderr.lower()
 
 
-def test_remote_prerequisites_report_every_missing_dependency(tmp_path: Path):
-    repo = make_repo(tmp_path)
-
-    missing = remote_cargo.remote_prerequisites(repo / '.git', offline_environment(tmp_path))
-
-    assert len(missing) == 4
-    assert any('Hope CLI is not on PATH' in item for item in missing)
-    assert any('no Hope token' in item for item in missing)
-    assert any('is not on DolphinFS' in item for item in missing)
-    assert any('zstd' in item and 'DolphinFS' in item for item in missing)
-
-
-def test_run_refuses_before_snapshotting_and_names_the_local_fallback(tmp_path: Path):
-    repo = make_repo(tmp_path)
-
-    with pytest.raises(remote_cargo.RemoteCargoError) as caught:
-        remote_cargo.run(repo / 'packages' / 'demo', ['test', '--offline'],
-                         offline_environment(tmp_path))
-
-    message = str(caught.value)
-    assert 'remote cargo is unavailable on this host' in message
-    assert 'No cargo command ran' in message
-    assert 'direct local run in one crate directory' in message
-    assert 'docs/RUST_BUILDS.md, "When remote builds are unavailable"' in message
-    assert not (repo / '.git' / remote_cargo.STATE_DIRECTORY).exists()
+@pytest.mark.parametrize('args', [
+    ['clean'], ['clean', '--target-dir', '/do-not-touch'],
+    ['wipe'], ['alias-for-clean'], ['+stable', 'clean'],
+    ['--config', 'alias.clippy="clean"', 'clippy'],
+    ['--after-build', 'release/bin', 'tests/oracle.sh', 'build', '--offline'],
+    ['--after-build', 'release/bin', 'tests/oracle.sh', '--clean-source', 'build', '--offline'],
+    ['build', '--after-build', 'release/bin', 'tests/oracle.sh'],
+])
+def test_legacy_unsafe_or_incompatible_invocations_refuse_before_any_cargo(harness, args):
+    _, _, run = harness
+    result, calls = run(args)
+    assert result.returncode == 125
+    assert calls == []
+    assert 'no cargo build/test/check/clippy ran' in result.stderr.lower()
+    assert 'remote_cargo.py' in result.stderr
+    assert 'docs/RUST_BUILDS.md' in result.stderr
+    if '--after-build' in args:
+        assert '--after-build' in result.stderr
 
 
-def test_main_returns_125_for_a_refusal(monkeypatch: pytest.MonkeyPatch, capsys):
-    def refuse(*_args, **_kwargs):
-        raise remote_cargo.RemoteCargoError('remote cargo is unavailable on this host')
-
-    monkeypatch.setattr(remote_cargo, 'run', refuse)
-
-    assert remote_cargo.main(['-C', '.', 'test', '--offline']) == 125
-    assert 'remote-cargo: remote cargo is unavailable on this host' in capsys.readouterr().err
-
-
-def test_snapshot_lists_tracked_and_untracked_but_not_ignored_or_deleted(tmp_path: Path):
-    repo = make_repo(tmp_path)
-    (repo / 'tracked.txt').write_text('tracked')
-    (repo / 'deleted.txt').write_text('deleted')
-    subprocess.run(['git', '-C', str(repo), 'add', 'tracked.txt', 'deleted.txt'], check=True)
-    (repo / 'untracked.txt').write_text('untracked')
-    (repo / '.gitignore').write_text('ignored.txt\n')
-    (repo / 'ignored.txt').write_text('ignored')
-    (repo / 'deleted.txt').unlink()
-
-    names = remote_cargo.snapshot_paths(repo)
-
-    assert 'tracked.txt' in names
-    assert 'untracked.txt' in names
-    assert 'ignored.txt' not in names
-    assert 'deleted.txt' not in names
+def test_legacy_clippy_alias_refuses_instead_of_dispatching_unknown_alias(harness):
+    _, _, run = harness
+    result, calls = run(['clippy', '--offline'], CLIPPY_ROW='    clippy   alias: wipe')
+    assert result.returncode == 125
+    assert [c['argv'] for c in calls] == [['--list', '--color=never']]
+    assert 'alias' in result.stderr.lower()
+    assert 'no cargo build/test/check/clippy ran' in result.stderr.lower()
 
 
-def test_forwarded_environment_keeps_cargo_values_but_not_job_owned_keys():
-    forwarded = remote_cargo.forwarded_environment({
-        'CARGO_INCREMENTAL': '0', 'CARGO_HOME': '/caller/cargo',
-        'CARGO_TARGET_DIR': '/caller/target', 'RUSTFLAGS': '-D warnings',
-        'RUSTUP_HOME': '/caller/rustup', 'RUSTC': '/caller/rustc',
-        'PATH': '/bin', 'TOFU_DB_PATH': '/owner/data',
-    })
-
-    assert forwarded == {'CARGO_INCREMENTAL': '0', 'RUSTFLAGS': '-D warnings'}
-
-
-@pytest.mark.parametrize('value', ['/absolute/tool', '../escape', 'release/../../tool', 'bad\nname'])
-def test_post_build_paths_must_be_normalized_and_relative(value: str):
-    with pytest.raises(argparse.ArgumentTypeError):
-        remote_cargo.post_build_path(value)
+@pytest.mark.parametrize('updates', [
+    {'CLIPPY_ROW': ''}, {'CLIPPY_ROW': '    clippy   alias: clean'}, {'LIST_STATUS': '1'},
+])
+def test_legacy_clippy_refuses_if_plugin_identity_is_ambiguous(harness, updates):
+    _, _, run = harness
+    result, calls = run(['clippy', '--offline'], **updates)
+    assert result.returncode == 125
+    assert [c['argv'] for c in calls] == [['--list', '--color=never']]
 
 
-def test_post_build_path_accepts_a_normalized_relative_path():
-    assert remote_cargo.post_build_path('release/tool') == 'release/tool'
+def test_separator_preserves_cargo_test_arguments_that_look_like_wrapper_flags(harness):
+    crate, target, run = harness
+    args = ['test', '--offline', '--', '--after-build', 'value', '-C', 'name']
+    result, calls = run(['--', *args])
+    assert result.returncode == 0
+    assert calls == [{'executable': 'cargo-clippy' if args[0] == 'clippy' else 'cargo',
+                      'argv': args, 'cwd': str(crate), 'target': str(target),
+                      'marker': 'value with spaces'}]
 
 
-def test_seed_identity_covers_the_lockfile_toolchain_and_environment(tmp_path: Path):
-    repo = make_repo(tmp_path)
-    crate = repo / 'packages' / 'demo'
-    (repo / 'Cargo.lock').write_text('version = 4\n')
-    forwarded = {'RUSTFLAGS': '-D warnings'}
+def test_legacy_directory_option_after_command_retains_original_parser_semantics(harness):
+    crate, target, run = harness
+    other = crate.parent / 'another crate'
+    other.mkdir()
+    result, calls = run(['test', '--offline', '-C', str(other), '--', '-C', 'test-value'])
+    assert result.returncode == 0
+    assert calls == [{'executable': 'cargo', 'argv': ['test', '--offline', '--', '-C', 'test-value'],
+                      'cwd': str(other), 'target': str(target), 'marker': 'value with spaces'}]
 
-    family, baseline = remote_cargo.seed_identity(
-        'packages/demo', ['test', '--offline'], crate, repo, 'tool-a', forwarded)
 
-    assert family == 'packages_demo--test--dev'
-    assert remote_cargo.seed_identity(
-        'packages/demo', ['test', '--offline'], crate, repo, 'tool-a', forwarded)[1] == baseline
-    assert remote_cargo.seed_identity(
-        'packages/demo', ['test', '--offline'], crate, repo, 'tool-b', forwarded)[1] != baseline
-    assert remote_cargo.seed_identity(
-        'packages/demo', ['test', '--offline'], crate, repo, 'tool-a',
-        {'RUSTFLAGS': '-D warnings', 'CARGO_INCREMENTAL': '0'})[1] != baseline
-    (repo / 'Cargo.lock').write_text('version = 4\n# changed\n')
-    assert remote_cargo.seed_identity(
-        'packages/demo', ['test', '--offline'], crate, repo, 'tool-a', forwarded)[1] != baseline
+def test_legacy_joined_directory_option_is_honored(harness):
+    crate, target, run = harness
+    other = crate.parent / 'another crate'
+    other.mkdir()
+    result, calls = run(['check', '-C=' + str(other), '--offline'])
+    assert result.returncode == 0
+    assert calls == [{'executable': 'cargo', 'argv': ['check', '--offline'], 'cwd': str(other),
+                      'target': str(target), 'marker': 'value with spaces'}]

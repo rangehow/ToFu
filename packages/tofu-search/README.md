@@ -624,7 +624,7 @@ resolved source/binary path and SHA-256 as pytest properties (retain JUnit XML
 when collecting artifact evidence). A Python pass plus native skip is only a
 Python baseline, not native qualification or proof of a full extraction port.
 
-The next native prerequisite is an off-pod, source-pinned wheel for the exact
+The next native prerequisite is a locally built, source-pinned wheel for the exact
 checkout being qualified, with the source revision/clean input manifest, locked
 Rust dependencies, generated tables, toolchain/platform/ABI, Python dependency
 versions and wheel/extension SHA-256 retained together. Package version alone

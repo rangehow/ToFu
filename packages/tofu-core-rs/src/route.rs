@@ -211,8 +211,9 @@ pub fn merge_affinity_headers(
 
 /// Names that are never hidden (`GATEWAY_TOOL_NAMES | BACKGROUND_TOOL_NAMES`;
 /// a body without an executable catalog declares no required direct tools).
-const NAME_FLOOR: [&str; 5] = [
+const NAME_FLOOR: [&str; 6] = [
     "search_tools",
+    "execute",
     "execute_tools",
     "execute_program",
     "poll",
@@ -252,7 +253,7 @@ pub fn fit_tool_name_budget(tools: Vec<Value>, budget: usize) -> Vec<Value> {
         return tools;
     }
     let names: Vec<&str> = tools.iter().map(provider_tool_name).collect();
-    if !(names.contains(&"search_tools") && names.contains(&"execute_tools")) {
+    if !(names.contains(&"search_tools") && names.contains(&"execute")) {
         return tools;
     }
     let mut total: usize = names
@@ -564,18 +565,47 @@ mod tests {
         let tool = |name: &str| json!({"type": "function", "function": {"name": name}});
         let tools = vec![
             tool("search_tools"),
-            tool("execute_tools"),
+            tool("execute"),
             tool("aaaaaaaaaa"),
             tool("bbbbbbbbbb"),
             tool("cc"),
         ];
-        let kept = fit_tool_name_budget(tools.clone(), 41);
+        let kept = fit_tool_name_budget(tools.clone(), 35);
         let names: Vec<&str> = kept.iter().map(provider_tool_name).collect();
-        assert_eq!(names, ["search_tools", "execute_tools", "aaaaaaaaaa", "cc"]);
-        let undiscoverable: Vec<Value> = tools[2..].to_vec();
+        assert_eq!(names, ["search_tools", "execute", "aaaaaaaaaa", "cc"]);
+        // Historical identities alone do not constitute the live pair.
+        for legacy in ["execute_tools", "execute_program"] {
+            let undiscoverable = vec![
+                tool("search_tools"),
+                tool(legacy),
+                tool("optional_long_name"),
+            ];
+            assert_eq!(
+                fit_tool_name_budget(undiscoverable.clone(), 5),
+                undiscoverable
+            );
+        }
+        // Nevertheless all gateway identities remain protected when present.
+        let historical = vec![
+            tool("search_tools"),
+            tool("execute"),
+            tool("execute_tools"),
+            tool("execute_program"),
+            tool("poll"),
+            tool("kill"),
+            tool("optional"),
+        ];
+        let fitted = fit_tool_name_budget(historical, 1);
         assert_eq!(
-            fit_tool_name_budget(undiscoverable.clone(), 5),
-            undiscoverable
+            fitted.iter().map(provider_tool_name).collect::<Vec<_>>(),
+            [
+                "search_tools",
+                "execute",
+                "execute_tools",
+                "execute_program",
+                "poll",
+                "kill"
+            ]
         );
     }
 

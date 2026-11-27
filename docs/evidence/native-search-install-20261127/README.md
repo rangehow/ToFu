@@ -1,5 +1,13 @@
 # Native tofu-search wheel: the canonical install path (2026-11-27)
 
+> **Later search-fix release preparation:** the pre-existing service package now
+> includes the owner's native wheel. The pure-wheel rollback below applied only
+> to undoing the historical installation described here; it is **not** the
+> rollback for a subsequent search-fix deployment. Preserve and verify the
+> immediately-before native package instead. The latest scratch-only evidence,
+> unresolved platform selection, and process-level proof limits are in
+> [`source-update-rehearsal.md`](source-update-rehearsal.md).
+
 > **Executed 2026-11-27 11:12 +08:00:** the owner chose Route B and the
 > in-place install was performed. Command, before/after evidence, the
 > running-process distinction and the rollback path are in

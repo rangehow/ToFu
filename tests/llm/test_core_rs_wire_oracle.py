@@ -39,3 +39,27 @@ def test_rust_core_fixture_matches_the_python_oracle(script):
         f'{script} --check failed: the Python oracle changed the recorded wire. Regenerate with '
         f'`PYTHONPATH=. .venv/bin/python3 packages/tofu-core-rs/scripts/{script}`, then make the Rust '
         f'port follow (cargo test in packages/tofu-core-rs).\n{result.stderr[-4000:]}')
+
+
+def test_tool_search_oracle_isolates_conversation_project_lookup(monkeypatch):
+    """Regenerating a golden must never consult a live conversation store."""
+    import importlib.util
+    from lib.channels import tools as channel_tools
+    from lib.conversations import project_coordination
+    from lib.tasks_pkg import coordinator_policy
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail('golden oracle attempted live conversation storage')
+
+    monkeypatch.setattr(coordinator_policy, 'conversation_project_path', forbidden)
+    # The generator owns these local stubs; restore their original values when
+    # this isolated test exits, so no other tests inherit synthetic stores.
+    monkeypatch.setattr(project_coordination, 'ProjectCoordinationRepository',
+                        project_coordination.ProjectCoordinationRepository)
+    monkeypatch.setattr(channel_tools, 'ChannelStore', channel_tools.ChannelStore)
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    spec = importlib.util.spec_from_file_location('tofu_tool_search_oracle', SCRIPTS / 'gen_tool_search_golden.py')
+    oracle = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(oracle)
+    oracle._isolate_storage()
+    assert coordinator_policy.conversation_project_path({'convId':'golden-conv'}, 7) is None

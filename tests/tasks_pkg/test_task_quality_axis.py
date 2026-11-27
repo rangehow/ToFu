@@ -113,10 +113,10 @@ def test_error_path_still_wins_over_quality():
 
 
 def test_legacy_task_dict_without_quality_key_still_finishes():
-    """Chat and older test code insert their own dicts straight into _tasks."""
+    """A legacy carrier can omit quality while retaining its explicit owner."""
     import threading
     rt = TaskRuntime('quality-test')
-    legacy = {'id': 'legacy-1', 'status': 'running', 'events': [],
+    legacy = {'id': 'legacy-1', '_userId': 1, 'status': 'running', 'events': [],
               'events_lock': threading.Lock(),
               'abort_event': threading.Event(),
               'result': None, 'error': None}

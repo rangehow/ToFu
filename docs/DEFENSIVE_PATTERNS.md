@@ -1015,13 +1015,20 @@ keep their original owner as the push destination, even if delivery runs after
 replacement. Push observers and persistence I/O never run under the registry
 lock. A finished report's postpass may still publish to its own retained
 carrier; terminal status is not a substitute for generation identity.
+`TaskRuntime.finish` uses the same fence with the carrier and owner captured
+at the terminal claim. If replacement wins before replay acceptance, the old
+terminal frame is refused; `finish` still reports whether it committed state
+on the original carrier. An accepted terminal frame stays routed to that
+owner even if push is delayed. Terminal fields, cancellation and durability
+acknowledgment are unchanged.
 
 **Alternatives rejected:** an extra lookup can still race the append; holding
 the registry lock through fan-out can block lifecycle control and reentrant
 listeners. This fence is local and does not replace durable attempt CAS or add
 an incarnation to the push wire protocol. Verify the report/recommend
 interleavings in `tests/paper/test_paper_batch_progress_events.py` and the
-shared `tests/tasks_pkg/test_task_runtime.py` controls.
+shared `tests/tasks_pkg/test_task_runtime.py` and
+`tests/tasks_pkg/test_task_finish_publication.py` controls.
 
 ## Optional terminal durability before visibility
 

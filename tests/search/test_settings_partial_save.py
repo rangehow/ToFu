@@ -5,8 +5,9 @@ and the same reader boundary a new request uses run only against a caller-owned
 scratch config root. Each effect runs in a fresh, socket-forbidden child process
 so no module state or global fetcher configuration leaks between cases. The
 in-memory Requests transport counts would-be sends; no socket, DNS or browser is
-ever used. Omitted ``skip_domains`` must preserve a ban; an explicit ``[]`` is
-an authorized clear and its positive control reaches the transport.
+ever used. Omitted ``skip_domains`` preserves the exact saved list and its
+schema, an explicit ``[]`` is an authorized clear, and present lists are
+validated element-by-element against the matcher's saved-list grammar.
 """
 from __future__ import annotations
 
@@ -24,6 +25,10 @@ pytestmark = pytest.mark.unit
 ROOT = Path(__file__).resolve().parents[2]
 RULE = 'audit.example.test/restricted/'
 GATEWAY = {'enabled': True, 'id': 'alpha', 'sources': ['one-search']}
+# One of the nine hosts every pre-split writer seeded into a schema-1 list
+# (lib/search/saved_domain_lists.py freezes that set). It is a fetch-quality
+# default, not an operator ban, until an explicit list write stamps schema 2.
+SEED_DEFAULT = 'youtube.com'
 
 _HARNESS = textwrap.dedent('''
     import asyncio
@@ -56,6 +61,7 @@ _HARNESS = textwrap.dedent('''
     import lib
     import lib.log
     import routes.config as route
+    from lib.search.url_access import blocked_url_message
 
     lib.log.audit_log = lambda *args, **kwargs: None
     path = route._SERVER_CONFIG_PATH
@@ -101,16 +107,24 @@ _HARNESS = textwrap.dedent('''
 
     config = json.loads(os.environ['PARTIAL_SAVE_CASE'])
     write(config['seed'])
+    lib.reload_config()
+    before_effective = sorted(lib.SKIP_DOMAINS)
     before_count, before_diag = transport_count(config['seed_bans'])
     results = []
     for payload in config['saves']:
         status, body = save(payload)
         results.append({'status': status, 'body': body})
     after_count, after_diag = transport_count(config['after_bans'])
+    effective = sorted(lib.SKIP_DOMAINS)
+    effective_count, effective_diag = transport_count(lib.SKIP_DOMAINS)
+    effective_refusal = blocked_url_message(config['url']) is not None
     fresh = saved()
     print(json.dumps({
         'before_count': before_count, 'before_diag': before_diag,
         'after_count': after_count, 'after_diag': after_diag,
+        'before_effective': before_effective, 'effective': effective,
+        'effective_count': effective_count, 'effective_diag': effective_diag,
+        'effective_refusal': effective_refusal,
         'saved': fresh, 'results': results,
         'blocked_socket_events': dict(attempts),
     }), flush=True)
@@ -139,9 +153,10 @@ def _seed(search=None):
             'unrelated': {'keep': True}}
 
 
-def _case(saves, *, seed=None, seed_bans=(RULE,), after_bans=(RULE,)):
+def _case(saves, *, seed=None, seed_bans=(RULE,), after_bans=(RULE,),
+          url='https://audit.example.test/restricted/data.json'):
     return {'seed': _seed() if seed is None else seed,
-            'url': 'https://audit.example.test/restricted/data.json',
+            'url': url,
             'saves': saves, 'seed_bans': list(seed_bans),
             'after_bans': list(after_bans)}
 
@@ -237,13 +252,153 @@ def test_old_schema_member_survives_an_omitted_save(tmp_path):
     result = _run_case(tmp_path, _case(
         [{'search': {'gateway': GATEWAY}}],
         seed={'search': {'skip_domains': ['kept.example'], 'gateway': GATEWAY}},
-        seed_bans=('kept.example',), after_bans=('kept.example',)))
+        seed_bans=('kept.example',), after_bans=('kept.example',),
+        url='https://kept.example/doc'))
     assert result['saved']['search']['skip_domains'] == ['kept.example']
-    # A gateway-only save stamps the current schema in the existing Save contract
-    # while preserving the listed rule.
-    assert result['saved']['search']['skip_domains_schema'] == 2
-    assert result['after_count'] == 1
-    assert result['after_diag'] == {}
+    # An unrelated gateway save is not a write of the ban list: the schema-1
+    # member keeps its exact list and schema, so its effective meaning is
+    # unchanged. Only an explicit list write performs the documented migration.
+    assert 'skip_domains_schema' not in result['saved']['search']
+    assert result['before_effective'] == ['kept.example']
+    assert result['effective'] == ['kept.example']
+    assert result['effective_count'] == 0
+    assert result['effective_refusal'] is True
+
+
+def test_schema1_omitted_save_preserves_schema_and_effective_bans(tmp_path):
+    """An unrelated save must not promote the seeded defaults to bans."""
+    result = _run_case(tmp_path, _case(
+        [{'search': {'gateway': {**GATEWAY, 'enabled': False}}}],
+        seed={'search': {'skip_domains': [SEED_DEFAULT, RULE], 'gateway': GATEWAY}}))
+    search = result['saved']['search']
+    # The raw seeded list is the historical fetch-quality form; only the
+    # operator rule was effective before the save.
+    assert search['skip_domains'] == [SEED_DEFAULT, RULE]
+    assert 'skip_domains_schema' not in search
+    assert result['before_effective'] == [RULE]
+    assert result['effective'] == [RULE]
+    assert result['effective_count'] == 0
+    assert result['effective_diag']['reason'] == 'skip_domain'
+    assert result['blocked_socket_events'] == {'socket.__new__': 1}
+
+
+def test_schema1_defaults_only_stay_fetch_quality_skips(tmp_path):
+    result = _run_case(tmp_path, _case(
+        [{'search': {'gateway': GATEWAY}}],
+        seed={'search': {'skip_domains': [SEED_DEFAULT], 'gateway': GATEWAY}},
+        url=f'https://{SEED_DEFAULT}/watch', seed_bans=(), after_bans=()))
+    search = result['saved']['search']
+    assert search['skip_domains'] == [SEED_DEFAULT]
+    assert 'skip_domains_schema' not in search
+    assert result['before_effective'] == result['effective'] == []
+    # The seeded default is not an operator ban at the host policy boundary
+    # either. (The fetch tier separately skips these spaces as fetch-quality
+    # defaults, so a transport count cannot distinguish the two intents.)
+    assert result['effective_refusal'] is False
+
+
+def test_explicit_list_write_migrates_schema_and_bans_the_default(tmp_path):
+    result = _run_case(tmp_path, _case(
+        [{'search': {'skip_domains': [SEED_DEFAULT, RULE]}}],
+        seed={'search': {'skip_domains': [SEED_DEFAULT, RULE], 'gateway': GATEWAY}}))
+    search = result['saved']['search']
+    assert search['skip_domains_schema'] == 2
+    assert search['skip_domains'] == sorted([SEED_DEFAULT, RULE])
+    assert result['before_effective'] == [RULE]
+    assert result['effective'] == sorted([SEED_DEFAULT, RULE])
+    assert result['effective_count'] == 0
+    assert result['effective_refusal'] is True
+
+
+@pytest.mark.parametrize('value', [None, SEED_DEFAULT, {'host': SEED_DEFAULT}])
+def test_present_non_list_skip_domains_is_rejected_without_change(tmp_path, value):
+    result = _run_case(tmp_path, _case([{'search': {'skip_domains': value}}]))
+    assert [item['status'] for item in result['results']] == [400]
+    search = result['saved']['search']
+    assert search['skip_domains'] == [RULE]
+    assert search['skip_domains_schema'] == 2
+    assert result['effective'] == [RULE]
+    assert result['effective_count'] == 0
+    assert result['effective_refusal'] is True
+    assert result['blocked_socket_events'] == {'socket.__new__': 1}
+
+
+@pytest.mark.parametrize('value', [
+    [None], [123], [{'host': SEED_DEFAULT}], [[SEED_DEFAULT]],
+])
+def test_non_string_list_entries_are_rejected_without_change(tmp_path, value):
+    result = _run_case(tmp_path, _case([{'search': {'skip_domains': value}}]))
+    assert [item['status'] for item in result['results']] == [400]
+    search = result['saved']['search']
+    assert search['skip_domains'] == [RULE]
+    assert search['skip_domains_schema'] == 2
+    assert result['effective'] == [RULE]
+    assert result['effective_refusal'] is True
+
+
+@pytest.mark.parametrize('entry', [
+    '*.audit.example.test',            # unsupported host wildcard
+    'audit.example.test:not-a-port',   # unparseable port
+    'audit.example.test/%FF',          # invalid encoded UTF-8
+])
+def test_indeterminate_string_entry_is_rejected_without_change(tmp_path, entry):
+    result = _run_case(tmp_path, _case([{'search': {'skip_domains': [entry]}}]))
+    assert [item['status'] for item in result['results']] == [400]
+    search = result['saved']['search']
+    assert search['skip_domains'] == [RULE]
+    assert search['skip_domains_schema'] == 2
+    assert result['effective'] == [RULE]
+    assert result['effective_refusal'] is True
+
+
+@pytest.mark.parametrize('entry', ['', '   ', '*', 'ftp://inert.example.test/x'])
+def test_documented_inert_entries_are_accepted(tmp_path, entry):
+    result = _run_case(tmp_path, _case([{'search': {'skip_domains': [entry]}}]))
+    assert [item['status'] for item in result['results']] == [200]
+    search = result['saved']['search']
+    # A present list is the explicit saved list; inert entries stay in the
+    # saved/effective projection but match nothing at the policy boundary.
+    assert search['skip_domains'] == [entry]
+    assert search['skip_domains_schema'] == 2
+    assert result['effective'] == [entry]
+    assert result['effective_refusal'] is False
+
+
+def test_schema1_unsupported_entry_is_rejected_and_keeps_schema(tmp_path):
+    result = _run_case(tmp_path, _case(
+        [{'search': {'skip_domains': ['*.audit.example.test']}}],
+        seed={'search': {'skip_domains': [SEED_DEFAULT, RULE], 'gateway': GATEWAY}}))
+    assert [item['status'] for item in result['results']] == [400]
+    search = result['saved']['search']
+    assert search['skip_domains'] == [SEED_DEFAULT, RULE]
+    assert 'skip_domains_schema' not in search
+    assert result['effective'] == [RULE]
+    assert result['effective_refusal'] is True
+
+
+def test_schema1_present_null_is_rejected_and_keeps_schema(tmp_path):
+    result = _run_case(tmp_path, _case(
+        [{'search': {'skip_domains': None}}],
+        seed={'search': {'skip_domains': [SEED_DEFAULT, RULE], 'gateway': GATEWAY}}))
+    assert [item['status'] for item in result['results']] == [400]
+    search = result['saved']['search']
+    assert search['skip_domains'] == [SEED_DEFAULT, RULE]
+    assert 'skip_domains_schema' not in search
+    assert result['effective'] == [RULE]
+    assert result['effective_count'] == 0
+
+
+def test_prior_retired_search_member_is_still_dropped(tmp_path):
+    result = _run_case(tmp_path, _case(
+        [{'search': {'gateway': GATEWAY}}],
+        seed={'search': {'skip_domains': [RULE], 'skip_domains_schema': 2,
+                         'gateway': GATEWAY, 'profile': 'fast'}}))
+    search = result['saved']['search']
+    assert 'profile' not in search
+    assert search['skip_domains'] == [RULE]
+    assert search['skip_domains_schema'] == 2
+    assert result['effective'] == [RULE]
+    assert result['effective_count'] == 0
 
 
 def test_concurrent_optimizer_member_is_preserved_by_partial_save(tmp_path):

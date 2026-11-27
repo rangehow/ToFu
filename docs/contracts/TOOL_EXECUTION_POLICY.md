@@ -75,13 +75,24 @@ to the standalone package as `tofu_search/generated_url_blocklist.py` by
   The optimizer's separate fetch-quality list retains its own normalization.
   A Settings Save of the whole Search tab preserves every saved `search`
   member its body omits: updating only `gateway` (an older client, or a
-  partial save) must not silently delete `skip_domains`, `skip_domains_schema`
-  or the optimizer-owned `fetch_skip_domains`. An explicitly present
-  `skip_domains: []` is still an authorized clear. Other settings sections
-  and unrelated saved fields are likewise untouched by a partial save. This
-  is an omission rule inside the one Settings writer, not a second policy or
-  permission bypass: an authenticated Settings Save that sends an explicit
-  clear still clears, per the existing route authorization.
+  partial save) must not silently delete `skip_domains`, its schema or the
+  optimizer-owned `fetch_skip_domains`. An omitted schema-1 list keeps its
+  exact raw entries and missing schema, so its historical seeded fetch-quality
+  defaults never become operator bans merely because an unrelated setting was
+  saved; only an explicitly present list performs the documented schema-2
+  migration. An explicitly present `skip_domains` must be a JSON list: `[]`
+  is an authorized clear, and `null` or another type is rejected instead of
+  being read as an empty list that silently drops every ban. List elements are
+  checked by the same authoritative parser before any write: documented inert
+  forms (blank text, a bare `*`, a non-HTTP scheme) remain admissible, while a
+  non-string or an entry the matcher cannot compare safely (for example an
+  unsupported host wildcard) returns a typed 400 and leaves the saved file and
+  effective rules untouched. Other settings
+  sections and unrelated saved fields are likewise untouched by a partial
+  save, while retired search tuning keys remain dropped. This is an omission
+  rule inside the one Settings writer, not a second policy or permission
+  bypass: an authenticated Settings Save that sends an explicit clear still
+  clears, per the existing route authorization.
 
 **Problem:** Requests and WHATWG prepare URLs differently from raw user input,
 so Unicode, escaped paths, normalized dot segments, IPv6 spelling and omitted

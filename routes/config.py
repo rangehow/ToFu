@@ -651,6 +651,21 @@ def apply_server_config(data: dict):
         # gateway_catalog is a read-only GET projection; an imported export
         # carries it and must not persist a stale copy of the catalog.
         data['search'] = {k: v for k, v in data['search'].items() if k != 'gateway_catalog'}
+        # The saved authority is a JSON list. A present non-list (including
+        # null) is a malformed request, not an instruction to clear: readers
+        # treat it as an empty list, so accepting it would silently drop every
+        # operator ban. An explicit [] below remains the authorized clear.
+        if 'skip_domains' in data['search'] and not isinstance(
+                data['search']['skip_domains'], list):
+            return api_bad_request(
+                'search.skip_domains: must be a list of saved URL rules')
+        if 'skip_domains' in data['search']:
+            from lib.search.url_blocklist import blocklist_entry_error
+            for entry in data['search']['skip_domains']:
+                error = blocklist_entry_error(entry)
+                if error:
+                    return api_bad_request(
+                        'search.skip_domains: invalid entry: %s' % error)
         if 'gateway' in data['search']:
             from lib.search.search_gateway import prepare_gateway_update
             try:
@@ -743,19 +758,28 @@ def apply_server_config(data: dict):
             prior_search = existing.get('search')
             prior_search = prior_search if isinstance(prior_search, dict) else {}
             incoming_search = data['search']
-            # This is a Settings Save of the whole Search tab. An omitted saved
-            # member means "leave it as saved", never "remove it": a partial
-            # gateway save previously rebuilt the section and silently dropped
-            # operator bans. Only a present member is replaced, so an explicit
-            # [] still clears. Retired tuning keys in the payload are ignored.
-            updated_search = dict(prior_search)
+            # Only the documented saved members survive a Search-tab Save;
+            # retired tuning keys are dropped as before. An omitted member is
+            # left exactly as saved: in particular, a schema-1 ban list keeps
+            # its raw seeded entries and missing schema, because saving an
+            # unrelated gateway is not a write of the ban list and must not
+            # turn historical fetch-quality defaults into operator bans. Only
+            # an explicitly present list is normalized and stamped schema 2;
+            # an explicit [] still clears. Non-list values were rejected above.
+            updated_search = {}
             if 'skip_domains' in incoming_search:
-                updated_search['skip_domains'] = incoming_search['skip_domains']
+                from lib.search.saved_domain_lists import store_skip_domains
+                store_skip_domains(updated_search, incoming_search['skip_domains'])
+            elif isinstance(prior_search.get('skip_domains'), list):
+                updated_search['skip_domains'] = prior_search['skip_domains']
+                from lib.search.saved_domain_lists import SKIP_DOMAINS_SCHEMA_KEY
+                if SKIP_DOMAINS_SCHEMA_KEY in prior_search:
+                    updated_search[SKIP_DOMAINS_SCHEMA_KEY] = prior_search[
+                        SKIP_DOMAINS_SCHEMA_KEY]
             if 'gateway' in incoming_search:
                 updated_search['gateway'] = incoming_search['gateway']
-            if isinstance(updated_search.get('skip_domains'), list):
-                from lib.search.saved_domain_lists import store_skip_domains
-                store_skip_domains(updated_search, updated_search['skip_domains'])
+            elif isinstance(prior_search.get('gateway'), dict):
+                updated_search['gateway'] = prior_search['gateway']
             # The Daily Optimizer owns the fetch-quality skips; Settings never edits them.
             prior_fetch_skips = prior_search.get('fetch_skip_domains')
             if isinstance(prior_fetch_skips, list):

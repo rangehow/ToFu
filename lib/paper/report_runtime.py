@@ -137,10 +137,15 @@ def _append_report_event(task, event):
     """Append an event to the task's event log. Thread-safe.
 
     Every event gets a monotonic `seq` so pollers can resume from a cursor.
-    Also pushes to the global WebSocket channel for real-time delivery
-    (handled by TaskRuntime when push_channel='paper').
+    TaskRuntime commits replay against this exact carrier and owner, then
+    routes push to the same owner without looking up the text id again.
+    This permits postpasses on the retained report, not on a replacement.
     """
-    _report_runtime.append_event(task['task_id'], event)
+    task_id = task.get('task_id')
+    owner = task.get('_userId')
+    if not isinstance(task_id, str) or not task_id or type(owner) is not int or owner < 1:
+        return
+    _report_runtime.append_event(task_id, event, expected_task=task, user_id=owner)
 
 
 def _cleanup_stale_report_tasks():

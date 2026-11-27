@@ -1002,6 +1002,27 @@ push/poll cadence, fences stale pages against accepted event sequences and
 reconciles the canonical body separately from legacy addenda. Verify the worker
 observation, report publication and compiled report-runtime specifications.
 
+## Bind local event publication to the task carrier
+
+**Problem:** an owner check followed by an ID-only append leaves a replacement
+window, including while a producer is waiting for its carrier's event lock.
+**Decision:** process-local producers can bind `TaskRuntime.append_event` to
+both the explicit owner and the exact registered task object (the local
+incarnation). After acquiring the per-task event lock, the runtime compares
+both under the same registry lock that changes membership and commits replay
+under that lock. Refused frames never reach replay or push. Accepted frames
+keep their original owner as the push destination, even if delivery runs after
+replacement. Push observers and persistence I/O never run under the registry
+lock. A finished report's postpass may still publish to its own retained
+carrier; terminal status is not a substitute for generation identity.
+
+**Alternatives rejected:** an extra lookup can still race the append; holding
+the registry lock through fan-out can block lifecycle control and reentrant
+listeners. This fence is local and does not replace durable attempt CAS or add
+an incarnation to the push wire protocol. Verify the report/recommend
+interleavings in `tests/paper/test_paper_batch_progress_events.py` and the
+shared `tests/tasks_pkg/test_task_runtime.py` controls.
+
 ## Optional terminal durability before visibility
 
 Problem: a capability could publish done while its terminal fact existed only

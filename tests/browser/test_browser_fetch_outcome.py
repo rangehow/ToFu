@@ -101,6 +101,14 @@ def test_denied_initial_or_final_url_never_publishes_content_or_http_status(tran
     assert (receipt.kind, receipt.http_status, receipt.content) == ('denied', None, None)
 
 
+def test_operator_policy_refusal_survives_the_structured_transport(transport):
+    transport['error'] = 'browser_policy_unenforceable: cannot safely enforce policy'
+    receipt = outcome()
+    assert (receipt.kind, receipt.reason, receipt.http_status, receipt.content) == (
+        'unavailable', 'browser_policy_unenforceable', None, None)
+    assert legacy() is None
+
+
 def test_disconnected_and_command_failure_are_not_http_status(transport, monkeypatch):
     monkeypatch.setattr(browser_fetch, 'is_extension_connected', lambda *a, **k: False)
     receipt = outcome()

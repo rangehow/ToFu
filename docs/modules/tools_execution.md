@@ -651,6 +651,30 @@ Measurement (this repository's tracked paths, repeated to 88,844): `*.py`, `*.{t
 ## Complete project batch execution
 Problem: `read_files`, `search_files` and `find_files` silently executed only the first 20 batch entries. Private output budgets then clipped reads at 50 MiB and stopped search batches at 100,000 characters. Producer read receipts also dropped entries after 20, concealing which operations actually ran. Decision: execute every batch entry under the existing individual read/search authority, preserve each result/error and every producer receipt, and pass the complete combined result to the shared result-envelope boundary. Tool schemas disclose complete execution. Model previews remain finite views, never execution quotas.
 
+`read_files` occurrences remain distinct as well. Problem: same-file
+ranges were sorted and coalesced within an arbitrary 40-line gap; a real Turn
+requested one document at 1–90 and 124–176 while the model received 1–176, and
+an independent `[{start_line:1,end_line:2},{start_line:4,end_line:5}]` read
+returned 1–5. A second occurrence of `{start_line:4}` could also disappear
+after an earlier bounded range, while an omitted end beside a bounded sibling
+stopped at the sibling's end. Decision: execute every original occurrence in
+request order. Start is 1 when omitted, end is EOF when omitted, and bounds stay
+inclusive; reversed pairs are repaired and announced, empty/out-of-bounds
+ranges error, and one occurrence's result never represents another. This
+removes the gap-coalescing optimization rather than adding a threshold.
+Ordering, path identity, duplicate occurrences, access refusals and failure
+receipts remain visible through the ordinary model projection; a missing
+producer occurrence is `unknown`, never `ok`. Repeated ranges in one call
+intentionally cost repeated reads. Alternatives considered: retain exact-range
+merging while also projecting every original range would make the visible body
+disagree with per-occurrence status and errors; a new dedup/overlap knob would
+violate the no-new-tuning rule. `tests/project_mod/test_read_files_batch_ranges.py`
+verifies separated/adjacent/overlapping/out-of-order/duplicate/open-ended and
+out-of-bounds ranges through both legacy and v2 model receipts, cross-root and
+symlink refusals, malformed partial batches, empty files, artifact cursors and
+source recovery; `test_read_files_reversed_range.py` retains reversed-range
+repair and display parity.
+
 The file-result normalizer retains every identity/status. The existing model view can show up to 64 file previews; summaries explicitly name that window for larger batches instead of claiming that every file is visible. Artifact policy stores the complete raw batch through `ToolResultArtifactRepository`; source policy retains its existing bounded re-read affordance and paired original call. Existing 8k artifact/24k source and aggregate round token accounting, owner checks, per-file range semantics, binary/media handling and real failures remain authoritative. This does not assert constant batch RAM or retire the independent whole-file policies.
 
 Alternatives considered: larger entry/byte constants move the same silent omission; unbounded model previews consume context without making execution more complete. No second artifact store or settlement authority was added. `tests/project_mod/test_project_batch_demand.py` verifies actual 32-operation grep/find batches beyond the old output budget, relative/absolute ranged reads above 50 MiB including late success and error receipts, and 120 real reads with complete owner-scoped retention and declared model token bounds. A late relative traversal remains blocked and is classified as an error receipt, while a following authorized read still executes.

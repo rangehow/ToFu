@@ -118,7 +118,7 @@ def _search_batch_progress_reporter(task, rn, round_entry, total):
     outcome; diagnostic reason refines it to the search-domain outcome. Only
     allowlisted reason codes, never raw provider/exception text, enter detail.
     The lock covers counting AND publication, so concurrent callers cannot
-    publish a decreasing batchDone. Shared by the search execution owners.
+    publish a decreasing batchDone. Other search execution owners may reuse it.
     """
     failure_reasons = {
         'network_error', 'partial_network_error', 'deadline',

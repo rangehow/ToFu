@@ -1112,6 +1112,28 @@ shared control. `tests/visual/test_visual_paper_tool_panel_disclosure.py`
 exercises the actual panel and Paper presenters with ordered source CSS in
 network-disabled Chromium, across themes, widths, keyboard, repaint and print.
 
+**Paper repaint continuity.** Problem: a Paper delta rebuilt the grouped
+panel and discarded the reader's fold and focused control. Decision: QA reuses
+message nodes only for the same paper and message identity; report reuses a
+single tool-zone node for the same stream, paper and view, including the
+streaming-to-final transition. Both apply the existing rich-card reconciler to
+current safe presenter HTML. Report invalidation compares the rendered tool
+projection rather than counts, so same-count progress and results still paint;
+a `delta_reset` removes the discarded draft. An unavailable focused descendant
+falls back synchronously to its retained panel button, or the owning view
+container, only if focus has not already moved elsewhere. A new paper, message
+or stream cannot inherit an old disclosure. A grouped batch is retained only if its projected group key is
+unique on both sides and the same uniquely addressed projected round object
+survives; repeated, missing, rehydrated or fully replaced identities remount
+rather than borrowing a neighbour's state. This conservative rule can lose a
+nested fold on a reconstructed snapshot; it never invents identity from
+position. Stop retains its existing stopped/partial-report semantics.
+Alternatives rejected: positional or label-based carryover can leak a choice to
+another message; saving another disclosure state or replacing the shared panel
+owner would create a competing authority. Offline Chromium exercises real Paper
+push/projection paths, AX state, focus, repeated identities, 101-round
+endpoints and lifecycle transitions in `tests/visual/test_visual_paper_panel_repaint.py`.
+
 ## Identity and ordering
 
 - `turnId` is the only durable rendered identity.

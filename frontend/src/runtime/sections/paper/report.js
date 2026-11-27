@@ -538,11 +538,121 @@ function _teardownReadingTracker(silent) {
   }
 }
 
+/* Reuse a batch only when its real group key is unique on both sides and a
+ * unique round survives. Missing or ambiguous identities fail closed. */
+function _reconcilePaperReportTools(root, html, rounds) {
+  var template = document.createElement('template');
+  template.innerHTML = html;
+  // A unique task-local round address identifies a projected object, not a
+  // same-number replacement; these references live only on retained nodes.
+  var owners = new Map();
+  rounds.forEach(function (round) {
+    if (typeof round.roundNum !== 'number' || !Number.isSafeInteger(round.roundNum) || round.roundNum < 0) return;
+    var key = String(round.roundNum);
+    owners.set(key, owners.has(key) ? undefined : round);
+  });
+  function collect(parent, existing) {
+    var entries = Array.from(parent.querySelectorAll('.ptool-turn')).map(function (node) {
+      return { node: node, key: node.dataset.llmRound || '', ids: Array.from(node.querySelectorAll('[data-prn]'))
+        .filter(function (slot) { return slot.closest('.ptool-turn') === node; })
+        .map(function (slot) { return existing ? slot._paperRoundOwner : owners.get(slot.dataset.prn || ''); }), valid: true };
+    });
+    var counts = new Map();
+    entries.forEach(function (entry) { entry.ids.forEach(function (id) { counts.set(id, (counts.get(id) || 0) + 1); }); });
+    entries.forEach(function (entry) {
+      entry.valid = !!entry.key && !/#\d+$/.test(entry.key) && entry.ids.length > 0
+        && entry.ids.every(function (id) { return !!id && counts.get(id) === 1; });
+    });
+    return entries;
+  }
+  function index(entries) {
+    var result = new Map();
+    entries.forEach(function (entry) {
+      var key = entry.key.replace(/#\d+$/, ''), values = result.get(key) || [];
+      values.push(entry); result.set(key, values);
+    });
+    return result;
+  }
+  var old = collect(root, true), next = collect(template.content, false), oldIndex = index(old), nextIndex = index(next);
+  root._paperBatchAmbiguous = next.some(function (entry) {
+    return !entry.valid || (nextIndex.get(entry.key.replace(/#\d+$/, '')) || []).length !== 1;
+  });
+  var protectedKeys = [root, template.content].flatMap(function (parent) {
+    return Array.from(parent.querySelectorAll('[data-rich-key]'));
+  }).filter(function (node) { return !node.hasAttribute('data-paper-batch-keyed'); })
+    .map(function (node) { return node.dataset.richKey || ''; });
+  var prefix = 'paper-batch:';
+  while (protectedKeys.some(function (key) { return key.startsWith(prefix); })) prefix = '_' + prefix;
+  [['old', old, oldIndex, nextIndex], ['new', next, nextIndex, oldIndex]].forEach(function (side) {
+    side[1].forEach(function (entry) {
+      if (entry.node.hasAttribute('data-rich-key') && !entry.node.hasAttribute('data-paper-batch-keyed')) return;
+      var base = entry.key.replace(/#\d+$/, ''), peers = side[2].get(base) || [], matches = side[3].get(base) || [];
+      var match = matches[0], shared = new Set(match ? match.ids : []);
+      var stable = entry.valid && peers.length === 1 && matches.length === 1 && match.valid
+        && entry.key === match.key && entry.ids.some(function (id) { return shared.has(id); });
+      entry.node.dataset.richKey = prefix + (stable ? 'stable:' + entry.key : side[0]);
+      entry.node.dataset.paperBatchKeyed = 'true';
+    });
+  });
+  reconcileRichCardHtml(root, template.innerHTML);
+  root.querySelectorAll('.ptool-turn [data-prn]').forEach(function (slot) {
+    slot._paperRoundOwner = owners.get(slot.dataset.prn || '');
+  });
+  root._paperRoundOwners = rounds.slice();
+}
+
+function _samePaperReportRounds(root, rounds) {
+  return !!root._paperRoundOwners && root._paperRoundOwners.length === rounds.length
+    && rounds.every(function (round, index) { return root._paperRoundOwners[index] === round; });
+}
+
+/* A retained node belongs only to this stream and its current Paper/view. */
+function _paperReportScope(stream, view) {
+  return JSON.stringify([stream.paperId || '', runtimeScope._activePaperId || '',
+    view.kind || '', view.idPrefix || '']);
+}
+
+/* Build from the complete current projection: equal counts do not imply equal
+ * tool results, progress, diagnostics, or narration. */
+function _paperReportToolHtml(stream, running) {
+  if (!stream.toolRounds || !stream.toolRounds.length) return '';
+  if (typeof renderSegmentTimelineHTML === 'function') {
+    var segments = reportSegmentsForRender(stream);
+    return renderSegmentTimelineHTML(segments, { toolRounds: stream.toolRounds }, 0)
+      || (typeof renderToolRoundsHTML === 'function'
+        ? renderToolRoundsHTML(stream.toolRounds, running, segments) : '');
+  }
+  return typeof renderToolRoundsHTML === 'function'
+    ? renderToolRoundsHTML(stream.toolRounds, running) : '';
+}
+
+/* Focus recovery is synchronous and scoped to the view being repainted. Never
+ * override focus deliberately moved by the reader or by a lifecycle callback. */
+function _restorePaperReportFocus(container, focused) {
+  if (!focused || !container.isConnected) return;
+  var now = container.ownerDocument.activeElement;
+  if (now !== focused && now !== container.ownerDocument.body) return;
+  var unavailable = !focused.isConnected;
+  for (var node = focused; node && node !== container && !unavailable; node = node.parentElement) {
+    var style = container.ownerDocument.defaultView && container.ownerDocument.defaultView.getComputedStyle(node);
+    unavailable = node.hidden || node.inert || (style && (style.display === 'none' || style.visibility === 'hidden'));
+  }
+  if (!unavailable) return;
+  var header = focused.isConnected && focused.closest('.ptool-panel');
+  header = header && header.querySelector(':scope > button.ptool-panel-header');
+  if (header && container.contains(header)) {
+    header.focus({ preventScroll: true });
+    if (container.ownerDocument.activeElement === header) return;
+  }
+  if (!container.hasAttribute('tabindex')) container.tabIndex = -1;
+  container.focus({ preventScroll: true });
+}
+
 /** Render a FINAL report into `container`: markdown + TOC sidebar + callouts +
  *  framed figures + finish-tag badge. `container` is the scroll element
  *  (.paper-report-content or #reportBodyContent). `meta` (optional) drives the
  *  finish tag; defaults to the module-global `_paperReportMeta`.
- *  Safe to call repeatedly (full rebuild). */
+ *  Rebuilds the article while retaining the current stream's tool disclosure. */
 function _renderFinalReport(container, text, meta, view) {
   if (!container) return;
   releaseReportArticle(container);
@@ -550,7 +660,10 @@ function _renderFinalReport(container, text, meta, view) {
   if (typeof _syncReportToolbar === 'function') _syncReportToolbar(false, view);
   if (meta === undefined) meta = view.meta;
   if (typeof renderMarkdown !== 'function') {
+    var fallbackFocus = container.contains(container.ownerDocument.activeElement)
+      ? container.ownerDocument.activeElement : null;
     container.innerHTML = '<pre>' + escapeHtml(text || '') + '</pre>';
+    _restorePaperReportFocus(container, fallbackFocus);
     return;
   }
 
@@ -604,16 +717,39 @@ function _renderFinalReport(container, text, meta, view) {
   var _timelineHtml = '';
   try {
     var _st = view.stream;
-    if (_st && _st.toolRounds && _st.toolRounds.length
-        && typeof renderSegmentTimelineHTML === 'function') {
-        var _finalSegs = reportSegmentsForRender(_st);
-      _timelineHtml = renderSegmentTimelineHTML(_finalSegs, { toolRounds: _st.toolRounds }, 0)
-        || (typeof renderToolRoundsHTML === 'function'
-            ? renderToolRoundsHTML(_st.toolRounds, false, _finalSegs) : '');
-    }
+    if (_st) _timelineHtml = _paperReportToolHtml(_st, false);
   } catch (e) {
     console.warn('[Paper:Report] timeline render failed (non-fatal):', e);
   }
+
+  // Reconcile the same stream's tool zone in place. Retaining this direct
+  // child across the streaming/final boundary preserves the real panel and
+  // focused controls; a new stream must never inherit another one's choice.
+  var toolZone = Array.from(container.children).find(function (child) {
+    return child.classList.contains('paper-report-tools');
+  });
+  var scope = _st ? _paperReportScope(_st, view) : '';
+  var sameStream = !!(_st && toolZone && toolZone._paperReportStream === _st
+    && toolZone._paperReportScope === scope);
+  var focused = container.contains(container.ownerDocument.activeElement)
+    ? container.ownerDocument.activeElement : null;
+  if (_timelineHtml) {
+    if (!sameStream) {
+      toolZone = document.createElement('div');
+      toolZone.className = 'paper-report-tools';
+      toolZone.id = view.idPrefix + 'ToolZone';
+      toolZone._paperReportStream = _st;
+      toolZone._paperReportScope = scope;
+    }
+    _reconcilePaperReportTools(toolZone, _timelineHtml, _st.toolRounds);
+    toolZone._paperToolHtml = _timelineHtml;
+  } else {
+    toolZone = null;
+  }
+  for (var child of Array.from(container.children)) {
+    if (child !== toolZone) child.remove();
+  }
+  if (toolZone && toolZone.parentElement !== container) container.prepend(toolZone);
 
   container.classList.add('paper-report-enhanced');
   // Reading-time bar: sticky at the top of the scroll container, above the
@@ -626,13 +762,9 @@ function _renderFinalReport(container, text, meta, view) {
     doc.className = 'paper-report-doc';
     doc.innerHTML = tocHTML;
     doc.appendChild(article);
-    container.innerHTML = '';
-    if (_timelineHtml) container.insertAdjacentHTML('beforeend', _timelineHtml);
     if (readBar) container.appendChild(readBar);
     container.appendChild(doc);
   } else {
-    container.innerHTML = '';
-    if (_timelineHtml) container.insertAdjacentHTML('beforeend', _timelineHtml);
     if (readBar) container.appendChild(readBar);
     container.appendChild(article);
   }
@@ -653,6 +785,7 @@ function _renderFinalReport(container, text, meta, view) {
   if (typeof runtimeScope._paperXpAfterRender === 'function') {
     runtimeScope._paperXpAfterRender(article, container, view);
   }
+  _restorePaperReportFocus(container, focused);
 }
 
 /** Paint a view's tab DOM from its current stream state. `view` defaults to
@@ -678,6 +811,36 @@ function _paintReportFromState(view) {
       s._lastRenderedStatus = 'done';
     } else {
       syncReportFinishTag(container, view.meta || s.meta);
+      // Postpasses can update a tool result without changing the article text.
+      var finalZone = Array.from(container.children).find(function (child) {
+        return child.classList.contains('paper-report-tools');
+      });
+      var finalHtml = _paperReportToolHtml(s, false);
+      var finalScope = _paperReportScope(s, view);
+      if (finalZone && (finalZone._paperReportStream !== s || finalZone._paperReportScope !== finalScope)) {
+        var oldFocus = finalZone.contains(container.ownerDocument.activeElement)
+          ? container.ownerDocument.activeElement : null;
+        finalZone.remove();
+        finalZone = null;
+        _restorePaperReportFocus(container, oldFocus);
+      }
+      if (finalHtml && !finalZone) {
+        finalZone = document.createElement('div');
+        finalZone.className = 'paper-report-tools';
+        finalZone.id = px + 'ToolZone';
+        finalZone._paperReportStream = s;
+        finalZone._paperReportScope = finalScope;
+        container.prepend(finalZone);
+      }
+      if (finalZone && (finalZone._paperToolHtml !== finalHtml || finalZone._paperBatchAmbiguous
+          || !_samePaperReportRounds(finalZone, s.toolRounds))) {
+        var finalFocus = finalZone.contains(container.ownerDocument.activeElement)
+          ? container.ownerDocument.activeElement : null;
+        _reconcilePaperReportTools(finalZone, finalHtml, s.toolRounds);
+        finalZone._paperToolHtml = finalHtml;
+        if (!finalHtml) finalZone.remove();
+        _restorePaperReportFocus(container, finalFocus);
+      }
     }
     return;
   }
@@ -686,6 +849,13 @@ function _paintReportFromState(view) {
   // banner. Never persisted; a Regenerate is required to produce a full report.
   if (s.status === 'aborted') {
     if (s._lastRenderedStatus !== 'aborted') {
+      var abortZone = Array.from(container.children).find(function (child) {
+        return child.classList.contains('paper-report-tools');
+      });
+      var abortFocus = abortZone && abortZone._paperReportStream === s
+        && abortZone._paperReportScope === _paperReportScope(s, view)
+        && container.contains(container.ownerDocument.activeElement)
+        ? container.ownerDocument.activeElement : null;
       releaseReportArticle(container);
       var bannerHtml =
         '<div class="paper-report-stopped-banner">' +
@@ -704,6 +874,7 @@ function _paintReportFromState(view) {
           '</div>';
       }
       s._lastRenderedStatus = 'aborted';
+      _restorePaperReportFocus(container, abortFocus);
     }
     return;
   }
@@ -720,56 +891,24 @@ function _paintReportFromState(view) {
   var toolZone = document.getElementById(px + 'ToolZone');
   if (toolZone) {
     var toolCount = s.toolRounds.length;
-    var searchingCount = s.toolRounds.filter(r => r.status === 'searching').length;
-    var toolKey = toolCount + ':' + searchingCount + ':' + s.segments.length
-      + ':' + s.thinkingText.length + ':' + s.fullText.length;
-    if (s._lastToolKey !== toolKey) {
-      /* The tool zone rebuilds via innerHTML on every state change, which
-       * would otherwise reset every disclosure to its default (collapsed).
-       * Preserve the reader's open intent across the rebuild, keyed by each
-       * note's stable kind/reason identity (not a positional path — the
-       * group grows as new injections land mid-turn). Same unified semantic
-       * as the typed surface's preserveDetailsOpen. */
-      var _openNoteKeys = {};
-      toolZone.querySelectorAll('details.sw-system-note-row[open]').forEach(function (d) {
-        var key = d.getAttribute('data-note-group')
-          ? 'group:' + d.getAttribute('data-note-group')
-          : 'note:' + (d.getAttribute('data-note-kind') || '') + ':' + (d.getAttribute('data-reason') || '');
-        _openNoteKeys[key] = true;
-      });
-      if (toolCount > 0 && typeof renderSegmentTimelineHTML === 'function') {
-        var _segs = reportSegmentsForRender(s);
-        toolZone.innerHTML =
-          renderSegmentTimelineHTML(_segs, { toolRounds: s.toolRounds }, 0)
-          || (typeof renderToolRoundsHTML === 'function'
-              ? renderToolRoundsHTML(s.toolRounds, s.status === 'running', _segs) : '');
-      } else if (toolCount > 0 && typeof renderToolRoundsHTML === 'function') {
-        toolZone.innerHTML = renderToolRoundsHTML(s.toolRounds, s.status === 'running');
-      } else {
-        toolZone.innerHTML = '';
-      }
-      // No streamed events yet (tool zone is empty or holds only the
-      // skeleton's seed row): refresh the pre-dispatch phase row so it
-      // advances from "connecting" to "dispatching" once the task id is
-      // known. The real timeline replaces it on the first event because this
-      // branch only runs while toolRounds is empty; thinking text without
-      // tools renders in the thinking strip, not here.
-      if (!toolCount && !toolZone.querySelector('.sw-system-note-row, .tool-round, .seg-timeline')) {
-        var _phaseKey = 'phase:' + (s.taskId ? 'started' : 'connecting');
-        if (s._lastPhaseKey !== _phaseKey) {
-          toolZone.innerHTML = _reportStartingPhaseHtml(s.lang, view, !!s.taskId);
-          s._lastPhaseKey = _phaseKey;
-        }
-      } else if (toolCount) {
-        s._lastPhaseKey = '';
-      }
-      toolZone.querySelectorAll('details.sw-system-note-row').forEach(function (d) {
-        var key = d.getAttribute('data-note-group')
-          ? 'group:' + d.getAttribute('data-note-group')
-          : 'note:' + (d.getAttribute('data-note-kind') || '') + ':' + (d.getAttribute('data-reason') || '');
-        if (_openNoteKeys[key]) d.open = true;
-      });
-      s._lastToolKey = toolKey;
+    var toolScope = _paperReportScope(s, view);
+    var sameToolStream = toolZone._paperReportStream === s && toolZone._paperReportScope === toolScope;
+    var toolFocus = toolZone.contains(container.ownerDocument.activeElement)
+      ? container.ownerDocument.activeElement : null;
+    if (!sameToolStream) {
+      toolZone.replaceChildren();
+      toolZone._paperReportStream = s;
+      toolZone._paperReportScope = toolScope;
+    }
+    // Cache the actual rendered projection, not counts: the same round can
+    // acquire a result or progress update without any count changing.
+    var toolHtml = toolCount ? _paperReportToolHtml(s, s.status === 'running')
+      : _reportStartingPhaseHtml(s.lang, view, !!s.taskId);
+    if (!sameToolStream || toolZone._paperToolHtml !== toolHtml || toolZone._paperBatchAmbiguous
+        || !_samePaperReportRounds(toolZone, s.toolRounds)) {
+      _reconcilePaperReportTools(toolZone, toolHtml, s.toolRounds);
+      toolZone._paperToolHtml = toolHtml;
+      _restorePaperReportFocus(container, toolFocus);
     }
   }
 
@@ -801,6 +940,9 @@ function _paintReportFromState(view) {
     } else if (s.status === 'error' && !s.fullText) {
       bodyEl.innerHTML = '<div class="paper-error">' + escapeHtml(s.error || 'Failed') +
         '<br><button data-tofu-action="' + retryFn + '" class="paper-retry-btn">' + escapeHtml((typeof t === 'function') ? t('paper.retry') : 'Retry') + '</button></div>';
+    } else if (s._lastRenderedLen === -1 && !bodyEl.querySelector('.paper-loading')) {
+      // delta_reset discards an interim draft; do not leave it in the DOM.
+      bodyEl.replaceChildren();
     }
     // Otherwise keep the loading spinner from the skeleton
   }

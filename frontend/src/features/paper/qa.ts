@@ -7,6 +7,7 @@ import { escapeHtml as escape } from '../../html-safety';
 import type { I18nKey } from '../../i18n';
 import type { PaperSaveScope } from './library';
 import { createButton } from '../../ui/button';
+import { moveRetainedNodeBefore, reconcileRichCardHtml } from '../../conversation/ui/rich-card-reconciliation';
 import { decoratePaperEvidence, destroyPaperEvidence } from './evidence';
 import {
   paperAttachPush,
@@ -59,7 +60,12 @@ interface PaperQAApi {
   qaAbort?(taskId: string): Promise<unknown>;
 }
 
-type QAElement = HTMLElement & { _qaCls?: string; _qaSig?: string };
+type QAElement = HTMLElement & {
+  _qaCls?: string; _qaSig?: string; _qaMessage?: QAMessage; _qaPaperId?: string;
+  _qaBatchAmbiguous?: boolean; _qaRoundOwners?: QAToolRound[];
+};
+type QASlot = HTMLElement & { _paperRoundOwner?: QAToolRound };
+type QAContainer = HTMLElement & { _qaPaperId?: string };
 
 type PaperQAWindow = Window & {
   Api?: { paper?: PaperQAApi };
@@ -176,10 +182,105 @@ export function qaMsgInnerHtml(message: QAMessage): string {
   return inner;
 }
 
+/* A batch key is usable only when it is unique on BOTH sides and the same
+ * unique round survives. Missing/repeated identities deliberately remount;
+ * no position or changing first child is treated as a durable identity. */
+function reconcilePaperQAMessage(root: QAElement, html: string, rounds: QAToolRound[]): void {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  // roundNum is the producer's task-local address; only a unique numeric
+  // address may refer to an existing projected object. Object identity stops
+  // a replacement with the same address from inheriting the former control.
+  const owners = new Map<string, QAToolRound | undefined>();
+  for (const round of rounds) {
+    if (typeof round.roundNum !== 'number' || !Number.isSafeInteger(round.roundNum) || round.roundNum < 0) continue;
+    const key = String(round.roundNum);
+    owners.set(key, owners.has(key) ? undefined : round);
+  }
+  type Batch = { node: HTMLElement; key: string; ids: (QAToolRound | undefined)[]; valid: boolean };
+  const collect = (parent: ParentNode, existing: boolean): Batch[] => {
+    const entries = Array.from(parent.querySelectorAll<HTMLElement>('.ptool-turn'))
+      .map(node => ({ node, key: node.dataset.llmRound ?? '',
+        ids: Array.from(node.querySelectorAll<QASlot>('[data-prn]'))
+          .filter(slot => slot.closest('.ptool-turn') === node)
+          .map(slot => existing ? slot._paperRoundOwner : owners.get(slot.dataset.prn ?? '')), valid: true }));
+    const counts = new Map<QAToolRound | undefined, number>();
+    for (const entry of entries) for (const id of entry.ids) counts.set(id, (counts.get(id) ?? 0) + 1);
+    for (const entry of entries) entry.valid = Boolean(entry.key) && !/#\d+$/.test(entry.key)
+      && entry.ids.length > 0 && entry.ids.every(id => Boolean(id) && counts.get(id) === 1);
+    return entries;
+  };
+  const old = collect(root, true), next = collect(template.content, false);
+  const protectedKeys = [root, template.content].flatMap(parent =>
+    Array.from(parent.querySelectorAll<HTMLElement>('[data-rich-key]')))
+    .filter(node => !node.hasAttribute('data-paper-batch-keyed'))
+    .map(node => node.dataset.richKey ?? '');
+  let prefix = 'paper-batch:';
+  while (protectedKeys.some(key => key.startsWith(prefix))) prefix = '_' + prefix;
+  const index = (entries: Batch[]) => {
+    const result = new Map<string, Batch[]>();
+    for (const entry of entries) {
+      const key = entry.key.replace(/#\d+$/, '');
+      const values = result.get(key) ?? [];
+      values.push(entry); result.set(key, values);
+    }
+    return result;
+  };
+  const oldIndex = index(old), nextIndex = index(next);
+  root._qaBatchAmbiguous = next.some(entry => !entry.valid
+    || (nextIndex.get(entry.key.replace(/#\d+$/, ''))?.length ?? 0) !== 1);
+  for (const [side, entries, ownIndex, otherIndex] of
+    [['old', old, oldIndex, nextIndex], ['new', next, nextIndex, oldIndex]] as const) {
+    for (const entry of entries) {
+      if (entry.node.hasAttribute('data-rich-key') && !entry.node.hasAttribute('data-paper-batch-keyed')) continue;
+      const base = entry.key.replace(/#\d+$/, '');
+      const peers = ownIndex.get(base) ?? [], matches = otherIndex.get(base) ?? [];
+      const match = matches[0];
+      const shared = new Set(match?.ids ?? []);
+      const stable = entry.valid && peers.length === 1 && matches.length === 1 && match.valid
+        && entry.key === match.key && entry.ids.some(id => shared.has(id));
+      entry.node.dataset.richKey = prefix + (stable ? 'stable:' + entry.key : side);
+      entry.node.dataset.paperBatchKeyed = 'true';
+    }
+  }
+  reconcileRichCardHtml(root, template.innerHTML);
+  root.querySelectorAll<QASlot>('.ptool-turn [data-prn]').forEach(slot => {
+    slot._paperRoundOwner = owners.get(slot.dataset.prn ?? '');
+  });
+  root._qaRoundOwners = rounds.slice();
+}
+
 /** Reconcile message nodes in place so streaming only repaints the last bubble. */
 export function renderPaperQA(): void {
-  const container = document.getElementById('paperQAMessages');
+  const container = document.getElementById('paperQAMessages') as QAContainer | null;
   if (!container) return;
+  const paperId = String(globals()._activePaperId || '');
+  const samePaper = container._qaPaperId === paperId;
+  const active = container.ownerDocument.activeElement as HTMLElement | null;
+  const focusedInside = Boolean(active && container.contains(active));
+  // A document's reader choices cannot migrate into another paper, even when
+  // its messages happen to have identical markup or provider call IDs.
+  if (!samePaper && container._qaPaperId !== undefined) container.replaceChildren();
+  container._qaPaperId = paperId;
+  const restoreFocus = () => {
+    if (!focusedInside || !active || !container.isConnected) return;
+    const now = container.ownerDocument.activeElement;
+    if (now !== active && now !== container.ownerDocument.body) return;
+    let unavailable = !active.isConnected;
+    for (let node: HTMLElement | null = active; node && node !== container && !unavailable; node = node.parentElement) {
+      const style = container.ownerDocument.defaultView?.getComputedStyle(node);
+      unavailable = node.hidden || node.inert || style?.display === 'none' || style?.visibility === 'hidden';
+    }
+    if (!unavailable) return;
+    const header = active.isConnected
+      ? active.closest('.ptool-panel')?.querySelector<HTMLButtonElement>(':scope > button.ptool-panel-header') : null;
+    if (header && container.contains(header)) {
+      header.focus({ preventScroll: true });
+      if (container.ownerDocument.activeElement === header) return;
+    }
+    if (!container.hasAttribute('tabindex')) container.tabIndex = -1;
+    container.focus({ preventScroll: true });
+  };
   const messages = history();
   if (messages.length === 0) {
     container.innerHTML = '<div class="paper-qa-empty"><div class="paper-qa-empty-icon">'
@@ -204,6 +305,7 @@ export function renderPaperQA(): void {
       starters.append(card);
     }
     container.firstElementChild?.append(starters);
+    restoreFocus();
     return;
   }
 
@@ -212,33 +314,50 @@ export function renderPaperQA(): void {
   const nearBottom = container.scrollHeight - container.scrollTop
     - container.clientHeight < 80;
   let changed = false;
-  while (container.children.length > messages.length) {
-    container.lastElementChild?.remove();
-    changed = true;
+  // Message object identity is local to this paper's history. Index or text is
+  // not an identity: deleting a same-named earlier message must not transfer
+  // its open panel to the next one.
+  const existing = new Map<QAMessage, QAElement[]>();
+  for (const child of Array.from(container.children) as QAElement[]) {
+    if (!child._qaMessage || child._qaPaperId !== paperId) continue;
+    const nodes = existing.get(child._qaMessage) ?? [];
+    nodes.push(child);
+    existing.set(child._qaMessage, nodes);
   }
 
   messages.forEach((message, index) => {
     const className = `paper-qa-msg ${message.role === 'user'
       ? 'paper-qa-user' : 'paper-qa-assistant'}`;
     const inner = qaMsgInnerHtml(message);
-    let node = container.children[index] as QAElement | undefined;
+    let node = existing.get(message)?.shift();
     if (!node) {
       node = document.createElement('div') as QAElement;
-      container.appendChild(node);
+      node._qaMessage = message;
+      node._qaPaperId = paperId;
     }
+    const before = container.children[index] ?? null;
+    if (node !== before) moveRetainedNodeBefore(container, node, before);
     if (node._qaCls !== className) {
       node.className = className;
       node._qaCls = className;
     }
     const signature = `${globals()._i18nLang ?? ''}:${message.status ?? 'done'}:${inner}`;
-    if (node._qaSig !== signature) {
-      node.innerHTML = inner;
+    const rounds = message.toolRounds ?? [];
+    const sameRounds = node._qaRoundOwners?.length === rounds.length
+      && rounds.every((round, index) => node!._qaRoundOwners![index] === round);
+    if (node._qaSig !== signature || node._qaBatchAmbiguous || !sameRounds) {
+      reconcilePaperQAMessage(node, inner, rounds);
       node._qaSig = signature;
       if (message.role === 'assistant' && (!message.status || message.status === 'done')) decoratePaperEvidence(node);
       changed = true;
     }
   });
+  while (container.children.length > messages.length) {
+    container.lastElementChild?.remove();
+    changed = true;
+  }
   if (changed && nearBottom) container.scrollTop = container.scrollHeight;
+  restoreFocus();
 }
 
 const activeMessages = new Set<QAMessage>();

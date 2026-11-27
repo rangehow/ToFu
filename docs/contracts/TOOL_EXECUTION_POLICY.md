@@ -79,9 +79,10 @@ userinfo and fragments are removed, recognized credential values and the bound
 owner's known values are redacted, and query arguments are withheld because a
 shell token can end partway through a known credential. Normal host/path and the
 operator-ban reason remain visible when safe. An unprovable task identity or
-credential scope produces a generic refusal without input details; it never
-turns a blocked URL into an allowed one. This applies to the shared pre-hook
-refusal text, not to matching, navigation or the supplied tool arguments.
+credential scope produces a generic refusal without input details; an
+unreadable operator policy is a generic fail-closed block. Neither turns a
+blocked URL into an allowed one. This applies to the shared pre-hook refusal
+text, not to matching, navigation or the supplied tool arguments.
 
 **Problem:** Requests and WHATWG prepare URLs differently from raw user input,
 so Unicode, escaped paths, normalized dot segments, IPv6 spelling and omitted

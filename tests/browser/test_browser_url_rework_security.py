@@ -983,3 +983,15 @@ def test_research_and_devtools_task_outputs_receive_the_same_projection(
     for text in _surfaces(row, events, messages, canonical).values():
         assert CODE not in text and STATE not in text
         assert 'Final URL: https://a.test/' in text and 'page=2' in text
+
+
+def test_operator_policy_exception_fails_closed_without_echoing_browser_url(monkeypatch):
+    from lib.search import url_access
+    def unreadable():
+        raise RuntimeError('synthetic policy store unavailable')
+    monkeypatch.setattr(url_access, '_entries', unreadable)
+    result = url_access.url_argument_blocklist_hook(
+        'browser_navigate', {'url': f'https://a.test/?code={CODE}'}, {})
+    assert result is not None and result.action == 'block'
+    assert CODE not in result.message and 'https://' not in result.message
+    assert 'URL safety policy' in result.message

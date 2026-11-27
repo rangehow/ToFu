@@ -87,8 +87,25 @@ def url_argument_blocklist_hook(tool_name: str, args: dict, task: dict):
     """
     if tool_name not in _GUARDED_TOOLS:
         return None
-    text = ' '.join(str(args.get(key) or '') for key in _GUARDED_TOOLS[tool_name])
-    blocked = _first_blocked_url(text)  # match exactly once on the original
+    from lib.llm.llm_errors import AbortedError
+    try:
+        text = ' '.join(str(args.get(key) or '') for key in _GUARDED_TOOLS[tool_name])
+        blocked = _first_blocked_url(text)  # match exactly once on the original
+    except AbortedError:
+        raise
+    except Exception:
+        # Safety enforcement, not an optional observer: unreadable policy is
+        # never permission, and a parser/configuration error is not echoed.
+        from lib.tasks_pkg.tool_hooks import HookResult
+        return HookResult(
+            action='block',
+            message=('Tool blocked: the URL safety policy could not be evaluated. '
+                     'The tool was not executed.'),
+            additional_context=(
+                'The search.skip_domains policy is unreadable or could not be '
+                'evaluated. Do not retry the identical call until the policy is '
+                'readable; independent unblocked work may continue.'),
+        )
     if blocked is None:
         return None
     try:
@@ -96,6 +113,8 @@ def url_argument_blocklist_hook(tool_name: str, args: dict, task: dict):
         from lib.tasks_pkg.manager import task_user_id
         with task_browser_presentation_scope(task):
             refusal = _format_blocked_url(*blocked, owner_user_id=task_user_id(task))
+    except AbortedError:
+        raise
     except Exception:
         # The ban remains in force even if its display identity cannot be
         # proven. Do not echo any part of the untrusted input in that case.

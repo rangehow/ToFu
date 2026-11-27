@@ -399,7 +399,7 @@ def _programmatic_capability_available(request: ComposeRequest) -> bool:
     Gateways are compiled before composition and exposed at the provider
     boundary later. Configuration alone never proves this capability.
     """
-    names = ('execute_program', 'execute_tools')
+    names = ('execute', 'execute_program', 'execute_tools')
     if any(_capability_available(request, name) for name in names):
         return True
     if not request.has_real_tools:
@@ -435,7 +435,7 @@ def _programmatic_guidance(request: ComposeRequest) -> str:
         logger.debug("[ContextComposer] programmatic mode unavailable: %s", exc)
         return ""
     return """<programmatic_execution>
-Prefer direct tools for single actions and execute_tools for known independent batches. Use execute_program for useful computation or data-dependent workflows: write statements ending in return, not an async wrapper. Fit many items into one program within its call limit, never one per item. Return routine results; tools.observe ends the script only for unresolved judgment. Never replay completed actions to repair a later script error.
+Prefer direct tools for single actions. Use execute for known JSON batches or JavaScript computation and dependencies. Write statements ending in return, not a wrapper. Fit many items into one program within its call limit, never one per item. Return routine results; tools.observe ends the script only for unresolved judgment. Never replay completed actions.
 </programmatic_execution>"""
 
 
@@ -1362,14 +1362,15 @@ def _disclosed_tools_delta(request: ComposeRequest) -> tuple[str, str, dict]:
     ]
     if not deferred:
         return "", "no_deferred_tools", {"disclosed": len(entries)}
-    if not (_tool_search_guidance_available(request)
-            and _capability_available(request, 'execute_tools')):
+    gateway = ('execute' if _capability_available(request, 'execute') else
+               'execute_tools' if _capability_available(request, 'execute_tools') else '')
+    if not (_tool_search_guidance_available(request) and gateway):
         return '', 'discovery_unavailable', {'disclosed': len(entries)}
     shown = deferred[-_DISCLOSED_TOOLS_MAX_SHOWN:]
     lines = [
         "<disclosed_tools>",
         "The tools below were already disclosed by earlier search_tools "
-        "results in this task; call them through execute_tools with the "
+        f"results in this task; call them through {gateway} with the "
         "exact full name and the listed arguments. Their schemas are not "
         "re-rendered here; search_tools with one exact full name "
         "re-discloses that single schema. Do not re-run broad or "

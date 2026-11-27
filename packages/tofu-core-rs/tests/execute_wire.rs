@@ -56,6 +56,7 @@ fn all_function_protocols_project_one_execute_at_the_first_legacy_position() {
             let properties = &parameters["properties"];
             assert!(properties["calls"].is_object() && properties["execution"].is_object());
             assert_eq!(properties["input"]["type"], "string");
+            assert!(properties["execution"].get("default").is_none());
             assert!(properties.get("code").is_none());
             let description = function["description"].as_str().unwrap();
             assert_eq!(

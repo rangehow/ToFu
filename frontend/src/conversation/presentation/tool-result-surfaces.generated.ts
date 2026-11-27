@@ -2,6 +2,7 @@
 export const TOOL_RESULT_SURFACES = {
   "contractVersion": "tofu.tool-result-surfaces/v1",
   "batchFailureArguments": {
+    "execute": "calls",
     "execute_tools": "calls",
     "read_tool_artifact": "reads",
     "search_tool_artifact": "searches"

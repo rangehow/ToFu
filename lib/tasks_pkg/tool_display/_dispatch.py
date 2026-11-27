@@ -102,6 +102,7 @@ def _build_display_dispatch_table():
     table['search_knowledge'] = _tool_display_knowledge
     table['search_tools'] = _tool_display_tool_search
     # Hidden from the wire schema but accepted as a robust compatibility call.
+    table['execute'] = _tool_display_execute
     table['execute_tools'] = _tool_display_execute
     table['execute_program'] = _tool_display_execute
     table['fetch_url'] = _tool_display_fetch_url

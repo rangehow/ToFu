@@ -86,3 +86,14 @@ def test_declared_native_batch_requires_every_cause_and_keeps_business_arguments
     assert nonretryable_failure_signature(changed, text) != original
     missing_cause = {'function': {'name': tool, 'arguments': {field: [{}, {}]}}}
     assert nonretryable_failure_signature(missing_cause, text) is None
+
+
+def test_unified_batch_failure_correlates_raw_and_object_forms_without_reclassifying_programs():
+    calls = [{'name': 'read_file', 'arguments': {'path': 'source.py'}, 'call_id': 'local'}]
+    direct = {'function': {'name': 'execute', 'arguments': {'calls': calls}}}
+    raw = {'function': {'name': 'execute', 'arguments': {'input': json.dumps({'calls': calls})}}}
+    failure = batch_failure().to_envelope_text()
+    assert nonretryable_failure_signature(direct, failure)
+    assert nonretryable_failure_signature(direct, failure) == nonretryable_failure_signature(raw, failure)
+    code = {'function': {'name': 'execute', 'arguments': {'input': 'return {status:"error"};'}}}
+    assert nonretryable_failure_signature(code, failure) is None

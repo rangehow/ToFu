@@ -46,7 +46,7 @@ from lib.tool_results.tool_rejection import (
 from lib.tool_results.tool_round_status import FAILED_TOOL_ROUND_STATUSES
 from lib.tool_input_repair import contract_rejection_text, with_argument_warnings
 from lib.tools.contracts import ToolContractError
-from lib.tools.gateway import EXECUTE_TOOLS_NAME, GATEWAY_TOOL_NAMES
+from lib.tools.gateway import EXECUTE_NAME, EXECUTE_TOOLS_NAME, GATEWAY_TOOL_NAMES
 from lib.tools.result_projection import (
     TOOL_RESULT_PRODUCER_METADATA_KEY,
     TOOL_RESULT_PROJECTION_ITEMS_KEY,
@@ -2732,7 +2732,7 @@ def _publish_admitted_gateway_siblings(task, round_num, parsed_tcs, admitted) ->
     children of a later sibling wait for the earlier ones (``_ordering``).
     """
     publish_gateway_sibling_order(task, round_num, admitted)
-    if not any(item[1] == EXECUTE_TOOLS_NAME for item in parsed_tcs):
+    if not any(item[1] in {EXECUTE_NAME, EXECUTE_TOOLS_NAME} for item in parsed_tcs):
         return
     _publish_execute_gateway_direct_siblings(task, round_num, [
         (name, call_id, arguments)
@@ -2756,6 +2756,12 @@ def _unbounded_occurrence(name, arguments, write_tools) -> bool:
     if _unbounded_call(name, arguments, write_tools):
         return True
     calls = arguments.get('calls') if name == EXECUTE_TOOLS_NAME else None
+    if name == EXECUTE_NAME:
+        from lib.tools.gateway import normalize_unified_execute_payload
+        try:
+            calls = normalize_unified_execute_payload(arguments).get('calls')
+        except ValueError:
+            calls = None
     return isinstance(calls, list) and any(
         isinstance(call, dict) and _unbounded_call(
             str(call.get('name') or ''),

@@ -52,7 +52,7 @@ def attach_gateway_contract_documents(task, search_mode: str) -> bool:
     """
     from lib.tools.contracts import compile_execution_contract_documents
     from lib.tools.gateway import (
-        gateway_tool_schemas,
+        execute_program_schema, execute_tools_schema, gateway_tool_schemas,
     )
 
     from lib.tools.programmatic import ACTIVE_PROGRAMMATIC_MODES, programmatic_tier
@@ -71,11 +71,15 @@ def attach_gateway_contract_documents(task, search_mode: str) -> bool:
     schemas = gateway_tool_schemas(
         include_search=search_mode != 'off', include_execute=True,
         include_program_action=include_program)
-    task['_tool_gateway_names'] = [schema['function']['name'] for schema in schemas]
+    # Historical call names are admitted for replay, not reintroduced on the
+    # model wire. Program policy is still enforced by the shared handler.
+    compatibility_schemas = [execute_tools_schema(), execute_program_schema()]
+    task['_tool_gateway_names'] = [schema['function']['name']
+                                   for schema in schemas + compatibility_schemas]
 
     try:
         gateway_documents = compile_execution_contract_documents(
-            schemas,
+            schemas + compatibility_schemas,
             namespace='gateway',
         )
     except Exception as error:

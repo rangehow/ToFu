@@ -4,53 +4,7 @@
  "temperature": 1.0,
  "api_key": "sk-golden",
  "working_dir": "/",
- "gateway_profiles": [
-  {
-   "id": "catpaw",
-   "hosts": [
-    "mcli.internal.example.com"
-   ],
-   "provider_ids": [],
-   "traits": {
-    "anthropic_system_identity": {
-     "text": "You are Claude Code, Anthropic's official CLI for Claude.",
-     "accepted_prefix": "you are claude code"
-    },
-    "working_directory_header": "X-Working-Dir"
-   }
-  },
-  {
-   "id": "friday",
-   "hosts": [
-    "your-llm-gateway.example.com"
-   ],
-   "provider_ids": [
-    "yourprovider",
-    "example-corp"
-   ],
-   "traits": {
-    "anthropic_claude_tool_name_budget_bytes": 448,
-    "claude_cache_multipliers": {
-     "cacheWriteMul": 1.25,
-     "cacheWrite1hMul": 2.0,
-     "cacheReadMul": 0.1
-    },
-    "image_generation_api": "friday_async"
-   }
-  },
-  {
-   "id": "friday-keyword-filter",
-   "hosts": [
-    ".internal.example.com"
-   ],
-   "provider_ids": [
-    "example-corp*"
-   ],
-   "traits": {
-    "blocked_term_sanitize": true
-   }
-  }
- ],
+ "gateway_profiles": [],
  "messages": [
   {
    "role": "system",
@@ -1701,6 +1655,37 @@
      "support": "supported",
      "supported_efforts": [],
      "wire_format": "enable_thinking"
+    },
+    "source": "official",
+    "features": {
+     "cache_affinity_mt_session_id": "supported"
+    }
+   }
+  },
+  {
+   "creator_id": "alibaba",
+   "model_id": "qwen4-max",
+   "route": "friday-chat",
+   "inference_profile": {
+    "reasoning": {
+     "can_disable": true,
+     "default_effort": "high",
+     "disabled_effort": "none",
+     "effort_map": {
+      "max": "xhigh",
+      "medium": "high",
+      "minimal": "low",
+      "ultra": "xhigh"
+     },
+     "preserve_history": "replay",
+     "support": "supported",
+     "supported_efforts": [
+      "none",
+      "low",
+      "high",
+      "xhigh"
+     ],
+     "wire_format": "reasoning_effort"
     },
     "source": "official",
     "features": {
@@ -3425,7 +3410,7 @@
    }
   },
   {
-   "creator_id": "yourprovider",
+   "creator_id": "meituan",
    "model_id": "LongCat-2.0",
    "route": "friday-chat",
    "inference_profile": {
@@ -3441,7 +3426,7 @@
    }
   },
   {
-   "creator_id": "yourprovider",
+   "creator_id": "meituan",
    "model_id": "LongCat-2.5",
    "route": "friday-chat",
    "inference_profile": {
@@ -3496,12 +3481,45 @@
   },
   {
    "creator_id": "meta",
+   "model_id": "muse-spark-1.2",
+   "route": "friday-chat",
+   "inference_profile": {
+    "reasoning": {
+     "can_disable": false,
+     "default_effort": "high",
+     "effort_map": {
+      "max": "xhigh",
+      "ultra": "xhigh"
+     },
+     "support": "supported",
+     "supported_efforts": [
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh"
+     ],
+     "wire_format": "reasoning_effort"
+    },
+    "sampling": {
+     "omit": [
+      "temperature"
+     ]
+    },
+    "source": "official",
+    "features": {
+     "cache_affinity_mt_session_id": "supported"
+    }
+   }
+  },
+  {
+   "creator_id": "meta",
    "model_id": "muse-spark-1.3",
    "route": "friday-chat",
    "inference_profile": {
     "reasoning": {
      "can_disable": false,
-     "default_effort": "medium",
+     "default_effort": "high",
      "effort_map": {
       "max": "xhigh",
       "ultra": "xhigh"
@@ -3535,6 +3553,7 @@
     "reasoning": {
      "can_disable": false,
      "support": "supported",
+     "supported_efforts": [],
      "wire_format": "reasoning_split"
     },
     "source": "official",
@@ -3551,6 +3570,7 @@
     "reasoning": {
      "can_disable": false,
      "support": "supported",
+     "supported_efforts": [],
      "wire_format": "reasoning_split"
     },
     "source": "official",
@@ -3567,6 +3587,7 @@
     "reasoning": {
      "can_disable": false,
      "support": "supported",
+     "supported_efforts": [],
      "wire_format": "reasoning_split"
     },
     "source": "official",
@@ -3583,6 +3604,7 @@
     "reasoning": {
      "can_disable": false,
      "support": "supported",
+     "supported_efforts": [],
      "wire_format": "reasoning_split"
     },
     "source": "official",
@@ -3599,6 +3621,7 @@
     "reasoning": {
      "can_disable": false,
      "support": "supported",
+     "supported_efforts": [],
      "wire_format": "reasoning_split"
     },
     "source": "official",
@@ -3615,6 +3638,7 @@
     "reasoning": {
      "can_disable": false,
      "support": "supported",
+     "supported_efforts": [],
      "wire_format": "reasoning_split"
     },
     "source": "official",
@@ -3631,6 +3655,7 @@
     "reasoning": {
      "can_disable": false,
      "support": "supported",
+     "supported_efforts": [],
      "wire_format": "reasoning_split"
     },
     "source": "official",
@@ -3647,7 +3672,40 @@
     "reasoning": {
      "can_disable": false,
      "support": "supported",
+     "supported_efforts": [],
      "wire_format": "reasoning_split"
+    },
+    "source": "official",
+    "features": {
+     "cache_affinity_mt_session_id": "supported"
+    }
+   }
+  },
+  {
+   "creator_id": "minimax",
+   "model_id": "MiniMax-M3.1-Flash",
+   "route": "friday-chat",
+   "inference_profile": {
+    "reasoning": {
+     "can_disable": false,
+     "default_effort": "max",
+     "preserve_history": "replay",
+     "support": "supported",
+     "supported_efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "wire_format": "reasoning_effort"
+    },
+    "sampling": {
+     "omit": [
+      "temperature",
+      "top_p",
+      "top_k"
+     ]
     },
     "source": "official",
     "features": {
@@ -3663,6 +3721,7 @@
     "reasoning": {
      "can_disable": false,
      "default_effort": "max",
+     "preserve_history": "replay",
      "support": "supported",
      "supported_efforts": [
       "low",
@@ -3672,6 +3731,13 @@
       "max"
      ],
      "wire_format": "reasoning_effort"
+    },
+    "sampling": {
+     "omit": [
+      "temperature",
+      "top_p",
+      "top_k"
+     ]
     },
     "source": "official",
     "features": {
@@ -3737,6 +3803,7 @@
      "can_disable": false,
      "preserve_history": "keep_all",
      "support": "supported",
+     "supported_efforts": [],
      "thinking_extra": {
       "keep": "all"
      },
@@ -3765,6 +3832,7 @@
      "can_disable": false,
      "preserve_history": "keep_all",
      "support": "supported",
+     "supported_efforts": [],
      "thinking_extra": {
       "keep": "all"
      },
@@ -4264,7 +4332,88 @@
   },
   {
    "creator_id": "tencent",
+   "model_id": "hy3",
+   "route": "friday-chat",
+   "inference_profile": {
+    "reasoning": {
+     "can_disable": true,
+     "default_effort": "high",
+     "disabled_effort": "no_think",
+     "effort_map": {
+      "max": "high",
+      "medium": "high",
+      "ultra": "high",
+      "xhigh": "high"
+     },
+     "support": "supported",
+     "supported_efforts": [
+      "no_think",
+      "low",
+      "high"
+     ],
+     "wire_format": "reasoning_effort"
+    },
+    "source": "official",
+    "features": {
+     "cache_affinity_mt_session_id": "supported"
+    }
+   }
+  },
+  {
+   "creator_id": "tencent",
+   "model_id": "hy3-preview",
+   "route": "friday-chat",
+   "inference_profile": {
+    "reasoning": {
+     "can_disable": true,
+     "default_effort": "high",
+     "disabled_effort": "no_think",
+     "effort_map": {
+      "max": "high",
+      "medium": "high",
+      "ultra": "high",
+      "xhigh": "high"
+     },
+     "support": "supported",
+     "supported_efforts": [
+      "no_think",
+      "low",
+      "high"
+     ],
+     "wire_format": "reasoning_effort"
+    },
+    "source": "official",
+    "features": {
+     "cache_affinity_mt_session_id": "supported"
+    }
+   }
+  },
+  {
+   "creator_id": "tencent",
    "model_id": "hy4",
+   "route": "friday-chat",
+   "inference_profile": {
+    "reasoning": {
+     "can_disable": true,
+     "default_effort": "high",
+     "disabled_effort": "no_think",
+     "preserve_history": "replay",
+     "support": "supported",
+     "supported_efforts": [
+      "no_think",
+      "high"
+     ],
+     "wire_format": "reasoning_effort"
+    },
+    "source": "official",
+    "features": {
+     "cache_affinity_mt_session_id": "supported"
+    }
+   }
+  },
+  {
+   "creator_id": "tencent",
+   "model_id": "hy4-preview",
    "route": "friday-chat",
    "inference_profile": {
     "reasoning": {
@@ -19857,6 +20006,152 @@
    }
   },
   {
+   "model_id": "qwen4-max",
+   "intent": "default",
+   "payload_sha256": "93e1508068b9ce03f00d1bb3b5ff75c517a05b345da0ed008e0594e28492ca21"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "enabled",
+   "payload_sha256": "93e1508068b9ce03f00d1bb3b5ff75c517a05b345da0ed008e0594e28492ca21"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "disabled",
+   "payload_sha256": "d9d0e74bafae03bba8e55039f7dc93cd0477eb86fd49851d1923932e2f058fb6"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "depth-off",
+   "payload_sha256": "d9d0e74bafae03bba8e55039f7dc93cd0477eb86fd49851d1923932e2f058fb6"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "depth-lowest",
+   "payload_sha256": "9f498ccdb9899b6f815b03bdf84a35af9908bb495abec04c764a8d10f90a0f04"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "depth-enabled",
+   "payload_sha256": "93e1508068b9ce03f00d1bb3b5ff75c517a05b345da0ed008e0594e28492ca21"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "depth-default",
+   "payload_sha256": "93e1508068b9ce03f00d1bb3b5ff75c517a05b345da0ed008e0594e28492ca21"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "depth-minimal",
+   "payload_sha256": "9f498ccdb9899b6f815b03bdf84a35af9908bb495abec04c764a8d10f90a0f04"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "depth-low",
+   "payload_sha256": "9f498ccdb9899b6f815b03bdf84a35af9908bb495abec04c764a8d10f90a0f04"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "depth-medium",
+   "payload_sha256": "93e1508068b9ce03f00d1bb3b5ff75c517a05b345da0ed008e0594e28492ca21"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "depth-high",
+   "payload_sha256": "93e1508068b9ce03f00d1bb3b5ff75c517a05b345da0ed008e0594e28492ca21"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "depth-xhigh",
+   "payload_sha256": "13e88b545d127fcfe3e5afc34a4d6c0673c601b4f66b58a3ab9f33dfcbad24c9"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "depth-max",
+   "payload_sha256": "13e88b545d127fcfe3e5afc34a4d6c0673c601b4f66b58a3ab9f33dfcbad24c9"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "depth-ultra",
+   "payload_sha256": "13e88b545d127fcfe3e5afc34a4d6c0673c601b4f66b58a3ab9f33dfcbad24c9"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "effort-none",
+   "payload_sha256": "d9d0e74bafae03bba8e55039f7dc93cd0477eb86fd49851d1923932e2f058fb6"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "effort-minimal",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "effort-low",
+   "payload_sha256": "9f498ccdb9899b6f815b03bdf84a35af9908bb495abec04c764a8d10f90a0f04"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "effort-medium",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "effort-high",
+   "payload_sha256": "93e1508068b9ce03f00d1bb3b5ff75c517a05b345da0ed008e0594e28492ca21"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "effort-xhigh",
+   "payload_sha256": "13e88b545d127fcfe3e5afc34a4d6c0673c601b4f66b58a3ab9f33dfcbad24c9"
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "effort-max",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "effort-ultra",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "effort-no_think",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "budget-2048",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unrepresentable_budget: destination cannot represent an explicit reasoning budget"
+   }
+  },
+  {
+   "model_id": "qwen4-max",
+   "intent": "budget-512",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unrepresentable_budget: destination cannot represent an explicit reasoning budget"
+   }
+  },
+  {
    "model_id": "qwq-32b",
    "intent": "default",
    "payload_sha256": "9ade55dbae79315a94213398b6f9fcb3c4cf8e67e801bf2145ee5971b0101dc1"
@@ -29186,9 +29481,149 @@
    }
   },
   {
+   "model_id": "muse-spark-1.2",
+   "intent": "default",
+   "payload_sha256": "69589b0a6f8d0601a7af0f7b9a956b7e38257bb9fa2f2563ad06c00f8254c3fe"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "enabled",
+   "payload_sha256": "0624da64de78df81358b67644f2cb968a364832e9b30c55b58af17668a25f07c"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "disabled",
+   "payload_sha256": "42aee2129895cce153a9a49492848df915adfc39b195b4be377d7e20ed0d0f35"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "depth-off",
+   "payload_sha256": "42aee2129895cce153a9a49492848df915adfc39b195b4be377d7e20ed0d0f35"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "depth-lowest",
+   "payload_sha256": "42aee2129895cce153a9a49492848df915adfc39b195b4be377d7e20ed0d0f35"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "depth-enabled",
+   "payload_sha256": "69589b0a6f8d0601a7af0f7b9a956b7e38257bb9fa2f2563ad06c00f8254c3fe"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "depth-default",
+   "payload_sha256": "69589b0a6f8d0601a7af0f7b9a956b7e38257bb9fa2f2563ad06c00f8254c3fe"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "depth-minimal",
+   "payload_sha256": "42aee2129895cce153a9a49492848df915adfc39b195b4be377d7e20ed0d0f35"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "depth-low",
+   "payload_sha256": "42e2ec3dd0a747489675742e2fff33fc53a981d8d4d744a48e6cc362565b7c60"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "depth-medium",
+   "payload_sha256": "0624da64de78df81358b67644f2cb968a364832e9b30c55b58af17668a25f07c"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "depth-high",
+   "payload_sha256": "69589b0a6f8d0601a7af0f7b9a956b7e38257bb9fa2f2563ad06c00f8254c3fe"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "depth-xhigh",
+   "payload_sha256": "c4dc295d433998553575b4416b61c42e4569f6ea34354f6b641521ff3b0860a6"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "depth-max",
+   "payload_sha256": "c4dc295d433998553575b4416b61c42e4569f6ea34354f6b641521ff3b0860a6"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "depth-ultra",
+   "payload_sha256": "c4dc295d433998553575b4416b61c42e4569f6ea34354f6b641521ff3b0860a6"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "effort-none",
+   "payload_sha256": "42aee2129895cce153a9a49492848df915adfc39b195b4be377d7e20ed0d0f35"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "effort-minimal",
+   "payload_sha256": "42aee2129895cce153a9a49492848df915adfc39b195b4be377d7e20ed0d0f35"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "effort-low",
+   "payload_sha256": "42e2ec3dd0a747489675742e2fff33fc53a981d8d4d744a48e6cc362565b7c60"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "effort-medium",
+   "payload_sha256": "0624da64de78df81358b67644f2cb968a364832e9b30c55b58af17668a25f07c"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "effort-high",
+   "payload_sha256": "69589b0a6f8d0601a7af0f7b9a956b7e38257bb9fa2f2563ad06c00f8254c3fe"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "effort-xhigh",
+   "payload_sha256": "c4dc295d433998553575b4416b61c42e4569f6ea34354f6b641521ff3b0860a6"
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "effort-max",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "effort-ultra",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "effort-no_think",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "budget-2048",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unrepresentable_budget: destination cannot represent an explicit reasoning budget"
+   }
+  },
+  {
+   "model_id": "muse-spark-1.2",
+   "intent": "budget-512",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unrepresentable_budget: destination cannot represent an explicit reasoning budget"
+   }
+  },
+  {
    "model_id": "muse-spark-1.3",
    "intent": "default",
-   "payload_sha256": "89801e73a934173f0895fd8c6c4c780e30cd15f126567ef49700f29e8e810347"
+   "payload_sha256": "7364bca2d1d5a604ef550bd2b8526a97d8b0a9cd5e3fe0475f247dd50569834f"
   },
   {
    "model_id": "muse-spark-1.3",
@@ -29213,12 +29648,12 @@
   {
    "model_id": "muse-spark-1.3",
    "intent": "depth-enabled",
-   "payload_sha256": "89801e73a934173f0895fd8c6c4c780e30cd15f126567ef49700f29e8e810347"
+   "payload_sha256": "7364bca2d1d5a604ef550bd2b8526a97d8b0a9cd5e3fe0475f247dd50569834f"
   },
   {
    "model_id": "muse-spark-1.3",
    "intent": "depth-default",
-   "payload_sha256": "89801e73a934173f0895fd8c6c4c780e30cd15f126567ef49700f29e8e810347"
+   "payload_sha256": "7364bca2d1d5a604ef550bd2b8526a97d8b0a9cd5e3fe0475f247dd50569834f"
   },
   {
    "model_id": "muse-spark-1.3",
@@ -30566,79 +31001,219 @@
    }
   },
   {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "default",
+   "payload_sha256": "1d45bd740dfabc303ce7d978b45d29f34fe19bf27e1d8e0b2a25c0275e28bfba"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "enabled",
+   "payload_sha256": "97609edc4298254ab4105cd672d0e1d42dfc4afe89facf2dbf23395f0282be37"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "disabled",
+   "payload_sha256": "00301073ded7d2e999898ad24843e36b80a4e0261c74c934549cc25ebf3fe3b5"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "depth-off",
+   "payload_sha256": "00301073ded7d2e999898ad24843e36b80a4e0261c74c934549cc25ebf3fe3b5"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "depth-lowest",
+   "payload_sha256": "00301073ded7d2e999898ad24843e36b80a4e0261c74c934549cc25ebf3fe3b5"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "depth-enabled",
+   "payload_sha256": "1d45bd740dfabc303ce7d978b45d29f34fe19bf27e1d8e0b2a25c0275e28bfba"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "depth-default",
+   "payload_sha256": "1d45bd740dfabc303ce7d978b45d29f34fe19bf27e1d8e0b2a25c0275e28bfba"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "depth-minimal",
+   "payload_sha256": "1d45bd740dfabc303ce7d978b45d29f34fe19bf27e1d8e0b2a25c0275e28bfba"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "depth-low",
+   "payload_sha256": "00301073ded7d2e999898ad24843e36b80a4e0261c74c934549cc25ebf3fe3b5"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "depth-medium",
+   "payload_sha256": "97609edc4298254ab4105cd672d0e1d42dfc4afe89facf2dbf23395f0282be37"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "depth-high",
+   "payload_sha256": "74f574d917084db90c5ac858f84c0433025a8141bf1288137df2074aa29ab88f"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "depth-xhigh",
+   "payload_sha256": "ce8011ea3dade0a9083ebfffe9b8d9d94faf1141083e3c1cf302070eac9dc7c9"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "depth-max",
+   "payload_sha256": "1d45bd740dfabc303ce7d978b45d29f34fe19bf27e1d8e0b2a25c0275e28bfba"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "depth-ultra",
+   "payload_sha256": "1d45bd740dfabc303ce7d978b45d29f34fe19bf27e1d8e0b2a25c0275e28bfba"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "effort-none",
+   "payload_sha256": "00301073ded7d2e999898ad24843e36b80a4e0261c74c934549cc25ebf3fe3b5"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "effort-minimal",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "effort-low",
+   "payload_sha256": "00301073ded7d2e999898ad24843e36b80a4e0261c74c934549cc25ebf3fe3b5"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "effort-medium",
+   "payload_sha256": "97609edc4298254ab4105cd672d0e1d42dfc4afe89facf2dbf23395f0282be37"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "effort-high",
+   "payload_sha256": "74f574d917084db90c5ac858f84c0433025a8141bf1288137df2074aa29ab88f"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "effort-xhigh",
+   "payload_sha256": "ce8011ea3dade0a9083ebfffe9b8d9d94faf1141083e3c1cf302070eac9dc7c9"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "effort-max",
+   "payload_sha256": "1d45bd740dfabc303ce7d978b45d29f34fe19bf27e1d8e0b2a25c0275e28bfba"
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "effort-ultra",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "effort-no_think",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "budget-2048",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unrepresentable_budget: destination cannot represent an explicit reasoning budget"
+   }
+  },
+  {
+   "model_id": "MiniMax-M3.1-Flash",
+   "intent": "budget-512",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unrepresentable_budget: destination cannot represent an explicit reasoning budget"
+   }
+  },
+  {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "default",
-   "payload_sha256": "52e3e6115f98fd558710108b68f10de63f2b2208ec8890c2da0cd595334acb80"
+   "payload_sha256": "08f7d53830de24f28319d7ca06730f7eff2d992a0a3ed50e694fe746e78a6cf9"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "enabled",
-   "payload_sha256": "e215b2224f0bcdead74666bc4bc5baa8bd7c246150a46339fadd74119ef47e7b"
+   "payload_sha256": "3011a7d5007786aff3cf78a20e47cdeb6235c455da81596956b92c653f07d94b"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "disabled",
-   "payload_sha256": "1ded2d961167b2c91d410425781552c3ebb3b63ae845470c3c60366927c6e1bc"
+   "payload_sha256": "81459d7ef1089439965d1ff81ac0b179026b9a6323b7e000a2d7fb590b06c716"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "depth-off",
-   "payload_sha256": "1ded2d961167b2c91d410425781552c3ebb3b63ae845470c3c60366927c6e1bc"
+   "payload_sha256": "81459d7ef1089439965d1ff81ac0b179026b9a6323b7e000a2d7fb590b06c716"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "depth-lowest",
-   "payload_sha256": "1ded2d961167b2c91d410425781552c3ebb3b63ae845470c3c60366927c6e1bc"
+   "payload_sha256": "81459d7ef1089439965d1ff81ac0b179026b9a6323b7e000a2d7fb590b06c716"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "depth-enabled",
-   "payload_sha256": "52e3e6115f98fd558710108b68f10de63f2b2208ec8890c2da0cd595334acb80"
+   "payload_sha256": "08f7d53830de24f28319d7ca06730f7eff2d992a0a3ed50e694fe746e78a6cf9"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "depth-default",
-   "payload_sha256": "52e3e6115f98fd558710108b68f10de63f2b2208ec8890c2da0cd595334acb80"
+   "payload_sha256": "08f7d53830de24f28319d7ca06730f7eff2d992a0a3ed50e694fe746e78a6cf9"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "depth-minimal",
-   "payload_sha256": "52e3e6115f98fd558710108b68f10de63f2b2208ec8890c2da0cd595334acb80"
+   "payload_sha256": "08f7d53830de24f28319d7ca06730f7eff2d992a0a3ed50e694fe746e78a6cf9"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "depth-low",
-   "payload_sha256": "1ded2d961167b2c91d410425781552c3ebb3b63ae845470c3c60366927c6e1bc"
+   "payload_sha256": "81459d7ef1089439965d1ff81ac0b179026b9a6323b7e000a2d7fb590b06c716"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "depth-medium",
-   "payload_sha256": "e215b2224f0bcdead74666bc4bc5baa8bd7c246150a46339fadd74119ef47e7b"
+   "payload_sha256": "3011a7d5007786aff3cf78a20e47cdeb6235c455da81596956b92c653f07d94b"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "depth-high",
-   "payload_sha256": "b4fdab64dc0afcdbc01ad0e1d3fbddbacf82ec9e6c67b1e961a75ce6371b668f"
+   "payload_sha256": "0192fcdc620f9f9ffc6f4142e649234678b7b0028a9581e7b98ee90e01fcc2a5"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "depth-xhigh",
-   "payload_sha256": "c3577c18ad0073986ea94c4ce13d5d9ea878ce6bc8362ce84cc9fff6a07e1fac"
+   "payload_sha256": "96e416cf30eca7ed99a09559dedb17ff8e554c50d91fd53d31119ebd81b4038f"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "depth-max",
-   "payload_sha256": "52e3e6115f98fd558710108b68f10de63f2b2208ec8890c2da0cd595334acb80"
+   "payload_sha256": "08f7d53830de24f28319d7ca06730f7eff2d992a0a3ed50e694fe746e78a6cf9"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "depth-ultra",
-   "payload_sha256": "52e3e6115f98fd558710108b68f10de63f2b2208ec8890c2da0cd595334acb80"
+   "payload_sha256": "08f7d53830de24f28319d7ca06730f7eff2d992a0a3ed50e694fe746e78a6cf9"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "effort-none",
-   "payload_sha256": "1ded2d961167b2c91d410425781552c3ebb3b63ae845470c3c60366927c6e1bc"
+   "payload_sha256": "81459d7ef1089439965d1ff81ac0b179026b9a6323b7e000a2d7fb590b06c716"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
@@ -30651,27 +31226,27 @@
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "effort-low",
-   "payload_sha256": "1ded2d961167b2c91d410425781552c3ebb3b63ae845470c3c60366927c6e1bc"
+   "payload_sha256": "81459d7ef1089439965d1ff81ac0b179026b9a6323b7e000a2d7fb590b06c716"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "effort-medium",
-   "payload_sha256": "e215b2224f0bcdead74666bc4bc5baa8bd7c246150a46339fadd74119ef47e7b"
+   "payload_sha256": "3011a7d5007786aff3cf78a20e47cdeb6235c455da81596956b92c653f07d94b"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "effort-high",
-   "payload_sha256": "b4fdab64dc0afcdbc01ad0e1d3fbddbacf82ec9e6c67b1e961a75ce6371b668f"
+   "payload_sha256": "0192fcdc620f9f9ffc6f4142e649234678b7b0028a9581e7b98ee90e01fcc2a5"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "effort-xhigh",
-   "payload_sha256": "c3577c18ad0073986ea94c4ce13d5d9ea878ce6bc8362ce84cc9fff6a07e1fac"
+   "payload_sha256": "96e416cf30eca7ed99a09559dedb17ff8e554c50d91fd53d31119ebd81b4038f"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
    "intent": "effort-max",
-   "payload_sha256": "52e3e6115f98fd558710108b68f10de63f2b2208ec8890c2da0cd595334acb80"
+   "payload_sha256": "08f7d53830de24f28319d7ca06730f7eff2d992a0a3ed50e694fe746e78a6cf9"
   },
   {
    "model_id": "MiniMax-M3.1-Flash-Preview",
@@ -34669,6 +35244,304 @@
    }
   },
   {
+   "model_id": "hy3",
+   "intent": "default",
+   "payload_sha256": "77e39b45f0259709a1fc7ac3c9481490309481f6d4f312c73d181032b9587acd"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "enabled",
+   "payload_sha256": "77e39b45f0259709a1fc7ac3c9481490309481f6d4f312c73d181032b9587acd"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "disabled",
+   "payload_sha256": "19c7e2e7296f5fbd6b85213d1e5bf74d17a0219b0782d3a53975855d7e6a29ed"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "depth-off",
+   "payload_sha256": "19c7e2e7296f5fbd6b85213d1e5bf74d17a0219b0782d3a53975855d7e6a29ed"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "depth-lowest",
+   "payload_sha256": "371cf63cf064e460ef7b142babb9e556072cbff35a3e5c3c6ec1f442968ea173"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "depth-enabled",
+   "payload_sha256": "77e39b45f0259709a1fc7ac3c9481490309481f6d4f312c73d181032b9587acd"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "depth-default",
+   "payload_sha256": "77e39b45f0259709a1fc7ac3c9481490309481f6d4f312c73d181032b9587acd"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "depth-minimal",
+   "payload_sha256": "77e39b45f0259709a1fc7ac3c9481490309481f6d4f312c73d181032b9587acd"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "depth-low",
+   "payload_sha256": "371cf63cf064e460ef7b142babb9e556072cbff35a3e5c3c6ec1f442968ea173"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "depth-medium",
+   "payload_sha256": "77e39b45f0259709a1fc7ac3c9481490309481f6d4f312c73d181032b9587acd"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "depth-high",
+   "payload_sha256": "77e39b45f0259709a1fc7ac3c9481490309481f6d4f312c73d181032b9587acd"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "depth-xhigh",
+   "payload_sha256": "77e39b45f0259709a1fc7ac3c9481490309481f6d4f312c73d181032b9587acd"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "depth-max",
+   "payload_sha256": "77e39b45f0259709a1fc7ac3c9481490309481f6d4f312c73d181032b9587acd"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "depth-ultra",
+   "payload_sha256": "77e39b45f0259709a1fc7ac3c9481490309481f6d4f312c73d181032b9587acd"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "effort-none",
+   "payload_sha256": "19c7e2e7296f5fbd6b85213d1e5bf74d17a0219b0782d3a53975855d7e6a29ed"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "effort-minimal",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy3",
+   "intent": "effort-low",
+   "payload_sha256": "371cf63cf064e460ef7b142babb9e556072cbff35a3e5c3c6ec1f442968ea173"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "effort-medium",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy3",
+   "intent": "effort-high",
+   "payload_sha256": "77e39b45f0259709a1fc7ac3c9481490309481f6d4f312c73d181032b9587acd"
+  },
+  {
+   "model_id": "hy3",
+   "intent": "effort-xhigh",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy3",
+   "intent": "effort-max",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy3",
+   "intent": "effort-ultra",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy3",
+   "intent": "effort-no_think",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: an enabled request resolved to a disabled effort"
+   }
+  },
+  {
+   "model_id": "hy3",
+   "intent": "budget-2048",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unrepresentable_budget: destination cannot represent an explicit reasoning budget"
+   }
+  },
+  {
+   "model_id": "hy3",
+   "intent": "budget-512",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unrepresentable_budget: destination cannot represent an explicit reasoning budget"
+   }
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "default",
+   "payload_sha256": "cc8f66770f7ff9a75d2772b98166f1cf48e7cb0a49d95f2c0d4fb166a246660a"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "enabled",
+   "payload_sha256": "cc8f66770f7ff9a75d2772b98166f1cf48e7cb0a49d95f2c0d4fb166a246660a"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "disabled",
+   "payload_sha256": "fdde6fd471ae02b48a634fc0ca7d0d1a1f4d0507543367891905968d38dbcc16"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "depth-off",
+   "payload_sha256": "fdde6fd471ae02b48a634fc0ca7d0d1a1f4d0507543367891905968d38dbcc16"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "depth-lowest",
+   "payload_sha256": "000b914a0fb7cd209db52a1fef9f89fb4b1eb9bd17b127cf34b0df4b8bfebe3c"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "depth-enabled",
+   "payload_sha256": "cc8f66770f7ff9a75d2772b98166f1cf48e7cb0a49d95f2c0d4fb166a246660a"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "depth-default",
+   "payload_sha256": "cc8f66770f7ff9a75d2772b98166f1cf48e7cb0a49d95f2c0d4fb166a246660a"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "depth-minimal",
+   "payload_sha256": "cc8f66770f7ff9a75d2772b98166f1cf48e7cb0a49d95f2c0d4fb166a246660a"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "depth-low",
+   "payload_sha256": "000b914a0fb7cd209db52a1fef9f89fb4b1eb9bd17b127cf34b0df4b8bfebe3c"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "depth-medium",
+   "payload_sha256": "cc8f66770f7ff9a75d2772b98166f1cf48e7cb0a49d95f2c0d4fb166a246660a"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "depth-high",
+   "payload_sha256": "cc8f66770f7ff9a75d2772b98166f1cf48e7cb0a49d95f2c0d4fb166a246660a"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "depth-xhigh",
+   "payload_sha256": "cc8f66770f7ff9a75d2772b98166f1cf48e7cb0a49d95f2c0d4fb166a246660a"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "depth-max",
+   "payload_sha256": "cc8f66770f7ff9a75d2772b98166f1cf48e7cb0a49d95f2c0d4fb166a246660a"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "depth-ultra",
+   "payload_sha256": "cc8f66770f7ff9a75d2772b98166f1cf48e7cb0a49d95f2c0d4fb166a246660a"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "effort-none",
+   "payload_sha256": "fdde6fd471ae02b48a634fc0ca7d0d1a1f4d0507543367891905968d38dbcc16"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "effort-minimal",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "effort-low",
+   "payload_sha256": "000b914a0fb7cd209db52a1fef9f89fb4b1eb9bd17b127cf34b0df4b8bfebe3c"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "effort-medium",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "effort-high",
+   "payload_sha256": "cc8f66770f7ff9a75d2772b98166f1cf48e7cb0a49d95f2c0d4fb166a246660a"
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "effort-xhigh",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "effort-max",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "effort-ultra",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "effort-no_think",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: an enabled request resolved to a disabled effort"
+   }
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "budget-2048",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unrepresentable_budget: destination cannot represent an explicit reasoning budget"
+   }
+  },
+  {
+   "model_id": "hy3-preview",
+   "intent": "budget-512",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unrepresentable_budget: destination cannot represent an explicit reasoning budget"
+   }
+  },
+  {
    "model_id": "hy4",
    "intent": "default",
    "payload_sha256": "69f0aabe21981b2e83b4171023d6d1549717872078128dc312c820a7274edee0"
@@ -34814,6 +35687,158 @@
   },
   {
    "model_id": "hy4",
+   "intent": "budget-512",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unrepresentable_budget: destination cannot represent an explicit reasoning budget"
+   }
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "default",
+   "payload_sha256": "73e1611c1d0f4109cdb30b399f78619b75e4e699adca70a73a5ebfbf682bc21b"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "enabled",
+   "payload_sha256": "73e1611c1d0f4109cdb30b399f78619b75e4e699adca70a73a5ebfbf682bc21b"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "disabled",
+   "payload_sha256": "1bb3198d5f19b58316b7b797ed1af69ac48600202f6bd5d10039cc7fdef1c3cc"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "depth-off",
+   "payload_sha256": "1bb3198d5f19b58316b7b797ed1af69ac48600202f6bd5d10039cc7fdef1c3cc"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "depth-lowest",
+   "payload_sha256": "73e1611c1d0f4109cdb30b399f78619b75e4e699adca70a73a5ebfbf682bc21b"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "depth-enabled",
+   "payload_sha256": "73e1611c1d0f4109cdb30b399f78619b75e4e699adca70a73a5ebfbf682bc21b"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "depth-default",
+   "payload_sha256": "73e1611c1d0f4109cdb30b399f78619b75e4e699adca70a73a5ebfbf682bc21b"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "depth-minimal",
+   "payload_sha256": "73e1611c1d0f4109cdb30b399f78619b75e4e699adca70a73a5ebfbf682bc21b"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "depth-low",
+   "payload_sha256": "73e1611c1d0f4109cdb30b399f78619b75e4e699adca70a73a5ebfbf682bc21b"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "depth-medium",
+   "payload_sha256": "73e1611c1d0f4109cdb30b399f78619b75e4e699adca70a73a5ebfbf682bc21b"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "depth-high",
+   "payload_sha256": "73e1611c1d0f4109cdb30b399f78619b75e4e699adca70a73a5ebfbf682bc21b"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "depth-xhigh",
+   "payload_sha256": "73e1611c1d0f4109cdb30b399f78619b75e4e699adca70a73a5ebfbf682bc21b"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "depth-max",
+   "payload_sha256": "73e1611c1d0f4109cdb30b399f78619b75e4e699adca70a73a5ebfbf682bc21b"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "depth-ultra",
+   "payload_sha256": "73e1611c1d0f4109cdb30b399f78619b75e4e699adca70a73a5ebfbf682bc21b"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "effort-none",
+   "payload_sha256": "1bb3198d5f19b58316b7b797ed1af69ac48600202f6bd5d10039cc7fdef1c3cc"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "effort-minimal",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "effort-low",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "effort-medium",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "effort-high",
+   "payload_sha256": "73e1611c1d0f4109cdb30b399f78619b75e4e699adca70a73a5ebfbf682bc21b"
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "effort-xhigh",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "effort-max",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "effort-ultra",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: exact effort cannot be represented"
+   }
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "effort-no_think",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unsupported_effort: an enabled request resolved to a disabled effort"
+   }
+  },
+  {
+   "model_id": "hy4-preview",
+   "intent": "budget-2048",
+   "error": {
+    "class": "ReasoningContractError",
+    "message": "unrepresentable_budget: destination cannot represent an explicit reasoning budget"
+   }
+  },
+  {
+   "model_id": "hy4-preview",
    "intent": "budget-512",
    "error": {
     "class": "ReasoningContractError",

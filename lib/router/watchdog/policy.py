@@ -18,7 +18,7 @@ WATCHDOG_ONLY_TOOLS = frozenset({
     'resume_stalled_continuation',
 })
 WATCHDOG_TOOLS = WATCHDOG_ONLY_TOOLS | frozenset({
-    'list_conversations', 'get_conversation', 'search_tools', 'execute_tools', 'search_memories',
+    'list_conversations', 'get_conversation', 'search_tools', 'execute', 'execute_tools', 'search_memories',
     # The recovery a partial result names (see coordinator_policy.COORDINATOR_TOOLS).
     'read_tool_artifact', 'search_tool_artifact',
 })

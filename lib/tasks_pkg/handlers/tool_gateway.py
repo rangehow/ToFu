@@ -25,6 +25,8 @@ from lib.tasks_pkg.tool_search_projection import (
 from lib.tool_results.tool_history_pairing import adjacent_tool_call_result_pairs
 from lib.weak_lock_pool import WeakLockPool
 from lib.tools.gateway import (
+    EXECUTE_NAME,
+    EXECUTION_GATEWAY_NAMES,
     EXECUTE_TOOLS_NAME,
     EXECUTE_PROGRAM_NAME,
     SEARCH_TOOLS_NAME,
@@ -215,8 +217,11 @@ def model_visible_tool_names(task: dict[str, Any]) -> frozenset[str]:
 
 def _search_execution_gateway(task):
     names = model_visible_tool_names(task)
-    return (EXECUTE_PROGRAM_NAME if EXECUTE_PROGRAM_NAME in names
-            and EXECUTE_TOOLS_NAME not in names else EXECUTE_TOOLS_NAME)
+    if EXECUTE_NAME in names:
+        return EXECUTE_NAME
+    if EXECUTE_PROGRAM_NAME in names and EXECUTE_TOOLS_NAME not in names:
+        return EXECUTE_PROGRAM_NAME
+    return EXECUTE_TOOLS_NAME if EXECUTE_TOOLS_NAME in names else EXECUTE_NAME
 
 
 def _finalize(task: dict[str, Any], rn: int, round_entry: dict[str, Any],
@@ -677,7 +682,7 @@ def _execute_call_batch(
         if sibling_turn is not None:
             # A nested gateway call keeps this call's place in its response.
             for _call, name, _call_id, _args, _number, row, _error in parsed:
-                if name in (EXECUTE_TOOLS_NAME, EXECUTE_PROGRAM_NAME):
+                if name in EXECUTION_GATEWAY_NAMES:
                     sibling_turn.inherit(row)
         row_by_call_object = {
             id(parsed_call): parsed_row
@@ -1131,7 +1136,7 @@ def _execute_program(
         elif error_code in {'output_limit', 'memory_limit', 'execution_limit'}:
             fallback = 'Process or page smaller inputs and return only the needed findings.'
         elif error_code in {'runtime_unavailable', 'runtime_integrity'}:
-            fallback = ('Use available tools directly or execute_tools calls[]. '
+            fallback = ('Use available tools directly or execute calls[]. '
                         'Repair the reported runtime problem before using JavaScript again.')
         elif error_code == 'cancelled':
             fallback = 'Respect cancellation; do not resume the cancelled operation.'
@@ -1205,6 +1210,18 @@ def _nonretryable_batch_error(results):
         else None for result in results)
 
 
+@tool_registry.handler(EXECUTE_NAME, category='tools',
+                       description='Execute a JSON batch or JavaScript program')
+def handle_execute(
+    task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg,
+    project_path, project_enabled, all_tools=None,
+):
+    """One model action enters the existing batch/program settlement owner."""
+    return handle_execute_tools(
+        task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg,
+        project_path, project_enabled, all_tools, unified_entry=True)
+
+
 @tool_registry.handler(EXECUTE_PROGRAM_NAME, category='tools',
                        description='Execute JavaScript over task tool data')
 def handle_execute_program(
@@ -1222,6 +1239,7 @@ def handle_execute_program(
 def handle_execute_tools(
     task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg,
     project_path, project_enabled, all_tools=None, *, program_entry=False,
+    unified_entry=False,
 ):
     receipts = task.setdefault('_execute_gateway_receipts', {})
     receipt_key = _execute_gateway_receipt_key(
@@ -1251,7 +1269,11 @@ def handle_execute_tools(
             contract_documents_by_name=(
                 task.get('_toolContractDocumentsByName')
                 if '_toolContractDocumentsByName' in task else None),
-            program_entry=program_entry)
+            program_entry=program_entry, unified_entry=unified_entry)
+        # Unified JS uses the exact program result/error projection; a batch
+        # keeps the existing batch envelope and partial-failure semantics.
+        if unified_entry and normalized['program'] is not None:
+            program_entry = True
         for call in normalized['calls']:
             _audit_gateway_repairs(task, call)
         payload: dict[str, Any] = {
@@ -1297,7 +1319,7 @@ def handle_execute_tools(
                             'Program execution is disabled by the configured '
                             'batch tier.'),
                         'retry_hint': (
-                            'Use ordinary tools directly, or execute_tools '
+                            'Use ordinary tools directly, or execute '
                             'calls[] with '
                             'execution="parallel" or "sequential".'),
                     },
@@ -1387,4 +1409,4 @@ def handle_execute_tools(
         return tc_id, content, False
 
 
-__all__ = ['handle_execute_program', 'handle_execute_tools', 'handle_search_tools']
+__all__ = ['handle_execute', 'handle_execute_program', 'handle_execute_tools', 'handle_search_tools']

@@ -2336,3 +2336,34 @@ def test_gateway_preserves_nested_mcp_auth_diagnostic(nested):
     assert entry['reasonCode'] == 'SSO_NODE_RUNTIME_INCOMPATIBLE'
     assert entry['detail'] == '请指定兼容主机的 Node'
     assert entry['status'] == 'failed'
+
+
+@pytest.mark.parametrize('arguments', [
+    {'calls': [{'name': 'read_tool_artifact', 'arguments': {}}]},
+    {'input': '{"calls":[{"name":"read_tool_artifact","arguments":{}}]}'},
+])
+def test_unified_batch_is_protocol_only_but_validation_failure_is_visible(arguments):
+    from lib.turn_activity_timeline import fold_activity_timeline
+    task = _task(toolRounds=[{'toolCallId': 'unified-1', 'toolName': 'execute',
+                              'toolArgs': json.dumps(arguments)}])
+    start = {'type': EventType.TOOL_START, 'seq': 1, 'toolCallId': 'unified-1',
+             'toolName': 'execute', 'toolArgs': json.dumps(arguments), 'tStart': 3000}
+    assert fold_activity_timeline(None, start, task, now_ms=3000) is None
+    failure = json.dumps({'status':'error', 'errors': [{'code':'missing_required_arguments',
+        'name':'read_tool_artifact', 'message':'Missing artifact_ref'}], 'results':[]})
+    timeline = fold_activity_timeline(None, {
+        'type': EventType.TOOL_COMPLETE, 'seq': 2, 'toolCallId': 'unified-1',
+        'toolName': 'execute', 'status':'error', 'toolContent':failure,
+        'tStart':3000, 'tEnd':3020}, task, now_ms=3020)
+    assert [entry['toolName'] for entry in timeline['entries']] == ['read_tool_artifact']
+    assert timeline['entries'][0]['status'] == 'skipped'
+
+
+def test_unified_program_keeps_its_own_activity_occurrence():
+    from lib.turn_activity_timeline import fold_activity_timeline
+    task = _task()
+    timeline = fold_activity_timeline(None, {
+        'type': EventType.TOOL_START, 'seq': 1, 'toolCallId': 'unified-program',
+        'toolName': 'execute', 'toolArgs': json.dumps({'input':'return 1;'}),
+        'tStart':3000}, task, now_ms=3000)
+    assert timeline['entries'][0]['toolName'] == 'execute'

@@ -5120,6 +5120,7 @@
   "toolsInv.tool.desktop_write_file": "Write a file on the connected device.",
   "toolsInv.tool.dispatch_project_assignment": "Start an assignment using its existing authorization.",
   "toolsInv.tool.edit_file": "Apply structured edits to existing files.",
+  "toolsInv.tool.execute": "Run a tool batch or a JavaScript program.",
   "toolsInv.tool.execute_program": "Run JavaScript that coordinates available tools.",
   "toolsInv.tool.execute_tools": "Execute tool calls through the shared execution pipeline.",
   "toolsInv.tool.fetch_url": "Read a remote web page, PDF or text resource.",

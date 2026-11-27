@@ -393,10 +393,12 @@ fn search_tools_schema() -> Value {
 
 fn execute_schema(include_program: bool) -> Value {
     let batch_description = concat!(
-        "Execute one JSON batch using calls and optional execution, or pass the ",
-        "same batch as raw JSON in input. Use exact names and arguments; ",
-        "search_tools discovers schemas. Permissions and approvals still apply. ",
-        "Do not combine calls with input; do not repeat completed effects."
+        "Prefer a direct tool for a single action. Execute a JSON calls batch ",
+        "with execution=parallel for independent work, or pass the batch as raw ",
+        "JSON in input. Sequential calls do not substitute prior results: inspect ",
+        "a prerequisite before calling a dependent tool. Use exact names and ",
+        "arguments; search_tools discovers schemas. Permissions and approvals ",
+        "still apply. Do not combine calls with input or repeat completed effects."
     );
     let description = if include_program {
         format!("{batch_description} {PROGRAM_DESCRIPTION}")
@@ -431,7 +433,7 @@ fn execute_schema(include_program: bool) -> Value {
                             "additionalProperties": false,
                         },
                     },
-                    "execution": {"type": "string", "enum": ["auto", "sequential", "parallel"], "default": "auto"},
+                    "execution": {"type": "string", "enum": ["auto", "sequential", "parallel"]},
                     "input": {"type": "string", "minLength": 1, "description": input_description},
                 },
                 "additionalProperties": false,

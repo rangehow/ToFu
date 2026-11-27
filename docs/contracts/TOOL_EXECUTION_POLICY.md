@@ -278,7 +278,7 @@ and keeping it is cheap (`tool_dispatch/_ordering.py`):
 
 Tool messages still replay in provider call order. Each call keeps its former
 lane's contract: writes, ordered state and ratified human waits have no pool
-ceiling and no declared timer (an `execute_tools` carrier of such a call too: it
+ceiling and no declared timer (an `execute` or legacy `execute_tools` batch carrier of such a call too: it
 cannot return before that child, so a ceiling would only report a running
 child effect as unknown; the workspace integration actions are ordered state
 because their stall-supervised Git has no total deadline, 2026-11-10), run admission and handler in a copy of the
@@ -914,7 +914,7 @@ handler can repeat effects. Ordinary approval and cancellation still apply.
 
 Every ordered position inside one provider response executes and settles
 independently, including exact twins, after provider-response admission. Duplicate IDs are reminted rather than used to collapse siblings. The narrow routing-repair exception applies when
-the same response has an `execute_tools` carrier: post-authority direct calls
+the same response has an `execute` or legacy `execute_tools` batch carrier: post-authority direct calls
 donate canonical name/argument identities, and matching `calls[]` children are
 consumed FIFO with a `delegated` receipt. Same-channel twins, changed arguments,
 different responses, and JavaScript programs remain independent. Malformed

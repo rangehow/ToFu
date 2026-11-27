@@ -78,6 +78,12 @@ def _tool_display_tool_search(fn_name, fn_args, tc_id, tc_args_str):
 def _tool_display_execute(fn_name, fn_args, tc_id, tc_args_str):
     """Label the protocol adapter for logs/Inspector without warning spam."""
     args = fn_args if isinstance(fn_args, dict) else {}
+    if fn_name == 'execute':
+        from lib.tools.gateway import normalize_unified_execute_payload
+        try:
+            args = normalize_unified_execute_payload(args)
+        except ValueError:
+            args = {}
     program = args.get('code') if fn_name == 'execute_program' else args.get('program')
     if isinstance(program, str) and program.strip():
         label = 'Programmatic tool call'

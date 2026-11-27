@@ -1500,11 +1500,24 @@ one on `PATH` (the suite's own resolver's last resort). The run receives it as `
 again. It is not an evidence-key input: the tree's own sources fix which engine
 it is, so `TOFU_TEST_TOFUDB_BIN` left `_INHERITED`. When no candidate matches,
 the record names the cause, `native engine unavailable for <fingerprint>:
-<file> (<n> cases)`, and returns those skipped cases as
-`native_engine_unavailable`. `record --pending` leads its summary with
-`native engine unavailable for <fingerprint>: <n> cases in <m> files`. Any other
-incomplete file keeps the generic line.
-Alternatives rejected: inheriting `TOFUDB_BIN` (a launcher's stale engine would
+<file> (<n> cases)`, only for actual pytest skip reports whose reason
+unambiguously names a missing native TofuDB CLI prerequisite. The recorder
+keeps these reasons separately from xfail and from test names or tracebacks.
+A collection-time skip is identified as such, not counted as a case whose
+collection never happened. Unknown and unrelated reasons, and ambiguous
+private prerequisites that may instead be a missing library or pin, are not
+attributed to the engine. The result returns those cases as `native_engine_unavailable`;
+`record --pending` leads its summary with `native engine unavailable for
+<fingerprint>: <n> cases in <m> files`. Other skips in the same file also keep
+the generic incomplete-evidence line. The existing conservative admission rule
+does not change: **any** skipped or xfailed case keeps its file unrecorded, as
+does incomplete collection or execution. A reason not yet recognized never
+turns a skip into a reusable pass. The recorder's execution-only fallback
+retains collection and test failure identities even when dependency monitoring
+is unavailable; those receipts cannot authorize dependency reuse.
+Alternatives rejected: calling every skipped case a native-engine gap (a strict
+xfail or an unrelated skip then misstates the cause); accepting skips as passes
+(would weaken the evidence gate); inheriting `TOFUDB_BIN` (a launcher's stale engine would
 refuse the session or split the evidence); building an engine in the recorder
 (minutes of compilation per record, and engine builds are gated heavy work); a
 setting that names the engine (a new knob). Specs:

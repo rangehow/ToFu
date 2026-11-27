@@ -271,8 +271,11 @@ pages would leak the URL and snippet before filtering and cost a page read.
 `test_url_blocklist_surfaces.py` and `test_reader_handlers.py` (bans versus
 fetch-quality skips), `tests/tasks_pkg/test_url_blocklist_hook.py` (shell and
 browser refusals), `tests/tasks_pkg/test_prehook_safety_fail_closed.py`
-(policy-reader failures, zero provider/queue effects, cancellation and ordinary
-optional-hook tolerance), `tests/search/test_saved_domain_lists.py` (schema-1 read,
+(fault injection into the live matcher and a registered fail-closed entry;
+streaming, serial and command-queue effects; unreadable settings, cancellation,
+no error-text leakage, owner isolation, ordinary optional-hook tolerance, and a
+fail-open runner mutation that must make the new specification red),
+`tests/search/test_saved_domain_lists.py` (schema-1 read,
 import-time lists and the shell hook), `tests/search/test_search_settings.py`
 (entry normalisation), `tests/optimizer/test_optimizer.py` (the optimizer
 writes fetch-quality skips only), `tests/evaluations/test_tb_source_guard.py`

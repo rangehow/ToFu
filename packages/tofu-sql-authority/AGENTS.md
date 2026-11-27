@@ -47,8 +47,19 @@ python3 scripts/remote_cargo.py -C packages/tofu-sql-authority \
 Do not treat a local build plus manually launched runner as equivalent: the
 source archive and binary identity evidence must still be established. A local
 build and an explicitly injected binary can debug tests, but cannot certify that
-provenance. A future reviewed local source-bound runner must restore these gates.
-`run_rust_sql_changed.sh` names the bounded identity/wire/replay/launch
+provenance. For example, from the repository root with the default target path:
+
+```sh
+(cd packages/tofu-sql-authority && cargo build --release --bin tofu-sql-authority --locked --offline)
+TOFU_TEST_SQL_AUTHORITY_BIN="$PWD/packages/tofu-sql-authority/target/release/tofu-sql-authority" \
+  PYTHONPATH=$PWD .venv/bin/python3 -m pytest -q -p no:cacheprovider \
+  'tests/storage_authority_sql/test_rust_sql_authority_differential.py::test_script_matches_python_authority[record put version CAS conflict then success]'
+```
+
+A missing offline dependency remains a failure, not permission to download;
+adjust the binary path if Cargo's target is configured elsewhere. This debug
+command does not restore the source-bound gate. A future reviewed local runner
+must restore these gates. `run_rust_sql_changed.sh` names the bounded identity/wire/replay/launch
 witnesses. Both runners require a clean commit/tree and verified source archive,
 and the paired fixtures check the
 live candidate SHA-256 against the post-build SHA-256. Ordinary work keeps

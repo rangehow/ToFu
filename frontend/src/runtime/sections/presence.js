@@ -206,17 +206,24 @@
   var projectReadRecovery = false;
   var projectReadListeners = new Set();
   var projectReadOwnerWired = false;
+  var projectReadPushHandler = null;
   var stopProjectReadPush = null, stopProjectReadReconnect = null;
   function wireProjectReadOwner() {
     if (projectReadOwnerWired) return;
     projectReadOwnerWired = true;
-    var subscribed = pushSubscribe('project', '*', function (frame) {
+    projectReadPushHandler = function (frame) {
       // A frame is newer than every read it precedes; do not let a read from
       // before the frame satisfy one started after it.
       projectReadEpoch++; projectReadRecovery = false; joinRead.beginEpoch();
       for (var listener of Array.from(projectReadListeners)) listener('frame');
-    });
-    stopProjectReadPush = typeof subscribed === 'function' ? subscribed : null;
+    };
+    var subscribed = pushSubscribe('project', '*', projectReadPushHandler);
+    stopProjectReadPush = typeof subscribed === 'function' ? subscribed : function () {
+      if (typeof pushUnsubscribe === 'function' && projectReadPushHandler) {
+        pushUnsubscribe('project', '*', projectReadPushHandler);
+      }
+      projectReadPushHandler = null;
+    };
     stopProjectReadReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(function () {
       // One connection generation for both surfaces: stale joined reads are
       // retired here, before either surface's synchronous reconnect refresh.

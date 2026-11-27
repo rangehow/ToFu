@@ -400,10 +400,37 @@ const review: ToolPresenter = {
 
 /* ── poll (Coordinator Workers) ───────────────────────────────────── */
 
-const ACTIVE_EXECUTION = new Set(['queued', 'starting', 'running']);
+const FINISHED_EXECUTION = new Set(['completed', 'failed', 'failed_to_start', 'cancelled', 'interrupted', 'truncated', 'superseded']);
+const WAITING_EXECUTION = new Set(['queued', 'starting', 'pending']);
 
 function polledWorkers(view: ToolView): readonly UnknownRecord[] {
   return list(view.result?.workers).filter(isRecord);
+}
+
+function polledIds(view: ToolView): readonly string[] {
+  return [...new Set([
+    ...['id', 'command_id', 'agent_id', 'task_id'].map((key) => text(view.args[key])).filter(Boolean),
+    ...strings(view.args.ids), ...strings(view.args.agent_ids), ...strings(view.args.assignment_ids),
+  ])];
+}
+
+/** Current Coordinator waits return newly settled rows separately from pending IDs.
+ * Older snapshots and startup/refusal responses have only `workers`. */
+function pendingWorkers(view: ToolView): {
+  complete: boolean; running: readonly string[]; delivering: readonly string[];
+  unchanged: readonly string[]; held: readonly string[];
+} | null {
+  if (!view.result || !Object.prototype.hasOwnProperty.call(view.result, 'pending')) return null;
+  const raw = view.result.pending;
+  const pending = record(raw);
+  const seen = new Set(polledWorkers(view).map((worker) => text(worker.assignment_id)).filter(Boolean));
+  const take = (value: unknown) => strings(value).filter((id) => {
+    if (seen.has(id)) return false;
+    seen.add(id); return true;
+  });
+  return { complete: isRecord(raw) && Array.isArray(pending.running) && Array.isArray(pending.delivering),
+    running: take(pending.running), delivering: take(pending.delivering),
+    unchanged: take(view.result.unchanged), held: take(view.result.held) };
 }
 
 /** Every Worker row names its conversation; learned from the collapsed row, before any card opens. */
@@ -420,8 +447,18 @@ function workerTitle(worker: UnknownRecord, context: ToolPresenterContext): stri
 
 const pollWorkers: ToolPresenter = {
   applies(view, context) {
-    if (polledWorkers(view).length) return true;
-    const ids = strings(view.args.ids);
+    const source = text(view.meta.source);
+    if (source && source !== 'Coordinator') return false;
+    const ids = polledIds(view);
+    // Review loops and background commands have their own poll result shapes.
+    if (ids.some((id) => id.startsWith('review-loop-') || id.startsWith('bg_'))) return false;
+    // Do not swallow non-worker diagnostics merely because the caller was a
+    // Coordinator. A partial/lazy result is uncertain rather than empty.
+    if (!view.partial && view.resultText && !view.result) return false;
+    if (!view.partial && view.result
+        && !Object.prototype.hasOwnProperty.call(view.result, 'workers')
+        && !Object.prototype.hasOwnProperty.call(view.result, 'pending')) return false;
+    if (source === 'Coordinator' || polledWorkers(view).length) return true;
     return ids.length > 0 && ids.every((id) => context.work.knows(id));
   },
   title: (_view, { t }) => t('toolCard.poll.title'),
@@ -429,18 +466,38 @@ const pollWorkers: ToolPresenter = {
     const { t } = context;
     rememberWorkers(view, context);
     const workers = polledWorkers(view);
-    if (!workers.length) return { text: t('toolCard.poll.waitingFor', { n: strings(view.args.ids).length }) };
-    const running = workers.filter((worker) => ACTIVE_EXECUTION.has(text(worker.status))).length;
-    return {
-      text: t('toolCard.poll.counts', { done: workers.length - running, running }),
-      chips: text(view.result?.wait) === 'pending_input'
-        ? [{ label: t('toolCard.poll.newInput'), tone: 'info' }] : [],
-    };
+    const pending = pendingWorkers(view);
+    const chips: ToolChip[] = text(view.result?.wait) === 'pending_input'
+      ? [{ label: t('toolCard.poll.newInput'), tone: 'info' }] : [];
+    if (pending?.held.length || workers.some((worker) => text(worker.status) === 'held')) {
+      chips.push({ label: t('toolCard.status.held'), tone: 'warn' });
+    }
+    if (view.partial || (pending && (!pending.complete || !Array.isArray(view.result?.workers)))) {
+      chips.push({ label: t('toolCard.check.unknown'), tone: 'warn' });
+      return { text: '', chips };
+    }
+    if (pending) {
+      // These IDs are pending execution or publication, not necessarily running.
+      const waiting = pending.running.length + pending.delivering.length;
+      return { text: waiting ? t('toolCard.poll.waitingFor', { n: waiting }) : '', chips };
+    }
+    if (!workers.length) {
+      const ids = polledIds(view);
+      const settled = view.status === 'done' || view.status === 'completed';
+      return { text: !settled && ids.length ? t('toolCard.poll.waitingFor', { n: ids.length }) : '', chips };
+    }
+    // Historical snapshots can count only explicitly running and terminal rows;
+    // queued, held and unknown states do not prove an execution has finished.
+    if (workers.some((worker) => text(worker.status) !== 'running' && !FINISHED_EXECUTION.has(text(worker.status)))) {
+      return { text: '', chips };
+    }
+    const running = workers.filter((worker) => text(worker.status) === 'running').length;
+    return { text: t('toolCard.poll.counts', { done: workers.length - running, running }), chips };
   },
   body(view, context) {
     const { t } = context;
     const workers = polledWorkers(view);
-    const finished = workers.filter((worker) => !ACTIVE_EXECUTION.has(text(worker.status))).map((worker) => {
+    const finished = workers.filter((worker) => FINISHED_EXECUTION.has(text(worker.status))).map((worker) => {
       const status = labelled(EXECUTION_STATUS, text(worker.status), t);
       const delivery = labelled(DELIVERY_STATUS, worker.canonical_delivery === true ? 'delivered' : text(record(worker.delivery).status), t);
       // Rounds stored before 2026-11-18 carry the cut `result_excerpt`.
@@ -448,22 +505,46 @@ const pollWorkers: ToolPresenter = {
       return `<li class="ptool-coord-worker"><span class="ptool-coord-worker-title">${escape(workerTitle(worker, context))}</span>${chipsHtml(chips(status, delivery))}`
         + `${markdownSection(context, t('toolCard.poll.result'), excerpt)}</li>`;
     });
-    const running = workers.filter((worker) => ACTIVE_EXECUTION.has(text(worker.status))).map((worker) => {
+    const row = (worker: UnknownRecord) => {
       const status = labelled(EXECUTION_STATUS, text(worker.status), t);
       return `<li class="ptool-coord-worker"><span class="ptool-coord-worker-title">${escape(workerTitle(worker, context))}</span>${status ? chipHtml(status) : ''}</li>`;
-    });
-    const waited = workers.length ? [] : strings(view.args.ids)
-      .map((id) => `<li class="ptool-coord-worker"><span class="ptool-coord-worker-title">${escape(context.work.taskTitle(id))}</span></li>`);
+    };
+    const running = workers.filter((worker) => text(worker.status) === 'running').map(row);
+    const waited = workers.filter((worker) => WAITING_EXECUTION.has(text(worker.status))).map(row);
+    const held = workers.filter((worker) => text(worker.status) === 'held').map(row);
+    const other = workers.filter((worker) => {
+      const status = text(worker.status);
+      return status !== 'running' && status !== 'held' && !WAITING_EXECUTION.has(status) && !FINISHED_EXECUTION.has(status);
+    }).map(row);
+    const pending = pendingWorkers(view);
+    const byId = (id: string, status: ToolChip | null = null) =>
+      `<li class="ptool-coord-worker"><span class="ptool-coord-worker-title">${escape(context.work.taskTitle(id))}</span>${status ? chipHtml(status) : ''}</li>`;
+    // A pending execution ID may be queued, starting, or unread. Delivery IDs
+    // have completed execution but are not canonical yet; never call them running.
+    waited.push(...(pending?.running ?? []).map((id) => byId(id)));
+    const delivering = (pending?.delivering ?? []).map((id) => byId(id, labelled(DELIVERY_STATUS, 'pending', t)));
+    held.push(...(pending?.held ?? []).map((id) => byId(id, labelled(EXECUTION_STATUS, 'held', t))));
+    other.push(...(pending?.unchanged ?? []).map((id) => byId(id)));
+    const settled = view.status === 'done' || view.status === 'completed';
+    if (!workers.length && !pending && !view.partial && !settled) waited.push(...polledIds(view).map((id) => byId(id)));
+    const incomplete = pending && (!pending.complete || !Array.isArray(view.result?.workers));
+    const explicitRunning = !view.partial && !pending && workers.length > 0
+      && workers.every((worker) => text(worker.status) === 'running');
     const inputs = list(view.result?.waiting).filter(isRecord).map((input) => `<li>${escape(text(input.preview))}</li>`);
     return [
-      text(view.result?.wait) === 'pending_input' ? leadHtml(t('toolCard.poll.explainInput')) : '',
+      text(view.result?.wait) === 'pending_input' && explicitRunning ? leadHtml(t('toolCard.poll.explainInput')) : '',
+      view.partial ? leadHtml(t('toolCard.assignment.partial')) : '',
+      incomplete ? fieldHtml(t('toolCard.field.status'), escape(t('toolCard.check.unknown'))) : '',
       inputs.length ? `<ul class="ptool-coord-quotes">${inputs.join('')}</ul>` : '',
       sectionHtml(t('toolCard.poll.finished', { n: finished.length }), listHtml(finished, 'ptool-coord-workers')),
       sectionHtml(t('toolCard.poll.running', { n: running.length }), listHtml(running, 'ptool-coord-workers')),
       sectionHtml(t('toolCard.poll.waitedOn', { n: waited.length }), listHtml(waited, 'ptool-coord-workers')),
+      sectionHtml(t('toolCard.delivery.pending'), listHtml(delivering, 'ptool-coord-workers')),
+      sectionHtml(t('toolCard.status.held'), listHtml(held, 'ptool-coord-workers')),
+      sectionHtml(t('toolCard.field.task'), listHtml(other, 'ptool-coord-workers')),
     ].join('');
   },
-  debug: (view, { t }) => strings(view.args.ids).map((id) => [t('toolCard.debug.assignment'), id] as const),
+  debug: (view, { t }) => polledIds(view).map((id) => [t('toolCard.debug.assignment'), id] as const),
 };
 
 /* ── get_project_assignment ───────────────────────────────────────── */

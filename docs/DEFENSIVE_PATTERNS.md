@@ -1041,13 +1041,27 @@ are not executed again. Runtimes without this port retain transient behavior.
 The private pending record freezes both terminal state and event fields before
 I/O; each port call receives a detached state copy. Caller/port mutation cannot
 change retries, and polling preserves original event fields. Explicit false ACKs
-remain pending. One outer finalizer releases the terminalization guard across
-snapshot, settlement, persistence and publication failures. At most one frozen
-candidate and one current port copy are retained per finishing task; retry count
-does not add retained payloads. Persisting after push, retaining caller aliases
-or replacing the candidate with a storage-error outcome were rejected. Anchor:
-`lib/agent_core/task_runtime.py::finish`; specs: `test_terminal_candidate_retry.py`
-and `tests/research/test_research_action_terminal.py`.
+remain pending. At most one frozen candidate and one current port copy are
+retained per finishing task; retry count does not add retained payloads.
+
+A terminal claim belongs to one carrier until its owning call exits. If the ID
+is replaced during persistence, an ACK still settles the old object with its
+original verdict, but earns no registered completion or event for the
+replacement. Refusal or an exception preserves the original candidate as
+unacknowledged and propagates the error; it does not prove an absent write.
+The finalizer retires any detached carrier before releasing its in-flight
+claim. Under the same registry lock, live `adopt` refuses retired carriers,
+in-flight claims, unacknowledged candidates and occupied IDs with a different
+carrier. `True` identifies the exact live carrier at admission, not whatever
+currently shares its text ID. A registered poll retry targets only the carrier
+that held the frozen candidate. Neither re-adoption nor replacement grants
+recovery authority for detached durability debt.
+
+Alternatives rejected: assuming a lost ACK means no write, cleaning a claim in
+`adopt`, persisting after push, retaining caller aliases or replacing the
+candidate with a storage-error outcome. Anchor:
+`lib/agent_core/task_runtime.py::finish`; specs: `test_terminal_candidate_retry.py`,
+`test_task_terminal_adoption.py` and `tests/research/test_research_action_terminal.py`.
 
 ## Worker startup transactions
 

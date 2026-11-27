@@ -58,7 +58,7 @@ def workspace(tmp_path):
 def _attempt(turn_id, checkpoint_rounds=()):
     """One attempt's task: its own rounds, plus the Turn's earlier ones."""
     task = {'id': f'conversation-attempt:{uuid.uuid4()}', 'convId': _CONV,
-            '_turnId': turn_id, 'messages': [], 'toolRounds': []}
+            '_userId': 1, '_turnId': turn_id, 'messages': [], 'toolRounds': []}
     if checkpoint_rounds:
         task['_checkpointToolRounds'] = list(checkpoint_rounds)
     return task

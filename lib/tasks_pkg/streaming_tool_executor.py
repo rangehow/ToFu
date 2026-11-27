@@ -751,7 +751,8 @@ class StreamingToolAccumulator:
         prefetch = (
             contract_allows_prefetch and fn_name in _STREAMABLE_TOOLS and fn_args
             and speculative_pre_hooks_safe(fn_name, fn_args, self._task)
-            and speculative_admission_safe(self._task, fn_name)
+            and speculative_admission_safe(
+                self._task, fn_name, tc_id, fn_args)
             and not (fn_name == 'read_files'
                      and fn_args.get('bind_sources') is True)
             and not (fn_name in ('read_files', 'search_files', 'grep_search',

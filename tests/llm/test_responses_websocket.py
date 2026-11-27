@@ -694,6 +694,61 @@ def test_refused_continuation_reconnects_and_resends_complete_input_once(
         'message', 'reasoning', 'function_call', 'function_call_output']
 
 
+@pytest.mark.parametrize('event_type, expected_response_id', [
+    ('response.failed', 'resp_rejected'),
+    ('error', '-'),
+])
+def test_policy_rejection_logs_exact_failed_frame_without_replaying(
+        monkeypatch, caplog, event_type, expected_response_id):
+    import logging
+
+    from lib.llm import responses_websocket as ws
+    from lib.llm._sse_core import prepare_request
+    from lib.llm.llm_errors import ProviderInputPolicyError
+
+    error = {'code': 'invalid_prompt',
+             'message': 'Your prompt was flagged as potentially violating our usage policy'}
+    if event_type == 'response.failed':
+        rejected = {'type': event_type, 'request_id': 'req_rejected',
+                    'response': {'id': 'resp_rejected', 'error': error}}
+    else:
+        rejected = {'type': event_type, 'request_id': 'req_bad\nprivate-value',
+                    'error': error}
+    connection = _ScriptedConnection(_tool_call_round(), [rejected])
+    _install_connection(ws, monkeypatch, connection)
+
+    def prepare(with_tool_output):
+        return prepare_request(
+            _canonical_body(with_tool_output=with_tool_output), api_key='key',
+            base_url='https://api.openai.com/v1', api_protocol='responses')
+
+    ws.stream_responses_websocket(prepare(False))
+    attempt = prepare(True)
+    with caplog.at_level(logging.WARNING, logger=ws.__name__):
+        with pytest.raises(ProviderInputPolicyError):
+            ws.stream_responses_websocket(attempt)
+
+    assert connection.closed
+    assert len(connection.sent) == 2
+    assert connection.sent[1]['previous_response_id'] == 'resp_1'
+    digest = hashlib.sha256(connection.raw_sent[1].encode('utf-8')).hexdigest()
+    records = [r.getMessage() for r in caplog.records
+               if 'input policy rejection' in r.getMessage()]
+    assert len(records) == 1
+    record = records[0]
+    assert f'trace={attempt.trace_id}' in record
+    assert f'frame_sha256={digest}' in record
+    assert 'frame_kind=incremental' in record
+    assert 'previous_response_id=resp_1' in record
+    assert f'response_id={expected_response_id}' in record
+    if event_type == 'response.failed':
+        assert 'provider_request_id=req_rejected' in record
+    else:
+        assert 'provider_request_id=-' in record
+    assert 'private-value' not in record
+    assert 'README contents' not in record
+
+
 def test_chain_reset_resends_complete_input_as_a_bounded_reset_frame(
         monkeypatch):
     from lib.llm._sse_core import prepare_request

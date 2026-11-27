@@ -45,13 +45,18 @@ def current_blocked_url(url, cfg=None):
     if cfg is None:
         cfg = get_config()
     try:
+        call_bans = cfg.skip_domains
+        if (type(call_bans) not in (set, frozenset, list, tuple)
+                or any(type(entry) is not str for entry in call_bans)):
+            return 'policy_unavailable'
         from tofu_search import config as config_module
         with config_module._lock:
             deployment = config_module._global_config.skip_domains
-            if type(deployment) not in (set, frozenset, list, tuple):
+            if (type(deployment) not in (set, frozenset, list, tuple)
+                    or any(type(entry) is not str for entry in deployment)):
                 return 'policy_unavailable'
             deployment = tuple(deployment)
-        return (blocked_url(url, cfg.skip_domains) or blocked_url(url, deployment))
+        return blocked_url(url, call_bans) or blocked_url(url, deployment)
     except Exception:
         return 'policy_unavailable'
 

@@ -665,3 +665,11 @@ def test_invalid_cache_freshness_evidence_does_not_break_the_fetch(source):
     first, _ = _read(config, url)
     second, _ = _read(config, url)
     assert first and second == first and sends == [url, url]
+
+
+def test_malformed_call_policy_fails_closed_before_wire(source):
+    config, sends = source
+    result, diag = _read(replace(config, skip_domains='blockedexample'),
+                         'https://start.example/start')
+    assert result is None and diag['reason'] == 'skip_domain'
+    assert sends == []

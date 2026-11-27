@@ -66,13 +66,12 @@ def chat_runtime_cleanup():
 # ── TaskRuntime.adopt ─────────────────────────────────────────
 
 
-def test_adopt_registers_live_task_and_fills_missing_fields(runtime):
-    bare = {
-        'id': 't-live', 'status': 'running',
-        '_userId': TEST_OWNER_USER_ID,
-    }
+@pytest.mark.parametrize('identity', [{}, {'_principalContext': None}], ids=['absent', 'null'])
+def test_adopt_registers_live_task_and_fills_missing_fields(runtime, identity):
+    bare = dict(id='t-live', status='running', _userId=TEST_OWNER_USER_ID, **identity)
     assert runtime.adopt(bare) is True
     assert runtime.get('t-live') is bare
+    assert bare['_principalContext']['owner_user_id'] == TEST_OWNER_USER_ID
     assert 'events_lock' in bare and 'abort_event' in bare
     assert bare['kind'] == 'chat'
     assert bare['events'] == []
@@ -97,30 +96,25 @@ def test_adopt_refuses_ownerless_and_principal_owner_mismatch(runtime):
     assert runtime.get('t-owner-mismatch') is None
 
 
-def test_adopt_refuses_terminal_tombstoned_and_foreign(runtime):
-    assert runtime.adopt({'id': 't-done', 'status': 'done'}) is False
-    assert runtime.adopt({'id': 't-err', 'status': 'error'}) is False
-    assert runtime.get('t-done') is None
-    assert runtime.adopt(
-        {'id': 't-tomb', 'status': 'running', '_discarded_at': 1.0}) is False
-    assert runtime.get('t-tomb') is None
-    assert runtime.adopt(
-        {'id': 't-foreign', 'status': 'running', 'kind': 'paper-report'}) is False
-    assert runtime.get('t-foreign') is None
+@pytest.mark.parametrize('carrier', [
+    {'id': 't-done', 'status': 'done'},
+    {'id': 't-err', 'status': 'error'},
+    {'id': 't-tomb', 'status': 'running', '_discarded_at': 1.0},
+    {'id': 't-foreign', 'status': 'running', 'kind': 'paper-report'},
+])
+def test_adopt_refuses_terminal_tombstoned_and_foreign(runtime, carrier):
+    assert runtime.adopt(dict(carrier, _userId=TEST_OWNER_USER_ID)) is False
+    assert runtime.get(carrier['id']) is None
 
 
-def test_adopt_idempotent_and_registry_copy_wins(runtime):
-    first = {
-        'id': 't-race', 'status': 'running',
-        '_userId': TEST_OWNER_USER_ID,
-    }
-    second = {
-        'id': 't-race', 'status': 'running',
-        '_userId': TEST_OWNER_USER_ID,
-    }
+@pytest.mark.parametrize('challenger_owner', [TEST_OWNER_USER_ID, 2])
+def test_adopt_is_idempotent_only_for_the_registered_carrier(runtime, challenger_owner):
+    first = _chat_task('t-race')
+    second = _chat_task('t-race', _userId=challenger_owner)
     assert runtime.adopt(first) is True
-    assert runtime.adopt(second) is True
-    assert runtime.get('t-race') is first
+    assert runtime.adopt(first) is True
+    assert runtime.adopt(second) is False
+    assert runtime.get_owned('t-race', user_id=TEST_OWNER_USER_ID) is first
 
 
 # ── manager.append_event readopt seam ─────────────────────────

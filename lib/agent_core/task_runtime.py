@@ -698,25 +698,22 @@ class TaskRuntime:
         Refuses (returns False, caller keeps its fallback):
           * terminal tasks — finished work must not resurrect as a phantom
             'running' row;
-          * tombstoned tasks (``_discarded_at``) — a dict that
-            ``discard_task`` deliberately unregistered (e.g. the autopilot
-            VU carrier's designed retirement) must stay out;
-          * foreign-kind dicts.
+          * tombstoned tasks (``_discarded_at``), including carriers whose
+            terminal claim outlived their registration;
+          * in-flight terminal claims and unacknowledged terminal candidates —
+            live adoption is not durability repair;
+          * foreign-kind dicts or a different carrier already using the ID.
 
         The caller is responsible for seeding ``_eventNextSeq`` from the
         durable log BEFORE adopting when the task may already own durable
         rows; ``append_event``'s retained-event reconcile only looks at the
         in-memory list, which a partial run leaves diverged.
 
-        Idempotent: if the id is already registered (a racing re-register),
-        the registry copy wins and True is returned.
+        True means this exact live carrier was registered at the admission
+        point. Repeating adoption of that carrier is a no-op.
         """
         task_id = str((task or {}).get('id') or '')
         if not task_id:
-            return False
-        if task.get('status') in TASK_REPLAY_TERMINAL_STATUSES:
-            return False
-        if task.get('_discarded_at'):
             return False
         kind = task.get('kind')
         if kind not in (None, '', self.kind):
@@ -739,7 +736,6 @@ class TaskRuntime:
                     subject_id=f'user:{owner_user_id}',
                     owner_user_id=owner_user_id,
                 )
-                task['_principalContext'] = principal.to_payload()
             else:
                 if not isinstance(raw_principal, dict):
                     raise ValueError('principal snapshot must be an object')
@@ -752,34 +748,44 @@ class TaskRuntime:
                 '[TaskRuntime:%s] refused invalid-principal adoption id=%s: %s',
                 self.kind, task_log_tag(task_id), exc)
             return False
-        # Fill the standard fields a bare/legacy dict may lack so the
-        # runtime paths (append_event's events_lock, abort's abort_event)
-        # never KeyError on the adopted entry.
-        task.setdefault('kind', self.kind)
-        task.setdefault('events', [])
-        task.setdefault('_eventBaseSeq', 0)
-        task.setdefault('_eventNextSeq', 0)
-        # Adoption accepts legacy/external task dictionaries. Rebuild their
-        # private accounting once instead of trusting caller-supplied totals.
-        task['_eventRetainedBytes'] = None
-        task['_eventRetainedSizes'] = None
-        if 'events_lock' not in task:
-            task['events_lock'] = threading.Lock()
-        if 'abort_event' not in task:
-            task['abort_event'] = AbortSignal()
-        task.setdefault('status', 'running')
-        task.setdefault('result', None)
-        task.setdefault('error', None)
-        task.setdefault('artifact_quality', None)
-        task.setdefault('_executionTerminalizing', False)
-        _now = time.time()
-        task.setdefault('created_at', _now)
-        task.setdefault('updated_at', _now)
-        task.setdefault('finished_at', None)
-        task.setdefault('meta', {})
+        legacy_principal = principal.to_payload() if raw_principal is None else None
+        now = time.time()
         with self._lock:
-            if task_id in self._tasks:
+            current = self._tasks.get(task_id)
+            # Admission shares the lock with terminal claim release and the
+            # verdict commit. A formerly live snapshot is not permission.
+            if ((current is not None and current is not task)
+                    or task.get('status') in TASK_REPLAY_TERMINAL_STATUSES
+                    or task.get('_discarded_at')
+                    or task.get('_executionTerminalizing')
+                    or task.get('_terminalPersistenceCandidate') is not None
+                    or task.get('_terminalPersistencePending')):
+                return False
+            if current is task:
                 return True
+            # Initialize only the carrier being installed, never reset a
+            # registered carrier's replay accounting on a repeated adoption.
+            if legacy_principal is not None:
+                task['_principalContext'] = legacy_principal
+            task.setdefault('kind', self.kind)
+            task.setdefault('events', [])
+            task.setdefault('_eventBaseSeq', 0)
+            task.setdefault('_eventNextSeq', 0)
+            task['_eventRetainedBytes'] = None
+            task['_eventRetainedSizes'] = None
+            if 'events_lock' not in task:
+                task['events_lock'] = threading.Lock()
+            if 'abort_event' not in task:
+                task['abort_event'] = AbortSignal()
+            task.setdefault('status', 'running')
+            task.setdefault('result', None)
+            task.setdefault('error', None)
+            task.setdefault('artifact_quality', None)
+            task.setdefault('_executionTerminalizing', False)
+            task.setdefault('created_at', now)
+            task.setdefault('updated_at', now)
+            task.setdefault('finished_at', None)
+            task.setdefault('meta', {})
             self._tasks[task_id] = task
         # WARNING, not info/debug: a live task needing re-adoption means an
         # eviction path (or a producer) dropped a running row — the flood
@@ -1089,9 +1095,10 @@ class TaskRuntime:
                expected_task: Optional[dict] = None) -> bool:
         """Mark a task as terminal (done | error | aborted).
 
-        Publishes the final event to the settled carrier if it is still
-        registered when replay accepts the frame. Returns True if the
-        terminal state committed, even if that carrier is then replaced.
+        Returns True if terminal state committed while the carrier was
+        registered, even if replacement then prevents replay acceptance.
+        An acknowledged durable verdict on an already retired carrier is
+        retained there, without registered completion or publication.
 
         ``degraded`` is the PRODUCT-quality axis and is deliberately
         orthogonal to ``status`` (module docstring). Pass it when the job
@@ -1136,8 +1143,11 @@ class TaskRuntime:
                 commit_result=commit_result)
         finally:
             with self._lock:
-                if self._tasks.get(task_id) is task:
-                    task['_executionTerminalizing'] = False
+                # Only this call releases its in-flight claim. Retirement
+                # outlives it even if no durable candidate could be built.
+                if self._tasks.get(task_id) is not task and not task.get('_discarded_at'):
+                    task['_discarded_at'] = time.time()
+                task['_executionTerminalizing'] = False
 
     def _finish_claimed(self, task_id, task, *, owner_user_id, result, envelope, abort_requested,
                         error_context, degraded, degraded_reason, terminal_event_fields,
@@ -1210,7 +1220,8 @@ class TaskRuntime:
                     or task['status'] in TASK_REPLAY_TERMINAL_STATUSES):
                 return False
             pending = task.get('_terminalPersistenceCandidate')
-            if pending is not None and self.terminal_persist is None:
+            terminal_persist = self.terminal_persist
+            if pending is not None and terminal_persist is None:
                 raise RuntimeError('Pending terminal persistence requires its durability port')
             if pending is None:
                 final_status = 'aborted' if (abort_requested or settled_cancelled) and envelope is None else (
@@ -1221,7 +1232,7 @@ class TaskRuntime:
                              'artifact_quality': quality, 'finished_at': time.time()}
         # The port owns durability, not execution. Never hold the registry lock
         # across snapshots or I/O; competing finish/abort calls remain fenced.
-        if self.terminal_persist is not None:
+        if terminal_persist is not None:
             if pending is None:
                 pending = deepcopy({'state': candidate,
                                     'event_fields': dict(terminal_event_fields or {})})
@@ -1232,19 +1243,27 @@ class TaskRuntime:
             try:
                 # The caller and the port may retain/mutate their inputs. Neither
                 # can change the accepted retry candidate or visible outcome.
-                if self.terminal_persist(task, deepcopy(candidate)) is False:
+                if terminal_persist(task, deepcopy(candidate)) is False:
                     raise RuntimeError('Terminal persistence was not acknowledged')
             except BaseException:
                 with self._lock:
-                    if self._tasks.get(task_id) is task:
-                        task['_terminalPersistencePending'] = True
+                    # Rejection or lost ACK is not proof that nothing was
+                    # written. Keep the evidence on the original carrier.
+                    task['_terminalPersistencePending'] = True
                 raise
         with self._lock:
-            if self._tasks.get(task_id) is not task or task['status'] in TASK_REPLAY_TERMINAL_STATUSES:
+            registered = self._tasks.get(task_id) is task
+            if task['status'] in TASK_REPLAY_TERMINAL_STATUSES:
+                return False
+            if not registered and (pending is None or task.get('_terminalPersistenceCandidate') is not pending):
                 return False
             task.update(candidate)
             task.pop('_terminalPersistenceCandidate', None)
             task.pop('_terminalPersistencePending', None)
+            if not registered:
+                # Only an acknowledged frozen candidate gets here. Retain
+                # that fact without reviving the retired record or emitting.
+                return False
             final_status = candidate['status']
             result, envelope, quality = candidate['result'], candidate['error'], candidate['artifact_quality']
 
@@ -1487,7 +1506,7 @@ class TaskRuntime:
             try:
                 # Repair the already-settled candidate only. No worker, provider
                 # dispatch or tool effect is restarted by polling.
-                self.finish(task_id)
+                self.finish(task_id, expected_task=task)
             except Exception as exc:
                 logger.debug('[TaskRuntime:%s] terminal persistence remains pending: %s',
                              self.kind, _persistence_failure_detail(exc))

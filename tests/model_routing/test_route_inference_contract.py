@@ -340,3 +340,20 @@ def test_schema_verdict_reuse_never_admits_type_lookalikes(lookalike):
         pass
     with pytest.raises(ModelRoutingError, match='invalid inference profile'):
         validate_inference_profile(lookalike)
+
+
+def test_custom_responses_requires_an_exact_deployment_capability_declaration():
+    feature = 'responses_custom_tool'
+    model = {'inference_profile': {'features': {feature: 'supported', 'responses_websocket': 'supported'}}}
+    offering = {'inference_profile': {'features': {feature: 'supported'}}}
+    connection = {'protocol': 'openai_responses', 'inference_profile': {'features': {feature: 'supported'}}}
+    for deployment in ({}, {'inference_profile': {'features': {feature: 'unknown'}}},
+                       {'inference_profile': {'features': {feature: 'unsupported'}}}):
+        resolved = resolve_inference_profile(model=model, offering=offering, connection=connection,
+                                             deployment=deployment)
+        assert resolved.get('features', {}).get(feature) != 'supported'
+        assert resolved['features']['responses_websocket'] == 'supported'
+    deployment = {'inference_profile': {'features': {feature: 'supported'}}}
+    resolved = resolve_inference_profile(model=model, offering=offering, connection=connection,
+                                         deployment=deployment)
+    assert resolved['features'][feature] == 'supported'

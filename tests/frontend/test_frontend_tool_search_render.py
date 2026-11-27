@@ -43,6 +43,33 @@ const messages = {
   'toolSearch.resultLimit': 'Showing first {shown} of {total} results.',
   'toolSearch.verticalLimit': 'Additional vertical results omitted from this bounded view.',
   'toolSearch.engineLimit': 'Additional engine sources omitted from this bounded view.',
+  'webSearch.results': '{n} result{s}',
+  'webSearch.sourceIssues': 'Source issues',
+  'webSearch.noEvidenceLabel': 'No usable evidence',
+  'webSearch.noResults': 'No results returned. This does not prove the subject does not exist.',
+  'webSearch.unknown': 'No results returned; source status is unknown.',
+  'webSearch.noEvidence': 'No usable search evidence returned. This does not prove the subject does not exist.',
+  'webSearch.partial': 'Some sources failed or were unavailable; results may be incomplete.',
+  'webSearch.failed': 'Search sources failed or were unavailable.',
+  'webSearch.deadline': 'The search timed out; absence of results is not evidence of absence.',
+  'webSearch.internalError': 'The search encountered an internal error.',
+  'webSearch.candidates': 'Returned candidates',
+  'webSearch.unknownFailure': 'Failed; cause unknown',
+  'webSearch.sourceUnknown': 'Unknown source',
+  'webSearch.circuitOpen': 'Skipped; circuit was open at search time',
+  'webSearch.recoveryPending': 'Recovery probe was pending at search time',
+  'webSearch.recoveryCancelled': 'Recovery probe was cancelled before starting',
+  'webSearch.notConfigured': 'Not configured',
+  'webSearch.warning': 'Source coverage may be incomplete',
+  'webSearch.query': 'Query: {query}',
+  'preview.noMatches': 'No matches',
+  'err.k.timeout.chip': 'Timed out',
+  'err.k.ratelimit.chip': 'Rate limited',
+  'mobile.depthUnavailable': 'Unavailable',
+  'rich.unknown': 'Not established',
+  'projectCoordination.status.cancelled': 'Cancelled',
+  'ri.statusUnknown': 'Status unknown',
+  'knowledge.searchFailed': 'Search failed',
 };
 function translate(key, params) {
   let value = messages[key] || key;
@@ -204,13 +231,13 @@ const plainZeroHtml = presentation.renderSearchHtml(
   { toolName: 'web_search' }, [], header,
 );
 check('zero_result_search_has_an_explicit_terminal_badge',
-  plainZeroHtml.includes('ptool-badge-warn">no results</span>'));
+  plainZeroHtml.includes('source status is unknown'));
 const networkZeroHtml = presentation.renderSearchHtml({
   toolName: 'web_search', searchDiag: { reason: 'network_error' },
 }, [], header);
 check('network_failure_is_not_presented_as_no_matches',
-  networkZeroHtml.includes('ptool-badge-err">network error</span>')
-  && networkZeroHtml.includes('limited internet access'));
+  networkZeroHtml.includes('source status is unknown')
+  && !networkZeroHtml.includes('limited internet access'));
 const partialZeroHtml = presentation.renderSearchHtml({
   toolName: 'web_search', cacheSource: 'prefetch',
   searchDiag: {
@@ -219,7 +246,7 @@ const partialZeroHtml = presentation.renderSearchHtml({
   },
 }, [], header);
 check('partial_failure_names_safe_engines_and_cache_source',
-  partialZeroHtml.includes('partial failure')
+  partialZeroHtml.includes('Some sources failed')
   && partialZeroHtml.includes('bad&lt;script&gt;')
   && !partialZeroHtml.includes('bad<script>')
   && partialZeroHtml.includes('streaming prefetch'));
@@ -229,21 +256,21 @@ check('exception_and_clean_no_match_have_distinct_copy',
   }, [], header).includes('internal error')
   && presentation.renderSearchHtml({
     toolName: 'web_search', searchDiag: { reason: 'no_matches' },
-  }, [], header).includes('Try different keywords'));
+  }, [], header).includes('does not prove the subject does not exist'));
 
 const deadlineZeroHtml = presentation.renderSearchHtml({
   toolName: 'web_search', searchDiag: { reason: 'deadline' },
 }, [], header);
 check('deadline_is_not_presented_as_no_matches',
   deadlineZeroHtml.includes('timed out')
-  && deadlineZeroHtml.includes('time budget expired')
+  && deadlineZeroHtml.includes('not evidence of absence')
   && !deadlineZeroHtml.includes('Try different keywords'));
 const noUsableEvidenceHtml = presentation.renderSearchHtml({
   toolName: 'web_search', searchDiag: { reason: 'no_usable_evidence' },
 }, [], header);
 check('no_usable_evidence_is_not_presented_as_no_matches',
-  noUsableEvidenceHtml.includes('no usable evidence')
-  && noUsableEvidenceHtml.includes('not proof')
+  noUsableEvidenceHtml.includes('No usable search evidence')
+  && noUsableEvidenceHtml.includes('does not prove')
   && !noUsableEvidenceHtml.includes('Try different keywords'));
 const batchFallbackHtml = presentation.renderSearchHtml({
   toolName: 'web_search',
@@ -263,7 +290,7 @@ const batchAllNoMatchHtml = presentation.renderSearchHtml({
   ],
 }, [], header);
 check('batch_all_no_matches_stays_clean_no_matches',
-  batchAllNoMatchHtml.includes('Try different keywords'));
+  batchAllNoMatchHtml.includes('does not prove the subject does not exist'));
 
 const webResults = Object.freeze([
   Object.freeze({
@@ -466,7 +493,7 @@ const emptyEverywhereHtml = presentation.renderSearchHtml({
   verticals: [{ domain: 'academic', items: [] }],
 }, [], header);
 check('empty_web_and_empty_vertical_still_report_the_diagnostic',
-  emptyEverywhereHtml.includes('no usable evidence'));
+  emptyEverywhereHtml.includes('No usable search evidence'));
 
 const engineRound = Object.freeze({
   roundNum: 13,
@@ -552,6 +579,19 @@ const webHtml = _renderUnifiedToolLine({
 check('web_owner_is_wired',
   webHtml.includes('ptool-results-block') && webHtml.includes('result'));
 
+const stoppedSearch = _renderUnifiedToolLine({
+  roundNum: 3, status: 'aborted', toolName: 'web_search', query: 'q',
+  results: [], searchDiag: { reason: 'no_matches' },
+}, false);
+check('cancelled_search_stays_interrupted',
+  stoppedSearch.includes('ptool-interrupted') && !stoppedSearch.includes('ptool-search-diag'));
+const fetched = _renderUnifiedToolLine({
+  roundNum: 4, status: 'done', toolName: 'fetch_url', query: 'https://example.test/page',
+  results: [{ title: 'Page', url: 'https://example.test/page', source: 'Web', fetched: true }],
+}, false);
+check('fetch_result_link_is_preserved',
+  fetched.includes('href="https://example.test/page"') && fetched.includes('rel="noopener"'));
+
 const boundedCatalogHtml = _renderUnifiedToolLine({
   status: 'done', toolName: 'search_tools', query: 'many',
   toolSearchTotal: 70,
@@ -614,6 +654,6 @@ def test_retained_dispatch_wires_search_owner_and_filters_gateway() -> None:
     run_harness(
         target_js=os.path.join(JS_DIR, 'ui', 'tool_rounds.js'),
         body_js=_WIRING_HARNESS,
-        expect_pass=6,
+        expect_pass=8,
         label='tool-search retained wiring',
     )

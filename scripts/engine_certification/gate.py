@@ -181,18 +181,117 @@ def parse_verify(text: str) -> dict:
             'missing_blocks': int(missing) if missing and missing.isdigit() else None}
 
 
-def failed_test_files(junit: Path, checkout: Path) -> list[str]:
-    """Test files with a failure or error in a pytest junit report."""
-    files = set()
-    for case in ElementTree.parse(junit).getroot().iter('testcase'):
-        if case.find('failure') is None and case.find('error') is None:
+def _junit_file_candidates(checkout: Path, identity: str, *, collection: bool) -> list[Path]:
+    """Find every file that could produce pytest's dot-separated JUnit identity."""
+    parts = identity.split('.')
+    if not identity or any(not part or '/' in part or '\\' in part for part in parts):
+        return []
+    pending, candidates = [(checkout, 0)], []
+    while pending:
+        directory, start = pending.pop()
+        for end in range(start + 1, len(parts) + 1):
+            name = '.'.join(parts[start:end])
+            file = directory / (name + '.py')
+            if (not collection or end == len(parts)) and file.is_file():
+                if file.resolve() != file:
+                    raise ValueError('JUnit test file uses a symlink')
+                candidates.append(file)
+            child = directory / name
+            if end < len(parts) and child.is_dir():
+                if child.resolve() != child:
+                    raise ValueError('JUnit test directory uses a symlink')
+                pending.append((child, end))
+    return candidates
+
+
+def failed_test_files(junit: Path, checkout: Path, selection: list[str] | None = None) -> list[str]:
+    """Return failed files only when *every* reported failure belongs to the selection.
+
+    A partial mapping cannot justify replacing the first verdict with a serial
+    retry: a collection error or suite-level failure may otherwise disappear.
+    """
+    root = ElementTree.parse(junit).getroot()
+    suites = list(root.iter('testsuite'))
+    if root.tag not in ('testsuite', 'testsuites') or not suites:
+        raise ValueError('not a pytest JUnit testsuite report')
+    for suite in suites:
+        for tag, count in (('testcase', 'tests'), ('failure', 'failures'),
+                           ('error', 'errors'), ('skipped', 'skipped')):
+            declared = suite.get(count) or ''
+            if not declared.isdecimal() or int(declared) != sum(1 for _ in suite.iter(tag)):
+                raise ValueError(f'JUnit {count} count does not match its outcomes')
+    cases = list(root.iter('testcase'))
+    if set(cases) != {case for suite in suites for case in suite.iter('testcase')}:
+        raise ValueError('JUnit contains a testcase outside a testsuite')
+    outcomes = [node for node in root.iter() if node.tag in ('failure', 'error')]
+    checkout = checkout.resolve()
+    selected = None
+    if selection is not None:
+        selected = []
+        for item in selection:
+            path = checkout / item
+            if '..' in Path(item).parts or not path.is_relative_to(checkout) or path.resolve() != path:
+                raise ValueError('selected test path is not a lexical checkout path')
+            selected.append(path)
+    files, mapped = set(), 0
+    for case in cases:
+        case_outcomes = [node for node in case if node.tag in ('failure', 'error')]
+        if not case_outcomes:
             continue
-        parts = (case.get('classname') or case.get('name') or '').split('.')
-        while parts and not (checkout / ('/'.join(parts) + '.py')).is_file():
-            parts.pop()
-        if parts:
-            files.add('/'.join(parts) + '.py')
+        if not case.get('name'):
+            raise ValueError('JUnit failure has no testcase identity')
+        classname = case.get('classname') or ''
+        candidates = _junit_file_candidates(checkout, classname or case.get('name') or '',
+                                            collection=not classname)
+        if len(candidates) != 1:
+            raise ValueError('JUnit failure cannot be mapped to a selected test file unambiguously')
+        candidate = candidates[0]
+        relative = candidate.relative_to(checkout)
+        if (any('.' in part for part in relative.with_suffix('').parts)
+                or (selected is not None and not any(
+                    candidate == target or (target.is_dir() and candidate.is_relative_to(target))
+                    for target in selected))):
+            raise ValueError('JUnit failure cannot be mapped to a selected test file')
+        files.add(relative.as_posix())
+        mapped += len(case_outcomes)
+    if mapped != len(outcomes):
+        raise ValueError('JUnit contains a failure outside a testcase')
     return sorted(files)
+
+
+def failing_testcases(junit: Path) -> list[tuple[str, str]]:
+    """Exact JUnit (classname, name) identities of failures and errors."""
+    return sorted({(case.get('classname') or '', case.get('name') or '')
+                   for case in ElementTree.parse(junit).getroot().iter('testcase')
+                   if any(case.find(tag) is not None for tag in ('failure', 'error'))})
+
+
+def require_recovered_testcases(first: Path, rerun: Path, checkout: Path, selection: list[str]) -> None:
+    """A serial pass must actually run each failed case, not just some selected files."""
+    if failed_test_files(rerun, checkout, selection):
+        raise ValueError('serial JUnit still reports failures')
+    initial = ElementTree.parse(first).getroot()
+    retried = ElementTree.parse(rerun).getroot()
+    passed = [case for case in retried.iter('testcase')
+              if not any(case.find(tag) is not None for tag in ('failure', 'error', 'skipped'))]
+    checkout = checkout.resolve()
+    for case in initial.iter('testcase'):
+        if not any(case.find(tag) is not None for tag in ('failure', 'error')):
+            continue
+        classname, name = case.get('classname') or '', case.get('name') or ''
+        if classname:
+            matches = [item for item in passed
+                       if (item.get('classname') or '', item.get('name') or '') == (classname, name)]
+            if len(matches) != 1:
+                raise ValueError('serial JUnit did not pass an original failed testcase exactly once')
+        else:
+            # A collection error has no test case identity. A successful
+            # non-skipped case from that same file proves it was collected.
+            original = _junit_file_candidates(checkout, name, collection=True)
+            recovered = any(_junit_file_candidates(checkout, item.get('classname') or '',
+                                                    collection=False) == original for item in passed)
+            if len(original) != 1 or not recovered:
+                raise ValueError('serial JUnit did not prove collection recovered for a failed file')
 
 
 class Certification:
@@ -338,19 +437,49 @@ class Certification:
         summary = {'missing_in_checkout': missing, 'first_rc': rc}
         if rc == 0:
             return self._record('ff-native', started, at, True, argv=argv, rc=rc, log=log, **summary).verdict == 'pass'
-        failed = failed_test_files(first_junit, self.checkout) if first_junit.exists() else []
+        summary['failed_files'] = []
+        if rc != 1:  # Interrupted, usage/internal error, or nothing collected is not a completed test failure.
+            summary['classification'] = 'pytest did not complete with test failures'
+            return self._record('ff-native', started, at, False, argv=argv, rc=rc, log=log, **summary).verdict == 'pass'
+        try:
+            failed = failed_test_files(first_junit, self.checkout, present)
+        except (OSError, ElementTree.ParseError, ValueError) as exc:
+            summary.update(classification='incomplete or unmappable failure report', report_error=str(exc))
+            return self._record('ff-native', started, at, False, argv=argv, rc=rc, log=log, **summary).verdict == 'pass'
         summary['failed_files'] = failed
-        if rc == 5 or not failed:  # nothing collected, or a failure no file owns: never rerun blindly
+        if not failed:  # A nonzero exit without named failures cannot be resolved by a partial rerun.
             return self._record('ff-native', started, at, False, argv=argv, rc=rc, log=log, **summary).verdict == 'pass'
         rerun_junit = self.evidence / 'ff-native-serial-rerun.xml'
         rerun_argv = [self.python, PACKAGE / 'checkout_tasks.py', 'lane', self.checkout, engine, rerun_junit,
                       '0', *FF_NATIVE_PYTEST_ARGS, *failed]
         rerun_rc, rerun_log = self._run('ff-native', rerun_argv, log_name='ff-native-serial-rerun.log')
         summary.update(rerun_rc=rerun_rc, rerun_log={'path': str(rerun_log),
-                                                     'sha256': certification.sha256_file(rerun_log)},
-                       classification=('load/timing flake: passed serially' if rerun_rc == 0
-                                       else 'failed serially: a real failure'))
-        return self._record('ff-native', started, at, rerun_rc == 0, argv=argv, rc=rc, log=log,
+                                                     'sha256': certification.sha256_file(rerun_log)})
+        ok = rerun_rc == 0
+        if ok:
+            try:
+                require_recovered_testcases(first_junit, rerun_junit, self.checkout, failed)
+            except (OSError, ElementTree.ParseError, ValueError) as exc:
+                ok = False
+                summary['rerun_report_error'] = str(exc)
+        summary['classification'] = ('load/timing flake: passed serially; dynamic parameter identity not proven' if ok
+                                     else 'failed serially or recovery unproven: original failure retained')
+        # A JUnit [case0] can name different parametrized cases when collection
+        # changes; retain exact case identities as evidence, and never claim
+        # JUnit alone can distinguish dynamic parameters.
+        try:
+            serial_cases = [(case.get('classname') or '', case.get('name') or '')
+                            for case in ElementTree.parse(rerun_junit).getroot().iter('testcase')]
+            summary['serial_testcases'] = sorted({name for _, name in serial_cases})
+        except (OSError, ElementTree.ParseError):
+            serial_cases, summary['serial_testcases'] = [], []
+        summary['original_failing_testcases'] = [
+            {'classname': classname, 'name': name}
+            for classname, name in failing_testcases(first_junit)]
+        (self.evidence / 'ff-native-serial-cases.json').write_text(json.dumps(
+            {'original_failing': summary['original_failing_testcases'], 'serial': serial_cases},
+            indent=1, sort_keys=True))
+        return self._record('ff-native', started, at, ok, argv=argv, rc=rc, log=log,
                             **summary).verdict == 'pass'
 
     def load(self, engine: Path) -> Path | None:

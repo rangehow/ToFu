@@ -1218,6 +1218,28 @@ DolphinFS's ENOENT for I/O on open-but-unlinked files always on. `make
 test-chaos` is the bounded CI smoke: one instance per xdist worker, every wait
 bounded by the suite's settlement bound or the resident owners' own deadlines.
 
+The injector is an `LD_PRELOAD` library, not a FUSE mount. Its restored source is
+byte-identical to Git commit `14dedece54ed011b2432374e0305239ad3e67781`'s
+`benchmarks/agent_storage/faultfs.c` (SHA-256
+`ae04104672fd6f6b73d836bc0aeaa3cfb4869550e7184b855c62f3f04f8ed316`);
+that commit and this tree carry the same root MIT license. With fault injection
+on, `ChaosInstance.start` refuses a root outside its temporary directory, the
+temporary directory itself, or a pre-existing root that is nonempty, not owned
+by the caller, or accessible to other users. The control, counters and preload
+library then live under that fresh instance root. This check is not an OS
+sandbox: `TMPDIR` is caller-controlled, and a concurrent same-user process can
+race filesystem checks. Run faults only on private, synthetic temporary data
+inside an OS-enforced sandbox that denies access to persistent user data and
+external services; do not point this library at a live installation.
+
+In particular, the historical injector matches `FAULTFS_ROOT` as a string
+prefix, not a directory-component boundary; `msync(MS_SYNC)` delay applies to
+any mapping in the process when a root is set, and `FAULTFS_STATS` names a file
+that the library creates or truncates independently of that root. These are
+limits of the restored library, not proof that arbitrary callers or paths are
+isolated. The direct medium and root-refusal specifications are
+`tests/chaos/test_faultfs_medium.py` and `tests/chaos/test_faultfs_safety.py`.
+
 Every fault must leave:
 
 - **C1** the committed user input and every committed assistant answer intact,

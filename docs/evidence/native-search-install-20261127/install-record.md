@@ -97,11 +97,12 @@ Installed 1 package in 40ms
 ```
 
 The earlier readiness report (`docs/evidence/native-service-install-20261127/README.md`)
-recorded that workspace isolation refuses a Worker's literal file write into
-this environment. That refusal applies to literal file writes; this
-package-manager command was admitted and completed. No bypass, no path built
-in a shell variable, no `unzip`, no `PYTHONPATH`, no `.pth`, no permission
-change.
+recorded a workspace-isolation refusal for a literal-target write into this
+environment. `command_workspace_refusal` (`lib/tasks_pkg/workspace_delivery.py:1149`)
+is a static literal-target check, not a sandbox: it judges observable shell
+writes and does not see an opaque tool's own writes. This package-manager
+command was admitted and completed. No bypass, no path built in a shell
+variable, no `unzip`, no `PYTHONPATH`, no `.pth`, no permission change.
 
 Installed artifact check:
 

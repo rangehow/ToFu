@@ -49,7 +49,10 @@ def evidence(segmented_runtime, monkeypatch):
 def _delegate(r, identity):
     outcome = r.call('delegate_project_work', **{**r.args, 'idempotency_key': identity})
     assert outcome.get('dispatch') == 'accepted', outcome
-    return r.c.repo.read(outcome['assignment_id'])
+    row = r.c.repo.read(outcome['assignment_id'])
+    attempt = r.attempts[row['execution']['attemptId']]
+    attempt.setdefault('startedAt', 1_700_000_000_000)
+    return row
 
 
 def test_latest_request_preserved_with_separate_positive_previous_request(evidence, monkeypatch):
@@ -295,20 +298,24 @@ def test_receipt_hydration_is_one_admission_ordered_storage_batch(evidence, monk
     assert lists[0]['after_key'] == '' and lists[0]['limit'] == SPEC['limits']['pageRows']
     budget_gets = [payload for operation, payload in reads
         if operation == 'project.dispatch.get' and payload['collection'] == 'requests']
-    assert len(budget_gets) == 1
+    assert len(budget_gets) == 2  # admission plus the final version witness
     head_gets = [payload for operation, payload in reads
         if operation == 'project.dispatch.get' and payload['collection'] == 'head']
-    assert len(head_gets) == 2
+    assert len(head_gets) == 3  # initial, post-assembly and final batched witness
     assignment_gets = [payload for operation, payload in reads
         if operation == 'project.dispatch.get' and payload['collection'] == 'assignments']
     from lib.project_dispatch.segmented import key
     newest = list(reversed(rows[-SPEC['limits']['pageRows']:]))
-    assert [payload['id'] for payload in assignment_gets] == [key(row['id']) for row in eligible + newest]
+    first_reads = len(eligible) + len(newest)
+    assert [payload['id'] for payload in assignment_gets[:first_reads]] == [
+        key(row['id']) for row in eligible + newest]
+    assert {payload['id'] for payload in assignment_gets[first_reads:]} == {key(row['id']) for row in eligible}
     assignment_batches = [batch for batch in batches if any(
         payload.get('collection') == 'assignments' for _, payload in batch)]
-    assert len(assignment_batches) == 2
+    assert len(assignment_batches) == 3
     assert len(assignment_batches[0]) == len(eligible)
     assert len(assignment_batches[1]) == len(newest)
+    assert len(assignment_batches[2]) == len(eligible) + 2  # assignments, request and head
     assert [row['assignmentId'] for row in result['rows']] == observed
     assert result['coverage'] == 'unknown'
 
@@ -428,21 +435,22 @@ def _shared_assignment(evidence, count=3):
 
 
 def test_shared_assignment_evidence_is_per_read_and_rechecks_its_generation(evidence, monkeypatch):
-    from copy import deepcopy
+    from lib.conversations import coordinator_progress_evidence as module
     r, progress, keys, assignment = _shared_assignment(evidence)
-    original = ProjectDispatchRepository.read_point
+    original = module._assignment_phase
     calls = []
 
-    def counted(repository, identity):
-        calls.append(identity)
-        return original(repository, identity)
+    def counted(service, row):
+        calls.append(row['id'])
+        return original(service, row)
 
-    monkeypatch.setattr(ProjectDispatchRepository, 'read_point', counted)
+    monkeypatch.setattr(module, '_assignment_phase', counted)
     state = progress.read(principal=r.c.principal)
     items = [item for item in state['progressEvidence'] if item['taskKey'] in keys]
     assert len(items) == len(keys)
     assert all(item['assignmentId'] == assignment['id'] and item['phase'] == 'active' for item in items)
-    assert calls == [assignment['id'], assignment['id']]  # initial and final fence, not one per task
+    assert all(item['lastEvidenceAt'] == 1_700_000_000_000 for item in items)
+    assert calls == [assignment['id'], assignment['id']]  # initial phase and final phase recheck
     r.attempts[assignment['execution']['attemptId']]['status'] = 'completed'
     calls.clear()
     again = progress.read(principal=r.c.principal)
@@ -450,32 +458,37 @@ def test_shared_assignment_evidence_is_per_read_and_rechecks_its_generation(evid
     assert calls == [assignment['id'], assignment['id']]
 
     calls.clear()
-    def changed(repository, identity):
-        row = counted(repository, identity)
+    def revoke_before_final_phase(service, row):
+        calls.append(row['id'])
         if len(calls) == 2:
-            row = deepcopy(row)
-            row['grant']['revision'] += 1
-        return row
-    monkeypatch.setattr(ProjectDispatchRepository, 'read_point', changed)
+            r.c.repo.revoke(assignment['id'], expected_revision=assignment['grant']['revision'])
+        return original(service, row)
+    monkeypatch.setattr(module, '_assignment_phase', revoke_before_final_phase)
     raced = progress.read(principal=r.c.principal)
+    assert len(calls) == 2
     assert all(item['phase'] == 'unknown' and 'lastEvidenceAt' not in item
                and 'conversationId' not in item for item in raced['progressEvidence'])
 
 
 def test_shared_evidence_failure_is_not_reused_for_other_tasks(evidence, monkeypatch):
+    from lib.conversations import coordinator_progress_evidence as module
     from lib.storage.errors import StorageError
     r, progress, _, assignment = _shared_assignment(evidence)
-    original = ProjectDispatchRepository.read_point
+    original = module._assignment_phase
     calls = []
-    def temporarily_unavailable(repository, identity):
-        calls.append(identity)
+    def temporarily_unavailable(service, row):
+        calls.append(row['id'])
         if len(calls) == 1:
-            raise StorageError('database_unavailable', 'synthetic read failure')
-        return original(repository, identity)
-    monkeypatch.setattr(ProjectDispatchRepository, 'read_point', temporarily_unavailable)
+            def fail(*args, **kwargs):
+                raise StorageError('database_unavailable', 'synthetic receipt failure')
+            with monkeypatch.context() as scoped:
+                scoped.setattr(service, '_view', fail)
+                return original(service, row)
+        return original(service, row)
+    monkeypatch.setattr(module, '_assignment_phase', temporarily_unavailable)
     state = progress.read(principal=r.c.principal)
     assert [row['phase'] for row in state['progressEvidence']] == ['unknown', 'active', 'active']
-    assert calls == [assignment['id']] * 3  # failure, retry, generation fence
+    assert calls == [assignment['id']] * 3  # failure, retry, final receipt recheck
 
 
 @pytest.mark.parametrize('changed', ['head', 'binding'])

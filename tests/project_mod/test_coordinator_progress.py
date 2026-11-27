@@ -1193,8 +1193,17 @@ def test_an_unavailable_resource_is_a_limit_not_a_wait_and_not_idle():
     assert task_is_idle(actionable) is False
 
 
+def _assume_synthetic_work_evidence_witnessed(monkeypatch):
+    # These unit tests inject projected evidence rather than a versioned store;
+    # exercise idle derivation after that separate authority check succeeds.
+    from lib.conversations import coordinator_evidence_witness
+    monkeypatch.setattr(coordinator_evidence_witness.EvidenceWitness, 'covers', lambda *args: True)
+    monkeypatch.setattr(coordinator_evidence_witness, 'verify_witnesses', lambda *args: [True] * len(args))
+
+
 def test_the_read_projection_flags_parked_pending_rows(pending_board, monkeypatch):
     from lib.conversations import coordinator_work_evidence
+    _assume_synthetic_work_evidence_witnessed(monkeypatch)
     from lib.identity import PrincipalContext
     b = pending_board
     monkeypatch.setattr(coordinator_work_evidence, 'read_evidence', lambda *args, **kwargs: {
@@ -1206,16 +1215,17 @@ def test_the_read_projection_flags_parked_pending_rows(pending_board, monkeypatc
     progress = b.factory()
     state = progress.read(principal=principal)
     assert state['idleTaskKeys'] == [state['taskKeys'][2]]
-    # A row naming the running assignment is not idle; one naming another is.
+    # A running assignment is not idle; an absent assignment is unknown, not proof of idleness.
     head = b.store.rows[b.store.head_key]['value']
     head['board']['tasks'][2]['blocker'] = {'kind': 'active_dispatch', 'assignmentId': 'assignment-1'}
     assert progress.read(principal=principal)['idleTaskKeys'] == []
     head['board']['tasks'][2]['blocker'] = {'kind': 'active_dispatch', 'assignmentId': 'assignment-2'}
-    assert progress.read(principal=principal)['idleTaskKeys'] == [state['taskKeys'][2]]
+    assert progress.read(principal=principal)['idleTaskKeys'] == []
 
 
 def test_the_read_projection_flags_a_pending_row_whose_dependency_settled(pending_board, monkeypatch):
     from lib.conversations import coordinator_work_evidence
+    _assume_synthetic_work_evidence_witnessed(monkeypatch)
     from lib.identity import PrincipalContext
     b = pending_board
     head = b.store.rows[b.store.head_key]['value']
@@ -1240,6 +1250,7 @@ def test_the_read_projection_flags_a_pending_row_whose_dependency_settled(pendin
 
 def test_queued_worker_evidence_is_not_idle(pending_board, monkeypatch):
     from lib.conversations import coordinator_work_evidence
+    _assume_synthetic_work_evidence_witnessed(monkeypatch)
     from lib.identity import PrincipalContext
     b = pending_board
     monkeypatch.setattr(coordinator_work_evidence, 'read_evidence', lambda *args, **kwargs: {

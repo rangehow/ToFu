@@ -258,6 +258,47 @@ def idle_task_keys(head, running_assignment_ids=(), dependency_phases=None):
             if task_is_idle(task, running_assignment_ids, dependency_phases)]
 
 
+def _reconcile_work_phases(work, projected):
+    """Do not publish conflicting positive phases for one assignment in one read."""
+    if projected is None:
+        return False
+    groups = [work] + list(work.get('additionalRequests') or [])
+    work_rows = [row for group in groups for row in group.get('rows') or ()]
+    phases = {row['assignmentId']: row['phase'] for row in work_rows}
+    rows, _, _ = projected
+    conflicts = {row['assignmentId'] for row in rows
+                 if row.get('assignmentId') in phases and row['status'] in _OPEN_TASK_STATUSES
+                 and row['phase'] != 'unknown' and phases[row['assignmentId']] != 'unknown'
+                 and row['phase'] != phases[row['assignmentId']]}
+    for row in work_rows:
+        if row['assignmentId'] in conflicts:
+            row['phase'] = 'unknown'
+    for row in rows:
+        if row.get('assignmentId') in conflicts and row['status'] in _OPEN_TASK_STATUSES:
+            row['phase'] = 'unknown'
+            row.pop('conversationId', None)
+            row.pop('lastEvidenceAt', None)
+    return bool(conflicts)
+
+
+def _idle_evidence_inputs(head, work, projected):
+    """Absence from a partial evidence page is never proof that a Worker ended."""
+    groups = [work] + list(work.get('additionalRequests') or [])
+    rows = [row for group in groups for row in group.get('rows') or ()]
+    if projected is not None:
+        rows.extend(row for row in projected[0] if row.get('assignmentId'))
+    phases = {}
+    for row in rows:
+        phases.setdefault(row['assignmentId'], set()).add(row['phase'])
+    blockers = {(task.get('blocker') or {}).get('assignmentId') for task in head['board']['tasks']
+                if (task.get('blocker') or {}).get('kind') == 'active_dispatch'}
+    running = {identity for identity in blockers if identity not in phases
+               or not phases[identity].issubset(_DEAD_DEPENDENCY_PHASES)}
+    settled = {identity: next(iter(values)) for identity, values in phases.items()
+               if values and values.issubset(_DEAD_DEPENDENCY_PHASES)}
+    return running, settled
+
+
 def validate_board_call(arguments):
     # Name a missing blocker payload before the schema's union reports it vaguely.
     tasks, changes = arguments.get('tasks') or (), arguments.get('changes') or ()
@@ -899,10 +940,14 @@ class CoordinatorTaskProgress:
 
     def read(self, *, principal=None):
         from lib.identity import PrincipalContext
+        from .coordinator_evidence_witness import EvidenceWitness, verify_witnesses
         from .coordinator_progress_evidence import read_progress_evidence
         from .coordinator_work_evidence import read_evidence, unknown_evidence
         evidence_allowed = (isinstance(principal, PrincipalContext) and principal.kind == 'user'
                             and principal.owner_user_id == self.owner and principal.has_scope('chat'))
+        witness = EvidenceWitness() if evidence_allowed else None
+        additional_witness = EvidenceWitness() if evidence_allowed else None
+        progress_witness = EvidenceWitness(sources=(witness, additional_witness)) if evidence_allowed else None
         scope, binding = self._scope()
         result = {'projectPath': self.project, 'conversationId': binding['conversationId'],
                   'bindingRevision': binding['revision'], 'board': None,
@@ -919,14 +964,15 @@ class CoordinatorTaskProgress:
                 if evidence_allowed:
                     result['workEvidence'] = read_evidence(
                         self.owner, self.project, scope, row['value'], client=self.client,
-                        bindings=self.bindings, principal=principal)
+                        bindings=self.bindings, principal=principal, witness=witness,
+                        additional_witness=additional_witness)
                 projected = None
                 try:
                     projected = read_progress_evidence(
                         self.owner, self.project, scope, row['value'], client=self.client,
                         bindings=self.bindings, work_evidence=result['workEvidence'],
                         hydrate=evidence_allowed,
-                        tenant_id=principal.tenant_id if evidence_allowed else None)
+                        tenant_id=principal.tenant_id if evidence_allowed else None, witness=progress_witness)
                 except Exception:
                     logger.debug('Task-board progress evidence unavailable', exc_info=True)
                 # Fence both sets of evidence after their last storage read.
@@ -938,12 +984,35 @@ class CoordinatorTaskProgress:
                 if not stable:
                     result['workEvidence'] = unknown_evidence()
                 else:
-                    if evidence_allowed and result['workEvidence']['requestId'] is not None:
-                        # Unknown evidence never reads as "nothing runs": omit the flag instead.
-                        running = {item['assignmentId'] for item in result['workEvidence']['rows']
-                                   if item['phase'] in ('active', 'queued')}
-                        phases = {item['assignmentId']: item['phase']
-                                  for item in result['workEvidence']['rows']}
+                    if witness is not None:
+                        work = result['workEvidence']
+                        additional = work.get('additionalRequests') or []
+                        older_rows = [item for group in additional for item in group.get('rows') or ()]
+                        latest_valid, older_valid, progress_valid = verify_witnesses(
+                            witness, additional_witness, progress_witness)
+                        latest_valid = latest_valid and witness.covers({'rows': work['rows']})
+                        older_valid = older_valid and additional_witness.covers({'rows': older_rows})
+                        invalid = None
+                        if not latest_valid:
+                            result['workEvidence'] = unknown_evidence()
+                        elif not older_valid:
+                            invalid = {item['assignmentId'] for item in older_rows}
+                            work.pop('additionalRequests', None)
+                        if projected is not None and (not latest_valid or not older_valid or not progress_valid):
+                            rows, _, _ = projected
+                            for item in rows:
+                                if item.get('assignmentId') and (not progress_valid or invalid is None
+                                                                  or item['assignmentId'] in invalid):
+                                    if item['status'] in _OPEN_TASK_STATUSES:
+                                        item['phase'] = 'unknown'
+                                    item.pop('conversationId', None)
+                                    item.pop('lastEvidenceAt', None)
+                    conflict = (_reconcile_work_phases(result['workEvidence'], projected)
+                                if evidence_allowed and latest_valid and older_valid and progress_valid else False)
+                    if (evidence_allowed and latest_valid and older_valid and progress_valid and not conflict
+                            and result['workEvidence']['requestId'] is not None):
+                        # Unknown or unobserved evidence never means "nothing runs".
+                        running, phases = _idle_evidence_inputs(row['value'], result['workEvidence'], projected)
                         result['idleTaskKeys'] = idle_task_keys(row['value'], running, phases)
                     if projected is not None:
                         rows, stalled, unverified = projected

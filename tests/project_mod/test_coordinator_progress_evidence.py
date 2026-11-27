@@ -28,7 +28,7 @@ def _read(r, scopes=frozenset({'chat'})):
         kind='user', subject_id='7', owner_user_id=7, tenant_id='tenant-a', scopes=scopes))
 
 
-def test_running_delegation_projects_live_worker_time(linked, monkeypatch):
+def test_legacy_store_without_versioned_assignment_does_not_promote_work_evidence(linked, monkeypatch):
     r = linked
     result = r.call('delegate_project_work', **r.args)
     _await_birth(r, result['assignment_id'])
@@ -45,9 +45,10 @@ def test_running_delegation_projects_live_worker_time(linked, monkeypatch):
     state = _read(r)
     evidence = _evidence(state, key)
     assert evidence['assignmentId'] == row['id']
-    assert evidence['conversationId'] == row['request']['recipientId']
-    assert evidence['phase'] == 'active'
-    assert evidence['lastEvidenceAt'] == 1_700_000_500_000
+    # This unit fixture only implements the legacy unversioned in-memory
+    # record port. Its apparent running state cannot prove a generation.
+    assert evidence['phase'] == 'unknown'
+    assert 'conversationId' not in evidence and 'lastEvidenceAt' not in evidence
     assert key not in state['stalledTaskKeys']
     assert key not in state['unverifiedTaskKeys']
 

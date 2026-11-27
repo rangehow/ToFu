@@ -72,12 +72,21 @@ def _last_evidence(repository, row):
     execution = row.get('execution') or {}
     attempt_id = execution.get('attemptId')
     stamps = []
-    attempt = None
     if attempt_id:
+        if not isinstance(execution.get('turnId'), str) or not execution['turnId']:
+            return None
         try:
             attempt = repository.get_attempt(attempt_id)
         except Exception:
-            attempt = None
+            return None
+        if (not isinstance(attempt, dict) or attempt.get('attemptId') != attempt_id
+                or attempt.get('turnId') != execution.get('turnId')
+                or attempt.get('conversationId') != row['request']['recipientId']):
+            return None
+    else:
+        if row.get('execution') is not None:
+            return None
+        attempt = None
     if isinstance(attempt, dict):
         for field in ('createdAt', 'startedAt', 'settledAt'):
             value = attempt.get(field)
@@ -90,24 +99,36 @@ def _last_evidence(repository, row):
                                            user_id=repository.owner, include_projection=False)
             except Exception:
                 turn = None
+            if (not isinstance(turn, dict) or turn.get('turnId') != execution.get('turnId')
+                    or turn.get('conversationId') != row['request']['recipientId']
+                    or turn.get('actor') != 'assistant'):
+                return None
             if isinstance(turn, dict):
                 for field in ('createdAt', 'updatedAt'):
                     value = turn.get(field)
                     if type(value) is int and value > 0:
                         stamps.append(value)
-    if not stamps:
+    if not attempt_id and not stamps:
         created = (row.get('grant') or {}).get('createdAt')
         if type(created) in (int, float) and created > 0:
             stamps.append(int(created * 1000))
     return max(stamps) if stamps else None
 
 
-def _linked_row(repository, owner, project, scope, assignment_id, tenant_id):
+def _linked_row(repository, owner, project, scope, assignment_id, tenant_id, *, witness=None):
     """One assignment of this owner, tenant, project and binding, or None."""
-    try:
-        row = repository.read_point(assignment_id)
-    except Exception:
+    version = witness.before_assignment_read(repository, assignment_id) if witness is not None else None
+    if witness is not None and version is None:
         return None
+    # Work evidence has already validated selected documents in this request.
+    # Reuse their exact snapshot only while the final version fence remains
+    # mandatory; history/blocker-only links still require their own point read.
+    row = witness.assignment_snapshot(assignment_id, version) if witness is not None else None
+    if row is None:
+        try:
+            row = repository.read_point(assignment_id)
+        except Exception:
+            return None
     request, grant = row.get('request') or {}, row.get('grant') or {}
     if (request.get('projectPath') != project
             or request.get('coordinatorId') != scope['coordinatorId']
@@ -115,11 +136,13 @@ def _linked_row(repository, owner, project, scope, assignment_id, tenant_id):
             or 'tenant' not in grant or grant['tenant'] != tenant_id
             or grant.get('bindingRevision') != scope['bindingRevision']):
         return None
+    if witness is not None:
+        witness.assignment_read(assignment_id, row, version)
     return row
 
 
 def read_progress_evidence(owner, project, scope, head, *, client, bindings, work_evidence=None,
-                           hydrate=True, tenant_id=None):
+                           hydrate=True, tenant_id=None, witness=None):
     """``(rows, stalled_keys, unverified_keys)`` for one committed board head.
 
     ``work_evidence`` is the board read's existing latest/older request
@@ -179,19 +202,23 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
             evidence['assignmentId'] = assignment_id
             if source:
                 evidence['source'] = source
-            conversation_id = (work_row or {}).get('conversationId')
-            if conversation_id:
-                evidence['conversationId'] = conversation_id
+            # A work row for another assignment is never evidence for a
+            # blocker-selected link. Open rows obtain this only from the
+            # authorized point read below.
+            if (hydrate and task['status'] not in _OPEN and work_row
+                    and work_row.get('assignmentId') == assignment_id and work_row.get('conversationId')):
+                evidence['conversationId'] = work_row['conversationId']
             row, phase, last = None, None, None
             if hydrate and task['status'] in _OPEN:
                 if assignment_id in observed:
                     row, phase, last = observed[assignment_id]
                     reused.add(assignment_id)
                 else:
-                    row = _linked_row(repository, owner, project, scope, assignment_id, tenant_id)
+                    row = _linked_row(repository, owner, project, scope, assignment_id, tenant_id, witness=witness)
                     if row is not None:
                         phase = _assignment_phase(service, row)
-                        last = _last_evidence(repository, row)
+                        last = (_last_evidence(repository, row)
+                                if phase != 'unknown' or not row.get('execution') else None)
                         if uses.get(assignment_id, 0) > 1 and phase != 'unknown' and last is not None:
                             observed[assignment_id] = (row, phase, last)
             if row is not None:
@@ -212,7 +239,7 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
         rows.append(evidence)
     for assignment_id in reused:
         row, phase, last = observed[assignment_id]
-        current = _linked_row(repository, owner, project, scope, assignment_id, tenant_id)
+        current = _linked_row(repository, owner, project, scope, assignment_id, tenant_id, witness=witness)
         if (current != row or _assignment_phase(service, current) != phase
                 or _last_evidence(repository, current) != last):
             for evidence in rows:

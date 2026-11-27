@@ -6,6 +6,8 @@ how hidden benchmark tests leaked through an otherwise-guarded fetch gate.
 Fetch-quality skips (the built-in NO_TEXT_DOMAINS and fetch_skip_domains) are
 not bans: they refuse only the fetch gate and one-hop deepening.
 """
+import socket
+
 import pytest
 
 from tofu_search import SearchConfig, perform_web_search
@@ -15,7 +17,20 @@ from tofu_search.search import orchestrator
 pytestmark = pytest.mark.unit
 
 
-def test_fetch_gate_refuses_url_prefix_and_allows_other_paths(monkeypatch):
+@pytest.fixture
+def public_dns(monkeypatch):
+    """Exercise source policy with a controlled public DNS answer, not live DNS."""
+    calls = []
+
+    def resolve(host, port):
+        calls.append(host)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0))]
+
+    monkeypatch.setattr('tofu_search.fetch.utils.socket.getaddrinfo', resolve)
+    return calls
+
+
+def test_fetch_gate_refuses_url_prefix_and_allows_other_paths(monkeypatch, public_dns):
     cfg = SearchConfig(skip_domains={'github.com/harbor-framework'})
     monkeypatch.setattr('tofu_search.fetch.utils.get_config', lambda: cfg)
     diag = {}
@@ -24,13 +39,26 @@ def test_fetch_gate_refuses_url_prefix_and_allows_other_paths(monkeypatch):
     assert diag['reason'] == 'skip_domain'
     assert 'harbor-framework' in diag['detail']
     assert _should_fetch('https://github.com/python/cpython/blob/main/README.rst') is True
+    assert public_dns == ['github.com']  # The banned path never reaches DNS.
 
 
-def test_host_rule_boundary_at_the_fetch_gate(monkeypatch):
+def test_host_rule_boundary_at_the_fetch_gate(monkeypatch, public_dns):
     cfg = SearchConfig(skip_domains={'x.com'})
     monkeypatch.setattr('tofu_search.fetch.utils.get_config', lambda: cfg)
     assert _should_fetch('https://www.dropbox.com/s/abc/file.pdf') is True
     assert _should_fetch('https://x.com/user/status/1') is False
+    assert public_dns == ['www.dropbox.com']
+
+
+def test_blocked_dns_answer_still_enforces_ssrf_guard(monkeypatch):
+    monkeypatch.setattr('tofu_search.fetch.utils.get_config', lambda: SearchConfig())
+    monkeypatch.setattr('tofu_search.fetch.utils.socket.getaddrinfo', lambda host, port: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34', 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1', 0)),
+    ])
+    diag = {}
+    assert _should_fetch('https://www.dropbox.com/s/abc/file.pdf', diag) is False
+    assert diag['reason'] == 'ssrf_blocked'
 
 
 def test_built_in_no_text_hosts_are_a_fetch_skip_not_a_ban(monkeypatch):

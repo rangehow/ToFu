@@ -5,17 +5,13 @@ end_line=6162)`` errored out. An inverted interval is unambiguous — there
 is exactly one range the caller can mean — so rejecting it only burns a
 round trip.
 
-The lone-spec error was the VISIBLE half. The worse half is silent: a
-reversed spec batched with another range for the SAME file was absorbed by
-``_merge_same_file_ranges`` (it sorts by ``(start, end)`` then coalesces
-within GAP_THRESHOLD), so the model received a clean result for lines it
-never requested, with no error at all. Measured before the fix:
-
-    [{100→50}, {60,70}]  →  [{60,70}]      # the 50-100 intent vanished
+The lone-spec error was the VISIBLE half. A reversed spec batched with
+another range for the same file could also be silently absorbed. Each batch
+entry must remain independent after the reversed-range repair.
 
 Guardrails here:
-  L1 — reversed ranges are repaired at the funnel, BEFORE merging (kills
-       both the error case and the silent-absorption case).
+  L1 — reversed ranges are repaired at the funnel and each requested range
+       receives its own result.
   L2 — the repair is NOTED in the result, so a malformed call stays visible.
   L3 — COMPLEMENT: a genuinely out-of-bounds range is NOT "repaired".
        Swapping cannot rescue it and silently accepting it would mask a
@@ -30,7 +26,6 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from lib.project_mod.read_tools import (  # noqa: E402
-    _merge_same_file_ranges,
     _normalize_line_range,
     tool_read_files,
 )
@@ -102,20 +97,19 @@ class TestReversedRangeIsRead:
 
 # ── L1b: the SILENT half — reversed spec inside a batch ──────────────
 
-class TestReversedRangeNotSwallowedByMerge:
-    def test_merge_no_longer_loses_the_reversed_interval(self):
-        """Pre-fix this returned only [{60,70}] — the 50-100 intent was
-        absorbed and the model silently got the wrong lines."""
-        merged = _merge_same_file_ranges([
-            {'path': 'a.py', 'start_line': 50, 'end_line': 100},
-            {'path': 'a.py', 'start_line': 60, 'end_line': 70},
-        ])
-        assert len(merged) == 1
-        assert merged[0]['start_line'] == 50
-        assert merged[0]['end_line'] == 100
+class TestReversedRangeNotSwallowedInBatch:
+    def test_overlapping_reads_keep_independent_receipts(self, proj):
+        items = []
+        tool_read_files(proj, [
+            {'path': 'big.txt', 'start_line': 100, 'end_line': 50},
+            {'path': 'big.txt', 'start_line': 60, 'end_line': 70},
+        ], result_items=items)
+        assert len(items) == 2
+        assert items[0]['requestedRange'] == {'startLine': 50, 'endLine': 100}
+        assert items[1]['requestedRange'] == {'startLine': 60, 'endLine': 70}
 
     def test_batched_reversed_spec_still_yields_its_lines(self, proj):
-        """End-to-end: the reversed spec's lines must survive the merge."""
+        """End-to-end: the reversed spec's lines must survive the batch."""
         out = tool_read_files(proj, [
             {'path': 'big.txt', 'start_line': 6171, 'end_line': 6162},
             {'path': 'big.txt', 'start_line': 6180, 'end_line': 6185},

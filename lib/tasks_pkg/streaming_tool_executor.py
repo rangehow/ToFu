@@ -1145,10 +1145,12 @@ class StreamingToolAccumulator:
                     _vertical_to_sse_payload,
                 )
                 user_question = self._task.get('lastUserQuery', '')
+                task_config = self._task.get('config') or {}
+                ui_language = str(task_config.get('uiLang') or '')
+                search_context = {'ui_language': ui_language} if ui_language else {}
                 from lib.search.browser_scope import select_search_browser
                 from lib.site_doctor.ownership import search_knowledge_scope
-                configured_client_id = (
-                    (self._task.get('config') or {}).get('browserClientId') or '')
+                configured_client_id = task_config.get('browserClientId') or ''
 
                 # Resolve an unselected browser once, then bind that exact
                 # owner/device inside every worker thread. ContextVars do not
@@ -1183,7 +1185,7 @@ class StreamingToolAccumulator:
                         with selected_binding.activate(), search_knowledge_scope(
                                 self._task, selected_binding) as knowledge:
                             results, search_diag, breakdown, vertical_result = search_core._web_search_one(
-                                q, user_question, f, vertical=v)
+                                q, user_question, f, vertical=v, **search_context)
                             if knowledge is not None and knowledge.observed_drift:
                                 observed_drift.set()
                         return (results, search_diag, breakdown, vertical_result)
@@ -1239,7 +1241,8 @@ class StreamingToolAccumulator:
                 with selected_binding.activate(), search_knowledge_scope(
                         self._task, selected_binding) as knowledge:
                     results, search_diag, engine_breakdown, vertical_result = search_core._web_search_one(
-                        query, user_question, freshness, vertical=vertical_param)
+                        query, user_question, freshness, vertical=vertical_param,
+                        **search_context)
                 formatted_text = format_search_observations([
                     search_observation(query, results, search_diag,
                                        engine_breakdown, vertical_result)],

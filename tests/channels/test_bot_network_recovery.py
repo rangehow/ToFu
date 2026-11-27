@@ -76,6 +76,8 @@ def test_unregister_is_scoped_to_owner_and_channel(local_bridge):
     outbox.register_executor(OWNER + 1, wake, channel='wechat')
     outbox.register_executor(OWNER, wake, channel='qq')
 
+    assert outbox.unregister_executor(OWNER, lambda: None, channel='wechat') is False
+    assert outbox.local_executor(OWNER, 'wechat')
     assert outbox.unregister_executor(OWNER, wake, channel='wechat') is True
     assert not outbox.local_executor(OWNER, 'wechat')
     assert outbox.local_executor(OWNER + 1, 'wechat')
@@ -99,7 +101,8 @@ def test_an_old_session_cannot_unregister_a_replacement_bridge(local_bridge, sto
     session.start()
     try:
         assert entered.wait(2)
-        replacement = lambda: None
+        calls = []
+        replacement = lambda: calls.append('replacement')
         outbox.register_executor(OWNER, replacement, channel='wechat')
         release.set()
         session._threads[0].join(2)
@@ -107,6 +110,37 @@ def test_an_old_session_cannot_unregister_a_replacement_bridge(local_bridge, sto
         assert outbox.bridge_state(OWNER, 'wechat') == 'running'
         assert session.stop()
         assert outbox.bridge_state(OWNER, 'wechat') == 'running'
+        assert outbox.wake_local_executors(OWNER, 'wechat')
+        assert calls == ['replacement']
+    finally:
+        release.set()
+        session.stop()
+
+
+def test_late_poller_exit_cannot_unregister_replacement_after_stop(local_bridge, store):
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowFailure(FailedPoll):
+        def run(self, sink):
+            entered.set()
+            assert release.wait(2)
+            super().run(sink)
+
+    _enabled(store)
+    session = BotSession(OWNER, 'wechat', store=store, transport=SlowFailure())
+    session.start()
+    try:
+        assert entered.wait(2)
+        session.request_stop()
+        calls = []
+        replacement = lambda: calls.append('replacement')
+        outbox.register_executor(OWNER, replacement, channel='wechat')
+        release.set()
+        session._threads[0].join(2)
+        assert not session._threads[0].is_alive()
+        assert session.stop()
+        assert outbox.wake_local_executors(OWNER, 'wechat')
+        assert calls == ['replacement']
     finally:
         release.set()
         session.stop()

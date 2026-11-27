@@ -190,3 +190,57 @@ def test_attended_denial_never_enters_provider_before_decision(harness, monkeypa
     assert result['before'] == [] and result['after'] == []
     assert result['status'] == 'rejected' and result['settled'] != ['ok']
     assert 'User rejected' in result['text']
+
+
+# Audit b404ed6b retained baselines: finite execution limits and two
+# concurrent same-argument occurrences. They complement, and do not replace,
+# the owner/approval regressions above.
+@pytest.mark.parametrize('limit, formal_refusal', [
+    ({'max_tool_calls': 0}, True),
+    ({'max_tokens': 1}, False),
+    ({'deadline': 1}, True),
+])
+def test_finite_execution_limit_never_enters_provider(harness, limit, formal_refusal):
+    task, fake = harness({})
+    task['config']['executionLimits'] = {
+        'max_tool_calls': None, 'max_tokens': None, 'deadline': None, **limit}
+    result = callback_then_pipeline(task, fake)
+    assert result['before'] == [], 'finite-budget call pre-executed before admission'
+    if formal_refusal:
+        assert result['after'] == []
+        assert result['status'] != 'done' and result['settled'] != ['ok']
+    else:
+        # max_tokens does not forbid one search; it must still be the FORMAL
+        # occurrence, not an already-published speculative source.
+        assert len(result['after']) == 1 and result['source'] is None
+
+
+def test_two_concurrent_same_argument_occurrences_keep_their_own_sources(harness):
+    task, fake = harness({})
+    args = {'query': 'synthetic-audit-query', 'vertical': 'off'}
+    calls = [{'id': f'audit-parallel-{index}', 'type': 'function', 'function': {
+        'name': 'web_search', 'arguments': json.dumps(args)}} for index in (1, 2)]
+    assistant = {'role': 'assistant', 'content': '', 'tool_calls': calls}
+    acc = StreamingToolAccumulator(task, project_path=None, round_num=0)
+    try:
+        for call in calls:
+            acc.on_tool_call_ready(call)
+        acc.reconcile_announced_rounds(assistant)
+        assert acc.inject_into_cache(task) == 2
+        parsed, _ = parse_tool_calls(assistant, task, round_num=0,
+            tool_round_num=acc.tool_round_num, project_enabled=False,
+            early_announced=acc.announced_tc_map)
+        messages = [assistant]
+        execute_tool_pipeline(task, parsed, cfg=task['config'], project_path=None,
+            project_enabled=False, tool_list=[], messages=messages,
+            all_search_results_text=[], round_num=0, model='fixture')
+        contents = [str(message.get('content', '')) for message in messages
+                    if message.get('role') == 'tool']
+        print('AUDIT_PARALLEL', fake.calls, [content[:80] for content in contents])
+        assert len(contents) == 2
+        assert sum('#1' in content for content in contents) == 1
+        assert sum('#2' in content for content in contents) == 1
+        assert len(fake.calls) == 2
+        assert task.get('_tool_result_cache') == {}
+    finally:
+        acc.close(wait=True)

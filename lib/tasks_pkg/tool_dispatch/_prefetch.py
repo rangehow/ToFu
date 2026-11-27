@@ -21,6 +21,42 @@ from lib.tasks_pkg.tool_dispatch._flags import (
 _CONTENT_DIGEST_MEMO = ('prefetch-identity', 'content-sha256')
 
 
+def speculative_admission_safe(task, name):
+    """Only proven read-only/idempotent calls can run before their effect fence.
+
+    Finite task/tree authorizations remain with the ordinary executor; a
+    speculative call must not spend or bypass them before its occurrence is
+    formally admitted. An absent or contradictory effect declaration is the
+    existing reconcile policy, not proof of a read-only operation.
+    """
+    from lib.tools.effect_recovery import effect_recovery_policy
+    documents = task.get('_toolContractDocumentsByName')
+    # Legacy standalone callers predate the request-owned contract map; the
+    # streaming set itself is the fixed read-only allow-list.
+    if documents is not None:
+        policy = effect_recovery_policy(documents, name)
+        document = documents.get(name) if isinstance(documents, dict) else None
+        # The streaming set is a fixed read-only capability list. Its live
+        # search declaration may be `idempotent`; only reconcile-class or
+        # write-like declarations must wait for the common handler's effect
+        # fence. A present map with no declaration is not evidence.
+        if (policy not in ('read_only', 'idempotent')
+                or not isinstance(document, dict)
+                or document.get('permission') != 'read'
+                or document.get('idempotency') not in ('read_only', 'idempotent')):
+            return False
+    if task.get('_preparedToolEffects') is not None:
+        return False
+    budget = task.get('_executionBudget')
+    for limits in ((task.get('config') or {}).get('executionLimits'),
+                   getattr(budget, 'limits', None)):
+        if isinstance(limits, dict) and any(
+                limits.get(key) is not None
+                for key in ('max_tokens', 'max_tool_calls', 'deadline')):
+            return False
+    return True
+
+
 def _content(value):
     """An injective stand-in for ``value``: settled rows by memoized digest.
 
@@ -54,12 +90,24 @@ def _identity(task, name, call_id, args, row, project_path):
         'worldVersion': task.get('_worldVersion') or task.get('worldVersion'),
         'callId': call_id, 'arguments': args, 'caller': row.get('caller'),
         'roundNum': row.get('roundNum'), 'llmRound': row.get('llmRound'),
-        'projectPath': project_path, 'config': _config_content(task.get('config')),
+        'projectPath': project_path or None, 'config': _config_content(task.get('config')),
         'userQuestion': task.get('lastUserQuery'),
         'toolEnvironment': id(task.get('_tool_env')),
         'contract': _content(
             documents.get(name) if isinstance(documents, dict) else documents),
     })
+
+
+@dataclass(frozen=True)
+class PrefetchedCacheEntry:
+    """Already formatted read evidence, usable only by its announced call."""
+    entry: tuple
+
+
+@dataclass(frozen=True)
+class PrefetchedExecutionError:
+    """An entered speculative call failed; adoption must not repeat its IO."""
+    error: Exception
 
 
 @dataclass(frozen=True)
@@ -155,6 +203,19 @@ def remap_prefetch(task, name, old_call_id, call_id, args, row, project_path):
                 task, name, old_call_id, args, row, project_path):
             cache[key] = replace(receipt, call_id=call_id,
                 identity=_identity(task, name, call_id, args, row, project_path))
+
+
+def consume_prefetched_cache_entry(task, name, call_id, args, row, project_path):
+    """Consume a formatted handoff, leaving domain-source handoffs untouched."""
+    if not isinstance(row, dict):
+        return None
+    with _tool_receipt_lock(task):
+        cache = task.get('_tool_result_cache')
+        receipt = cache.get(_cache_key(name, id(row))) if isinstance(cache, dict) else None
+        if not isinstance(receipt, PrefetchedToolResult) or not isinstance(
+                receipt.payload, (PrefetchedCacheEntry, PrefetchedExecutionError)):
+            return None
+        return consume_prefetch(task, name, call_id, args, row, project_path)
 
 
 def consume_prefetch(task, name, call_id, args, row, project_path):

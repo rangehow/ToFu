@@ -10,7 +10,9 @@ from lib.tasks_pkg.tool_dispatch._flags import (
     _make_cache_key, _project_cache_entry_is_current, _discard_tool_result_cache_entry,
     _unpack_cache_entry, _cache_entry_projection_items, _cache_entry_producer_metadata,
 )
-from lib.tasks_pkg.tool_dispatch._prefetch import has_prefetch
+from lib.tasks_pkg.tool_dispatch._prefetch import (
+    PrefetchedExecutionError, consume_prefetched_cache_entry, has_prefetch,
+)
 from lib.tasks_pkg.tool_search_projection import cached_tool_search_projection
 from lib.tools.gateway import SEARCH_TOOLS_NAME
 from lib.tools.result_projection import (
@@ -51,9 +53,17 @@ def publish_cached_result_presentation(
             else:
                 round_entry['vertical'] = vertical
                 extra['vertical'] = vertical
-        if fn_name == 'web_search' and not display and search_diag:
-            round_entry['searchDiag'] = search_diag
-            extra['searchDiag'] = search_diag
+        if fn_name == 'web_search' and search_diag:
+            diagnostics = search_diag.get('batch') if isinstance(search_diag, dict) else None
+            if isinstance(diagnostics, list) and diagnostics:
+                primary = next((item for item in diagnostics
+                                if item.get('reason') != 'no_matches'), diagnostics[0])
+                round_entry['searchDiags'] = diagnostics
+                extra['searchDiags'] = diagnostics
+            else:
+                primary = search_diag
+            round_entry['searchDiag'] = primary
+            extra['searchDiag'] = primary
         finalize(task, rn, round_entry, display or [],
             query_override=round_entry.get('query', fn_name),
             extra_event_fields=extra)
@@ -69,10 +79,21 @@ def try_reuse_tool_result(
 ) -> bool:
     """Return whether a fresh cached receipt completed this occurrence."""
     tc, fn_name, tc_id, fn_args, rn, round_entry, parse_error = item
-    if fn_name in idempotent_tools and not task.get('aborted') and not has_prefetch(
-            task, fn_name, tc_id, fn_args, round_entry, project_path):
+    if fn_name in idempotent_tools and not task.get('aborted'):
+        prefetched = consume_prefetched_cache_entry(
+            task, fn_name, tc_id, fn_args, round_entry, project_path)
+        if isinstance(prefetched, PrefetchedExecutionError):
+            raise prefetched.error
+        if prefetched is None and has_prefetch(
+                task, fn_name, tc_id, fn_args, round_entry, project_path):
+            # Source facts must pass through the admitted domain handler.
+            return False
         cache_key = _make_cache_key(fn_name, fn_args)
-        cached = cache.get(cache_key)
+        cached = prefetched.entry if prefetched is not None else cache.get(cache_key)
+        if prefetched is not None and isinstance(round_entry, dict):
+            # This handoff is a physical occurrence, not a reusable query
+            # observation. A later search must be able to observe recovery.
+            round_entry['_cacheableResult'] = False
 
         if (cached is not None
                 and not _project_cache_entry_is_current(fn_name, cached)):

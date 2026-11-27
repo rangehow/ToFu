@@ -510,11 +510,17 @@ cleaned content as evidence; consumers must project the kind and status rather
 than treating nonempty content as successful HTTP. Status is null for an old
 extension or an unproven response, not 200. Initial/final browser read policy,
 file handoff ownership, and the caller's network/skip-domain admission remain
-independent. **Known enforcement gap:** the browser command does not receive
-`skip_domains`; its file probe and navigation can follow a redirect to a banned
-host, and the page can request subresources, before a server-side final-URL
-check. Status receipts do not close this gap; pre-request browser enforcement
-is required before claiming that the operator ban covers those requests.
+independent. The browser queue owner refuses network-capable commands when
+`skip_domains` is nonempty or unreadable, before dispatch and again before
+claim; current extensions cannot enforce these bans at each redirect or page
+service-worker request. The structured outcome then has kind `unavailable`,
+reason `browser_policy_unenforceable`, and null HTTP status/content. This is
+coarse: allowed browser URLs also become unavailable until the policy is empty
+or a complete pre-request enforcement mechanism exists. Read-only and cleanup
+commands remain available, direct HTTP keeps its existing per-hop checks, and
+no extension permission or request route changes. A command already delivered
+when settings change cannot be retroactively revoked by this containment; see
+the [operator-ban policy](../contracts/TOOL_EXECUTION_POLICY.md).
 The legacy `fetch_url_via_browser` text-only API returns text only
 for proven 2xx and returns `None` for non-2xx or unknown: this temporarily makes
 older extensions unable to supply that legacy text-only fallback. A consumer

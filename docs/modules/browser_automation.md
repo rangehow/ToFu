@@ -649,8 +649,10 @@ opaque path, provider-specific signature, or unknown value in an ordinary field.
 `content.observed_url` independently decides whether observed links are admitted
 as navigable; this display policy does not expand that authority. Verify the
 synthetic registered-handler, canonical and network-evidence cases in
-`tests/browser/test_browser_url_display_security.py` and
-`tests/browser/test_browser_url_rework_security.py`.
+`tests/browser/test_browser_url_display_security.py`,
+`tests/browser/test_browser_url_rework_security.py`,
+`tests/browser/test_browser_js_display_metadata.py` and the display-label
+compatibility cases in `tests/tools/test_tool_display_readability.py`.
 
 ## Adapter contract
 

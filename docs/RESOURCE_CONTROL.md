@@ -328,10 +328,9 @@ and runs at full parallelism and uses every CPU the servers leave idle.
 its quota is spent, regardless of nice: while total runnable demand exceeds
 the quota, the servers still lose the rest of each 100 ms period. Priority
 decides who spends the quota first. Bounding work by CPU count, affinity or
-quota is excluded by "Hardware never limits work"; the remaining lever is
-placement of burst-heavy batch work outside the production pod. Rust builds
-and tests take that path through `scripts/remote_cargo.py`
-([RUST_BUILDS.md](RUST_BUILDS.md)).
+quota is excluded by "Hardware never limits work". The owner decided on
+2026-11-27 that Rust builds and tests run locally, superseding the earlier
+remote placement policy ([RUST_BUILDS.md](RUST_BUILDS.md)).
 
 Measured on 2026-11-18 (2 s `/api/ready` probe beside the manager's, pod
 `cpu.stat`, `/proc/<pid>/task/*/schedstat`). Renicing every running work tree

@@ -19,8 +19,8 @@ routing or runtime qualification. The tracked Python handler remains
 - Standalone manifest and lock (own `[workspace]`). If a host adds an enclosing
   workspace, that workspace must `exclude = ["push"]`.
 
-Rust build/check/test/clippy follow the off-pod workflow in `docs/RUST_BUILDS.md`,
-subject to the current task's authorization; never run them locally. For runtime
+Rust build/check/test/clippy run locally in this crate, following
+`docs/RUST_BUILDS.md` and the current task's authorization. For runtime
 qualification, an integrating host needs an approved executable path, SHA-256,
 exact source identity and applicable paired execution receipt. URL comparisons
 alone do not establish binary provenance; the Python bridge fixture does not

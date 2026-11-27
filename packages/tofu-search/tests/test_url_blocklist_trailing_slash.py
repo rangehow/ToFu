@@ -40,6 +40,11 @@ pytestmark = pytest.mark.unit
     ('audit.example.test/restricted//', 'https://audit.example.test/restricted//data', True),
     ('audit.example.test/restricted//', 'https://audit.example.test/restricted/data', True),
     ('audit.example.test/restricted//', 'https://audit.example.test/restrictedness/data', False),
+    # Dot normalization can produce a root-only wildcard prefix even when no
+    # terminal slash was configured. Do not widen that legacy wildcard rule.
+    ('audit.example.test/*/..', 'https://audit.example.test/', True),
+    ('audit.example.test/*/..', 'https://audit.example.test/else', False),
+    ('audit.example.test//*/..', 'https://audit.example.test//else', False),
     # A wildcard's terminal slash also requires a delimiter, not an empty
     # segment after it: children still match, but the slashless path does not.
     ('audit.example.test/**/restricted/', 'https://audit.example.test/restricted/data', True),

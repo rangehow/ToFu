@@ -224,6 +224,11 @@ def _segments_match(pattern: list[str], segments: list[str], *, require_separato
 def _path_matches(path: str, prefix: str, wildcard: bool) -> bool:
     if not wildcard:
         return path.startswith(prefix.replace(_LITERAL_STAR, '*'))
+    if not prefix.strip('/'):
+        # Dot normalization can turn a wildcard pattern with no configured
+        # trailing slash into '/' or '//'. Those root-only variants are not
+        # evidence that the operator wrote a terminal segment boundary.
+        return _segments_match(prefix.split('/')[1:], path.split('/')[1:])
     # A terminal slash requires a separator after the matched segment. It is
     # not an empty final segment: both /name/ and /name/child must match.
     require_separator = prefix.endswith('/')

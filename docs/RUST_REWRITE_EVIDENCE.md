@@ -2133,8 +2133,13 @@ Tool Search (`scripts/gen_tool_search_golden.py`, `tool_wire.rs`): the
 built by the real `attach_tool_request_metadata` over an assembled 54-tool
 catalog, and cover local/full/off, fail-open, pins, direct and background
 tools, MCP withholding, local programmatic and multi-agent projections, and
-the tool-name budget floor. That is 31 byte-identical cases plus 3 refusal
-cases, on the Anthropic, OpenAI and Kunlun faces.
+the tool-name budget floor. Local discovery projects `search_tools` and the
+unified `execute` action: its batch and program tiers preserve the first
+execution-gateway position, while reserving legacy `execute_tools` and
+`execute_program` identities for replay. Only the live `search_tools` /
+`execute` pair permits the name budget to hide optional tools. The corpus
+checks byte identity and explicit refusal cases on the Anthropic, OpenAI and
+Kunlun faces.
 
 Remaining `Unsupported` paths and separately owned cutover gaps. These ARE
 reachable features of registered models; their absence from the synthetic

@@ -34,7 +34,7 @@ from lib.log import get_logger
 from lib.tasks_pkg.tool_dispatch._flags import (
     ORDERED_STATE_TOOLS, _execute_gateway_delegation_scope,
 )
-from lib.tools.gateway import EXECUTE_PROGRAM_NAME, EXECUTE_TOOLS_NAME
+from lib.tools.gateway import EXECUTION_GATEWAY_NAMES
 
 logger = get_logger(__name__)
 
@@ -133,7 +133,7 @@ def call_predecessors(task: dict, project_path: str | None, items: list[tuple],
     return predecessors
 
 
-_GATEWAY_EXECUTE_NAMES = frozenset({EXECUTE_TOOLS_NAME, EXECUTE_PROGRAM_NAME})
+_GATEWAY_EXECUTE_NAMES = EXECUTION_GATEWAY_NAMES
 _SIBLING_ORDER_KEY = '_execute_gateway_sibling_order'
 
 

@@ -6417,6 +6417,7 @@
   "toolsInv.tool.desktop_write_file": "연결된 장치에 파일을 씁니다.",
   "toolsInv.tool.dispatch_project_assignment": "기존 승인에 따라 할당된 작업을 시작합니다.",
   "toolsInv.tool.edit_file": "기존 파일에 구조화된 편집을 적용합니다.",
+  "toolsInv.tool.execute": "도구 호출을 일괄 실행하거나 JavaScript 프로그램을 실행합니다.",
   "toolsInv.tool.execute_program": "사용 가능한 도구를 조율하는 JavaScript를 실행합니다.",
   "toolsInv.tool.execute_tools": "공유 실행 파이프라인을 통해 도구 호출을 실행합니다.",
   "toolsInv.tool.fetch_url": "원격 웹 페이지, PDF 또는 텍스트 리소스를 읽습니다.",

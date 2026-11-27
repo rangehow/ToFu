@@ -6417,6 +6417,7 @@
   "toolsInv.tool.desktop_write_file": "接続中のデバイスにファイルを書き込みます。",
   "toolsInv.tool.dispatch_project_assignment": "既存の承認に基づいて作業の割り当てを開始します。",
   "toolsInv.tool.edit_file": "既存のファイルに構造化された編集を適用します。",
+  "toolsInv.tool.execute": "ツールを一括実行するか、JavaScriptプログラムを実行します。",
   "toolsInv.tool.execute_program": "利用可能なツールを連携させるJavaScriptを実行します。",
   "toolsInv.tool.execute_tools": "共通の実行パイプラインを通じてツール呼び出しを実行します。",
   "toolsInv.tool.fetch_url": "リモートのWebページ、PDF、またはテキストリソースを読み取ります。",

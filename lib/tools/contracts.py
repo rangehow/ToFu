@@ -598,6 +598,9 @@ class ArgumentAlternatives:
 
 
 ARGUMENT_ALTERNATIVES: dict[str, ArgumentAlternatives] = {
+    "execute": ArgumentAlternatives(
+        ("input", "calls"), exactly_one=True,
+        next_action="Provide either raw input or a JSON calls batch, never both."),
     "update_task_progress": ArgumentAlternatives(
         ("changes", "tasks", "read"), exactly_one=True,
         next_action=("Pass changes for a patch, tasks with summary for replacement, "

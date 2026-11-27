@@ -1,0 +1,31 @@
+ISOLATION_PREFLIGHT={"features_config": "/tmp/tofu-1000-tmp/426dce45b812/owner-eval-QgrhgAoa/root/xdg/Tofu/data/config/features.json", "lib_file": "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/lib/__init__.py", "network": "Python audit: owned IPv4 loopback bind/connect only; native code not confined", "outside_open_stat_and_network_canaries_denied": true, "preimport_guard": true, "pytest_temp_pin_override": true, "repo": "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d", "root": "/tmp/tofu-1000-tmp/426dce45b812/owner-eval-QgrhgAoa/root", "seccomp": "AF_UNIX plus IPv4 stream only; destination separately guarded", "server_config": "/tmp/tofu-1000-tmp/426dce45b812/owner-eval-QgrhgAoa/root/xdg/Tofu/data/config/server_config.json", "synthetic_config_canaries": true, "sys_path": ["/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/perf_project_owner/isolation", "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/perf_project_owner/isolation", "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d", "/mnt/rangehow/miniconda3/lib/python312.zip", "/mnt/rangehow/miniconda3/lib/python3.12", "/mnt/rangehow/miniconda3/lib/python3.12/lib-dynload", "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/.venv/lib/python3.12/site-packages", "/mnt/rangehow/github-recovery-2026-11/ToFu/.venv/lib/python3.12/site-packages"]}
+20:21:38 INFO    [tofu_search.native_kernels] [NativeKernels] backend=python reason=unsupported-interpreter interpreter=3.12.2 extension=None
+20:21:38 INFO    [tofu_search.fetch.readers] [Reader] registered twitter
+ImportError while loading conftest '/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/conftest.py'.
+tests/conftest.py:584: in <module>
+    _ensure_quart_default_config()
+tests/conftest.py:575: in _ensure_quart_default_config
+    from quart import Quart
+../../../../../../.venv/lib/python3.12/site-packages/quart/__init__.py:6: in <module>
+    from .app import Quart as Quart
+../../../../../../.venv/lib/python3.12/site-packages/quart/app.py:31: in <module>
+    from hypercorn.asyncio import serve
+../../../../../../.venv/lib/python3.12/site-packages/hypercorn/asyncio/__init__.py:7: in <module>
+    from .run import worker_serve
+../../../../../../.venv/lib/python3.12/site-packages/hypercorn/asyncio/run.py:10: in <module>
+    from multiprocessing.synchronize import Event as EventType
+/mnt/rangehow/miniconda3/lib/python3.12/multiprocessing/__init__.py:16: in <module>
+    from . import context
+/mnt/rangehow/miniconda3/lib/python3.12/multiprocessing/context.py:5: in <module>
+    from . import process
+/mnt/rangehow/miniconda3/lib/python3.12/multiprocessing/process.py:422: in <module>
+    _current_process = _MainProcess()
+                       ^^^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/multiprocessing/process.py:405: in __init__
+    self._config = {'authkey': AuthenticationString(os.urandom(32)),
+                                                    ^^^^^^^^^^^^^^
+tests/perf_project_owner/isolation/sitecustomize.py:131: in _audit
+    _check_path(args[0])
+tests/perf_project_owner/isolation/sitecustomize.py:103: in _check_path
+    raise PermissionError(errno.EACCES, 'assessment isolation forbids path outside synthetic roots')
+E   PermissionError: [Errno 13] assessment isolation forbids path outside synthetic roots

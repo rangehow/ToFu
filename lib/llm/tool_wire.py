@@ -11,7 +11,7 @@ from lib.provider.gateway_profiles import gateway_trait
 
 logger = get_logger(__name__)
 
-_DISCOVERY_PAIR = frozenset({'search_tools', 'execute_tools'})
+_DISCOVERY_PAIR = frozenset({'search_tools', 'execute'})
 
 
 def provider_tool_name(tool):
@@ -24,6 +24,36 @@ def provider_tool_name(tool):
 
 
 _provider_tool_name = provider_tool_name
+
+
+def mark_execute_freeform(tools, *, inference_profile, api_protocol, oauth=''):
+    """Mark only an already-visible execute on an explicitly supported route.
+
+    This is a provider presentation hint, never execution authority. Work on
+    copied declarations so the task catalog and other routes stay unchanged.
+    """
+    if not isinstance(tools, list):
+        return tools
+    from lib.llm.route_features import route_feature
+    enabled = route_feature(inference_profile, 'responses_custom_tool',
+                            protocol=api_protocol, oauth=oauth or '') is True
+    result = []
+    changed = False
+    for tool in tools:
+        function = tool.get('function') if isinstance(tool, dict) else None
+        if not isinstance(function, dict) or function.get('name') != 'execute':
+            result.append(tool)
+            continue
+        if enabled and function.get('x-tofu-freeform') is not True:
+            result.append({**tool, 'function': {**function, 'x-tofu-freeform': True}})
+            changed = True
+        elif not enabled and 'x-tofu-freeform' in function:
+            result.append({**tool, 'function': {k: v for k, v in function.items()
+                                                if k != 'x-tofu-freeform'}})
+            changed = True
+        else:
+            result.append(tool)
+    return result if changed else tools
 
 
 def provider_tool_name_budget_bytes(*, api_protocol, base_url, model):
@@ -292,7 +322,7 @@ def project_tool_wire(body, *, api_protocol, base_url='', oauth='', log_prefix='
                 and isinstance(tool.get('function'), dict)
             }
             _orchestration_sink['programmaticHiddenDirectToolCount'] = (
-                len(_visible_names - {'execute_tools'} - BACKGROUND_TOOL_NAMES)
+                len(_visible_names - {'execute', 'execute_tools'} - BACKGROUND_TOOL_NAMES)
                 if (_ptc_backend == 'local'
                     and _programmatic_exposure == 'gateway_only')
                 else 0)
@@ -321,7 +351,7 @@ def project_tool_wire(body, *, api_protocol, base_url='', oauth='', log_prefix='
             _after_names = {str((tool.get('function') or {}).get('name') or '')
                             for tool in body['tools'] if isinstance(tool, dict)}
             _orchestration_sink['programmaticHiddenDirectToolCount'] = len(
-                _visible_names - _after_names - BACKGROUND_TOOL_NAMES - {'execute_program', 'execute_tools', 'search_tools'})
+                _visible_names - _after_names - BACKGROUND_TOOL_NAMES - {'execute', 'execute_program', 'execute_tools', 'search_tools'})
 
     # Multi-agent is an independent control plane.  Resolve it after PTC so
     # both lanes may be active in one request: local models see execute_tools
@@ -473,6 +503,10 @@ def project_tool_wire(body, *, api_protocol, base_url='', oauth='', log_prefix='
     # their identity across rounds, so preflight verdicts, detachment and
     # per-round encodes, counts and digests memoize on the rows
     # (settled_rows.rows_memo). A preflight repair is settled afterwards.
+    if isinstance(body.get('tools'), list):
+        body['tools'] = mark_execute_freeform(
+            body['tools'], inference_profile=_route_inference_profile,
+            api_protocol=api_protocol, oauth=oauth)
     _wire_rows = body.get('_wire_tool_rows')
     if not isinstance(_wire_rows, dict):
         _wire_rows = None

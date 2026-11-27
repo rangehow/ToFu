@@ -275,3 +275,16 @@ def test_continue_retains_child_audit_but_sends_only_the_provider_container():
     assert len(prepared.checkpoint_messages) == 2
     calls = prepared.checkpoint_messages[0]['tool_calls']
     assert len(calls) == 1 and calls[0]['function']['name'] == 'execute_tools'
+
+
+def test_unified_gateway_parent_preserves_occurrence_bound_replay_coverage():
+    rounds = _rounds()
+    rounds[0]['toolName'] = 'execute'
+    rounds[0]['toolArgs'] = json.dumps({'input': json.dumps({'calls': [{
+        'name':'run_command', 'call_id':'1', 'arguments':{'command':'synthetic'}}]})})
+    prefix = scan_replayable_tool_round_prefix(rounds)
+    assert prefix.positions == (0,) and prefix.delegated_receipt_count == 1
+    wire = _reconstruct_tool_call_messages(rounds)
+    assert [call['function']['name'] for message in wire
+            for call in message.get('tool_calls', [])] == ['execute']
+    assert reconstruct_tool_messages_from_segments(_replayed_segments(rounds)) == wire

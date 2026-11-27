@@ -5121,6 +5121,7 @@
   "toolsInv.tool.desktop_write_file": "写入已连接设备上的文件。",
   "toolsInv.tool.dispatch_project_assignment": "依据已有授权启动工作分配。",
   "toolsInv.tool.edit_file": "对已有文件应用结构化编辑。",
+  "toolsInv.tool.execute": "执行工具批次或 JavaScript 程序。",
   "toolsInv.tool.execute_program": "运行协调可用工具的 JavaScript 程序。",
   "toolsInv.tool.execute_tools": "通过统一执行流程调用工具。",
   "toolsInv.tool.fetch_url": "读取远程网页、PDF 或文本资源。",

@@ -129,7 +129,7 @@ def local_programmatic_tool_names(tools: Any) -> set[str]:
             continue
         name = function.get('name')
         if isinstance(name, str) and name.strip() and name not in {
-                'execute_tools', 'execute_program', 'search_tools'}:
+                'execute', 'execute_tools', 'execute_program', 'search_tools'}:
             names.add(name)
     return names
 

@@ -35,7 +35,7 @@ COORDINATOR_TOOLS = frozenset({
     # An oversized result arrives as a partial envelope whose only recovery is
     # these readers; without them the role receives an unreadable pointer.
     'read_tool_artifact', 'search_tool_artifact',
-    'search_tools', 'execute_tools',
+    'search_tools', 'execute', 'execute_tools',
     # Read-only owner-memory lookup (mode=owner, memory_id).
     'search_memories',
     # A lead's one memory write: record a lesson (new or a repeat) as an agent
@@ -280,15 +280,22 @@ def coordinator_call_rejection(task: dict, name: str, arguments: dict,
         logger.warning('[Coordinator] tool ceiling lookup failed; refusing tool %s', name,
                        exc_info=True)
         return 'Coordinator policy unavailable; tool execution refused (fail closed).'
-    if name in ceiling:
+    if name in ceiling or (name == 'execute' and 'execute_tools' in ceiling):
         # Batch transport is allowed, arbitrary program execution is not. Every
         # child still crosses the same pipeline/executor admission boundary.
-        if name != 'execute_tools':
+        if name not in {'execute', 'execute_tools'}:
             return None
-        calls = arguments.get('calls')
-        if (isinstance(calls, list) and calls and not arguments.get('program')
+        args = arguments if isinstance(arguments, dict) else {}
+        if name == 'execute':
+            from lib.tools.gateway import normalize_unified_execute_payload
+            try:
+                args = normalize_unified_execute_payload(args)
+            except ValueError:
+                args = {}
+        calls = args.get('calls')
+        if (isinstance(calls, list) and calls and not args.get('program')
                 and all(isinstance(call, dict)
-                        and call.get('name') not in {'execute_tools', 'search_tools'}
+                        and call.get('name') not in {'execute', 'execute_tools', 'execute_program', 'search_tools'}
                         and call.get('name') in ceiling
                         for call in calls)):
             return None

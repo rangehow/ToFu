@@ -259,9 +259,9 @@ def _build_paper_full_tool_epoch(*, owner_user_id=None, model='', cfg=None,
     drift degrades schema detail but never makes a report request unavailable.
     """
     from lib.tools.gateway import (
-        EXECUTE_TOOLS_NAME,
+        EXECUTE_NAME,
         SEARCH_TOOLS_NAME,
-        local_wire_tools,
+        execute_program_schema, execute_tools_schema, local_wire_tools,
         tool_schema_tokens,
     )
 
@@ -334,7 +334,7 @@ def _build_paper_full_tool_epoch(*, owner_user_id=None, model='', cfg=None,
     ) if budget else copy.deepcopy(executable))
     wire_names = {tool_schema_name(schema) for schema in wire}
     hidden_names = executable_name_set - wire_names
-    gateway_names = {SEARCH_TOOLS_NAME, EXECUTE_TOOLS_NAME}
+    gateway_names = {SEARCH_TOOLS_NAME, EXECUTE_NAME}
     if hidden_names and not gateway_names.issubset(wire_names):
         raise ValueError(
             'paper schema budget hid executable tools without Tool Search')
@@ -352,7 +352,9 @@ def _build_paper_full_tool_epoch(*, owner_user_id=None, model='', cfg=None,
         schema for schema in wire
         if tool_schema_name(schema) in gateway_names
     ]
-    contract_schemas = [*executable, *gateway_schemas]
+    compatibility_schemas = ([execute_tools_schema(), execute_program_schema()]
+                             if gateway_schemas else [])
+    contract_schemas = [*executable, *gateway_schemas, *compatibility_schemas]
     documents = compile_execution_contract_documents(
         contract_schemas,
         authoritative_documents_by_name=ctx.tool_contract_documents_by_name,
@@ -483,17 +485,18 @@ def build_paper_full_tool_epoch(*, owner_user_id=None, model='', cfg=None,
 def apply_paper_tool_epoch_guidance(messages, epoch, *, lang='en', task=None):
     """Append gateway guidance when this arm exposes the gateway."""
     wire_names = {tool_schema_name(schema) for schema in epoch.wire_schemas}
-    if 'search_tools' not in wire_names or 'execute_tools' not in wire_names:
+    gateway = 'execute' if 'execute' in wire_names else 'execute_tools'
+    if 'search_tools' not in wire_names or gateway not in wire_names:
         return False
     if str(lang or '').lower().startswith('zh'):
         guidance = (
             '为控制上下文，部分已授权工具未直接显示。需要这些能力时先调用 '
             'search_tools，再严格使用返回的精确工具名和 arguments_schema 调用 '
-            'execute_tools；不要猜隐藏工具名。')
+            f'{gateway}；不要猜隐藏工具名。')
     else:
         guidance = (
             'To bound context, some authorized tools are not shown directly. '
-            'For such a capability, call search_tools first, then execute_tools '
+            f'For such a capability, call search_tools first, then {gateway} '
             'with the exact returned name and arguments_schema; never guess a '
             'hidden tool name.')
     if any(guidance in str(message.get('content', ''))
@@ -633,15 +636,15 @@ def make_paper_exec_shim(*, task_id, conv_id='', abort=None, cfg=None,
             for value in tool_epoch.discovery_policy_by_name.values())
         shim['_toolExecutionScope'] = 'available'
         shim['_toolEpochHash'] = tool_epoch.epoch_hash
-        from lib.tools.gateway import EXECUTE_TOOLS_NAME, SEARCH_TOOLS_NAME
+        from lib.tools.gateway import EXECUTE_NAME, EXECUTE_TOOLS_NAME, SEARCH_TOOLS_NAME
         wire_names = {
             tool_schema_name(schema) for schema in tool_epoch.wire_schemas}
         shim['_tool_gateway_names'] = [
-            name for name in (EXECUTE_TOOLS_NAME, SEARCH_TOOLS_NAME)
+            name for name in (EXECUTE_NAME, EXECUTE_TOOLS_NAME, SEARCH_TOOLS_NAME)
             if name in wire_names]
         shim['_toolSearchMode'] = (
             'local' if SEARCH_TOOLS_NAME in wire_names else 'off')
-        if EXECUTE_TOOLS_NAME in wire_names:
+        if {EXECUTE_NAME, EXECUTE_TOOLS_NAME} & wire_names:
             # The eligible set shapes hosted-PTC activation/guidance only.
             # Local JavaScript authority is the task catalog plus the ordinary
             # contract, permission, and approval pipeline.
@@ -900,7 +903,7 @@ def _execute_shared_tool(name, args, shim, round_entry, abort):
     from lib.log import audit_log
     from lib.tasks_pkg.executor import _execute_tool_one
     from lib.tasks_pkg.tool_dispatch._flags import _WRITE_TOOLS
-    from lib.tools.gateway import EXECUTE_TOOLS_NAME, normalize_execute_request
+    from lib.tools.gateway import EXECUTE_NAME, EXECUTE_TOOLS_NAME, normalize_execute_request
 
     # Refresh the abort mirror — the shared dispatch reads task['aborted'].
     shim['aborted'] = bool(abort and abort())
@@ -911,14 +914,14 @@ def _execute_shared_tool(name, args, shim, round_entry, abort):
     # against the exact epoch before auditing; checking only the outer gateway
     # would silently erase the paper-specific approval trail.
     approval_names = [name]
-    if name == EXECUTE_TOOLS_NAME:
+    if name in {EXECUTE_NAME, EXECUTE_TOOLS_NAME}:
         normalized = normalize_execute_request(
             args,
             catalog=shim.get('_executable_tool_catalog') or [],
             namespace_by_name=(
                 shim.get('_executableToolNamespaceByName') or {}),
             gateway_call_id=str((round_entry or {}).get('toolCallId') or ''),
-            source='paper_execute_calls',
+            source='paper_execute_calls', unified_entry=(name == EXECUTE_NAME),
             contract_documents_by_name=(
                 shim.get('_toolContractDocumentsByName')
                 if '_toolContractDocumentsByName' in shim else None),

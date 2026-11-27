@@ -1219,6 +1219,49 @@ def _tool_occurrence_span(
     )
 
 
+def _is_protocol_only_gateway(
+    tool_name: str, event: Mapping[str, Any], task: Mapping[str, Any],
+    identity: Mapping[str, Any],
+) -> bool:
+    if tool_name in _PROTOCOL_ONLY_TOOL_NAMES:
+        return True
+    if tool_name != 'execute':
+        return False
+    args = event.get('toolArgs')
+    if args is None:
+        call_id = event.get('toolCallId')
+        if not isinstance(call_id, str) or not call_id:
+            return False
+        round_num = _round_number(event)
+        rounds = task.get('toolRounds')
+        matches = [row for row in (rounds if isinstance(rounds, list) else [])
+                   if isinstance(row, Mapping) and row.get('toolCallId') == call_id
+                   and row.get('toolName') == 'execute'
+                   and (round_num is None or _round_number(row) is None
+                        or _round_number(row) == round_num)
+                   and all(not row.get(key) or row.get(key) == identity.get(key)
+                           for key in ('taskId', 'attemptId'))]
+        if len(matches) != 1:
+            return False
+        args = matches[0].get('toolArgs')
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except (ValueError, TypeError, RecursionError):
+            return False
+    if not isinstance(args, Mapping):
+        return False
+    from lib.tools.gateway import normalize_unified_execute_payload
+    try:
+        return 'calls' in normalize_unified_execute_payload(dict(args))
+    except ValueError:
+        # Invalid JSON-like carriers fail before program entry and therefore
+        # have the same protocol-only presentation as batch errors.
+        text = args.get('input')
+        return 'calls' in args or (isinstance(text, str)
+                                   and bool(re.match(r'^\{\s*"', text.lstrip())))
+
+
 def _gateway_parent_span(
     raw_event: Mapping[str, Any], task: Mapping[str, Any],
     identity: Mapping[str, Any], occurrence: int | None,
@@ -1244,7 +1287,7 @@ def _gateway_parent_span(
         return ''
     parent = matches[0]
     parent_ordinal = _round_number(parent)
-    if (parent.get('toolName') not in _PROTOCOL_ONLY_TOOL_NAMES
+    if (not _is_protocol_only_gateway(parent.get('toolName'), parent, task, identity)
             or any(parent.get(key) != identity[key]
                    for key in ('taskId', 'attemptId'))
             or parent_ordinal is None or parent_ordinal >= occurrence):
@@ -1263,6 +1306,7 @@ def _fold_tool_event(
     if round_num is None:
         round_num = _round_number(raw_event)
     identity = _producer_identity(raw_event, task)
+    protocol_only = _is_protocol_only_gateway(tool_name, raw_event, task, identity)
     if (_text(raw_event.get('spanId'), 160) or raw_event.get('anchorBlockId')
             or round_num is not None):
         # ``roundNum`` is the backend-owned occurrence identity for a tool
@@ -1283,7 +1327,7 @@ def _fold_tool_event(
         open_matches = [
             entry for entry in entries
             if event_type != EventType.TOOL_START
-            and tool_name not in _PROTOCOL_ONLY_TOOL_NAMES
+            and not protocol_only
             and entry.get('kind') == 'tool'
             and tool_call_id
             and _text(entry.get('toolCallId'), 160) == tool_call_id
@@ -1317,14 +1361,14 @@ def _fold_tool_event(
                          and _same_producer(entry, identity)]
         if len(model_matches) == 1:
             parent_span = _text(model_matches[0].get('spanId'), 160)
-    if tool_name in _PROTOCOL_ONLY_TOOL_NAMES:
+    if protocol_only:
         if event_type != EventType.TOOL_COMPLETE:
             return
         # Older tool_result frames omitted toolName and may already have
         # opened a generic row for this exact span. Only a generic/protocol
         # shell can be removed; never consume a named child occurrence.
         if (index is not None and entries[index].get('toolName')
-                in _PROTOCOL_ONLY_TOOL_NAMES | {'tool'}):
+                in _PROTOCOL_ONLY_TOOL_NAMES | {'execute', 'tool'}):
             entries.pop(index)
         diagnostics = _gateway_failure_diagnostics(
             raw_event.get('toolContent') or raw_event.get('content'))

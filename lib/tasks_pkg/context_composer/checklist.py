@@ -19,7 +19,7 @@ logger = get_logger(__name__)
 CHECKLIST_HEADING = '## Active Task Checklist'
 _TODO_TOOL_NAMES = frozenset(('todo_write', 'todo_list'))
 _BOARD_TOOL_NAME = 'update_task_progress'
-_GATEWAY_TOOL_NAMES = frozenset(('execute_tools', 'multi_tool_use.parallel'))
+_GATEWAY_TOOL_NAMES = frozenset(('execute', 'execute_tools', 'multi_tool_use.parallel'))
 
 
 def checklist_context_block(content: str) -> ContextBlock:

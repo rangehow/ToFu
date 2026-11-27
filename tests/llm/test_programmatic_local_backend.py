@@ -1,7 +1,7 @@
 """Local-backend (all-models) Programmatic Tool Calling contract tests.
 
 Pins the dual-backend resolution (native_openai vs local), the model tiering
-(program vs batch), the tier-shaped execute_tools wire projection, the
+(program vs batch), the tier-shaped execute wire projection, the
 Responses converter's respect for the resolved backend, and the gateway
 handler's task-catalog authority for local async JavaScript children.
 """
@@ -9,6 +9,7 @@ handler's task-catalog authority for local async JavaScript children.
 import json
 import logging
 import os
+import re
 import sys
 import threading
 
@@ -229,10 +230,12 @@ def test_ptc_projection_appends_program_tier():
     out = gw.ptc_local_wire_tools(tools, tier='program',
                                   eligible=['read_files'])
     assert _wire_names(out)[:2] == ['read_files', 'search_files']
-    assert _wire_names(out).count('execute_program') == 1
+    assert _wire_names(out).count('execute') == 1
+    assert not {'execute_tools', 'execute_program'} & set(_wire_names(out))
     execute = out[-1]
     props = execute['function']['parameters']['properties']
-    assert set(props) == {'code'}
+    assert set(props) == {'calls', 'execution', 'input'}
+    assert re.search(r'\b(?:JS|JavaScript)\b', execute['function']['description'])
     assert 'task-executable tool' not in execute['function']['description']
     assert 'read_files' not in execute['function']['description']
 
@@ -242,8 +245,11 @@ def test_ptc_projection_batch_tier_strips_program():
                                   eligible=['read_files'])
     execute = out[-1]
     props = execute['function']['parameters']['properties']
-    assert 'program' not in props
+    assert set(props) == {'calls', 'execution', 'input'}
+    assert 'parallel' in props['execution']['enum']
     assert 'execution=parallel' in execute['function']['description']
+    assert not re.search(r'\b(?:JS|JavaScript)\b', execute['function']['description'])
+    assert 'JavaScript' not in execute['function']['description']
     assert 'read_files' not in execute['function']['description']
 
 
@@ -252,11 +258,14 @@ def test_ptc_projection_replaces_existing_gateway_schema():
              _fn('search_files')]
     out = gw.ptc_local_wire_tools(tools, tier='batch',
                                   eligible=['read_files'])
-    assert _wire_names(out).count('execute_tools') == 1
+    assert _wire_names(out).count('execute') == 1
+    assert not {'execute_tools', 'execute_program'} & set(_wire_names(out))
     execute = [t for t in out
                if (t.get('function') or {}).get('name')
-               == 'execute_tools'][0]
-    assert 'program' not in execute['function']['parameters']['properties']
+               == 'execute'][0]
+    assert set(execute['function']['parameters']['properties']) == {
+        'calls', 'execution', 'input'}
+    assert not re.search(r'\b(?:JS|JavaScript)\b', execute['function']['description'])
 
 
 # ── Responses converter respects the resolved backend ───────────────
@@ -413,6 +422,31 @@ def test_program_still_rejects_arguments_outside_catalog_schema(monkeypatch):
     assert 'missing_required_arguments' in json.dumps(payload)
 
 
+@pytest.mark.parametrize('gateway', ['execute', 'execute_program', 'execute_tools'])
+def test_unified_and_legacy_programs_preserve_child_schema_authority(monkeypatch, gateway):
+    def must_not_execute(*_args, **_kwargs):
+        raise AssertionError('schema-invalid JavaScript child reached executor')
+
+    monkeypatch.setattr(gw_handler, '_execute_normalized', must_not_execute)
+    task = _mk_task({'tier': 'program', 'eligible': ['read_files']})
+    source = "return tools.call('project_board_post', {'wrong': []});"
+    if gateway == 'execute':
+        dispatch, args = gw_handler.handle_execute, {'input': source}
+    elif gateway == 'execute_program':
+        dispatch, args = gw_handler.handle_execute_program, {'code': source}
+    else:
+        dispatch, args = gw_handler.handle_execute_tools, {'program': source}
+    _, content, aborted = dispatch(
+        task, {}, gateway, 'program-authority', args, 11, {'llmRound': 11},
+        {'tools': {'programmaticCalling': 'on'}}, None, True)
+    result = json.loads(content)
+    if gateway == 'execute_tools':
+        result = result['program']['result']
+    assert not aborted
+    assert result['status'] == 'error'
+    assert 'missing_required_arguments' in json.dumps(result)
+
+
 def test_program_accepts_hosted_ptc_eligible_tool():
     task = _mk_task({'tier': 'program', 'eligible': ['read_files']})
     payload = _run_program(
@@ -550,11 +584,14 @@ def test_wire_boundary_local_backend_chat_completions():
         _ptc_body('deepseek-v4-pro'), api_key='secret',
         base_url='https://api.deepseek.com/v1', api_protocol='openai')
     names = _wire_names(plan.body.get('tools'))
-    assert names.count('execute_tools') == 1
+    assert names.count('execute') == 1
+    assert not {'execute_tools', 'execute_program'} & set(names)
     execute = [t for t in plan.body['tools']
                if (t.get('function') or {}).get('name')
-               == 'execute_tools'][0]
-    assert 'program' not in execute['function']['parameters']['properties']
+               == 'execute'][0]
+    assert set(execute['function']['parameters']['properties']) == {
+        'calls', 'execution', 'input'}
+    assert not re.search(r'\b(?:JS|JavaScript)\b', execute['function']['description'])
     # Provider projection must not append body-only guidance: it would vanish
     # from task history and break the next request's cache prefix.
     assert plan.body['messages'] == [
@@ -573,11 +610,13 @@ def test_wire_boundary_local_backend_anthropic():
         _ptc_body('claude-opus-4-6'), api_key='secret',
         base_url='https://api.anthropic.com', api_protocol='anthropic')
     names = [str(t.get('name') or '') for t in plan.body.get('tools') or []]
-    assert names.count('execute_tools') == 1
+    assert names.count('execute') == 1
+    assert not {'execute_tools', 'execute_program'} & set(names)
     execute = [t for t in plan.body['tools']
-               if t.get('name') == 'execute_tools'][0]
-    assert 'program' not in (
-        execute.get('input_schema') or {}).get('properties', {})
+               if t.get('name') == 'execute'][0]
+    assert set((execute.get('input_schema') or {}).get('properties', {})) == {
+        'calls', 'execution', 'input'}
+    assert not re.search(r'\b(?:JS|JavaScript)\b', execute['description'])
 
 
 def test_wire_boundary_native_backend_keeps_hosted_ptc():
@@ -591,9 +630,9 @@ def test_wire_boundary_native_backend_keeps_hosted_ptc():
     kinds = [str(t.get('type') or '') for t in plan.body.get('tools') or []]
     names = [str(t.get('name') or '') for t in plan.body.get('tools') or []]
     # Hosted PTC stays with the Responses converter; the local projection
-    # must NOT add a client-side execute_tools surface on this route.
+    # must NOT add a client-side execution surface on this route.
     assert 'programmatic_tool_calling' in kinds
-    assert 'execute_tools' not in names
+    assert not {'execute', 'execute_tools', 'execute_program'} & set(names)
 
 
 def test_wire_boundary_off_mode_leaves_wire_untouched():
@@ -614,14 +653,21 @@ def test_wire_boundary_absent_tier_follows_the_requested_mode():
         body, api_key='secret',
         base_url='https://api.deepseek.com/v1', api_protocol='openai')
     names = _wire_names(plan.body['tools'])
-    assert names.count('execute_program') == 1
+    assert names.count('execute') == 1
     assert names[0] == 'read_files'
-    assert 'execute_tools' not in names
-    # An explicit per-task batch latch still withholds the program action.
+    assert not {'execute_tools', 'execute_program'} & set(names)
+    program_fn = next(t['function'] for t in plan.body['tools']
+                      if t['function']['name'] == 'execute')
+    assert re.search(r'\b(?:JS|JavaScript)\b', program_fn['description'])
+    # An explicit per-task batch latch keeps the action but withholds JS.
     batch = prepare_request(
         _ptc_body('deepseek-v4-pro'), api_key='secret',
         base_url='https://api.deepseek.com/v1', api_protocol='openai')
-    assert 'execute_program' not in _wire_names(batch.body['tools'])
+    assert _wire_names(batch.body['tools']).count('execute') == 1
+    batch_fn = next(t['function'] for t in batch.body['tools']
+                    if t['function']['name'] == 'execute')
+    assert not re.search(r'\b(?:JS|JavaScript)\b', batch_fn['description'])
+    assert 'JavaScript' not in batch_fn['description']
 
 
 # ── resident (on) mode: universal programmatic exposure ─────────────
@@ -706,7 +752,7 @@ def test_backend_resolver_accepts_on():
         eligible_present=False) == 'off'
 
 
-def test_wire_boundary_on_mode_projects_execute_tools():
+def test_wire_boundary_on_mode_projects_execute():
     from lib.llm._sse_core import prepare_request
     body = _ptc_body('deepseek-v4-pro')
     body['_programmatic_tool_calling'] = 'on'
@@ -714,7 +760,8 @@ def test_wire_boundary_on_mode_projects_execute_tools():
         body, api_key='secret',
         base_url='https://api.deepseek.com/v1', api_protocol='openai')
     names = _wire_names(plan.body.get('tools'))
-    assert names.count('execute_tools') == 1
+    assert names.count('execute') == 1
+    assert not {'execute_tools', 'execute_program'} & set(names)
 
 
 def test_responses_on_mode_keeps_hosted_ptc():
@@ -731,7 +778,7 @@ def test_responses_on_mode_keeps_hosted_ptc():
 
 def test_local_guidance_dependent_chain_example():
     prog = local_ptc_guidance('program', ['read_files'])
-    # The execute_tools schema already carries the concrete JavaScript calls;
+    # The execute schema already carries the concrete JavaScript calls;
     # the stable note stays compact so the fixed gateway pair remains within
     # its independent 500-token wire contract.
     assert 'tools.observe returns uncertainty to the model' in prog
@@ -957,19 +1004,20 @@ def test_ptc_projection_eligible_names_cannot_change_gateway_schema():
     assert oversized_gateways == ordinary_gateways
     assert gateways(many_names) == ordinary_gateways
     execute = next(tool for tool in oversized_gateways
-                   if tool['function']['name'] == gw.EXECUTE_PROGRAM_NAME)
+                   if tool['function']['name'] == gw.EXECUTE_NAME)
     assert oversized_name not in execute['function']['description']
-    assert 'code' in execute['function']['parameters']['properties']
+    assert set(execute['function']['parameters']['properties']) == {
+        'calls', 'execution', 'input'}
 
 
 def test_oversized_gateway_stays_byte_stable_instead_of_compacting():
     search = gw.search_tools_schema()
-    execute = gw.execute_tools_schema()
+    execute = gw.execute_schema(include_program=False)
     search['function']['description'] = 'search detail ' * 150
     execute['function']['description'] = 'execute detail ' * 150
     oversized_pair = [search, execute]
     budget = gw.tool_schema_tokens(
-        [gw.search_tools_schema(), gw.execute_tools_schema()], model='kimi-k3')
+        [gw.search_tools_schema(), gw.execute_schema(include_program=False)], model='kimi-k3')
 
     assert gw.tool_schema_tokens(oversized_pair, model='kimi-k3') > budget
 
@@ -1128,7 +1176,8 @@ def test_explicit_budget_retains_code_floor_and_hidden_tool_discovery():
     wire_names = set(_wire_names(wire))
 
     assert required <= wire_names
-    assert {'search_tools', 'execute_tools'} <= wire_names
+    assert {'search_tools', 'execute'} <= wire_names
+    assert not {'execute_tools', 'execute_program'} & wire_names
     assert 'write_file' not in wire_names
     assert gw.tool_schema_tokens(wire, model='kimi-k3') > 100
 

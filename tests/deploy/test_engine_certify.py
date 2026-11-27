@@ -12,6 +12,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import time
 
 import pytest
@@ -98,13 +100,61 @@ def test_only_the_files_owning_failures_or_errors_are_rerun(tmp_path):
         (tmp_path / name).write_text('')
     junit = tmp_path / 'report.xml'
     junit.write_text(
-        '<testsuites><testsuite>'
+        '<testsuites><testsuite tests="3" failures="1" errors="1" skipped="0">'
         '<testcase classname="tests.server.test_a" name="test_ok"/>'
         '<testcase classname="tests.server.test_b.TestFlow" name="test_x"><failure message="x"/></testcase>'
         '<testcase classname="tests.storage.test_c" name="test_y"><error message="sidecar startup '
         'exceeded its hard timeout"/></testcase>'
         '</testsuite></testsuites>')
     assert gate.failed_test_files(junit, tmp_path) == ['tests/server/test_b.py', 'tests/storage/test_c.py']
+    with pytest.raises(ValueError, match='selected test file'):
+        gate.failed_test_files(junit, tmp_path, ['tests/server'])
+    assert gate.failed_test_files(junit, tmp_path, ['tests/server', 'tests/storage/test_c.py']) == [
+        'tests/server/test_b.py', 'tests/storage/test_c.py']
+
+
+@pytest.mark.parametrize('collection_file, mappable', [('test_b.py', True), ('test_b.broken.py', False)])
+def test_real_pytest_junit_maps_or_refuses_a_mixed_collection_error(tmp_path, collection_file, mappable):
+    tests = tmp_path / 'tests'
+    tests.mkdir()
+    (tmp_path / 'pytest.ini').write_text('[pytest]\n')
+    (tests / 'test_a.py').write_text('def test_native():\n    assert False\n')
+    (tests / collection_file).write_text('raise RuntimeError("synthetic collection error")\n')
+    report = tmp_path / 'real-pytest.xml'
+    command = [sys.executable, '-m', 'pytest', '-p', 'no:cacheprovider', '--continue-on-collection-errors',
+               f'--junitxml={report}', '-q', 'tests']
+    result = subprocess.run(command, cwd=tmp_path, env={**os.environ, 'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1'},
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 1, result.stdout + result.stderr
+    if mappable:
+        assert gate.failed_test_files(report, tmp_path, ['tests']) == ['tests/test_a.py', 'tests/test_b.py']
+    else:
+        # pytest represents this existing dotted filename as tests.test_b.broken,
+        # which the JUnit-to-file mapping cannot distinguish from directories.
+        with pytest.raises(ValueError, match='selected test file'):
+            gate.failed_test_files(report, tmp_path, ['tests'])
+
+
+@pytest.mark.parametrize('parallel', [False, True], ids=['serial', 'xdist'])
+def test_real_pytest_junit_counts_failed_teardown_skips_and_xfails(tmp_path, parallel):
+    tests = tmp_path / 'tests'
+    tests.mkdir()
+    (tmp_path / 'pytest.ini').write_text('[pytest]\n')
+    (tests / 'test_counts.py').write_text(
+        'import pytest\n'
+        '@pytest.fixture\ndef bad_teardown():\n    yield\n    raise RuntimeError("synthetic teardown")\n'
+        'def test_failure_and_error(bad_teardown):\n    assert False\n'
+        'def test_pass_and_error(bad_teardown):\n    pass\n'
+        '@pytest.mark.skip(reason="synthetic")\ndef test_skipped():\n    pass\n'
+        '@pytest.mark.xfail(reason="synthetic")\ndef test_xfail():\n    assert False\n')
+    report = tmp_path / 'real-pytest.xml'
+    workers = ['-p', 'xdist.plugin', '-n', '2'] if parallel else []
+    command = [sys.executable, '-m', 'pytest', '-p', 'no:cacheprovider', *workers,
+               '--continue-on-collection-errors', f'--junitxml={report}', '-q', 'tests']
+    result = subprocess.run(command, cwd=tmp_path, env={**os.environ, 'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1'},
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert gate.failed_test_files(report, tmp_path, ['tests']) == ['tests/test_counts.py']
 
 
 def test_snapshots_hard_link_immutable_files_and_never_touch_the_fixture(tmp_path):
@@ -407,3 +457,164 @@ def test_cargo_gate_keeps_original_failure_and_serial_evidence_before_passing(ru
     assert first.summary['serial_reruns'][0]['rc'] == 0
     assert first.log['sha256'] == certification.sha256_file(Path(first.log['path']))
     assert not (certification_run.work / 'tmp-cargo-lib').exists()
+
+
+_CASE_FAILURE = '<testcase classname="tests.server.test_a" name="test_native"><failure/></testcase>'
+_COLLECTION_ERROR = '<testcase classname="" name="collection"><error message="collection failure"/></testcase>'
+_COLLIDING_COLLECTION_ERROR = (
+    '<testcase classname="" name="tests.server.test_b.broken"><error message="collection failure"/></testcase>')
+_MAPPED_COLLECTION_ERROR = (
+    '<testcase classname="" name="tests.server.test_b"><error message="collection failure"/></testcase>')
+_OUTSIDE_FAILURE = '<testcase classname="tests.storage.test_c" name="test_other"><failure/></testcase>'
+_PASSING_CASE = '<testcase classname="tests.server.test_a" name="test_native"/>'
+_SKIPPED_CASES = ('<testcase classname="tests.server.test_b" name="test_skipped"><skipped/></testcase>'
+                  '<testcase classname="tests.server.test_b" name="test_xfail">'
+                  '<skipped type="pytest.xfail"/></testcase>')
+
+
+def _junit(body, *, failures, errors, tests=None, skipped=0):
+    count = failures + errors if tests is None else tests
+    return (f'<testsuites><testsuite tests="{count}" failures="{failures}" errors="{errors}" skipped="{skipped}">'
+            f'{body}</testsuite></testsuites>')
+
+
+def _fake_lane_checkout(certification_run, tmp_path, first_xml, rerun_xml, first_rc, rerun_rc):
+    """Run real gate/checkout_tasks subprocess plumbing, with only pytest faked in a synthetic checkout."""
+    checkout = certification_run.checkout
+    for name in ('tests/server/test_a.py', 'tests/server/test_b.py', 'tests/storage/test_c.py'):
+        path = checkout / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('')
+    package = checkout / 'lib/project_mod'
+    package.mkdir(parents=True)
+    (checkout / 'lib/__init__.py').write_text('')
+    (package / '__init__.py').write_text('')
+    # This temporary test environment preserves only the inputs for the fake
+    # runner. checkout_tasks.py and the gate themselves are not replaced.
+    (package / 'landing_verification.py').write_text(
+        'import os\n'
+        'def _test_environment():\n'
+        '    return {key: value for key, value in os.environ.items()\n'
+        '            if key.startswith("TOFU_TEST_SCENARIO_") or key in '
+        '("PATH", "TOFU_PERSONAL_STORAGE_BACKEND")}\n')
+    executable = checkout / '.venv/bin/python3'
+    executable.parent.mkdir(parents=True)
+    executable.write_text(
+        f'#!{sys.executable}\n'
+        'import json, os, pathlib, shutil, sys\n'
+        f'python = {sys.executable!r}\n'
+        'if sys.argv[1:3] != ["-m", "pytest"]:\n'
+        '    os.execv(python, [python, *sys.argv[1:]])\n'
+        'first = "-n" in sys.argv\n'
+        'prefix = "TOFU_TEST_SCENARIO_"\n'
+        'with open(os.environ[prefix + "TRACE"], "a") as trace:\n'
+        '    trace.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd()}) + "\\n")\n'
+        'report = pathlib.Path(os.environ[prefix + ("FIRST_XML" if first else "RERUN_XML")])\n'
+        'destination = next(arg.split("=", 1)[1] for arg in sys.argv if arg.startswith("--junitxml="))\n'
+        'if report.exists():\n'
+        '    shutil.copyfile(report, destination)\n'
+        'sys.exit(int(os.environ[prefix + ("FIRST_RC" if first else "RERUN_RC")]))\n')
+    executable.chmod(0o755)
+    first_report, rerun_report, trace = (tmp_path / name for name in ('first.xml', 'rerun.xml', 'trace.jsonl'))
+    if first_xml is not None:
+        first_report.write_text(first_xml)
+    if rerun_xml is not None:
+        rerun_report.write_text(rerun_xml)
+    certification_run.environment.update({
+        'TOFU_TEST_SCENARIO_FIRST_XML': str(first_report), 'TOFU_TEST_SCENARIO_RERUN_XML': str(rerun_report),
+        'TOFU_TEST_SCENARIO_TRACE': str(trace), 'TOFU_TEST_SCENARIO_FIRST_RC': str(first_rc),
+        'TOFU_TEST_SCENARIO_RERUN_RC': str(rerun_rc),
+    })
+    return trace
+
+
+@pytest.mark.parametrize('scenario, first_xml, first_rc, rerun_rc, expected_retry, expected_pass', [
+    ('ordinary-flake', _junit(_CASE_FAILURE, failures=1, errors=0), 1, 0, ['tests/server/test_a.py'], True),
+    ('two-failures-one-file', _junit(_CASE_FAILURE + _CASE_FAILURE, failures=2, errors=0),
+     1, 0, ['tests/server/test_a.py'], True),
+    ('flaky-with-skip-xfail', _junit(_CASE_FAILURE + _SKIPPED_CASES, failures=1, errors=0, tests=3, skipped=2),
+     1, 0, ['tests/server/test_a.py'], True),
+    ('persistent', _junit(_CASE_FAILURE, failures=1, errors=0), 1, 1, ['tests/server/test_a.py'], False),
+    ('collection-only', _junit(_COLLECTION_ERROR, failures=0, errors=1), 1, 0, [], False),
+    ('mixed-unmapped', _junit(_CASE_FAILURE + _COLLECTION_ERROR, failures=1, errors=1), 1, 0, [], False),
+    ('colliding-collection-name', _junit(_CASE_FAILURE + _COLLIDING_COLLECTION_ERROR, failures=1, errors=1),
+     1, 0, [], False),
+    ('ambiguous-test-class', _junit(_CASE_FAILURE, failures=1, errors=0), 1, 0, [], False),
+    ('symlink-selection', _junit(_CASE_FAILURE, failures=1, errors=0), 1, 0, [], False),
+    ('mapped-mixed-flake', _junit(_CASE_FAILURE + _MAPPED_COLLECTION_ERROR, failures=1, errors=1),
+     1, 0, ['tests/server/test_a.py', 'tests/server/test_b.py'], True),
+    ('suite-level-error', _junit(_CASE_FAILURE + '<error message="module failure"/>', failures=1, errors=1),
+     1, 0, [], False),
+    ('outside-selection', _junit(_CASE_FAILURE + _OUTSIDE_FAILURE, failures=2, errors=0), 1, 0, [], False),
+    ('unaccounted-count', _junit(_CASE_FAILURE, failures=1, errors=1), 1, 0, [], False),
+    ('missing-testcase', _junit(_CASE_FAILURE, failures=1, errors=0, tests=2), 1, 0, [], False),
+    ('missing-counters', '<testsuites><testsuite>' + _CASE_FAILURE + '</testsuite></testsuites>',
+     1, 0, [], False),
+    ('malformed', '<testsuites><testsuite>', 1, 0, [], False),
+    ('missing', None, 1, 0, [], False),
+    ('interrupted', _junit(_CASE_FAILURE, failures=1, errors=0), 2, 0, [], False),
+])
+def test_ff_native_rechecks_only_a_complete_in_scope_failure_report(
+        run, tmp_path, monkeypatch, scenario, first_xml, first_rc, rerun_rc, expected_retry, expected_pass):
+    certification_run, source = run
+    selected = ['tests/server/test_a.py', 'tests/server/test_b.py']
+    monkeypatch.setattr(gate, 'FF_NATIVE_TESTS', tuple(selected))
+    monkeypatch.setattr(certification_run, 'previous_engines', lambda _: {})
+    monkeypatch.setattr(certification_run, 'ff_native',
+                        lambda engine: gate.Certification.ff_native(certification_run, engine))
+    rerun_xml = _junit(_PASSING_CASE if rerun_rc == 0 else _CASE_FAILURE,
+                       failures=0 if rerun_rc == 0 else 1, errors=0)
+    trace = _fake_lane_checkout(certification_run, tmp_path, first_xml, rerun_xml, first_rc, rerun_rc)
+    if scenario == 'ambiguous-test-class':
+        # The same classname can identify either this file or the ordinary
+        # test_a.py with a class suffix, and the report cannot distinguish them.
+        (certification_run.checkout / 'tests/server/test_a.native.py').write_text('')
+        first_xml = _junit('<testcase classname="tests.server.test_a.native" name="test_x"><failure/>'
+                           '</testcase>', failures=1, errors=0)
+        (tmp_path / 'first.xml').write_text(first_xml)
+    elif scenario == 'symlink-selection':
+        selected_file = certification_run.checkout / 'tests/server/test_a.py'
+        selected_file.unlink()
+        selected_file.symlink_to(certification_run.checkout / 'tests/storage/test_c.py')
+
+    published = certification_run.run(source)
+    commands = [json.loads(line) for line in trace.read_text().splitlines()]
+    assert len(commands) == (2 if expected_retry else 1), scenario
+    assert all(command['cwd'] == str(certification_run.checkout) for command in commands)
+    assert [arg for arg in commands[0]['argv'] if arg in selected] == selected
+    if expected_retry:
+        assert [arg for arg in commands[1]['argv'] if arg.endswith('.py')] == expected_retry
+    check = next(item for item in certification_run.checks if item.id == 'ff-native')
+    assert check.rc == first_rc
+    assert check.verdict == ('pass' if expected_pass else 'fail')
+    assert (published is not None) is expected_pass
+    result = json.loads((certification_run.evidence / 'result.json').read_text())
+    assert result['verdict'] == ('pass' if expected_pass else 'fail')
+    assert result['source_sha256'] == source
+    contract = engines.storage_contract_sha256(certification_run.checkout)
+    record, _ = certification.passing_record(certification_run.repo, source, contract)
+    assert (record is not None) is expected_pass
+
+
+@pytest.mark.parametrize('first_xml, expected_rc, expected_calls', [
+    (_junit(_CASE_FAILURE + _COLLECTION_ERROR, failures=1, errors=1), 1, 1),
+    (_junit(_CASE_FAILURE, failures=1, errors=0), 0, 2),
+], ids=['unmapped-mixed-fails', 'ordinary-flake-passes'])
+def test_synthetic_gate_main_keeps_the_first_failure_or_publishes_after_complete_retry(
+        run, tmp_path, monkeypatch, first_xml, expected_rc, expected_calls):
+    certification_run, source = run
+    monkeypatch.setattr(gate, 'FF_NATIVE_TESTS', ('tests/server/test_a.py', 'tests/server/test_b.py'))
+    monkeypatch.setattr(gate, '_prepare', lambda *_: certification_run)
+    monkeypatch.setattr(certification_run, 'prepare_checkout', lambda: None)
+    monkeypatch.setattr(certification_run, 'remove_checkout', lambda: None)
+    monkeypatch.setattr(certification_run, 'previous_engines', lambda _: {})
+    monkeypatch.setattr(certification_run, 'ff_native',
+                        lambda engine: gate.Certification.ff_native(certification_run, engine))
+    trace = _fake_lane_checkout(certification_run, tmp_path, first_xml,
+                                _junit(_PASSING_CASE, failures=0, errors=0), 1, 0)
+
+    assert gate.main(['--fixture', str(certification_run.fixture)]) == expected_rc
+    assert len(trace.read_text().splitlines()) == expected_calls
+    contract = engines.storage_contract_sha256(certification_run.checkout)
+    record, _ = certification.passing_record(certification_run.repo, source, contract)
+    assert (record is not None) is (expected_rc == 0)

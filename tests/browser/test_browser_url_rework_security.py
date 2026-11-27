@@ -734,3 +734,17 @@ def test_invalid_tenant_fails_closed_through_registered_pipeline(browser_world):
     for text in _surfaces(row, events, messages, canonical).values():
         assert CODE not in text and STATE not in text
     assert CODE not in str(world['start_event']['query'])
+
+
+def test_known_marker_with_spaces_and_brackets_cannot_split_fragment_projection(
+        browser_world, monkeypatch):
+    from lib.tool_results.credential_redaction import KnownCredentialRedactor
+    world, _ = browser_world
+    known = KnownCredentialRedactor.build([('label] with space', KNOWN)])
+    monkeypatch.setattr('lib.tool_results.credential_redaction.known_credential_redactor',
+                        lambda **kwargs: known)
+    world['tabs'][0] = {'id': 7, 'title': 'Ordinary title',
+                        'url': f'https://a.test/?q={KNOWN}#FRAGMENT_AFTER_MARKER'}
+    row, events, messages, canonical = _run(world)
+    for text in _surfaces(row, events, messages, canonical).values():
+        assert KNOWN not in text and 'FRAGMENT_AFTER_MARKER' not in text

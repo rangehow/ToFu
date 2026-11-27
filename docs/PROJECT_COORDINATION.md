@@ -2304,7 +2304,9 @@ sessions and tells the human what matters.
   `progress` note (`progressToolCall` and `progressRequest` in
   `contracts/project_coordination_v1.schema.json`). Prefer `changes` for daily
   updates and `read` to inspect the board; `summary` with `tasks` is a deliberate
-  complete replacement. It is model-authored on
+  complete replacement. An existing board must first be read in an earlier model
+  response, and each intentionally omitted title must be named in `remove_titles`.
+  It is model-authored on
   purpose: deciding what the human cares about and summarizing it is the
   Coordinator's job. It is a summary, not evidence, and grants no authority;
   Worker records and conversations remain the evidence.
@@ -2651,23 +2653,44 @@ Decision: one progress record with two views.
 
 **Scaling the board.** The former 24-task and character limits rejected valid
 updates and encouraged omission of unrelated work. Routine `changes` apply by
-exact title to the head seen by each CAS attempt: omitted tasks and fields
-stay as written, new titles with a status append, and ambiguous or repeated
-targets refuse instead of guessing. Use `changes: []` with `summary` to change
-only the summary. To rename, reorder or remove rows, submit the full `tasks`
-with `summary` (old calls remain valid); `expected_revision` optionally fences a
-write to the exact revision last read, or zero before the first board. `read: {}`
-reads the current board without publishing, and `read: {title: ...}` selects
-exact matches. Large reads use the existing tool-result artifact path. The
+exact title: omitted tasks and fields stay as written, new titles with a status
+append, and ambiguous or repeated targets refuse instead of guessing. Use
+`changes: []` with `summary` to change only the summary. A change compares its
+fields (including status and implicit blocker/reason clearing) with the last
+complete board view when one is available; otherwise it applies to the current
+head. Confirmed CAS conflicts rebase independent changes, but refuse overlapping
+changes with a request to read and reconcile. To rename, reorder or remove rows,
+submit full `tasks` and `summary` after a complete `read: {}` in a previous
+model response; enumerate every intentionally omitted title in `remove_titles`
+(repeated titles require repeated entries). This explicit removal intent also
+protects against a read whose model-visible result was spilled or clipped. A
+title-filtered read and a sibling read in the same response do not authorize a
+replacement. First creation uses an internal absence fence. The task-local,
+binding-scoped observation is not durable authority: losing it requires a fresh
+read. `todo_write` uses the same replacement fence and cannot implicitly remove
+non-cancelled board tasks; it checks even an otherwise identical checklist against
+the durable board. Large reads use the existing tool-result artifact path. The
 same binding-scoped head, history and promise receipts preserve complete
 content; no board-specific count or character budget governs admission. Field
 shape, single-line text, valid UTF-8, live scope, and the promise rules still
 apply. Shared transport/context limits remain distinct from the board contract.
 
-Alternatives rejected: raising the old limits (moves the failure); dividing a
-replacement into several writes (each replaces the previous one); truncating
-rows or titles (loses work or changes identity); a second task store (duplicates
-board authority). Routine updates no longer repeat the entire plan on model
+The board and storage revisions remain internal: tool results and checklist
+text do not ask the model to copy numbers, and legacy model-supplied revisions
+are ignored at the tool boundary. Internal progress metadata still carries the
+revision for live refresh and history; old transcript receipts remain readable.
+Malformed checklist state is refused before the board CAS. A failure after a
+confirmed commit reports that the board was applied and asks for reconciliation;
+a lost acknowledgement remains explicitly unconfirmed and replays the same
+storage command rather than inventing a new effect.
+
+Alternatives rejected: exposing revision numbers to the model (stale-number
+retry loops); blindly replaying replacements on a newer head (loses concurrent
+work); assuming a large read was fully delivered (silent omissions); raising
+the old limits (moves the failure); dividing a replacement into several writes
+(each replaces the previous one); truncating rows or titles (loses work or
+changes identity); a second task store (duplicates board authority). Routine
+updates no longer repeat the entire plan on model
 input and output; the model reads task details only when needed. A write still
 materializes the complete durable head and the exact round projection for the
 UI, not a history scan or a chain of patches to replay on every read. On a
@@ -2685,8 +2708,8 @@ the round projection. A one-task update sent 87 bytes instead of the full
   summary as explanation), never a second list. Both writes hold the task's
   progress lock, so they cannot interleave.
 - Writes. `update_task_progress` publishes the board and adopts its plan
-  (`publish_task_board`). The receipt's `plan` names the binding and board
-  revision and how to read it, not a second copy of the rows. The accepted
+  (`publish_task_board`). The model receipt's `plan` names how to read the
+  board, not its internal revisions or a second copy of the rows. The accepted
   checklist stores its exact UI/Continue projection plus `boardRef`. The
   context composer restores the reference if no matching receipt survived.
   `todo_write` keeps its own input schema and is also a replacement in a

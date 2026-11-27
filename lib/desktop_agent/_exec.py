@@ -365,7 +365,7 @@ class _StreamedProcess:
                 # A console worker started from the windowed agent would open a console window.
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             if os.name == 'nt':
-                from lib.paper.builds.windows_job import WindowsJob
+                from lib.runtime.windows_job import WindowsJob
                 self._job = WindowsJob(self._proc)
             # Admission follows OS lifetime binding; the worker cannot start early.
             self._ready.write_bytes(b'1')

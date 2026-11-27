@@ -60,22 +60,14 @@ def derive_thinking(segments: list[dict[str, Any]]) -> str:
 
 
 def _rounds_view_from_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Rebuild a per-round view (the `toolRounds` shape the reconstructors
-    consume) from the SEGMENT structure — sourcing every field from the
-    segments, not from a passed-in rounds list.
+    """Overlay segment-owned payloads on their occurrence-owning rounds.
 
-    This is what makes the reconstruction genuinely *segment-driven* rather
-    than a `derive_tool_rounds` tautology: it reads `tool_use.id/name/input/
-    result`, pairs each batch's `deliverable:false` text segment as
-    `assistantContent` and its `thinking` segment (+signature) — exactly the
-    fields `_reconstruct_tool_call_messages` / `inject_tool_history` need.
-    Native replay sidecars (`extraContent`, `_responsesItems`, and
-    `_anthropicContentBlocks`) are not present in a thin (persisted) segment;
-    they come from its occurrence-owning rehydrated `_round` mirror when
-    present (so callers rehydrate first).
-
-    Batch prose is attached to the FIRST tool_use of each llmRound, matching
-    the "first-seen assistantContent in batch" rule of the reconstructors.
+    Segments own order, visible calls/results and each batch's prose/thinking.
+    A rehydrated `_round` owns execution provenance and native continuity.
+    Preserve that envelope intact so the shared causal scanner receives the
+    same evidence as in direct round replay, independent of the outbound wire.
+    In particular, a thin segment alone cannot prove a gateway child's
+    receipt is already represented by its container.
     """
     # Pre-scan: per-batch prose + thinking (from the non-terminal text/thinking
     # segments assemble_segments emits once per llmRound batch).
@@ -108,64 +100,56 @@ def _rounds_view_from_segments(segments: list[dict[str, Any]]) -> list[dict[str,
             if isinstance(s.get('signature'), str) and s['signature']:
                 batch_sig.setdefault(batch_key, s['signature'])
 
+    prose_fields = (
+        ('assistantModelContent', batch_model_text),
+        ('assistantContent', batch_text),
+        ('thinking', batch_think),
+        ('thinkingSignature', batch_sig),
+    )
     rounds: list[dict[str, Any]] = []
     seen_prose_batches: set = set()
     for position, s in enumerate(segments):
         if not isinstance(s, dict) or s.get('type') != SEG_TOOL_USE:
             continue
-        lr = execution_llm_round(s)
         batch_key = ordered_batch_keys[position]
+        first_in_batch = batch_key not in seen_prose_batches
+        seen_prose_batches.add(batch_key)
         raw_result = s.get('result')
         result = raw_result if isinstance(raw_result, dict) else {}
-        r: dict[str, Any] = {
-            'toolCallId': s.get('id', ''),
+        raw_origin = s.get('_round')
+        origin = raw_origin if isinstance(raw_origin, Mapping) else None
+        attempt_id, task_id = execution_identity(s if origin is None else origin)
+        call_id = s.get('id', '')
+        if call_id == '' and origin is not None and origin.get('toolCallId') is None:
+            # Assembly spells an identity-free display row's absent id as ''.
+            # Do not turn it into a malformed execution occurrence on replay.
+            call_id = None
+        replay_round = {
+            **(origin or {}),
+            'attemptId': attempt_id,
+            'taskId': task_id,
+            'llmRound': execution_llm_round(s),
+            'toolCallId': call_id,
             'toolName': s.get('name', ''),
             'toolArgs': s.get('input', ''),
             'toolContent': result.get('content'),
             'status': result.get('status'),
-            'llmRound': lr,
         }
-        if result.get('modelContent') is not None:
-            r['toolModelContent'] = result['modelContent']
-        attempt_id, task_id = execution_identity(s)
-        if attempt_id:
-            r['attemptId'] = attempt_id
-        if task_id:
-            r['taskId'] = task_id
-        # Attach the batch prose/thinking to the FIRST tool_use of the batch.
-        if batch_key not in seen_prose_batches:
-            seen_prose_batches.add(batch_key)
-            if batch_model_text.get(batch_key):
-                r['assistantModelContent'] = batch_model_text[batch_key]
-            if batch_text.get(batch_key):
-                r['assistantContent'] = batch_text[batch_key]
-            if batch_think.get(batch_key):
-                r['thinking'] = batch_think[batch_key]
-            if batch_sig.get(batch_key):
-                r['thinkingSignature'] = batch_sig[batch_key]
-        # extraContent (Gemini thought_signature) is thin-stripped — recover it
-        # from the rehydrated origin round if present.
-        raw_origin = s.get('_round')
-        origin = raw_origin if isinstance(raw_origin, Mapping) else {}
-        if (s.get(SUPERSEDED_PROVIDER_ATTEMPT_FIELD) is True
-                or origin.get(SUPERSEDED_PROVIDER_ATTEMPT_FIELD) is True):
-            r[SUPERSEDED_PROVIDER_ATTEMPT_FIELD] = True
-        if origin.get('roundNum') is not None:
-            r['roundNum'] = origin['roundNum']
-        if isinstance(origin.get('extraContent'), dict) and origin['extraContent']:
-            r['extraContent'] = dict(origin['extraContent'])
-        # Preserve malformed attribution for the shared replay validator to
-        # reject. Omitting it here would silently promote the occurrence to a
-        # direct root call.
-        if 'caller' in origin and origin.get('caller') is not None:
-            raw_caller = origin.get('caller')
-            r['caller'] = (dict(raw_caller)
-                           if isinstance(raw_caller, Mapping) else raw_caller)
-        if isinstance(origin.get('_responsesItems'), (list, tuple)):
-            r['_responsesItems'] = origin['_responsesItems']
-        if isinstance(origin.get('_anthropicContentBlocks'), list):
-            r['_anthropicContentBlocks'] = origin['_anthropicContentBlocks']
-        rounds.append(r)
+        # Clear absent projected values as well; the occurrence envelope
+        # must not restore removed prose or stale modal results.
+        if result.get('modelContent') is None:
+            replay_round.pop('toolModelContent', None)
+        else:
+            replay_round['toolModelContent'] = result['modelContent']
+        for field, by_batch in prose_fields:
+            value = by_batch.get(batch_key) if first_in_batch else None
+            if value:
+                replay_round[field] = value
+            else:
+                replay_round.pop(field, None)
+        if s.get(SUPERSEDED_PROVIDER_ATTEMPT_FIELD) is True:
+            replay_round[SUPERSEDED_PROVIDER_ATTEMPT_FIELD] = True
+        rounds.append(replay_round)
     return rounds
 
 

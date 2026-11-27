@@ -72,3 +72,9 @@ jobs:
           tests/server/test_health_liveness_decoupled.py
           tests/server/test_http_request_lifecycle.py
           --tb=short
+      - name: Verify Windows native-engine admission and cleanup
+        if: runner.os == 'Windows'
+        run: >-
+          uv run --frozen --extra test python -m pytest -q -p no:cacheprovider
+          tests/storage/test_storage_admitted_engine.py
+          -k windows_admission --tb=short

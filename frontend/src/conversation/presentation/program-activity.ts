@@ -2,6 +2,8 @@
  * Only direct tools.member(...) syntax is recognized. Strings/comments/templates
  * and regexp literals are skipped; dynamic/aliased calls remain unknown.
  */
+import { isExecutionGatewayName } from './execution-gateway';
+
 export function programActivityMembers(source: unknown): readonly string[] {
   if (typeof source !== 'string') return [];
   const code = source.slice(0, 32_768);
@@ -48,7 +50,7 @@ type ProgramOccurrence = Readonly<Record<string, unknown>>;
 function gatewayOccurrence(value: unknown): ProgramOccurrence | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const round = value as ProgramOccurrence;
-  return (round.toolName === 'execute_program' || round.toolName === 'execute_tools')
+  return isExecutionGatewayName(round.toolName)
     && typeof round.toolCallId === 'string' && round.toolCallId
     && typeof round.llmRound === 'number' && Number.isSafeInteger(round.llmRound)
     ? round : undefined;

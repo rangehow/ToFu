@@ -2,8 +2,8 @@
 
 This domain turns durable conversation/project state, memory, tool history, and model limits into bounded LLM messages, and owns automatic/user-requested compaction. Durable transcript authority is [`../STORAGE.md`](../STORAGE.md).
 
-Model continuation bounds live in dependency-free `lib/agent_core/model_context_limits.py`.
-Problem: importing storage for limits crossed core boundaries. Decision: share core policy; reject duplicated limits that drift.
+Model continuation bounds and compact UTF-8 JSON sizing live in dependency-light `lib/conversation_sync/model_context_limits.py`, shared by storage, Continue selection and compaction. The former `lib/agent_core/model_context_limits.py` path explicitly re-exports the same objects for compatibility.
+Problem: importing storage for these limits crosses core boundaries, while a SQL Sidecar import from agent execution crosses the process layering boundary. Decision: one neutral, standard-library-only conversation-sync contract owns the existing limits and sizing function. Alternatives rejected: duplicating limits (which can drift) or adding a Sidecar-to-core import exception (which preserves the inverted dependency). These bounds do not select a storage authority or grant access.
 `lib/agent_core/tool_errors.py` owns declaration assembly failures; core never imports repositories for exception types.
 
 ## Ownership

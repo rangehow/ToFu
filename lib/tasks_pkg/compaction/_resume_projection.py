@@ -17,7 +17,7 @@ import hashlib
 import json
 import time
 
-from lib.agent_core.model_context_limits import (
+from lib.conversation_sync.model_context_limits import (
     MAX_ENTRY_BYTES, MAX_RESUME_ARCHIVE_CANDIDATES, json_within_bytes,
 )
 from lib.log import get_logger
@@ -142,7 +142,7 @@ def validated_archive_post_messages(item, expected_receipt):
     No storage or adoption effects. A changed receipt must not be paired with
     the earlier selection; callers still verify history, policy and media.
     """
-    from lib.agent_core.model_context_limits import MAX_MESSAGES
+    from lib.conversation_sync.model_context_limits import MAX_MESSAGES
     from lib.tasks_pkg.compaction._handoff import is_compaction_handoff
 
     if not expected_receipt or ((item or {}).get('archive') or {}).get('receipt') != expected_receipt:
@@ -486,7 +486,7 @@ def preserve_suspended_working_view(task, *, turn_text=None, restart_settled=Non
         _not_saved(task, 'input_messages_only')
         return
     from lib.tasks_pkg.manager._persist import _merge_tool_rounds
-    from lib.agent_core.model_context_limits import MAX_ENTRY_BYTES, MAX_MESSAGES
+    from lib.conversation_sync.model_context_limits import MAX_ENTRY_BYTES, MAX_MESSAGES
     from lib.tasks_pkg.manager import task_user_id
     if restart_settled is None:
         from lib.turn_verdict import PAUSE_ABORT_REASONS

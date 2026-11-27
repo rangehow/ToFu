@@ -1,5 +1,13 @@
 # Native tofu-search wheel: the canonical install path (2026-11-27)
 
+> **Executed 2026-11-27 11:12 +08:00:** the owner chose Route B and the
+> in-place install was performed. Command, before/after evidence, the
+> running-process distinction and the rollback path are in
+> [`install-record.md`](install-record.md). The analysis below is the
+> pre-execution investigation; the "no service-environment file was changed"
+> statement describes the state before that execution. The service has not
+> been restarted.
+
 Scope: answer whether an existing installer-owned path can install the verified
 `tofu_search._native` wheel into the live service environment, without unzip,
 `PYTHONPATH`, `.pth`, a second install mechanism, new switches, or a restart.

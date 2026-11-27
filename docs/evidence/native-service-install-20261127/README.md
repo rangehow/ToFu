@@ -1,5 +1,11 @@
 # Native search extension: service-environment install readiness (2026-11-27)
 
+> **Follow-up 2026-11-27 11:12 +08:00:** the Route B package-manager install was
+> executed by the owner's delegated Worker. Evidence:
+> [`../native-search-install-20261127/install-record.md`](../native-search-install-20261127/install-record.md).
+> The refusal quoted below applies to the literal file-write probe, not to
+> `uv pip install`; the service has not been restarted.
+
 Scope: decide whether this Worker can install the verified
 `tofu_search._native` wheel into the live service environment, prove the
 current service state, and leave the owner one exact install/verify/rollback

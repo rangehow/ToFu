@@ -12,6 +12,17 @@ pytestmark = pytest.mark.unit
 
 
 @pytest.fixture(autouse=True)
+def _synthetic_presentation_authorities(monkeypatch):
+    """Title metadata tests never consult real policy or credential stores."""
+    from lib.tool_results.credential_redaction import KnownCredentialRedactor
+    synthetic = KnownCredentialRedactor.build([])
+    monkeypatch.setattr('lib.tool_results.credential_redaction.known_credential_redactor',
+                        lambda **kwargs: synthetic)
+    monkeypatch.setattr('lib.browser.access.is_read_allowed', lambda *args: True)
+    monkeypatch.setattr('lib.search.url_access.blocked_url_message', lambda *args, **kwargs: None)
+
+
+@pytest.fixture(autouse=True)
 def _clear_title_cache():
     _reset_for_tests()
     yield

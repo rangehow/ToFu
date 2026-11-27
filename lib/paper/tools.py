@@ -1229,8 +1229,11 @@ def execute_paper_tool(name, args_str, user_question='', abort=None,
             page_content = item['page_content']
             filtered_chars = item['filtered_chars']
             if page_content:
+                note = (' [HTTP status unknown: the browser did not report the final '
+                        'document status; content is unverified.]'
+                        if item.get('browser_status_unknown') else '')
                 all_parts.append(
-                    f"Content from {u} ({filtered_chars:,} chars):\n\n{page_content}")
+                    f"Content from {u} ({filtered_chars:,} chars):\n\n{page_content}{note}")
             else:
                 all_parts.append(fetch_failure_text(item))
         return join_fetch_results(all_parts, '\n\n---\n\n'), all_display, None, None, None

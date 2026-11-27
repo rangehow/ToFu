@@ -94,9 +94,10 @@ class ProjectLease:
                     raise StorageError(
                         'database_unavailable',
                         'Cannot verify the existing Web storage owner')
-                try:
-                    os.kill(owner_pid, 0)
-                except OSError:
+                import psutil
+
+                # os.kill(pid, 0) is TerminateProcess on Windows, not a probe.
+                if not psutil.pid_exists(owner_pid):
                     return
                 raise StorageError(
                     'database_unavailable',

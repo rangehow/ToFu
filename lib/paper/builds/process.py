@@ -73,7 +73,7 @@ def run_command(command: list[str], *, cwd: Path, environment: dict[str, str],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=os.name != 'nt')
             if os.name == 'nt':
-                from .windows_job import WindowsJob
+                from lib.runtime.windows_job import WindowsJob
                 job = WindowsJob(process, memory)
             ready.write_bytes(b'1')
             parent = psutil.Process(process.pid)

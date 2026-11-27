@@ -550,6 +550,18 @@ engine size in RSS per supervisor; content-addressed release directories would
 change the `TOFUDB_BIN` deployment contract; refusing staged preparation while
 an engine runs would block the supported update flow.
 
+On Windows, a fresh ACL-protected directory under the current user's
+Windows-resolved Local AppData holds each admitted copy. Admission requires
+CPython 3.12.4+ and a volume with persistent ACLs, never reuses the old temp
+path, and removes its own staging directory on rejection or joined shutdown.
+A copy removed or replaced on Windows is refused rather than reconstructed
+in an untrusted directory. The Windows launch wrapper keeps the project lease
+while the engine runs: CRT exec does not preserve the PID or transfer its
+byte-range lock. A kill-on-close Job Object contains the engine if the wrapper
+is terminated; a normal shutdown joins the engine before releasing the lease.
+Frozen Windows build smoke requires an authenticated ready reply from a
+scratch native authority, not just successful Python imports.
+
 **Serving engine identity.** `status()` (the `/api/ready` `storage` payload)
 reports, for a live native authority, an `engine` object built once where the
 artifact is admitted: `executable_sha256` (the admitted bytes every launch

@@ -225,6 +225,15 @@ def main() -> None:
                 'shadow_dir': str(authority.parent / 'tofudb-fastpath-shadow' / namespace),
             })
         lease.publish_storage_locator(locator)
+        if os.name == 'nt':
+            # Windows CRT exec spawns another PID and cannot transfer a
+            # byte-range lock. Retain the lease in this wrapper until the
+            # engine exits; a job kills the engine if the wrapper is killed.
+            from lib.runtime.windows_job import WindowsJob
+
+            _lifetime_job = WindowsJob()
+            result = subprocess.run(command, creationflags=subprocess.CREATE_NO_WINDOW)
+            raise SystemExit(result.returncode)
         lease.inherit_across_exec()
         os.execv(binary, command)
     finally:

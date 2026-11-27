@@ -7,8 +7,8 @@
   used to force ``min_chars=0``, dragging every short page through the LLM).
 * LLM errors/timeouts fall back to the raw text (filtering is an
   enhancement, never a blocker).
-* The result cache (mode,url,query,user_question,raw_text) makes repeated
-  searches of the same pages cost zero LLM calls.
+* An opaque LLM provider cannot supply a trustworthy current owner/credential
+  revision, so repeated filter calls do not reuse a shared prior result.
 
 All offline: the LLM is a fake callable injected via ``SearchConfig``.
 """
@@ -27,6 +27,8 @@ from tofu_search.fetch.content_filter import (
     filter_web_contents_batch,
 )
 from tofu_search.search import orchestrator
+
+pytestmark = pytest.mark.unit
 
 
 @pytest.fixture(autouse=True)
@@ -213,14 +215,14 @@ def test_budget_floor_does_not_skip_a_call_that_fits():
     assert calls[0]['kwargs']['timeout'] == cf._MIN_CALL_BUDGET_SECS
 
 
-def test_cached_verdict_still_applies_when_no_call_fits():
+def test_unprovable_verdict_is_not_reused_when_no_call_fits():
     calls = []
     raw = 'Login wall. ' * 400
     cfg = _cfg(_fake_llm(calls, '§§IRRELEVANT§§'))
     kwargs = dict(url='https://example.com/wall', query='q', config=cfg)
     assert filter_web_content(raw, **kwargs) == IRRELEVANT_SENTINEL
-    assert filter_web_content(raw, timeout=0.5, **kwargs) == IRRELEVANT_SENTINEL
-    assert len(calls) == 1
+    assert filter_web_content(raw, timeout=0.5, **kwargs) == raw
+    assert len(calls) == 1  # no authority proof and no budget for a second call
 
 
 @pytest.mark.parametrize('expiry', [
@@ -283,23 +285,23 @@ def test_empty_string_response_fails_open():
 # ── Result cache ──
 # ── Result cache ──
 
-def test_cache_hit_skips_second_llm_call():
+def test_opaque_filter_callable_repeats_instead_of_reusing_shared_result():
     calls = []
     raw = 'c' * 5000
     cfg = _cfg(_fake_llm(calls, '[USEFUL]'))
     kwargs = dict(url='https://example.com/cached', query='q', config=cfg)
     assert filter_web_content(raw, **kwargs) == raw
     assert filter_web_content(raw, **kwargs) == raw
-    assert len(calls) == 1                       # second call served from cache
+    assert len(calls) == 2                       # no current authority proof
 
 
-def test_cache_stores_irrelevant_verdict():
+def test_unproven_irrelevant_verdict_is_not_shared():
     calls = []
     cfg = _cfg(_fake_llm(calls, '§§IRRELEVANT§§'))
     kwargs = dict(url='https://example.com/irr', query='q', config=cfg)
     assert filter_web_content('i' * 5000, **kwargs) == IRRELEVANT_SENTINEL
     assert filter_web_content('i' * 5000, **kwargs) == IRRELEVANT_SENTINEL
-    assert len(calls) == 1
+    assert len(calls) == 2
 
 
 def test_cache_key_includes_mode():
@@ -345,3 +347,88 @@ def test_malformed_gate_verdict_is_not_cached_as_useful():
     assert filter_web_content(raw, **kwargs) == raw
     assert filter_web_content(raw, **kwargs) == raw
     assert len(calls) == 2
+
+
+def test_filter_never_reuses_output_for_opaque_identity_and_policy():
+    calls = []
+    raw = 'private synthetic document ' * 200
+    cfg = _cfg(_fake_llm(calls, '[USEFUL]'))
+    kwargs = dict(url='https://example.com/scoped', query='q', config=cfg)
+    assert filter_web_content(raw, **kwargs) == raw
+    assert filter_web_content(raw, **kwargs) == raw
+    assert filter_web_content(raw, **dict(kwargs, query='other')) == raw
+    cfg.llm_model = 'synthetic-other-model'
+    assert filter_web_content(raw, **kwargs) == raw
+    assert len(calls) == 4
+
+
+def test_filter_cannot_replay_after_exception_in_copied_context():
+    from contextvars import copy_context
+
+    calls = []
+    raw = 'synthetic source ' * 300
+    cfg = _cfg(_fake_llm(calls, '[USEFUL]'))
+    kwargs = dict(url='https://example.com/scope', query='q', config=cfg)
+    assert filter_web_content(raw, **kwargs) == raw
+    copied = copy_context()
+    assert copied.run(filter_web_content, raw, **kwargs) == raw
+    assert len(calls) == 2
+
+
+def test_concurrent_filter_owners_never_share_opaque_callable_results():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, local
+
+    current = local()
+    both_seeded = Barrier(2)
+    counts = []
+    raw = 'same synthetic text for both callers ' * 200
+    def llm(_messages, **_kwargs):
+        counts.append(current.owner)
+        return '[USEFUL]\n' + (f'{current.owner} private synthetic result ' * 12)
+    cfg = _cfg(llm, filter_mode='rewrite')
+    def owner_run(owner):
+        current.owner = owner
+        first = filter_web_content(raw, url='https://example.com/shared', query='same', config=cfg)
+        both_seeded.wait(timeout=5)
+        second = filter_web_content(raw, url='https://example.com/shared', query='same', config=cfg)
+        return first, second
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        a, b = [item.result(timeout=5) for item in
+                [pool.submit(owner_run, 'A'), pool.submit(owner_run, 'B')]]
+    assert a[0] == a[1] and 'A private synthetic' in a[0] and 'B private synthetic' not in a[0]
+    assert b[0] == b[1] and 'B private synthetic' in b[0] and 'A private synthetic' not in b[0]
+    assert sorted(counts) == ['A', 'A', 'B', 'B']
+
+
+def test_filter_policy_revocation_does_not_replay_previous_verdict():
+    from tofu_search.config import configure
+
+    calls = []
+    raw = 'private synthetic document ' * 200
+    cfg = _cfg(_fake_llm(calls, '[USEFUL]'))
+    kwargs = dict(url='https://example.com/scoped', query='q', config=cfg)
+    assert filter_web_content(raw, **kwargs) == raw
+    assert filter_web_content(raw, **kwargs) == raw
+    assert len(calls) == 2
+    configure(skip_domains={'example.com'})
+    assert filter_web_content(raw, **kwargs) == raw
+    assert len(calls) == 3, 'changed policy cannot replay old filtered result'
+
+
+def test_opaque_callable_credential_revocation_during_same_call_sequence():
+    calls = []
+    state = {'authorized': True}
+    raw = 'controlled synthetic source text ' * 200
+    private = ('synthetic private generated answer ' * 12).strip()
+    def callable_with_mutable_authority(_messages, **_kwargs):
+        calls.append(state['authorized'])
+        if not state['authorized']:
+            raise RuntimeError('synthetic revoked credential')
+        return '[USEFUL]\n' + private
+    cfg = _cfg(callable_with_mutable_authority, filter_mode='rewrite')
+    kwargs = dict(url='https://example.com/private', query='q', config=cfg)
+    assert filter_web_content(raw, **kwargs) == private
+    state['authorized'] = False
+    assert filter_web_content(raw, **kwargs) == raw
+    assert calls == [True, False]

@@ -274,12 +274,33 @@ not promoted to a complete cache entry. A hit is not authority to make a
 network request: ordinary misses still use the existing pre-send guard at
 every redirect hop.
 
-The cache owner's certified API is in place, but page and HTML-head consumers
-that do not provide a certificate **miss safely**; anonymous public reuse
-requires those consumers to connect the capture and preserve alternate and
-truncation diagnostics. Verification of the owner and isolated regressions is
-in `packages/tofu-search/tests/test_fetch_cache_provenance.py`; public-entry
-cache-hit tests require that consumer integration.
+The ordinary page and HTML-head consumers capture and certify guarded HTTP
+requests. Reader and connected-auth admission runs before public-cache lookup;
+identity-bearing reader, authenticated, Playwright and host-browser results
+never populate the shared public cache. Each proof also binds the admitted
+result text; unknown headers, credentialed requests, unsupported policy values,
+legacy entries, and incomplete response chains miss. HTTP origin freshness
+can only shorten the existing cache retention, never extend it. A lookup and
+each new HTTP send apply the same canonical matcher to both the captured
+call policy and the deployment policy currently visible in this process.
+As with pooled browser policy above, a settings update in a different process
+is not visible until this process reloads; in-flight sends cannot be undone.
+Verification includes real guarded fake transports in
+`packages/tofu-search/tests/test_fetch_cache_provenance.py` and synthetic
+owner/device/credential cases at the MCP and search entrypoints in
+`tests/search/test_fetch_owner_scope*.py`.
+
+Content-filter output is a different, non-HTTP cache boundary: its old key
+hashed the input but did not establish the current principal, model authority,
+or credential revision, and a rewrite result can itself contain private text.
+The standalone package has no port to revalidate those facts, including an
+opaque callable's mid-operation revocation, so filter-result reuse is disabled
+rather than borrowing the HTTP proof or guessing identity. Existing retention
+settings remain unchanged but do not currently make filter results cacheable.
+Repeated identical filtering can therefore cause another LLM call; when no call
+fits the remaining budget, the established fail-open path returns the source
+rather than replaying an unverifiable old verdict. Restoring reuse requires a
+host-owned current-authority/version port, not a new tuning knob.
 
 **Alternatives rejected.** A final-URL-only check loses intermediate and
 rewritten sources, and cannot prevent a banned request. A URL-only or ban-list

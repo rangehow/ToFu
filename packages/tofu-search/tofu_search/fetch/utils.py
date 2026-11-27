@@ -17,7 +17,9 @@ import requests
 import urllib3
 
 from tofu_search.config import get_config
-from tofu_search.fetch.cache import _FetchCache, begin_cache_send, finish_cache_send
+from tofu_search.fetch.cache import (
+    _FetchCache, begin_cache_send, current_blocked_url, finish_cache_send,
+)
 from tofu_search.fetch.request_budget import FETCH_RETRY_LIMIT, FetchRetry
 from tofu_search.generated_url_blocklist import blocked_url
 from tofu_search.network_transport import NetworkAdapter as HTTPAdapter
@@ -115,7 +117,7 @@ class _SSRFGuardAdapter(HTTPAdapter):
     """
     def send(self, request, **kwargs):
         config = get_config()
-        banned = blocked_url(request.url, config.skip_domains)
+        banned = current_blocked_url(request.url, config)
         if banned:
             raise FetchDomainBlocked(banned)
         if config.block_private_addresses:
@@ -723,7 +725,7 @@ def _should_fetch(url, diag=None):
             logger.debug('[Fetch] Skipping URL with no netloc: %.80s', url)
             return _refuse('bad_url', 'URL has no host component.')
         cfg = get_config()
-        banned = blocked_url(url, cfg.skip_domains)
+        banned = current_blocked_url(url, cfg)
         if banned:
             return _refuse('skip_domain', SKIP_DOMAIN_DETAIL % banned)
         low_yield = fetch_skip_entry(url, cfg)

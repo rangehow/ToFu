@@ -175,6 +175,24 @@ def _placed_local_root() -> Path | None:
     return None if root == _data_workspace_root() else root
 
 
+def task_workspace_roots() -> list[Path]:
+    """Every root a managed task checkout may live under, without creating one.
+
+    Recognition differs from creation: a checkout keeps the root it was created
+    in when placement changes, and a data-root fallback is as managed as a
+    placed local checkout. ``_controlled_workspace_roots`` additionally makes
+    the roots, which a command environment must never do.
+    """
+    roots = [Path(data_root()) / 'integration' / 'worktrees', *_local_workspace_roots()]
+    placed = _placed_local_root()
+    if placed is not None:
+        roots.append(placed)
+    configured = os.environ.get('TOFU_INTEGRATION_WORKSPACE_DIR', '').strip()
+    if configured:
+        roots.append(Path(configured).expanduser())
+    return list(dict.fromkeys(roots))
+
+
 def _checkout_estimate(root: Path, revision: str) -> tuple[int, int]:
     """Bytes and inodes a checkout of REVISION writes: its files and their directories."""
     if not _rev(root, revision + '^{tree}'):
@@ -1634,6 +1652,12 @@ def _retire_discarded_checkout(root: Path, task_id: str, owner: int, *,
     row = _state.find_workspace(str(root), task_id, user_id=owner)
     if row is None or row['state'] != 'discarded' or not row.get('managed'):
         return ''
+    # A detached background command may still need its checkout and task
+    # scratch. A later delivery pass or explicit retire call reclaims them
+    # once the command has actually exited; parent settlement is not proof.
+    from lib.tasks_pkg.background_commands import task_has_running_commands
+    if task_has_running_commands(task_id=task_id, user_id=owner):
+        return 'kept'
     workspace = Path(row['workspace_path'])
     if not _is_local_checkout(workspace) or not (workspace / '.git').is_file():
         return ''
@@ -1653,7 +1677,7 @@ def _retire_discarded_checkout(root: Path, task_id: str, owner: int, *,
         from lib.project_mod import task_spares
         if not task_spares.recycle(root, workspace, lifecycle_owned=admitted is not None):
             _remove_controlled_worktree(root, workspace, lifecycle_owned=admitted is not None)
-        task_spares.retire_scratch(workspace)
+        task_spares.retire_scratch(workspace, task_id=task_id, user_id=owner)
     except Exception as error:
         logger.warning('[Integration] discarded checkout retained %s: %s', workspace, error)
         return 'kept'

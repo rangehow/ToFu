@@ -476,6 +476,19 @@ task-owned scratch root and inspect/isolate any other tool cache before use.
 The toolchain/workspace owner should review whether inherited cache paths should
 be remapped by default; this task was not authorized to change that owner.
 
+**Owner follow-up (2026-11-27).** The review reproduced the inherited-cache
+write with a non-secret local wheel and changed the command-environment owner:
+a managed task checkout now defaults `UV_CACHE_DIR`, `PIP_CACHE_DIR`,
+`XDG_CACHE_HOME` and the npm cache under its own `$TMPDIR/cache`, and a project
+`tofu.toolchains.json` declaration still wins. The fix and its real-uv/pip
+specifications are recorded in
+`docs/RESOURCE_CONTROL.md`, "Worker command scratch and package caches" and
+`tests/storage/test_task_command_cache_isolation.py`. This follow-up limits
+the finding to this rehearsal's command environment and filesystem effects; it
+does not establish that service `site-packages`, the service environment or
+any unrelated cache entry was written. The shared cache object quoted above was
+left in place and was not cleaned or repaired.
+
 After the cache finding, the partial-wheel install and old-native rollback were
 repeated with **explicit** `UV_CACHE_DIR`, `PIP_CACHE_DIR` and `TMPDIR` under
 this task's scratch. Actual output:

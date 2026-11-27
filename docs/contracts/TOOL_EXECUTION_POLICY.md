@@ -29,7 +29,15 @@ to the standalone package as `tofu_search/generated_url_blocklist.py` by
 
 * ``example.com`` — host rule: exact host and subdomains, any port.
 * ``example.com/private`` — URL-prefix rule: the path must start with this
-  prefix (prefix semantics, not whole-segment equality).
+  prefix (prefix semantics, not whole-segment equality), so it also matches
+  ``/private-more``. A configured trailing separator is part of the prefix:
+  ``example.com/private/`` matches ``/private/`` and ``/private/file`` but not
+  ``/private``, ``/private-more`` or ``/privateness/file``. Root ``/`` covers
+  the host's paths. Repeated slashes participate in the same raw and normalized
+  path variants; matching an ambiguous decoded or normalized variant still
+  refuses the request. A trailing slash on a glob similarly requires a path
+  separator after its final matched segment. Unblocking one scope does not
+  remove the otherwise identical rule with the other trailing-slash scope.
 * ``example.com/*/name`` — ``*`` matches exactly one path segment, so one
   entry can cover the same repository or directory under every owner.
 * ``example.com/**/name`` — ``**`` matches any number of segments (none
@@ -72,7 +80,11 @@ default ports could evade a literal comparison. **Decision:** compare both
 sides in this one policy before each actual request; when several server path
 interpretations are possible, refuse if any matches. **Alternatives rejected:**
 rejecting all IDNs or ports, relying only on the final response (already sent),
-or duplicating browser-specific matching rules.
+or duplicating browser-specific matching rules. **Trailing separator:**
+stripping the operator's final slash widened a directory-only ban into a
+sibling-prefix ban, and made distinct saved rules indistinguishable on unblock.
+Keeping the separator in the single authority preserves explicit scope;
+stripping it or adding a second matcher was rejected.
 
 The glob forms exist because a benchmark copy is often nested deep inside an
 unrelated repository or proxied through another host
@@ -155,10 +167,31 @@ operations therefore raise `PlaywrightPolicyRefusal` with reason
 they do not return an empty page or claim that the
 initial URL itself matched a ban. Direct HTTP remains available under the
 canonical per-hop matcher. With an empty ban, the existing renderer and its
-call-owned context lifecycle are unchanged. The ban decision is bound to the
-call at admission; a settings change does not retroactively revoke an already
-running empty-ban render. Stop/cancel still joins its context cleanup.
-**Problem:** an allowed page can redirect, embed a frame, issue XHR, or launch
+call-owned context lifecycle are unchanged.
+
+`search.skip_domains` is deployment-wide, not per-owner. The host mirrors it
+into the package-wide configuration when Settings reloads; the `SearchConfig`
+snapshot a worker captured when its task was accepted does not see a later
+write. Admission therefore checks the union of that captured list and the
+package-wide configuration current in this process, both when the render is
+submitted and again immediately before it creates a context or page. A ban
+applied in the same process after acceptance but before browser use therefore
+refuses with zero page requests; a new call after an unblock renders normally,
+and repeated updates follow the latest value. An unreadable current policy
+refuses rather than assuming no bans. A pending call whose captured snapshot
+already held a ban keeps refusing after an unblock; only new calls see the
+removal. This is deliberately conservative because a captured list may be the
+caller's own explicit policy.
+
+This check is process-local. A Settings save reloads only the process that
+saved it, and the standalone package cannot read the host's persisted settings
+store; a save made in another process may stay invisible to a task running
+elsewhere until that process reloads. It also cannot revoke a render whose
+network activity has already started: Stop/cancel joins its context cleanup,
+but there is no trusted settings-change notification that cancels an in-flight
+page. Complete cross-process and in-flight enforcement needs a host-supplied
+current-policy port or a settings-change cancellation signal, not a second
+matcher. **Problem:** an allowed page can redirect, embed a frame, issue XHR, or launch
 a service worker which contacts
 a banned target before a final URL/content check. **Alternative rejected:**
 relying on `page.route` or final-content filtering without proof that all
@@ -203,6 +236,9 @@ writes fetch-quality skips only), `tests/evaluations/test_tb_source_guard.py`
 `packages/tofu-search/tests/test_url_blocklist_canonical.py` (original,
 Requests-prepared and WHATWG URL forms, ambiguous-path refusals, scoped
 configurations and a controlled transport),
+`packages/tofu-search/tests/test_url_blocklist_trailing_slash.py` and
+`tests/search/test_operator_ban_trailing_slash.py` (explicit separator scope,
+redirects, actual scratch settings persistence and socket-prohibited fetch),
 `tests/search/test_operator_ban_roundtrip.py` (scratch Settings API and tool
 round-trip), `tests/tasks_pkg/test_operator_ban_real_tool.py` (actual search
 and fetch handlers, including relative redirects), and the
@@ -1295,15 +1331,28 @@ path policy); a caller-side fallback in the policy readers. Verification:
 `tests/tools/test_hope_queue_policy.py::test_tofu_child_in_a_dataless_worktree_reads_the_launchers_router_policy`.
 
 **Project toolchains are declared, not sourced.** `_get_cmd_env` applies the
-project's `tofu.toolchains.json` after `apply_tool_paths`: installed toolchains'
-directories join the child's PATH (prepended, or appended for prefixes that must
-not shadow system programs) and its declared variables, for every command of
-that project and every Worker checkout. Locations must be on persistent storage
-(`/tmp` is refused), a missing install is skipped and named in
-`TOFU_TOOLCHAINS_MISSING` with a notice on exit 127, and a malformed registry
-refuses the command with the fix. No package is installed at environment-build
-time. Owner and contract: `lib/project_mod/toolchains.py`,
-[PROJECT_TOOLCHAINS.md](../PROJECT_TOOLCHAINS.md).
+project's `tofu.toolchains.json` after `apply_tool_paths` and after a managed
+task checkout's cache defaults: installed toolchains' directories join the
+child's PATH (prepended, or appended for prefixes that must not shadow system
+programs) and its declared variables, for every command of that project and
+every Worker checkout. Locations must be on persistent storage (`/tmp` is
+refused), a missing install is skipped and named in `TOFU_TOOLCHAINS_MISSING`
+with a notice on exit 127, and a malformed registry refuses the command with
+the fix. No package is installed at environment-build time. A declaration wins
+over the task's default `UV_CACHE_DIR`/`PIP_CACHE_DIR`/cache root, so a
+project that explicitly needs a persistent package or tool cache keeps it.
+Owner and contract: `lib/project_mod/toolchains.py`,
+[PROJECT_TOOLCHAINS.md](../PROJECT_TOOLCHAINS.md); task cache policy:
+[RESOURCE_CONTROL.md](../RESOURCE_CONTROL.md), "Worker command scratch and
+package caches".
+
+A task checkout's scratch survives a parent Stop or settlement while any
+`run_command(background=true)` child of that task is still running: delivery
+and discard hold on `background_commands.task_has_running_commands`, and the
+next pass after the last child exits reclaims the checkout and scratch. The
+parent's exit is not proof that the child stopped, and sibling commands share
+the task scratch. Verify
+`tests/storage/test_task_command_background_lifecycle.py`.
 
 ## Write and project boundaries
 

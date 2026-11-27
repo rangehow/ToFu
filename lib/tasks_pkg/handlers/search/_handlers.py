@@ -109,6 +109,92 @@ def _batch_progress_reporter(task, rn, round_entry, total, label_of):
     return _on_item
 
 
+def _search_batch_progress_reporter(task, rn, round_entry, total):
+    """Report one original query occurrence using the declared event fields.
+
+    The returned ``report(index, query, ok, diagnostic=None, refusal='')``
+    takes a zero-based ORIGINAL index, not the filtered runnable index. The
+    caller reports pre-admission refusals explicitly. ``ok`` is the executor
+    outcome; diagnostic reason refines it to the search-domain outcome. Only
+    allowlisted reason codes, never raw provider/exception text, enter detail.
+    The lock covers counting AND publication, so concurrent callers cannot
+    publish a decreasing batchDone. Other search execution owners may reuse it.
+    """
+    failure_reasons = {
+        'network_error', 'partial_network_error', 'deadline',
+        'no_usable_evidence', 'unrelated_serp', 'query_too_long',
+        'empty_query', 'invalid_query', 'cancelled', 'search_failed',
+    }
+    lock = threading.Lock()
+    done = 0
+
+    def report(index, query, ok, diagnostic=None, refusal=''):
+        nonlocal done
+        reason = refusal
+        if refusal:
+            ok = False
+        elif not ok:
+            reason = 'cancelled' if task.get('aborted') else 'search_failed'
+        elif isinstance(diagnostic, dict):
+            reason = diagnostic.get('reason') or ''
+            if reason == 'no_matches' and diagnostic.get('engine_errors'):
+                reason = 'partial_network_error'
+            if reason and reason != 'no_matches':
+                ok = False
+        if not isinstance(reason, str):
+            reason = 'search_failed'
+            ok = False
+        if reason and reason != 'no_matches' and reason not in failure_reasons:
+            reason = 'search_failed'
+        with lock:
+            done += 1
+            detail = f'{done}/{total} · [item {index + 1}] {query}'
+            if reason:
+                detail += f' ({reason})'
+            try:
+                event = build_event(
+                    EventType.TOOL_PROGRESS, roundNum=rn,
+                    toolCallId=(round_entry or {}).get('toolCallId', ''),
+                    toolName=(round_entry or {}).get('toolName') or '',
+                    detail=detail, batchItem=query, batchDone=done,
+                    batchTotal=total, batchOk=bool(ok))
+                start = (round_entry or {}).get('tStart')
+                if start is not None:
+                    event['tStart'] = start
+                append_event(task, event)
+            except Exception as error:
+                logger.warning('[Search] batch progress emit failed at idx=%d (non-fatal): %s',
+                               index, error)
+
+    return report
+
+
+def _prepare_web_search_batch(queries, freshness, batch_vertical):
+    """Keep every admitted input position, including explicit refusals."""
+    specs = []
+    for index, spec in enumerate(queries):
+        if isinstance(spec, dict):
+            query = spec.get('query')
+            item_freshness = spec.get('freshness', '') or freshness
+            vertical = spec.get('vertical') or batch_vertical
+        else:
+            query = spec
+            item_freshness = freshness
+            vertical = batch_vertical
+        original_query = query if isinstance(query, str) else ''
+        if not isinstance(query, str):
+            query, code = '', 'invalid_query'
+        else:
+            query = query.strip()
+            code = '' if query else 'empty_query'
+        refusal = ('Error: web_search requires a non-empty query string.' if code else
+                   oversized_query_refusal(query))
+        if refusal and not code:
+            code = 'query_too_long'
+        specs.append((index, query, item_freshness, vertical, code, refusal, original_query))
+    return specs
+
+
 # ══════════════════════════════════════════════════════════
 #  web_search — single + batch
 # ══════════════════════════════════════════════════════════
@@ -214,29 +300,23 @@ def _handle_web_search_batch(task, tc, fn_name, tc_id, fn_args, queries, rn, rou
     batch_vertical = fn_args.get('vertical', 'auto')
     ui_language = str(cfg.get('uiLang') or '')
 
-    query_specs = []  # list of (query_str, freshness_str, vertical_str)
-    for spec in queries:
-        if isinstance(spec, dict):
-            q = spec.get('query', '')
-            f = spec.get('freshness', '') or freshness
-            v = spec.get('vertical') or batch_vertical
-            if isinstance(q, str) and q.strip():
-                query_specs.append((q.strip(), f, v))
-        elif isinstance(spec, str) and spec.strip():
-            query_specs.append((spec.strip(), freshness, batch_vertical))
-    if not query_specs:
+    query_specs = _prepare_web_search_batch(queries, freshness, batch_vertical)
+    query_list = [q for _, q, _, _, _, _, _ in query_specs]
+    n = len(query_specs)
+    report = _search_batch_progress_reporter(task, rn, round_entry, n)
+    for index, _query, _f, _v, code, refusal, label in query_specs:
+        if refusal:
+            report(index, label, False, refusal=code)
+    if not any(query for query in query_list):
         tool_content = 'Error: "queries" must contain at least one {query} entry.'
         _finalize_tool_round(task, rn, round_entry, [{'type': 'error', 'content': tool_content}])
         return tc_id, tool_content, False
 
     search_core, format_search_for_tool_response = _load_search_backend()
-    query_list = [q for q, _, _ in query_specs]
-    n = len(query_list)
-    refusals = [oversized_query_refusal(q) for q in query_list]
-    runnable = [spec for spec, refusal in zip(query_specs, refusals) if not refusal]
+    runnable = [spec for spec in query_specs if not spec[5]]
 
     def _worker(spec):
-        q, f, v = spec
+        _index, q, f, v, _code, _refusal, _label = spec
         from lib.search.search_bridge import bind_search_browser
         from lib.site_doctor.ownership import search_knowledge_scope
         with bind_search_browser(
@@ -252,17 +332,20 @@ def _handle_web_search_batch(task, tc, fn_name, tc_id, fn_args, queries, rn, rou
                 q, user_question, f, **search_kwargs)
         return (q, results, search_diag, engine_breakdown, vertical_result)
 
+    def _on_item(_idx, spec, result, ok):
+        index, _query, _f, _v, _code, _refusal, label = spec
+        diagnostic = result[2] if result is not None else None
+        report(index, label, ok, diagnostic)
+
     ran = iter(run_batch_concurrent(runnable, _worker, max_workers=5, tag='Search',
                                     abort=lambda: bool(task.get('aborted')),
-                                    on_item=_batch_progress_reporter(
-                                        task, rn, round_entry, len(runnable),
-                                        lambda _idx, spec: spec[0])))
+                                    on_item=_on_item))
 
     all_display_results = []
     all_search_diags = []
     search_observations = []
     all_verticals = []
-    for q, refusal in zip(query_list, refusals):
+    for _index, q, _f, _v, _code, refusal, _label in query_specs:
         if refusal:
             search_observations.append(failed_search_observation(q, refusal))
             continue

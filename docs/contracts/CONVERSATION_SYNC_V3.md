@@ -1732,6 +1732,48 @@ ID under the authenticated owner, and stores the server projection. A video in
 `pdfTexts` and `videos` fields remain projection/read compatibility for old
 turns, but new unified uploads write `attachments` only.
 
+### Per-item tool progress
+
+Problem: a batch `tool_progress` could be present in the task event log while
+the ordinary chat projection and its lightweight SSE replay omitted it. A
+completed item is not a completed tool call. Decision: the Turn lifecycle folds
+structured item receipts into the existing `toolRounds` occurrence, addressed
+by the current attempt/task plus the real call ID and/or an unambiguous round
+ordinal. `_batchTotal` is the producer's reported total, `_batchDone` is the
+largest reported completion ordinal, and `_batchFailed` counts distinct
+ordinals with explicit `batchOk: false`. The total is never capped or replaced
+by a conflicting later total. Repeated and out-of-order receipts cannot regress
+or duplicate failures; an absent `batchOk` supplies no outcome. The existing
+round status and terminal result remain authoritative, even at `done == total`.
+A stopped task or settled round ignores a late item frame, including one that
+also carries a status transition; legacy completed rounds retain their result.
+If a live round's final item and terminal tool status share one frame, the item
+receipt is folded before the round settles. There is no new event type,
+subscription, authorization, or client requirement.
+Item receipts are structural updates, but capture reuses the prior immutable
+round graph when no lifecycle status changes; it freezes the current Stop flag
+separately so cancellation cannot reuse an older flag.
+
+The temporary `_batchFailedOrdinals` round field is a JSON string of integer
+ordinals, not item labels. As a string it participates in the existing
+`tool_round_payload_chars` accounting and a head insertion is one patch field
+replacement, not one operation per shifted element. A synthetic 100,000-failure
+set encoded as 588,896 UTF-8 bytes and the proxy charged 588,896 characters;
+this is a representation measurement, not whole-journal or production usage.
+There is no new item cap or silent truncation. The existing storage frame and
+settleable-snapshot fences still apply: a refused item patch cannot be falsely
+acknowledged as a text-only update. The latest projection drops the temporary
+ordinal set at round/attempt settlement, retaining the display counters;
+already committed patches and task events remain subject to their existing
+retention and deletion contracts. A legacy count without its ordinal evidence
+is only a lower bound. Item labels and details are not copied into the Turn
+activity timeline by this fold; the original task event retains its preexisting
+owner-scoped payload and retention. Alternative rejected: using item text for
+deduplication merges repeated queries and can retain credentials; replaying only
+the latest progress tick loses failures after coalescing or reconnect. Specs:
+`tests/turn_lifecycle/test_batch_progress_projection.py` and
+`frontend/src/conversation/presentation/view-model/batch-progress.test.ts`.
+
 `projection.activityTimeline` is the bounded execution-history sidecar for one
 Turn. Runtime task events remain the raw facts; the lifecycle folds only
 durable diagnostics — tool lifecycle, retry/compaction cycles, schema

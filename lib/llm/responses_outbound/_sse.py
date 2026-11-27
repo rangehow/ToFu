@@ -42,7 +42,7 @@ import time
 
 from lib.cost import responses_input_usage_evidence
 from lib.llm.responses_outbound._message_phase import capture_phase_messages
-from lib.llm.responses_replay import capture_replay_order
+from lib.llm.responses_replay import capture_custom_calls, capture_replay_order, custom_arguments
 from lib.llm.responses_outbound._reasoning import (
     ReasoningSummaryError,
     ReasoningSummaryReconciler,
@@ -178,8 +178,11 @@ class ResponsesSSETranslator:
     decision; when it is false no encrypted reasoning is retained.
     """
 
-    def __init__(self, model: str = '', *, reasoning_replay: bool = True):
+    def __init__(self, model: str = '', *, reasoning_replay: bool = True,
+                 allowed_custom_names=()):
         self.model = model
+        self.allowed_custom_names = frozenset(allowed_custom_names)
+        self._custom_emitted = set()
         self.reasoning_replay = bool(reasoning_replay)
         self._unreplayed_reasoning_noted = False
         # Function-call slots: how many function_call items have been seen
@@ -321,9 +324,14 @@ class ResponsesSSETranslator:
 
     def finalized_response_items(self, message: dict) -> list[dict]:
         """Bind terminal native order after canonical calls/text are assembled."""
-        return capture_replay_order(
+        items = capture_replay_order(
             self.response_output, message, self.response_items,
             tool_name_reverse=self.tool_name_reverse)
+        marker = capture_custom_calls(self.response_output, message,
+                                      tool_name_reverse=self.tool_name_reverse)
+        if marker:
+            items.append(marker)
+        return items
 
     def _observe_item_type(self, item) -> None:
         if not isinstance(item, dict):
@@ -331,7 +339,7 @@ class ResponsesSSETranslator:
         item_type = str(item.get('type') or '')
         if (not item_type
                 or item_type in _CAPTURE_ITEM_TYPES
-                or item_type in ('message', 'function_call')):
+                or item_type in ('message', 'function_call', 'custom_tool_call')):
             return
         if item_type not in self.unknown_item_types:
             self.unknown_item_types.add(item_type)
@@ -458,6 +466,21 @@ class ResponsesSSETranslator:
         if not isinstance(complete, str):
             return [], f'{event_type} complete arguments must be text'
         accumulated = self._slot_arguments.get(slot, '')
+        if self._slot_identity.get(slot, {}).get('kind') == 'custom_tool_call':
+            try:
+                complete.encode('utf-8')
+            except UnicodeError:
+                return [], f'{event_type} custom input must be valid UTF-8'
+            if not complete.startswith(accumulated):
+                return [], f'{event_type} complete input disagrees with streamed prefix for slot {slot}'
+            self._slot_arguments[slot] = complete
+            if slot in self._custom_emitted:
+                if complete != accumulated:
+                    return [], f'{event_type} changed completed custom input for slot {slot}'
+                return [], None
+            self._custom_emitted.add(slot)
+            return [self._chunk(delta={'tool_calls': [{'index': slot,
+                'function': {'arguments': custom_arguments(complete)}}]})], None
         if complete == accumulated:
             return [], None
         if not complete.startswith(accumulated):
@@ -479,8 +502,9 @@ class ResponsesSSETranslator:
     ) -> tuple[list[dict], str | None]:
         """Validate/fill final function items against their started slots."""
         chunks: list[dict] = []
+        seen_slots = set()
         for position, item in enumerate(output):
-            if item.get('type') != 'function_call':
+            if item.get('type') not in ('function_call', 'custom_tool_call'):
                 continue
             output_index = (output_indices[position]
                             if output_indices is not None
@@ -497,7 +521,12 @@ class ResponsesSSETranslator:
             if route_error or slot is None:
                 return [], (route_error or
                             f'{event_type} function call had no started slot')
+            if slot in seen_slots:
+                return [], f'{event_type} repeats a call slot'
+            seen_slots.add(slot)
             identity = self._slot_identity.get(slot, {})
+            if identity.get('kind') != item.get('type'):
+                return [], f'{event_type} call kind changed for slot {slot}'
             for field in ('call_id', 'name'):
                 value = item.get(field, '')
                 if not isinstance(value, str):
@@ -512,13 +541,27 @@ class ResponsesSSETranslator:
                     return [], (
                         f'{event_type} function_call.caller changed for slot '
                         f'{slot}')
-            if 'arguments' in item:
+            argument_field = 'input' if item.get('type') == 'custom_tool_call' else 'arguments'
+            if argument_field == 'input' and item.get('status') not in (None, 'completed'):
+                return [], f'{event_type} custom tool call is not completed'
+            if argument_field == 'input' and not isinstance(item.get('input'), str):
+                return [], f'{event_type} custom input must be text'
+            if argument_field in item:
                 completed, complete_error = self._complete_arguments(
-                    slot, item.get('arguments'), event_type)
+                    slot, item.get(argument_field), event_type)
                 if complete_error:
                     return [], complete_error
                 chunks.extend(completed)
         return chunks, None
+
+    def _custom_terminal_error(self, output):
+        """Every started custom call must have one authoritative terminal item."""
+        expected = sum(identity.get('kind') == 'custom_tool_call'
+                       for identity in self._slot_identity.values())
+        actual = sum(item.get('type') == 'custom_tool_call' for item in output)
+        if actual != expected or len(self._custom_emitted) != expected:
+            return 'terminal output does not account for every custom call'
+        return None
 
     # ──────────────────────────────────────────────────────────
 
@@ -626,7 +669,11 @@ class ResponsesSSETranslator:
                         item, output_index, added=True)))
                 except ReasoningSummaryError as error:
                     return self._protocol_error(str(error))
-            if item.get('type') == 'function_call':
+            if item.get('type') in ('function_call', 'custom_tool_call'):
+                is_custom = item.get('type') == 'custom_tool_call'
+                if is_custom and (not isinstance(item.get('name'), str)
+                                  or item['name'] not in self.allowed_custom_names):
+                    return self._protocol_error('unadvertised custom tool call')
                 raw_item_id = item.get('id')
                 item_id = '' if raw_item_id is None else raw_item_id
                 if not isinstance(item_id, str):
@@ -637,7 +684,7 @@ class ResponsesSSETranslator:
                         'function_call item.id exceeds the bounded identity size')
                 call_id = item.get('call_id', '')
                 name = item.get('name', '')
-                initial_arguments = item.get('arguments', '')
+                initial_arguments = item.get('input', '') if is_custom else item.get('arguments', '')
                 if initial_arguments is None:
                     initial_arguments = ''
                 if not isinstance(call_id, str):
@@ -677,6 +724,7 @@ class ResponsesSSETranslator:
                 elif item_id:
                     position_key = ('item_id', item_id)
                 identity = {
+                    'kind': item.get('type'),
                     'call_id': call_id,
                     'name': name,
                     'caller_present': caller_present,
@@ -726,7 +774,7 @@ class ResponsesSSETranslator:
                     'id': call_id,
                     'type': 'function',
                     'function': {'name': name,
-                                 'arguments': initial_arguments},
+                                 'arguments': '' if is_custom else initial_arguments},
                 }
                 if caller_present:
                     tool_call['caller'] = (dict(raw_caller)
@@ -741,7 +789,8 @@ class ResponsesSSETranslator:
                         caller['agent_name'] = str(agent['agent_name'])
                 out.append(self._chunk(delta={'tool_calls': [tool_call]}))
 
-        elif etype == 'response.function_call_arguments.delta':
+        elif etype in ('response.function_call_arguments.delta',
+                       'response.custom_tool_call_input.delta'):
             delta = event.get('delta', '')
             if delta is None:
                 delta = ''
@@ -755,13 +804,20 @@ class ResponsesSSETranslator:
             if slot is None:
                 return self._protocol_error(
                     'function_call_arguments.delta arrived before a function call')
+            is_custom = etype == 'response.custom_tool_call_input.delta'
+            if (self._slot_identity.get(slot, {}).get('kind') == 'custom_tool_call') != is_custom:
+                return self._protocol_error('call argument event kind does not match slot')
+            if slot in self._custom_emitted:
+                return self._protocol_error('custom input delta arrived after completion')
             self._slot_arguments[slot] = (
                 self._slot_arguments.get(slot, '') + delta)
-            out.append(self._chunk(delta={'tool_calls': [{
-                'index': slot,
-                'function': {'arguments': delta}}]}))
+            if not is_custom:
+                out.append(self._chunk(delta={'tool_calls': [{
+                    'index': slot,
+                    'function': {'arguments': delta}}]}))
 
-        elif etype == 'response.function_call_arguments.done':
+        elif etype in ('response.function_call_arguments.done',
+                       'response.custom_tool_call_input.done'):
             slot, route_error = self._slot_for(event)
             if route_error:
                 return self._protocol_error(
@@ -769,8 +825,11 @@ class ResponsesSSETranslator:
             if slot is None:
                 return self._protocol_error(
                     'function_call_arguments.done arrived before a function call')
+            is_custom = etype == 'response.custom_tool_call_input.done'
+            if (self._slot_identity.get(slot, {}).get('kind') == 'custom_tool_call') != is_custom:
+                return self._protocol_error('call argument event kind does not match slot')
             completed, complete_error = self._complete_arguments(
-                slot, event.get('arguments'), etype)
+                slot, event.get('input' if is_custom else 'arguments'), etype)
             if complete_error:
                 return self._protocol_error(complete_error)
             out.extend(completed)
@@ -781,7 +840,7 @@ class ResponsesSSETranslator:
                 return self._protocol_error(
                     'output_item.done item must be an object')
             self._observe_item_type(item)
-            if item.get('type') == 'function_call':
+            if item.get('type') in ('function_call', 'custom_tool_call'):
                 completed, complete_error = (
                     self._reconcile_terminal_function_calls(
                         [item], etype,
@@ -812,6 +871,9 @@ class ResponsesSSETranslator:
                 response_output, etype)
             if complete_error:
                 return self._protocol_error(complete_error)
+            custom_error = self._custom_terminal_error(response_output)
+            if custom_error:
+                return self._protocol_error(custom_error)
             out.extend(completed)
             finish = 'tool_calls' if self._tc_count > 0 else 'stop'
             text_chunks, text_error = self._reconcile_terminal_text(response_output)
@@ -847,6 +909,9 @@ class ResponsesSSETranslator:
                 response_output, etype)
             if complete_error:
                 return self._protocol_error(complete_error)
+            custom_error = self._custom_terminal_error(response_output)
+            if custom_error:
+                return self._protocol_error(custom_error)
             out.extend(completed)
             details = resp.get('incomplete_details')
             if not isinstance(details, dict):

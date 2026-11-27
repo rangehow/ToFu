@@ -10,7 +10,7 @@ import math
 from lib.conversation_sync.settled_rows import is_settled, memo_get, memo_put
 
 from lib.llm.llm_errors import LocalRequestPreparationError
-from lib.llm.responses_replay import REPLAY_ORDER_TYPE
+from lib.llm.responses_replay import CUSTOM_CALLS_TYPE, REPLAY_ORDER_TYPE
 from lib.llm.responses_state_origin import STATE_ORIGIN_TYPE
 
 from dataclasses import dataclass, field
@@ -340,7 +340,7 @@ def message_losses(msg, protocol, *, replay_reasoning=False, replay_types=frozen
         if not isinstance(item, dict) or not isinstance(item.get('type'), str):
             raise ProtocolConversionError('native_content_object_required')
         kind = item['type']
-        if kind in (REPLAY_ORDER_TYPE, STATE_ORIGIN_TYPE):
+        if kind in (REPLAY_ORDER_TYPE, STATE_ORIGIN_TYPE, CUSTOM_CALLS_TYPE):
             # Derived private order proof or state provenance, never
             # executable provider input.
             continue

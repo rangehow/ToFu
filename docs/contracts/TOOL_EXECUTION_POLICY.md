@@ -261,9 +261,12 @@ adapter-observed HTTP sends and a complete, consistent redirect history. Its
 proof names the original and rewritten URLs, every contributing request
 (including a separately certified declared alternate), the fetch kind and an
 identity over every current `SearchConfig` field (callable ports contribute
-their object identity). It must be a complete,
-explicitly public response without credentialed request headers, cookies,
-`Set-Cookie`, `Vary`, or a private/no-store/no-cache directive. Private
+their object identity). It must be explicitly public and either complete, or
+an HTML-head range whose 206 response has a coherent zero-based interval and
+length matching the request and the actually received bytes. Credentialed
+request headers, cookies,
+`Set-Cookie`, `Vary`, and private/no-store/no-cache directives cannot enter
+the shared cache. Private
 browser, authenticated and reader content is not admitted into this
 cross-owner shared cache. On lookup the current fingerprint must match and the
 single existing blocklist matcher checks the current request and every proved

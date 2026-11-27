@@ -673,3 +673,51 @@ def test_malformed_call_policy_fails_closed_before_wire(source):
                          'https://start.example/start')
     assert result is None and diag['reason'] == 'skip_domain'
     assert sends == []
+
+
+def test_declared_public_range_head_can_be_reused_without_claiming_full_page(source):
+    config, sends = source
+    url = 'https://start.example/date'
+    original = config.requests_transport
+    def transport(adapter, wire_send, request, **kwargs):
+        response = original(adapter, wire_send, request, **kwargs)
+        if request.url == 'https://blocked.example/date':
+            response.status_code = 206
+            size = len(response.content)
+            response.headers['Content-Range'] = f'bytes 0-{size - 1}/{size + 20}'
+            response.headers['Content-Length'] = str(size)
+        return response
+    config = replace(config, requests_transport=transport)
+    with bind_call_config(config):
+        assert core.get_publish_date_from_url(url) == '2024-04-03'
+        assert core.get_publish_date_from_url(url) == '2024-04-03'
+    assert sends == [url, 'https://blocked.example/date']
+    with bind_call_config(replace(config, skip_domains={'blocked.example'})):
+        assert core.get_publish_date_from_url(url) == ''
+    assert sends == [url, 'https://blocked.example/date', url]
+
+
+@pytest.mark.parametrize('content_range,length', [
+    ('bytes 1-9/20', '9'),
+    ('bytes 0-9/9', '10'),
+    ('bytes 0-20480/20481', '20481'),
+    ('bytes 0-9/20', '9'),
+    ('bytes 0-9/20', '10'),  # coherent headers but a different observed body length
+    ('bytes 0-9/*', '10'),
+])
+def test_unproven_206_head_interval_is_never_cached(source, content_range, length):
+    config, sends = source
+    url = 'https://start.example/date'
+    original = config.requests_transport
+    def transport(adapter, wire_send, request, **kwargs):
+        response = original(adapter, wire_send, request, **kwargs)
+        if request.url == 'https://blocked.example/date':
+            response.status_code = 206
+            response.headers['Content-Range'] = content_range
+            response.headers['Content-Length'] = length
+        return response
+    config = replace(config, requests_transport=transport)
+    with bind_call_config(config):
+        assert core.get_publish_date_from_url(url) == '2024-04-03'
+        assert core.get_publish_date_from_url(url) == '2024-04-03'
+    assert sends == [url, 'https://blocked.example/date'] * 2

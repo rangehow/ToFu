@@ -959,8 +959,9 @@ def get_publish_date_from_url(url, timeout=8):
                 html_head = b''.join(chunks).decode('utf-8', errors='replace')
             finally:
                 resp.close()
+            proof = capture.certify(resp, observed_bytes=total)
             _html_head_cache.put(url, html_head,
-                                 provenance=capture.bind_result(capture.certify(resp), html_head))
+                                 provenance=capture.bind_result(proof, html_head))
             return extract_html_publish_date(html_head)
     except Exception as e:
         logger.debug('[Fetch] publish date HEAD request failed for %s: %s', url[:80], e, exc_info=True)

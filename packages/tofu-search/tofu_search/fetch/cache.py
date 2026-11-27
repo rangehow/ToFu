@@ -127,6 +127,19 @@ def _directives(response):
         response.headers.get('Cache-Control', '')).items()}
 
 
+def _valid_head_range(response, request, observed_bytes):
+    """Accept only an explicit, coherent zero-based head byte range."""
+    requested = re.fullmatch(r'bytes=0-(\d+)', request.headers.get('Range', ''), re.I)
+    returned = re.fullmatch(r'bytes 0-(\d+)/(\d+)',
+                            response.headers.get('Content-Range', ''), re.I)
+    length = response.headers.get('Content-Length', '')
+    if not requested or not returned or not length.isdigit():
+        return False
+    last, total = int(returned.group(1)), int(returned.group(2))
+    return (last <= int(requested.group(1)) and total > last
+            and int(length) == last + 1 and observed_bytes == int(length))
+
+
 def _freshness(response, received_at):
     """Return (admitted, expiry) under the origin's stated HTTP freshness."""
     directives = _directives(response)
@@ -226,14 +239,15 @@ class FetchCacheCapture:
                                      response.status_code, tuple(sorted(response.headers.items())),
                                      method, body, time.time()))
 
-    def certify(self, response, *, start_url=None, kind=None):
+    def certify(self, response, *, start_url=None, kind=None, observed_bytes=None):
         """Fail closed if an unusual response cannot establish provenance."""
         try:
-            return self._certify(response, start_url=start_url, kind=kind)
+            return self._certify(response, start_url=start_url, kind=kind,
+                                 observed_bytes=observed_bytes)
         except Exception:
             return None
 
-    def _certify(self, response, *, start_url=None, kind=None):
+    def _certify(self, response, *, start_url=None, kind=None, observed_bytes=None):
         """Certify one response/history against this scope's actual sends.
 
         ``start_url`` names the alternate for a second contributing request;
@@ -300,9 +314,12 @@ class FetchCacheCapture:
                 return None
             if expiry is not None:
                 expiries.append(expiry)
-            # HTTP 206 is a partial representation and never evidence of a
-            # complete source entry, even for the lightweight head cache.
-            if item.headers.get('Content-Range'):
+            # A coherent 206 may represent only the explicitly requested
+            # head, never a complete page or a different byte interval.
+            head_range = (kind == 'head' and index == len(chain) - 1
+                          and item.status_code == 206
+                          and _valid_head_range(item, record.request, observed_bytes))
+            if 'Content-Range' in item.headers and not head_range:
                 return None
             urls.append(record.url)
             if index < len(chain) - 1:
@@ -310,7 +327,7 @@ class FetchCacheCapture:
                 if (item.status_code not in (301, 302, 303, 307, 308) or not location
                         or _wire_url(urljoin(item.url, location)) != _wire_url(records[index + 1].url)):
                     return None
-            elif item.status_code != 200:
+            elif item.status_code != 200 and not head_range:
                 return None
         directives = _directives(response)
         if 'public' not in directives or directives['public'] is not None:

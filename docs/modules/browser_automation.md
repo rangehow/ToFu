@@ -332,6 +332,35 @@ Alternatives considered: moving the registry into the execution host would requi
 
 Verification: `tests/browser/test_browser_bridge_relay.py` drives a real separate owner process (availability, owner scoping, protocol snapshot, command round trip), token refusal, missing owner, cancellation withdrawal and role selection. The desktop bridge uses the same transport (`lib/runtime/loopback_relay.py`) through its own relay ([remote execution](remote_execution.md#bridge-owner-across-the-apiexecution-split)).
 
+### Task Stop at the browser queue
+
+Problem: a task's Stop event reached `BrowserToolRuntime` but not its sender;
+a command could remain claimable or accept a late receipt while the task was
+stopping. Even with the event forwarded, the queue's wait thread and an
+extension poll can run concurrently.
+
+Decision: the runtime passes the same task event through the existing
+owner/device queue facade. The queue owner checks that borrowed event at claim
+and settlement under its existing command lock; the first accepted receipt
+wins, and an owner/device mismatch cannot settle or cancel another command.
+A Stop observed before claim withdraws that command; a Stop observed after
+claim withdraws its wait and rejects a later receipt, but cannot undo an
+external action already handed to the extension. The local event check is the
+claim/settlement linearization point. In the split-host case the relay's EOF
+signals the owner-side event, so the owner can only act once it observes that
+signal; no transport can retract an action already claimed. A receipt accepted
+before Stop cannot be replaced by a duplicate; whether it has reached the tool
+collector before Stop remains a separate execution-settlement decision. Task/Turn
+terminal publication stays with the existing execution owner.
+
+Alternatives rejected: a second cancellation registry or timeout would create
+another authority; merely cancelling the waiter leaves a claim/receipt race;
+pretending claimed browser effects were undone is not truthful. Callers whose
+custom sender receives a runtime with a cancellation event must accept the
+existing `cancel_event` keyword; callers without an event retain the prior sender
+call shape. Verify `test_browser_task_queue_stop.py`, queue ownership, Turn and
+approval/consumer neighbors with fake devices and no network.
+
 ### Agent connection failures
 
 Problem: an extension may disconnect after tool discovery or environment composition. Plain-text connection errors were then settled as successful `browser_list_tabs` calls, including inside a child agent's `execute_tools` batch.

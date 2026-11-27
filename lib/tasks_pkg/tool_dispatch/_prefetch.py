@@ -43,10 +43,17 @@ def _speculative_approval_safe(task, name, call_id, args):
         from lib.tasks_pkg.tool_dispatch._flags import _task_confirmation_tools
         environment = task.get('_tool_env')
         if environment is not None:
-            # A failed custom-environment partition is not evidence that a
-            # confirmation name is absent; keep the call for the worker.
-            getattr(environment, 'confirmation_names', ())
-        if name not in _task_confirmation_tools(task):
+            # Materialize the task-local partition. A failed read is not
+            # evidence that a confirmation name is absent, and a custom
+            # write classification must never become speculative IO.
+            env_writes = set(getattr(environment, 'write_names', ()) or ())
+            env_confirmations = set(
+                getattr(environment, 'confirmation_names', ()) or ())
+            if name in env_writes:
+                return False
+        else:
+            env_confirmations = set()
+        if name not in _task_confirmation_tools(task) and name not in env_confirmations:
             return True
         from lib.tasks_pkg.invocation import is_child_invocation
         if is_child_invocation(task):

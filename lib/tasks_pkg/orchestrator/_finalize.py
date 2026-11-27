@@ -1273,6 +1273,95 @@ def _strip_end_turn_control_token(task: dict[str, Any], tid: str) -> None:
         logger.warning('[%s] END_TURN strip failed: %s', tid, _et_e)
 
 
+def _surface_terminal_tool_rejection(
+    task: dict[str, Any], *, model: str, tid: str,
+) -> None:
+    """Stamp a last pre-execution rejection on the finalizer's live task."""
+    # A rejected tool never ran.  If it is the turn's last terminal act, expose
+    # the typed cause instead of settling a substantively incomplete task as a
+    # silent success.  Only ``kind='hallucinated'`` means the tool was absent;
+    # checkpoint, approval, mode, hook, and argument refusals are distinct.
+    # User/task abort always outranks a preceding refusal and must not be
+    # rewritten into a tool error during the final sweep.
+    if not task.get('error'):
+        try:
+            _task_was_aborted = bool(task.get('aborted')) or str(
+                task.get('status') or '').lower() in {
+                    'aborted', 'interrupted',
+                } or str(task.get('finishReason') or '').lower() in {
+                    'aborted', 'interrupted', 'user_abort',
+                }
+            if not _task_was_aborted:
+                from lib.tool_results.tool_rejection import (
+                    is_unavailable_tool_rejection,
+                    rejection_reason,
+                    rejection_tool_name,
+                    terminal_tool_rejection,
+                )
+                _rej_tail, _rj = terminal_tool_rejection(
+                    task.get('toolRounds') or [])
+
+                # A successful sibling cannot prove a guarded command in the
+                # same execution batch ran. Preserve that conditional blocker.
+                from lib.tasks_pkg.stream_handler._intent_stall import (
+                    known_external_blocker,
+                )
+                from lib.tool_results.tool_rejection import tool_rejection_descriptor
+                _blocked = known_external_blocker(task)
+                if _rj is None and _blocked is not None:
+                    _rj = _blocked
+                    _rej_tail = next(
+                        entry for entry in reversed(task.get('toolRounds') or [])
+                        if tool_rejection_descriptor(entry) == _blocked)
+            else:
+                _rej_tail, _rj = None, None
+            if _rej_tail is not None and _rj is not None:
+                _bad = rejection_tool_name(_rej_tail, _rj) or '(unnamed tool)'
+                _reason = rejection_reason(_rej_tail, _rj)
+                _unavailable = is_unavailable_tool_rejection(_rej_tail)
+                _error_kind = (
+                    'tool_not_available' if _unavailable
+                    else 'tool_call_rejected')
+                if _unavailable:
+                    _detail = (
+                        f'The model tried to call `{_bad}`, which is not in '
+                        f'this turn\'s toolset, and the turn ended without '
+                        f'any tool running afterwards.')
+                else:
+                    _detail = _reason or (
+                        f'`{_bad}` was blocked before execution '
+                        f'({_rj.get("kind") or "unspecified_rejection"}).')
+                from lib.error_envelope import make_envelope
+                from lib.turn_lifecycle import automatic_recovery_blocker
+                _extensions = {'rejection': dict(_rj)}
+                _blocker = automatic_recovery_blocker(_extensions)
+                if _blocker is not None:
+                    _extensions.update(
+                        retryPolicy=_blocker['retryPolicy'],
+                        condition=_blocker.get('condition'),
+                        autoRetryExhausted=True,
+                    )
+                task['error'] = make_envelope(
+                    _error_kind,
+                    detail=_detail,
+                    model=model or '',
+                    context='tool-dispatch',
+                    source='orchestrator._finalize',
+                    raw=(f'kind={_rj.get("kind")!r}, tool={_bad!r}'),
+                    retryable=bool(_rj.get('retryable', False)),
+                    extensions=_extensions,
+                )
+                logger.warning(
+                    '[%s] conv=%s Task ended on tool rejection kind=%s '
+                    'tool=%r — surfacing %s instead of a silent success',
+                    tid, task.get('convId', '') or '', _rj.get('kind'),
+                    _bad, _error_kind)
+        except Exception as _e_tna:
+            logger.warning('[%s] terminal tool-rejection classification failed '
+                           '(task still settles, reason renders generic): %s',
+                           tid, _e_tna, exc_info=True)
+
+
 def _finalize_and_emit_done(task: dict[str, Any], *, model: str, preset: str, thinking_depth: str | None, cfg: dict[str, Any],
                             last_finish_reason, last_usage, last_stream_result,
                             accumulated_usage, api_rounds,
@@ -1399,90 +1488,8 @@ def _finalize_and_emit_done(task: dict[str, Any], *, model: str, preset: str, th
         logger.warning('[%s] dangling-tool-round sweep failed (non-fatal): %s',
                        tid, _sweep_err, exc_info=True)
 
-    # ── Visible outcome for a terminal pre-execution rejection ──
-    # A rejected tool never ran.  If it is the turn's last terminal act, expose
-    # the typed cause instead of settling a substantively incomplete task as a
-    # silent success.  Only ``kind='hallucinated'`` means the tool was absent;
-    # checkpoint, approval, mode, hook, and argument refusals are distinct.
-    # User/task abort always outranks a preceding refusal and must not be
-    # rewritten into a tool error during the final sweep.
-    if not task.get('error'):
-        try:
-            _task_was_aborted = bool(task.get('aborted')) or str(
-                task.get('status') or '').lower() in {
-                    'aborted', 'interrupted',
-                } or str(task.get('finishReason') or '').lower() in {
-                    'aborted', 'interrupted', 'user_abort',
-                }
-            if not _task_was_aborted:
-                from lib.tool_results.tool_rejection import (
-                    is_unavailable_tool_rejection,
-                    rejection_reason,
-                    rejection_tool_name,
-                    terminal_tool_rejection,
-                )
-                _rej_tail, _rj = terminal_tool_rejection(
-                    task.get('toolRounds') or [])
-
-                # A successful sibling cannot prove a guarded command in the
-                # same execution batch ran. Preserve that conditional blocker.
-                from lib.tasks_pkg.stream_handler._intent_stall import (
-                    known_external_blocker,
-                )
-                from lib.tool_results.tool_rejection import tool_rejection_descriptor
-                _blocked = known_external_blocker(task)
-                if _rj is None and _blocked is not None:
-                    _rj = _blocked
-                    _rej_tail = next(
-                        entry for entry in reversed(task.get('toolRounds') or [])
-                        if tool_rejection_descriptor(entry) == _blocked)
-            else:
-                _rej_tail, _rj = None, None
-            if _rej_tail is not None and _rj is not None:
-                _bad = rejection_tool_name(_rej_tail, _rj) or '(unnamed tool)'
-                _reason = rejection_reason(_rej_tail, _rj)
-                _unavailable = is_unavailable_tool_rejection(_rej_tail)
-                _error_kind = (
-                    'tool_not_available' if _unavailable
-                    else 'tool_call_rejected')
-                if _unavailable:
-                    _detail = (
-                        f'The model tried to call `{_bad}`, which is not in '
-                        f'this turn\'s toolset, and the turn ended without '
-                        f'any tool running afterwards.')
-                else:
-                    _detail = _reason or (
-                        f'`{_bad}` was blocked before execution '
-                        f'({_rj.get("kind") or "unspecified_rejection"}).')
-                from lib.error_envelope import make_envelope
-                from lib.turn_lifecycle import automatic_recovery_blocker
-                _extensions = {'rejection': dict(_rj)}
-                _blocker = automatic_recovery_blocker(_extensions)
-                if _blocker is not None:
-                    _extensions.update(
-                        retryPolicy=_blocker['retryPolicy'],
-                        condition=_blocker.get('condition'),
-                        autoRetryExhausted=True,
-                    )
-                task['error'] = make_envelope(
-                    _error_kind,
-                    detail=_detail,
-                    model=model or '',
-                    context='tool-dispatch',
-                    source='orchestrator._finalize',
-                    raw=(f'kind={_rj.get("kind")!r}, tool={_bad!r}'),
-                    retryable=bool(_rj.get('retryable', False)),
-                    extensions=_extensions,
-                )
-                logger.warning(
-                    '[%s] conv=%s Task ended on tool rejection kind=%s '
-                    'tool=%r — surfacing %s instead of a silent success',
-                    tid, task.get('convId', '') or '', _rj.get('kind'),
-                    _bad, _error_kind)
-        except Exception as _e_tna:
-            logger.warning('[%s] terminal tool-rejection classification failed '
-                           '(task still settles, reason renders generic): %s',
-                           tid, _e_tna, exc_info=True)
+    # Classify against the same live task after the unfinished-round sweep.
+    _surface_terminal_tool_rejection(task, model=model, tid=tid)
 
     try:
         from lib.tasks_pkg.compaction._settlement import settle_compaction_usage

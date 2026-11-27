@@ -219,20 +219,38 @@ cannot establish useful search coverage.
 qualifying a new source, endpoint, region or transport. Every received engine
 batch, including DDG/Brave retries and browser recovery, passes the same
 identifier-based unrelated-SERP admission as the first wave before fetch or
-ranking. A whole unrelated batch is diagnosed and excluded; a mixed batch with
-a real identifier remains eligible under the existing per-result verdicts.
-This does not add an identifier rule or make a lexical match factual proof.
-`tests/test_recovery_unrelated_serp_gate.py` exercises all three recovery paths,
-both wholly unrelated Chinese locale results and mixed batches, with no network.
+ranking. Before that check, each listing is evaluated against the call-bound
+canonical `skip_domains` operator policy, including its fail-closed treatment
+of indeterminate URLs and rules. Blocked listings cannot vouch for the rest of
+the batch; neither their title, snippet, URL nor provider body reaches the
+check or its diagnostics. The original batch still goes to the existing
+candidate accumulator after the check, where the same policy is reapplied;
+this preserves original source ranks, duplicate observations and site
+constraints rather than renumbering filtered rows. Per-engine
+`engine_blocklist_rejected` counts are observations, including duplicates and
+rows also outside site constraints, not URLs or evidence of a network request.
+Empty and all-blocked responses remain distinct.
+
+A wholly unrelated remaining batch is diagnosed and excluded; a mixed batch
+with an allowed identifier remains eligible under the existing per-result
+verdicts. This does not add an identifier rule, make a lexical match factual
+proof, or guarantee that unrelated allowed rows are never fetched.
+`tests/test_skipdomain_serp_admission.py` exercises this ordering, source
+attribution, encoded bans, duplicates, and first/recovery waves with DNS and
+socket calls forbidden. `tests/test_recovery_unrelated_serp_gate.py` also
+exercises all three recovery paths without network.
 Compare representative queries on the same declared route and retain the original response evidence.
 A host alias that redirects to the same service is not an independent source;
 a different serialization of the same listings does not improve coverage.
 Keep transport outcomes separate from lexical uncertainty and factual support.
 Missing a benchmark's reference URL does not prove a result is irrelevant.
 
-**Alternatives rejected:** changing defaults from one successful request,
-treating query echo as a relevance check, or adding retry paths solely because
-another implementation lists them. Community implementations inform hypotheses;
+**Alternatives rejected:** filtering the accumulator's input before the batch
+check would renumber provider ranks and discard original observations; keeping
+banned listings in the check lets them authorize unrelated rows. Also rejected:
+changing defaults from one successful request, treating query echo as a
+relevance check, or adding retry paths solely because another implementation
+lists them. Community implementations inform hypotheses;
 their availability claims still need verification on the intended route.
 
 ## Source URL fidelity

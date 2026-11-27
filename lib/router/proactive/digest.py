@@ -4,8 +4,8 @@ Owner: docs/ROUTER.md R10 reporting rules. At the owner's digest time (default
 21:00), assemble from durable records: open decisions (blocking first, then
 oldest), overdue commitments, open faults, verified deliveries since the last
 digest, projects active but silent, and daily figures. Skipped when empty.
-Delivered through the outbox to every enabled command chat (大象, 微信, …), or
-as an in-app report Turn in the Global Router conversation.
+Attempts to enqueue to enabled command chats (大象, 微信, …); if no enqueue
+returns, attempts an in-app report Turn in the Global Router conversation.
 
 Every section names concrete subjects (count, project, conversation, first-seen
 or due time) and uses the owner's UI language for its own copy; the internal
@@ -249,33 +249,54 @@ def run_digest(task, *, client=None, now=None):
     text, counts = assemble_digest(owner, client=client, now=now, task=task)
     if text is None:
         return True, 'Nothing to digest; skipped.'
-    # Deliver through the outbox to every enabled command chat; a failing
-    # channel never blocks the others, and no channel falls back in-app.
+    # The outbox call and fallback condition are unchanged: a returned item
+    # prevents fallback, even when its durable state reports failure.
     day = (now or datetime.now()).strftime('%Y-%m-%d')
     from lib.channels.outbox import enqueue
-    sent, failed = [], []
+    from lib.channels.model import ChannelError, OutboxItem
+    returned, failed, observed = [], [], []
     for channel, label, command_chat in _push_command_chats(owner, client):
         try:
-            enqueue(owner, command_chat, text,
-                    idempotency_key=f'digest:{owner}:{day}:{channel}',
-                    origin={'initiator': 'system', 'kind': 'digest'},
-                    authority='owner')
-            sent.append(label)
-        except Exception:
+            item = enqueue(owner, command_chat, text,
+                           idempotency_key=f'digest:{owner}:{day}:{channel}',
+                           origin={'initiator': 'system', 'kind': 'digest'},
+                           authority='owner')
+        except Exception as error:
             logger.warning('[Digest] outbox enqueue failed channel=%s', channel, exc_info=True)
+            # Only inspect the known exception's plain data; do not execute
+            # arbitrary properties on a caller-supplied exception or result.
+            code = dict.get(error.__dict__, 'code') if type(error) is ChannelError else None
+            detail = 'idempotency_conflict' if type(code) is str and code == 'idempotency_conflict' else 'error'
+            observed.append(f'{label}=enqueue failed ({detail}; commit/delivery unknown)')
             failed.append(label)
-    if sent:
-        result = f'Digest sent to {", ".join(sent)}: {counts}'
-        if failed:
-            result += f' (failed: {", ".join(failed)})'
-        return True, result
+            continue
+        returned.append(label)
+        state = dict.get(item.__dict__, 'state') if type(item) is OutboxItem else None
+        if type(state) is not str:
+            state = None
+        if state == 'sent':
+            display = 'marked sent'
+        elif state in ('draft', 'queued', 'sending', 'unknown', 'failed', 'discarded'):
+            display = state
+        else:
+            display = 'status unavailable'
+        observed.append(f'{label}={display}')
+        if state in ('failed', 'discarded'):
+            failed.append(label)
+    details = ', '.join(observed)
+    if returned:
+        prefix = 'FAILED: ' if failed else ''
+        return True, (f'{prefix}Digest outbox results: {details}; '
+                      f'these states do not prove recipient delivery: {counts}')
+    reason = (f'FAILED: Digest enqueue results: {details}' if failed
+              else 'No available command chat')
     # In-app fallback: a report Turn in the Global Router conversation.
     from lib.router.binding import global_router
     from lib.conversations.coordinator_reports import CoordinatorReports
     from lib.router.home import router_home_path
     router = global_router(owner, create=False, client=client)
     if router['availability'] != 'available':
-        return False, 'No Global Router and no enabled command chat; digest not delivered.'
+        return False, f'{reason}; in-app fallback unavailable (Global Router unavailable).'
     home = router_home_path(owner)
     reports = CoordinatorReports(owner, home, client=client)
     scope = {'owner': owner, 'projectPath': home,
@@ -283,10 +304,7 @@ def run_digest(task, *, client=None, now=None):
     reports.publish(scope, {'kind': 'progress',
                             'title': f'{messages(counts.get("language"))["title"]} {day}',
                             'message': text, 'idempotency_key': f'digest:{owner}:{day}'})
-    result = f'Digest published in-app: {counts}'
-    if failed:
-        result += f' (failed: {", ".join(failed)})'
-    return True, result
+    return True, f'{reason}; in-app report publish returned: {counts}'
 
 
 __all__ = ['assemble_digest', 'run_digest']

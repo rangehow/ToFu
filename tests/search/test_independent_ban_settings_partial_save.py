@@ -2,8 +2,9 @@
 
 This is an audit-only executable reproduction, not a production fix. It uses a
 scratch config root and a Quart application context; no network, credentials,
-production state or real banned domain is involved. Pinned-main behavior is
-intentionally asserted as a defect so the checkpoint remains reproducible.
+production state or real banned domain is involved. The strict xfail states the
+intended behavior, not the defect; use --runxfail to reproduce the red test on
+pinned main. Earlier checkpoints retain the original observational evidence.
 """
 from __future__ import annotations
 
@@ -18,7 +19,8 @@ from quart import Quart
 pytestmark = pytest.mark.unit
 
 
-def test_partial_search_save_drops_an_operator_ban_on_pinned_main(monkeypatch, tmp_path):
+@pytest.mark.xfail(strict=True, reason='old pin loses an omitted operator-ban list')
+def test_partial_search_save_preserves_an_operator_ban(monkeypatch, tmp_path):
     def no_net(*_a, **_k):
         raise AssertionError('this audit must not use a socket or DNS')
     monkeypatch.setattr(socket.socket, 'connect', no_net)
@@ -33,12 +35,13 @@ def test_partial_search_save_drops_an_operator_ban_on_pinned_main(monkeypatch, t
 
     import lib
     import routes.config as config_route
-    from lib.config_dir import config_path
     from lib.search import saved_domain_lists, search_settings
     from lib.search.url_access import blocked_url_message
 
-    store = Path(config_path('server_config.json'))
+    store = tmp_path / 'isolated-config' / 'server_config.json'
     store.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config_route, '_SERVER_CONFIG_PATH', str(store))
+    monkeypatch.setattr(lib, '_SERVER_CONFIG_PATH', str(store))
     rule = 'good.example.test/private'
     store.write_text(json.dumps({'search': {
         'skip_domains': [rule],
@@ -71,7 +74,7 @@ def test_partial_search_save_drops_an_operator_ban_on_pinned_main(monkeypatch, t
 
     saved = json.loads(store.read_text())['search']
     # Rebind as a fresh reader process would, then use the real URL hook.
-    lib.SKIP_DOMAINS = saved_domain_lists.saved_skip_domains(saved)
+    monkeypatch.setattr(lib, 'SKIP_DOMAINS', saved_domain_lists.saved_skip_domains(saved))
     after = {
         'saved': saved.get('skip_domains'),
         'effective_bans': sorted(lib.SKIP_DOMAINS),
@@ -79,7 +82,6 @@ def test_partial_search_save_drops_an_operator_ban_on_pinned_main(monkeypatch, t
             'https://good.example.test/private/doc') is not None,
     }
 
-    # Known pinned-main defect reported to the coordinator. A correct owner fix
-    # must preserve `skip_domains` here and make this assertion fail, so the
-    # audit checkpoint is updated against the fixed pin in a separate review.
-    assert after == {'saved': None, 'effective_bans': [], 'refuses': False}
+    # Desired contract: omitted means preserve, [] means explicit clear.
+    # Old pin incorrectly returns {None, [], False}; --runxfail reports red.
+    assert after == {'saved': [rule], 'effective_bans': [rule], 'refuses': True}

@@ -39,6 +39,14 @@ owner questions and actionable Worker states, and drops old tool receipts and
 polling snapshots. The working-set bound and the state-first summary are one
 policy.
 
+**Continuity window cap (owner decision 2026-11-27).** A task's admission window
+never grows above the window recorded on its previous round. A fallback or a
+model switch to a larger route therefore keeps the working window the task
+already built its context for; starting a new conversation adopts the larger
+route. The cap only lowers the admission window and never raises a physical
+limit. A route smaller than the previous window wins unchanged, and the first
+round has no previous window to cap.
+
 **Timing, not just break-even.** Positive savings against “never compact” do not
 prove that now is cheaper than waiting. Compare equal future work, including:
 

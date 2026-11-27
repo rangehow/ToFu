@@ -487,8 +487,72 @@ def _build_report(payload_desc, res):
     return '\n'.join(lines)
 
 
+def _raise_if_preview_cancelled(cancellation):
+    if cancellation is not None and cancellation.is_set():
+        from lib.llm.llm_errors import AbortedError
+        raise AbortedError('Browser preview cancelled by its owner')
+
+
+def _wait_preview_call(call, timeout, cancellation):
+    """Wait for one owned call; Stop cancels and joins before unwinding."""
+    if cancellation is None:
+        return call.result(timeout=timeout)
+
+    wake = threading.Event()
+    subscription = None
+    join_started = False
+    try:
+        call.add_done_callback(lambda _done: wake.set())
+        subscribe = getattr(cancellation, 'subscribe_event', None)
+        if callable(subscribe):
+            subscription = subscribe(wake)
+            wake.wait(timeout)
+        else:
+            # The extension wait already owns the legacy plain-Event cadence;
+            # do not add another interval or a detached observer thread.
+            from lib.browser.queue._dispatch import _wait_for_result
+            _wait_for_result(wake, timeout, cancellation)
+
+        if cancellation.is_set():
+            join_started = True
+            call.cancel_and_join()
+            _raise_if_preview_cancelled(cancellation)
+        if not call.done():
+            raise FutureTimeout()
+        result = call.result(timeout=0)
+        if cancellation.is_set():
+            join_started = True
+            call.cancel_and_join()
+            _raise_if_preview_cancelled(cancellation)
+        return result
+    except FutureTimeout:
+        # The caller owns the existing deadline and its timeout projection.
+        raise
+    except BaseException as error:
+        if not join_started and not call.done():
+            try:
+                call.cancel_and_join()
+            except BaseException as cleanup_error:
+                error.add_note('Preview call cleanup failed: ' + type(cleanup_error).__name__)
+        raise
+    finally:
+        if subscription is not None:
+            subscription.close()
+
+
+def _wait_preview_readiness(call, timeout, cancellation):
+    # The pool retains its ordinary timeout/error mapping. Stop is projected
+    # by the preview caller after the joined probe returns to ensure_ready.
+    from lib.llm.llm_errors import AbortedError
+    try:
+        return _wait_preview_call(call, timeout, cancellation)
+    except AbortedError:
+        return None
+
+
 def render_page_preview(*, project_path=None, path=None, url=None,
-                        width=1280, height=800, full_page=False, wait_ms=1500):
+                        width=1280, height=800, full_page=False, wait_ms=1500,
+                        cancellation=None):
     """Render a page preview. Returns a ``__screenshot__`` dict or an
     ``Error: …`` string (the tool-handler contract).
 
@@ -500,6 +564,7 @@ def render_page_preview(*, project_path=None, path=None, url=None,
         full_page: Capture the entire scrollable page.
         wait_ms: Extra settle time after domcontentloaded.
     """
+    _raise_if_preview_cancelled(cancellation)
     if bool(path) == bool(url):
         return 'Error: exactly one of "path" or "url" is required.'
 
@@ -546,6 +611,7 @@ def render_page_preview(*, project_path=None, path=None, url=None,
     })
 
     problem = _preview_policy_problem(payload, capture_local=True)
+    _raise_if_preview_cancelled(cancellation)
     if problem:
         return _policy_refusal(problem)
 
@@ -556,6 +622,7 @@ def render_page_preview(*, project_path=None, path=None, url=None,
         return (f'Error: page preview requires tofu-search >= 0.12.0 '
                 f'(PlaywrightPool.register_async_task_kind): {e}')
 
+    _raise_if_preview_cancelled(cancellation)
     try:
         from tofu_search import get_playwright_pool
         _pw_pool = get_playwright_pool()
@@ -563,23 +630,33 @@ def render_page_preview(*, project_path=None, path=None, url=None,
         logger.warning('[Preview] Playwright pool import failed: %s', e)
         return f'Error: Playwright pool unavailable: {e}'
 
-    if not _pw_pool.ensure_ready():
+    _raise_if_preview_cancelled(cancellation)
+    if cancellation is None:
+        ready = _pw_pool.ensure_ready()
+    else:
+        ready = _pw_pool.ensure_ready(
+            wait_call=lambda call, timeout: _wait_preview_readiness(call, timeout, cancellation))
+    _raise_if_preview_cancelled(cancellation)
+    if not ready:
         return ('Error: headless Chromium is not available on this server '
                 '(binary missing or launch failed — see logs).')
 
     # Settings may have changed during Chromium startup. The worker checks
     # again before context creation, using the copied caller SearchConfig.
     problem = _preview_policy_problem(payload, capture_local=True)
+    _raise_if_preview_cancelled(cancellation)
     if problem:
         return _policy_refusal(problem)
     call = _pw_pool.submit_task(_TASK_KIND, payload)
     try:
-        result = call.result(timeout=_CALL_TIMEOUT_S)
+        result = _wait_preview_call(call, _CALL_TIMEOUT_S, cancellation)
     except FutureTimeout:
         call.cancel_and_join()
+        _raise_if_preview_cancelled(cancellation)
         logger.warning('[Preview] render timeout for %s', desc[:100])
         return f'Error: preview render timed out ({_CALL_TIMEOUT_S}s): {desc}'
 
+    _raise_if_preview_cancelled(cancellation)
     if not isinstance(result, dict) or not result.get('ok'):
         if isinstance(result, dict) and result.get('error_code') == _POLICY_ERROR:
             return _policy_refusal(result.get('error') or 'Preview policy could not be verified.')
@@ -596,6 +673,7 @@ def render_page_preview(*, project_path=None, path=None, url=None,
     shot, compressed = _compress_shot(result['screenshot'], bool(full_page))
     b64 = base64.b64encode(shot).decode('ascii')
     result['full_page'] = bool(full_page)
+    _raise_if_preview_cancelled(cancellation)
     return {
         '__screenshot__': True,
         'dataUrl': f'data:image/jpeg;base64,{b64}',

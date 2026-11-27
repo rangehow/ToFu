@@ -385,6 +385,14 @@ def _fresh(record: object, subject: str, now: float, max_age: float) -> dict | N
     return record
 
 
+def _observe_inodes(path: str) -> os.statvfs_result:
+    """An unsupported platform has no inode observation, not an import error."""
+    probe = getattr(os, 'statvfs', None)
+    if probe is None:
+        raise OSError('the platform does not expose inode capacity')
+    return probe(path)
+
+
 def _inode_check(base: Path, required: int,
                  statvfs: Callable[[str], os.statvfs_result]) -> tuple[bool, str]:
     """Whether ``required`` more files fit above the inode reserve."""
@@ -411,7 +419,7 @@ def plan_launch(
     fsync_probe: Callable[[Path], float | None] = measure_fsync_us,
     publish_probe: Callable[[Path], float | None] = measure_publish_us,
     lookup_probe: Callable[[str], float | None] = local_placement.measure_lookup_latency,
-    statvfs: Callable[[str], os.statvfs_result] = os.statvfs,
+    statvfs: Callable[[str], os.statvfs_result] = _observe_inodes,
 ) -> LaunchPlan:
     """Decide this launch's native fastpath selection from cheap observations."""
     now = time.time() if now is None else now
@@ -618,7 +626,7 @@ def needs_census(data_dir: Path, environ: Mapping[str, str], *, now: float | Non
 
 def headroom_status(front: Path, front_bytes: int, front_files: int = 0, *,
                     disk_usage: Callable[[str], object] = shutil.disk_usage,
-                    statvfs: Callable[[str], os.statvfs_result] = os.statvfs) -> dict:
+                    statvfs: Callable[[str], os.statvfs_result] = _observe_inodes) -> dict:
     """Classify an active front's remaining growth room (bytes and files)."""
     try:
         usage = disk_usage(str(front))
@@ -674,7 +682,7 @@ def _relieve_co_tenants(front: Path) -> dict[str, int]:
 def govern(data_dir: Path, witness: object, environ: Mapping[str, str], *,
            now: float | None = None,
            disk_usage: Callable[[str], object] = shutil.disk_usage,
-           statvfs: Callable[[str], os.statvfs_result] = os.statvfs,
+           statvfs: Callable[[str], os.statvfs_result] = _observe_inodes,
            relieve: Callable[[Path], dict[str, int]] = _relieve_co_tenants) -> dict:
     """One capacity-governance pass for an active front.
 
@@ -853,7 +861,7 @@ def _projection_decision(data_dir: Path, candidate: Path, legacy: Path, *, now: 
                          statvfs: Callable[[str], os.statvfs_result] | None) -> dict:
     now = time.time() if now is None else now
     disk_usage = shutil.disk_usage if disk_usage is None else disk_usage
-    statvfs = os.statvfs if statvfs is None else statvfs
+    statvfs = _observe_inodes if statvfs is None else statvfs
     data_dir, candidate, legacy = Path(data_dir), Path(candidate), Path(legacy)
     censuses = _record(load_state(data_dir), PROJECTION_CENSUS_RECORD)
     if _is_directory(candidate):
@@ -1102,7 +1110,7 @@ def maintain_search_projection(
     """
     now = time.time() if now is None else now
     disk_usage = shutil.disk_usage if disk_usage is None else disk_usage
-    statvfs = os.statvfs if statvfs is None else statvfs
+    statvfs = _observe_inodes if statvfs is None else statvfs
     data_dir = Path(data_dir)
     state = load_state(data_dir)
     launch = _record(state, PROJECTION_LAUNCH_RECORD)

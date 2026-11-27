@@ -88,6 +88,15 @@ def _fence(layout, name='FASTPATH'):
     return marker
 
 
+def test_missing_inode_api_does_not_block_classic_authority(layout, monkeypatch):
+    monkeypatch.delattr(os, 'statvfs')
+    _census(layout)
+    plan = _plan(layout, statvfs=auto._observe_inodes)
+    assert not plan.selected
+    assert plan.reason == 'inode-capacity'
+    assert 'does not expose inode capacity' in plan.detail
+
+
 def test_probe_rule_mirrors_the_engine_contract_vectors():
     # Same vectors as fastpath::tests::candidate_probe_admits_a_commit_or_bounded_metadata_win_only.
     assert auto.engine_admits(1_900, 120, 330, 300)

@@ -169,13 +169,19 @@ COORDINATOR_TOOLS.append(_tool('report_to_user',
 # The tool and browser views share the board's exact text and task definitions.
 _progress = inline_schema_definition(_REPORT_CONTRACT, 'progressToolCall')['properties']
 _progress_source = _REPORT_CONTRACT['$defs']['progressToolCall']['properties']
-for _field in ('summary', 'tasks'):
+# The shared contract still accepts legacy/internal fields, but the provider
+# must not ask the model to maintain those implementation details.
+_progress = {key: value for key, value in _progress.items()
+             if not _progress_source[key].get('x-model-hidden')}
+for _field in ('summary', 'tasks', 'remove_titles', 'read'):
     _progress[_field]['description'] = _progress_source[_field]['description']
 COORDINATOR_TOOLS.append(_tool('update_task_progress',
     'Keep the human\'s task board current: one entry per task they care about, in their words, '
     'not sessions, Workers, internal steps or questions (use ask_human). Choose exactly one: '
     'changes for routine updates, tasks with summary for a complete replacement, '
     'or read to inspect the current board. Use changes and the exact title to avoid losing unrelated tasks. '
+    'Before replacing an existing board, read={} in an earlier model response and name each intentionally '
+    'omitted title in remove_titles; do not batch the read and replacement together. '
     'Title, progress, reason and summary are single-line text. A new or changed pending task must carry a typed '
     'blocker naming exactly one of: active_dispatch (assignmentId of a Worker this Coordinator dispatched that is '
     'running now), blocked_by_dependency (assignmentId and the grant revision of that still-running assignment '
@@ -194,6 +200,10 @@ COORDINATOR_TOOLS.append(_tool('update_task_progress',
     'still open; finish it or report then, re-date with a reason, or cancel and say why. '
     'An open promise cannot be omitted or lose its due. Do not date ordinary tasks.',
     _progress, []))
+# Legacy calls can contain a hidden property. The durable board validator still
+# rejects all unknown arguments before a write; allow them through the generic
+# request validator so it can accept and remove the old field at that boundary.
+COORDINATOR_TOOLS[-1]['function']['parameters']['additionalProperties'] = True
 
 for _name, _definition, _description in (
     ('get_project_workers', 'getProjectWorkers',

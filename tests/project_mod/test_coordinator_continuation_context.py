@@ -526,7 +526,11 @@ def test_committed_history_and_visible_continuation_agree_after_head_race(wake_i
             r.publish([anchor, {'title': 'Never committed', 'status': 'pending',
                                'blocker': {'kind': 'next_action', 'action': 'Draft the comparison'}}])
     else:
-        result = r.publish([anchor, {'title': 'Renamed', 'status': 'in_progress'}])
+        with pytest.raises(ValueError, match='board changed'):
+            r.publish([anchor, {'title': 'Renamed', 'status': 'in_progress'}])
+        # Reconcile against the winner instead of replaying the old full board.
+        current = progress.read()['board']['tasks'][0]
+        result = r.publish([current, {'title': 'Renamed', 'status': 'in_progress'}])
         assert competed and result['board']['revision'] == 5
         assert progress.read()['taskKeys'][1] == key
     monkeypatch.setattr(r.c.client, 'command', command)

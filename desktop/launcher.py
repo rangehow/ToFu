@@ -877,6 +877,21 @@ def main():
             n = len(getattr(app, 'blueprints', {}) or {})
             if n == 0:
                 raise RuntimeError('no blueprints registered on the app')
+            if sys.platform == 'win32' and getattr(sys, 'frozen', False):
+                # Exercise native admission, the frozen child dispatch and
+                # authenticated health, never the installed user's authority.
+                import tempfile
+                from lib.storage.supervisor import StorageSupervisor
+
+                with tempfile.TemporaryDirectory(prefix='tofu-win-storage-smoke-') as project:
+                    storage = StorageSupervisor(project_root=project,
+                                                backend='tofudb', connection_file='')
+                    try:
+                        if storage.start().health().get('ready') is not True:
+                            raise RuntimeError('Windows storage smoke did not reach readiness')
+                    finally:
+                        storage.close()
+                sys.stdout.write('TOFU_WINDOWS_STORAGE_READY\n')
             sys.stdout.write('TOFU_SMOKE_OK version=%s blueprints=%d '
                              'revision=%s\n'
                              % (_local_version() or 'unknown', n,

@@ -81,14 +81,16 @@ def test_ordinary_run_command_tool_gives_worker_declared_path_and_env(tmp_path, 
     """End to end through the model-facing tool entry, from a subdirectory of a Worker checkout.
 
     Poppler's conda bin also ships openssl/kinit/bzip2; it is appended, so the
-    system copies stay first while its own pdffonts still resolves.
+    system copies stay first while its own unique pdffonts fixture resolves.
+    A unique name keeps the contract independent of whether the host has a
+    real pdffonts in the inherited PATH.
     """
     from lib.project_mod.tools import execute_tool
     system = tmp_path / 'system-bin'
     for name in ('openssl', 'kinit', 'bzip2'):
         _program(system / name, f'system-{name}')
         _program(persistent / 'poppler' / 'bin' / name, f'poppler-{name}')
-    _program(persistent / 'poppler' / 'bin' / 'pdffonts', 'poppler-pdffonts')
+    _program(persistent / 'poppler' / 'bin' / 'pdffonts-fixture', 'poppler-pdffonts-fixture')
     _program(persistent / 'texlive' / 'bin' / 'x86_64-linux' / 'pdflatex', 'texlive-pdflatex')
     monkeypatch.setenv('PATH', str(system) + os.pathsep + os.environ.get('PATH', os.defpath))
     checkout = _project(tmp_path, {
@@ -98,13 +100,13 @@ def test_ordinary_run_command_tool_gives_worker_declared_path_and_env(tmp_path, 
                     'install': 'conda create -y -p "$TOOLCHAIN_LOCATION" poppler'}})
     (checkout / 'paper').mkdir()
     output = execute_tool('run_command', {
-        'command': 'cd paper && openssl; kinit; bzip2; pdffonts; pdflatex; '
+        'command': 'cd paper && openssl; kinit; bzip2; pdffonts-fixture; pdflatex; '
                    'echo "TEXBIN=$TEXBIN"; echo "POPPLER=$POPPLER"; echo "APPLIED=$TOFU_TOOLCHAINS"'},
         str(checkout))
     lines = output.splitlines()
     for name in ('openssl', 'kinit', 'bzip2'):
         assert f'system-{name}' in lines and f'poppler-{name}' not in lines
-    assert 'poppler-pdffonts' in lines and 'texlive-pdflatex' in lines
+    assert 'poppler-pdffonts-fixture' in lines and 'texlive-pdflatex' in lines
     assert f'TEXBIN={persistent / "texlive" / "bin" / "x86_64-linux"}' in lines
     assert f'POPPLER={persistent / "poppler" / "bin"}' in lines
     assert 'APPLIED=texlive,poppler' in lines

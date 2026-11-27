@@ -135,6 +135,17 @@ def _handle_browser_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
     typed_error = tool_result_error(tool_content)
 
     is_screenshot = isinstance(tool_content, dict) and tool_content.get('__screenshot__')
+    abort_event = task.get('abort_event')
+    if (fn_name in PAGE_PREVIEW_TOOL_NAMES and is_screenshot
+            and typed_error is None and (task.get('aborted') or (
+                abort_event is not None and abort_event.is_set()))):
+        from lib.turn_verdict import stopped_tool_result
+        stopped = stopped_tool_result(task.get('_abort_reason'))
+        _finalize_tool_round(
+            task, rn, round_entry,
+            [{'type': 'error', 'content': stopped, 'toolName': fn_name}],
+            status='aborted')
+        return tc_id, stopped, False
     if is_screenshot:
         display_text = (f'Page preview rendered ({tool_content.get("format", "jpeg")})'
                         if fn_name in PAGE_PREVIEW_TOOL_NAMES

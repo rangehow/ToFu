@@ -962,13 +962,27 @@ is added.
 
 This admission protects this preview entry point, not arbitrary custom pool
 handlers. It checks the live setting at admission but does not revoke already
-running previews when a setting changes. Preview's current task dispatch does
-not pass the task Stop signal into the renderer; timeout cancellation joins
-owned cleanup, but task-Stop propagation requires its dispatch owner. Neither
-an old extension nor an already-running server is changed by a source update.
-The isolated loopback browser tests in
-`tests/browser/test_browser_page_preview_policy_browser.py` and unit tests in
-`tests/browser/test_browser_page_preview.py` cover this local boundary.
+running previews when a setting changes. Neither an old extension nor an
+already-running server is changed by a source update. The isolated loopback
+browser tests in `tests/browser/test_browser_page_preview_policy_browser.py`
+and unit tests in `tests/browser/test_browser_page_preview.py` cover this
+local boundary.
+
+Preview is the one browser tool whose task Stop reaches its renderer. Dispatch
+checks Stop before entry, the preview handler forwards the task signal, and
+`render_page_preview` checks it around registration, pool acquisition,
+readiness, submission and result delivery. Readiness passes its exact probe
+call to `ensure_ready(wait_call=...)`; a submitted render uses the call's
+completion callback plus `AbortSignal.subscribe_event` or the extension
+queue's existing plain-`Event` cadence. Either path calls the owned
+`cancel_and_join` and waits for context/page/helper cleanup before raising
+`AbortedError`. A Stop after the renderer returns but before browser-handler
+presentation settles an aborted receipt without imageDataUris; a completed
+failure keeps its real error. The pool's ordinary timeout still owns its 15 s
+readiness and 45 s caller deadlines, and a timeout is not a task Stop.
+`tests/browser/test_preview_stop_inflight.py`,
+`test_preview_ready_port.py`, `test_preview_stop_publication.py` and
+`test_preview_task_cancellation.py` cover these fake, offline boundaries.
 
 **Alternatives rejected.** A page-only route or final-URL check leaves network
 channels or redirects uncovered; a separate matcher would split the operator

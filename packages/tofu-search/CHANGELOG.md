@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `PlaywrightPool.ensure_ready(wait_call=...)` optionally borrows the exact
+  readiness probe call so a host can observe Stop, cancel that call and join
+  its cleanup. The default call path and its 15 s deadline are unchanged.
+- Page-preview task Stop now reaches the server renderer: dispatch checks it
+  before entry and after return, readiness and render calls are cancelled and
+  joined (including the legacy plain `Event` path), and a stopped preview
+  cannot publish screenshot or `imageDataUris` through browser-handler
+  presentation. Timeout and task Stop remain distinct outcomes.
 - Optional `BrowserProvider.fetch_url_outcome` and `fetch_html_outcome`
   preserve the final main-document HTTP status separately from extracted
   content. `try_browser_fetch_outcome` returns `ok`, `http_error`, `unknown`

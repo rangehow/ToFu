@@ -30,6 +30,13 @@ class FakeCall:
             raise self.value
         return self.value
 
+    def done(self):
+        return not isinstance(self.value, FutureTimeout)
+
+    def add_done_callback(self, callback):
+        if self.done():
+            callback(self)
+
     def cancel_and_join(self):
         self.joins += 1
 
@@ -40,7 +47,7 @@ class FakePool:
         self.readies = 0
         self.submissions = []
 
-    def ensure_ready(self):
+    def ensure_ready(self, *, wait_call=None):
         self.readies += 1
         return True
 
@@ -143,6 +150,33 @@ def test_preview_typed_policy_error_is_not_reclassified(preview_invocation, monk
     assert finalizations[0][1]['status'] == 'error'
 
 
+def test_preview_typed_policy_error_keeps_priority_over_stop(preview_invocation, monkeypatch):
+    invoke, pool, handlers, finalizations = preview_invocation
+    abort = threading.Event()
+    refusal = typed_tool_error(
+        'browser_policy_unenforceable', retryable=False,
+        message='Preview policy cannot be enforced.', next_action='Report the policy blocker.')
+
+    def render(**kwargs):
+        abort.set()
+        return refusal
+
+    monkeypatch.setattr(_preview, 'render_page_preview', render)
+    _, output, _ = invoke(abort)
+    assert output is refusal
+    assert tool_result_error(output).code == 'browser_policy_unenforceable'
+    assert len(handlers) == 1 and pool.submissions == []
+    assert finalizations[0][1]['status'] == 'error'
+
+
+def test_preview_handler_keeps_its_single_argument_contract(monkeypatch):
+    seen = []
+    monkeypatch.setattr(_preview, 'render_page_preview', lambda **kwargs: seen.append(kwargs) or 'ok')
+    assert _preview._handle_preview_page({'path': 'a.html', '_projectPath': '/root'}) == 'ok'
+    assert seen == [{'project_path': '/root', 'path': 'a.html', 'url': None,
+                    'width': 1280, 'height': 800, 'full_page': False, 'wait_ms': 1500}]
+
+
 def test_real_preview_policy_refusal_keeps_its_typed_result(preview_invocation):
     invoke, pool, handlers, finalizations = preview_invocation
     pool.policy_path.write_text(json.dumps({'search': {
@@ -169,7 +203,7 @@ def test_preexisting_stop_is_not_reported_as_a_policy_refusal(preview_invocation
 def test_policy_change_during_ready_refuses_before_browser_submission(preview_invocation, monkeypatch):
     invoke, pool, handlers, finalizations = preview_invocation
 
-    def ready():
+    def ready(*, wait_call=None):
         pool.readies += 1
         pool.policy_path.write_text(json.dumps({'search': {
             'skip_domains_schema': 2, 'skip_domains': ['blocked.example']}}))
@@ -214,9 +248,10 @@ def test_concurrent_owners_keep_stop_policy_and_success_distinct(preview_invocat
     assert pool.call.joins == 0
 
 
-def test_timeout_joins_owned_call_before_returning_error(preview_invocation):
+def test_timeout_joins_owned_call_before_returning_error(preview_invocation, monkeypatch):
     invoke, pool, handlers, finalizations = preview_invocation
     pool.call.value = FutureTimeout()
+    monkeypatch.setattr(preview, '_CALL_TIMEOUT_S', 0)
     _, output, _ = invoke(threading.Event())
     assert 'preview render timed out' in output
     assert pool.call.joins == 1
@@ -265,6 +300,12 @@ def test_timeout_waits_for_real_browser_call_cleanup_before_publication(
             assert entered.wait(5)
             raise FutureTimeout()
 
+        def done(self):
+            return self.actual.done()
+
+        def add_done_callback(self, callback):
+            self.actual.add_done_callback(lambda _: callback(self))
+
         def cancel_and_join(self):
             self.joins += 1
             return self.actual.cancel_and_join()
@@ -273,9 +314,11 @@ def test_timeout_waits_for_real_browser_call_cleanup_before_publication(
         assert kind == 'page_preview'
         call = TimedOutCall(runtime.submit(action, needs_resource=False))
         calls.append(call)
+        assert entered.wait(5)
         return call
 
     monkeypatch.setattr(pool, 'submit_task', submit)
+    monkeypatch.setattr(preview, '_CALL_TIMEOUT_S', 0)
 
     def run():
         try:

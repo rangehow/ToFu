@@ -87,19 +87,70 @@ but still contacts the forbidden target. Loopback and host tests:
 `packages/tofu-search/tests/test_fetch_redirect_bans.py` and
 `tests/tasks_pkg/test_fetch_redirect_policy.py`.
 
+### Browser bridge containment for operator bans
+
+The current MV3 extension cannot guarantee
+per-command pre-request enforcement for redirects and subresources: in
+particular, browser and page service-worker requests can have no tab identity.
+The authenticated browser-queue owner reads the saved operator list (using
+`saved_skip_domains`, including its schema migration) before enqueue and again
+before delivering a command. With any nonempty operator-ban list, or if the
+settings cannot be read, it refuses browser commands that can initiate a
+request or run page code with `browser_policy_unenforceable`; it does not
+pretend that a final-URL check stopped the request. This is deliberately
+coarse: even an otherwise allowed browser URL is unavailable while the list is
+nonempty. Explicit read-only and cleanup commands remain available; the
+separate fetch-quality list does not trigger this refusal. Removing the ban
+restores the existing extension path without granting a new permission. Direct
+server HTTP continues to use its own per-hop canonical matcher. Callers cannot
+supply a weaker browser policy in command arguments.
+
+This containment does **not** cancel a command already delivered to an old
+extension when settings change, and it does not control unrelated user tabs or
+existing background workers. A complete selective browser policy needs a
+verified per-command request identity and lifecycle, including service workers,
+rule changes, disconnects and browser restart. Neither a post-response check
+nor a tab-only DNR rule provides that guarantee. Until that work is complete,
+the bridge does not advertise a pre-request enforcement capability.
+
+**Pooled fetch renderers with operator bans.** The pool's anonymous fetch and
+cookie-replay fetch/search cannot prove that a page route intercepts all
+Chromium requests, including service workers, WebSockets and background
+activity. With a non-empty call-bound `skip_domains`, these built-in render
+operations therefore raise `PlaywrightPolicyRefusal` with reason
+`browser_policy_unenforceable` before starting or submitting a browser call;
+they do not return an empty page or claim that the
+initial URL itself matched a ban. Direct HTTP remains available under the
+canonical per-hop matcher. With an empty ban, the existing renderer and its
+call-owned context lifecycle are unchanged. The ban decision is bound to the
+call at admission; a settings change does not retroactively revoke an already
+running empty-ban render. Stop/cancel still joins its context cleanup.
+**Problem:** an allowed page can redirect, embed a frame, issue XHR, or launch
+a service worker which contacts
+a banned target before a final URL/content check. **Alternative rejected:**
+relying on `page.route` or final-content filtering without proof that all
+browser traffic and state are covered. This rule concerns the pool's built-in
+fetch/search operations, not arbitrary registered host handlers, whose own
+browser owners must enforce their policy. Executable loopback Chromium and
+cleanup specifications: `packages/tofu-search/tests/test_playwright_blocklist_boundary.py`
+and `tests/search/test_playwright_pool_owner_policy.py`.
+
 A ban is enforced at every place the assistant obtains remote content:
 
 | Surface | Enforcement |
 |---|---|
 | `fetch_url`, search page fetches, one-hop deepening | `tofu_search.fetch.core` before the cache, reader and auth tiers, and `fetch.utils._should_fetch` (`reason: skip_domain`) |
 | `web_search` listings (title/snippet/fetched excerpts) | `CandidateAccumulator.add_batch` refuses the row, so its URL and text never reach the model |
-| `browser_navigate` and browser URL tools | `lib/browser/handlers/_tabs.py` and the pre-tool hook |
+| Browser navigation, fetch, file export, and network-affecting commands | Pre-tool URL checks plus conservative refusal at the browser queue owner while operator bans exist; no selective per-hop browser enforcement yet |
 | `run_command` (curl/wget/urlopen/git clone) | pre-tool hook `_blocked_url_hook` in `lib/tasks_pkg/tool_hooks.py`, matching absolute http(s) URLs in the command |
 
-Refusals name the matched entry and tell the model not to retry by another
-transport; the refusal is not a request for user approval. Matching is
-configuration, not a new tuning knob: no threshold, count or sampling
-behaviour was added.
+A refusal for a matched URL names the entry and tells the model not to retry
+that URL by another transport; it is not a request for user approval. A
+`browser_policy_unenforceable` refusal instead reports that browser rendering
+cannot safely enforce a nonempty ban, without claiming the original URL
+matched; the direct HTTP path may still be used under the canonical matcher.
+Matching is configuration, not a new tuning knob: no threshold, count or
+sampling behaviour was added.
 
 **Alternatives rejected.** Keeping host-only matching and adding a second
 `skip_url_prefixes` setting would split one operator intent across two lists

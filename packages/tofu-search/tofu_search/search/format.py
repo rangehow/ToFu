@@ -8,6 +8,24 @@ __all__ = ['format_search_for_tool_response']
 _SIMILAR_HEADING = ('Similar search candidates for follow-up '
                     '(not verified duplicates or independent corroboration):')
 
+# Unavailable reasons are package-owned codes, never raw provider messages.
+_UNAVAILABLE_REASONS = frozenset({
+    'circuit_open', 'rate_limited', 'unconfigured', 'not_configured',
+    'recovery_pending', 'recovery_cancelled', 'cancelled',
+})
+
+
+def _engine_failure_label(fact):
+    """Format only typed, bounded facts, not arbitrary provider error text."""
+    if not isinstance(fact, dict):
+        return 'error'
+    if fact.get('kind') == 'timeout':
+        return 'timeout'
+    status = fact.get('status')
+    if fact.get('kind') == 'http_status' and type(status) is int and 100 <= status <= 599:
+        return f'HTTP {status}'
+    return 'error'
+
 
 def _similar_identity(candidate):
     text = f"  Candidate URL: {candidate['url']}"
@@ -57,6 +75,23 @@ def format_search_for_tool_response(
                 f"Search coverage: result-bearing engines={','.join(active) or 'none'}; "
                 f"failed={','.join(failed) or 'none'}; unavailable={','.join(unavailable) or 'none'}; empty={','.join(empty) or 'none'}. "
                 "Coverage is not exhaustive.")
+        unavailable_facts = search_diag.get('engine_unavailable') or {}
+        if unavailable_facts:
+            details = '; '.join(
+                f"{engine}={reason if reason in _UNAVAILABLE_REASONS else 'unavailable'}"
+                for engine, reason in sorted(unavailable_facts.items())
+                if isinstance(reason, str))
+            if details:
+                quality_lines.append(f"Unavailable engine reasons: {details}.")
+            if 'recovery_pending' in unavailable_facts.values():
+                quality_lines.append(
+                    'A recovery attempt was not awaited; its eventual outcome is unknown '
+                    'and this does not mean the circuit is open.')
+        error_facts = search_diag.get('engine_error_facts') or {}
+        if error_facts:
+            details = '; '.join(f'{engine}={_engine_failure_label(fact)}'
+                                for engine, fact in sorted(error_facts.items()))
+            quality_lines.append(f'Engine failure facts: {details}.')
         if search_diag.get('engine_warnings'):
             details = '; '.join(f"{engine}={','.join(codes)}"
                                 for engine, codes in sorted(search_diag['engine_warnings'].items()))
@@ -100,10 +135,9 @@ def format_search_for_tool_response(
                     'This does not establish that the subject does not exist. '
                     f'Try a narrower query or {fetch_tool_name} on an authoritative index or known URL.')
             if reason == 'network_error':
-                return quality + ("Search failed: all search engines encountered network errors. "
-                        "The server may have limited internet connectivity. "
-                        f"You can try using {fetch_tool_name} on a known URL, "
-                        "or ask the user to check network.")
+                return quality + ("Search failed: all search engines reported errors (network error or upstream refusal). "
+                        "These errors do not establish a general Internet connectivity failure. "
+                        f"You can try using {fetch_tool_name} on a known URL.")
             elif reason == 'partial_network_error':
                 return quality + ("Search returned 0 results. %s "
                         "Try rephrasing the query or using %s on a specific URL."

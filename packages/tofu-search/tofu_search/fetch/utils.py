@@ -17,6 +17,9 @@ import requests
 import urllib3
 
 from tofu_search.config import get_config
+from tofu_search.fetch.cache import (
+    _FetchCache, begin_cache_send, current_blocked_url, finish_cache_send,
+)
 from tofu_search.fetch.request_budget import FETCH_RETRY_LIMIT, FetchRetry
 from tofu_search.generated_url_blocklist import blocked_url
 from tofu_search.network_transport import NetworkAdapter as HTTPAdapter
@@ -114,7 +117,7 @@ class _SSRFGuardAdapter(HTTPAdapter):
     """
     def send(self, request, **kwargs):
         config = get_config()
-        banned = blocked_url(request.url, config.skip_domains)
+        banned = current_blocked_url(request.url, config)
         if banned:
             raise FetchDomainBlocked(banned)
         if config.block_private_addresses:
@@ -122,7 +125,10 @@ class _SSRFGuardAdapter(HTTPAdapter):
             if not _host_is_safe(host):
                 raise requests.exceptions.InvalidURL(
                     f'SSRF guard: blocked internal address for host {host!r}')
-        return super().send(request, **kwargs)
+        ticket = begin_cache_send(request)
+        response = super().send(request, **kwargs)
+        finish_cache_send(ticket, response)
+        return response
 
 
 _retry_strategy = FetchRetry(
@@ -260,75 +266,6 @@ _circuit = _DomainCircuitBreaker()
 
 _CACHE_EXTRACT_LIMIT = max(get_config().fetch_max_chars_direct, get_config().fetch_max_chars_search) * 2
 
-
-class _FetchCache:
-    """TTL-based URL content cache with LRU eviction.
-
-    Tracks hits, misses, TTL expirations, and capacity evictions for
-    diagnostic visibility. Stats accessible via ``stats`` property.
-    """
-    def __init__(self, ttl=600, max_size=200, name='fetch'):
-        self._data, self._lock = {}, threading.Lock()
-        self._ttl, self._max = ttl, max_size
-        self._name = name
-        # Diagnostic counters
-        self._hits = 0
-        self._misses = 0
-        self._ttl_expirations = 0
-        self._capacity_evictions = 0
-        self._puts = 0
-
-    def get(self, url):
-        with self._lock:
-            e = self._data.get(url)
-            if e and e[1] > time.time():
-                self._hits += 1
-                return e[0]
-            if e:
-                # Entry exists but TTL expired
-                self._ttl_expirations += 1
-                self._data.pop(url, None)
-                logger.debug('[%sCache] TTL expired for %.80s (ttl=%ds, size=%d)',
-                             self._name, url, self._ttl, len(self._data))
-            self._misses += 1
-            return None
-
-    def put(self, url, content):
-        if not content:
-            return
-        with self._lock:
-            self._puts += 1
-            if len(self._data) >= self._max:
-                evicted_url = min(self._data, key=lambda k: self._data[k][1])
-                del self._data[evicted_url]
-                self._capacity_evictions += 1
-                logger.debug('[%sCache] Capacity eviction (%d/%d): %.80s',
-                             self._name, len(self._data), self._max,
-                             evicted_url)
-            self._data[url] = (content, time.time() + self._ttl)
-
-    @property
-    def size(self):
-        with self._lock:
-            return len(self._data)
-
-    @property
-    def stats(self):
-        """Return diagnostic stats dict."""
-        with self._lock:
-            total = self._hits + self._misses
-            return {
-                'name': self._name,
-                'size': len(self._data),
-                'max_size': self._max,
-                'ttl': self._ttl,
-                'hits': self._hits,
-                'misses': self._misses,
-                'hit_rate_pct': round(self._hits / max(total, 1) * 100),
-                'ttl_expirations': self._ttl_expirations,
-                'capacity_evictions': self._capacity_evictions,
-                'puts': self._puts,
-            }
 
 _fetch_cache = _FetchCache(ttl=600, max_size=200, name='Fetch')
 # Light cache: store raw HTML head (first 20KB) for publish-date extraction
@@ -788,7 +725,7 @@ def _should_fetch(url, diag=None):
             logger.debug('[Fetch] Skipping URL with no netloc: %.80s', url)
             return _refuse('bad_url', 'URL has no host component.')
         cfg = get_config()
-        banned = blocked_url(url, cfg.skip_domains)
+        banned = current_blocked_url(url, cfg)
         if banned:
             return _refuse('skip_domain', SKIP_DOMAIN_DETAIL % banned)
         low_yield = fetch_skip_entry(url, cfg)

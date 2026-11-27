@@ -22,7 +22,7 @@ from tofu_search.fetch.request_budget import (
 )
 from tofu_search.fetch.utils import (
     _HAS_LEGACY_SSL,
-    _fetch_cache,
+    _fetch_cache,  # legacy patch seam; identity results are never written here
     _is_bot_extracted_text,
     _session,
     _session_legacy_ssl,
@@ -226,7 +226,8 @@ def try_authenticated_fetch(url, source, max_chars, timeout):
 
     ``source`` is a row dict (carries ``cookies`` + optional ``proxy``).
     Drives the Playwright pool's authenticated context. Returns text or None;
-    guards against a returned bot/login-wall page and caches success.
+    guards against a returned bot/login-wall page. Identity-bearing results
+    never enter the shared anonymous fetch cache.
     """
     from tofu_search.fetch.playwright_pool import _pw_pool
     cookies = source.get('cookies') or []
@@ -242,7 +243,6 @@ def try_authenticated_fetch(url, source, max_chars, timeout):
             logger.info('[Fetch] authenticated fetch returned bot/login text (%d chars), '
                         'discarding — %s (cookies may be expired)', len(text), url[:80])
             return None
-        if max_chars: _fetch_cache.put(url, text)
         if max_chars and len(text) > max_chars:
             return text[:max_chars] + '\n[…truncated]'
         return text
@@ -260,7 +260,6 @@ def try_playwright_fallback(url, max_chars, timeout):
             logger.debug('[Fetch] Playwright returned bot-protection text (%d chars), discarding — %s',
                          len(pw_text), url[:80])
             return None
-        if max_chars: _fetch_cache.put(url, pw_text)
         if max_chars and len(pw_text) > max_chars:
             return pw_text[:max_chars] + '\n[…truncated]'
         return pw_text
@@ -298,8 +297,6 @@ def _browser_result(value, max_chars, url=''):
             return BrowserFetchResult('unavailable', reason='bot_protection')
         if max_chars and len(text) > max_chars:
             text = text[:max_chars] + '\n[…truncated]'
-        if result.kind == 'ok' and max_chars:
-            _fetch_cache.put(result.url or url, text)
         return BrowserFetchResult(
             result.kind, text, result.http_status, result.retry_after,
             result.url, result.reason)

@@ -1,10 +1,8 @@
-"""Shared synthetic rig for the explicit-only fetch-cache security specs.
+"""Shared synthetic rig for explicit and collected fetch-cache security specs.
 
-This module is deliberately not named ``test_*.py``: it is evidence support, not
-an auto-collected product contract. It contains no assertion that the current
-A-to-B leak is success. The explicit specs import its ``rig`` fixture and
-inspect real MCP/host entry points, the real ``fetch/core.py`` pipeline and a
-real isolated ``_FetchCache`` instance.
+This support module is not itself a collected contract. Both explicit forensic
+specs and collected product tests use its real MCP/host and search entry points,
+the real fetch pipeline and an isolated ``_FetchCache`` instance.
 
 The A/B markers, owner ids, devices and cookie labels are synthetic. Sockets and
 DNS are fail-closed. No real credential or network is used.
@@ -35,8 +33,8 @@ def rig(monkeypatch):
     from lib.search.browser_scope import SearchBrowserBinding, current_browser_identity
     from tofu_search._provider_scope import ProviderBinding, auth_source_scope, browser_scope
     from tofu_search.config import SearchConfig, bind_call_config
-    from tofu_search.fetch import core, http, utils
-    from tofu_search.fetch.http import HttpError
+    from tofu_search.fetch import cache as cache_module, core, http, utils
+    from tofu_search.fetch.http import BrowserFetchResult, HttpError
     from tofu_search.fetch import playwright_pool
     from tofu_search.mcp_server._bridge import shutdown_bridge
     from tofu_search.mcp_server.server import build_server
@@ -57,7 +55,9 @@ def rig(monkeypatch):
         time = staticmethod(lambda: 1700000000.0)
         def __getattr__(self, name):
             return getattr(real_time, name)
-    monkeypatch.setattr(utils, 'time', CacheClock())
+    clock = CacheClock()
+    monkeypatch.setattr(utils, 'time', clock)
+    monkeypatch.setattr(cache_module, 'time', clock)
 
     state = SimpleNamespace(route='auth', authorized={'A': 'v1', 'B': 'v1'},
                             device_versions={}, anonymous='deny', events=[])
@@ -100,12 +100,16 @@ def rig(monkeypatch):
             if current_browser_identity().refusal:
                 return False
             return state.route == 'browser' and self.owner in state.authorized
-        def fetch_url(self, url, *, max_chars=None, timeout=15):
+        def fetch_url_outcome(self, url, *, max_chars=None, timeout=15):
             assert url == URL
             state.events.append(('browser_request', self.owner))
             version = state.device_versions.get(
                 (self.owner, self.device), state.authorized[self.owner])
-            return body(self.owner, version)
+            return BrowserFetchResult('ok', body(self.owner, version), 200)
+
+        def fetch_url(self, url, *, max_chars=None, timeout=15):
+            result = self.fetch_url_outcome(url, max_chars=max_chars, timeout=timeout)
+            return result.text if result.kind in ('ok', 'unknown') else None
 
     class Pool:
         def fetch_authenticated(self, url, *, cookies, proxy, timeout, max_chars):
@@ -231,11 +235,11 @@ class _ScopedCache:
     def _key(self, key):
         return (self._scope(), key)
 
-    def get(self, key):
-        return self._base.get(self._key(key))
+    def get(self, key, **kwargs):
+        return self._base.get(self._key(key), **kwargs)
 
-    def put(self, key, content):
-        return self._base.put(self._key(key), content)
+    def put(self, key, content, **kwargs):
+        return self._base.put(self._key(key), content, **kwargs)
 
     @property
     def stats(self):

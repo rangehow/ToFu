@@ -62,8 +62,8 @@ def page_sources(monkeypatch):
     monkeypatch.setattr(core, 'get_auth_source_provider', lambda: None)
     monkeypatch.setattr(core, '_should_fetch', lambda url: True)
     monkeypatch.setattr(core, '_is_known_spa', lambda url: False)
-    monkeypatch.setattr(core, '_fetch_cache', SimpleNamespace(get=lambda *args: None,
-                                                            put=lambda *args: None))
+    monkeypatch.setattr(core, '_fetch_cache', SimpleNamespace(get=lambda *args, **kwargs: None,
+                                                            put=lambda *args, **kwargs: None))
     monkeypatch.setattr(core, '_circuit', SimpleNamespace(
         is_open=lambda url: False, record_failure=lambda url: None,
         record_success=lambda url: None))

@@ -87,6 +87,25 @@ but still contacts the forbidden target. Loopback and host tests:
 `packages/tofu-search/tests/test_fetch_redirect_bans.py` and
 `tests/tasks_pkg/test_fetch_redirect_policy.py`.
 
+**Pooled fetch renderers with operator bans.** The pool's anonymous fetch and
+cookie-replay fetch/search cannot prove that a page route intercepts all
+Chromium requests, including service workers, WebSockets and background
+activity. With a non-empty call-bound `skip_domains`, these built-in render
+operations therefore raise `PlaywrightPolicyRefusal` with reason
+`browser_policy_unenforceable` before starting or submitting a browser call;
+they do not return an empty page or claim that the
+initial URL itself matched a ban. Direct HTTP remains available under the
+canonical per-hop matcher. With an empty ban, the existing renderer and its
+call-owned context lifecycle are unchanged. **Problem:** an allowed page can
+redirect, embed a frame, issue XHR, or launch a service worker which contacts
+a banned target before a final URL/content check. **Alternative rejected:**
+relying on `page.route` or final-content filtering without proof that all
+browser traffic and state are covered. This rule concerns the pool's built-in
+fetch/search operations, not arbitrary registered host handlers, whose own
+browser owners must enforce their policy. Executable loopback Chromium and
+cleanup specifications: `packages/tofu-search/tests/test_playwright_blocklist_boundary.py`
+and `tests/search/test_playwright_pool_owner_policy.py`.
+
 A ban is enforced at every place the assistant obtains remote content:
 
 | Surface | Enforcement |
@@ -96,10 +115,13 @@ A ban is enforced at every place the assistant obtains remote content:
 | `browser_navigate` and browser URL tools | `lib/browser/handlers/_tabs.py` and the pre-tool hook |
 | `run_command` (curl/wget/urlopen/git clone) | pre-tool hook `_blocked_url_hook` in `lib/tasks_pkg/tool_hooks.py`, matching absolute http(s) URLs in the command |
 
-Refusals name the matched entry and tell the model not to retry by another
-transport; the refusal is not a request for user approval. Matching is
-configuration, not a new tuning knob: no threshold, count or sampling
-behaviour was added.
+A refusal for a matched URL names the entry and tells the model not to retry
+that URL by another transport; it is not a request for user approval. A
+`browser_policy_unenforceable` refusal instead reports that browser rendering
+cannot safely enforce a nonempty ban, without claiming the original URL
+matched; the direct HTTP path may still be used under the canonical matcher.
+Matching is configuration, not a new tuning knob: no threshold, count or
+sampling behaviour was added.
 
 **Alternatives rejected.** Keeping host-only matching and adding a second
 `skip_url_prefixes` setting would split one operator intent across two lists

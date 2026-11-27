@@ -116,7 +116,7 @@ class _Patched:
                     'stop', {'prompt_tokens': 1, 'completion_tokens': 1})
 
         def _fakeexecute_paper_tool(name, args_str, user_question='', abort=None,
-                                      force_vertical=None):
+                                    force_vertical=None, **_kwargs):
             rec.executed_tools.append(name)
             return ('SEARCH RESULT: Large Language Diffusion Models (arXiv:2502.09992) '
                     'appeared at ICML 2025.', [{'title': 'x'}], None, None, None)

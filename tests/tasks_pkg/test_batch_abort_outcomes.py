@@ -173,3 +173,50 @@ def test_cancelled_search_and_fetch_progress_marks_each_occurrence_unsuccessful(
     assert all(event['batchTotal'] == 2 and event['batchOk'] is False
                for event in progress)
     assert row['_cacheableResult'] is False
+
+
+def test_typed_batch_receipts_distinguish_submission_future_and_stop(monkeypatch):
+    from lib.observability import InstrumentedThreadPoolExecutor
+    from lib.tasks_pkg.handlers._adapter import BatchItemOutcome
+
+    entered = []
+    receipts = []
+    stopped = threading.Event()
+    futures = []
+    original_submit = InstrumentedThreadPoolExecutor.submit
+
+    def submit(pool, fn, item):
+        if item == 'refused':
+            raise RuntimeError('synthetic submit failure')
+        if item == 'skipped':
+            futures[0].result(timeout=5)
+            assert isinstance(futures[1].exception(timeout=5), RuntimeError)
+            stopped.set()
+        future = original_submit(pool, fn, item)
+        futures.append(future)
+        return future
+
+    def work(item):
+        entered.append(item)
+        if item == 'failed':
+            raise RuntimeError('synthetic worker failure')
+        return None  # a normal return, not a runner failure
+
+    def observe(index, item, result, outcome):
+        receipts.append((index, item, result, outcome))
+        if item == 'refused':
+            raise RuntimeError('synthetic observer failure')
+
+    monkeypatch.setattr(InstrumentedThreadPoolExecutor, 'submit', submit)
+    ordered = run_batch_concurrent(
+        ['refused', 'empty', 'failed', 'skipped'], work, max_workers=1,
+        abort=stopped.is_set, on_item_outcome=observe)
+
+    assert ordered == [None] * 4
+    assert sorted(entered) == ['empty', 'failed']
+    assert sorted(receipts) == [
+        (0, 'refused', None, BatchItemOutcome.SUBMIT_FAILED),
+        (1, 'empty', None, BatchItemOutcome.RETURNED),
+        (2, 'failed', None, BatchItemOutcome.WORKER_FAILED),
+        (3, 'skipped', None, BatchItemOutcome.STOP_SKIPPED),
+    ]

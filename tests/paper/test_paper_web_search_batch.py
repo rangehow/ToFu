@@ -219,11 +219,20 @@ def test_cancelled_batch_never_publishes_a_done_round_or_feedback(monkeypatch, c
     execute, call, task, messages, events = invoke(
         monkeypatch, fake, [{'query': 'first'}, {'query': 'second'}], abort=stop)
     assert execute(0, call) is None
-    assert [event['type'] for event in events] == ['tool_start']
+    types = [event['type'] for event in events]
+    assert types[0] == 'tool_start'
+    assert 'tool_done' not in types
+    assert all(kind == 'tool_progress' for kind in types[1:])
+    frames = [event for event in events if event['type'] == 'tool_progress']
+    assert len(frames) == 2
+    assert all(event['batchTotal'] == 2 for event in frames)
+    assert sorted(event['batchDone'] for event in frames) == [1, 2]
     assert task['tool_rounds'][0]['status'] == 'searching'
     assert messages == []
     if cancel_before:
         assert fake.calls == []
+        assert all(event['batchOk'] is False for event in frames)
+        assert all('cancelled' in event['detail'] for event in frames)
 
 
 def test_direct_cancelled_search_retains_typed_abort_identity():
@@ -251,7 +260,11 @@ def test_research_adapter_cancellation_leaves_settlement_to_loop(monkeypatch):
     assert execute(0, {'id': 'research-stop', 'function': {
         'name': 'web_search', 'arguments': '{"query":"probe"}'}}) is None
     assert fake.calls and stop.is_set()
-    assert [event['type'] for event in events] == ['tool_start']
+    types = [event['type'] for event in events]
+    assert types[0] == 'tool_start' and 'tool_done' not in types
+    frames = [event for event in events if event['type'] == 'tool_progress']
+    assert len(frames) == 1
+    assert frames[0]['batchTotal'] == 1 and frames[0]['batchOk'] is True
     assert messages == []
 
 

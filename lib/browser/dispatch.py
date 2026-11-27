@@ -383,7 +383,22 @@ def execute_browser_tool(
         return f'Error: {exc}'
 
     if fn_name == 'browser_preview_page':
-        return handler(normalized_args)
+        # Preview is server-side and bypasses the extension connection wait;
+        # a task already stopped must not start the renderer either.
+        if cancellation is not None and cancellation.is_set():
+            from lib.llm.llm_errors import AbortedError
+            raise AbortedError('Browser preview cancelled before dispatch')
+        if cancellation is None:
+            return handler(normalized_args)
+        result = handler(normalized_args, cancellation=cancellation)
+        if cancellation.is_set():
+            from lib.tools.result_envelope import tool_result_error
+            if tool_result_error(result) is not None or (
+                    isinstance(result, str) and result.startswith('Error:')):
+                return result
+            from lib.llm.llm_errors import AbortedError
+            raise AbortedError('Browser preview cancelled before delivery')
+        return result
 
     if _origin_relative_js_requires_explicit_tab(fn_name, normalized_args):
         return _explicit_browser_tab_error()

@@ -363,9 +363,9 @@ class PlaywrightPool:
         """Admit one owned render call; result/cancel settle after context cleanup."""
         return self._submit_payload((kind, payload))
 
-    def _wait_call(self, call, timeout):
+    def _wait_call(self, call, timeout, *, wait_call=None):
         try:
-            return call.result(timeout)
+            return call.result(timeout) if wait_call is None else wait_call(call, timeout)
         except FutureTimeout:
             call.cancel_and_join()
             return None
@@ -710,7 +710,7 @@ class PlaywrightPool:
                 raise ValueError('task kind already registered with a different handler')
             self._async_kind_handlers[kind] = handler
 
-    def _ensure_thread(self):
+    def _ensure_thread(self, *, wait_call=None):
         if not HAS_PLAYWRIGHT:
             return False
         if self._last_fail_ts and time.time() - self._last_fail_ts < 60:
@@ -719,7 +719,8 @@ class PlaywrightPool:
         async def probe(browser):
             return True
         call = runtime.submit(probe)
-        ready = bool(self._wait_call(call, 15))
+        ready = bool(self._wait_call(call, 15) if wait_call is None
+                     else self._wait_call(call, 15, wait_call=wait_call))
         self._thread = runtime._thread
         return ready
 
@@ -733,8 +734,11 @@ class PlaywrightPool:
     def _shutdown(self):
         self.shutdown()
 
-    def ensure_ready(self):
-        return self._ensure_thread()
+    def ensure_ready(self, *, wait_call=None):
+        """Wait for readiness; an optional waiter borrows the owned probe call."""
+        if wait_call is None:
+            return self._ensure_thread()
+        return self._ensure_thread(wait_call=wait_call)
 
     def fetch(self, url, timeout=20, max_chars=None):
         from tofu_search.config import get_config

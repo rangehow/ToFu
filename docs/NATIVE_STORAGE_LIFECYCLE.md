@@ -1020,8 +1020,21 @@ serial rerun of each named failed test; every rerun must report exactly one
 passed test and zero failures, with its command, exit and log digest retained
 beside the original failure; compiler errors, aborted/incomplete runs and
 unaccounted failures remain failures); the native pytest subset passes, where only files with failures
-or errors are rerun once serially and both results are kept (a serial pass is a
-load/timing flake, a serial failure fails the gate); the load run ends in a
+or errors are rerun once serially and both results are kept. A partial rerun may
+resolve the first failure only when its JUnit report accounts for every failure
+and error and maps each unambiguously to a lexical file in the original selection;
+malformed, missing, out-of-scope, ambiguous or incomplete reports, symlinked
+test identities and interrupted pytest sessions retain the first failure. This avoids mistaking one recovered testcase for a recovered
+collection or module error; blindly retrying only the mapped files was rejected.
+The serial JUnit must also account for its cases and show every original failed
+testcase actually passed, not disappeared or skipped; a collection error needs
+at least one non-skipped passing testcase from that file. Both reports' exact
+JUnit case identities are retained in the check summary and
+`ff-native-serial-cases.json`; JUnit alone cannot prove that a dynamic
+parametrization still names the same object, so that remains recorded evidence,
+not an inferred pass. A complete serial pass is a load/timing flake; a failed or
+unproven serial rerun retains the failure.
+The load run ends in a
 clean stop (no `child_exit state=timeout`, the engine's
 `step=authority_checkpoint state=done`, every WAL 0 bytes); and in the rollback
 drill every probe killed where intended (crash: three commits and the

@@ -39,26 +39,55 @@ existing [operator-ban contract](../../contracts/TOOL_EXECUTION_POLICY.md).
 ### Synthetic request-selection contract
 
 `tests/browser/test_browser_policy_request_selection.py` makes the admission
-requirement executable without a browser. Its filtering dispatcher serves an
-unblocked synthetic destination and records **zero** dispatches for a banned
-one across document, redirect, iframe, script, XHR and service-worker URL
-forms; a policy change also applies to the next redirect hop. This is a
-specification for a future transport, not evidence that the current one meets
-it.
+requirement executable without a browser. Its filtering dispatcher receives
+the exact URL each form would request: the document, a synthetic post-redirect
+target, an iframe, a script, an XHR and a service-worker request. It serves an
+unblocked destination and records **zero** dispatches for a banned one; a
+policy change also applies to the next synthetic hop. It does **not** follow a
+real HTTP redirect, execute a page or worker, or prove any browser lifecycle.
+This is a specification for a future transport, not evidence that the current
+one meets it.
 
 The same suite pins why the current whole-browser refusal remains necessary:
 the canonical matcher is explicitly HTTP(S)-only, so `ws://`/`wss://` and
 UDP/WebRTC are not URL-matched. A tab route or per-request HTTP hook therefore
 cannot claim complete coverage while those channels exist. The legacy
 extension queue refuses banned and even otherwise-allowed network commands
-before enqueue and claim; the pool refuses its built-in fetch kinds before
-acquiring a browser; and the host `page_preview` custom-handler surface refuses
-before submitting to the pool. A non-string command type is treated as unknown
-and refused rather than raising a queue error.
+before enqueue and claim; the test asserts the exact typed
+`browser_policy_unenforceable` prefix, that no queue insertion or wait was
+reached, and includes a negative control that removes the refusal and shows
+the previous `result is None` assertion would have passed after a timeout. The
+pool refuses its built-in fetch kinds before acquiring a browser. The host
+`page_preview` custom-handler surface refuses network, active or unproven
+previews before submitting to the pool, while a passive local static document
+that passes its narrow attribute-free proof remains the designed offline
+exception. Tests cover that allowed document plus refused URL and script
+documents. A non-string command type is treated as unknown and refused rather
+than raising a queue error.
 
-No real browser, DNS or external socket is used. The isolated run creates only
-literal loopback fixtures and is guarded before importing the project so any
-non-loopback socket/DNS operation fails.
+The tests themselves only replace Python socket names; that is not an OS or
+process isolation boundary. The recorded run additionally used an external,
+author-supplied `sitecustomize` guard under `env -i` and a scratch data root
+that allowed only literal loopback and refused the real deployment config
+canaries. That guard is a run condition, not shipped with the test, and this
+document does not claim that the test enforces it.
+
+Revision provenance: this rework is based on Git object `9f88ca21`. The
+identifier `98a9ea2` from the earlier task text is not a Git object in this
+repository and is not a valid reference for this work.
+
+Verification at this rework: the focused isolated run passed 203 tests with
+zero non-loopback socket/DNS guard events; the broader adjacent run had 476
+passed, 11 skipped, and one pre-existing failure,
+`test_browser_task_queue_stop.py::test_success_and_extension_failure_without_stop`,
+reproduced unchanged in a clean checkout of canonical `164f69ac` (the test
+still expects the raw extension error text while the handler now returns a
+redacted typed error). The old false-positive baseline was reproduced from
+`0bb00e12`: with a plugin removing `browser_command_policy_refusal`, the old
+`result is None` assertion passed after the queue timeout (`1 passed`, 4.44 s).
+The reworked test fails immediately under the same removal at the enqueue
+check, before any wait. No real browser was launched; visual browser coverage
+remains unknown.
 
 ## Observations
 

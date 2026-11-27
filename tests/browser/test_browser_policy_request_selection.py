@@ -8,8 +8,11 @@ this property (legacy extension, pool service workers/WebSockets, custom pool
 handlers) are asserted to refuse, so a future selective implementation cannot
 pass by weakening that refusal.
 
-No real browser, DNS or socket is created here: the "wire" is an in-memory
-dispatcher, and a guard refuses any attempt to open one.
+These tests only replace Python socket names; that is not an OS/process
+isolation boundary. The recorded run additionally used an external,
+author-supplied ``sitecustomize`` guard under ``env -i`` and a scratch data
+root, described in the evidence document. No real browser or external network
+is part of these cases.
 """
 from __future__ import annotations
 
@@ -68,6 +71,18 @@ class Dispatcher:
             return sum(1 for observed, _path in self.received if observed == host)
 
 
+class TrackingCommands(dict):
+    """Records insertion attempts so a refusal is proven to precede enqueue."""
+
+    def __init__(self):
+        super().__init__()
+        self.inserted = []
+
+    def __setitem__(self, key, value):
+        self.inserted.append(key)
+        super().__setitem__(key, value)
+
+
 class FilteringDispatcher(Dispatcher):
     """Demonstrates the required property: a ban is checked before dispatch.
 
@@ -89,12 +104,12 @@ def test_canonical_matcher_denies_every_http_request_form_of_a_banned_destinatio
     bans = {'blocked.example'}
     requests = [
         ('initial document', 'https://blocked.example/page'),
-        ('redirect hop', 'https://blocked.example/after-302'),
-        ('relative redirect resolved in page', 'https://sub.blocked.example/next'),
-        ('iframe', 'https://blocked.example/frame'),
-        ('script', 'https://blocked.example/app.js'),
-        ('xhr', 'https://blocked.example/api'),
-        ('service worker fetch', 'https://blocked.example/sw-cache'),
+        ('post-redirect target URL (synthetic)', 'https://blocked.example/after-302'),
+        ('relative target after client resolution (synthetic)', 'https://sub.blocked.example/next'),
+        ('iframe request URL (synthetic)', 'https://blocked.example/frame'),
+        ('script request URL (synthetic)', 'https://blocked.example/app.js'),
+        ('xhr request URL (synthetic)', 'https://blocked.example/api'),
+        ('service-worker request URL (synthetic)', 'https://blocked.example/sw-cache'),
         ('unicode/IDNA equivalent', 'https://xn--bcher-kva.example/'),
     ]
     path_bans = {'allowed.example/private'}
@@ -178,23 +193,63 @@ def _send(command, params=None):
         command, params or {}, timeout=1, client_id='device-a', owner_user_id='41')
 
 
-def test_legacy_extension_never_dispatches_a_banned_destination(queue_policy):
+def test_legacy_extension_never_dispatches_a_banned_destination(queue_policy, monkeypatch):
     _, set_bans = queue_policy
     set_bans(['blocked.example'])
     wire = Dispatcher()
+    tracked = TrackingCommands()
+    monkeypatch.setattr(_dispatch, '_commands', tracked)
+    # A refusal must be reached before the queue and its wait. A real timeout
+    # also returns None, so the error must be the exact typed policy refusal.
+    monkeypatch.setattr(_dispatch, '_wake_async_waiters',
+                        lambda *_a: pytest.fail('refusal did not precede enqueue'))
+    monkeypatch.setattr(_dispatch, '_wait_for_result',
+                        lambda *_a: pytest.fail('refusal did not precede the wait path'))
     for command in ('fetch_url', 'fetch_file_to_server', 'navigate'):
-        assert _send(command, {'url': 'https://blocked.example/'})[0] is None
-    assert _send('navigate', {'url': 'https://allowed.example/'})[0] is None
+        result, error = _send(command, {'url': 'https://blocked.example/'})
+        assert result is None
+        assert error.startswith('browser_policy_unenforceable:')
+        assert 'cannot guarantee blocking redirects and subresources' in error
+        assert 'timed out' not in error
+    result, error = _send('navigate', {'url': 'https://allowed.example/'})
+    assert result is None
+    assert error.startswith('browser_policy_unenforceable:')
+    assert tracked.inserted == []
+    assert tracked == {}
     assert wire.received == []
-    assert _dispatch._commands == {}
+
+
+def test_removing_the_refusal_would_reach_enqueue_and_wait(queue_policy, monkeypatch):
+    """Negative control: the previous `result is None` assertion would pass."""
+    _, set_bans = queue_policy
+    set_bans(['blocked.example'])
+    monkeypatch.setattr(_dispatch, 'browser_command_policy_refusal', lambda _command: None)
+    monkeypatch.setattr(_dispatch, '_wake_async_waiters', lambda *_a: None)
+    entered = []
+
+    def wait(*_args):
+        entered.append(True)
+        raise AssertionError('refusal bypassed: command reached the wait path')
+
+    monkeypatch.setattr(_dispatch, '_wait_for_result', wait)
+    try:
+        with pytest.raises(AssertionError, match='refusal bypassed'):
+            _send('fetch_url', {'url': 'https://blocked.example/'})
+        assert entered == [True]
+        assert len(_dispatch._commands) == 1
+    finally:
+        _dispatch._commands.clear()
 
 
 @pytest.mark.parametrize('command', [None, ['fetch_url'], {'type': 'fetch_url'}])
-def test_unknown_command_type_fails_closed_instead_of_crashing(queue_policy, command):
+def test_unknown_command_type_fails_closed_instead_of_crashing(queue_policy, command, monkeypatch):
+    tracked = TrackingCommands()
+    monkeypatch.setattr(_dispatch, '_commands', tracked)
     result, error = _dispatch.send_browser_command(
         command, {}, timeout=1, client_id='device-a', owner_user_id='41')
-    assert result is None and 'browser_policy_unenforceable' in error
-    assert not _dispatch._commands
+    assert result is None
+    assert error.startswith('browser_policy_unenforceable:')
+    assert tracked.inserted == []
 
 
 def test_legacy_extension_still_dispatches_when_no_ban_exists(queue_policy, monkeypatch):
@@ -237,14 +292,86 @@ def test_pool_allows_an_empty_policy_past_admission(monkeypatch):
             pool.fetch('https://allowed.example/')
 
 
-def test_page_preview_custom_handler_refuses_before_the_pool(monkeypatch):
+@pytest.fixture
+def preview_policy(tmp_path, monkeypatch):
+    import lib.config_dir
+    store = tmp_path / 'server_config.json'
+    store.write_text('{"search": {"skip_domains_schema": 2, "skip_domains": []}}')
+    monkeypatch.setattr(lib.config_dir, 'config_path', lambda _name: str(store))
+    monkeypatch.setattr(lib, '_SAVED_CONFIG', {})
+    monkeypatch.setattr(lib, 'SKIP_DOMAINS', set())
+    return store
+
+
+class _PreviewCall:
+    def __init__(self, result):
+        self._result = result
+
+    def result(self, timeout=None):
+        return self._result
+
+
+class _PreviewPool:
+    def __init__(self):
+        self.submitted = []
+
+    def ensure_ready(self):
+        return True
+
+    def submit_task(self, kind, payload):
+        self.submitted.append((kind, dict(payload)))
+        return _PreviewCall({
+            'ok': True, 'screenshot': b'\xff\xd8\xff' + b'1' * 256,
+            'title': 'synthetic', 'url': 'http://tofu-preview.invalid/plain.html',
+            'console': [], 'page_errors': [], 'failed_requests': [],
+            'missing_files': [], 'blocked_external': [], 'nav_error': None,
+            'viewport': [1280, 800], 'elapsed_s': 0.1,
+        })
+
+
+def _install_preview_pool(monkeypatch):
+    import lib.browser.preview as preview
+    import tofu_search
+    pool = _PreviewPool()
+    monkeypatch.setattr(preview, '_register_once', lambda: None)
+    monkeypatch.setattr(tofu_search, 'get_playwright_pool', lambda: pool)
+    return pool
+
+
+def test_page_preview_allows_passive_local_document_under_ban(
+        preview_policy, tmp_path, monkeypatch):
+    import lib.browser.preview as preview
+    pool = _install_preview_pool(monkeypatch)
+    document = b'<!doctype html><title>local</title><h1>Offline</h1>'
+    (tmp_path / 'plain.html').write_bytes(document)
+    with bind_call_config(SearchConfig(skip_domains={'blocked.example'})):
+        result = preview.render_page_preview(
+            project_path=str(tmp_path), path='plain.html')
+    assert result.get('__screenshot__') is True
+    assert len(pool.submitted) == 1
+    kind, payload = pool.submitted[0]
+    assert kind == 'page_preview'
+    assert payload['offline_static_content'] == document
+
+
+@pytest.mark.parametrize('mode', ['url', 'script'])
+def test_page_preview_refuses_url_and_active_local_document(
+        preview_policy, tmp_path, monkeypatch, mode):
     import lib.browser.preview as preview
     from lib.tools.result_envelope import tool_result_error
-    monkeypatch.setattr(lib, 'SKIP_DOMAINS', set())
+    pool = _install_preview_pool(monkeypatch)
     monkeypatch.setattr(preview, '_register_once',
-                        lambda: pytest.fail('custom handler pool started under a ban'))
+                        lambda: pytest.fail('preview pool started under a ban'))
+    if mode == 'script':
+        (tmp_path / 'active.html').write_text(
+            '<script>window.open("http://127.0.0.1:9/")</script>')
+        call = lambda: preview.render_page_preview(
+            project_path=str(tmp_path), path='active.html')
+    else:
+        call = lambda: preview.render_page_preview(url='https://allowed.example/')
     with bind_call_config(SearchConfig(skip_domains={'blocked.example'})):
-        result = preview.render_page_preview(url='https://allowed.example/')
+        result = call()
     error = tool_result_error(result)
     assert error and error.code == 'browser_policy_unenforceable'
     assert not error.retryable
+    assert pool.submitted == []

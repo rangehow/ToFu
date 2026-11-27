@@ -2639,7 +2639,10 @@ Attempt and Turn metadata, never full transcript bodies. Those Attempt, Turn and
 delivery-workspace reads are batched kind by kind for the whole board read (the
 same `service._HistoryEvidence` batch a history page uses), not issued once per
 task; a repository with injected single-read ports keeps its row-by-row reads.
-A requester that disconnects stops the read before its next row or exchange, so
+Assignment links the work-evidence page does not already hold are read in one
+point batch with their exact versions, then admitted to the same final version
+witness; a missing row stays a missing link, not a witness failure. A requester
+that disconnects stops the read before its next row or exchange, so
 a frontend retry starts fresh work instead of leaving the old projection running
 beside it. Task history still pages all recorded task identities; it is not a
 point-only read. The same owning

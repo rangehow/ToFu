@@ -1325,6 +1325,42 @@ class ProjectDispatchRepository:
         """The assignment row alone: no policy rows or prerequisites, for status views."""
         return copy.deepcopy(self._find(self._load(self._point_selection(assignment_id))[0], assignment_id))
 
+    def read_points(self, assignment_ids):
+        """Point rows for many assignments in one exchange, with their exact versions.
+
+        Returns ``{id: (record, version) or None}``. Each document is validated
+        as a point read; the caller still fences every admitted version with its
+        witness. Legacy storage has no batch document port.
+        """
+        ids = list(dict.fromkeys(assignment_ids))
+        if not ids:
+            return {}
+        if self.storage_version != 2:
+            raise ProjectDispatchError('Versioned assignment point batches require segmented storage')
+        from .segmented import SegmentedDispatch
+        store = SegmentedDispatch(self)
+        head = store.head()
+        if head is None or head['value']['state']['phase'] != 'ready':
+            raise StorageError('database_unavailable', 'Dispatch evidence is not ready')
+        documents = store.get_many(('assignments', ident) for ident in ids)
+        result = {}
+        for ident in ids:
+            document = documents[('assignments', ident)]
+            if isinstance(document, StorageError):
+                raise document
+            if document is None:
+                result[ident] = None
+                continue
+            envelope = document.get('value') or {}
+            record = envelope.get('record')
+            if (not isinstance(record, dict) or record.get('id') != ident
+                    or type(envelope.get('sequence')) is not int or envelope['sequence'] < 1
+                    or type(document.get('version')) is not int or document['version'] < 1):
+                raise StorageError('database_integrity', 'Dispatch assignment point read changed identity')
+            _validate_stored_row(record, 'assignment', ident, decoded=True)
+            result[ident] = (record, document['version'])
+        return result
+
     def assignment_version(self, assignment_id):
         """The stored version of one assignment's evidence, or None before it is segmented.
 

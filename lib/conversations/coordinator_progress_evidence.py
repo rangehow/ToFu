@@ -121,6 +121,16 @@ def _last_evidence(repository, row, *, evidence=None):
     return max(stamps) if stamps else None
 
 
+def _owned_assignment(row, owner, project, scope, tenant_id):
+    """Whether a row is exactly this owner, tenant, project and binding's assignment."""
+    request, grant = row.get('request') or {}, row.get('grant') or {}
+    return (request.get('projectPath') == project
+            and request.get('coordinatorId') == scope['coordinatorId']
+            and grant.get('owner') == owner
+            and 'tenant' in grant and grant['tenant'] == tenant_id
+            and grant.get('bindingRevision') == scope['bindingRevision'])
+
+
 def _linked_row(repository, owner, project, scope, assignment_id, tenant_id, *, witness=None):
     """One assignment of this owner, tenant, project and binding, or None."""
     version = witness.before_assignment_read(repository, assignment_id) if witness is not None else None
@@ -135,12 +145,7 @@ def _linked_row(repository, owner, project, scope, assignment_id, tenant_id, *, 
             row = repository.read_point(assignment_id)
         except Exception:
             return None
-    request, grant = row.get('request') or {}, row.get('grant') or {}
-    if (request.get('projectPath') != project
-            or request.get('coordinatorId') != scope['coordinatorId']
-            or grant.get('owner') != owner
-            or 'tenant' not in grant or grant['tenant'] != tenant_id
-            or grant.get('bindingRevision') != scope['bindingRevision']):
+    if not _owned_assignment(row, owner, project, scope, tenant_id):
         return None
     if witness is not None:
         witness.assignment_read(assignment_id, row, version)
@@ -208,15 +213,44 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
     service = ProjectDispatchService(repository)
     # Resolve each open link once. Successful documents also seed one batched
     # Attempt/Turn/workspace read; failures are not memoized and retry per row.
-    resolved = {}
+    resolved, batch_answers = {}, set()
     if hydrate:
+        open_ids = []
         for task, _, assignment_id, _, _ in links:
+            if assignment_id and task['status'] in _OPEN and assignment_id not in open_ids:
+                open_ids.append(assignment_id)
+        missing = []
+        if witness is not None:
+            cached = {ident for ident in open_ids if witness.has_assignment(ident)}
+            missing = [ident for ident in open_ids if ident not in cached]
+        else:
+            missing = list(open_ids)
+        if missing and witness is not None and repository.storage_version == 2:
             check_cancelled()
-            if not assignment_id or task['status'] not in _OPEN or assignment_id in resolved:
+            try:
+                points = repository.read_points(missing)
+            except Exception:
+                logger.debug('Task-board assignment batch unavailable', exc_info=True)
+                points = None
+            if points is not None:
+                for ident in missing:
+                    item = points.get(ident)
+                    if item is None:
+                        batch_answers.add(ident)
+                        continue
+                    row, version = item
+                    if not _owned_assignment(row, owner, project, scope, tenant_id):
+                        batch_answers.add(ident)
+                        continue
+                    resolved[ident] = row
+                    witness.assignment_read(ident, row, version)
+        for ident in open_ids:
+            check_cancelled()
+            if ident in resolved or ident in batch_answers:
                 continue
-            row = _linked_row(repository, owner, project, scope, assignment_id, tenant_id, witness=witness)
+            row = _linked_row(repository, owner, project, scope, ident, tenant_id, witness=witness)
             if row is not None:
-                resolved[assignment_id] = row
+                resolved[ident] = row
     batch = None
     if resolved:
         check_cancelled()
@@ -248,7 +282,8 @@ def read_progress_evidence(owner, project, scope, head, *, client, bindings, wor
                     reused.add(assignment_id)
                 else:
                     row = resolved.get(assignment_id)
-                    if row is None and assignment_id not in resolved:
+                    if (row is None and assignment_id not in resolved
+                            and assignment_id not in batch_answers):
                         row = _linked_row(repository, owner, project, scope, assignment_id, tenant_id,
                                           witness=witness)
                     if row is not None:

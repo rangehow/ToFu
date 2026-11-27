@@ -25,6 +25,11 @@ class EvidenceWitness:
             self.store = store
         return store
 
+    def has_assignment(self, identity):
+        """Whether this request already holds the assignment document, without a storage read."""
+        key = ('assignments', identity)
+        return key in self.documents or any(key in source.documents for source in self.sources)
+
     def observe(self, repository, documents):
         if self._store(repository) is None:
             return

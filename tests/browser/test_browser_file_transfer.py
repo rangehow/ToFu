@@ -897,8 +897,16 @@ def test_file_handoff_signal_crosses_tofu_provider_failure_catch(monkeypatch):
         assert on_file_transfer(source_url, 'completed-transfer-id') is True
         return None
 
+    def completed_browser_outcome(
+            source_url, *, on_file_transfer, **_kwargs):
+        assert on_file_transfer(source_url, 'completed-transfer-id') is True
+        return browser_fetch.BrowserFetchOutcome('file_handoff')
+
     monkeypatch.setattr(
         browser_fetch, 'fetch_url_via_browser', completed_browser_fetch)
+    monkeypatch.setattr(
+        browser_fetch, 'fetch_url_via_browser_outcome',
+        completed_browser_outcome)
     provider = search_bridge._ChatuiBrowserProvider(
         user_id='41', client_id='browser-a', profile='Work', bound=True)
     monkeypatch.setattr(provider, 'is_connected', lambda: True)

@@ -400,6 +400,9 @@ from tofu_search import (
 class MyBrowser(BrowserProvider):
     def is_connected(self): return True
     def fetch_url(self, url, *, max_chars=None, timeout=15): ...
+    # Optional: preserve the final document status for the fetch pipeline.
+    def fetch_url_outcome(self, url, *, max_chars=None, timeout=15): ...
+    def fetch_html_outcome(self, url, *, timeout=20): ...
     def search(self, query, *, max_results=8): ...
 
 class MyAuth(AuthSourceProvider):
@@ -415,6 +418,12 @@ register_browser_provider(MyBrowser())       # last-resort fetch/search fallback
 register_site_search_provider(MySites())     # authenticated site adapters
 register_auth_source_provider(MyAuth())      # cookies for login-walled domains
 ```
+
+`fetch_url_outcome`/`fetch_html_outcome` are optional structured extensions:
+they return `kind`, `http_status`, `retry_after`, `content`, `url` and `reason`.
+Only `ok` (a proven 2xx) is successful; `unknown` content is preserved as
+unverified evidence, and `http_error` content never becomes page text. A
+legacy text-only `fetch_url` remains supported and is treated as `unknown`.
 
 When no provider is registered, the browser fallback and authenticated fetch
 paths are inert no-ops — the anonymous HTTP + Playwright pipeline runs as normal.

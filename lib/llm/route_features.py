@@ -18,6 +18,7 @@ _FEATURE_PROTOCOLS = {
     'responses_multi_agent': 'responses',
     'responses_compaction': 'responses',
     'responses_websocket': 'responses',
+    'responses_custom_tool': 'responses',
     'responses_prompt_cache': 'responses',
 
     'responses_cache_breakpoints': 'responses',
@@ -88,6 +89,15 @@ def route_feature(profile, feature: str, *, protocol: str, oauth: str = '') -> b
         return features[feature] == 'supported'
     dialect = SUBSCRIPTION_DIALECTS.get(oauth)
     return bool(dialect and feature in dialect['features'])
+
+
+def native_route_tool_profile(profile):
+    """Narrow native tool projection only; the Rust loop has no custom wire."""
+    if not isinstance(profile, Mapping):
+        return {'features': {'responses_custom_tool': 'unsupported'}}
+    features = profile.get('features')
+    return {**profile, 'features': {**(features if isinstance(features, Mapping) else {}),
+                                    'responses_custom_tool': 'unsupported'}}
 
 
 def body_route_profile(body: Mapping):

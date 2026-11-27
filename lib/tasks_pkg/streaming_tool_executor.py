@@ -1301,6 +1301,7 @@ class StreamingToolAccumulator:
                     fetched = [False] * len(url_list)
                     source_items = [None] * len(url_list)
                     source_truncated = False
+                    browser_unknown = False
                     def _worker(target_url):
                         if self._task.get('aborted'):
                             return {
@@ -1337,13 +1338,17 @@ class StreamingToolAccumulator:
                                     'saved_path': None, 'is_asset': False,
                                 }
                             source_truncated |= bool(item.get('source_truncated'))
+                            browser_unknown |= bool(item.get('browser_status_unknown'))
                             source_items[idx] = item
                             page_content = item.get('page_content')
                             fetched[idx] = bool(page_content)
                             filtered_chars = item.get('filtered_chars', 0)
                             if page_content:
+                                note = (' [HTTP status unknown: the browser did not '
+                                        'report the final document status; content is unverified.]'
+                                        if item.get('browser_status_unknown') else '')
                                 parts[idx] = (f"Content from {u} "
-                                              f"({filtered_chars:,} chars):\n\n{page_content}")
+                                              f"({filtered_chars:,} chars):\n\n{page_content}{note}")
                             else:
                                 parts[idx] = fetch_failure_text(item, task=self._task)
                             display_results[idx] = _format_fetch_display(item, _short_url)
@@ -1358,8 +1363,11 @@ class StreamingToolAccumulator:
                     )
                     if not all(fetched):
                         formatted.prefetched_source_result = tuple(source_items)
-                    if source_truncated:
-                        formatted.result_producer_metadata = {'truncated': True}
+                    if source_truncated or browser_unknown:
+                        metadata = {'truncated': True} if source_truncated else {}
+                        if browser_unknown:
+                            metadata['browserHttpStatusUnknown'] = True
+                        formatted.result_producer_metadata = metadata
                     all_images = tuple(img for group in image_groups for img in group)
                     if all_images:
                         formatted.image_contents = all_images
@@ -1371,14 +1379,21 @@ class StreamingToolAccumulator:
                 page_content = item.get('page_content')
                 filtered_chars = item.get('filtered_chars', 0)
                 if page_content:
+                    note = (' [HTTP status unknown: the browser did not report the '
+                            'final document status; content is unverified.]'
+                            if item.get('browser_status_unknown') else '')
                     text = (f"Content from {url} "
-                            f"({filtered_chars:,} chars):\n\n{page_content}")
+                            f"({filtered_chars:,} chars):\n\n{page_content}{note}")
                     formatted = _ContentWithDisplayResults(
                         retain_fetch_sources(text, [(url, item, text)]),
                         [_format_fetch_display(item, _short_url)],
                     )
-                    if item.get('source_truncated'):
-                        formatted.result_producer_metadata = {'truncated': True}
+                    if item.get('source_truncated') or item.get('browser_status_unknown'):
+                        metadata = ({'truncated': True}
+                                    if item.get('source_truncated') else {})
+                        if item.get('browser_status_unknown'):
+                            metadata['browserHttpStatusUnknown'] = True
+                        formatted.result_producer_metadata = metadata
                     images = tuple(item.get('image_contents') or ())
                     if images:
                         formatted.image_contents = images

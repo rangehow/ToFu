@@ -925,7 +925,8 @@ def _fetch_url_one(target_url: str, user_question: str, fetch_reason: str = ''):
         'source_truncated': bool(_fetch_diag.get('truncated')),
         'browser_status_unknown': browser_status_unknown,
         'fetched_source': (fetched_source if fetched_source and
-                           fetched_source != page_content else None),
+                           fetched_source != page_content else
+                           (page_content if browser_status_unknown else None)),
     }
 
 

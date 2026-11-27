@@ -168,6 +168,8 @@ def test_model_projection_marks_unknown_and_keeps_body(browser, monkeypatch):
     assert BODY in str(content)
     assert 'HTTP status unknown' in str(content)
     assert 'HTTP 200' not in str(content)
+    assert getattr(content, 'canonical', None) is not None
+    assert content.canonical.source_coverage == 'unknown'
     assert rows and rows[0]['fetched'] is True
     assert 'unknown' in rows[0]['source'].lower()
 
@@ -204,6 +206,30 @@ def test_mixed_batch_keeps_each_status_and_siblings(browser, monkeypatch):
     assert '429' in text and ('3600' in text or 'Retry-After' in text)
     assert 'BROWSER_SIBLING_OK' in text
     assert [row['fetched'] for row in rows] == [False, True]
+
+
+def test_legacy_text_provider_is_preserved_as_unknown(monkeypatch):
+    class LegacyProvider:
+        def is_connected(self):
+            return True
+
+        def fetch_url(self, url, *, max_chars=None, timeout=15):
+            return 'legacy useful text'
+
+    monkeypatch.setattr(fetch_http, 'get_browser_provider', lambda: LegacyProvider())
+    result = fetch_http.try_browser_fetch(URL, 0)
+    assert result.kind == 'unknown'
+    assert result.text == 'legacy useful text'
+    assert result.http_status is None
+
+
+def test_search_policy_refusal_does_not_fall_through_to_other_browser(browser):
+    calls = []
+    browser['provider'].search = lambda *a, **k: calls.append(1) or []
+    browser['provider'].fetch_html_outcome = lambda *a, **k: BrowserFetchOutcome(
+        'unavailable', reason='browser_policy_unenforceable')
+    assert search_via_browser('synthetic', max_results=8) == []
+    assert calls == []
 
 
 @pytest.mark.parametrize('status', [200, 429, None])

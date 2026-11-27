@@ -391,3 +391,27 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_native_route_projects_only_portable_tools_without_changing_route_facts():
+    import asyncio
+    from unittest.mock import AsyncMock
+    from lib.llm.route_features import route_feature
+    repo = Repository()
+    repo.document['connections'][0]['protocol'] = 'openai_responses'
+    repo.document['deployments'][0]['inference_profile'] = {'features': {
+        'responses_custom_tool': 'supported', 'responses_reasoning_replay': 'supported'}}
+    route = compile_native_route(repo, repo.boundary, selection())
+    client = SimpleNamespace(principal=principal(), run=AsyncMock(return_value={'status': 'done'}))
+    seen = []
+    def project(metadata, template, catalog):
+        seen.append((route_feature(metadata['inference_profile'], 'responses_custom_tool', protocol='responses'),
+                     route_feature(metadata['inference_profile'], 'responses_reasoning_replay', protocol='responses')))
+        return [{'type': 'function', 'function': {'name': 'execute', 'parameters': {'type': 'object'},
+                                                   'x-tofu-freeform': True}}]
+    result = asyncio.run(run_native_route(client, route, {'owner_user_id': 7},
+        prepare_template=lambda metadata: {'model': metadata['wire_model'], 'max_tokens': 64},
+        prepare_wire_tools=project, callbacks={}, working_directory=Path('/tmp')))
+    assert seen == [(False, True)]
+    assert result.route['inference_profile']['features']['responses_custom_tool'] == 'supported'
+    assert 'x-tofu-freeform' not in client.run.call_args.args[0]['wire_tools'][0]['function']

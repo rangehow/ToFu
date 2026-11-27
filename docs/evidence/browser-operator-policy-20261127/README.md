@@ -63,7 +63,13 @@ allowlisted child environment. No observation shows inherited credentials
 being used, but their absence from that child was not proven. The fixture
 owner's subsequent `30a80be64ca259eb3aa67de2ca12eec07574b8cf` replaces the
 child environment with an allowlist and explicitly skips Chromium in the
-absence of a verified network and IPC boundary.
+absence of a verified network and IPC boundary. The separate tracked visual
+case `tests/browser/test_browser_skip_domain_chromium.py` likewise skips before
+packaging, starting its loopback server, or launching Chrome. Its existing
+blocked-request and allowed-control assertions remain in place, but a skip is
+not a real-browser pass. Restoring that coverage requires an independently
+verified destination-IP and Unix/descriptor isolation authority; a browser
+proxy, resolver flag, fresh profile, or environment variable alone is not one.
 
 | Surface / phase | Observed result | Scope and limitation |
 |---|---|---|

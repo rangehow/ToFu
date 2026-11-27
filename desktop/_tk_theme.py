@@ -395,6 +395,14 @@ STRINGS = {
         'en': 'Copied — paste it into the Tofu chat',
         'zh': '已复制——粘贴到 Tofu 对话框即可',
     },
+    'desktop.role.copyDiagReportFailed': {
+        'en': 'Could not prepare diagnostics. Try again.',
+        'zh': '无法生成诊断信息，请重试。',
+    },
+    'desktop.role.copyDiagClipboardFailed': {
+        'en': 'Could not copy diagnostics. Try again.',
+        'zh': '无法复制诊断信息，请重试。',
+    },
     'desktop.tray.installComponents': {
         'en': 'Install Components...',
         'zh': '安装组件...',

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from lib.config_dir import config_path
 from lib.json_store import read_json
-from lib.search.saved_domain_lists import saved_skip_domains
+from lib.search.saved_domain_lists import strict_saved_skip_domains
 
 # Explicitly safe commands do not initiate navigation, execute arbitrary page
 # code, trigger page interaction or start downloads. Unknown commands fail
@@ -41,22 +41,21 @@ def _effective_operator_bans():
     """
     import lib
     saved = read_json(config_path('server_config.json'), default={}, strict=True)
-    if not isinstance(saved, dict):
-        raise ValueError('settings store must be an object')
-    search = saved.get('search')
-    if search is not None and not isinstance(search, dict):
-        raise ValueError('search settings must be an object')
-    persisted = saved_skip_domains(search)
+    persisted = strict_saved_skip_domains(saved)
     prior = getattr(lib, '_SAVED_CONFIG', {})
-    if not isinstance(prior, dict):
-        raise ValueError('previous settings snapshot must be an object')
-    prior_bans = saved_skip_domains(prior.get('search'))
-    current = set(getattr(lib, 'SKIP_DOMAINS', ()) or ())
+    prior_bans = strict_saved_skip_domains(prior)
+    current_raw = getattr(lib, 'SKIP_DOMAINS', ())
+    if (not isinstance(current_raw, (set, frozenset, list, tuple))
+            or any(not isinstance(entry, str) for entry in current_raw)):
+        raise ValueError('in-memory search.skip_domains is invalid')
+    current = set(current_raw)
     return persisted | (current if current != prior_bans else set())
 
 
 def browser_command_policy_refusal(command_type):
     """Return an explicit unavailable reason, never a guessed HTTP status."""
+    if not isinstance(command_type, str):
+        return _REFUSAL
     if command_type in _PASSIVE_COMMANDS:
         return None
     try:

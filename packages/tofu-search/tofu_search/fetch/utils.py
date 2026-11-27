@@ -95,8 +95,16 @@ _HEADERS = {
 #  连接池（带正确的重试策略）
 # ═══════════════════════════════════════════════════════
 
+class FetchDomainBlocked(requests.exceptions.RequestException):
+    """An operator URL ban stopped a request before network delivery."""
+
+    def __init__(self, entry):
+        self.entry = entry
+        super().__init__(SKIP_DOMAIN_DETAIL % entry)
+
+
 class _SSRFGuardAdapter(HTTPAdapter):
-    """HTTPAdapter that rejects requests to internal addresses.
+    """HTTPAdapter that rejects requests to banned or internal addresses.
 
     ``requests`` invokes ``adapter.send`` once per hop, so validating the
     request URL here guards the initial fetch AND every redirect target —
@@ -105,7 +113,11 @@ class _SSRFGuardAdapter(HTTPAdapter):
     ``block_private_addresses`` is disabled in config.
     """
     def send(self, request, **kwargs):
-        if get_config().block_private_addresses:
+        config = get_config()
+        banned = blocked_url(request.url, config.skip_domains)
+        if banned:
+            raise FetchDomainBlocked(banned)
+        if config.block_private_addresses:
             host = urlparse(request.url).hostname or ''
             if not _host_is_safe(host):
                 raise requests.exceptions.InvalidURL(

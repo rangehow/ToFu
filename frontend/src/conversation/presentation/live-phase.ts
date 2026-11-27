@@ -97,6 +97,7 @@ export function presentConversationRateLimit(
   // won't recover in seconds, so it must not light the "限流中/rate-limited"
   // chip. It renders through its own detailKey/reasonKey copy instead.
   const quotaExhausted = value.detailKey === 'stream.phase.subscriptionQuotaReached'
+    || value.detailKey === 'stream.phase.waitingQuotaRecovery'
     || value.detailKey === 'stream.phase.waitingQuotaReset'
     || value.detailKey === 'stream.phase.waitingQuotaResetAction'
     || detailArgs.reasonKey === 'stream.retryReason.subscriptionQuotaReached';

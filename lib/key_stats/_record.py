@@ -10,6 +10,7 @@ and is imported here BY REFERENCE.
 """
 
 import time
+from uuid import uuid4
 
 from lib.log import get_logger
 
@@ -18,6 +19,7 @@ from lib.key_stats._state import (
     _commit_decision,
     _entry_for_update,
     _lock,
+    _managed_billing_stop,
     _pair_key,
     _record_telemetry,
 )
@@ -69,15 +71,20 @@ def _end_probed_billing_stop(pk: str) -> None:
     """Commit the end of a carried 402 stop once its probe was served."""
     with _lock:
         entry = _cache['stats'].get(pk) or {}
-        if not (entry.get('exhausted') and entry.get('probe_due')):
+        if (not (entry.get('exhausted') and entry.get('probe_due'))
+                or _managed_billing_stop(entry, '')):
             return
+        receipt = (entry.get('exhausted_at'), (entry.get('quota_recovery') or {}).get(''))
 
     def _mutate(stats, _overrides):
         entry = _entry_for_update(stats, pk)
-        if entry.get('probe_due'):
+        holds = dict(entry.get('quota_recovery') or {})
+        if entry.get('probe_due') and (entry.get('exhausted_at'), holds.get('')) == receipt:
             entry['exhausted'] = False
             entry['exhausted_at'] = None
             entry['probe_due'] = False
+            holds.pop('', None)
+            entry['quota_recovery'] = holds
 
     _commit_decision(_mutate, day_scoped=True)
     logger.info('[KeyStats] %s served after the day boundary: the 402 stop ended',
@@ -140,12 +147,12 @@ def record_gateway_error(provider_id: str, key_name: str,
 
 
 def mark_key_exhausted(provider_id: str, key_name: str,
-                        reason: str = '', model: str = '') -> None:
+                        reason: str = '', model: str = '', *, recovery=None) -> None:
     """Mark a key (or one model on it) as exhausted for the rest of today.
 
     Called on HTTP 402 / 429-with-insufficient-quota (billing/balance errors).
-    Unlike a transient rate-limit, these indicate the account needs a
-    financial top-up, so retrying before tomorrow is futile.
+    Unlike a transient rate-limit, these indicate a financial stop. Ordinary
+    pickers stay closed; an exact managed probe may later verify recovery.
 
     Args:
         model: the wire model the quota error was observed on. When given,
@@ -171,7 +178,8 @@ def mark_key_exhausted(provider_id: str, key_name: str,
 
     The user can still manually re-enable the key via the Settings UI
     (set_key_override) — e.g. after adding credit — which clears BOTH the
-    key-wide flag and all per-model stops; everything resets at day rollover.
+    key-wide flag and all per-model stops. Unmanaged model stops expire on
+    daily rollover; managed stops keep their recovery evidence.
 
     A key-wide 402 stop recorded while a manual ON is present therefore
     postdates that re-enable: it is the provider's NEWER answer, and
@@ -189,23 +197,34 @@ def mark_key_exhausted(provider_id: str, key_name: str,
     if not key_name:
         return
     pk = _pair_key(provider_id, key_name)
+    observed_at = time.time()
+    evidence = recovery if recovery is not None else {'receipt': uuid4().hex}
 
     def _mutate(stats, _overrides):
         entry = _entry_for_update(stats, pk)
+        holds = dict(entry.get('quota_recovery') or {})
+        previous = holds.get(model) or {}
+        # Refusals already in flight can arrive from another dispatcher. A
+        # new receipt may not shorten a provider deadline that is still live.
+        if (isinstance(previous, dict) and previous.get('provider_named')
+                and previous.get('retry_at', 0) > max(observed_at, evidence.get('retry_at', 0))):
+            holds[model] = {**evidence, 'retry_at': previous['retry_at'],
+                            'provider_named': True, 'step': previous.get('step', 0)}
+        else:
+            holds[model] = evidence
+        entry['quota_recovery'] = holds
         # Count this as a failure too so the success-rate column reflects it.
         entry['failure'] = int(entry.get('failure') or 0) + 1
         if model:
-            exhausted_models = entry.get('exhausted_models')
-            if not isinstance(exhausted_models, dict):
-                exhausted_models = {}
-                entry['exhausted_models'] = exhausted_models
+            exhausted_models = dict(entry.get('exhausted_models') or {})
             exhausted_models[model] = str(reason or '')[:200]
+            entry['exhausted_models'] = exhausted_models
         else:
             entry['exhausted'] = True
             # ``exhausted_at`` belongs to the KEY-WIDE stop only: Settings
             # shows when the provider refused this key's credit, and
             # ``set_key_override(True)`` clears it with the flag.
-            entry['exhausted_at'] = time.time()
+            entry['exhausted_at'] = observed_at
             # Refused again (a probe past the day boundary included): the
             # stop holds until the next day boundary.
             entry['probe_due'] = False
@@ -213,5 +232,5 @@ def mark_key_exhausted(provider_id: str, key_name: str,
             entry['last_error'] = str(reason)[:200]
 
     _commit_decision(_mutate, day_scoped=True)
-    logger.warning('[KeyStats] %s exhausted for today (model=%s): %s',
+    logger.warning('[KeyStats] %s billing stopped (model=%s): %s',
                    pk, model or '<key-wide>', (reason or '')[:200])

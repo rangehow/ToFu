@@ -22,6 +22,7 @@ from .conv_affinity import (
     sticky_routing_enabled,
 )
 from .measured_speed import measured_speed_evidence
+from ._quota_recovery import QuotaRecovery
 from .quota_watch import WINDOW_S
 from .slot import Slot
 from .slot_pool import SlotPool
@@ -208,6 +209,7 @@ class LLMDispatcher:
         self._initialized = False
         self._lock = threading.Lock()
         self._billing_probes: dict[tuple[str, str], Slot] = {}
+        self.quota_recovery = QuotaRecovery()
         # One configured-pool build at a time. Builders read the routing
         # authority (storage, secrets) without holding ``_lock``; the
         # generation tells a finished build whether a reload arrived meanwhile.
@@ -798,7 +800,7 @@ class LLMDispatcher:
     def pick_and_reserve(self, capability='text', prefer_model=None,
                          exclude_models=None, exclude_keys=None,
                          exclude_pairs=None, strict_model=False,
-                         prefer_fast=False, rotate_models=None) -> Slot | None:
+                         prefer_fast=False, rotate_models=None, quota=None) -> Slot | None:
         """Atomically pick the best slot AND increment its inflight counter.
 
         This prevents the thundering-herd problem where N concurrent threads
@@ -821,7 +823,7 @@ class LLMDispatcher:
                           exclude_keys, exclude_pairs=exclude_pairs,
                           reserve=True, strict_model=strict_model,
                           prefer_fast=prefer_fast,
-                          rotate_models=rotate_models)
+                          rotate_models=rotate_models, quota=quota)
 
     # Capabilities that are NOT chat-compatible — after pricing-only tags are
     # ignored, a slot is treated as non-chat when its remaining capabilities
@@ -852,7 +854,7 @@ class LLMDispatcher:
     def _pick(self, capability, prefer_model, exclude_models,
               exclude_keys, *, exclude_pairs=None, reserve=False,
               strict_model=False, prefer_fast=False,
-              rotate_models=None) -> Slot | None:
+              rotate_models=None, quota=None) -> Slot | None:
         """Select one slot and record the selection latency for every thread.
 
         ``route_selection`` is otherwise timed only inside an admitted
@@ -867,7 +869,7 @@ class LLMDispatcher:
                 capability, prefer_model, exclude_models, exclude_keys,
                 exclude_pairs=exclude_pairs, reserve=reserve,
                 strict_model=strict_model, pinned_provider=pinned_provider,
-                prefer_fast=prefer_fast, rotate_models=rotate_models)
+                prefer_fast=prefer_fast, rotate_models=rotate_models, quota=quota)
             return chosen
         finally:
             _observe_route_selection(
@@ -876,7 +878,7 @@ class LLMDispatcher:
     def _pick_in_scope(self, capability, prefer_model, exclude_models,
                        exclude_keys, *, exclude_pairs, reserve, strict_model,
                        pinned_provider, prefer_fast=False,
-                       rotate_models=None) -> Slot | None:
+                       rotate_models=None, quota=None) -> Slot | None:
         """Internal pick logic — optionally atomic with record_request.
 
         Args:
@@ -936,14 +938,61 @@ class LLMDispatcher:
         with _KeyAdmission(credentials=self._credential_index,
                            probes=probes) as key_health:
             with self._lock:
-                return self._select_locked(
-                    self._selection_scope(pinned_provider), selectable,
+                scope = self._selection_scope(pinned_provider)
+                chosen = self._select_locked(
+                    scope, lambda slot, required: (
+                        selectable(slot, required) and not self._quota_blocks(slot)),
                     key_health, capability=capability,
                     prefer_model=prefer_model, reserve=reserve,
                     strict_model=strict_model,
                     pinned_provider=pinned_provider,
                     speed_index=speed_index, rotate_models=rotate_models,
                     avoided_appids=avoided_appids)
+                if chosen is not None or quota is None:
+                    return chosen
+                # Only a reserving owner invocation can take a quota probe.
+                # Compare the same hard eligibility, pin and strict model as
+                # ordinary picks; never mint a replacement route here.
+                return self.quota_recovery.reserve(quota, self._quota_slots(
+                    scope, selectable, capability, prefer_model, strict_model))
+
+    def _quota_blocks(self, slot):
+        recovery = getattr(self, 'quota_recovery', None)
+        return recovery is not None and recovery.blocks(slot)
+
+    def _quota_slots(self, scope, selectable, capability, prefer_model, strict_model):
+        matcher = self._prefer_matcher(prefer_model) if strict_model and prefer_model else None
+        return (slot for slot in scope if selectable(slot, capability)
+                and (matcher is None or matcher(slot)))
+
+    def quota_wait(self, quota, capability, *, prefer_model, strict_model,
+                   exclude_models, exclude_keys, exclude_pairs):
+        """Read a recoverable hold among the same authorized routes as a pick."""
+        from dataclasses import replace
+        from .provider_pin import get_pinned_provider
+
+        self.initialize()
+
+        def selectable(slot, required):
+            return (required in slot.capabilities and slot.is_available
+                    and slot.model not in (exclude_models or ())
+                    and slot.key_name not in (exclude_keys or ())
+                    and (slot.key_name, slot.model) not in (exclude_pairs or ())
+                    and (required in self._NON_CHAT_CAPS or self._is_chat_compatible(slot)))
+
+        with _KeyAdmission(credentials=self._credential_index) as key_health, self._lock:
+            scope = self._selection_scope(get_pinned_provider())
+            slots = tuple(self._quota_slots(scope, selectable, capability, prefer_model, strict_model))
+            wait = self.quota_recovery.waiting(quota, slots)
+            if wait is None:
+                return None
+            # A named reset bounds that route, not the whole request. An
+            # ordinary sibling can be cooling and become eligible sooner.
+            now = time.time()
+            first_ready = min((max(0.0, slot.cooldown_until - now) for slot in slots
+                               if not self._quota_blocks(slot) and key_health.admits(slot)),
+                              default=wait.seconds)
+            return replace(wait, repick_in=first_ready) if first_ready < wait.seconds else wait
 
     def _select_locked(self, scope, selectable, key_health, *, capability,
                        prefer_model, reserve, strict_model,
@@ -1255,7 +1304,8 @@ class LLMDispatcher:
                     continue
                 if exclude_models and slot.model in exclude_models:
                     continue
-                if not slot.is_available or not key_health.admits(slot):
+                if (not slot.is_available or self._quota_blocks(slot)
+                        or not key_health.admits(slot)):
                     continue
                 candidates.append(slot)
 
@@ -1297,7 +1347,7 @@ class LLMDispatcher:
                 self._lock:
             candidates = [s for s in self._selection_scope(pinned_provider)
                           if capability in s.capabilities and s.is_available
-                          and key_health.admits(s)]
+                          and not self._quota_blocks(s) and key_health.admits(s)]
             candidates.sort(key=lambda s: s.score())
             return candidates[:n]
 
@@ -1370,7 +1420,7 @@ class LLMDispatcher:
                 self._lock:
             candidates = [s for s in self._selection_scope(pinned_provider)
                           if s.model == model and s.is_available
-                          and key_health.admits(s)]
+                          and not self._quota_blocks(s) and key_health.admits(s)]
             if not candidates:
                 return '', '', None
 
@@ -1436,6 +1486,7 @@ class LLMDispatcher:
                     and (s.key_name, s.model) not in ex_pairs
                     and self._is_chat_compatible(s)
                     and (matcher is None or matcher(s))
+                    and not self._quota_blocks(s)
                     and key_health.admits(s)
                     for s in self._selection_scope(pinned_provider))
 
@@ -2087,7 +2138,7 @@ class LLMDispatcher:
         # nudge: a key the provider already refused must never become a
         # "warm" hold, or the strict loop parks on it (2026-11-09 R247).
         with _KeyAdmission(credentials=self._credential_index) as key_health:
-            if not key_health.admits(s):
+            if self._quota_blocks(s) or not key_health.admits(s):
                 return None
         return (best_remaining, sticky_affinity)
 

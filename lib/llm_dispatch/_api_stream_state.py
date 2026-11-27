@@ -292,6 +292,8 @@ def _settle_stream_result(slot, usage, *, latency, ttft, state,
     if verified_complete:
         slot.record_success(
             latency, ttft_ms=ttft, output_tokens=_out_tokens)
+        if getattr(state, 'quota', None) is not None:
+            state.settle_quota_probe(served=True)
         if admitted_at is not None:
             _note_shared_contention_recovered(
                 dispatcher, slot, tag, admitted_at=admitted_at)

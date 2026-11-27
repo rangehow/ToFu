@@ -21,14 +21,77 @@ from lib.tasks_pkg.tool_dispatch._flags import (
 _CONTENT_DIGEST_MEMO = ('prefetch-identity', 'content-sha256')
 
 
-def speculative_admission_safe(task, name):
+def _speculative_owner_safe(task):
+    """Prove the task's owner before any prefetch I/O or worker submission."""
+    try:
+        from lib.tasks_pkg.manager import task_user_id
+        task_user_id(task)
+        return True
+    except Exception:
+        return False
+
+
+def _speculative_approval_safe(task, name, call_id, args):
+    """Whether existing approval policy permits IO before the formal worker.
+
+    A live exact receipt is sufficient. A confirmation tool without one may
+    only be speculative when Auto mode can mint its existing automatic
+    receipt; every attended/manual decision or unavailable approval waits for
+    the worker. The formal approval gate remains the only authority.
+    """
+    try:
+        from lib.tasks_pkg.tool_dispatch._flags import _task_confirmation_tools
+        if name not in _task_confirmation_tools(task):
+            return True
+        from lib.tasks_pkg.invocation import is_child_invocation
+        if is_child_invocation(task):
+            # A child has no human-interaction port; its formal gate refuses,
+            # so it must never spend a provider call speculatively.
+            return False
+        from lib.tasks_pkg.tool_dispatch._approval import approval_receipt_authority
+        if approval_receipt_authority(task, name, call_id, args) is not None:
+            return True
+        cfg = task.get('config') or {}
+        auto_apply = cfg.get('autoApply')
+        if auto_apply is None:
+            auto_apply = True
+        if not auto_apply or task.get('aborted'):
+            return False
+        from lib.tools.registry import all_specs
+        return any(name in spec.auto_approval_tools for spec in all_specs())
+    except Exception:
+        # An unreadable policy is not permission; let the worker decide.
+        return False
+
+
+def _speculative_user_action_safe(task, name, args):
+    """A prior typed user-action requirement keeps this call unsent."""
+    try:
+        from lib.tasks_pkg.user_action_guard import blocking_requirement
+        return blocking_requirement(task, name, args) is None
+    except Exception:
+        return False
+
+
+def speculative_admission_safe(task, name, call_id, args):
     """Only proven read-only/idempotent calls can run before their effect fence.
 
     Finite task/tree authorizations remain with the ordinary executor; a
     speculative call must not spend or bypass them before its occurrence is
     formally admitted. An absent or contradictory effect declaration is the
-    existing reconcile policy, not proof of a read-only operation.
+    existing reconcile policy, not proof of a read-only operation. Owner,
+    approval and typed user-action decisions are checked here, before the
+    worker is submitted; the worker's existing dispatch admission runs before
+    its handler or provider.
     """
+    if task.get('aborted') or (task.get('abort_event') and task['abort_event'].is_set()):
+        return False
+    if not _speculative_owner_safe(task):
+        return False
+    if not _speculative_user_action_safe(task, name, args):
+        return False
+    if not _speculative_approval_safe(task, name, call_id, args):
+        return False
     from lib.tools.effect_recovery import effect_recovery_policy
     documents = task.get('_toolContractDocumentsByName')
     # Legacy standalone callers predate the request-owned contract map; the
@@ -47,6 +110,8 @@ def speculative_admission_safe(task, name):
             return False
     if task.get('_preparedToolEffects') is not None:
         return False
+    if task.get('_executionLimitReason'):
+        return False
     budget = task.get('_executionBudget')
     for limits in ((task.get('config') or {}).get('executionLimits'),
                    getattr(budget, 'limits', None)):
@@ -54,6 +119,8 @@ def speculative_admission_safe(task, name):
                 limits.get(key) is not None
                 for key in ('max_tokens', 'max_tool_calls', 'deadline')):
             return False
+    # A project Worker's existing `_execute_one` admission is the single live
+    # authority check; it runs there before the domain handler and provider.
     return True
 
 

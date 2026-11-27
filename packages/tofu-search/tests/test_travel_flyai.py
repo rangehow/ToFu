@@ -5,7 +5,8 @@ vector: its upstream package identity and server acceptance are not
 independently established, and an empty ``FLYAI_SIGN_SECRET`` is not an empty
 effective secret (the package falls back to its built-in value). The vector
 is still useful because its six HMAC fields are recomputable with only
-``hashlib``/``hmac``.
+``hashlib``/``hmac``. The explicit empty-secret test pins this repository's
+fallback algorithm, not an upstream contract.
 """
 
 import base64
@@ -37,10 +38,12 @@ def _reset_flyai_latch():
 # the six-field HMAC construction. _REFERENCE_SECRET is a synthetic test
 # constant, never a real credential.
 #
-# Not asserted: effective empty-secret behavior (an empty FLYAI_SIGN_SECRET
-# falls back to the package's built-in value), Bearer normalization (this
-# module always prepends "Bearer "), and JS String.trim() vs Python
-# str.strip() on BOM/control characters.
+# Not asserted: effective empty-secret behavior of the npm client (an empty
+# FLYAI_SIGN_SECRET falls back to the package's built-in value), Bearer
+# normalization (this module always prepends "Bearer "), and JS
+# String.trim() vs Python str.strip() on BOM/control characters. The explicit
+# empty-secret test below is an internal algorithm property of this
+# repository, not an upstream contract.
 _REFERENCE_BODY = (
     '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'
     '{"name":"search_flight","arguments":{"origin":"北京","limit":10,'
@@ -50,6 +53,37 @@ _REFERENCE_SECRET = 'synthetic-test-secret-0123456789'
 _REFERENCE_TS = '1795755975174'
 _REFERENCE_NONCE = '97789e43284a34177aebfebcc5ed820b'
 _REFERENCE_SIGN = 'pF5L6eKqR3qy1h9zCa0l-agZG3GCeBqkeQgSrYp7zfg'
+
+
+def _stdlib_sign(*, body, key, secret, pathname, ts, nonce, method='POST'):
+    """Six-field HMAC from stdlib primitives, independent of the provider."""
+    # Mirrors this repository's explicit 'Bearer ' prefix; this is not an
+    # upstream Bearer-normalization claim.
+    authorization = 'Bearer ' + key
+    payload = '\n'.join([
+        method, pathname, ts, nonce,
+        hashlib.sha256(body.encode('utf-8')).hexdigest(),
+        hashlib.sha256(authorization.encode('utf-8')).hexdigest(),
+    ])
+    return base64.urlsafe_b64encode(
+        hmac.new(secret.encode('utf-8'), payload.encode('utf-8'),
+                 hashlib.sha256).digest()).decode('ascii').rstrip('=')
+
+
+_REFERENCE_PARAMS = {
+    'body': _REFERENCE_BODY,
+    'key': _REFERENCE_KEY,
+    'secret': _REFERENCE_SECRET,
+    'pathname': '/mcp',
+    'ts': _REFERENCE_TS,
+    'nonce': _REFERENCE_NONCE,
+}
+
+
+def _repo_sign(params):
+    params = dict(params)
+    body = params.pop('body')
+    return travel_flyai._sign_headers(body, **params)['x-flyai-sign']
 
 
 @pytest.mark.unit
@@ -62,6 +96,7 @@ def test_sign_matches_retained_reference_vector():
     hdrs = travel_flyai._sign_headers(
         _REFERENCE_BODY, key=_REFERENCE_KEY, secret=_REFERENCE_SECRET,
         pathname='/mcp', ts=_REFERENCE_TS, nonce=_REFERENCE_NONCE)
+    assert _stdlib_sign(**_REFERENCE_PARAMS) == _REFERENCE_SIGN
     assert hdrs['x-flyai-sign'] == _REFERENCE_SIGN
     assert hdrs['x-flyai-sign-ver'] == '7'
     assert hdrs['x-flyai-sign-alg'] == 'hmac-sha256'
@@ -69,25 +104,56 @@ def test_sign_matches_retained_reference_vector():
 
 @pytest.mark.unit
 def test_sign_is_bound_to_body_key_and_secret():
-    def sign(body=_REFERENCE_BODY, **overrides):
-        kwargs = {'key': _REFERENCE_KEY, 'secret': _REFERENCE_SECRET,
-                  'pathname': '/mcp', 'ts': _REFERENCE_TS,
-                  'nonce': _REFERENCE_NONCE, **overrides}
-        return travel_flyai._sign_headers(body, **kwargs)['x-flyai-sign']
+    base = _repo_sign(_REFERENCE_PARAMS)
+    assert base == _REFERENCE_SIGN
+    for overrides in (
+            {'body': _REFERENCE_BODY.replace('北京', '上海')},
+            {'key': 'sk-other'},
+            {'secret': 'wrong-secret'}):
+        params = {**_REFERENCE_PARAMS, **overrides}
+        expected = _stdlib_sign(**params)
+        assert expected != base
+        assert _repo_sign(params) == expected
 
-    assert sign(body=_REFERENCE_BODY.replace('北京', '上海')) != _REFERENCE_SIGN
-    assert sign(key='sk-other') != _REFERENCE_SIGN
-    assert sign(secret='wrong-secret') != _REFERENCE_SIGN
+
+_EMPTY_PARAMS = {
+    'body': '{"jsonrpc":"2.0","id":1}',
+    'key': 'sk-test',
+    'secret': '',
+    'pathname': '/mcp',
+    'ts': '1700000000000',
+    'nonce': '0123456789abcdef0123456789abcdef',
+}
+_EMPTY_SIGN = 'kp7EnGliVPS8XpSmc1TbYK2APEXSk36zOT3T9PC52Yw'
 
 
-@pytest.mark.skip(reason='empty effective secret/Bearer normalization await '
-                         'an authoritative upstream contract')
-def test_empty_secret_contract_is_not_asserted():
-    """The repository keeps its existing empty-secret fallback behavior.
+@pytest.mark.unit
+def test_empty_secret_uses_empty_hmac_key():
+    """Pins this repository's explicit empty-secret algorithm only.
 
-    An empty FLYAI_SIGN_SECRET is not an empty effective secret in the npm
-    CLI, so this test does not turn the fallback into an upstream claim.
+    This is not an upstream client/server contract: an empty
+    ``FLYAI_SIGN_SECRET`` falls back to the package's built-in value, so the
+    effective empty-secret behavior of that client is unknown. Here ``''`` is
+    passed explicitly and the expected value comes from stdlib ``hmac``.
     """
+    expected = _stdlib_sign(**_EMPTY_PARAMS)
+    assert expected == _EMPTY_SIGN
+    assert _repo_sign(_EMPTY_PARAMS) == expected
+
+
+@pytest.mark.unit
+def test_sign_is_bound_to_nonce_timestamp_and_path():
+    base = _repo_sign(_EMPTY_PARAMS)
+    assert base == _EMPTY_SIGN
+    for overrides in (
+            {'nonce': '00' * 16},
+            {'ts': '1700000000001'},
+            {'pathname': '/other'},
+            {'secret': 'valid-synthetic-secret'}):
+        params = {**_EMPTY_PARAMS, **overrides}
+        expected = _stdlib_sign(**params)
+        assert expected != base
+        assert _repo_sign(params) == expected
 
 
 @pytest.mark.unit
@@ -151,7 +217,7 @@ def test_signed_body_is_byte_identical_to_sent_body(monkeypatch):
         travel_flyai._SIGN_SECRET.encode('utf-8'), payload.encode('utf-8'),
         hashlib.sha256).digest()).decode('ascii').rstrip('=')
     assert hdrs['x-flyai-sign'] == expect
-    # Compact raw-UTF-8 (the Node JSON.stringify shape the server verifies).
+    # Compact raw-UTF-8 (the exact body shape this module signs and sends).
     assert '北京' in body
     assert '": "' not in body
 

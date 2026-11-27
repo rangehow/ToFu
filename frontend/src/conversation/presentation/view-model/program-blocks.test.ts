@@ -196,6 +196,62 @@ it('does not let an earlier unscoped gateway consume the later scoped owner', ()
   ]);
 });
 
+it.each(['execute_program', 'execute'])('replaces the exact %s JS gateway once across live and replay projections', name => {
+  const segment = { ...gatewaySegment('a'), name, input: name === 'execute' ? { input: 'return 1' } : { code: 'return 1' },
+    _round: { ...gatewaySegment('a')._round, toolName: name } };
+  const parent = { ...program('reused', 11), attemptId: 'a', programSource: 'execute_program',
+    programBackend: 'local_javascript', programCode: 'return 1' };
+  for (const status of ['running', 'completed']) {
+    const turn = { ...selectorTurn([thoughtSegment('a'), segment], [parent]), status } as TurnRecord;
+    expect(selectTurnBlocks(turn).map(block => [block.kind, block.blockId])).toEqual([
+      ['thinking', 'thought:a'], ['program', 'program:reused'],
+    ]);
+  }
+});
+
+it.each([
+  { calls: [{ name: 'read_files', arguments: {} }] },
+  { input: '{"calls": [{"name":"read_files","arguments":{}}]}' },
+  { input: '{"calls": [' },
+])('hides unified batch containers like legacy execute_tools without hiding their children (%j)', input => {
+  const gateway = { ...gatewaySegment('a'), name: 'execute', input,
+    _round: { ...gatewaySegment('a')._round, toolName: 'execute', toolArgs: input } };
+  const child = { type: 'tool_use', blockId: 'child', id: 'child', name: 'read_files',
+    input: {}, llmRound: 11, attemptId: 'a' };
+  const blocks = selectTurnBlocks(selectorTurn([gateway, child], []));
+  expect(blocks.map(block => [block.kind, block.blockId])).toEqual([['tool', 'child']]);
+});
+
+it('keeps an unowned unified JS failure and an unknown oversized request visible', () => {
+  const failure = { ...gatewaySegment('a'), name: 'execute', input: { input: 'return broken;' },
+    _round: { ...gatewaySegment('a')._round, toolName: 'execute', status: 'error' } };
+  const unknown = { ...gatewaySegment('a'), blockId: 'oversized', id: 'oversized', name: 'execute',
+    input: { input: '{"other":"' + 'x'.repeat(66_000) + '","calls":[]}' }, _round: undefined };
+  const blocks = selectTurnBlocks(selectorTurn([failure, unknown], []));
+  expect(blocks.map(block => [block.kind, block.blockId])).toEqual([
+    ['tool', 'gateway:a'], ['tool', 'oversized'],
+  ]);
+});
+
+it('lets the exact program event own an ambiguously classified unified input', () => {
+  // Duplicate JSON keys are refused by the gateway parser. With a non-reserved
+  // first key this is treated as source, and the actual program event is proof.
+  const source = '{"other":1,"calls":[],"calls":[]}';
+  const gateway = { ...gatewaySegment('a'), name: 'execute', input: { input: source }, _round: undefined };
+  const parent = { ...program('reused', 11), attemptId: 'a', programSource: 'execute_program', programCode: source };
+  const later = { type: 'thinking', blockId: 'later', text: 'later', llmRound: 12, attemptId: 'a' };
+  expect(selectTurnBlocks(selectorTurn([gateway, later], [parent])).map(block => [block.kind, block.blockId]))
+    .toEqual([['program', 'program:reused'], ['thinking', 'later']]);
+});
+
+it('suppresses unified batch containers even when another program parent is present', () => {
+  const batch = { ...gatewaySegment('a'), blockId: 'batch', id: 'batch', name: 'execute',
+    input: { calls: [{ name: 'read_files', arguments: {} }] }, _round: undefined };
+  const js = { ...gatewaySegment('a'), name: 'execute', input: { input: 'return 1;' }, _round: undefined };
+  const blocks = selectTurnBlocks(selectorTurn([batch, js], [{ ...program('reused', 11), attemptId: 'a' }]));
+  expect(blocks.map(block => [block.kind, block.blockId])).toEqual([['program', 'program:reused']]);
+});
+
 it('keeps equally supported gateway occurrences visible instead of choosing the first', () => {
   const turn = selectorTurn([gatewaySegment('b'), { ...gatewaySegment('b'), blockId: 'gateway:other' }],
     [{ ...program('reused', 11), attemptId: 'b' }]);

@@ -182,9 +182,35 @@ describe('gateway child failure ownership', () => {
       toolResultEvidence: { resultId: `receipt-${suffix}`, executionStatus: 'error' } },
   } as unknown as ConversationBlockViewModel);
 
-  it('drops every batch fallback whose exact child card owns the execution receipt', () => {
+  it.each(['execute_tools', 'execute'])('drops %s batch fallbacks whose exact child cards own the receipts', toolName => {
     expect(visibleActivityEntries(timeline([fallback('a'), fallback('b')]),
-      [parent as never], [child('a'), child('b')])).toEqual([]);
+      [{ ...parent, toolName } as never], [child('a'), child('b')])).toEqual([]);
+  });
+
+  it.each(['execute_tools', 'execute'])('replays %s validation failures as actionable child rows', toolName => {
+    const gateway = { ...parent, toolName, toolArgs: { calls: [] }, toolContent: JSON.stringify({
+      errors: [{ name: 'read_files', code: 'invalid_arguments', message: 'missing path', retry_hint: 'supply a path' }],
+    }) };
+    const failure = entry({ id: 'gateway-failure', kind: 'tool', status: 'failed', severity: 'error',
+      toolName, toolCallId: 'gateway-call', anchorToolRoundNum: 67, taskId: 'task-a', attemptId: 'attempt-a',
+      summaryKey: 'activity.tool.failed' });
+    const rows = visibleActivityEntries(timeline([failure]), [gateway as never], []);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ toolName: 'read_files', status: 'skipped', reasonCode: 'invalid_arguments',
+      detail: 'missing path Next: supply a path' });
+  });
+
+  it('keeps a single failure when a unified JavaScript gateway card owns it', () => {
+    const failure = entry({ id: 'program-failure', kind: 'tool', status: 'failed', severity: 'error',
+      toolName: 'execute', toolCallId: 'program-call', anchorToolRoundNum: 68,
+      taskId: 'task-a', attemptId: 'attempt-a', summaryKey: 'activity.tool.failed' });
+    const card = { kind: 'tool', blockId: 'program-call', identitySource: 'contract',
+      source: { roundNum: 68, taskId: 'task-a', attemptId: 'attempt-a' }, toolCallId: 'program-call',
+      name: 'execute', input: { input: 'return missing;' }, result: {},
+      round: { roundNum: 68, toolCallId: 'program-call', toolName: 'execute',
+        taskId: 'task-a', attemptId: 'attempt-a', status: 'error' },
+    } as unknown as ConversationBlockViewModel;
+    expect(visibleActivityEntries(timeline([failure]), [], [card])).toEqual([]);
   });
 
   it.each(['missing', 'ambiguous'] as const)('keeps the fallback when the receipt owner is %s', scenario => {

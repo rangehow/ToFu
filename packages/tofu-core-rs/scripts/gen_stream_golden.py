@@ -432,13 +432,15 @@ def responses_cases():
 
 def openai_error_branch_cases():
     """In-stream errors reaching subscription, 400, 5xx and token-limit branches."""
+    provider_errors = json.loads(
+        (OUT.parent / 'stream_provider_error_inputs.json').read_text(encoding='utf-8'))
     yield 'openai_error_subscription_resets_in', sse(err(type='usage_limit_reached', message='The usage limit has been reached', resets_in_seconds=1800))
     yield 'openai_error_subscription_capped_cooldown', sse(err(type='usage_limit_reached', message='limit', resets_in_seconds=999999))
-    yield 'openai_error_subscription_capacity_no_reset', sse(err(message='Selected model is at capacity. Please try a different model.', code=429))
+    yield 'openai_error_subscription_capacity_no_reset', sse(err(**provider_errors['openai_error_subscription_capacity_no_reset']))
     yield 'openai_error_subscription_kimi_window', sse(err(message="You've reached your 5-hour usage limit", http_code=429))
     yield 'openai_error_subscription_sse_text', sse(err(message="Too many requests: usage_limit_reached {'resets_in_seconds': ١٢٠.5}"))
-    yield 'openai_error_subscription_400', sse(err(message='Selected model is at capacity', code='invalid_request_error'))
-    yield 'openai_error_subscription_other_status', sse(err(message='Selected model is at capacity', status=520))
+    yield 'openai_error_subscription_400', sse(err(**provider_errors['openai_error_subscription_400']))
+    yield 'openai_error_subscription_other_status', sse(err(**provider_errors['openai_error_subscription_other_status']))
     yield 'openai_error_subscription_gateway_503', sse(err(message="usage_limit_reached {'resets_in_seconds': 30}", http_code=503))
     yield 'openai_error_invalid_encrypted_content_code', sse(err(code='invalid_encrypted_content', message='The encrypted content for item rs_abc could not be verified.', param='input[003].encrypted_content'))
     yield 'openai_error_invalid_encrypted_content_sentence', sse(err(type='<nil>', message='The encrypted content for item rs_1 could not be verified. Reason: rotated key'))

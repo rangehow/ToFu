@@ -3,9 +3,10 @@
 from types import SimpleNamespace
 
 import pytest
+import requests as requests_lib
 
-from tofu_search import fetch_page_content
-from tofu_search.fetch import core, html_extract, utils
+from tofu_search import configure, fetch_page_content
+from tofu_search.fetch import core, html_extract, http, utils
 from tofu_search.fetch.html_extract import extract_html_text
 
 pytestmark = pytest.mark.unit
@@ -129,14 +130,22 @@ def test_public_fetch_accepts_short_scope_without_browser_and_keeps_cache_identi
                         + '</script></body>')
     requests = []
 
-    def get(url, *_args, **_kwargs):
-        requests.append(url)
-        return SimpleNamespace(headers={'Content-Type': 'text/html'}, encoding='utf-8'), html.encode()
+    def transport(_adapter, _wire_send, request, **_kwargs):
+        requests.append(request.url)
+        response = requests_lib.Response()
+        response.request, response.url, response.status_code = request, request.url, 200
+        response.headers.update({'Content-Type': 'text/html', 'Cache-Control': 'public'})
+        response._content = html.encode()
+        response._content_consumed = True
+        return response
+
+    configure(requests_transport=transport, block_private_addresses=False,
+              proxy_url='', proxy_dual_attempt=False)
 
     def no_browser(*_args, **_kwargs):
         pytest.fail('A readable fragment does not need browser recovery')
 
-    monkeypatch.setattr(core, '_do_request', get)
+    monkeypatch.setattr(core, '_do_request', http.do_request)
     monkeypatch.setattr(core, '_fetch_cache', utils._FetchCache())
     monkeypatch.setattr(core, '_try_browser_fetch', no_browser)
     monkeypatch.setattr(core, '_try_playwright_fallback', no_browser)

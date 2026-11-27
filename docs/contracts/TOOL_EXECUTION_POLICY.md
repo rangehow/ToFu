@@ -270,9 +270,10 @@ single existing blocklist matcher checks the current request and every proved
 source URL; unknown or legacy entries miss. Canonical URL forms and prepared
 send URLs remain part of this single matcher's admission contract, not a
 second cache-local rule. A documented byte-range or other partial content is
-not promoted to a complete cache entry. A hit is not authority to make a
-network request: ordinary misses still use the existing pre-send guard at
-every redirect hop.
+not promoted to a complete cache entry. The existing PDF budget-specific key
+may retain a partial extraction only with its `truncated` diagnostic, which
+is replayed on every hit. A hit is not authority to make a network request:
+ordinary misses still use the existing pre-send guard at every redirect hop.
 
 The ordinary page and HTML-head consumers capture and certify guarded HTTP
 requests. Reader and connected-auth admission runs before public-cache lookup;

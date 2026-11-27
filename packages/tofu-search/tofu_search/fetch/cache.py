@@ -16,6 +16,7 @@ from email.utils import parsedate_to_datetime
 import hashlib
 import hmac
 import json
+import re
 import threading
 import time
 from weakref import WeakKeyDictionary
@@ -454,12 +455,19 @@ class _FetchCache:
                     content.encode('utf-8', errors='surrogatepass')).digest())
                 or not _admitted(provenance, url, proof.request_url, proof.kind)):
             return
-        # Partial source is never silently promoted to a complete cached entry.
-        if ((diagnostics or {}).get('truncated') or content.endswith('\n[…truncated]')
-                or '[...truncated at ' in content):
+        # Only PDF's existing budget-specific key can retain a partial
+        # extraction, and its partial status must survive every cache hit.
+        partial = bool((diagnostics or {}).get('truncated')
+                       or content.endswith('\n[…truncated]')
+                       or re.search(r'\[\.\.\.truncated at [^\]]+\]\s*$', content))
+        pdf_budget = (isinstance(url, tuple) and len(url) == 3 and url[1] == 'pdf')
+        if partial and not pdf_budget:
             return
-        retained = tuple((key, diagnostics[key]) for key in ('strategy', 'alternate_url')
-                         if diagnostics is not None and key in diagnostics)
+        retained_values = {key: diagnostics[key] for key in ('strategy', 'alternate_url')
+                           if diagnostics is not None and key in diagnostics}
+        if partial:
+            retained_values['truncated'] = True
+        retained = tuple(retained_values.items())
         expiry_at = time.time() + self._ttl
         if proof.valid_until is not None:
             expiry_at = min(expiry_at, proof.valid_until)

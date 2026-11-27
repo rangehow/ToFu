@@ -3,9 +3,10 @@
 from types import SimpleNamespace
 
 import pytest
+import requests as requests_lib
 
 from tofu_search import configure, fetch_page_content
-from tofu_search.fetch import core, pdf_extract
+from tofu_search.fetch import core, http, pdf_extract
 
 
 class Document:
@@ -134,6 +135,18 @@ def test_cached_pdf_respects_each_read_budget_and_response_type(monkeypatch, suf
     text = 'The PDF evidence includes every recorded annual observation: 2010, 2011, 2012.'
     _, requests = prepare(monkeypatch, [text])
     url = f'https://pdf.example/cache-{budgets[0]}{suffix}'
+
+    def transport(_adapter, _wire_send, request, **_kwargs):
+        requests.append(request.url)
+        response = requests_lib.Response()
+        response.request, response.url, response.status_code = request, request.url, 200
+        response.headers.update({'Content-Type': 'application/pdf', 'Cache-Control': 'public'})
+        response._content = b'%PDF-synthetic fixture'
+        response._content_consumed = True
+        return response
+
+    configure(requests_transport=transport, proxy_url='', proxy_dual_attempt=False)
+    monkeypatch.setattr(core, '_do_request', http.do_request)
     for limit in (*budgets, *budgets):
         diag = {}
         result = fetch_page_content(url, max_chars=5, pdf_max_chars=limit, diag=diag)

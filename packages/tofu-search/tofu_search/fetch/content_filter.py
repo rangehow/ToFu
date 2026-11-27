@@ -195,7 +195,7 @@ def filter_web_content(raw_text: str, *, url: str = '', query: str = '',
         mode = 'gate'
 
     cache = _get_filter_cache(config)
-    cache_key = _cache_key(mode, url, query, user_question, raw_text)
+    cache_key = _cache_key(mode, url, query, user_question, raw_text) if cache is not None else None
     if cache is not None:
         hit = cache.get(cache_key)
         if hit is not None:

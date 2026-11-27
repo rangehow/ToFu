@@ -208,4 +208,3 @@ def rig(monkeypatch):
 
     yield state, call, search
     shutdown_bridge()
-

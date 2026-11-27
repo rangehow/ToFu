@@ -12,6 +12,7 @@ fallbacks are optional and routed through :mod:`tofu_search.providers`
 import re
 import time
 from concurrent.futures import as_completed
+from functools import partial
 from urllib.parse import urlparse
 
 import requests
@@ -123,6 +124,68 @@ def _read_declared_alternate(alternate_url, timeout, transport):
     if current_blocked_url(getattr(resp, 'url', None) or alternate_url):
         return None
     return text, resp
+
+
+def _prepare_fetch_source(url, cfg):
+    """Check the original and rewritten sources before any identity tier."""
+    banned = current_blocked_url(url, cfg)
+    if banned:
+        return url, banned
+    rewritten = _normalize_code_hosting_url(url)
+    return rewritten, current_blocked_url(rewritten, cfg)
+
+
+def _cached_public_preview(requested_url, url, pdf_cache_key, max_chars, diag):
+    """Look up a certified public preview after reader/auth admission."""
+    cached = _fetch_cache.get(pdf_cache_key, request_url=requested_url, diagnostics=diag)
+    if cached is not None:
+        return cached
+    cached = _fetch_cache.get(url, request_url=requested_url, diagnostics=diag)
+    if cached is not None and len(cached) > max_chars:
+        if diag is not None:
+            diag['truncated'] = True
+        return cached[:max_chars] + '\n[…truncated]'
+    return cached
+
+
+def _cache_public_result(key, text, *, capture, max_chars, proof, diagnostics):
+    if max_chars:
+        bound = capture.bind_result(proof, text)
+        _fetch_cache.put(key, text, provenance=bound, diagnostics=diagnostics)
+
+
+def _try_declared_alternate(html, *, url, response, timeout, transport, capture,
+                            document_proof, max_chars, extraction_limit, diag,
+                            page_budget_exhausted):
+    """Deliver and certify a document-declared alternate and both source chains."""
+    if not html:
+        return None
+    document_url = getattr(response, 'url', None) or url
+    alternate_url = declared_text_alternate(document_url, response.headers, html)
+    if not alternate_url or page_budget_exhausted():
+        return None
+    alternate = _read_declared_alternate(alternate_url, timeout, transport)
+    if not alternate:
+        return None
+    text, alternate_response = alternate
+    alternate_proof = capture.certify(alternate_response, start_url=alternate_url)
+    combined_proof = capture.combine(document_proof, alternate_proof)
+    logger.info('[Fetch] Declared alternate OK — %s (%d chars)', url[:80], len(text))
+    if diag is not None:
+        diag.pop('truncated', None)
+        diag['strategy'] = 'declared_alternate'
+        diag['alternate_url'] = alternate_url
+    if len(text) > extraction_limit:
+        text = text[:extraction_limit] + '\n[…truncated]'
+        if diag is not None: diag['truncated'] = True
+    alternate_diag = dict(diag or {}, strategy='declared_alternate', alternate_url=alternate_url)
+    if max_chars and combined_proof is not None:
+        _fetch_cache.put(url, text, provenance=capture.bind_result(combined_proof, text),
+                         diagnostics=alternate_diag)
+    if max_chars and len(text) > max_chars:
+        if diag is not None: diag['truncated'] = True
+        return text[:max_chars] + '\n[…truncated]'
+    return text
 
 
 def fetch_page_content(url, max_chars=None, pdf_max_chars=None, timeout=None,
@@ -244,13 +307,7 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg, c
     # paths below. Fetch-quality skips stay in _should_fetch, after those tiers,
     # so a reader-handled or connected URL on a skipped host is still read.
     requested_url = url
-    banned = current_blocked_url(url, cfg)
-    if banned:
-        return _diag('skip_domain', SKIP_DOMAIN_DETAIL % banned)
-
-    # Rewrite code-hosting blob URLs to raw-content URLs (GitHub, GitLab, Bitbucket)
-    url = _normalize_code_hosting_url(url)
-    banned = current_blocked_url(url, cfg)
+    url, banned = _prepare_fetch_source(url, cfg)
     if banned:
         return _diag('skip_domain', SKIP_DOMAIN_DETAIL % banned)
     # PDF limits differ from ordinary page previews. Include the effective
@@ -451,16 +508,8 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg, c
     # neither a matching identity nor an unavailable authorization lookup may
     # be masked by somebody else's public view.
     if max_chars and _reader is None and not _auth_src and not _auth_lookup_failed:
-        cached_pdf = _fetch_cache.get(pdf_cache_key, request_url=requested_url,
-                                      diagnostics=diag)
-        if cached_pdf is not None:
-            return cached_pdf
-        cached = _fetch_cache.get(url, request_url=requested_url, diagnostics=diag)
+        cached = _cached_public_preview(requested_url, url, pdf_cache_key, max_chars, diag)
         if cached is not None:
-            if len(cached) > max_chars:
-                if diag is not None:
-                    diag['truncated'] = True
-                return cached[:max_chars] + '\n[…truncated]'
             return cached
 
     # ── Ban / fetch-quality skip / SSRF / binary-media / circuit gate ──
@@ -663,45 +712,13 @@ def _fetch_page_with_budget(url, max_chars, pdf_max_chars, timeout, diag, cfg, c
     _circuit.record_success(url)
     document_proof = capture.certify(resp)
 
-    def _cache_page(key, text, proof=None, diagnostics=None):
-        if max_chars:
-            bound = capture.bind_result(proof or document_proof, text)
-            _fetch_cache.put(key, text, provenance=bound,
-                             diagnostics=diag if diagnostics is None else diagnostics)
-
-    def _declared_alternate(html):
-        """Deliver a text alternate that an unreadable received document declares."""
-        if not html:
-            return None
-        # Seam substitutes for _do_request may omit the final response URL.
-        document_url = getattr(resp, 'url', None) or url
-        alternate_url = declared_text_alternate(document_url, resp.headers, html)
-        if not alternate_url or _page_budget_exhausted():
-            return None
-        alternate = _read_declared_alternate(alternate_url, timeout, transport)
-        if not alternate:
-            return None
-        text, alternate_response = alternate
-        alternate_proof = capture.certify(alternate_response, start_url=alternate_url)
-        combined_proof = capture.combine(document_proof, alternate_proof)
-        logger.info('[Fetch] Declared alternate OK — %s (%d chars)', url[:80], len(text))
-        if diag is not None:
-            diag.pop('truncated', None)
-            diag['strategy'] = 'declared_alternate'
-            diag['alternate_url'] = alternate_url
-        if len(text) > extraction_limit:
-            text = text[:extraction_limit] + '\n[…truncated]'
-            if diag is not None: diag['truncated'] = True
-        alternate_diag = dict(diag or {}, strategy='declared_alternate',
-                              alternate_url=alternate_url)
-        # A missing alternate proof must never fall back to the document proof.
-        if max_chars and combined_proof is not None:
-            _fetch_cache.put(url, text, provenance=capture.bind_result(combined_proof, text),
-                             diagnostics=alternate_diag)
-        if max_chars and len(text) > max_chars:
-            if diag is not None: diag['truncated'] = True
-            return text[:max_chars] + '\n[…truncated]'
-        return text
+    _cache_page = partial(_cache_public_result, capture=capture, max_chars=max_chars,
+                          proof=document_proof, diagnostics=diag)
+    _declared_alternate = partial(
+        _try_declared_alternate, url=url, response=resp, timeout=timeout,
+        transport=transport, capture=capture, document_proof=document_proof,
+        max_chars=max_chars, extraction_limit=extraction_limit, diag=diag,
+        page_budget_exhausted=_page_budget_exhausted)
 
     try:
         ct = resp.headers.get('Content-Type', '').lower()

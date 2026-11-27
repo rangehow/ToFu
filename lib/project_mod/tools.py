@@ -83,7 +83,6 @@ from lib.project_mod.run_command import (  # noqa: E402,F401
 # ── Re-export from read_tools (backward compat) ──
 from lib.project_mod.read_tools import (  # noqa: E402,F401
     _extract_symbols,
-    _merge_same_file_ranges,
     _normalize_line_range,
     _python_grep,
     tool_find_files,
@@ -401,8 +400,10 @@ def _exec_read_files(fn_args, base_path, conv_id, task_id, kwargs):
     #   produced misleading "Unknown workspace root" errors.  Detect a
     #   path that is actually a JSON array/object and parse it back.
     if isinstance(reads, list):
-        for _idx, _spec in enumerate(reads):
+        expanded_reads = []
+        for _spec in reads:
             _p = _spec.get('path') if isinstance(_spec, dict) else _spec
+            _parsed = None
             if isinstance(_p, str) and _p.lstrip()[:1] in ('[', '{'):
                 import json as _json
                 try:
@@ -410,15 +411,16 @@ def _exec_read_files(fn_args, base_path, conv_id, task_id, kwargs):
                 except (ValueError, TypeError) as _je:
                     logger.debug('[Tools] read_files: path looks like JSON but '
                                  'failed to parse (%s): %.120s', _je, _p)
-                    continue
-                if isinstance(_parsed, dict):
-                    _parsed = [_parsed]
-                if isinstance(_parsed, list) and _parsed:
-                    logger.warning('[Tools] read_files: recovered stringified reads '
-                                   'array from scalar path (%d spec(s)) — model '
-                                   'serialized the array into "path"', len(_parsed))
-                    reads = _parsed
-                    break
+            if isinstance(_parsed, dict):
+                _parsed = [_parsed]
+            if isinstance(_parsed, list) and _parsed:
+                logger.warning('[Tools] read_files: recovered stringified reads '
+                               'array from scalar path (%d spec(s)) — model '
+                               'serialized the array into "path"', len(_parsed))
+                expanded_reads.extend(_parsed)
+            else:
+                expanded_reads.append(_spec)
+        reads = expanded_reads
     if not isinstance(reads, list):
         return (
             'Error: read_files expects "reads" to be an array of '
@@ -436,7 +438,8 @@ def _exec_read_files(fn_args, base_path, conv_id, task_id, kwargs):
             try:
                 bp2, rp2 = _rb(base_path, spec['path'])
             except UnknownWorkspaceRootError as error:
-                resolved.append({'path': spec['path'], '_path_error': str(error)})
+                resolved.append({'path': spec['path'], 'start_line': spec.get('start_line'),
+                                 'end_line': spec.get('end_line'), '_path_error': str(error)})
                 continue
             resolved.append({'path': rp2, 'start_line': spec.get('start_line'),
                              'end_line': spec.get('end_line'), '_base': bp2,
@@ -454,16 +457,13 @@ def _exec_read_files(fn_args, base_path, conv_id, task_id, kwargs):
             invalid_specs.append((i, type(spec).__name__, str(spec)[:120]))
             logger.warning('[Tools] read_files: invalid spec at index %d type=%s val=%r',
                            i, type(spec).__name__, str(spec)[:120])
-    if isinstance(result_projection_items, list):
-        from lib.tools.result_projection import file_read_result_projection_item
-        for index, value_type, preview in invalid_specs:
-            result_projection_items.append(file_read_result_projection_item(
-                index=index + 1,
-                path=f'<invalid read item {index + 1}>',
-                result=(f'Invalid read_files item: {value_type} {preview!r}.'),
-                status='error'))
-    # If ALL specs were invalid, return a clear error so the model can retry
-    if not resolved and invalid_specs:
+            # Keep this position in the ordinary per-entry result stream. A
+            # separate receipt appended ahead of reads loses batch ordering.
+            resolved.append({'path': f'<invalid read item {i + 1}>',
+                             '_path_error': f'Invalid read_files item: {type(spec).__name__} {str(spec)[:120]!r}.'})
+    # If ALL specs were invalid, retain their receipts and return a clear error.
+    if invalid_specs and len(invalid_specs) == len(resolved):
+        tool_read_files(base_path, resolved, result_items=result_projection_items)
         details = '; '.join(f'index {i}: {t} {v!r}' for i, t, v in invalid_specs[:5])
         return (
             f'Error: read_files received {len(invalid_specs)} invalid spec(s) '

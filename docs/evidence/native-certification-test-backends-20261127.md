@@ -6,10 +6,10 @@ database was changed or started. This document records what is proven, what is
 disproven, and what remains unknown.
 
 Audited revision: **`1b76fba7` (pre-fix)**. During the audit `main` advanced and
-was fast-forwarded several times. Current `main` **`4f3c3399`** contains
+was fast-forwarded several times. Current `main` **`116986f1`** contains
 `71181d49 fix: pin certification pytest to its selected engine`, which adds
 exactly the candidate pass-through this audit identified. The post-fix probe
-and focused tests ran at `93179b9a`; later advances to `4f3c3399` did not change
+and focused tests ran at `93179b9a`; later advances to `116986f1` did not change
 any audited path. The reproduction in §4.1 is against `1b76fba7`; §4.1b re-runs
 it on post-fix `main`. The landing verification skip-attribution change on the
 way does not touch `_test_environment`.
@@ -38,7 +38,7 @@ exit 0 as `ff-native` pass without counting skips
 (`scripts/engine_certification/gate.py:330-340`), so a green gate label alone
 does not prove those native cases ran.
 
-Current `main` `4f3c3399` passes the candidate into the child after
+Current `main` `116986f1` passes the candidate into the child after
 sanitization (`checkout_tasks.py:65-69` in current main) and the new
 `tests/deploy/test_engine_certification_checkout_tasks.py` covers that boundary;
 the post-fix probe in §4.1b confirms the candidate is now present. The
@@ -93,7 +93,7 @@ def lane(checkout, engine, junit, workers, pytest_args):
 The candidate is in the lane process's `os.environ`, but `environment` is a new
 mapping. `_test_environment()` does not copy arbitrary variables.
 
-Post-fix `main` (`93179b9a`; still present in `4f3c3399`) adds the post-sanitization pass-through:
+Post-fix `main` (`93179b9a`; still present in `116986f1`) adds the post-sanitization pass-through:
 
 ```python
 environment = landing._test_environment()
@@ -442,7 +442,7 @@ pytest exit code was **0**. This is the exact shape the gate accepts as
 
 1. At `1b76fba7`, `checkout_tasks.lane()` did not put the candidate into the
    pytest child environment (`checkout_tasks.py:63-65`;
-   `landing_verification.py:89-93,429-439`). Post-fix `main` (`93179b9a`, unchanged in `4f3c3399`) does.
+   `landing_verification.py:89-93,429-439`). Post-fix `main` (`93179b9a`, unchanged in `116986f1`) does.
 2. At `1b76fba7`, the child process inherited
    `TOFU_PERSONAL_STORAGE_BACKEND=tofudb`, then the real
    `tests/conftest.py:134-135` set it to `sqlite` at import.
@@ -501,7 +501,7 @@ pytest exit code was **0**. This is the exact shape the gate accepts as
 
 ### 6.1 One-line plumbing fix, preserving landing-record isolation
 
-**Status:** current `main` `4f3c3399` already implements this in `71181d49`
+**Status:** current `main` `116986f1` already implements this in `71181d49`
 (with a guard `if engine:`); this audit did not apply it. The shape is:
 
 In `scripts/engine_certification/checkout_tasks.py::lane`, after

@@ -492,11 +492,22 @@ pub(crate) fn stored_document_version(
     namespace: &str,
     logical_key: &str,
 ) -> io::Result<u64> {
+    stored_document_version_and_updated_at(stored, namespace, logical_key)
+        .map(|(version, _)| version)
+}
+
+/// Header-only identity-checked evidence for offline migration. The stored
+/// clock is part of a sync event's committed bytes and its replay lineage.
+pub(crate) fn stored_document_version_and_updated_at(
+    stored: &[u8],
+    namespace: &str,
+    logical_key: &str,
+) -> io::Result<(u64, u64)> {
     let document = Document::decode(stored)?;
     if document.namespace != namespace || document.key != logical_key {
         return Err(invalid_data("versioned document identity mismatch"));
     }
-    Ok(document.version)
+    Ok((document.version, document.updated_at_ms))
 }
 
 pub(crate) fn stored_document_logical_bytes(stored: &[u8], namespace: &str) -> io::Result<u64> {

@@ -1198,7 +1198,9 @@ pub const MIGRATION_SESSION_BILLING_OPERATIONS: &[&str] = &[
 ];
 pub const MIGRATION_SESSION_COMMAND_RECEIPT_OPERATIONS: &[&str] = &[
     "migration.command.receipt.restore",
+    "migration.command.receipt.restore_batch",
     "migration.command.receipt.get",
+    "migration.command.receipt.verify_batch",
     "migration.command.receipt.scan",
     "migration.legacy.receipt.restore",
     "migration.legacy.receipt.get",
@@ -1249,6 +1251,7 @@ pub const MIGRATION_SESSION_ATTEMPT_EVENT_OPERATIONS: &[&str] = &[
     "migration.attempt.event.restore",
     "migration.attempt.event.restore_batch",
     "migration.attempt.event.get",
+    "migration.attempt.event.verify_batch",
     "migration.attempt.event.scan",
     "migration.attempt.event.chunk",
 ];
@@ -1262,12 +1265,14 @@ pub const MIGRATION_SESSION_STORAGE_EVENT_OPERATIONS: &[&str] = &[
     "migration.storage.event.restore",
     "migration.storage.event.restore_batch",
     "migration.storage.event.get",
+    "migration.storage.event.verify_batch",
     "migration.storage.event.scan",
 ];
 pub const MIGRATION_SESSION_CONVERSATION_SYNC_EVENT_OPERATIONS: &[&str] = &[
     "migration.conversation.sync.event.restore",
     "migration.conversation.sync.event.restore_batch",
     "migration.conversation.sync.event.get",
+    "migration.conversation.sync.event.verify_batch",
     "migration.conversation.sync.event.scan",
 ];
 pub const MIGRATION_SESSION_CONVERSATION_SYNC_HEAD_OPERATIONS: &[&str] = &[

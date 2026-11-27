@@ -246,6 +246,68 @@ def test_source_reads_pinned_snapshot_and_resumes_exact_keyset(tmp_path):
     assert path.read_bytes() == before
 
 
+class _RecordingConnection:
+    """Delegate one SQLite connection while retaining each executed statement."""
+
+    def __init__(self, connection, statements):
+        self._connection_inner = connection
+        self._statements = statements
+
+    def execute(self, sql, parameters=()):
+        self._statements.append(sql)
+        return self._connection_inner.execute(sql, parameters)
+
+    def __getattr__(self, name):
+        return getattr(self._connection_inner, name)
+
+
+def test_source_reuses_pinned_schema_and_query_plan_admission(tmp_path):
+    path = tmp_path / 'source.db'
+    connection = _source(path)
+    connection.execute(
+        'CREATE TABLE billing_ledger (user_id TEXT, ref_id TEXT, ref_type TEXT, '
+        'kind TEXT, amount_micro INTEGER, ts INTEGER)')
+    connection.execute('CREATE INDEX billing_ledger_user ON billing_ledger(user_id)')
+    connection.execute(
+        "INSERT INTO billing_ledger VALUES('owner', NULL, NULL, 'charge', 7, 1)")
+    connection.commit()
+    connection.close()
+    with SQLiteMigrationSource(path) as source:
+        statements: list[str] = []
+        source._connection = _RecordingConnection(source._connection, statements)
+        for _ in range(6):
+            assert source.point(
+                'docs', ('owner', 'key'), ('owner', 'key'), (1, 'key-0000')
+            ) == {'owner': 1, 'key': 'key-0000'}
+        assert len(list(source.rows(
+            'docs', ('owner', 'key'), ('owner', 'key'), batch_rows=2))) == 7
+        assert len(list(source.rows(
+            'docs', ('owner', 'key'), ('owner', 'key'), batch_rows=2))) == 7
+        assert source.billing_aggregate('owner') == {'count': 1, 'total_micro': 7}
+    assert sum('PRAGMA table_info' in statement for statement in statements) == 1
+    # Two cursor shapes for repeated scans plus one aggregate; re-running a
+    # shape must not plan it again.
+    assert sum(statement.startswith('EXPLAIN QUERY PLAN')
+               for statement in statements) == 3
+
+
+def test_source_does_not_cache_a_refused_query_plan(tmp_path):
+    path = tmp_path / 'source.db'
+    connection = _source(path)
+    connection.execute('CREATE TABLE billing_ledger (user_id TEXT, amount_micro INTEGER)')
+    connection.execute("INSERT INTO billing_ledger VALUES('owner', 7)")
+    connection.commit()
+    connection.close()
+    with SQLiteMigrationSource(path) as source:
+        statements: list[str] = []
+        source._connection = _RecordingConnection(source._connection, statements)
+        for _ in range(2):
+            with pytest.raises(MigrationSourceError, match='source index'):
+                source.billing_aggregate('owner')
+    assert sum(statement.startswith('EXPLAIN QUERY PLAN')
+               for statement in statements) == 2
+
+
 def test_source_reports_a_concurrent_commit_without_mixing_snapshots(tmp_path):
     path = tmp_path / 'source.db'
     writer = _source(path)

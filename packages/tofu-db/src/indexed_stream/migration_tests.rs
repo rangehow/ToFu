@@ -311,3 +311,78 @@ fn storage_event_batch_restores_atomically_and_replays_idempotently() {
     )
     .is_err());
 }
+
+#[test]
+fn storage_event_batch_verification_checks_exact_bytes_and_identity() {
+    use sha2::{Digest, Sha256};
+
+    let vfs = Arc::new(DeterministicVfs::new(None));
+    let root = Path::new("/storage-events-verify");
+    let mut db = database(root, vfs);
+    let rows = json!({"rows": [
+        restore_payload("task-v", 1),
+        restore_payload("task-v", 2),
+        restore_payload("task-v", 3),
+    ]});
+    execute(
+        &mut db,
+        7,
+        11,
+        "migration.storage.event.restore_batch",
+        rows,
+    )
+    .unwrap();
+    let request_row = |sequence: u64| {
+        let payload = event(sequence);
+        json!({
+            "tenant_id": 7, "owner_user_id": 11, "task_id": "task-v",
+            "sequence": sequence, "payload_bytes": payload.len(),
+            "payload_sha256": format!("{:x}", Sha256::digest(&payload)),
+        })
+    };
+    let verify = |db: &mut AuthorityDatabase, rows: Vec<Value>| {
+        execute(
+            db,
+            7,
+            11,
+            "migration.storage.event.verify_batch",
+            json!({"rows": rows}),
+        )
+    };
+    let expected = |sequence, matches| {
+        json!({"tenant_id": 7, "owner_user_id": 11, "task_id": "task-v",
+               "sequence": sequence, "matches": matches})
+    };
+    let good: Vec<Value> = (1..=3).map(request_row).collect();
+    assert_eq!(
+        verify(&mut db, good.clone()).unwrap(),
+        json!({"rows": [expected(1, true), expected(2, true), expected(3, true)]})
+    );
+    let mut mismatch = good.clone();
+    mismatch[1]["payload_sha256"] = json!(format!("{:x}", Sha256::digest(b"other")));
+    mismatch[2]["payload_bytes"] = json!(1);
+    assert_eq!(
+        verify(&mut db, mismatch).unwrap(),
+        json!({"rows": [expected(1, true), expected(2, false), expected(3, false)]})
+    );
+    assert_eq!(
+        verify(&mut db, vec![request_row(4)]).unwrap(),
+        json!({"rows": [expected(4, false)]})
+    );
+    let mut foreign = good.clone();
+    foreign[1]["owner_user_id"] = json!(12);
+    assert_eq!(
+        verify(&mut db, foreign).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let mut malformed = good;
+    malformed[1]["payload_sha256"] = json!("zz");
+    assert_eq!(
+        verify(&mut db, malformed).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        verify(&mut db, vec![]).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}

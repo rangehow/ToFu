@@ -29,6 +29,20 @@ struct Identity {
 struct Scan {
     cursor: Option<String>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Verify {
+    attempt_id: String,
+    sequence: u64,
+    conversation_id: String,
+    turn_id: String,
+    projection_revision: u64,
+    #[serde(rename = "type")]
+    event_type: String,
+    created_at: u64,
+    event_bytes: u64,
+    sha256: String,
+}
 fn logical_key(id: &str, sequence: u64) -> String {
     format!("{id}\u{1f}{sequence:020}")
 }
@@ -48,6 +62,16 @@ fn validate_metadata(row: &Snapshot) -> io::Result<()> {
         || row.event_json.len() > MAX_ATTEMPT_EVENT_DOCUMENT_BYTES
     {
         return Err(invalid_input("attempt event bounds exceeded"));
+    }
+    Ok(())
+}
+fn validate_sha256(value: &str) -> io::Result<()> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(invalid_input("invalid attempt event digest"));
     }
     Ok(())
 }
@@ -344,6 +368,58 @@ pub(crate) fn execute(
                 database.commit(tx)?;
             }
             Ok(json!({"inserted":inserted}))
+        }
+        "migration.attempt.event.verify_batch" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Batch {
+                rows: Vec<Verify>,
+            }
+            let batch: Batch = serde_json::from_value(payload)
+                .map_err(|_| invalid_input("invalid event verification request"))?;
+            if batch.rows.is_empty() || batch.rows.len() > MIGRATION_SESSION_MAX_PAGE_ROWS {
+                return Err(invalid_input(
+                    "attempt event verification row bound exceeded",
+                ));
+            }
+            for row in &batch.rows {
+                validate_metadata(&Snapshot {
+                    attempt_id: row.attempt_id.clone(),
+                    sequence: row.sequence,
+                    conversation_id: row.conversation_id.clone(),
+                    turn_id: row.turn_id.clone(),
+                    projection_revision: row.projection_revision,
+                    event_type: row.event_type.clone(),
+                    event_json: String::new(),
+                    created_at: row.created_at,
+                })?;
+                validate_sha256(&row.sha256)?;
+                if row.event_bytes > MAX_ATTEMPT_EVENT_DOCUMENT_BYTES as u64 {
+                    return Err(invalid_input("attempt event byte bound exceeded"));
+                }
+            }
+            let mut rows = Vec::with_capacity(batch.rows.len());
+            for row in batch.rows {
+                let actual = read(database, &mut tx, &row.attempt_id, row.sequence, memo)?;
+                let matches = actual.is_some_and(|actual| {
+                    actual.attempt_id == row.attempt_id
+                        && actual.sequence == row.sequence
+                        && actual.conversation_id == row.conversation_id
+                        && actual.turn_id == row.turn_id
+                        && actual.projection_revision == row.projection_revision
+                        && actual.event_type == row.event_type
+                        && actual.created_at == row.created_at
+                        && actual.event_json.len() as u64 == row.event_bytes
+                        && format!("{:x}", Sha256::digest(actual.event_json.as_bytes()))
+                            == row.sha256
+                });
+                rows.push(json!({
+                    "attempt_id": row.attempt_id,
+                    "sequence": row.sequence,
+                    "matches": matches,
+                }));
+            }
+            Ok(json!({"rows": rows}))
         }
         "migration.attempt.event.get" => {
             let id: Identity = serde_json::from_value(payload)
@@ -838,5 +914,112 @@ mod batch_tests {
             &mut memo
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::*;
+    use crate::vfs::{DeterministicVfs, Vfs};
+    use sha2::{Digest, Sha256};
+    use std::{path::Path, sync::Arc};
+
+    fn database() -> AuthorityDatabase {
+        let vfs = Arc::new(DeterministicVfs::new(None));
+        let root = Path::new("/attempt-event-verify");
+        vfs.create_dir(root).unwrap();
+        vfs.sync_directory(Path::new("/")).unwrap();
+        let mut db = AuthorityDatabase::initialize_with_vfs(root, vfs).unwrap();
+        super::super::attempt_migration::execute(
+            &mut db,
+            7,
+            11,
+            "migration.attempt.restore",
+            json!({"attempt_id":"a","conversation_id":"conv","turn_id":"turn",
+                "command_id":"command","task_id":"task","operation":"generate","dispatch_mode":"",
+                "queue_id":"","queue_state":"","status":"completed","base_projection_revision":1,
+                "resume_anchor":{},"config":{},"error":{},"timing_trace":{},"created_at":1,
+                "started_at":2,"settled_at":3,"superseded_at":null}),
+        )
+        .unwrap();
+        db
+    }
+
+    fn restore_row(sequence: u64) -> Value {
+        let event = json!({"attemptId":"a","seq":sequence,"conversationId":"conv",
+            "turnId":"turn","projectionRevision":1,"type":"progress","payload":{"n":sequence}});
+        json!({"attempt_id":"a","sequence":sequence,"conversation_id":"conv","turn_id":"turn",
+            "projection_revision":1,"type":"progress",
+            "event_json":serde_json::to_string(&event).unwrap(),"created_at":10+sequence})
+    }
+
+    fn verify_row(sequence: u64) -> Value {
+        let row = restore_row(sequence);
+        let bytes = row["event_json"].as_str().unwrap().as_bytes();
+        json!({
+            "attempt_id": row["attempt_id"], "sequence": row["sequence"],
+            "conversation_id": row["conversation_id"], "turn_id": row["turn_id"],
+            "projection_revision": row["projection_revision"], "type": row["type"],
+            "created_at": row["created_at"], "event_bytes": bytes.len(),
+            "sha256": format!("{:x}", Sha256::digest(bytes)),
+        })
+    }
+
+    #[test]
+    fn attempt_event_batch_verification_checks_metadata_bytes_and_identity() {
+        let mut db = database();
+        let mut memo = ParentValidationMemo::default();
+        execute(
+            &mut db,
+            7,
+            11,
+            "migration.attempt.event.restore_batch",
+            json!({"rows": [restore_row(1), restore_row(2), restore_row(3)]}),
+            &mut memo,
+        )
+        .unwrap();
+        let mut verify = |db: &mut AuthorityDatabase, rows: Vec<Value>| {
+            execute(
+                db,
+                7,
+                11,
+                "migration.attempt.event.verify_batch",
+                json!({"rows": rows}),
+                &mut memo,
+            )
+        };
+        let expected = |sequence, matches| json!({"attempt_id": "a", "sequence": sequence, "matches": matches});
+        let good: Vec<Value> = (1..=3).map(verify_row).collect();
+        assert_eq!(
+            verify(&mut db, good.clone()).unwrap(),
+            json!({"rows": [expected(1, true), expected(2, true), expected(3, true)]})
+        );
+        let mut mismatch = good.clone();
+        mismatch[1]["sha256"] = json!(format!("{:x}", Sha256::digest(b"other")));
+        mismatch[2]["created_at"] = json!(999);
+        assert_eq!(
+            verify(&mut db, mismatch).unwrap(),
+            json!({"rows": [expected(1, true), expected(2, false), expected(3, false)]})
+        );
+        assert_eq!(
+            verify(&mut db, vec![verify_row(4)]).unwrap(),
+            json!({"rows": [expected(4, false)]})
+        );
+        let mut foreign = good.clone();
+        foreign[1]["conversation_id"] = json!("");
+        assert_eq!(
+            verify(&mut db, foreign).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let mut malformed = good;
+        malformed[1]["sha256"] = json!("zz");
+        assert_eq!(
+            verify(&mut db, malformed).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            verify(&mut db, vec![]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

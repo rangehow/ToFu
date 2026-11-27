@@ -152,6 +152,33 @@ def _observed_tool_hooks(task, tool_name, scope):
         if budget is not None:budget.finish_tool_attempt(event,phase='executor_returned',hook_errors=observation['errors'])
 
 
+def speculative_pre_hooks_safe(tool_name: str, args: dict, task: dict) -> bool:
+    """Whether read-only speculative IO can precede this occurrence's hooks.
+
+    Registered extension hooks may block or rewrite arbitrary arguments and
+    may have their own side effects. Their decision belongs to the ordinary
+    worker, so do not send the original arguments speculatively. The built-in
+    command hook cannot apply to streaming reads. The built-in URL guard is a
+    pure safety check: a refusal defers the entire occurrence to the worker,
+    which executes and presents the registered hooks exactly once.
+    """
+    for hook in tuple(_pre_hooks):
+        if hook is _run_command_safety_hook:
+            if tool_name == 'run_command':
+                return False
+        elif hook is _blocked_url_hook:
+            try:
+                if _blocked_url_hook(tool_name, args, task):
+                    return False
+            except Exception:
+                # The normal hook owner retains its failure policy; speculation
+                # cannot assume an unreadable safety decision is permission.
+                return False
+        else:
+            return False
+    return True
+
+
 def run_pre_hooks(tool_name: str, args: dict, task: dict) -> HookResult | None:
     """Run all pre-tool hooks.
 

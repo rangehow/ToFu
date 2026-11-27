@@ -2640,7 +2640,7 @@ def _admit_on_worker(
     item, *, task, settle_current, settle_approval, confirmation_tools,
     write_tools, attended, auto_apply, cfg, project_path, round_num, model,
     idempotent_tools, cache, tid, internal_result_sink, settled_results,
-    pending_envelopes,
+    pending_envelopes, tool_results, dispatch_admission,
 ):
     """Worker-side admission of one started call; ``None`` admits its handler.
 
@@ -2692,6 +2692,27 @@ def _admit_on_worker(
             idempotent_tools=idempotent_tools, cache=cache, tid=tid,
             round_num=round_num):
         return UnexecutedCall(tc_id, refused[tc_id][0], 'rejected')
+    # Hooks may wait or mutate arguments. Stop and live dispatch authority
+    # must still win before any cached evidence is adopted.
+    if task.get('aborted'):
+        stopped = stopped_tool_result(task.get('_abort_reason'))
+        settle_current(task, fn_name, tc_id, fn_args, rn, round_entry, stopped,
+            idempotent_tools=idempotent_tools, cache=cache, tid=tid,
+            round_num=round_num, terminal_status='aborted')
+        return UnexecutedCall(tc_id, stopped, 'aborted')
+    from lib.project_dispatch.admission import is_dispatch_task
+    if is_dispatch_task(task):
+        from lib.project_dispatch.scope import admit_call
+        admit_call(task, fn_name, fn_args, project_path=project_path,
+                   admission=dispatch_admission)
+    if try_reuse_tool_result(
+            task, item, cache=cache, idempotent_tools=idempotent_tools,
+            project_path=project_path, round_num=round_num, tid=tid,
+            tool_results=tool_results, settle_current=settle_current,
+            finalize=_finalize_tool_round, build_hit_meta=_build_cache_hit_meta,
+            logger=logger):
+        content, is_search = tool_results[tc_id]
+        return UnexecutedCall(tc_id, content, 'done', is_search)
     return None
 
 
@@ -2996,16 +3017,8 @@ def _run_tool_pipeline(
         ):
             continue
 
-        # ── Dedup check for idempotent tools ──
-        if try_reuse_tool_result(
-            task, item, cache=_cache, idempotent_tools=_idempotent_tools,
-            project_path=project_path, round_num=round_num, tid=tid,
-            tool_results=tool_results, settle_current=_settle_current,
-            finalize=_finalize_tool_round, build_hit_meta=_build_cache_hit_meta,
-            logger=logger,
-        ):
-            continue
-
+        # Cached evidence is considered only on this occurrence's worker,
+        # after its approval, Stop and pre-hook decisions.
         admitted.append(item)
 
     # ══════════════════════════════════════════
@@ -3041,7 +3054,8 @@ def _run_tool_pipeline(
             cfg=cfg, project_path=project_path, round_num=round_num, model=model,
             idempotent_tools=_idempotent_tools, cache=_cache, tid=tid,
             internal_result_sink=internal_result_sink,
-            settled_results=_settled_results, pending_envelopes=_pending_envelopes),
+            settled_results=_settled_results, pending_envelopes=_pending_envelopes,
+            tool_results=tool_results, dispatch_admission=dispatch_admission),
     )
     ports = ToolExecutionPorts(
         idle_reuse_hint=_parallel_idle_reuse_hint,

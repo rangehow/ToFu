@@ -232,6 +232,37 @@ def test_provider_input_policy_rejection_preserves_worker_evidence_and_reason(ru
     assert result.total_tokens >= 23
 
 
+def test_plain_input_policy_after_multiple_tool_rounds_retains_evidence(runtime, monkeypatch):
+    """Only the rejected attempt is retired; the policy is never auto-routed."""
+    from lib.llm.llm_errors import _classify_http_error
+    from lib.tasks_pkg.llm_fallback import _retry
+    from lib.turn_verdict import CONTENT_FILTER_SETTLEMENT_KEY
+    from tests.support.provider_refusal import PLAIN_INPUT_POLICY_BODY as POLICY_BODY
+
+    monkeypatch.setattr(_retry, '_get_fallback_model', lambda task: 'fixture-fallback')
+    try:
+        _classify_http_error(400, POLICY_BODY, 'fixture-model', '[synthetic]')
+    except Exception as error:
+        rejection = error
+    else:
+        pytest.fail('the synthetic provider error was not classified')
+    scripted_provider(monkeypatch, runtime, [
+        reply('First evidence', [tool_call('one')]),
+        reply('Second evidence', [tool_call('two')]),
+        reply('Third evidence', [tool_call('three')]),
+        rejection,
+    ])
+    result = agent_for(runtime).run()
+    child = runtime.children[0]
+    assert result.status == 'failed'  # An unfinished child is never reported complete.
+    assert len(runtime.calls) == 4 and len(runtime.tool_calls) == 3
+    assert child[CONTENT_FILTER_SETTLEMENT_KEY]['error']['context'] == 'provider-input-policy'
+    assert POLICY_BODY in child[CONTENT_FILTER_SETTLEMENT_KEY]['error']['detail']
+    assert not child.get('error')
+    assert all(call['model'] == 'fixture-model' for call in runtime.calls)
+    assert sum(message.get('role') == 'tool' for message in runtime.calls[-1]['messages']) == 3
+
+
 def test_later_provider_failure_preserves_previous_evidence(runtime, monkeypatch):
     scripted_provider(monkeypatch, runtime, [reply('Partial findings', [tool_call()]),
         RuntimeError('HTTP 400: schema rejected')] * 1)

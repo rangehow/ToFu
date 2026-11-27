@@ -98,7 +98,16 @@ flagged as potentially violating its usage policy is a request-level provider
 verdict, not proof that the user message, a particular attachment, or a
 particular model caused it. `ProviderInputPolicyError` carries that distinction
 through HTTP, sync/async SSE, Responses WebSocket and non-streaming error
-classification. `invalid_prompt` alone remains ambiguous (it is also used for
+classification. A plain HTTP 400 body also carries this verdict when it is the
+complete, exact provider error text reported for this case (with an optional
+final period): the code and the explicit policy verdict must both appear in
+that fixed body. Only the transport's own HTTP prefix is removed to check it;
+the original response remains in the error evidence. Problem: classifying this
+non-JSON form as a malformed request hid the provider decision after completed
+work. Decision: recognize only that complete form and reuse the same non-rotatable
+settlement. Alternatives rejected: matching the phrase inside arbitrary prose
+or a JSON message without its structured code, and treating all 400s as policy
+verdicts. `invalid_prompt` alone remains ambiguous (it is also used for
 configuration and wire-state errors); do not reinterpret other instances as
 policy refusals or transient failures. An application error carried in an
 HTTP 200 response is still a provider error; the internal status normalization
@@ -112,12 +121,16 @@ wins over the earlier availability error, and an unknown pool model is left
 unknown. The system must not automatically resend a flagged request through a
 different model to sidestep that verdict. The user can inspect the saved work,
 review the provider's policy or seek provider review of a possible false
-positive; unrelated branches may continue. Existing checkpoint options remain
-subject to their normal effect and authorization fences and are not a claim
-that the provider will accept an unchanged request. Alternatives rejected:
+positive; unrelated branches may continue. The refusal hint names the session's
+`resumeOptions` and the separate audited model-change control without promising
+an automatic resend or a successful continuation. Existing checkpoint options
+remain subject to provider policy and their normal effect and authorization
+fences; they are not a claim that the provider will accept an unchanged request.
+Alternatives rejected:
 replaying arbitrary 400s, treating every `invalid_prompt` as a policy verdict,
 and discarding the entire turn. Coverage includes
 `tests/llm/test_stream_protocol_tolerance.py`,
+`tests/llm_errors/test_plain_input_policy_recovery.py`,
 `tests/tasks_pkg/test_model_refusal_fallback.py`,
 `tests/tasks_pkg/test_pool_rescue_fallback.py`,
 `tests/swarm/test_swarm_invocation.py` and

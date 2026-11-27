@@ -490,6 +490,7 @@ def test_cargo_gate_keeps_original_failure_and_serial_evidence_before_passing(ru
 
 
 _CASE_FAILURE = '<testcase classname="tests.server.test_a" name="test_native"><failure/></testcase>'
+_CASE_TEARDOWN_ERROR = '<testcase classname="tests.server.test_a" name="test_native"><error/></testcase>'
 _COLLECTION_ERROR = '<testcase classname="" name="collection"><error message="collection failure"/></testcase>'
 _COLLIDING_COLLECTION_ERROR = (
     '<testcase classname="" name="tests.server.test_b.broken"><error message="collection failure"/></testcase>')
@@ -561,6 +562,8 @@ def _fake_lane_checkout(certification_run, tmp_path, first_xml, rerun_xml, first
 @pytest.mark.parametrize('scenario, first_xml, first_rc, rerun_rc, expected_retry, expected_pass', [
     ('ordinary-flake', _junit(_CASE_FAILURE, failures=1, errors=0), 1, 0, ['tests/server/test_a.py'], True),
     ('two-failures-one-file', _junit(_CASE_FAILURE + _CASE_FAILURE, failures=2, errors=0),
+     1, 0, ['tests/server/test_a.py'], True),
+    ('failed-call-and-teardown', _junit(_CASE_FAILURE + _CASE_TEARDOWN_ERROR, failures=1, errors=1),
      1, 0, ['tests/server/test_a.py'], True),
     ('flaky-with-skip-xfail', _junit(_CASE_FAILURE + _SKIPPED_CASES, failures=1, errors=0, tests=3, skipped=2),
      1, 0, ['tests/server/test_a.py'], True),
@@ -661,8 +664,10 @@ def test_synthetic_gate_main_keeps_the_first_failure_or_publishes_after_complete
     _junit('<testcase classname="tests.server.test_a" name="test_other"/>', failures=0, errors=0, tests=1),
     _junit('<testcase classname="tests.server.test_a" name="test_native"><skipped/></testcase>',
            failures=0, errors=0, tests=1, skipped=1),
+    _junit('<testcase classname="tests.server.test_a" name="test_native">'
+           '<skipped type="pytest.xfail"/></testcase>', failures=0, errors=0, tests=1, skipped=1),
     _junit(_CASE_FAILURE, failures=1, errors=0, tests=1),
-], ids=['missing', 'malformed', 'different-case', 'skipped', 'failure-with-zero-rc'])
+], ids=['missing', 'malformed', 'different-case', 'skipped', 'xfail', 'failure-with-zero-rc'])
 def test_a_successful_retry_must_prove_each_original_failure_recovered(run, tmp_path, monkeypatch, rerun_xml):
     certification_run, source = run
     monkeypatch.setattr(gate, 'FF_NATIVE_TESTS', ('tests/server/test_a.py', 'tests/server/test_b.py'))
@@ -677,3 +682,18 @@ def test_a_successful_retry_must_prove_each_original_failure_recovered(run, tmp_
     assert check.rc == 1 and check.summary['rerun_rc'] == 0 and check.verdict == 'fail'
     contract = engines.storage_contract_sha256(certification_run.checkout)
     assert certification.passing_record(certification_run.repo, source, contract)[0] is None
+
+
+def test_retry_must_prove_a_mapped_collection_error_was_recovered(run, tmp_path, monkeypatch):
+    certification_run, source = run
+    monkeypatch.setattr(gate, 'FF_NATIVE_TESTS', ('tests/server/test_a.py', 'tests/server/test_b.py'))
+    monkeypatch.setattr(certification_run, 'previous_engines', lambda _: {})
+    monkeypatch.setattr(certification_run, 'ff_native',
+                        lambda engine: gate.Certification.ff_native(certification_run, engine))
+    trace = _fake_lane_checkout(
+        certification_run, tmp_path, _junit(_CASE_FAILURE + _MAPPED_COLLECTION_ERROR, failures=1, errors=1),
+        _junit(_PASSING_CASE, failures=0, errors=0, tests=1), 1, 0)
+    assert certification_run.run(source) is None
+    assert len(trace.read_text().splitlines()) == 2
+    check = next(item for item in certification_run.checks if item.id == 'ff-native')
+    assert check.rc == 1 and check.summary['rerun_rc'] == 0 and check.verdict == 'fail'

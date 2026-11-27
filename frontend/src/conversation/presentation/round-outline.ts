@@ -146,9 +146,11 @@ export interface ProgramBatchSection {
  * flight). Null for every other block. */
 function programCardValue(block: ConversationBlockViewModel, live: boolean): unknown {
   if (block.kind === 'program') return block.round;
-  if (block.kind !== 'tool' || !isNativeProgramGateway(block.round ?? { toolName: block.name })) return null;
+  if (block.kind !== 'tool' || !isNativeProgramGateway({
+    ...block.round, toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs,
+  })) return null;
   const status = block.round?.status ?? block.result?.status;
-  return { ...block.round, toolName: block.name, toolArgs: block.input,
+  return { ...block.round, toolName: block.name, toolArgs: block.input ?? block.round?.toolArgs,
     status: live ? status ?? 'pending' : isActiveToolStatus(status) ? undefined : status,
     result: block.result };
 }

@@ -922,7 +922,34 @@ occurrence. Client-mode custom-tool waits key by `(taskId, callId)`, never
 replace an existing waiter, and accept only the first resolution across
 response, timeout, and cancellation races.
 
-**Delegated receipt replay.** Problem: cold history and Continue promoted gateway child audit rows to additional assistant actions, even though the gateway's result already contained the exact same execution receipts. Decision: the shared causal replay scanner omits an internal `execute_calls` or `execute_program` child from model projection only when an accepted adapter container of the same attempt/task/LLM round lists that child: its `call_id` equals the child's `toolCallId` and, when the entry still carries a `resultId`, that equals the child's `toolResultEvidence.resultId`. The container's `toolContent` is read by `gateway_result_children` (`lib/tools/gateway_result_projection.py`), which decodes the canonical JSON receipt and also the model-only projection that strips `resultId` and frames output bodies by length (until 2026-11-18 only canonical JSON was read, so no live `execute_tools` child was ever covered). An untruncated retained-artifact envelope is read through its `summary`; a truncated summary proves nothing. Not bumping `TOOL_REPLAY_PROJECTION_VERSION` for this was deliberate: the version sits in every policy witness, so a bump would refuse every existing checkpoint and force the whole-history rebuild this fix removes, and a suspended view whose witnessed prefix now projects differently already falls back with `progress_changed`. Durable child audit, effect and checkpoint records remain; `delegated_receipt_count` exposes the projection count. Unknown scopes, compacted/unproven receipts and independent provider calls retain the prior path. A missing parent result remains a causal gap. Alternatives rejected: suppressing equal arguments would erase independent actions; replaying every execution row invents tool calls the model never emitted. Coverage state lives only for one replay scan and scales with its existing input rows. A Python 3.12 traced probe of 4,097 rows (4,096 covered children) took 46.35 ms and peaked at 1,664,765 bytes; it adds no resident cache or durable data. Derived continuation/compaction policy witnesses include the shared tool replay projection version. Old working contexts rebuild from authoritative Turns after a projection fix; they cannot bypass the corrected scanner. Durable state is preserved, and ordinary bounded checkpoint replacement retains its lifecycle.
+**Delegated receipt replay.** Problem: cold history and Continue can promote a
+child audit receipt to an assistant action even though the gateway result
+already contains that receipt. Decision: the shared causal replay scanner
+omits an internal `execute_calls` or `execute_program` child only when an
+accepted adapter container of the same attempt/task/LLM round lists it. The
+child must carry result evidence, its `toolCallId` must match the listed
+`call_id`, and a listed `resultId` must match `toolResultEvidence.resultId`.
+`gateway_result_children` (`lib/tools/gateway_result_projection.py`) reads the
+container's canonical JSON and model-only length-framed result; an untruncated
+artifact `summary` can also prove coverage. Unknown scopes, unproven receipts
+and independent model calls are not suppressed. A missing parent result is
+still a causal gap. Coverage state lives for one scan; omission only affects
+model input, never durable child audit, effect or checkpoint records.
+
+Thin segments retain order and projected call, prose and result payloads but
+not execution provenance. Rehydration binds the co-persisted occurrence (not
+an embedded mirror) before model reconstruction overlays those payloads on its
+round envelope. Both segment and direct replay then use the same causal
+scanner; coverage is checked against the result actually projected. Otherwise
+a child becomes an extra call, breaking a valid Responses order witness or
+silently sending false history on other wires. Version 3 of the derived replay
+policy refuses older continuation/compaction views rather than reusing an
+already misprojected sequence; the next request rebuilds from authoritative
+Turns without changing their data. Alternatives rejected: filtering by tool
+name, position or argument equality erases independent actions; ignoring a
+Responses mismatch accepts stale native state and does not repair other wires.
+Specs: `tests/tasks_pkg/test_delegated_receipt_replay.py` and
+`tests/model_routing/test_model_replay_stability.py`.
 
 The gateway remains protocol-only in durable activity. Its terminal payload is
 decoded from sparse canonical `toolContent`: validation failures project as

@@ -10,8 +10,9 @@
 
 1. ToFu 的规范链路是 **PPTD（YAML）→ 10 个 Stage 的 recipe → 原生 OOXML PPTX**。
    `python-pptx` 只是 OOXML writer 的实现细节，规范链路里没有 `assemble.py`，也没有
-   Impress 验证环节。**PDF 不是 slides 链路的产物**：仓库里唯一的 PPTX→PDF 是 benchmark
-   的评分渲染器（`evaluations/slides_bench/render.py:1-3`）。
+   Impress 验证环节。**slide job 的交付物只有 PPTX，没有 PDF 交付物**；另有两条与该
+   deck 相关的 PDF 路径：大象 channel 的**预览副本**（从 `deck.pptd` 重渲染，best-effort，见 §1.3）和
+   benchmark 的 LibreOffice 评分渲染（`evaluations/slides_bench/render.py:1-3`）。
 2. 三个缺陷在 ToFu 原生链路上的答案是：
    - **背景/继承 drop shadow：不会。** 每个 autoshape、connector、页面背景都写
      `shp.shadow.inherit = False`（`lib/slides/export_pptx.py:399,547,581,1047`），
@@ -26,9 +27,10 @@
      88/40/18/14（`lib/slides/theme_ops.py:71-82`），设计法禁止用卡片墙造层次
      （`lib/design_sys/bibles/_general.md:37-40,57`），VLM 检查 `typography`
      的字号层级（`lib/design_sys/visual_qa.py:61`）；确定性检查只有 14px 可读下限。
+     注意 VLM 是**条件门**：未配置/不可用/未跑时只降级不拦截（§3.3）。
 3. 自建管线绕过的是规范链路已经保证的东西：单一 PPTD 模型、主题/字体/度量、
-   逐页真实字体 layout QA、VLM 视觉 QA + 回滚 + 硬门、字体嵌入硬门、OOXML 包 QA、
-   原子发布、断点恢复。**“45 页像素一致”只证明确定性，不证明正确性**；而且
+   逐页 layout QA（Chromium 可用时）、VLM 视觉 QA（配置且可用时）+ 回滚 + 条件门、
+   字体嵌入硬门、OOXML 包 QA、原子发布、断点恢复。**“45 页像素一致”只证明确定性，不证明正确性**；而且
    LibreOffice/Impress 不是 PowerPoint——ToFu 自己的文档记录了 LibreOffice 会
    重排 `normAutofit`、掩盖 PowerPoint 才暴露的溢出
    （`docs/modules/production.md:370-371`）。
@@ -71,30 +73,61 @@
 | `preview/*.png` | Chromium（`render_png.py`） | 生成物 / 评审证据 |
 | `*.pptx` | `export_pptx`（`export_pptx.py:1067`） | **交付物**，但可由 YAML 重建；不是编辑源 |
 | `pipeline_state.json`、author/QA caches | `lib/production` substrate | 生成物，可重建；输入变化即失效 |
-| PDF | 无 | 不存在 |
+| PDF（交付物） | 无 | slide job 不产出；channel 预览 PDF 另见 §1.3 |
 
 一句话：**权威在 PPTD YAML + 主题；PPTX 是对外的交付渲染，不是第二套源。**
 HTML 预览与 PPTX 导出是同一模型的两种 rendering，规范禁止分叉语义
 （`lib/slides/AGENTS.md:5-6,15-17`；`pptd.py:1-27`）。
 
-### 1.3 PDF 的真相
+### 1.3 PDF：交付物、channel 预览、benchmark 是三条不同路径
 
-```bash
-$ git grep -n -i "pdf" -- lib/slides routes/api_v1/slides.py lib/tools/produce.py
-lib/slides/coverage.py:42:#: "Fig- ure 7" is a PDF line break inside the word, joined by the splitter.
-lib/slides/material.py:33:#: Text extracted from a PDF has no blank lines, so without this a caption
+先纠正一个过宽的说法：**native slide job 的交付物只有 PPTX，没有 PDF 交付物**；
+但“仓库里只有 benchmark 会产出 PDF”是错的。按 owner 分：
+
+| 路径 | owner / 触发 | 输入 | 产物 | 性质与前置 |
+|---|---|---|---|---|
+| 原生 slide job | `_run_export` `lib/slides/recipe.py:2614-2621` | `deck.pptd` | `.pptx` | **交付物**；没有 PDF 步骤 |
+| channel 预览副本 | `lib/channels/renditions.py`，发送时由 `outbox._prepare` 调用（`lib/channels/outbox.py:1178-1250`） | 与 pptx 同目录的 `deck.pptd`（**不读 pptx 字节**） | 每页 PNG + 由这些 PNG 合成的 PDF（PyMuPDF） | **预览副本**，仅大象 `dx`；best-effort；带 `renditionOf`；不对外上传 |
+| benchmark | `evaluations/slides_bench/render.py:1-3,53-57` | 导出的 `.pptx` | PDF + 逐页 PNG | 评分渲染；LibreOffice，不是 PowerPoint |
+
+channel 路径的准确条件（`lib/channels/renditions.py`）：
+
+- 契约：`contracts/channels_v1.schema.json:30-48` 的 `x-dxAttachments` 把
+  `renditionSources` 定为 docx/pptx/xlsx、`slideImageSources` 定为 pptx，并写明
+  “today Tofu's slide renderer, for a pptx exported from a Tofu deck”。
+- 源：pptx 旁边必须有一个**普通文件** `deck.pptd`，且 pptx 的 mtime ≥ manifest
+  和所有 page 文件的 mtime（`renditions.py:55-77`）；否则 `DECK_CHANGED`
+  （源在导出后改过）或 `NO_CONVERTER`，不发副本。
+- 渲染：`render_previews(parse_deck(manifest), ...)`（Chromium，`renditions.py:120-133`），
+  再用 PyMuPDF 把 PNG 合成 PDF（`:109-118`）。**不导入 pptx、不调用 Office**。
+- 发送：只在 `channel == 'dx'` 且首次尝试时规划（`outbox.py:1200`）；副本作为原件
+  之后的额外 part，记录 `renditionOf`；单个副本 ≥30 MiB 不发（`attachments.py:46`、
+  `outbox.py:1228`）。
+- 失败：`render()` 捕获异常返回 `Previews(reason=...)`，消息里注明“未附预览副本”，
+  **原件照发**（`outbox.py:1213,1225`）。
+- 质量边界：这是从 **deck 源**重渲染的预览，不是对已交付 pptx 的转换，也不是
+  PowerPoint 渲染；源缺失/过期就没有 PDF。它不能当作“交付文件的 PDF 证明”。
+
+实测（`probe.py` §[8]，一个 1 页 PPTD deck + 同名导出的 pptx）：
+
+```text
+[8] channel preview path (lib/channels/renditions.py)
+  converter_for: ('slides', '')
+  preview_plan: [{'name': 'MTR-Suite.pptx', 'preview': 'a PDF copy and one image per slide, rendered from its Tofu deck (deck.pptd) when it is sent'}]
+  files: [('MTR-Suite.pdf', 'file', 33056), ('MTR-Suite-1.png', 'image', 34063)]
+  pdf pages: 1  header: b'%PDF'
+  after a page edit: ('', '它的 Tofu 幻灯片源文件在导出后改过，预览会与文件不符')
+  no deck source: ('', 'Tofu 服务器上没有可用的文档转换器')
 ```
 
-两处都只是“PDF 文本抽取”的注释。**slides 产品链路没有 PDF writer，也没有 PDF 验收。**
-唯一的 PPTX→PDF 在 benchmark：
+其他 PDF 生成点（`git grep -n "convert_to_pdf\|insert_pdf\|soffice\|libreoffice" -- lib routes`）：
+`lib/knowledge/_ocr_worker.py`（图片→PDF，OCR）、`lib/paper/builds/pdf_translation.py`
+（PDF 合并）、`lib/pdf_parser/render.py`（PDF 页提取）、`lib/channels/renditions.py`
+（本节的 PNG→PDF）。产品代码里没有 soffice/LibreOffice。**是否还有 overlay/外部转换器，
+本 checkout 无法证明；标为 unknown，而不是“只有 benchmark”。**
 
-- `evaluations/slides_bench/render.py:1-3`：*“One renderer for every arm:
-  LibreOffice headless PPTX → PDF → per-slide PNG … the judge sees each arm's
-  exported file the way an office application draws it.”*
-- `render.py:53-57`：`soffice --headless --convert-to pdf`。
-
-所以：如果交付必须是 PDF，规范做法是**先产出并验证 PPTX，再把已发布的 PPTX 转 PDF**；
-这一步不在 ToFu 的验证门内，必须由调用方自己承担（见 §4）。
+所以：PDF 交付应在 PPTX 通过验收后由调用方自行转换；若走 channel，得到的是
+deck 源重渲染的预览副本，不是交付 PDF 的验收证据（见 §4）。
 
 ## 2. 规范入口与前置条件（验收项 2）
 
@@ -115,16 +148,43 @@ lib/slides/material.py:33:#: Text extracted from a PDF has no blank lines, so wi
 
 ### 2.2 程序化（同一条 recipe）
 
+**已执行、无模型调用（可复制）**：把已有的 PPTD deck 渲染成 PPTX。
+
+```bash
+PYTHONPATH=$PWD .venv/bin/python3 - <<'PY'
+from lib.slides.pptd import parse_deck
+from lib.slides.export_pptx import export_pptx
+
+deck = parse_deck('/absolute/path/to/deck/deck.pptd')
+summary = export_pptx(deck, '/absolute/path/to/deck/out.pptx')
+print(summary['bytes'], summary['packageValidation']['ok'])
+PY
+```
+
+这是 `probe.py` 实际执行的调用（生产导出还会传 `require_embedded_fonts=True`，
+`recipe.py:2621`；字体未 stage 时会失败）。
+
+**topic→deck 的完整 recipe 调用形状（本任务未执行）**：需要真实 owner、文本模型路由、
+可写 workdir，以及 Chromium。下面的 `PERSONAL_BRIEF` 是自包含字符串，不依赖外部文件：
+
 ```bash
 PYTHONPATH=$PWD .venv/bin/python3 - <<'PY'
 from lib.slides.recipe import build_deck_from_topic
-brief = open('mtr_brief.md', encoding='utf-8').read()
+
+PERSONAL_BRIEF = "MTR-Suite: paste the evidence the deck must be grounded in here."
 result = build_deck_from_topic(
-    'MTR-Suite interview deck', '/absolute/workdir/mtr-suite',
-    owner_user_id=1, max_pages=20, material=brief)
+    'MTR-Suite interview deck',
+    '/absolute/writable/workdir/mtr-suite',
+    owner_user_id=1,          # replace with an owner that has a text model route
+    max_pages=20,
+    material=PERSONAL_BRIEF)
 print(result['pptx_path'], result['pages'], result['quality'])
 PY
 ```
+
+本任务没有执行这一段（会花模型调用、需要 Chromium/视觉模型）；它是签名正确的调用
+形状，不是已跑通的证据。已验证的是上面的 `parse_deck` + `export_pptx`（probe 执行）
+以及 `build_deck_from_topic` 的签名与前置（代码阅读）。
 
 `lib/slides/api.py:7-18` 是这一入口的公开 re-export（`build_deck_from_topic`）。
 下载已完成的 deck：`GET /api/v1/slides/<task_id>/file`，MIME 是
@@ -180,11 +240,28 @@ PY
 - 为什么会漏：`validate_deck` 只查结构/类型/边界（`pptd.py:514-640`）；
   `layout_qa` 的对比检查只针对**文字**（`layout_qa.py:828-862`），
   非文本对比常量只被 chart palette 使用（`pptd.py:355-372`）。
-- 唯一的兜底是 VLM：`visual_qa` 的 `contrast` 清单项明确写“文字与背景、
-  **相邻色块之间**对比是否足够”（`visual_qa.py:60`），且 `_gate_visual_qa`
-  在还有 major/blocker 时阻止 export（`recipe.py:2604-2610`、`:2664`）。
-  但 VLM 是采样评审，不是确定性证明；ToFu 自己也为“拒绝必须可复现”加了
-  二次复核（`recipe.py:2426-2448`）。
+- 兜底是 VLM，但它是**条件性**的，不是无条件保证：`visual_qa` 的 `contrast` 清单项
+  明确写“文字与背景、**相邻色块之间**对比是否足够”（`visual_qa.py:60`）。
+  - 配置/可用：需要 dispatcher 里有 vision slot（`visual_qa.py:111-125`），且
+    Playwright 可用；否则 `_run_visual_qa` 直接返回 `{'ran': False, 'reason': ...}`
+    （`recipe.py:2170-2173`）。
+  - 门：`_gate_visual_qa` **只在 `remaining` 非空时**失败（`recipe.py:2604-2610`、
+    接线 `:2664`）；`ran: False` 或单页 review 失败（`unreviewed`，`:2483`）不会阻止
+    export，只会让 `build_deck_from_topic` 记一条 `quality.issues`、任务标
+    `artifact_quality.degraded`（`recipe.py:2782-2789`；`engine.py:88-92`）。
+  - 采样性：干净的一次评审不能证明没有缺陷；ToFu 只对“拒绝”做一次同输入复核
+    （`recipe.py:2426-2448`）。
+
+  把状态拆开看，避免把“配置了”当成“保证”：
+
+  | 状态 | 判定 | 结果 |
+  |---|---|---|
+  | configured | dispatcher 有 vision slot（`visual_qa.py:111-125`） | 只表示“可能调用”，不保证可用 |
+  | available | `visual_qa_available()`：Playwright + vision slot | 才进入评审 |
+  | ran | `_run_visual_qa` 返回 `ran: True`（`recipe.py:2477-2486`） | 产生 findings / `unreviewed` |
+  | degraded | `ran: False`、`unreviewed > 0`、`coherenceReviewed is False`（`recipe.py:2782-2789`） | `quality.issues` + `artifact_quality.degraded`；**不阻止 export** |
+  | blocked | `remaining` 非空（unresolved major/blocker，`recipe.py:2604-2610`） | `_gate_visual_qa` 失败，不 export |
+
 - **附加发现（对 ToFu 不利，必须说）**：16 个 curated 主题里，
   `$accent` 对 `$hairline` 的对比中位数 3.81:1，但**最低 1.23:1，7 个低于 3:1**：
 
@@ -269,8 +346,9 @@ plain-panel      effectRef=2 effectLst=0 outerShdw=no srgb=FBFAF7
   measurement method（`career-interview.md:8-15,27-33`）。
 - VLM 评审项直接覆盖层次：`typography`（“字号层级、对齐轴、间距、页边距”，
   `visual_qa.py:61`）、`deck-coherence`（“字体层级 … 仍有清晰节奏变化”，`:70`）、
-  `ai-slop`（卡片墙、2×2 摆拍等，`:88`）。有 major/blocker 就过不了
-  `_gate_visual_qa`（`recipe.py:2604-2610`）。
+  `ai-slop`（卡片墙、2×2 摆拍等，`:88`）。**仅当该阶段实际运行**时，unresolved
+  major/blocker 才过不了 `_gate_visual_qa`（`recipe.py:2604-2610`）；未配置 vision
+  slot 或 Playwright 不可用时只降级（§3.1）。
 
 真实产物（pinned golden deck）的 run 字号只有一个很小的离散集合，说明标题/正文/
 说明来自主题字号阶，而不是每页随手定值：
@@ -283,7 +361,8 @@ $ # 统计 deck.pptx 里所有 a:rPr/a:defRPr/a:endParaRPr 的 sz
 确定性检查只有一条：**14px 投影可读下限**（`author.py:46-48`、`:177-196`）；
 没有“标题/正文比例”“每页强调色数量”的数值门。`validate_deck` 允许任意
 `fontSize`（>0 且 ≤400，`pptd.py:569-571`）。所以：**ToFu 也可能产出弱层次**，
-区别是它有明文规范、有评审项、且评审不过不能 export——不是结构上免疫。
+区别是它有明文规范、有评审项，且**在 VLM 已配置且已跑完时** unresolved
+major/blocker 会阻止 export；未配置/不可用时只降级。不是结构上免疫。
 
 > 对 slide 31 的直接含义：91.34% 这种“仪表盘式”大数字条，如果缺少
 > baseline / n / 口径，本身就不符合 `career-interview` bible 的证据纪律
@@ -300,8 +379,8 @@ assembly_pdf.py`，45 页像素一致。**这是一条完全平行的 writer，�
 | PPTD 单一模型；HTML 预览与 PPTX 导出不分叉 | `lib/slides/AGENTS.md:5-6,15-17`、`pptd.py:1-27` | 自己定义源格式；预览与导出不会自动同源 |
 | 主题绑定：一套 palette/字体/几何；一页一次强调色 | `recipe.py:916-965`、`themes.py:391-451` | 自己保证配色与强调色纪律；没有 token 解析 |
 | 每页 schema/语义校验（elementId、bounds、shape、chart、table、字体 size） | `pptd.py:514-640`、`_gate_author` `recipe.py:1378` | 自己写校验；python-pptx 对非法几何/重复 id 不报错 |
-| 真实字体度量的 layout QA（溢出、碰撞、穿字、文字对比） | `layout_qa.py:1-19`、`:927`、`recipe.py:1678` | 自己测量；否则只能靠肉眼或 Impress |
-| VLM 视觉 QA + 严格改进才采纳 + 回滚 + 硬门 | `recipe.py:2152,2426-2448,2604,2664`、`visual_qa.py:54-107` | 自己评审；没有“major/blocker 即阻止导出”的 gate |
+| 真实字体度量的 layout QA（溢出、碰撞、穿字、文字对比；Chromium 可用时，否则降级） | `layout_qa.py:1-19`、`:927`、`recipe.py:1678,1940` | 自己测量；否则只能靠肉眼或 Impress |
+| VLM 视觉 QA（可用时）+ 严格改进才采纳 + 回滚 + 条件门 | `recipe.py:2152,2170-2173,2426-2448,2604,2664`、`visual_qa.py:54-125` | 自己评审；没有“major/blocker 即阻止导出”的 gate，也没有可用性降级记录 |
 | 字体嵌入硬门（CJK `a:ea`/`a:cs`、used/embedded/missing 三张清单） | `export_pptx.py:140-162,1104-1184`、`recipe.py:2619-2621` | 自己嵌入；python-pptx 不负责字体授权与子集 |
 | OOXML 包 QA（ZIP/CRC、content types、关系、slide 顺序、chart 轴、裸 `normAutofit`） | `pptx_qa.py:32-199`、`export_pptx.py:1067-1087` | 自己验证；坏包可以“成功”写出 |
 | 原子发布（私有候选 → 校验 → `os.replace`） | `export_pptx.py:1081-1087` | 自己保证不会留下半个文件 |
@@ -316,11 +395,13 @@ assembly_pdf.py`，45 页像素一致。**这是一条完全平行的 writer，�
    漏掉这一类问题。
 2. **PDF 是降维。** 转成 PDF 后：文本/形状/表格变成绘制指令，失去可编辑性与
    OOXML 结构；`pptx_qa` 这类包级校验不再适用；字体子集与 CJK 回退被固化。
+   channel 预览 PDF 同样是从 deck 源重渲染的预览，不是交付文件的转换。
    “像素一致”只证明这一步是确定性的，不证明内容、对比、层次或字体正确。
 
 ## 5. ToFu 自身的同类缺陷与最小修法（验收项 5）
 
-如实列出，不为了显得比对方好而掩盖：
+如实列出，不为了显得比对方好而掩盖。**5.1–5.5 全部是未实现、未经 owner 批准的
+提案**；当前代码里不存在这些阈值、组件或断言。下面的“最小修法”不能当作已交付能力。
 
 ### 5.1 没有 shape-vs-backdrop 的确定性对比门（同类缺陷，已实测）
 
@@ -353,10 +434,13 @@ assembly_pdf.py`，45 页像素一致。**这是一条完全平行的 writer，�
   ≥3:1；不满足则退回 `$muted`/`$primary` 中对比更高的一个。这样把错误
   消灭在源头上，而不是靠事后检测。
 
-### 5.4 没有 PDF 导出/验收
+### 5.4 没有 PDF 交付物/验收
 
-- 现状：`lib/slides`、`produce_slides`、slides 路由都没有 PDF；唯一转换在
-  benchmark（`evaluations/slides_bench/render.py:1-3,53-57`）。
+- 现状：`lib/slides`、`produce_slides`、slides 路由都没有 PDF 交付步骤；本 checkout
+  中能产出该 deck PDF 的只有 channel 预览副本（从 `deck.pptd` 重渲染，
+  `lib/channels/renditions.py`）和 benchmark 的 LibreOffice 评分渲染
+  （`evaluations/slides_bench/render.py:1-3,53-57`）。channel 副本不能替代交付 PDF：
+  它是 deck 源重渲染、best-effort、仅 `dx` 的预览。
 - 影响：如果 owner 要求 PDF 交付，ToFu 规范链路没有“已验证的 PDF”可给；
   只能在 PPTX 通过全部门之后外部转换，并明确标注“PDF 未验收”。
   最小修法不是加一个 PDF writer，而是**把 PPTX 定义为交付物**；确有 PDF 需求时，
@@ -418,6 +502,14 @@ scratch: /tmp/pptd-probe.2n3_tqgd
 
 [7] pinned golden export: authored shadow -> OOXML
   slide1 card: outerShdw blurRad=152400 dist=50800 dir=5400000
+
+[8] channel preview path (lib/channels/renditions.py)
+  converter_for: ('slides', '')
+  preview_plan: [{'name': 'MTR-Suite.pptx', 'preview': 'a PDF copy and one image per slide, rendered from its Tofu deck (deck.pptd) when it is sent'}]
+  files: [('MTR-Suite.pdf', 'file', 33056), ('MTR-Suite-1.png', 'image', 34063)]
+  pdf pages: 1  header: b'%PDF'
+  after a page edit: ('', '它的 Tofu 幻灯片源文件在导出后改过，预览会与文件不符')
+  no deck source: ('', 'Tofu 服务器上没有可用的文档转换器')
 ```
 
 `scratch:` 路径每次随机；其余输出逐字一致（`bytes` 随字体子集版本可能变化）。
@@ -425,8 +517,10 @@ scratch: /tmp/pptd-probe.2n3_tqgd
 ### 6.2 其他核对命令
 
 ```bash
-# 没有 PDF writer
+# slide job 没有 PDF 交付步骤（只查交付路径；channel 预览见 §1.3）
 git grep -n -i "pdf" -- lib/slides routes/api_v1/slides.py lib/tools/produce.py
+# 产品代码里的 PDF 生成点
+git grep -n "convert_to_pdf\|insert_pdf\|soffice\|libreoffice" -- lib routes
 # 没有 slides CLI
 git ls-files scripts | grep -i slide   # 无输出
 # 阶段表与入口
@@ -466,4 +560,11 @@ PY
   （`pptd.py:283`）一致；半透明填充会得到不同结论。
 - golden fixture 是 pinned 的较早导出，只用于证明 `shadow:` → `outerShdw`
   的参数映射；当前导出器“每个 shape 空 effectLst”的行为由 fresh probe 证明。
-- §5 的修法都是提案，**本次未改任何产品代码**。
+- §5 的修法都是提案，**本次未改任何产品代码**；其中对比度/层次阈值和 `progress`
+  组件既未实现，也未经 owner 批准。
+- channel 预览路径由 `probe.py` §[8] 执行验证（合成 deck + 同名 pptx，真实产出 PDF/PNG），
+  但没有经过一次真实大象发送/手机预览（本环境无该会话）；`lib/channels/AGENTS.md:53`
+  所称的 `tests/channels/test_dx_attachments.py` 在本 checkout 中不存在，所以这条路径
+  没有可执行的仓内测试证据。
+- “没有其他 PDF 转换器”只是对**本 checkout 的产品代码**的检索结果（`lib/`、`routes/`
+  内无 soffice/LibreOffice）；overlay、外部服务或其他分支是否存在转换器，未知。

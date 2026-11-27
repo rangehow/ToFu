@@ -12,6 +12,7 @@ expectation changes, so the README's pasted output can be re-verified.
 from __future__ import annotations
 
 import os
+import shutil
 import statistics
 import tempfile
 import zipfile
@@ -202,6 +203,39 @@ def main() -> int:
                 print(f'  slide{index} {name}: outerShdw blurRad='
                       f'{shd.get("blurRad")} dist={shd.get("dist")} '
                       f'dir={shd.get("dir")}')
+
+    print('\n[8] channel preview path (lib/channels/renditions.py)')
+    from lib.channels.renditions import (
+        DECK_CHANGED, NO_CONVERTER, converter_for, preview_plan, render)
+    channel = root / 'channel'
+    deck_copy = channel / 'deck'
+    shutil.copytree(deck_dir, deck_copy)
+    exported = deck_copy / 'MTR-Suite.pptx'
+    shutil.copy2(pptx, exported)
+    os.utime(exported, None)
+    record = {'name': exported.name, 'source': {'path': str(exported)}}
+    print('  converter_for:', converter_for(record))
+    print('  preview_plan:', preview_plan([record]))
+    previews = render(record, str(exported), str(channel / 'out'))
+    print('  files:', [(Path(f['path']).name, f['kind'],
+                        os.path.getsize(f['path'])) for f in previews.files])
+    pdf = next(f for f in previews.files if f['name'].endswith('.pdf'))
+    import pymupdf
+    with pymupdf.open(pdf['path']) as document:
+        print('  pdf pages:', document.page_count,
+              ' header:', open(pdf['path'], 'rb').read(4))
+    assert [f['kind'] for f in previews.files] == ['file', 'image']
+    os.utime(deck_copy / 'pages' / '01.page', None)
+    print('  after a page edit:', converter_for(record))
+    assert converter_for(record)[1] == DECK_CHANGED
+    bare = channel / 'bare'
+    bare.mkdir()
+    other = bare / 'other.pptx'
+    other.write_bytes(b'not a deck')
+    print('  no deck source:', converter_for(
+        {'name': 'other.pptx', 'source': {'path': str(other)}}))
+    assert converter_for(
+        {'name': 'other.pptx', 'source': {'path': str(other)}})[1] == NO_CONVERTER
     return 0
 
 

@@ -1383,8 +1383,14 @@ artifact reference. Paper adapters default to V2; the explicit legacy arm is
 fingerprint-isolated from live tasks.
 
 Explicit `read_files` line bounds remain authoritative for project, absolute,
-and uploaded text paths; small files are never widened. Bounds are positive and
-1-based, and malformed values fail visibly.
+and uploaded text paths; small files are never widened. Bounds are positive,
+1-based and inclusive: an omitted start means line 1, and an omitted end means
+EOF. A reversed pair is corrected and announced; an empty or out-of-bounds
+range is an error. Each batch occurrence executes and has its own ordered result
+and producer receipt, including repeated paths, overlaps and failures. A
+missing receipt is `unknown`, not an `ok` inferred from another occurrence of
+the same path. These rules apply before the existing bounded model view and
+source-recovery policies; a shortened view remains explicitly partial.
 
 ## Timeouts and loop guards
 

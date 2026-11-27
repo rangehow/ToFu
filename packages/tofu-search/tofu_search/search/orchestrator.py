@@ -20,7 +20,8 @@ Pipeline order (cheap → expensive):
 
 import threading
 import time
-from concurrent.futures import Future, as_completed
+from concurrent.futures import CancelledError, Future, as_completed
+from functools import partial
 from importlib import import_module
 
 from tofu_search._worker_executor import DemandThreadPoolExecutor as ThreadPoolExecutor
@@ -42,7 +43,7 @@ from tofu_search.search.dedup import (
     group_by_content,
 )
 from tofu_search.search.deepen import deepen_results, is_deepen_enabled
-from tofu_search.search.diagnostics import attach_search_diagnostics
+from tofu_search.search.diagnostics import attach_search_diagnostics, engine_error_fact
 from tofu_search.search.engine_selection import EngineSelectionError, select_engines
 from tofu_search.search.engines.bing import search_bing
 from tofu_search.search.engines.brave import search_brave
@@ -154,15 +155,84 @@ def _awaited_engine_futures(engine_futs):
     return settled or set(engine_futs)
 
 
-def _release_recovery_probes(engine_futs, engine_unavailable, wave_t0):
-    """Report still-running probes as circuit-open; they settle their breaker later."""
-    abandoned = [engine_futs[f] for f in engine_futs if not f.done()]
-    for name in abandoned:
-        engine_unavailable[name] = 'circuit_open'
+def _release_recovery_probes(engine_futs, processed, engine_unavailable, wave_t0, consume):
+    """Drain completed observations; snapshot unawaited probes without guessing outcomes."""
+    abandoned = []
+    for fut, name in engine_futs.items():
+        if fut in processed:
+            continue
+        if fut.done():
+            consume(fut)
+        elif fut.cancel():
+            engine_unavailable[name] = 'recovery_cancelled'
+            abandoned.append(name)
+        elif fut.done():
+            consume(fut)
+        else:
+            # This is a snapshot at the wave boundary, not a breaker verdict.
+            # The worker may settle immediately after it was observed running.
+            engine_unavailable[name] = 'recovery_pending'
+            abandoned.append(name)
     if abandoned:
         logger.info('[Search] Not waiting for recovery probe(s) %s after %.1fs',
                     ', '.join(abandoned), time.monotonic() - wave_t0)
     return abandoned
+
+
+def _expire_engine_futures(engine_futs, processed, consume, unavailable, errors,
+                           error_facts, timings, wait):
+    """Collect completed work, cancel queued work and report running timeouts."""
+    timed_out = []
+    for fut, name in engine_futs.items():
+        if fut in processed:
+            continue
+        if fut.done():
+            consume(fut)
+        elif fut.cancel():
+            unavailable[name] = 'cancelled'
+        elif fut.done():
+            consume(fut)
+        else:
+            timed_out.append(name)
+            errors[name] = 'Timed out after %.1fs' % wait
+            error_facts[name] = {'kind': 'timeout'}
+            timings[name] = wait
+    return timed_out
+
+
+def _consume_engine_future(fut, *, engine_futs, processed, wave_t0, query,
+                           engine_counts, engine_unrelated, engine_timings,
+                           engine_warnings, engine_unavailable, engine_empty,
+                           engine_errors, engine_error_facts, submit):
+    """Record one completed engine observation exactly once in this search."""
+    processed.add(fut)
+    tag = engine_futs[fut]
+    elapsed = time.monotonic() - wave_t0
+    try:
+        result = fut.result()
+        warnings = [code for code in getattr(result, 'coverage_warnings', ())
+                    if code in ('upstream_unavailable', 'instance_failures')]
+        if warnings:
+            engine_warnings[tag] = warnings
+        unavailable = getattr(result, 'unavailable_reason', '')
+        if unavailable:
+            engine_unavailable[tag] = unavailable
+            engine_timings[tag] = elapsed
+        elif result:
+            _accept_engine_batch(tag, result, query, elapsed, engine_counts,
+                                 engine_unrelated, engine_timings, submit)
+        else:
+            engine_empty.append(tag)
+            engine_timings[tag] = elapsed
+            logger.info('[Search] %s returned 0 results in %.1fs', tag, elapsed)
+    except CancelledError:
+        engine_unavailable[tag] = 'cancelled'
+        engine_timings[tag] = elapsed
+    except Exception as error:
+        logger.warning('[Search] %s failed in %.1fs: %s', tag, elapsed, error)
+        engine_errors[tag] = str(error)[:200]
+        engine_error_facts[tag] = engine_error_fact(tag, error)
+        engine_timings[tag] = elapsed
 
 
 def _counts_toward_target(result, query):
@@ -259,6 +329,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
     engine_counts = {}
     engine_timings = {}
     engine_errors = {}
+    engine_error_facts = {}
     engine_warnings = {}
     engine_unavailable = {}
     engine_unrelated = {}
@@ -410,46 +481,32 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
         awaited = _awaited_engine_futures(engine_futs)
         _engine_timeout = False
         abandoned_probes = []
+        processed = set()
+
+        _consume_engine = partial(
+            _consume_engine_future, engine_futs=engine_futs, processed=processed,
+            wave_t0=wave_t0, query=query, engine_counts=engine_counts,
+            engine_unrelated=engine_unrelated, engine_timings=engine_timings,
+            engine_warnings=engine_warnings, engine_unavailable=engine_unavailable,
+            engine_empty=engine_empty, engine_errors=engine_errors, engine_error_facts=engine_error_facts,
+            submit=_submit_fetches_for_batch)
+
         try:
             _left = _budget_left()
             _engine_wait = 20.0 if _left is None else max(0.001, min(20.0, _left))
             try:
                 for fut in as_completed(engine_futs, timeout=_engine_wait):
-                    tag = engine_futs[fut]
-                    engine_elapsed = time.monotonic() - wave_t0
-                    try:
-                        r = fut.result()
-                        warnings = [code for code in getattr(r, 'coverage_warnings', ())
-                                    if code in ('upstream_unavailable', 'instance_failures')]
-                        if warnings:
-                            engine_warnings[tag] = warnings
-                        unavailable = getattr(r, 'unavailable_reason', '')
-                        if unavailable:
-                            engine_unavailable[tag] = unavailable
-                            engine_timings[tag] = engine_elapsed
-                        elif r:
-                            _accept_engine_batch(tag, r, query, engine_elapsed, engine_counts,
-                                                 engine_unrelated, engine_timings,
-                                                 _submit_fetches_for_batch)
-                        else:
-                            engine_empty.append(tag)
-                            engine_timings[tag] = engine_elapsed
-                            logger.info('[Search] %s returned 0 results in %.1fs', tag, engine_elapsed)
-                    except Exception as e:
-                        logger.warning('[Search] %s failed in %.1fs: %s', tag, engine_elapsed, e)
-                        engine_errors[tag] = str(e)[:200]
-                        engine_timings[tag] = engine_elapsed
+                    _consume_engine(fut)
                     awaited.discard(fut)
                     if not awaited:
                         break
                 abandoned_probes = _release_recovery_probes(
-                    engine_futs, engine_unavailable, wave_t0)
+                    engine_futs, processed, engine_unavailable, wave_t0, _consume_engine)
             except TimeoutError:
                 _engine_timeout = True
-                timed_out = [engine_futs[f] for f in engine_futs if not f.done()]
-                for name in timed_out:
-                    engine_errors[name] = 'Timed out after %.1fs' % _engine_wait
-                    engine_timings[name] = _engine_wait
+                timed_out = _expire_engine_futures(
+                    engine_futs, processed, _consume_engine, engine_unavailable,
+                    engine_errors, engine_error_facts, engine_timings, _engine_wait)
                 if _budget_left() is not None and _budget_left() <= 0:
                     _deadline_hit = True
                 logger.warning('[Search] %d/%d engines timed out after %.1fs (%s), '
@@ -504,10 +561,12 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
             # diag classifier reads engine_errors, so record it there.
             logger.warning('[Search] DDG-HTML retry failed: %s', e)
             engine_errors['DDG-HTML'] = str(e)[:200]
+            engine_error_facts['DDG-HTML'] = engine_error_fact('DDG-HTML', e)
             retry = None
         if retry:
-            engine_counts['DDG-HTML'] = engine_counts.get('DDG-HTML', 0) + len(retry)
-            _submit_fetches_for_batch(retry, 'DDG-HTML')
+            _accept_engine_batch('DDG-HTML', retry, query, time.monotonic() - step1_t0,
+                                 engine_counts, engine_unrelated, engine_timings,
+                                 _submit_fetches_for_batch)
         if not _has_useful_candidates():
             _left = _budget_left()
             if _left is None or _left > 11:
@@ -517,11 +576,12 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
                 except Exception as e:
                     logger.warning('[Search] Brave retry failed: %s', e)
                     engine_errors['Brave'] = str(e)[:200]
+                    engine_error_facts['Brave'] = engine_error_fact('Brave', e)
                     retry_brave = None
                 if retry_brave:
-
-                    engine_counts['Brave'] = engine_counts.get('Brave', 0) + len(retry_brave)
-                    _submit_fetches_for_batch(retry_brave, 'Brave')
+                    _accept_engine_batch('Brave', retry_brave, query, time.monotonic() - step1_t0,
+                                         engine_counts, engine_unrelated, engine_timings,
+                                         _submit_fetches_for_batch)
 
     # ── Browser fallback: server network may be down but user browser works ──
     # The provider contract permits a 25s browser fetch, so do not start one
@@ -533,9 +593,9 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
         fallback_attempts.append('Browser')
         browser_results = search_via_browser(query, max_results)
         if browser_results:
-            logger.info('[Search] Browser fallback produced %d results for query=%r',
-                        len(browser_results), query[:80])
-            _submit_fetches_for_batch(browser_results, 'Browser')
+            _accept_engine_batch('Browser', browser_results, query, time.monotonic() - step1_t0,
+                                 engine_counts, engine_unrelated, engine_timings,
+                                 _submit_fetches_for_batch)
 
     # ── Build engine breakdown for diagnostics (before dedup) ──
     engine_breakdown = {}
@@ -849,7 +909,7 @@ def _perform_web_search_impl(query, max_results=None, user_question='', freshnes
 
     attach_search_diagnostics(
         final_results, query=query, engines_run=engines_run, engine_counts=engine_counts,
-        engine_errors=engine_errors, engine_empty=engine_empty,
+        engine_errors=engine_errors, engine_error_facts=engine_error_facts, engine_empty=engine_empty,
         engine_unavailable=engine_unavailable, engine_warnings=engine_warnings,
         engine_unrelated=engine_unrelated,
         deadline_hit=_deadline_hit, deadline_secs=_deadline_secs,

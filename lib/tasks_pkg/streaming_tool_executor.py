@@ -1271,7 +1271,7 @@ class StreamingToolAccumulator:
                 from lib.tasks_pkg.handlers.search._core import _fetch_url_one
                 from lib.tasks_pkg.handlers.search._display import _format_fetch_display
                 from lib.tasks_pkg.handlers.search._presentation import (
-                    fetch_failure_text, join_fetch_results,
+                    fetch_failure_text, join_fetch_results, retain_fetch_sources,
                 )
                 from lib.tasks_pkg.tool_display import _short_url
                 user_question = self._task.get('lastUserQuery', '')
@@ -1345,9 +1345,12 @@ class StreamingToolAccumulator:
                                 parts[idx] = fetch_failure_text(item, task=self._task)
                             display_results[idx] = _format_fetch_display(item, _short_url)
                             image_groups[idx] = tuple(item.get('image_contents') or ())
-                    formatted = _ContentWithDisplayResults(
+                    text = retain_fetch_sources(
                         join_fetch_results([p for p in parts if p]),
-                        [d for d in display_results if d is not None],
+                        [(url, item, part) for url, item, part in
+                         zip(url_list, source_items, parts)])
+                    formatted = _ContentWithDisplayResults(
+                        text, [d for d in display_results if d is not None],
                         cacheable=all(fetched),
                     )
                     if not all(fetched):
@@ -1365,9 +1368,10 @@ class StreamingToolAccumulator:
                 page_content = item.get('page_content')
                 filtered_chars = item.get('filtered_chars', 0)
                 if page_content:
+                    text = (f"Content from {url} "
+                            f"({filtered_chars:,} chars):\n\n{page_content}")
                     formatted = _ContentWithDisplayResults(
-                        f"Content from {url} "
-                        f"({filtered_chars:,} chars):\n\n{page_content}",
+                        retain_fetch_sources(text, [(url, item, text)]),
                         [_format_fetch_display(item, _short_url)],
                     )
                     if item.get('source_truncated'):

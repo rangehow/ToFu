@@ -49,6 +49,49 @@ def join_fetch_results(parts, separator='\n\n'):
     return text
 
 
+def retain_fetch_sources(text, entries, *, force=False):
+    """Keep each received source occurrence behind the existing result budget.
+
+    ``text`` is the model projection; entries pair each fetched item with its
+    corresponding projected part. Only an actual omission requires a retained
+    source. Failed occurrences remain in place, and repeated URLs are not
+    deduplicated. A missing truncation flag does not prove upstream coverage.
+    """
+    entries = tuple(entries)
+    if not any(item.get('fetched_source') or (force and item.get('page_content'))
+               for _, item, _ in entries):
+        return text
+    originals = []
+    for url, item, part in entries:
+        original = item.get('fetched_source') or (item.get('page_content') if force else None)
+        originals.append(
+            f'Content from {url} ({len(original):,} chars):\n\n{original}'
+            if original else str(part))
+    from lib.tools.result_value import capture_result
+    canonical = CapturedToolResult(
+        (ResultPart('text', '\n\n'.join(originals)),),
+        execution_status=capture_result(text).execution_status,
+        source_coverage='partial' if any(item.get('source_truncated') for _, item, _ in entries)
+        else 'unknown',
+        # Media ride the existing separate image lane; this text manifest
+        # cannot claim it has retained those image bytes or references.
+        retention_coverage='partial' if any(item.get('image_contents') for _, item, _ in entries)
+        else 'complete')
+    return TrustedResultText(text, canonical=canonical, source_omitted=True)
+
+
+def fetch_result_with_images(text, images):
+    """Preserve both the source capture and the existing model-image lane."""
+    if not images:
+        return text
+    from lib.mcp.result_content import MCPToolResult
+    result = MCPToolResult(text, image_contents=tuple(images))
+    canonical = getattr(text, 'canonical', None)
+    if isinstance(canonical, CapturedToolResult):
+        result.canonical = canonical
+    return result
+
+
 def search_observation(query, results, diagnostics=None, engine_breakdown=None,
                        vertical=None):
     """Keep source list sidecars alongside the exact received result records."""

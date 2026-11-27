@@ -120,6 +120,45 @@ and the
 in-container canary in
 `evaluations/terminal_bench/source_guard.py::guard_check_program`.
 
+### Fetch cache provenance and owner isolation
+
+**Problem.** A process-wide URL-only preview cache could return a document
+whose redirect or rewritten source became banned after it was stored; it could
+also let one owner reuse a credentialed reader or browser result from another
+owner. The HTML-head cache has the same source-chain requirement. The host's
+individual `fetch_url` source capture uses `max_chars=0` and bypasses the
+preview cache; that does not establish what happened in any particular Turn.
+
+**Decision.** `tofu_search.fetch.cache` owns admission for both caches without
+changing their existing expiry or capacity. A reusable entry needs an
+identity-only certificate minted within the current fetch capture from actual
+adapter-observed HTTP sends and a complete, consistent redirect history. Its
+proof names the original and rewritten URLs, every contributing request
+(including a separately certified declared alternate), the fetch kind and an
+authorization-relevant configuration fingerprint. It must be a complete,
+explicitly public response without credentialed request headers, cookies,
+`Set-Cookie`, `Vary`, or a private/no-store/no-cache directive. Private
+browser, authenticated and reader content is not admitted into this
+cross-owner shared cache. On lookup the current fingerprint must match and the
+single existing blocklist matcher checks the current request and every proved
+source URL; unknown or legacy entries miss. A documented byte-range or other
+partial content is not promoted to a complete cache entry. A hit is not
+authority to make a network request: ordinary misses still use the existing
+pre-send guard at every redirect hop.
+
+The cache owner's certified API is in place, but page and HTML-head consumers
+that do not provide a certificate **miss safely**; anonymous public reuse
+requires those consumers to connect the capture and preserve alternate and
+truncation diagnostics. Verification of the owner and isolated regressions is
+in `packages/tofu-search/tests/test_fetch_cache_provenance.py`; public-entry
+cache-hit tests require that consumer integration.
+
+**Alternatives rejected.** A final-URL-only check loses intermediate and
+rewritten sources, and cannot prevent a banned request. A URL-only or ban-list
+cache key cannot distinguish private owner/session content. Trusting old
+unproven entries or silently filtering their results would claim evidence the
+cache does not possess.
+
 ## Concurrent tool rounds (owner decision 2026-10-28)
 
 **Problem:** every write-partition call — `run_command`, file writes,

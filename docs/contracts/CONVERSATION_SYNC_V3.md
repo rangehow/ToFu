@@ -1747,7 +1747,9 @@ or duplicate failures; an absent `batchOk` supplies no outcome. The existing
 round status and terminal result remain authoritative, even at `done == total`.
 A stopped task or settled round ignores a late item frame, including one that
 also carries a status transition; legacy completed rounds retain their result.
-There is no new event type, subscription, authorization, or client requirement.
+If a live round's final item and terminal tool status share one frame, the item
+receipt is folded before the round settles. There is no new event type,
+subscription, authorization, or client requirement.
 Item receipts are structural updates, but capture reuses the prior immutable
 round graph when no lifecycle status changes; it freezes the current Stop flag
 separately so cancellation cannot reuse an older flag.

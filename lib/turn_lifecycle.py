@@ -1657,8 +1657,16 @@ def _task_projection(
     if owns_visible_run_turns:
         merged_rounds = previous.get('toolRounds') or []
     projected_rounds = [trim_tool_round_copy(item) for item in merged_rounds]
+    previous_batch_rounds = previous.get('toolRounds')
+    if (raw_event and _is_batch_item_progress(raw_event) and raw_event.get('status')
+            and isinstance(previous_batch_rounds, list)):
+        # The last item may carry the tool's terminal status in the same
+        # frame. Fold its receipt while the committed occurrence is still
+        # active, then transfer its counters to the settled source row.
+        previous_batch_rounds = _merge_batch_progress(
+            previous_batch_rounds, previous_batch_rounds, task, raw_event)
     projected_rounds = _merge_batch_progress(
-        projected_rounds, previous.get('toolRounds'), task, raw_event)
+        projected_rounds, previous_batch_rounds, task, raw_event)
     # Keep the durable document below one storage frame: without this cap a
     # long tool-heavy turn grows past the wire limit and every authoritative
     # write starts failing closed (task mtdx825fjmhmx5: 379 rejected frames).

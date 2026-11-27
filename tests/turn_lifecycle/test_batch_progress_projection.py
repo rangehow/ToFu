@@ -519,3 +519,19 @@ def test_stopped_task_ignores_a_status_bearing_batch_frame():
     _, _, projection = _frame_projection(task, previous, event, slim=False,
         oversize_circuit_open=False, segments_stable=True, actor='assistant')
     assert projection == previous
+
+
+def test_final_item_with_done_status_keeps_its_failure_before_round_settlement():
+    from lib.turn_lifecycle import _frame_projection
+    task = {'id': 'task-a', '_attemptId': 'attempt-a', 'status': 'running',
+            'content': '', 'thinking': '', 'config': {},
+            'toolRounds': [{'roundNum': 1, 'toolCallId': 'call-a', 'status': 'searching'}]}
+    previous = _project(task, {}, _progress(1, 3, ok=False))
+    task['toolRounds'][0].update(status='done', results=[{'title': 'settled'}])
+    event = _progress(3, 3, ok=False)
+    event['status'] = 'done'
+    _, _, projection = _frame_projection(task, previous, event, slim=False,
+        oversize_circuit_open=False, segments_stable=True, actor='assistant')
+    row = projection['toolRounds'][0]
+    assert (row['status'], row['_batchDone'], row['_batchFailed']) == ('done', 3, 2)
+    assert row['results'] == [{'title': 'settled'}] and '_batchFailedOrdinals' not in row

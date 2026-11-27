@@ -1,9 +1,10 @@
 """Synthetic lifecycle audit of the archived candidate, using real BotSession/outbox entry points.
 
-No monkeypatch of start, _run, execute_outbox, execute, bridge_state, or store
-interfaces. One stop/start test wraps register_executor, calling the real
-function first, to pause exactly after its registration linearization point.
-All bridge and store data are synthetic and resident in this process.
+No monkeypatch of the candidate's start, _run, execute_outbox, execute,
+bridge_state, or store interfaces. One stop/start test wraps register_executor,
+calling the real function first, to pause at its registration linearization
+point. Faults are injected through fake ports. All bridge and store data are
+synthetic and resident in this process.
 """
 import copy
 import hashlib
@@ -19,6 +20,7 @@ import sitecustomize as guard
 WAIT = 12.0
 OWNER = 27101
 CHANNEL = 'wechat'
+SYNTHETIC_TERMINAL = ('kicked', 'synthetic terminal condition')
 RESULTS = {'pass': 0, 'fail': 0, 'skip': 0}
 
 
@@ -144,7 +146,7 @@ class FakeStore:
             current = copy.deepcopy(self._account)
             if when is None or when(current):
                 self.statuses.append((state, detail))
-                self._account['status'] = {'state': state}
+                self._account['status'] = {'state': state, 'detail': detail}
             return copy.deepcopy(self._account)
 
     def thread(self, key):
@@ -190,6 +192,80 @@ class FatalReport(BaseException):
     pass
 
 
+def inject_terminal_store_failures(store, *, fail_retries):
+    """Fail the first kicked write, and optionally every later kicked write.
+
+    Only this FakeStore instance is wrapped. Each entry says whether the fake
+    was instructed to fail that attempt, not whether a conditional write applied.
+    """
+    set_status = store.set_status
+    attempts = []
+
+    def injected(channel, state, *args, **kwargs):
+        if state == SYNTHETIC_TERMINAL[0]:
+            should_fail = not attempts or fail_retries
+            attempts.append(should_fail)
+            if should_fail:
+                store.failures += 1
+        return set_status(channel, state, *args, **kwargs)
+
+    store.set_status = injected
+    return attempts
+
+
+def session_has_unjoined_reservation(session):
+    """Inspect the candidate's stop reservations without calling stop or changing state."""
+    return (session._starting.is_set() or session._close_scheduling
+            or (session._transport is not None and not session._close_started)
+            or any(thread.ident is None or thread.is_alive() for thread in session._threads))
+
+
+def assert_supervisor_terminal_oracle(*, retry_fails, second, old, store, rows, registry, attempts,
+                                      registered_wake=None):
+    """Check durable-or-owned state and actual admission, not factory construction alone."""
+    check(attempts and attempts[0], 'initial terminal write was not fault-injected')
+    current = registry.get((OWNER, CHANNEL))
+    check(current is None or current is old, 'supervisor registry contains a replacement')
+    old_wake = getattr(old, '_executor_wake', None)
+    check(registered_wake is None or registered_wake is old_wake,
+          'replacement executor is registered')
+    for candidate, _candidate_store, _bridge in rows:
+        if candidate is old:
+            continue
+        # Creating an object is harmless; an in-progress start, a reserved or
+        # launched run/outbox thread, or its registered callback is admission.
+        starting = getattr(candidate, '_starting', None)
+        threads = getattr(candidate, '_threads', None)
+        wake = getattr(candidate, '_executor_wake', None)
+        check(starting is not None and threads is not None and wake is not None,
+              'cannot establish replacement start state')
+        check(not starting.is_set(), 'replacement start is in progress')
+        check(not any(thread.name in (f'{CHANNEL}-run-{OWNER}', f'{CHANNEL}-outbox-{OWNER}')
+                      for thread in threads), 'replacement has a run/outbox thread or reservation')
+        check(registered_wake is not wake, 'replacement executor is registered')
+    if retry_fails:
+        check(len(attempts) >= 2 and all(attempts), 'terminal retry did not encounter the fake outage')
+        check(registry.get((OWNER, CHANNEL)) is old, 'supervisor no longer owns the pending terminal')
+        check(old._unstored_terminal == SYNTHETIC_TERMINAL, 'failed retry lost or changed the pending terminal')
+        check(second == 'stopping', 'failed terminal retry did not return stopping')
+        check(not any(state == SYNTHETIC_TERMINAL[0] for state, _ in store.statuses),
+              'failed terminal retry unexpectedly persisted kicked')
+    else:
+        check(any(not failed for failed in attempts[1:]), 'terminal retry was never attempted after the outage')
+        check(old._unstored_terminal is None, 'successful retry did not clear pending terminal')
+        check(SYNTHETIC_TERMINAL in store.statuses, 'terminal retry did not actually write the terminal status')
+        current_status = store.account(CHANNEL).get('status') or {}
+        check((current_status.get('state'), current_status.get('detail')) == SYNTHETIC_TERMINAL,
+              'persisted account does not hold the terminal state and detail')
+        # A committed retry may return kicked immediately. Stopping is valid
+        # only while the same session still owns an unfinished join.
+        if second == 'stopping':
+            check(registry.get((OWNER, CHANNEL)) is old, 'stopping no longer owns the old session')
+            check(session_has_unjoined_reservation(old), 'stopping returned after the old session joined')
+        else:
+            check(second == SYNTHETIC_TERMINAL[0], 'successful terminal retry returned the wrong state')
+
+
 class FakeBridge:
     def __init__(self, ending='normal'):
         self.ending = ending
@@ -203,7 +279,7 @@ class FakeBridge:
         self.entered.set()
         wait(self.release, 'fake bridge release')
         if self.ending == 'terminal':
-            raise SessionEnded('kicked', 'synthetic terminal condition')
+            raise SessionEnded(*SYNTHETIC_TERMINAL)
         if self.ending == 'error':
             raise RuntimeError('synthetic bridge error')
 
@@ -466,25 +542,18 @@ def test_stop_then_retry_terminal_observation():
     empty_registry()
 
 
-def test_supervisor_terminal_write_failure_and_second_thread_start_failure():
+def test_supervisor_terminal_write_failure_and_second_thread_start_failure(*, retry_fails=False):
     """Run the real supervisor; inject only fake ports and one Thread.start failure."""
     from lib.channels.bots import supervisor
     empty_registry()
     check(not supervisor._SESSIONS and not supervisor._STOPPING.is_set(), 'supervisor not clean')
     store = FakeStore()
-    old_set_status = store.set_status
-    failed_terminal = []
+    attempts = inject_terminal_store_failures(store, fail_retries=retry_fails)
     rows = []
     original_start = threading.Thread.start
     original_credential = supervisor._credential_present
     original_router = supervisor.global_router_binding
     start_failure = []
-
-    def set_fake_status(channel, state, *args, **kwargs):
-        if state == 'kicked' and not failed_terminal:
-            failed_terminal.append(True)
-            store.failures = 1
-        return old_set_status(channel, state, *args, **kwargs)
 
     def factory(owner, channel, *, store):
         bridge = FakeBridge('terminal' if not rows else 'normal')
@@ -499,11 +568,11 @@ def test_supervisor_terminal_write_failure_and_second_thread_start_failure():
             bridge.release.set()
             old._threads[0].join(WAIT)
             check(not old._threads[0].is_alive(), 'terminal report did not finish before outbox start fault')
-            check(old._unstored_terminal is not None, 'terminal failure was not retained before start fault')
+            check(old._unstored_terminal == SYNTHETIC_TERMINAL,
+                  'terminal failure was not retained before start fault')
             raise RuntimeError('synthetic second Thread.start failure')
         return original_start(thread)
 
-    store.set_status = set_fake_status
     # These injected ports avoid reading any credential vault or starting a real router.
     supervisor._credential_present = lambda _account: True
     supervisor.global_router_binding = lambda *_args, **_kwargs: object()
@@ -512,17 +581,21 @@ def test_supervisor_terminal_write_failure_and_second_thread_start_failure():
         first = supervisor.reconcile_owner(OWNER, CHANNEL, store=store, session_factory=factory)
         threading.Thread.start = original_start
         old = rows[0][0]
-        retained = supervisor._SESSIONS.get((OWNER, CHANNEL)) is old
-        pending = old._unstored_terminal is not None
-        check(start_failure and failed_terminal, 'fault schedule did not execute')
+        retained_before = supervisor._SESSIONS.get((OWNER, CHANNEL)) is old
+        pending_before = old._unstored_terminal is not None
+        check(start_failure and attempts and attempts[0], 'fault schedule did not execute')
         second = supervisor.reconcile_owner(OWNER, CHANNEL, store=store, session_factory=factory)
-        if len(rows) > 1:
-            wait(rows[1][2].entered, 'replacement after failed startup')
-        print('OBSERVED supervisor_partial_start: first=%s old_terminal_pending=%s old_owned=%s '
-              'second=%s sessions_created=%s' % (first, pending, retained, second, len(rows)), flush=True)
-        # An unpersisted same-binding terminal outcome should remain owned rather than be lost.
-        check(retained and second == 'stopping' and len(rows) == 1,
-              'supervisor discarded an unpersisted terminal outcome and admitted a replacement')
+        with outbox._EXECUTORS_GUARD:
+            registered_wake = outbox._EXECUTORS.get((OWNER, CHANNEL))
+        print('OBSERVED supervisor_partial_start: retry_fails=%s first=%s old_pending_before=%s '
+              'old_owned_before=%s second=%s old_pending_after=%s old_owned_after=%s '
+              'sessions_created=%s terminal_attempts_fail=%s' % (
+                  retry_fails, first, pending_before, retained_before, second,
+                  old._unstored_terminal is not None,
+                  supervisor._SESSIONS.get((OWNER, CHANNEL)) is old, len(rows), attempts), flush=True)
+        assert_supervisor_terminal_oracle(
+            retry_fails=retry_fails, second=second, old=old, store=store, rows=rows,
+            registry=supervisor._SESSIONS, attempts=attempts, registered_wake=registered_wake)
     finally:
         threading.Thread.start = original_start
         for _session, fake_store, bridge in rows:
@@ -541,7 +614,7 @@ def test_supervisor_terminal_write_failure_and_second_thread_start_failure():
 def main():
     print('OS_LEVEL_ISOLATION: none; Python-level guard has native-code limitations', flush=True)
     if not run_case('guard_before_app_import_and_synthetic_config', bootstrap):
-        print('SUMMARY pass=0 fail=1 skip=13 (remaining lifecycle cases not run)', flush=True)
+        print('SUMMARY pass=0 fail=1 skip=14 (remaining lifecycle cases not run)', flush=True)
         return 1
     cases = [
         ('real_enqueue_execute_fake_send_blocked_end_refuses', test_real_delivery_and_blocked_report),
@@ -554,8 +627,10 @@ def main():
         ('stop_during_blocked_report_preserves_replacement', test_stop_during_blocked_report),
         ('stop_after_registration_before_start_preserves_replacement', test_stop_between_registration_and_start),
         ('stop_then_direct_terminal_retry_observation', test_stop_then_retry_terminal_observation),
-        ('supervisor_terminal_failure_plus_second_start_failure',
-         test_supervisor_terminal_write_failure_and_second_thread_start_failure),
+        ('supervisor_terminal_failure_plus_second_start_retry_success',
+         lambda: test_supervisor_terminal_write_failure_and_second_thread_start_failure(retry_fails=False)),
+        ('supervisor_terminal_failure_plus_second_start_retry_fails',
+         lambda: test_supervisor_terminal_write_failure_and_second_thread_start_failure(retry_fails=True)),
     ]
     for name, function in cases:
         run_case(name, function)

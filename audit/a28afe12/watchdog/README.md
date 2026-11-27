@@ -2,7 +2,7 @@
 
 ## 结论
 
-候选 `a28afe127bfae8582b83ea88fa9c50225495ffeb` 的最终独立探针 **8 项中 6 PASS、2 FAIL、0 SKIP；Python 真实退出码 1**。仅为合成复现，不代表发生过真实事故。生产代码未修改、候选未合并、未提交。最初最终证据为 `run-needs-login.log`；将运行时 scratch 改到任务 `$TMPDIR` 后再次重放的证据为 `replay-tmpdir.log`（同为 6 PASS、2 FAIL、0 SKIP，exit 1）。完整探针为 `probe.py`，启动守卫为 `guard/sitecustomize.py`。
+候选 `a28afe127bfae8582b83ea88fa9c50225495ffeb` 的**历史**最终独立探针为 **8 项中 6 PASS、2 FAIL、0 SKIP；Python 真实退出码 1**。仅为合成复现，不代表发生过真实事故；原次审计没有修改生产代码或合并候选。最初最终证据为 `run-needs-login.log`；将运行时 scratch 改到任务 `$TMPDIR` 后再次重放的证据为 `replay-tmpdir.log`（同为 6 PASS、2 FAIL、0 SKIP，exit 1）。这些是历史结果，不是对当前工作树或后续版本运行结果的声明。完整探针为 `probe.py`，启动守卫为 `guard/sitecustomize.py`；现版探针新增文案检查和 watchdog 上报边界的合成自检，不能将历史 8 项统计直接套用到现版。
 
 ### FAIL 1：drain 与终态写入并发，终态被清除
 
@@ -20,25 +20,48 @@
 
 ## 每项覆盖
 
+以下为历史 8 项重放的结果；关于用例 05 的文案检查范围，按下节更正历史标签的过度概括。
+
 | 用例 | 结果 | 合成观察 |
 |---|---|---|
 | 01 | PASS | 第二线程 start 被门闩暂停时 drain 找到已登记的 session；session `alive()` 已 false 但实际 poller 线程仍 alive；bridge 撤销、stop 不能过早成功、全部 join 后结束。 |
 | 02 | PASS | 终态首次写和一次 retry 均失败，下一次 retry 成功；真实 Watchdog `FaultSignals` 通过假 CAS authority 记录 `channel_needs_login`，随后调用假 wake；期间没有 replacement。 |
 | 03 | PASS（观察） | 补写阻塞持有全局锁时另一个 owner 和全局 stop 受阻；释放后恢复，不宣称死锁。 |
 | 04 | **FAIL** | drain 与终态写并发导致 `needs_login` 丢失并同绑定重启。 |
-| 05 | PASS | 真实 outbox + 假发送器：unknown 持久行先于上报、历史读取失败时不丢失不重发；bridge unknown / not_hosted 拒绝不改同 idempotency 行，文本不要求用户重发；历史成功无结果后文本路径按候选逻辑自动重试，`sent` 只显示 `acceptance_unverified`。outbox Watchdog 报告边界 `_report` 此项为假函数。 |
+| 05 | PASS | 真实 outbox + 假发送器：unknown 持久行先于上报、历史读取失败时不丢失不重发；bridge unknown / not_hosted 拒绝不改同 idempotency 行。对两条拒绝文本仅检查小写化后包含 `earlier attempts`，且不含 `send again`、`reconnect`、`nothing was sent` 这三个英文子串；不能推断没有其他重发建议。历史成功无结果后文本路径按候选逻辑自动重试，`sent` 只显示 `acceptance_unverified`。outbox Watchdog 报告边界 `_report` 此项为假函数。 |
 | 06 | PASS | 真实 `WeChatTransport.run` 注入假 HTTP，poll 尚未完成时 `starting` 且不可发送；假 403 后为 `needs_login`，从未声称 connected。 |
 | 07 | PASS | 第二线程 OS launch 后模拟 Thread.start 抛异常，真实 poller 存活时旧对象继续被持有、bridge 撤销；join 完才启动 replacement。 |
 | 08 | **FAIL** | 首次终态写失败与第二线程 start 异常组合导致待补写终态随旧 session 丢失并同绑定重启。 |
 
+### 用例 05 的文案检查范围及合成反例
+
+旧探针和现版只对 `str(ChannelError).lower()` 做字面子串检查：必须包含 `earlier attempts`，且分别不含 `send again`、`reconnect`、`nothing was sent`。这不是完整精确文案契约，不能证明不存在其他表述、语义或本地化的重发建议。历史日志中的 `unsafe_resend_hint=0` 超出了断言能证明的范围，**不得将其解读为已证明无不安全重发提示**；历史日志保留原样，不覆写。现版针对 `unknown` 和 `not_hosted` 分别输出 `message_lower_contains_earlier_attempts=1` 以及 `message_lower_excludes_send_again=1`、`message_lower_excludes_reconnect=1`、`message_lower_excludes_nothing_was_sent=1`，每个标签仅对应同名的字面断言。
+
+现版额外的合成自检使用 reviewer 反例 `Earlier attempts may exist; please retry now.`：它包含必需子串、避开全部三个被禁止的子串，因此能通过旧检查，也有意通过同一现版字面检查，尽管其中 `please retry now` 可构成重试建议。自检还验证缺少必需子串及大小写变化后的每个禁止子串会被拒绝。该反例不是候选或真实用户的提示，不说明真实提示已不安全；这些有限检查也未全面验证真实用户文案或所有本地化版本。
+
+文案检查首次修正后的隔离重放（[`review3-intermediate.log`](review3-intermediate.log)）为 **9 项中 7 PASS、2 FAIL、0 SKIP，Python 退出码 1**：新增合成自检和用例 05 均 PASS，仍为用例 04、08 FAIL。两个 bridge 状态各自打印了上述四个限定标签；反例自检记录旧检查和现版字面检查均接受反例。运行当时写入唯一临时文件；复核发现缺少可追溯证据后，已按字节复制并校验为上述独立历史日志，没有覆写其他日志。该次运行后又修正了下述 watchdog 上报断言，并新增一项测试；现版最终结果以独立复核后的新日志为准。
+
+### 用例 04 的 Watchdog 上报边界修订
+
+原用例无条件要求 `_report` 未被调用，却同时要求最终状态为 `needs_login`。这两者冲突：对于启用账户，候选 `lib/router/watchdog/signals.py:487-505` 和 `contracts/router_v1.schema.json:501-503` 将 `needs_login` 作为不健康状态并调用 `_report`；`starting` 则不会进入该路径。历史失败轨迹中实际状态为 `starting`，所以其“未调用”只描述这个具体合成状态，不证明 Watchdog 永远没有告警。
+
+现版用例依据实际合成账户状态分别断言：`starting` 不调用 `_report`；`needs_login` 调用一次假 `_report`。新增合成自检分别构造两种状态，并检查终态上报构造器的 `channel_needs_login` 种类；这是函数调用边界，不证明真实持久化、去重或唤醒。独立复核后在唯一 `$TMPDIR` scratch 的新重放见 [`review-round1.log`](review-round1.log)：**10 项中 8 PASS、2 FAIL、0 SKIP，真实 exit 1**；新增文案与信号边界自检通过，原候选的用例 04、08 仍失败，历史日志的哈希保持不变。
+
 ## 可复现与隔离
 
-从仓库根目录运行（当前环境需 `.venv/bin/python3` 指向本机 CPython 3.12 环境及 `/mnt/rangehow/miniconda3` 依赖；结果应返回 **1**，不是把失败包装成成功）：
+从仓库根目录运行（当前环境需 `.venv/bin/python3` 指向本机 CPython 3.12 环境及 `/mnt/rangehow/miniconda3` 依赖）。历史结果的真实退出码为 **1**；现版需报告重新运行的真实结果，不把失败包装成成功。使用任务 `$TMPDIR` 下唯一的 scratch 与输出文件，不能覆写任何历史日志：
 
 ```sh
-sh audit/a28afe12/watchdog/run.sh > audit/a28afe12/watchdog/replay.log 2>&1
-rc=$?
-printf 'actual script exit=%s\n' "$rc"
+umask 077
+runner_scratch=$(mktemp -d "${TMPDIR:?}/watchdog-review.XXXXXXXX")
+output=$(mktemp "$runner_scratch/output.XXXXXXXX")
+if env -i PATH=/usr/bin:/bin HOME="$runner_scratch" TMPDIR="$runner_scratch" \
+  /bin/sh audit/a28afe12/watchdog/run.sh > "$output" 2>&1; then
+  rc=0
+else
+  rc=$?
+fi
+printf 'actual script exit=%s; temporary output=%s\n' "$rc" "$output"
 ```
 
 脚本将 candidate 用 `git archive` 创建到本审计专属随机 scratch；归档 SHA-256 为 `210ba381469d3011aa6ac83130f7eca9e61fa212e460905c5857ad978302bc90`。scratch 在脚本退出时清理，不保留候选副本或候选生产代码。首次运行的临时 scratch 位于 `audit/a28afe12/watchdog/`；随后根据项目规则将脚本改为在任务 `$TMPDIR` 下随机创建两个专用目录，并得到 `replay-tmpdir.log`。子 Python 的 `HOME`、`TMPDIR`、`XDG_*`、`TOFU_DATA_DIR` 和 `TOFU_PROJECT_PATH` 全设为该 scratch 下的合成位置。
@@ -59,5 +82,5 @@ Python 以 `env -i` 和 `-S` 启动；`PYTHONPATH` 为 guard 在前、归档候�
 - 存储是内存 CAS 假 authority；没有真实数据库重启、跨进程持久性、真实执行宿主或 resident IPC。unknown bridge 的 resident 不可询问是一个进程内注入 seam；没有独立多进程跨宿主实测。
 - 故障时序由人工线程门闩构造，只证明示例调度，不穷举；未做长时间压力、所有平台及所有所有者决策竞态。
 - 02 的真实 signal 写入后 wake 是假函数；05 的 watchdog `_report` 被替换为捕获函数；并非真实 Watchdog dispatcher、真实用户提醒或 UI 端到端验证。
-- 本 watchdog 分支未运行候选自带 pytest 套件或全面回归；其独立 unittest 为 8 项、0 skip。主审计另外运行了限定范围的候选测试，见总报告；旧日志中的 setup error 或其他人报告的 skipped 均不是通过证据。
+- 历史 watchdog 重放未运行候选自带 pytest 套件或全面回归；其当时的独立 unittest 为 8 项、0 skip。现版另增加文案及信号边界合成自检。主审计另外运行了限定范围的候选测试，见总报告；旧日志中的 setup error 或其他人报告的 skipped 均不是通过证据。
 - 比较了候选与基线对应文件的静态 diff，未在基线运行相同探针，故不对 FAIL 1/2 的引入归属下结论。

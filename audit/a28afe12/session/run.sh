@@ -4,8 +4,8 @@ set -eu
 AUDIT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 ROOT=$(CDPATH= cd -- "$AUDIT/../../.." && pwd -P)
 cd "$ROOT"
-exec > "$AUDIT/run.log" 2>&1
-printf 'REPRO_COMMAND: sh audit/a28afe12/session/run.sh; status=$?; cat audit/a28afe12/session/run.log; exit "$status"\n'
+printf 'REPRO_COMMAND: sh audit/a28afe12/session/run.sh\n'
+printf 'REPRO_OUTPUT: stdout/stderr; redirect to a separate file to preserve session/run.log\n'
 printf 'CANDIDATE: a28afe127bfae8582b83ea88fa9c50225495ffeb\n'
 printf 'ACTUAL_PROCESS_OS_LEVEL_ISOLATION: none (Python guard only)\n'
 printf 'Namespace capability checks (these do not run the probe):\n'
@@ -24,7 +24,9 @@ SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/session-probe.XXXXXXXX")
 trap 'rm -rf -- "$SCRATCH"' EXIT HUP INT TERM
 mkdir -p "$SCRATCH/candidate" "$SCRATCH/guard" "$SCRATCH/home" "$SCRATCH/tmp" \
     "$SCRATCH/xdg-config" "$SCRATCH/xdg-cache" "$SCRATCH/xdg-data" "$SCRATCH/data/config" "$SCRATCH/uv-cache"
-git archive --format=tar --output="$SCRATCH/candidate.tar" a28afe127bfae8582b83ea88fa9c50225495ffeb
+env -i HOME="$SCRATCH/home" TMPDIR="$SCRATCH/tmp" XDG_CONFIG_HOME="$SCRATCH/xdg-config" \
+    GIT_CONFIG_NOSYSTEM=1 PATH="${PATH:-/usr/bin:/bin}" \
+    git archive --format=tar --output="$SCRATCH/candidate.tar" a28afe127bfae8582b83ea88fa9c50225495ffeb
 tar -xf "$SCRATCH/candidate.tar" -C "$SCRATCH/candidate"
 cp "$AUDIT/sitecustomize.py" "$SCRATCH/guard/sitecustomize.py"
 cp "$AUDIT/probe.py" "$SCRATCH/probe.py"

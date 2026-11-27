@@ -105,6 +105,42 @@ OWNER = 73001  # synthetic owner only
 CHANNEL = 'wechat'
 
 
+def assert_refusal_literal_checks(test_case, message):
+    """Check only the original English substrings; do not infer message semantics."""
+    lowered = message.lower()
+    required = 'earlier attempts'
+    test_case.assertIn(required, lowered)
+    fields = [f'message_lower_contains_{required.replace(" ", "_")}=1']
+    for excluded in ('send again', 'reconnect', 'nothing was sent'):
+        test_case.assertNotIn(excluded, lowered)
+        fields.append(f'message_lower_excludes_{excluded.replace(" ", "_")}=1')
+    return '; '.join(fields)
+
+
+class RefusalLiteralChecksTests(unittest.TestCase):
+    def test_reviewer_counterexample_and_literal_check_boundaries(self):
+        # This is synthetic input, not a candidate or real user's prompt.
+        counterexample = 'Earlier attempts may exist; please retry now.'
+        old_lowered = counterexample.lower()
+        self.assertIn('earlier attempts', old_lowered)
+        for phrase in ('send again', 'reconnect', 'nothing was sent'):
+            self.assertNotIn(phrase, old_lowered)
+
+        expected_fields = ('message_lower_contains_earlier_attempts=1; '
+                           'message_lower_excludes_send_again=1; '
+                           'message_lower_excludes_reconnect=1; '
+                           'message_lower_excludes_nothing_was_sent=1')
+        self.assertEqual(assert_refusal_literal_checks(self, counterexample), expected_fields)
+        with self.assertRaises(AssertionError):
+            assert_refusal_literal_checks(self, 'No required phrase here.')
+        for phrase in ('send again', 'reconnect', 'nothing was sent'):
+            with self.subTest(excluded=phrase), self.assertRaises(AssertionError):
+                assert_refusal_literal_checks(self, 'EARLIER ATTEMPTS; ' + phrase.upper())
+        print('TRACE refusal_literal_selfcheck: synthetic_counterexample=' + repr(counterexample) +
+              '; old_check_accepts=1; scoped_literal_check_accepts=1; '
+              'counterexample_is_not_a_candidate_or_real_prompt=1', flush=True)
+
+
 class MemoryAuthority:
     """Minimal fake record authority; preserves the production CAS boundary."""
     def __init__(self):
@@ -434,18 +470,47 @@ class WatchdogProbes(unittest.TestCase):
             pending = old._unstored_terminal
             supervisor.start_bot_sessions()
             action = supervisor.reconcile_owner(OWNER, CHANNEL, store=self.store, session_factory=factory)
-            with patch.object(signals, '_report') as report:
-                report_result = signals.report_channel_status(OWNER, CHANNEL, self.store.account(CHANNEL))
-                self.assertIsNone(report_result)
-                report.assert_not_called()
+            latest_account = self.store.account(CHANNEL)
+            latest_state = latest_account['status']['state']
+            with patch.object(signals, '_report', return_value={'synthetic': True}) as report:
+                report_result = signals.report_channel_status(OWNER, CHANNEL, latest_account)
+                if latest_state == 'needs_login':
+                    report.assert_called_once()
+                    self.assertEqual(report_result, {'synthetic': True})
+                    report_boundary = 'invoked_for_needs_login'
+                elif latest_state == 'starting':
+                    self.assertIsNone(report_result)
+                    report.assert_not_called()
+                    report_boundary = 'not_invoked_for_starting'
+                else:
+                    self.fail('unexpected synthetic state after lifecycle reconcile: ' + str(latest_state))
             print('TRACE stop-terminal-race: no_owner_change=1; status_after_join=' + str(old_state) +
                   '; unstored_terminal=' + repr(pending) + '; next_lifecycle_action=' + action +
-                  '; watchdog_terminal_report=none; total_instances=' + str(len(made)), flush=True)
+                  '; watchdog_report_boundary=' + report_boundary + '; total_instances=' + str(len(made)), flush=True)
             self.assertEqual(old_state, 'needs_login',
                              'terminal observed before drain must survive same-binding shutdown')
             self.assertEqual(action, 'needs_login', 'same binding must not restart a terminal session')
 
-    def test_05_unknown_preserved_no_misleading_resend_and_snapshot(self):
+    def test_04a_channel_status_signal_boundary_for_starting_and_needs_login(self):
+        """A synthetic healthy/nonterminal state is not a terminal fault signal."""
+        starting = self.store.account(CHANNEL)
+        starting['status'] = {'state': 'starting', 'detail': 'synthetic'}
+        terminal = copy.deepcopy(starting)
+        terminal['status'] = {'state': 'needs_login', 'detail': 'synthetic terminal'}
+        with patch.object(signals, '_report', return_value={'synthetic': True}) as report:
+            self.assertIsNone(signals.report_channel_status(OWNER, CHANNEL, starting))
+            report.assert_not_called()
+            self.assertEqual(signals.report_channel_status(OWNER, CHANNEL, terminal), {'synthetic': True})
+            report.assert_called_once()
+            args, _kwargs = report.call_args
+            self.assertEqual(args[:2], (OWNER, 'channel'))
+            _ident, subject, error = args[2](OWNER, {'conversationId': 'synthetic-watchdog'})
+            self.assertEqual(subject['channel'], CHANNEL)
+            self.assertEqual(error['kind'], 'channel_needs_login')
+        print('TRACE channel_report_boundary: starting=not_invoked; '
+              'enabled_needs_login=invoked; fake_report_only=1', flush=True)
+
+    def test_05_unknown_preserved_refusal_literals_and_snapshot(self):
         thread = str(ids.thread_key(CHANNEL, 'uid', 'synthetic-peer'))
         self.store.update_account(CHANNEL, lambda a: {**a, 'commandChat': thread,
             'status': {'state': 'connected', 'detail': '', 'connectedAtMs': 123}})
@@ -489,13 +554,11 @@ class WatchdogProbes(unittest.TestCase):
                     with self.assertRaises(ChannelError) as caught:
                         outbox.enqueue(OWNER, thread, 'synthetic text', idempotency_key='synthetic-key',
                                        origin={'kind': 'tool'}, store=self.store, require_hosted=True)
-                    message = str(caught.exception).lower()
-                    self.assertIn('earlier attempts', message)
-                    for misleading in ('send again', 'reconnect', 'nothing was sent'):
-                        self.assertNotIn(misleading, message)
+                    literal_fields = assert_refusal_literal_checks(self, str(caught.exception))
                     health = channel_health(CHANNEL, self.store.account(CHANNEL), state)
                     self.assertFalse(health['can_send'])
                     self.assertEqual(health['bridge'], state)
+                    print(f'TRACE refusal_literals: bridge_state={state}; {literal_fields}', flush=True)
             self.assertEqual(self.records.rows, before)
             # Real bridge_state boundary, not a patched returned value: resident unavailable.
             with patch.object(outbox, '_hosts_channel_executors', return_value=False), \
@@ -508,7 +571,7 @@ class WatchdogProbes(unittest.TestCase):
             self.assertEqual(final.view()['deliveryEvidence'], 'acceptance_unverified')
             self.assertEqual(sender.sends, 2)
             print('TRACE unknown: persisted_before_signal=1; history_failure_preserved=1; '
-                  'bridge_unknown_and_not_hosted_preserved_same_row=1; unsafe_resend_hint=0; '
+                  'bridge_unknown_and_not_hosted_preserved_same_row=1; '
                   'after_successful_history_auto_retry=sent/acceptance_unverified', flush=True)
 
     def test_06_real_wechat_poll_no_connected_before_provider_success(self):

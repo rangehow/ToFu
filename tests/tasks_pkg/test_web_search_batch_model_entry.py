@@ -142,6 +142,15 @@ def test_model_entry_processes_every_declared_occurrence(offline_backend, lane, 
             'source-' + identity, 'body-' + identity))
     assert [text.index('title-' + s['query'] + '-day') for s in specs] == sorted(
         text.index('title-' + s['query'] + '-day') for s in specs)
+    if count == 8:
+        # A compact, reproducible per-item receipt for the offline audit.
+        items = [{'query': result['_q'], 'id': result['id'],
+                  'source': result['source'], 'title': result['title'],
+                  'model_visible': all(part in text for part in (
+                      result['title'], result['url'], result['source'], result['snippet'].strip()))}
+                 for result in rows]
+        assert all(item['model_visible'] for item in items)
+        print('BATCH_EVIDENCE ' + json.dumps({'lane': lane, 'items': items}, sort_keys=True))
     if lane == 'stream':
         assert injected == 1
         assert row['cacheSource'] == 'prefetch'

@@ -12186,6 +12186,51 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "me_route",
     },
     Operation {
+        method: "GET",
+        path: Some("/api/v4/users/me/ui-language"),
+        rule: "/api/v4/users/me/ui-language",
+        operation_id: Some("api_v1_users_v4_read_ui_language_9_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("conversations"),
+        public: Some(false),
+        required_scopes: Some(&["conversations"]),
+        documented: true,
+        owner: "routes/api_v1/users.py",
+        handler: "read_ui_language",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/users/me/ui-language"),
+        rule: "/api/v4/users/me/ui-language",
+        operation_id: Some("api_v1_users_v4_initialize_ui_language_10_post"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("conversations"),
+        public: Some(false),
+        required_scopes: Some(&["conversations"]),
+        documented: true,
+        owner: "routes/api_v1/users.py",
+        handler: "initialize_ui_language",
+    },
+    Operation {
+        method: "PUT",
+        path: Some("/api/v4/users/me/ui-language"),
+        rule: "/api/v4/users/me/ui-language",
+        operation_id: Some("api_v1_users_v4_set_ui_language_11_put"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("conversations"),
+        public: Some(false),
+        required_scopes: Some(&["conversations"]),
+        documented: true,
+        owner: "routes/api_v1/users.py",
+        handler: "set_ui_language",
+    },
+    Operation {
         method: "POST",
         path: Some("/api/v4/users/signup"),
         rule: "/api/v4/users/signup",
@@ -26315,6 +26360,154 @@ pub type ApiV1UsersV4LogoutRoute2PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/users/logout`.
 pub type ApiV1UsersV4LogoutRoute2PostResponseN500 = Problem;
+
+/// `200` JSON response of `GET /api/v4/users/me/ui-language`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4ReadUiLanguage9GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1UsersV4ReadUiLanguage9GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4ReadUiLanguage9GetResponseN200Data {
+    #[serde(rename = "ownerId")]
+    pub owner_id: i64,
+    #[serde(rename = "language")]
+    pub language: Option<String>,
+    #[serde(rename = "revision")]
+    pub revision: i64,
+}
+
+/// `400` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN500 = Problem;
+
+/// `409` JSON response of `GET /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4ReadUiLanguage9GetResponseN409 = Problem;
+
+/// JSON request body of `POST /api/v4/users/me/ui-language`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4InitializeUiLanguage10PostRequest {
+    #[serde(rename = "expectedOwnerId")]
+    pub expected_owner_id: i64,
+    #[serde(rename = "language")]
+    pub language: String,
+}
+
+/// `200` JSON response of `POST /api/v4/users/me/ui-language`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4InitializeUiLanguage10PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1UsersV4InitializeUiLanguage10PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4InitializeUiLanguage10PostResponseN200Data {
+    #[serde(rename = "ownerId")]
+    pub owner_id: i64,
+    #[serde(rename = "language")]
+    pub language: Option<String>,
+    #[serde(rename = "revision")]
+    pub revision: i64,
+}
+
+/// `400` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN500 = Problem;
+
+/// `409` JSON response of `POST /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4InitializeUiLanguage10PostResponseN409 = Problem;
+
+/// JSON request body of `PUT /api/v4/users/me/ui-language`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4SetUiLanguage11PutRequest {
+    #[serde(rename = "expectedOwnerId")]
+    pub expected_owner_id: i64,
+    #[serde(rename = "language")]
+    pub language: String,
+    #[serde(rename = "expectedRevision")]
+    pub expected_revision: i64,
+}
+
+/// `200` JSON response of `PUT /api/v4/users/me/ui-language`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4SetUiLanguage11PutResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1UsersV4SetUiLanguage11PutResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1UsersV4SetUiLanguage11PutResponseN200Data {
+    #[serde(rename = "ownerId")]
+    pub owner_id: i64,
+    #[serde(rename = "language")]
+    pub language: Option<String>,
+    #[serde(rename = "revision")]
+    pub revision: i64,
+}
+
+/// `400` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN400 = Problem;
+
+/// `401` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN401 = Problem;
+
+/// `403` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN403 = Problem;
+
+/// `404` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN404 = Problem;
+
+/// `429` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN429 = Problem;
+
+/// `500` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN500 = Problem;
+
+/// `409` JSON response of `PUT /api/v4/users/me/ui-language`.
+pub type ApiV1UsersV4SetUiLanguage11PutResponseN409 = Problem;
 
 /// `200` JSON response of `GET /api/v4/users/me`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

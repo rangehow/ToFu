@@ -148,7 +148,7 @@ export async function ready(): Promise<void> {
   // landed (the pet's scene button mounts at DOMContentLoaded and wins that
   // race) can only re-render once a language is actually active.
   window.dispatchEvent(new CustomEvent('tofu:language-change', {
-    detail: { language: _i18nLang },
+    detail: { language: _i18nLang, source: 'boot' },
   }));
 }
 
@@ -191,8 +191,14 @@ export const t: Translator = <K extends I18nKey>(
 export async function setLanguage(language: string): Promise<void> {
   if (!isUiLanguage(language)) return;
   const request = ++latestLanguageRequest;
-  await loadLanguage(language);
-  if (request !== latestLanguageRequest) return;
+  const catalog = await loadLanguage(language);
+  if (request !== latestLanguageRequest) {
+    if (language !== _i18nLang && loaded.get(language) === catalog) loaded.delete(language);
+    return;
+  }
+  // A concurrent ready() may have retired this catalog between loading and
+  // committing the choice. Restore the captured catalog before it becomes active.
+  loaded.set(language, catalog);
   _i18nLang = language;
   retainOnlyActiveCatalog();
   try {
@@ -203,7 +209,7 @@ export async function setLanguage(language: string): Promise<void> {
   syncLanguageCookie(language);
   _applyI18n();
   window.dispatchEvent(new CustomEvent('tofu:language-change', {
-    detail: { language },
+    detail: { language, source: 'user' },
   }));
 }
 
@@ -274,5 +280,13 @@ function capitalizeLabel(label: string, tag: string): string {
 
 /** Declarative picker receiver; languages outside languages.json are ignored. */
 export function _onLanguageChange(language: unknown): void {
-  if (isUiLanguage(language)) void setLanguage(language);
+  if (!isUiLanguage(language)) return;
+  const change = setLanguage(language);
+  const request = latestLanguageRequest;
+  void change.catch(() => {
+    if (request !== latestLanguageRequest) return;
+    const select = document.getElementById('settingLanguage') as HTMLSelectElement | null;
+    if (select) select.value = _i18nLang;
+    window.dispatchEvent(new CustomEvent('tofu:language-change-failed', { detail: { language } }));
+  });
 }

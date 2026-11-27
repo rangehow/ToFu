@@ -23,7 +23,7 @@ from datetime import datetime
 from lib.identity import require_user_id
 from lib.log import get_logger
 
-from .digest_messages import error_titles, messages, resolve_ui_language
+from .digest_messages import error_titles, messages, normalize_language, resolve_ui_language
 
 logger = get_logger(__name__)
 
@@ -118,7 +118,7 @@ def assemble_digest(owner, *, client=None, now=None, task=None, language=None):
 
     now = now or datetime.now()
     now_ms = int(now.timestamp() * 1000)
-    language = language or resolve_ui_language(owner, client=client)
+    language = normalize_language(language or resolve_ui_language(owner, client=client))
     copy = messages(language)
     sections = []
     projects = {'projects': []}
@@ -232,7 +232,8 @@ def assemble_digest(owner, *, client=None, now=None, task=None, language=None):
     try:
         from lib.router.portfolio.view import portfolio_digest
         previous_run = (task or {}).get('last_run')
-        section, portfolio_counts = portfolio_digest(owner, client=client, since=previous_run)
+        section, portfolio_counts = portfolio_digest(
+            owner, client=client, since=previous_run, language=language)
         if section:
             sections.append(section)
     except Exception:

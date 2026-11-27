@@ -2035,9 +2035,9 @@ unknown-result resends, scheduler success accounting, or a delivery-confirmed
 watermark; `last_run` is not such a watermark.
 
 **Digest message.** `assemble_digest` writes its own copy in the owner's UI
-language: the `uiLang` recorded on the owner's most recently updated
-conversation — the same value every UI turn carries — defaulting to the UI
-manifest's default. Fault-kind titles come from the shipped UI catalogs
+language: the owner's last confirmed language mirror, defaulting to the UI
+manifest's default only when that mirror is absent. Fault-kind titles come
+from the shipped UI catalogs
 (`err.k.<kind>.title`), so the producer key and the kind enum never reach the
 owner. Each section names concrete subjects: counts, projects, conversation
 ids, and first-seen or due times. Embedded owner- and agent-authored text
@@ -2048,7 +2048,7 @@ not sent; there is no filler for a quiet day.
 printed the producer key (`turn`), the kind enum (`worker_lost`), one raw
 English detail cut at 120 characters, and only a conversation count, so the
 owner could not tell which work stalled. **Decision:** the seven-language
-catalog above plus the durable `uiLang` record, and fault lines grouped by
+catalog above plus the confirmed owner language mirror, and fault lines grouped by
 the interface's own kind title with every affected role and conversation id.
 **Alternatives rejected:** translating the assembled text through a model
 request (the digest must stay zero-model, and translation can mangle ids and
@@ -2427,6 +2427,37 @@ and appended human Turns), and `tests/router/test_proactive.py`: answer
 recording per lane, ordinal and actor, the ask-time decision and its race,
 permanence, failed writes, and the memo cases (a randomized full-walk parity
 check, read-once and resume-below-floor).
+
+**Digest language mirror.** The browser i18n owner remains the only UI language
+picker. Background digests cannot read a browser's `localStorage`, and a
+conversation's composer-derived `uiLang` is not the owner's current choice.
+The authenticated owner therefore has a durable, manifest-validated mirror
+(`lib/ui_language_settings.py`; `GET`/`POST`/`PUT` on
+`/api/v4/users/me/ui-language`). A page initializes it with the current UI value
+only when the mirror is absent. Subsequent explicit selections use a revision
+CAS; an equal-value selection advances the revision too, fencing an earlier
+request whose acknowledgement was lost. A page serializes and coalesces its
+choices, and across devices the order of successful server commits wins. The
+expected owner is a session-change fence, not an authority: the request
+principal and existing `conversations` scope authorize every operation.
+
+A newly assembled digest reads that owner's confirmed mirror exactly once;
+its existing in-flight assembly keeps its language snapshot. With no mirror it
+uses the UI manifest default. A storage read failure propagates as a typed
+failure rather than being mistaken for absence. If a mirror write fails, the
+browser keeps its local selection and visibly marks language synchronization
+as failed; background work continues using the last confirmed mirror. If startup
+finds a different existing mirror, it leaves both values untouched; a user
+retry explicitly commits the browser's current choice using the same CAS.
+Seven manifest languages cover the digest's own static portfolio labels and
+known structured deferral templates. Unknown or inconsistent detail and all
+user-authored titles, reasons, values and exception text remain unchanged; the
+promised amount is not a probability-weighted expectation. This mirror changes
+neither ownership, authorization, recipients, scheduling nor replay policy, and
+never rewrites an already assembled or historical digest. Alternatives rejected:
+using the newest active conversation (its setting can be stale), a request
+cookie (not available to a background task), and overwriting a confirmed mirror
+on every page load (an older device could silently win).
 
 ### R11. Owner-action inventory and `owner_settings` (owner decision 2026-11-09)
 

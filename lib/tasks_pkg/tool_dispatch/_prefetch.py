@@ -22,7 +22,7 @@ _CONTENT_DIGEST_MEMO = ('prefetch-identity', 'content-sha256')
 
 
 def speculative_admission_safe(task, name):
-    """Only proven read-only calls can run before their common effect fence.
+    """Only proven read-only/idempotent calls can run before their effect fence.
 
     Finite task/tree authorizations remain with the ordinary executor; a
     speculative call must not spend or bypass them before its occurrence is
@@ -31,11 +31,9 @@ def speculative_admission_safe(task, name):
     """
     from lib.tools.effect_recovery import effect_recovery_policy
     documents = task.get('_toolContractDocumentsByName')
-    if documents is None:
-        # Legacy standalone callers predate the request-owned contract map;
-        # the streaming set itself is the fixed read-only allow-list.
-        pass
-    else:
+    # Legacy standalone callers predate the request-owned contract map; the
+    # streaming set itself is the fixed read-only allow-list.
+    if documents is not None:
         policy = effect_recovery_policy(documents, name)
         document = documents.get(name) if isinstance(documents, dict) else None
         # The streaming set is a fixed read-only capability list. Its live

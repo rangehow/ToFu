@@ -456,3 +456,14 @@ def test_completed_prefetch_rewrite_never_delivers_original_query(harness, monke
     assert row['status'] == 'done' and 'RECOVERED rewritten' in content
     assert 'RECOVERED alpha' not in content
     assert settled.execution_status == 'ok'
+
+
+@pytest.mark.parametrize('outcome', ['empty', 'error', 'exception'])
+def test_a_second_stream_observes_recovery_after_first_failure(harness, outcome):
+    task, backend = harness({'alpha': [outcome, 'success']})
+    first, first_text, _ = occurrence(task, search_arguments(False), 0, stream=True)
+    assert Counter(q for q, _ in backend.calls) == Counter(['alpha'])
+    assert 'RECOVERED' not in first_text
+    second, second_text, _ = occurrence(task, search_arguments(False), 1, stream=True)
+    assert Counter(q for q, _ in backend.calls) == Counter({'alpha': 2})
+    assert second['results'] and 'RECOVERED alpha' in second_text

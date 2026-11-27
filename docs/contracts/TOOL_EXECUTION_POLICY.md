@@ -612,9 +612,9 @@ or a copied row never authorize consumption by another call.
 The ordinary parser, decision gates, hooks, budgets and executor still run. A
 reusable result hit is evaluated on the call's own worker only after approval,
 the post-approval Stop check and pre-hooks, and after live dispatch authority is
-re-proved; a matching occurrence then takes priority over reusable observations
-The admitted domain handler consumes its source result once and uses its existing formatting
-and effect-recovery owner. Search is stricter: a streamed search result (success,
+re-proved; a matching occurrence then takes priority over reusable observations.
+The admitted domain handler consumes its source result once and uses its existing
+formatting and effect-recovery owner. Search is stricter: a streamed search result (success,
 empty or partial) is published as a one-use occurrence, consumed by the formal
 occurrence and never retained under its argument key, so a later independent
 search can observe service recovery. A speculative call whose contract is
@@ -632,10 +632,10 @@ collection even when the receipt was already withdrawn; settlement never grants
 permission for another source request. Capacity eviction or invalid identity falls through to
 normal dispatch. These transient receipts never survive restore or become retry
 authority; later calls can observe service recovery. A Stop before adoption
-withdraws the speculative result and never refetches it; a worker failure is
-carried to the formal occurrence as that occurrence's failure instead of being
-replayed as another request. These rules add no TTL, retry count, threshold or
-parameter-addressed sharing of error results.
+withdraws the speculative result and never refetches it; a streamed-search
+worker failure is carried to the formal occurrence as that occurrence's failure
+instead of being replayed as another request. These rules add no TTL, retry
+count, threshold or parameter-addressed sharing of error results.
 
 Alternatives rejected: admitting failures to argument-addressed cache masks
 later recovery and conflates distinct calls; formatting a final failure before

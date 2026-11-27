@@ -1331,6 +1331,12 @@ def _file_changes_block(
     return file_changes
 
 
+def _is_batch_item_progress(event):
+    """A per-item receipt is structural, not a discardable progress tick."""
+    return (event.get('type') == 'tool_progress'
+            and any(key in event for key in ('batchItem', 'batchDone', 'batchTotal', 'batchOk')))
+
+
 def task_event_projection_is_progress(event):
     """The projection owner alone classifies shareable progress snapshots.
 
@@ -1338,7 +1344,8 @@ def task_event_projection_is_progress(event):
     transition (queued -> running), not output progress: it re-folds
     ``toolRounds`` and is never coalesced away.
     """
-    if event.get('type') == 'tool_progress' and event.get('status'):
+    if event.get('type') == 'tool_progress' and (
+            event.get('status') or _is_batch_item_progress(event)):
         return False
     return event.get('type') in _COALESCIBLE_EVENT_KINDS
 
@@ -1443,14 +1450,15 @@ def _derive_history_rows(task, values):
 def _capture_task_projection_snapshot(
         task, event, *, previous_source, previous_bytes, measure):
     from lib.utils import fast_deepcopy as deepcopy
-    progress = task_event_projection_is_progress(event)
+    batch_receipt = _is_batch_item_progress(event) and not event.get('status')
+    progress = task_event_projection_is_progress(event) or batch_receipt
     if progress and previous_source is not None:
         source = dict(previous_source)
         structure_bytes = previous_bytes
     else:
         keys = {
             'id', 'taskId', '_attemptId', 'attemptId', '_turnActor', '_turnStatus',
-            'status', '_turnVisibleRunTurnIds', '_checkpointToolRounds', '_mcpImages',
+            'status', 'aborted', '_turnVisibleRunTurnIds', '_checkpointToolRounds', '_mcpImages',
             'toolRounds', 'apiRounds', 'error', '_activeModelRequestSpan',
             '_timingStatusHistory', '_timingStatusDroppedCount', INJECTED_NOTES_FIELD,
         }
@@ -1477,7 +1485,129 @@ def _capture_task_projection_snapshot(
     from lib.tasks_pkg.manager._events import snapshot_task_text
     source['content'], source['thinking'], _ = snapshot_task_text(task)
     source['phase'] = deepcopy(task.get('phase'))
+    if batch_receipt:
+        # The shared round graph is immutable, but Stop may have arrived
+        # since its prior capture. Freeze the current cancellation evidence.
+        source['aborted'] = bool(task.get('aborted'))
     return source, structure_bytes
+
+
+_BATCH_PROGRESS_FIELDS = ('_batchTotal', '_batchDone', '_batchFailed', '_batchFailedOrdinals')
+_BATCH_TERMINAL_ROUND_STATUSES = frozenset({
+    'done', 'completed', 'error', 'failed', 'rejected', 'cancelled',
+    'canceled', 'aborted', 'interrupted', 'unanswerable',
+})
+
+
+def _batch_round_key(row):
+    """A round is never identified by a label or a recycled ordinal alone."""
+    if not isinstance(row, Mapping):
+        return None
+    attempt = row.get('attemptId') or row.get('_attemptId') or ''
+    task_id = row.get('taskId') or row.get('_taskId') or ''
+    call = row.get('toolCallId') or ''
+    number = row.get('roundNum')
+    if not isinstance(attempt, str) or not isinstance(task_id, str) or not isinstance(call, str):
+        return None
+    if not call and type(number) is not int:
+        return None
+    return attempt, task_id, call, number if type(number) is int else None
+
+
+def _batch_progress_target(rows, task, event):
+    """Select a unique occurrence owned by this executor, or refuse to guess."""
+    attempt = task.get('_attemptId') or task.get('attemptId') or ''
+    task_id = task.get('id') or task.get('taskId') or ''
+    if event.get('attemptId') and event['attemptId'] != attempt:
+        return None
+    if event.get('taskId') and event['taskId'] != task_id:
+        return None
+    call = event.get('toolCallId') or ''
+    number = event.get('roundNum')
+    if not isinstance(call, str) or (not call and type(number) is not int):
+        return None
+    matches = [index for index, row in enumerate(rows)
+               if isinstance(row, Mapping)
+               and (row.get('attemptId') or row.get('_attemptId') or '') == attempt
+               and (row.get('taskId') or row.get('_taskId') or '') == task_id
+               and (not call or row.get('toolCallId') == call)
+               and (type(number) is not int or row.get('roundNum') == number)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _merge_batch_progress(rows, previous_rows, task, event):
+    """Carry committed receipts into fresh task snapshots and fold one item.
+
+    ``batchDone`` is the producer's unique completion ordinal, not the item
+    label. Retain only failed ordinals while the occurrence can receive more
+    frames; their distinct count is exact across reordering and replay.
+    """
+    old = {}
+    for row in previous_rows if isinstance(previous_rows, list) else ():
+        key = _batch_round_key(row)
+        if key is not None:
+            old.setdefault(key, []).append(row)
+    current_keys = {}
+    for index, row in enumerate(rows):
+        key = _batch_round_key(row)
+        if key is not None:
+            current_keys.setdefault(key, []).append(index)
+    result = list(rows)
+    terminal = bool(event and event.get('type') in _TERMINAL_EVENTS)
+    for key, positions in current_keys.items():
+        if len(positions) != 1 or len(old.get(key, ())) != 1:
+            continue
+        index = positions[0]
+        previous = old[key][0]
+        if not any(field in previous for field in _BATCH_PROGRESS_FIELDS):
+            continue
+        row = dict(result[index])
+        # Preserve the actual tool result if a late frame carries an older
+        # source snapshot after this occurrence was already settled.
+        if (previous.get('status') in _BATCH_TERMINAL_ROUND_STATUSES
+                and row.get('status') not in _BATCH_TERMINAL_ROUND_STATUSES):
+            row = dict(previous)
+        for field in _BATCH_PROGRESS_FIELDS:
+            if field in previous:
+                row[field] = previous[field]
+        if terminal or row.get('status') in _BATCH_TERMINAL_ROUND_STATUSES:
+            row.pop('_batchFailedOrdinals', None)
+        result[index] = row
+    if not event or not _is_batch_item_progress(event) or task.get('aborted'):
+        return result
+    total, ordinal = event.get('batchTotal'), event.get('batchDone')
+    if (type(total) is not int or type(ordinal) is not int
+            or total < 1 or ordinal < 1 or ordinal > total):
+        return result
+    index = _batch_progress_target(result, task, event)
+    if index is None:
+        return result
+    row = dict(result[index])
+    if row.get('status') in _BATCH_TERMINAL_ROUND_STATUSES:
+        return result
+    if '_batchTotal' in row and row['_batchTotal'] != total:
+        return result
+    row['_batchTotal'] = total
+    done = row.get('_batchDone')
+    row['_batchDone'] = max(done if type(done) is int else 0, ordinal)
+    if event.get('batchOk') is False:
+        failed = row.get('_batchFailedOrdinals')
+        if isinstance(failed, str):
+            try:
+                failed = orjson.loads(failed)
+            except orjson.JSONDecodeError:
+                failed = None
+        ordinals = {value for value in failed if type(value) is int and 1 <= value <= total} \
+            if isinstance(failed, list) else set()
+        ordinals.add(ordinal)
+        # One JSON string charges the existing tool-round byte proxy and gets
+        # one patch set even when an out-of-order ordinal inserts at the head;
+        # an integer array generated an unbounded operation per shifted item.
+        row['_batchFailedOrdinals'] = orjson.dumps(sorted(ordinals)).decode('ascii')
+        prior_failed = row.get('_batchFailed')
+        row['_batchFailed'] = max(prior_failed if type(prior_failed) is int else 0, len(ordinals))
+    result[index] = row
+    return result
 
 
 def _task_projection(
@@ -1521,6 +1651,8 @@ def _task_projection(
     if owns_visible_run_turns:
         merged_rounds = previous.get('toolRounds') or []
     projected_rounds = [trim_tool_round_copy(item) for item in merged_rounds]
+    projected_rounds = _merge_batch_progress(
+        projected_rounds, previous.get('toolRounds'), task, raw_event)
     # Keep the durable document below one storage frame: without this cap a
     # long tool-heavy turn grows past the wire limit and every authoritative
     # write starts failing closed (task mtdx825fjmhmx5: 379 rejected frames).
@@ -1634,8 +1766,14 @@ def _task_projection(
         # exactly when a tool was isolated, a model switched, or an error
         # occurred without putting any of those diagnostics into LLM context.
         from lib.turn_activity_timeline import fold_activity_timeline
+        # Per-item labels/detail can contain a raw query or URL (including
+        # credentials). The existing task event owns that payload; newly
+        # structural item frames must not copy it into the Turn timeline.
+        timeline_event = ({key: value for key, value in raw_event.items()
+                           if key not in ('batchItem', 'detail')}
+                          if _is_batch_item_progress(raw_event) else raw_event)
         activity_timeline = fold_activity_timeline(
-            projection.get('activityTimeline'), raw_event, task,
+            projection.get('activityTimeline'), timeline_event, task,
         )
         if activity_timeline is not None:
             # Later folds replace rows instead of editing them: share them.
@@ -2047,6 +2185,26 @@ def _frame_projection(
     actor: str,
 ) -> tuple[bool, dict[str, Any], dict[str, Any]]:
     """Return ``(slim, patch baseline, projection)`` for one Turn event frame."""
+    if _is_batch_item_progress(raw_event):
+        # Item receipts must not be coalesced or made text-only, even while
+        # the existing oversized-full-projection circuit is open. Patch the
+        # already committed occurrence rather than re-sending a large history.
+        rows = previous.get('toolRounds') or []
+        if (not raw_event.get('status')
+                and _batch_progress_target(rows, source, raw_event) is not None):
+            if not segments_stable:
+                previous = projection_with_stable_segments(
+                    previous, actor=actor, status='running')
+                rows = previous.get('toolRounds') or []
+            projection = dict(previous)
+            projection['toolRounds'] = _merge_batch_progress(rows, rows, source, raw_event)
+            projection['content'], projection['thinking'] = _delta_text_fields(source, previous)
+            projection = projection_with_stable_segments(
+                projection, actor=actor, status='running')
+            return False, previous, projection
+        # If a prior oversized tool-start never projected the row, try the
+        # ordinary structural fold rather than silently losing the item.
+        slim = False
     if slim and not oversize_circuit_open:
         content, thinking = _delta_text_fields(source, previous)
         if ((content and not previous.get('content'))
@@ -2968,7 +3126,11 @@ def _record_task_event_locked(
         # maintenance must not resend a full terminal that cannot fit.
         if (not (_is_frame_overflow_error(exc)
                  or (terminal and _is_settleable_budget_refusal(exc)))
-                or task_event is None or slim or background_receipt or effect_intent):
+                or task_event is None or slim or background_receipt or effect_intent
+                or _is_batch_item_progress(raw_event)):
+            # A text-only retry cannot reproduce an item receipt: if even
+            # its compact structural patch is refused, preserve the existing
+            # delivery error instead of acknowledging a false projection.
             raise
         retry_count = int(task.get('_turnProjectionOversizeCount') or 0) + 1
         task['_turnProjectionOversizeCount'] = retry_count

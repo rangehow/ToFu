@@ -39,15 +39,18 @@ ALL_SECRETS = (SECRET_CODE, SECRET_STATE, SECRET_FRAGMENT,
 
 
 class SecretSearch:
-    def __init__(self, *, fail=(), outcomes=None):
+    def __init__(self, *, fail=(), outcomes=None, errors=None):
         self.calls = []
         self.fail = set(fail)
         self.outcomes = dict(outcomes or {})
+        self.errors = dict(errors or {})
         self.lock = threading.Lock()
 
     def search(self, query, user_question, freshness, vertical='auto'):
         with self.lock:
             self.calls.append(query)
+        if query in self.errors:
+            raise RuntimeError(self.errors[query])
         if query in self.fail:
             raise RuntimeError('synthetic provider failure')
         if query in self.outcomes:
@@ -425,3 +428,137 @@ def test_stale_producer_cannot_append_to_replaced_owner(monkeypatch, lane):
     assert runtime.get_owned(task_id, user_id=772) is replacement
     assert [event for event in runtime.poll(task_id, 0)['events']
             if event.get('type') == 'tool_progress'] == []
+
+
+def _quiet_logs():
+    import logging
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _scope():
+        previous = logging.root.manager.disable
+        logging.disable(logging.CRITICAL)
+        try:
+            yield
+        finally:
+            logging.disable(previous)
+
+    return _scope()
+
+
+def _real_lane_progress(monkeypatch, lane, call_id):
+    """Drive a real report/recommend runtime and return its progress events."""
+    import uuid
+
+    from lib.paper import recommend_runtime, report_runtime
+
+    runtime = (report_runtime._report_runtime if lane == 'paper'
+               else recommend_runtime._recommend_runtime)
+    append = (report_runtime._append_report_event if lane == 'paper'
+              else recommend_runtime._append_recommend_event)
+    task_id = f'privacy-lane-{lane}-{uuid.uuid4().hex}'
+    task = runtime.create(user_id=771, task_id=task_id)
+    runtime.update_fields(task_id, fields={
+        'task_id': task_id, 'round_counter': 0, 'tool_rounds': []})
+    fake = SecretSearch(
+        outcomes={
+            'diag': ([], {
+                'reason': 'network_error',
+                'reason_detail': (f'upstream {SECRET_CODE} state={SECRET_STATE} '
+                                  f'fragment={SECRET_FRAGMENT}'),
+                'engine_errors': {'synthetic-engine': (
+                    f'{SECRET_USERINFO} q={SECRET_Q}')},
+                'unverified_candidates': [{
+                    'url': f'https://example.invalid/?code={SECRET_CODE}'}],
+            }, None, None),
+        },
+        errors={
+            'boom': (f'synthetic provider error {SECRET_CODE} {SECRET_STATE} '
+                     f'{SECRET_USERINFO}'),
+        },
+    )
+    monkeypatch.setattr(tools, 'load_paper_search_backend', fake.backend)
+    _, documents = tools.freeze_paper_tool_epoch(
+        tools.build_research_tool_schemas())
+    messages = []
+    if lane == 'paper':
+        execute = tools.make_paper_task_tool_executor(
+            task, messages, user_question='synthetic',
+            abort_signal=task['abort_event'],
+            exec_shim={'_toolContractDocumentsByName': documents},
+            result_budget=tools.PaperToolResultBudgetV2(),
+            paper_tool_executor=tools.execute_paper_tool,
+            on_tool_event=lambda event: append(task, event),
+            log_prefix='[Paper:Privacy]')
+    else:
+        execute = tools.make_research_tool_executor(
+            messages, user_question='synthetic',
+            abort_signal=task['abort_event'],
+            result_budget=tools.PaperToolResultBudgetV2(),
+            paper_tool_executor=tools.execute_paper_tool,
+            on_tool_event=lambda event: append(task, event),
+            contract_documents_for_round=lambda _round: documents)
+    execute(0, {'id': call_id, 'function': {
+        'name': 'web_search',
+        'arguments': json.dumps({'queries': [
+            {'query': SECRET_QUERY}, {'query': 'diag'}, {'query': 'boom'}]})}})
+    events = runtime.poll(task_id, 0)['events']
+    return task, fake, events
+
+
+@pytest.mark.parametrize('lane', ['paper', 'research'])
+def test_non_secret_call_id_keeps_entire_progress_event_clean(monkeypatch, lane):
+    """Positive control: secrets in args/diagnostic/provider error stay out."""
+    with _quiet_logs():
+        task, fake, events = _real_lane_progress(
+            monkeypatch, lane, 'call-synthetic-id')
+    frames = [event for event in events if event.get('type') == 'tool_progress']
+    assert len(frames) == 3
+    assert {event['batchItem'] for event in frames} == {
+        'item 1', 'item 2', 'item 3'}
+    for event in frames:
+        assert event['toolCallId'] == 'call-synthetic-id'
+        encoded = json.dumps(event, ensure_ascii=False)
+        for secret in ALL_SECRETS:
+            assert secret not in encoded, encoded
+        assert 'reason_detail' not in event
+        assert 'engine_errors' not in event
+    assert sorted(fake.calls) == sorted([SECRET_QUERY, 'diag', 'boom'])
+    start = next(event for event in events if event.get('type') == 'tool_start')
+    done = next(event for event in events if event.get('type') == 'tool_done')
+    assert start['toolCallId'] == done['toolCallId'] == 'call-synthetic-id'
+
+
+@pytest.mark.parametrize('lane', ['paper', 'research'])
+def test_secret_bearing_call_id_is_paired_and_residual_is_explicit(monkeypatch, lane):
+    """Negative control: a malicious ID is the one residual copy, not the label.
+
+    The ID comes from the model/provider tool-call declaration, not from the
+    query, URL, diagnostic or provider error. Paper preserves it verbatim so
+    progress pairs with tool_start/tool_done; excluding it from progress alone
+    would break that pair without removing the same identity from the existing
+    surfaces. The correct remedy is upstream ID admission/sanitization with a
+    stable alias applied to every event surface (and the model tool message),
+    or accepting the opaque ID as trusted identity. This test deliberately does
+    NOT claim the whole progress event is secret-free when the ID itself is
+    malicious.
+    """
+    malicious_id = 'call-SYNTH_CODE'
+    with _quiet_logs():
+        task, fake, events = _real_lane_progress(
+            monkeypatch, lane, malicious_id)
+    frames = [event for event in events if event.get('type') == 'tool_progress']
+    assert len(frames) == 3
+    assert all(event['toolCallId'] == malicious_id for event in frames)
+    for event in frames:
+        without_identity = {
+            key: value for key, value in event.items() if key != 'toolCallId'}
+        encoded = json.dumps(without_identity, ensure_ascii=False)
+        for secret in ALL_SECRETS:
+            assert secret not in encoded, encoded
+        assert event['batchItem'].startswith('item ')
+    assert any('SYNTH_CODE' in event['toolCallId'] for event in frames)
+    start = next(event for event in events if event.get('type') == 'tool_start')
+    done = next(event for event in events if event.get('type') == 'tool_done')
+    assert start['toolCallId'] == done['toolCallId'] == malicious_id
+    assert sorted(fake.calls) == sorted([SECRET_QUERY, 'diag', 'boom'])

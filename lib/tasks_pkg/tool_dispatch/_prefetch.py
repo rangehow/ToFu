@@ -54,12 +54,24 @@ def _identity(task, name, call_id, args, row, project_path):
         'worldVersion': task.get('_worldVersion') or task.get('worldVersion'),
         'callId': call_id, 'arguments': args, 'caller': row.get('caller'),
         'roundNum': row.get('roundNum'), 'llmRound': row.get('llmRound'),
-        'projectPath': project_path, 'config': _config_content(task.get('config')),
+        'projectPath': project_path or None, 'config': _config_content(task.get('config')),
         'userQuestion': task.get('lastUserQuery'),
         'toolEnvironment': id(task.get('_tool_env')),
         'contract': _content(
             documents.get(name) if isinstance(documents, dict) else documents),
     })
+
+
+@dataclass(frozen=True)
+class PrefetchedCacheEntry:
+    """Already formatted read evidence, usable only by its announced call."""
+    entry: tuple
+
+
+@dataclass(frozen=True)
+class PrefetchedExecutionError:
+    """An entered speculative call failed; adoption must not repeat its IO."""
+    error: Exception
 
 
 @dataclass(frozen=True)
@@ -155,6 +167,19 @@ def remap_prefetch(task, name, old_call_id, call_id, args, row, project_path):
                 task, name, old_call_id, args, row, project_path):
             cache[key] = replace(receipt, call_id=call_id,
                 identity=_identity(task, name, call_id, args, row, project_path))
+
+
+def consume_prefetched_cache_entry(task, name, call_id, args, row, project_path):
+    """Consume a formatted handoff, leaving domain-source handoffs untouched."""
+    if not isinstance(row, dict):
+        return None
+    with _tool_receipt_lock(task):
+        cache = task.get('_tool_result_cache')
+        receipt = cache.get(_cache_key(name, id(row))) if isinstance(cache, dict) else None
+        if not isinstance(receipt, PrefetchedToolResult) or not isinstance(
+                receipt.payload, (PrefetchedCacheEntry, PrefetchedExecutionError)):
+            return None
+        return consume_prefetch(task, name, call_id, args, row, project_path)
 
 
 def consume_prefetch(task, name, call_id, args, row, project_path):

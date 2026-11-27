@@ -746,8 +746,10 @@ class StreamingToolAccumulator:
         # The speculative filesystem helper reads this server's filesystem.
         # Remote roots must execute through the addressed project handler so
         # device containment and read-before-write tokens remain authoritative.
+        from lib.tasks_pkg.tool_hooks import speculative_pre_hooks_safe
         prefetch = (
             contract_allows_prefetch and fn_name in _STREAMABLE_TOOLS and fn_args
+            and speculative_pre_hooks_safe(fn_name, fn_args, self._task)
             and not (fn_name == 'read_files'
                      and fn_args.get('bind_sources') is True)
             and not (fn_name in ('read_files', 'search_files', 'grep_search',
@@ -984,13 +986,20 @@ class StreamingToolAccumulator:
             )
             from lib.write_freshness import project_read_cache_generation
             generation = project_read_cache_generation()
-            from lib.tasks_pkg.tool_dispatch._prefetch import capture_prefetch
+            from lib.tasks_pkg.tool_dispatch._prefetch import (
+                PrefetchedCacheEntry, PrefetchedExecutionError, capture_prefetch,
+            )
             announced = self._announced.get(tc_id)
             receipt = (capture_prefetch(self._task, fn_name, tc_id, fn_args,
                        announced[1], self._project_path) if announced else None)
             from lib import write_freshness
-            with write_freshness.collect_call_observations() as observed:
-                content = self._execute_one(fn_name, fn_args)
+            try:
+                with write_freshness.collect_call_observations() as observed:
+                    content = self._execute_one(fn_name, fn_args)
+            except Exception as error:
+                if fn_name == 'web_search' and receipt is not None:
+                    return receipt.bind(PrefetchedExecutionError(error.with_traceback(None)))
+                raise
             if announced is not None and observed:
                 # A served prefetch never reaches the handler that stamps reads.
                 with self._presentation_lock:
@@ -1000,6 +1009,23 @@ class StreamingToolAccumulator:
             payload = getattr(content, 'prefetched_source_result', None)
             if receipt is not None and not getattr(content, 'cacheable', True) and payload is not None:
                 return receipt.bind(payload)
+            if (fn_name == 'web_search' and receipt is not None
+                    and getattr(content, 'cacheable', True)):
+                # Search outcomes (including empty/partial observations) belong
+                # to this announced occurrence, never an argument-only cache.
+                cached_content, _ = self._prepare_cache_value(content, fn_name)
+                entry = (cached_content, True, 'prefetch',
+                         getattr(content, 'display_results', None),
+                         getattr(content, 'engine_breakdown', None),
+                         getattr(content, 'vertical', None),
+                         getattr(content, 'search_diag', None))
+                projection = getattr(content, 'result_projection_items', None)
+                metadata = getattr(content, 'result_producer_metadata', None)
+                if projection is not None or metadata is not None:
+                    entry += (projection,)
+                if metadata is not None:
+                    entry += (metadata,)
+                return receipt.bind(PrefetchedCacheEntry(entry))
             if fn_name in _PROJECT_CACHEABLE_TOOLS:
                 return _ToolResultCacheReceipt((content,), generation)
             return content

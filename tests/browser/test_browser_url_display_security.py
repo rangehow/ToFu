@@ -34,10 +34,12 @@ def browser_world(tmp_path, monkeypatch):
     import lib.browser.tab_titles as titles
     import lib.browser.tool_runtime as runtime_module
     import lib.tasks_pkg.executor._finalize as finalize
-    import lib.tasks_pkg.compaction._budget as budget
+    import lib.tools.result_value as result_value
     import lib.tasks_pkg.tool_dispatch._heartbeat as heartbeat
     import lib.tasks_pkg.tool_dispatch._pipeline as pipeline
+    from lib.tool_results import credential_redaction
     from lib.tool_results.credential_redaction import KnownCredentialRedactor
+    original_redactor_factory = credential_redaction.known_credential_redactor
 
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setenv('TOFU_DATA_DIR', str(tmp_path))
@@ -47,7 +49,7 @@ def browser_world(tmp_path, monkeypatch):
     monkeypatch.setattr(socket, 'create_connection', no_network)
     def no_storage(*args, **kwargs):
         raise RuntimeError('synthetic canonical retention unavailable')
-    monkeypatch.setattr(budget, 'persist_result', no_storage)
+    monkeypatch.setattr(result_value, 'persist_result', no_storage)
     monkeypatch.setattr(resolve, '_work_tabs', OrderedDict())
     monkeypatch.setattr(titles, 'ingest_tab_list', lambda *args: None)
 
@@ -66,7 +68,9 @@ def browser_world(tmp_path, monkeypatch):
     monkeypatch.setattr(queue, 'wait_for_connected_clients', lambda **kwargs: [])
     monkeypatch.setattr(protocol, 'client_protocol', lambda client_id: {
         'client_id': client_id, 'profile': 'synthetic'})
-    monkeypatch.setattr('lib.search.url_access.blocked_url_message', lambda url: None)
+    from lib.search import url_access
+    blocked_url_message = url_access.blocked_url_message
+    monkeypatch.setattr(url_access, 'blocked_url_message', lambda url, **kwargs: None)
 
     events = []
     def record(_task, event):
@@ -76,7 +80,8 @@ def browser_world(tmp_path, monkeypatch):
 
     world = {'tabs': [{'id': 7, 'title': 'T 示例', 'url': URL}],
              'calls': [], 'events': events, 'owner': OWNER, 'device': DEVICE,
-             'script': {}}
+             'script': {}, 'blocked_url_message': blocked_url_message,
+             'original_redactor_factory': original_redactor_factory}
 
     def send(command, params=None, timeout=None, **route):
         world['calls'].append((command, params, route))
@@ -115,7 +120,8 @@ class _Sink:
         self.results[call_id] = value
 
 
-def _run(world, name='browser_list_tabs', args=None, envelope='legacy', owner=OWNER, device=DEVICE):
+def _run(world, name='browser_list_tabs', args=None, envelope='legacy', owner=OWNER, device=DEVICE,
+         task_extra=None):
     from lib.tasks_pkg.executor import tool_registry
     from lib.tasks_pkg.tool_dispatch.api import execute_tool_pipeline
     from lib.tasks_pkg.tool_display import _build_tool_round_entry
@@ -127,6 +133,7 @@ def _run(world, name='browser_list_tabs', args=None, envelope='legacy', owner=OW
             'model': 'test-model', 'events': [], 'events_lock': threading.Lock(),
             '_dispatch_heartbeat': 0.0, '_t_last_event': 0.0, '_attended': False,
             'config': {'tools': {'resultEnvelope': envelope}}}
+    task.update(task_extra or {})
     _, row, world['start_event'] = _build_tool_round_entry(
         name, args, call_id, '{}', 1, False, task=task)
     assert tool_registry.lookup(name, row) is not None, 'real browser handler must be registered'

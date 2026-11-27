@@ -20,9 +20,11 @@ def _summarize_page(fn_args, runtime):
     if error:
         return f'Error summarizing page: {error}'
     if isinstance(result, dict):
-        sum_title = result.get('title', 'Untitled')
+        from lib.browser.presentation import BrowserPresentation
+        presentation = BrowserPresentation(runtime.owner_user_id)
+        sum_title = presentation.text(result.get('title', 'Untitled'))
         lines = [f"Page Summary: {sum_title}"]
-        lines.append(f"   URL: {result.get('url', '')}")
+        lines.append(f"   URL: {presentation.url(result.get('url', ''))}")
         lines.append(f"   Framework: {result.get('framework', 'Unknown')}")
         lines.append(f"   Canvas: {result.get('canvasCount', 0)}, SVG: {result.get('svgCount', 0)}, DOM elements: {result.get('domElementCount', 0):,}")
 
@@ -36,13 +38,15 @@ def _summarize_page(fn_args, runtime):
         if links:
             lines.append(f"\n   Links ({len(links)}):")
             for lnk in links[:10]:
-                lines.append(f"      - {lnk.get('text', '(no text)')} -> {lnk.get('href', '')[:80]}")
+                href = presentation.url(lnk.get('href', ''))
+                lines.append(f"      - {lnk.get('text', '(no text)')} -> {href[:80]}")
 
         forms = result.get('forms', [])
         if forms:
             lines.append(f"\n   Forms ({len(forms)}):")
             for frm in forms:
-                lines.append(f"      - {frm.get('method', 'GET').upper()} {frm.get('action', '')} ({frm.get('inputCount', 0)} inputs)")
+                action = presentation.url(frm.get('action', ''))
+                lines.append(f"      - {frm.get('method', 'GET').upper()} {action} ({frm.get('inputCount', 0)} inputs)")
 
         tables = result.get('tables', [])
         if tables:
@@ -183,6 +187,10 @@ def _handle_read_page(fn_args, runtime):
                     owner_user_id=runtime.owner_user_id, target=target)
                 if enriched['status'] != 'unavailable':
                     content = enriched
+        # Acceptance, HTTP classification and policy used the original page.
+        # Only now protect the complete page title before reproducing the
+        # receipt's 512-character display bound.
+        _project_accepted_page_title(content, result.get('title'), runtime)
         if (content['status'] in ('ok', 'partial', 'empty', 'blocked')
                 or content['coverage']['stop_reason'].startswith('http_error_')):
             # The accepted page URL names this read on its timeline row,
@@ -225,17 +233,23 @@ def _handle_read_page(fn_args, runtime):
         # summary (framework, forms, canvas count) so the model gets the
         # diagnosis instead of having to make it.
         summary = _summarize_page({'tabId': tab_id}, runtime)
+        from lib.browser.presentation import BrowserPresentation
+        original_url = result.get('url', '')
+        shown_url = BrowserPresentation(runtime.owner_user_id).url(original_url)
+        research_hint = (f'browser_research_page(url={json.dumps(original_url, ensure_ascii=False)})'
+                         if shown_url == original_url else
+                         'browser_research_page with an authorized original URL')
         diagnostic = (
             f'Text extraction is sparse ({len(page_text)} chars of page text '
             f'accepted) — the page is likely Canvas/SVG/SPA-rendered.\n'
-            f'Next steps: browser_research_page(url="{result.get("url", "")}") '
+            f'Next steps: {research_hint} '
             f'for automatic network/state/scroll extraction, browser_screenshot '
             f'to SEE the layout, or mode="app_state" for framework/chart data.\n\n'
             f'--- Structural summary ---\n{summary}\n\n'
             f'--- Extracted text (sparse) ---\n{body}'
         )
         return diagnostic + islands_report
-    return _render_read_result(result, tab_id)
+    return _render_read_result(result, tab_id, owner_user_id=runtime.owner_user_id)
 
 
 def _read_islands(tab_id, page, runtime):
@@ -255,6 +269,28 @@ def _read_islands(tab_id, page, runtime):
     if not _result_url_allowed(result, runtime):
         return IslandRead.unavailable(page_url, 'the reader result was denied by domain policy')
     return parse_islands(result, page_url=page_url)
+
+
+def _project_accepted_page_title(content, original_title, runtime):
+    """Protect a page title after admission, before its source budget clips it."""
+    if not isinstance(original_title, str) or not isinstance(content, dict):
+        return
+    from lib.browser.content import clean_text
+    from lib.browser.presentation import BrowserPresentation
+    previous = clean_text(original_title[:512])
+    if content.get('title') != previous:
+        # A record/article title, rather than this page title, was selected.
+        return
+    projected = clean_text(BrowserPresentation(runtime.owner_user_id).text(original_title)[:512])
+    if projected == previous:
+        return
+    evidence_json = getattr(content, 'evidence_json', '')
+    if evidence_json:
+        evidence = json.loads(evidence_json)
+        if isinstance(evidence, dict) and evidence.get('title') == previous:
+            evidence['title'] = projected
+            content.evidence_json = json.dumps(evidence, ensure_ascii=False)
+    content['title'] = projected
 
 
 def _render_with_evidence(content):

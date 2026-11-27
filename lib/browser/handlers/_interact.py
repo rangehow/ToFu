@@ -73,20 +73,23 @@ def _read_elements(fn_args, runtime):
     if error:
         return f'Error getting elements from tab {tab_id}: {error}'
     if isinstance(result, dict):
+        from lib.browser.presentation import BrowserPresentation
+        presentation = BrowserPresentation(runtime.owner_user_id)
         elements = result.get('elements', [])
-        title = result.get('title', '')
-        url = result.get('url', '')
+        title = presentation.text(result.get('title', ''))
+        url = presentation.url(result.get('url', ''))
         total = result.get('total', len(elements))
         lines = [f'Tab: {title}', f'URL: {url}',
                  f'Interactive elements ({len(elements)} shown, {total} total):\n']
         for i, el in enumerate(elements):
             tag = el.get('tag', '?')
-            text = el.get('text', '')
+            text = presentation.text(el.get('text', ''))
             selector = el.get('selector', '')
             role = el.get('role', '')
             extra_parts = []
             if role: extra_parts.append(f'role={role}')
-            if el.get('href'): extra_parts.append(f'href={el["href"][:80]}')
+            if el.get('href'):
+                extra_parts.append(f'href={presentation.url(el["href"])[:80]}')
             if el.get('type'): extra_parts.append(f'type={el["type"]}')
             if el.get('ariaLabel'): extra_parts.append(f'aria-label="{el["ariaLabel"]}"')
             if el.get('title'): extra_parts.append(f'title="{el["title"]}"')

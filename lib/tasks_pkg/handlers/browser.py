@@ -23,6 +23,16 @@ logger = get_logger(__name__)
 # retries an already-issued page action.
 BROWSER_CONNECTION_WAIT_SECONDS = 15.0
 
+# Browser owners whose results are projected here before events and capture.
+# Preview is an independent owner and screenshot data remains untouched.
+_BROWSER_OUTPUT_PROJECTION_TOOLS = frozenset({
+    'browser_list_tabs', 'browser_read_page', 'browser_navigate',
+    'browser_close_tab', 'browser_execute_js', 'browser_get_cookies',
+    'browser_get_history', 'browser_click', 'browser_type',
+    'browser_press_key', 'browser_scroll', 'browser_check',
+    'browser_select_option', 'browser_menu_click', 'browser_fill_form',
+})
+
 
 # ── Browser tool badge registry ─────────────────────────────────────────
 
@@ -113,6 +123,49 @@ _BROWSER_BADGE_DISPATCH = {
 @tool_registry.tool_set(BROWSER_TOOL_NAMES | ADVANCED_BROWSER_TOOL_NAMES | PAGE_PREVIEW_TOOL_NAMES, category='browser',
                         description='Execute a browser automation tool')
 def _handle_browser_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, project_path, project_enabled, all_tools=None):
+    if fn_name not in _BROWSER_OUTPUT_PROJECTION_TOOLS:
+        return _handle_browser_tool_scoped(task, tc, fn_name, tc_id, fn_args, rn, round_entry,
+                                           cfg, project_path, project_enabled, all_tools)
+    # Bounded browser calls can run on a fresh worker context. Re-enter the
+    # existing task-bound owner/tenant credential authority on that worker;
+    # never derive a scope from model args, browser tabs or a default tenant.
+    from contextlib import ExitStack
+    from lib.browser.presentation import BrowserPresentation
+    from lib.identity import PrincipalContext, tenant_scope
+    from lib.tasks_pkg.manager import task_user_id
+    from lib.tool_results.credential_redaction import credential_redaction_scope
+    from lib.tools.result_envelope import typed_tool_error
+
+    stack = ExitStack()
+    try:
+        owner = task_user_id(task)
+        principal = PrincipalContext.from_payload(task['_principalContext'])
+        tenant = task.get('_tenant_id')
+        if ((tenant is not None and not isinstance(tenant, str))
+                or tenant_scope(principal.tenant_id) != tenant_scope(tenant)):
+            raise ValueError('browser task tenant does not match its principal')
+        stack.enter_context(credential_redaction_scope(task=task, owner_user_id=owner))
+        presentation = BrowserPresentation(owner)
+        if not presentation.available:
+            raise RuntimeError('browser presentation authority unavailable')
+    except Exception:
+        stack.close()
+        withheld = typed_tool_error(
+            'browser_presentation_unavailable', retryable=True,
+            message='Browser result withheld because display protection is unavailable.',
+            next_action='Retry after the credential display authority is available.',
+        ).to_envelope_text()
+        _finalize_tool_round(task, rn, round_entry,
+            [{'type': 'error', 'content': withheld, 'toolName': fn_name}], status='error')
+        return tc_id, withheld, False
+    with stack:
+        return _handle_browser_tool_scoped(task, tc, fn_name, tc_id, fn_args, rn, round_entry,
+                                           cfg, project_path, project_enabled, all_tools,
+                                           presentation=presentation)
+
+
+def _handle_browser_tool_scoped(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg,
+                                project_path, project_enabled, all_tools=None, *, presentation=None):
     from lib.browser.dispatch import execute_browser_tool
     browser_client_id = cfg.get('browserClientId') or None
 
@@ -177,6 +230,18 @@ def _handle_browser_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
         except Exception as e:
             logger.warning('[Browser:read_tab] Content filter failed, using raw text: %s', e, exc_info=True)
 
+    # Project complete browser output before clipping or publishing the early
+    # result event.  The shared hook also transforms an independent canonical
+    # source, even when its visible projection contained no known credential.
+    if presentation is not None and not is_screenshot:
+        from lib.tools.result_value import posthook_result
+        tool_content = posthook_result(tool_content, presentation.content)
+        typed_error = tool_result_error(tool_content)
+        display_text = (tool_content.to_model_text()
+                        if isinstance(tool_content, ToolResultEnvelopeV2)
+                        else tool_content if isinstance(tool_content, str)
+                        else json.dumps(tool_content, ensure_ascii=False))
+
     chars = len(display_text)
     meta = {
         'title': fn_name, 'source': 'Browser', 'fetched': True,
@@ -185,9 +250,13 @@ def _handle_browser_tool(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg
         'badge': f'{chars} chars',
     }
     if display_metadata and display_metadata.get('tabTitle'):
-        meta['tabTitle'] = display_metadata['tabTitle']
+        title = display_metadata['tabTitle']
+        meta['tabTitle'] = presentation.text(title) if presentation else title
     if is_read_tab and display_metadata and display_metadata.get('url'):
-        meta['url'] = display_metadata['url']
+        original_url = display_metadata['url']
+        shown_url = presentation.url(original_url) if presentation else original_url
+        # Sources are navigable links, not redacted pseudo-URLs.
+        meta['url'] = original_url if shown_url == original_url else ''
     # ── Screenshot: render the captured image inline in the timeline ──
     # The extension returns a full ``data:<mime>;base64,...`` URL; expose it
     # via ``imageDataUris`` (the same field read_files/inspect_image use) so

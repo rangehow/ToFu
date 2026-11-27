@@ -252,7 +252,7 @@ _TOOL_DISPLAY_DISPATCH = _build_display_dispatch_table()
 
 
 def _invoke_display(handler, fn_name, fn_args, tc_id, tc_args_str, *, user_id):
-    if handler in (_tool_display_mcp, _tool_display_generic):
+    if handler in (_tool_display_mcp, _tool_display_generic, _tool_display_browser):
         return handler(fn_name, fn_args, tc_id, tc_args_str, user_id=user_id)
     return handler(fn_name, fn_args, tc_id, tc_args_str)
 
@@ -321,7 +321,9 @@ def _build_tool_round_entry(fn_name, fn_args, tc_id, tc_args_str, tool_round_num
 
     try:
         owner_user_id = None
-        if task is not None and handler in (_tool_display_mcp, _tool_display_generic):
+        if (task is not None
+                and handler in (_tool_display_mcp, _tool_display_generic, _tool_display_browser)
+                and not (handler is _tool_display_browser and fn_name in PAGE_PREVIEW_TOOL_NAMES)):
             from lib.tasks_pkg.manager import task_user_id
             owner_user_id = task_user_id(task)
         display_query, extra = _invoke_display(

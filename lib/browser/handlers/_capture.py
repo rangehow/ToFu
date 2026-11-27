@@ -41,8 +41,10 @@ def _handle_execute_js(fn_args, runtime):
                 runtime.send('list_tabs', {}, timeout=5)
             title = tab_title(runtime.owner_user_id, tab_id, client_ids=[runtime.client_id])
             if title:
-                # Preserve the stricter renderer UTF-16 bound without splitting
-                # a surrogate pair. The schema's code-point bound is also met.
+                # Project the full owner-scoped title before the renderer's
+                # UTF-16 clipping can split a known credential.
+                from lib.browser.presentation import BrowserPresentation
+                title = BrowserPresentation(runtime.owner_user_id).text(title)
                 runtime.display_metadata['tabTitle'] = (
                     title.encode('utf-16-le')[:480].decode('utf-16-le', errors='ignore'))
         except Exception as exc:

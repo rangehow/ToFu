@@ -28,13 +28,23 @@ def _entries():
     return getattr(lib, 'SKIP_DOMAINS', ()) or ()
 
 
-def blocked_url_message(url: str) -> str | None:
-    """The refusal to return for a blocked URL, or ``None`` when it is allowed."""
+def blocked_url_message(url: str, *, owner_user_id=None) -> str | None:
+    """Match the original URL; project only the returned refusal text."""
     entry = blocked_url(url, _entries())
     if entry is None:
         return None
+    from lib.browser.presentation import BrowserPresentation
+    presentation = BrowserPresentation(owner_user_id)
+    shown_entry = presentation.text(entry)
+    shown_url = presentation.url(url)
+    # The shell URL tokenizer may stop inside an otherwise known credential;
+    # a partial value cannot be recognized by an exact-value redactor. A
+    # refusal needs its host/path and rule, not replayable query arguments.
+    head, query, _tail = shown_url.partition('?')
+    if query:
+        shown_url = head + '?[query withheld]'
     return (
-        f'Error: URL blocked by the search.skip_domains setting (entry {entry!r}): {url}\n'
+        f'Error: URL blocked by the search.skip_domains setting (entry {shown_entry!r}): {shown_url}\n'
         'The operator configured this source as off-limits for Tofu\'s web tools; '
         'do not fetch it by another transport either. Remove the entry in '
         'Settings → Search if the block is unintended. Work without it, or use '
@@ -42,10 +52,10 @@ def blocked_url_message(url: str) -> str | None:
     )
 
 
-def blocked_text_message(text: str) -> str | None:
+def blocked_text_message(text: str, *, owner_user_id=None) -> str | None:
     """Refusal for the first blocked absolute URL appearing in free text."""
     for match in _URL_TOKEN.finditer(text or ''):
-        refusal = blocked_url_message(match.group(0))
+        refusal = blocked_url_message(match.group(0), owner_user_id=owner_user_id)
         if refusal:
             return refusal
     return None
@@ -66,7 +76,12 @@ def url_argument_blocklist_hook(tool_name: str, args: dict, task: dict):
     if tool_name not in _GUARDED_TOOLS:
         return None
     text = ' '.join(str(args.get(key) or '') for key in _GUARDED_TOOLS[tool_name])
-    refusal = blocked_text_message(text)
+    try:
+        from lib.tasks_pkg.manager import task_user_id
+        owner_user_id = task_user_id(task)
+    except (TypeError, ValueError):
+        owner_user_id = None
+    refusal = blocked_text_message(text, owner_user_id=owner_user_id)
     if refusal is None:
         return None
     from lib.tasks_pkg.tool_hooks import HookResult

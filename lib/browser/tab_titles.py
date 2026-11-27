@@ -91,10 +91,15 @@ def tab_title(owner_user_id, tab_id, *, client_ids) -> str:
     if not owner:
         return ''
     now = time.time()
+    from .presentation import page_display_allowed
     titles: set[str] = set()
     for cid in client_ids or ():
-        for tid, (title, _url, seen) in _route_rows(owner, cid):
+        for tid, (title, raw_url, seen) in _route_rows(owner, cid):
             if tid == wanted and title and now - seen < _ENTRY_TTL_SEC:
+                # A current deny or unprovable URL must not leak a cached
+                # title; check every candidate before resolving ambiguity.
+                if not page_display_allowed(owner, raw_url):
+                    return ''
                 titles.add(title)
     return titles.pop() if len(titles) == 1 else ''
 
@@ -110,6 +115,7 @@ def work_tab_title(owner_user_id, *, client_ids, work_key='') -> tuple[int | Non
     if not owner:
         return None, ''
     from lib.browser._resolve import current_work_tab
+    from .presentation import page_display_allowed
     now = time.time()
     found: dict[str, int] = {}
     for cid in client_ids or ():
@@ -123,8 +129,10 @@ def work_tab_title(owner_user_id, *, client_ids, work_key='') -> tuple[int | Non
             continue
         if tab_id is None:
             continue
-        for tid, (title, _url, seen) in _route_rows(owner, client):
+        for tid, (title, raw_url, seen) in _route_rows(owner, client):
             if tid == tab_id and title and now - seen < _ENTRY_TTL_SEC:
+                if not page_display_allowed(owner, raw_url):
+                    return None, ''
                 found[title] = tab_id
     if len(found) == 1:
         title, tab_id = next(iter(found.items()))

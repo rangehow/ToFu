@@ -204,9 +204,11 @@ def _url_component_is_sensitive(value: str) -> bool:
 
 def _redact_url(url: str) -> str:
     """Safe display only: never use this value for authorization/navigation."""
-    raw = str(url or '')
-    if not raw:
+    if url is None or url == '':
         return ''
+    if not isinstance(url, str):
+        return '[URL withheld]'
+    raw = url
     try:
         # urlsplit silently removes some controls; refusing avoids comparing a
         # sanitized interpretation to a different string in the output.

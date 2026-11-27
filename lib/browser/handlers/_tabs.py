@@ -4,8 +4,6 @@ Handlers for listing, reading, creating, closing tabs and navigating.
 Each handler receives an explicit :class:`BrowserToolRuntime` authority.
 """
 
-import json
-
 from lib.browser.network_evidence import redact_url
 from lib.log import get_logger
 from lib.tools.result_envelope import typed_tool_error
@@ -26,28 +24,54 @@ def _result_url_allowed(result, runtime) -> bool:
         return False
 
 
+def _invalid_tab_list():
+    return typed_tool_error(
+        'browser_list_tabs_invalid_result', retryable=True,
+        message='The browser returned an invalid tab list; details were withheld.',
+        next_action='Reconnect the selected browser and retry the tab listing.',
+    ).to_envelope_text()
+
+
 def _handle_list_tabs(fn_args, runtime):
     result, error = runtime.send('list_tabs', timeout=15)
     if error:
         return typed_tool_error(
             'browser_list_tabs_failed', retryable=True,
-            message=f'Error listing tabs: {error}',
+            message='Error listing tabs: browser transport failed; details withheld.',
             next_action=(
                 'Report the failed browser read. Check the selected extension '
                 'connection and bridge diagnostics, then retry after recovery. '
                 'Do not infer that there are no tabs from this failed read.'),
         ).to_envelope_text()
     if isinstance(result, list):
+        # Unknown rows cannot prove domain authority and must not be echoed or
+        # misrepresented as an empty tab list.
+        if any(not isinstance(t, dict) or not isinstance(t.get('id'), int)
+               or isinstance(t.get('id'), bool)
+               or not isinstance(t.get('url'), str) or not t.get('url')
+               or not isinstance(t.get('title', ''), str) for t in result):
+            return _invalid_tab_list()
         # A read denial applies even to tab enumeration: titles/URLs from a
         # denied domain are page data and must not leak through this side path.
         try:
             from lib.browser.access import is_read_allowed
-            result = [t for t in result
-                      if not t.get('url') or is_read_allowed(
-                          runtime.owner_user_id, t.get('url'))]
+            result = [t for t in result if is_read_allowed(
+                runtime.owner_user_id, t['url'])]
         except Exception as exc:
-            logger.debug('tab access filtering failed closed: %s', exc)
-            result = []
+            logger.debug('tab access filtering failed closed (%s)', type(exc).__name__)
+            return typed_tool_error(
+                'browser_tab_policy_unavailable', retryable=True,
+                message='Tab access policy could not be verified; details withheld.',
+                next_action='Retry after the browser access policy is available.',
+            ).to_envelope_text()
+        from lib.browser.presentation import BrowserPresentation
+        presentation = BrowserPresentation(runtime.owner_user_id)
+        if not presentation.available:
+            return typed_tool_error(
+                'browser_presentation_unavailable', retryable=True,
+                message='Tab details withheld because display protection is unavailable.',
+                next_action='Retry after the credential display authority is available.',
+            ).to_envelope_text()
         lines = [f'Open tabs ({len(result)} total):\n']
         for t in result:
             active_mark = ' * (active)' if t.get('active') else ''
@@ -57,12 +81,9 @@ def _handle_list_tabs(fn_args, runtime):
                            if t.get('isClient') else '')
             # Authorization and work-tab selection above use the original;
             # the displayed URL is never a navigation credential.
-            raw_url = t.get('url', '')
-            url = redact_url(raw_url)
-            title = t.get('title', '(no title)')
-            # Some browsers use the address itself as a title while loading.
-            if title == raw_url:
-                title = url
+            raw_url = t['url']
+            url = presentation.url(raw_url)
+            title = presentation.text(t.get('title', '(no title)'))
             lines.append(
                 f'  Tab {t["id"]}: {title}{active_mark}{automation_mark}{client_mark}')
             lines.append(f'    URL: {url}')
@@ -80,14 +101,11 @@ def _handle_list_tabs(fn_args, runtime):
         if selected is not None:
             remember_work_tab(runtime.route_key, selected['id'])
         return '\n'.join(lines)
-    return typed_tool_error(
-        'browser_list_tabs_invalid_result', retryable=True,
-        message='The browser returned an invalid tab list; details were withheld.',
-        next_action='Reconnect the selected browser and retry the tab listing.',
-    ).to_envelope_text()
+    return _invalid_tab_list()
 
 
-def _render_read_result(result, tab_id, *, network_text='', max_chars=50_000):
+def _render_read_result(result, tab_id, *, network_text='', max_chars=50_000,
+                        owner_user_id=None):
     """Format only errors/elements; page content belongs to collect_content.
 
     The legacy keyword signature remains for callers, but network_text is
@@ -99,8 +117,15 @@ def _render_read_result(result, tab_id, *, network_text='', max_chars=50_000):
     except (TypeError, ValueError, OverflowError):
         budget = 50_000
 
+    presentation = None
+    if owner_user_id is not None:
+        from lib.browser.presentation import BrowserPresentation
+        presentation = BrowserPresentation(owner_user_id)
+
     def bounded_string(value, limit=budget):
-        return value[:limit] if isinstance(value, str) else ''
+        if not isinstance(value, str):
+            return ''
+        return (presentation.text(value) if presentation else value)[:limit]
 
     if isinstance(result, dict):
         if result.get('error'):
@@ -109,7 +134,9 @@ def _render_read_result(result, tab_id, *, network_text='', max_chars=50_000):
         elements = result.get('elements')
         if isinstance(elements, list):
             title = bounded_string(result.get('title'))
-            url = bounded_string(redact_url(result.get('url')))
+            url = (presentation.url(result.get('url')) if presentation
+                   else redact_url(result.get('url')))
+            url = url[:budget]
             output = (f'Tab: {title}\nURL: {url}\n'
                       f'Found {len(elements)} element(s):\n')[:budget]
             for i, element in enumerate(elements[:budget]):
@@ -140,7 +167,19 @@ def _handle_close_tab(fn_args, runtime):
         for cid in (closed if isinstance(closed, list) else [closed]):
             forget_work_tab(runtime.route_key, cid)
         return f'Closed tab(s): {closed}'
-    return json.dumps(result, ensure_ascii=False, indent=2)
+    return typed_tool_error(
+        'browser_close_tab_invalid_result', retryable=True,
+        message='The browser returned an invalid close result; details were withheld.',
+        next_action='Check the browser connection and tab state before retrying.',
+    ).to_envelope_text()
+
+
+def _invalid_navigation_result():
+    return typed_tool_error(
+        'browser_navigation_invalid_result', retryable=True,
+        message='The browser returned an invalid navigation result; details were withheld.',
+        next_action='Check the browser connection and tab state before retrying.',
+    ).to_envelope_text()
 
 
 def _handle_navigate(fn_args, runtime):
@@ -151,7 +190,8 @@ def _handle_navigate(fn_args, runtime):
     if not url:
         return 'Error: url is required.'
     from lib.search.url_access import blocked_url_message
-    refusal = blocked_url_message(url)
+    owner = getattr(runtime, 'owner_user_id', None)
+    refusal = blocked_url_message(url, owner_user_id=int(owner) if owner else None)
     if refusal:
         return refusal
     tab_id = None
@@ -178,7 +218,7 @@ def _handle_navigate(fn_args, runtime):
             remember_work_tab(runtime.route_key, new_id)
             return (f'Opened new tab #{new_id} -> {redact_url(url)} '
                     f'(now the working tab)')
-        return json.dumps(result, ensure_ascii=False, indent=2)
+        return _invalid_navigation_result()
     params = {
         'tabId': int(tab_id),
         'url': url,
@@ -197,4 +237,4 @@ def _handle_navigate(fn_args, runtime):
                     f'navigated; opened new tab #{result.get("id")} -> '
                     f'{redact_url(result.get("url", url))} instead (now the working tab)')
         return f'Navigated tab #{result.get("id", tab_id)} -> {redact_url(result.get("url", url))} (status: {result.get("status", "?")})'
-    return json.dumps(result, ensure_ascii=False, indent=2)
+    return _invalid_navigation_result()

@@ -171,7 +171,6 @@ def test_round_settlement_shares_one_capture_between_lane_and_worker(layout, mon
     (checkout / 'shared.txt').write_text('captured once\n')
     index, head_file = admin(checkout) / 'index', admin(checkout) / 'HEAD'
     head = git(checkout, 'rev-parse', 'HEAD')
-    before = (index.read_bytes(), index.stat().st_mtime_ns, head_file.read_bytes())
     task = {'id': 'worker', '_userId': OWNER, '_radarCheckouts': [str(checkout)],
             '_workspaceDelivery': {'repositories': [{
                 'canonicalRoot': str(root), 'workspacePath': str(checkout), 'workId': 'worker'}]}}
@@ -188,17 +187,22 @@ def test_round_settlement_shares_one_capture_between_lane_and_worker(layout, mon
     monkeypatch.setattr(lanes, 'capture_working_tree', counted)
     capture = _commit._settlement_capture()
     _commit._save_written_lanes(task, 'worker', capture=capture)
+    # A lane settlement intentionally moves its branch to a checkpoint commit
+    # and aligns its index; the worker checkout's own index/HEAD stay untouched.
+    worker_before = (index.read_bytes(), index.stat().st_mtime_ns, head_file.read_bytes())
     _commit._save_worker_workspaces(task, 'worker', capture=capture)
 
     assert captures == [checkout]
-    lane_wip = git(root, 'rev-parse', 'refs/tofu/lanes/feat/shared')
+    lane_tip = git(root, 'rev-parse', 'refs/heads/feat/shared')
     worker_wip = git(root, 'rev-parse', ic._wip_ref(OWNER, 'worker'))
-    assert lane_wip and worker_wip and lane_wip != worker_wip
-    assert git(root, 'rev-parse', lane_wip + '^{tree}') == git(root, 'rev-parse', worker_wip + '^{tree}')
-    assert git(root, 'rev-parse', lane_wip + '^') == git(root, 'rev-parse', worker_wip + '^') == head
-    assert 'Uncommitted work of lane feat/shared' in git(root, 'cat-file', 'commit', lane_wip)
+    assert lane_tip and worker_wip and lane_tip != worker_wip
+    assert git(root, 'rev-parse', lane_tip + '^{tree}') == git(root, 'rev-parse', worker_wip + '^{tree}')
+    assert git(root, 'rev-parse', lane_tip + '^') == git(root, 'rev-parse', worker_wip + '^') == head
+    assert 'Lane checkpoint: worker' in git(root, 'cat-file', 'commit', lane_tip)
+    assert not git(root, 'rev-parse', '--verify', '--quiet',
+                   'refs/tofu/lanes/feat/shared', check=False)
     assert 'Tofu work in progress: worker' in git(root, 'cat-file', 'commit', worker_wip)
-    assert (index.read_bytes(), index.stat().st_mtime_ns, head_file.read_bytes()) == before
+    assert (index.read_bytes(), index.stat().st_mtime_ns, head_file.read_bytes()) == worker_before
 
 
 def test_a_save_that_finishes_after_a_newer_one_is_dropped(layout, monkeypatch):

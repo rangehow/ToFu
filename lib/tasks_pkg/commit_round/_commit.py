@@ -563,6 +563,22 @@ def _save_written_lanes(task: dict, tid: str, *, capture=None) -> None:
         return
     if saved:
         logger.info('[Task:%s] lane work saved: %s', tid, saved)
+        _queue_lane_sync_advice(task, saved)
+
+
+def _queue_lane_sync_advice(task: dict, saved: list[dict]) -> None:
+    """Tell the next round about a trunk merge that needs its owner's resolution."""
+    from lib.project_mod.integration_radar import queue_transient_advisory
+    for entry in saved:
+        sync = entry.get('sync') or {}
+        if sync.get('status') != 'conflict':
+            continue
+        paths = ', '.join(sync.get('paths') or ()) or 'the lane checkout'
+        key = 'lane-sync:' + str(entry.get('checkout') or '') + ':' + str(sync.get('tip') or '')
+        queue_transient_advisory(task, key, '\n'.join([
+            f'[Trunk sync] The shared checkout moved and conflicts with your lane at: {paths}.',
+            'Merge the shared checkout\'s branch into your lane, resolve, and commit before '
+            'continuing. The merge queue verifies the final result.']))
 
 
 def _save_worker_workspaces(task: dict, tid: str, *, capture=None) -> None:

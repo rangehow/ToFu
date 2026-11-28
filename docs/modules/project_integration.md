@@ -993,6 +993,70 @@ file in the way, a type clash or an operation in progress refuse before anything
 then runs `git worktree remove` (never forced) and `git branch -d` only while
 the source branch's current tip is contained in the published result.
 
+### Merge queue: durable landing, automatic repair, merged-result verification
+
+**Problem.** A landing was one synchronous command. A branch conflict, an index
+lock, a busy checkout, or a reproduced regression refused the attempt and
+returned the work to the conversation; if that Turn ended or its owner moved on,
+the branch stayed unlanded. Lanes created from old trunks compounded the
+problem, and an ahead-zero lane whose work was only uncommitted bytes was
+reported "already merged" even though nothing had landed. Task deliveries
+already had the right shape: durable intent, receiver lanes, condition-based
+retry and a scoped repair path.
+
+**Decision.** `scripts/git_land.py` remains the documented command; its owner is
+`lib.project_mod.branch_landing`, and the script is a thin wrapper. Before an
+attempt it checkpoints a lane's dirty working tree onto the lane branch
+(`lanes.commit_checkpoint`), so branch state is the durable, landable source. A
+retriable refusal (branch or generated-output conflict, overlapping uncommitted
+checkout bytes, index lock, operation in progress, a regression) is recorded by
+`lib.project_mod.merge_queue` under the repository's common Git directory and
+the command returns `queued`; a permanent refusal still changes nothing and
+exits 1. The existing integration worker starts one driver per repository with
+queue state. A driver merges and publishes against the latest shared branch;
+retries happen only when the branch, the shared branch, or (for a busy checkout)
+the refused paths' identities change, and an unchanged merge or test selection
+is never re-run. A clean landing clears the intent; a newer submission survives
+an older landing's cleanup because clearing proves the intent's source is
+contained in the published result.
+
+The queue is event-driven. `resume_due` is part of the existing integration
+worker loop, the layout follows the existing per-project receiver lanes, and a
+publication wakes that worker. No new daemon, timer or tuning knob is added.
+The small repository registry under `runtime_paths.data_root()` exists only so
+the server can find repositories whose per-repository queue file already holds
+state; the queue file is the authority and the registry is rebuildable by the
+next submission.
+
+**Repair.** A real conflict or a reproduced regression cannot be resolved by a
+text policy. The queue asks the lane's owning conversation for one repair Turn
+through the ordinary scheduler dispatch (`dispatch_scheduled_turn`): a nonhuman
+notice (`INITIATOR_OPERATOR`) names the branch, the conflict paths or failed
+tests, and the merge/resolve/commit/resubmit steps. The conversation's own
+project binding makes relative paths, the default search root and `run_command`
+resolve in its lane; Plan mode, busy lanes and missing owners keep their
+existing rules. A missing owner or user id is a durable `owner_unavailable`
+record, never a guessed dispatch. Repair is requested once per input
+fingerprint; a branch or shared-branch move is the next input. The repair notice
+is accepted into a busy lane's queue instead of steering it, so an active
+conversation is not interrupted mid-Turn.
+
+**Merged-result verification (owner decision 2026-11-28).** A non-fast-forward
+landing runs the merged result's affected tests in the same private merge
+checkout before publication. `landing_verification.verify_merge` selects only
+the files the merge can affect, reuses recorded runs, attributes failures
+against the shared tip, and only a reproduced regression refuses. A fast-forward
+is the lane's own verified tree and needs no rerun. This supersedes the
+2026-11-08 "landings run no tests" decision for merged results; `--check` still
+previews without executing tests. **Alternatives rejected:** a second merge
+implementation (the queue calls the one landing owner); automatic same-line
+resolution by a heuristic or Git's union driver (it invents semantics; the
+owning conversation holds the intent); a new timer or daemon (the existing
+integration worker and its branch-moved wake); clearing every intent after any
+landing (it would drop a newer submission). Specifications:
+`tests/project_mod/test_merge_queue.py`, `test_lane_sync.py`, the landing and
+landing-verification suites, and the lane CLI/binding suites.
+
 **Problem:** a source branch could gain commits during a landing, and cleanup
 removed its clean checkout before branch deletion noticed those unlanded commits.
 **Decision:** check source ancestry before any checkout retirement; preserve both
@@ -1001,29 +1065,32 @@ checkout and branch when commits remain, then land that branch again.
 has already gone. Specifications cover ordinary worktrees and managed lanes in
 `tests/project_mod/test_git_land_script.py`.
 
-**Landing runs no tests (owner decision 2026-11-08).** **Problem:** every landing, a
-fast-forward included, ran the test files the merged result could affect and refused a
-reproduced regression, so work the lane had already verified waited for a second test
-ladder: the first measured impact-based landing spent 167 s verifying (2026-11-07), and a
-one-line change to `lib/tasks_pkg/manager/_stream.py`, which most of the suite imports,
-selected 4,546 test files, none with a recorded run (2026-11-08). The owner is
-prioritizing delivery pace. **Decision:** `git_land` publishes a cleanly merged result
-without selecting or running tests; the lane's own verification before landing is the
-evidence, and voluntary runs (`make test`, `landing_verification record`) remain
-available. Conflict refusal, uncommitted-work carry-forward, generated-output rebuilding,
-task-input snapshot refusal, the protected step and lane cleanup are unchanged;
-merged-result verification still serves the CI candidate check and linear-checkpoint
-attribution ([Merge verification policy](#merge-verification-policy)). A fast-forward no
-longer enters the private merge checkout. `--check` merges, rebuilds generated outputs
-and validates the publication plan exactly as a landing does, then reports the paths that
-would change and the carried edits; it runs no test and writes nothing. Accepted risk:
-semantic conflicts between concurrently landed branches (the 2026-11-07 measurement under
-the merge verification policy) are no longer caught at landing. **Alternatives
-rejected:** a bypass flag or environment switch (no new knob; under pressure it becomes
-the default path anyway); keeping selection to print a test plan (it costs time and
-implies a gate that no longer exists). Reverting the commit that records this decision
-restores the gate. Specifications: the landing and command-line cases in
-`tests/project_mod/test_landing_verification.py`.
+**Landing runs no second full ladder (owner decision 2026-11-08; merged-result
+verification added 2026-11-28).** **Problem:** every landing, a fast-forward
+included, ran the test files the merged result could affect and refused a
+reproduced regression, so work the lane had already verified waited for a second
+test ladder: the first measured impact-based landing spent 167 s verifying
+(2026-11-07), and a one-line change to `lib/tasks_pkg/manager/_stream.py`, which
+most of the suite imports, selected 4,546 test files, none with a recorded run
+(2026-11-08). The owner prioritized delivery pace. **Decision:** a fast-forward
+publishes the lane's already-verified tree without a test ladder. A
+non-fast-forward landing verifies the merged result as described under [Merge
+queue](#merge-queue-durable-landing-automatic-repair-merged-result-verification);
+impact selection and recorded runs keep that incremental, and only a reproduced
+regression refuses. The lane's own verification remains its evidence for work
+that lands as-is; voluntary runs (`make test`, `landing_verification record`)
+remain available. Conflict refusal, uncommitted-work carry-forward,
+generated-output rebuilding, task-input snapshot refusal, the protected step and
+lane cleanup are unchanged. `--check` merges, rebuilds generated outputs and
+validates the publication plan exactly as a landing does, then reports the paths
+that would change and the carried edits; it runs no test and writes nothing.
+**Alternatives rejected:** a bypass flag or environment switch (no new knob;
+under pressure it becomes the default path anyway); keeping selection only to
+print a test plan (it costs time and implies a gate that no longer exists);
+rerunning the full ladder on every fast-forward (the lane's verification already
+covered exactly that tree). Specifications: the landing and command-line cases
+in `tests/project_mod/test_landing_verification.py` and
+`test_merge_queue.py`.
 
 **A landing that changes the frontend's inputs refreshes the bundle.** **Problem:** a
 landing that changed locale or frontend sources left the published Vite graph stale, and the
@@ -2004,6 +2071,26 @@ specified by `test_new_resolves_the_repository_once_and_prepares_the_next_spare`
 uncommitted files. Specifications: `tests/project_mod/test_lane_cli.py` (command dispatch,
 one-repository resolution, detached spawn) and the lane purpose case in
 `tests/server/test_local_placement.py`.
+
+**A settlement checkpoints the lane and merges trunk forward (2026-11-28).**
+Problem: a lane's work lived in its working tree between rounds. `git_land`
+lands commits, so an ahead-zero lane with uncommitted bytes was reported
+"already merged" while its work never landed; and a lane created from an old
+trunk met a large conflict only at its final landing. Decision: after every task
+round that wrote in a lane, `lanes.commit_checkpoint` commits the captured
+working tree to the lane branch (the WIP ref remains the fallback when the
+branch cannot move), then `lanes.sync_lane_with_trunk` merges the shared
+checkout's current branch forward in the lane. A clean merge advances the lane;
+a conflict aborts the merge, leaves the checkpoint untouched, and becomes a
+next-round `[Trunk sync]` advisory. The lane branch is now the durable landable
+source and `lane.py list` shows real ahead counts. The merge queue's repair Turn
+and the final landing then work from a small, current diff. Alternatives
+rejected: keeping only the WIP ref (invisible to landing); merging forward in a
+scratch and rewriting the lane's working tree (the lane is the owner's
+checkout); landing incomplete rounds automatically (the task has not declared
+the work ready; `git_land` remains the readiness signal). Specifications:
+`tests/project_mod/test_lane_sync.py` and the settlement capture case in
+`tests/storage/test_local_task_checkouts.py`.
 
 **Platform Workers work in their bound task worktree; lanes serve the shared checkout
 (2026-11-13).** Problem: AGENTS.md, and the Coordinator briefs that repeat it, sent every

@@ -3,9 +3,12 @@
 Responsibility
     Create, recycle, save, restore and remove the lanes of a Git repository. A lane is
     a branch and a linked worktree on fast local storage. Its durable state is
-    in Git: the branch's commits and, after every task that wrote in it, a
-    work-in-progress commit at ``refs/tofu/lanes/<branch>`` that never moves
-    the branch. The checkout is therefore reconstructible (``restore_lane``),
+    in Git: the branch's commits. After every task that wrote in it, a
+    settlement commits the working tree onto the branch (``commit_checkpoint``)
+    and merges the shared branch forward (``sync_lane_with_trunk``); a
+    work-in-progress commit at ``refs/tofu/lanes/<branch>`` remains the fallback
+    when the branch cannot move. The checkout is therefore reconstructible
+    (``restore_lane``),
     which is what lets lanes live on fast storage whose persistence is
     unproven. Landing retires a clean lane's checkout as a spare of its
     repository; the next lane takes a spare and rewrites only the files that
@@ -15,7 +18,8 @@ Responsibility
     preparation also retires spares an earlier placement left elsewhere.
 
 Entry points
-    ``create_lane``, ``restore_lane``, ``remove_lane``, ``retire_lane``, ``save_wip``,
+    ``create_lane``, ``restore_lane``, ``remove_lane``, ``retire_lane``,
+    ``commit_checkpoint``, ``sync_lane_with_trunk``, ``save_wip``,
     ``cleanup_merged_lanes``, ``save_task_lanes``, ``list_lanes``, ``drop_wip``,
     ``repository``, ``is_lane``, ``bound_task_checkout``, ``prepare_spare``,
     ``ensure_next_spare``.
@@ -387,6 +391,64 @@ def save_wip(checkout, *, capture=None) -> str | None:
     return commit
 
 
+def commit_checkpoint(checkout, *, capture=None, message: str = '') -> str | None:
+    """Commit CHECKOUT's current bytes to its branch without touching the files.
+
+    A lane's working tree is its work. Saving it only at the WIP ref left that
+    work invisible to ``git_land`` and to the merge queue, which land branch
+    commits. This moves the branch to a checkpoint commit instead, aligns the
+    index, and drops the now-redundant WIP ref. Returns the branch tip, or None
+    for a detached checkout.
+    """
+    checkout = Path(checkout)
+    branch = _git(checkout, 'symbolic-ref', '-q', '--short', 'HEAD', check=False).stdout.strip()
+    if not branch:
+        return None
+    head, tree = (capture or capture_working_tree)(checkout)
+    ref = WIP_REF_PREFIX + branch
+    if tree == _git(checkout, 'rev-parse', 'HEAD^{tree}').stdout.strip():
+        _git(checkout, 'update-ref', '-d', ref, check=False)
+        return head
+    commit = _git(checkout, 'commit-tree', tree, '-p', head,
+                  '-m', message or f'Lane checkpoint: {branch}').stdout.strip()
+    _git(checkout, 'update-ref', f'refs/heads/{branch}', commit, head)
+    # HEAD moved to the exact tree already on disk; the index follows without
+    # rewriting any working file.
+    _git(checkout, 'read-tree', 'HEAD')
+    _git(checkout, 'update-ref', '-d', ref, check=False)
+    return commit
+
+
+def sync_lane_with_trunk(checkout) -> dict:
+    """Merge the main checkout's current branch into this lane's branch.
+
+    The caller has already checkpointed the lane, so the merge starts from a
+    clean tree. A clean merge advances the lane; a conflict aborts the merge and
+    leaves the checkpoint exactly as it was, reporting the paths the owner must
+    resolve. Never touches the shared checkout.
+    """
+    checkout = Path(checkout)
+    repo = repository(checkout)
+    if not is_lane(repo, checkout):
+        return {'status': 'not-a-lane'}
+    branch = _git(checkout, 'symbolic-ref', '-q', '--short', 'HEAD', check=False).stdout.strip()
+    if not branch:
+        return {'status': 'detached'}
+    head = _git(checkout, 'rev-parse', 'HEAD').stdout.strip()
+    trunk_tip = _git(repo.top, 'rev-parse', _trunk(repo)).stdout.strip()
+    if _git(checkout, 'merge-base', '--is-ancestor', trunk_tip, head,
+            check=False).returncode == 0:
+        return {'status': 'up-to-date', 'tip': head}
+    merged = _git(checkout, 'merge', '-q', '--no-edit', '--no-ff', trunk_tip, check=False)
+    if merged.returncode == 0:
+        return {'status': 'merged', 'tip': _git(checkout, 'rev-parse', 'HEAD').stdout.strip()}
+    unmerged = _git(checkout, 'diff', '--name-only', '--diff-filter=U', '-z', check=False)
+    paths = sorted(path for path in unmerged.stdout.split('\0') if path)
+    detail = (merged.stderr or merged.stdout).strip()[:400]
+    _git(checkout, 'merge', '--abort', check=False)
+    return {'status': 'conflict', 'tip': head, 'paths': paths, 'detail': detail}
+
+
 def drop_wip(repo: Repository, branch: str) -> None:
     _git(repo.top, 'update-ref', '-d', WIP_REF_PREFIX + branch, check=False)
 
@@ -668,14 +730,31 @@ def cleanup_merged_lanes(path, *, repo: Repository | None = None, dry_run: bool 
 
 
 def save_task_lanes(task: dict, *, capture=None) -> list[dict]:
-    """Save the uncommitted work of every lane this task wrote in (integration radar records)."""
+    """Checkpoint every lane this task wrote in, then merge trunk forward.
+
+    The checkpoint commit is the durable state `git_land` and the merge queue
+    read; the WIP ref remains the fallback when a branch cannot move. The
+    forward merge keeps the lane near trunk so its eventual landing is small.
+    A conflict leaves the checkpoint untouched and is reported to the task.
+    """
     saved = []
     for path in list(task.get('_radarCheckouts') or ()):
         try:
             repo = repository(path)
             if not is_lane(repo, path):
                 continue
-            saved.append({'checkout': path, 'wip': save_wip(path, capture=capture) or ''})
+            entry = {'checkout': path}
+            try:
+                checkpoint = commit_checkpoint(
+                    path, capture=capture,
+                    message=f'Lane checkpoint: {str(task.get("id") or "")[:80]}'.strip())
+                entry['checkpoint'] = checkpoint or ''
+                entry['sync'] = sync_lane_with_trunk(path)
+            except (LaneError, OSError) as error:
+                # The WIP ref is the reconstructible fallback; never lose bytes.
+                entry['wip'] = save_wip(path, capture=capture) or ''
+                entry['error'] = str(error)[:300]
+            saved.append(entry)
         except (LaneError, OSError) as error:
             saved.append({'checkout': path, 'error': str(error)[:300]})
     return saved
@@ -685,6 +764,11 @@ def list_lanes(path) -> list[dict]:
     """Every lane of the repository: branch, checkout, divergence from trunk, uncommitted files."""
     repo = repository(path)
     trunk = _trunk(repo)
+    try:
+        from lib.project_mod import merge_queue
+        queued = merge_queue.states(repo.top)
+    except Exception:
+        queued = {}
     lanes = []
     for item in checkouts(repo):
         if not is_lane(repo, item.path) or not item.branch:
@@ -695,10 +779,12 @@ def list_lanes(path) -> list[dict]:
                      check=False).stdout.splitlines()
         saved = _git(repo.top, 'rev-parse', '--verify', '--quiet', WIP_REF_PREFIX + item.branch,
                      check=False).stdout.strip()
+        record = queued.get(item.branch)
         lanes.append({'branch': item.branch, 'checkout': str(item.path),
                       'behind': int(counts[0]) if len(counts) == 2 else None,
                       'ahead': int(counts[1]) if len(counts) == 2 else None,
-                      'uncommitted': len(dirty), 'savedWork': saved[:12]})
+                      'uncommitted': len(dirty), 'savedWork': saved[:12],
+                      'landing': record.state if record is not None else ''})
     seen = {lane['branch'] for lane in lanes}
     for ref in _git(repo.top, 'for-each-ref', '--format=%(refname)',
                     WIP_REF_PREFIX, check=False).stdout.splitlines():

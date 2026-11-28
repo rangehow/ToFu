@@ -36,7 +36,10 @@ verification.
   `lane.py list` shows saved work and `python3 scripts/lane.py restore
   <branch>` recovers it. `lane.py cleanup` runs the sweep explicitly; the
   current checkout and a lane bound to a conversation are not swept
-  automatically, so an active writer is never yanked.
+  automatically, so an active writer is never yanked. After every task round
+  that wrote in a lane, its working tree is committed to the lane branch and
+  the shared branch is merged forward; a sync conflict leaves the checkpoint
+  and appears as a next-round `[Trunk sync]` advisory.
   Commits made in an isolated worktree
   never reach the current branch by themselves: the
   executing agent (the model — never the human user) must land them itself,
@@ -51,14 +54,21 @@ verification.
   reset generated files to unblock it. If it refuses, nothing was changed;
   follow its printed instruction (merge the current branch into the worktree
   branch to resolve a real conflict, or rerun after another writer's
-  overlapping lines are committed). It runs no tests (owner decision
-  2026-11-08): the verification done in the lane is the landing's evidence,
-  so land verified work promptly instead of rerunning a test ladder.
+  overlapping lines are committed). A non-fast-forward landing verifies the
+  merged result's affected tests (owner decision 2026-11-28); a fast-forward
+  uses the lane's verified tree. A retriable refusal — branch or
+  generated-output conflict, overlapping uncommitted checkout bytes, index
+  lock, operation in progress, or a regression — is recorded by the durable
+  merge queue: the command prints `Queued ...` and exits 0. The queue retries
+  when the branch or shared branch moves and sends the lane's conversation one
+  automatic repair Turn with the printed steps. A permanent refusal changes
+  nothing and exits 1.
   A `[Concurrent change]` notice means another conversation's unlanded work
   or a landing touches your files: read their change (the notice prints the
-  command) and merge the current branch before verifying. A task is
-  not complete until its worktree commits are merged into the current
-  branch. The merge commit's first parent is the pre-integration backup; the
+  command) and merge the current branch before verifying. A task is not
+  complete until its landing is accepted by the shared checkout: merged into
+  the current branch, or durably queued (`lane.py list` / `lane.py queue`
+  shows `landed`, `queued` or `blocked`). The merge commit's first parent is the pre-integration backup; the
   tool prints it, so record that SHA in the final answer instead of creating
   `backup/*` branches.
 - Start unfamiliar work with one bounded discovery batch over the owning

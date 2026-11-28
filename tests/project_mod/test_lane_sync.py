@@ -1,0 +1,130 @@
+"""Lane checkpointing and forward trunk sync at settlement.
+
+The lane branch is the durable work; a settlement commits the working tree and
+merges the shared branch forward. A conflict leaves the checkpoint untouched.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from lib.project_mod import lanes
+
+pytestmark = pytest.mark.unit
+
+
+def git(cwd, *args: str) -> str:
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith('GIT_')}
+    result = subprocess.run(['git', '-C', str(cwd), *args], env=environment,
+                            text=True, capture_output=True, timeout=60)
+    assert result.returncode == 0, (args, result.stderr)
+    return result.stdout
+
+
+def rev(cwd, revision: str = 'HEAD') -> str:
+    return git(cwd, 'rev-parse', revision).strip()
+
+
+def commit_all(checkout: Path, message: str) -> str:
+    git(checkout, 'add', '-A')
+    git(checkout, 'commit', '-qm', message)
+    return rev(checkout)
+
+
+@pytest.fixture(autouse=True)
+def private_local_root(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    monkeypatch.setenv('TOFU_LOCAL_DIR', str(tmp_path / 'local'))
+
+
+@pytest.fixture()
+def shared(tmp_path: Path) -> Path:
+    repo = tmp_path / 'shared'
+    repo.mkdir()
+    git(repo, 'init', '-q', '-b', 'main')
+    git(repo, 'config', 'user.name', 'Sync')
+    git(repo, 'config', 'user.email', 'sync@example.invalid')
+    (repo / 'notes.txt').write_text('base line\n')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'base')
+    return repo
+
+
+@pytest.fixture()
+def lane(shared: Path):
+    checkout, _recycled = lanes.create_lane(shared, 'feature')
+    return checkout
+
+
+def test_checkpoint_moves_the_branch_and_leaves_the_files(lane):
+    before = rev(lane)
+    (lane / 'notes.txt').write_text('dirty work\n')
+
+    tip = lanes.commit_checkpoint(lane, message='checkpoint')
+
+    assert tip and tip != before
+    assert rev(lane) == tip
+    assert (lane / 'notes.txt').read_text() == 'dirty work\n'
+    assert git(lane, 'status', '--porcelain') == ''
+    assert git(lane, 'show', 'HEAD:notes.txt') == 'dirty work\n'
+
+
+def test_sync_merges_clean_trunk_content_into_the_lane(shared, lane):
+    (shared / 'other.txt').write_text('landed elsewhere\n')
+    commit_all(shared, 'shared work')
+
+    result = lanes.sync_lane_with_trunk(lane)
+
+    assert result['status'] == 'merged'
+    assert (lane / 'other.txt').read_text() == 'landed elsewhere\n'
+    assert git(lane, 'merge-base', '--is-ancestor', rev(shared), 'HEAD') == ''
+
+
+def test_sync_conflict_leaves_the_lane_at_its_checkpoint(shared, lane):
+    (lane / 'notes.txt').write_text('branch line\n')
+    checkpoint = commit_all(lane, 'branch work')
+    (shared / 'notes.txt').write_text('shared line\n')
+    commit_all(shared, 'shared work')
+
+    result = lanes.sync_lane_with_trunk(lane)
+
+    assert result['status'] == 'conflict' and result['paths'] == ['notes.txt']
+    assert rev(lane) == checkpoint
+    assert git(lane, 'status', '--porcelain') == ''
+    assert not (Path(lane) / '.git' / 'MERGE_HEAD').exists()
+
+
+def test_settlement_checkpoints_and_syncs_every_written_lane(shared, lane):
+    (lane / 'notes.txt').write_text('task work\n')
+    (shared / 'other.txt').write_text('shared work\n')
+    commit_all(shared, 'shared work')
+    task = {'id': 'task-1', '_radarCheckouts': [str(lane)]}
+
+    saved = lanes.save_task_lanes(task)
+
+    assert len(saved) == 1
+    entry = saved[0]
+    assert entry['checkpoint'] and entry['sync']['status'] == 'merged'
+    assert (lane / 'notes.txt').read_text() == 'task work\n'
+    assert (lane / 'other.txt').read_text() == 'shared work\n'
+    assert git(lane, 'status', '--porcelain') == ''
+
+
+def test_a_sync_conflict_becomes_advice_for_the_next_round():
+    from lib.project_mod.integration_radar import take_transient_advisories
+    from lib.tasks_pkg.commit_round._commit import _queue_lane_sync_advice
+
+    task: dict = {}
+    _queue_lane_sync_advice(task, [{
+        'checkout': '/tmp/lane',
+        'sync': {'status': 'conflict', 'tip': 'abc123', 'paths': ['lib/x.py']},
+    }])
+
+    advice = take_transient_advisories(task)
+    assert len(advice) == 1
+    assert '[Trunk sync]' in advice[0]['value']
+    assert 'lib/x.py' in advice[0]['value']

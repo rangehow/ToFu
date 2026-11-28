@@ -28,6 +28,7 @@ _AUDIT_SYNTHETIC_REPO_PATHS = {
 }
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts' / 'git_land.py'
+LANDING = ROOT / 'lib' / 'project_mod' / 'branch_landing.py'
 
 SELECTOR = '''\
 import ast, os, sys
@@ -62,7 +63,7 @@ def build_pytest_command(existing, jobs):
 
 
 def _load():
-    spec = importlib.util.spec_from_file_location('git_land_verification_under_test', SCRIPT)
+    spec = importlib.util.spec_from_file_location('git_land_verification_under_test', LANDING)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -873,7 +874,8 @@ def test_selection_without_execution_plans_the_affected_tests(shared, feature, m
     assert ran == []
 
 
-def test_the_command_line_previews_and_lands_without_running_tests(shared, feature, tmp_path):
+def test_the_command_line_previews_and_lands_a_fast_forward_without_running_tests(
+        shared, feature, tmp_path):
     marker = tmp_path / 'test-ran'
     write(feature, 'tests/test_calc.py',
           'from pathlib import Path\nfrom pkg.calc import scale\n\n'
@@ -894,6 +896,33 @@ def test_the_command_line_previews_and_lands_without_running_tests(shared, featu
     assert landed.stdout.startswith('Landed feature on trunk: merge ')
     assert 'Integration check' not in landed.stdout
     assert not marker.exists()
+
+
+def test_the_command_line_queues_a_regressed_merged_result(shared, feature):
+    """A non-fast-forward merged tree is verified before publication."""
+    write(feature, 'pkg/report.py',
+          'from pkg.calc import scale\n\ndef report(x):\n    return str(scale(x))\n')
+    write(feature, 'tests/test_report.py',
+          'from pkg.report import report\n\ndef test_report():\n    assert report(2) == "4"\n')
+    commit(feature, 'feat(report): render the scaled value')
+    write(shared, 'pkg/calc.py', 'def scale(x):\n    return x * 3\n')
+    write(shared, 'tests/test_calc.py',
+          'from pkg.calc import scale\n\ndef test_scale():\n    assert scale(2) == 6\n')
+    commit(shared, 'fix(calc): triple')
+    before = git(shared, 'rev-parse', 'HEAD').strip()
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+
+    result = subprocess.run([sys.executable, str(SCRIPT), 'feature', '--into', str(shared)],
+                            cwd=shared, env=env, text=True, capture_output=True, timeout=180)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.startswith('Queued feature ')
+    assert 'regressed tests' in result.stdout
+    assert git(shared, 'rev-parse', 'HEAD').strip() == before
+    from lib.project_mod import merge_queue
+    record = merge_queue.branch_state(shared, 'feature')
+    assert record is not None and record.state == 'queued'
+    assert 'regressed tests' in record.reason
 
 
 def test_recording_pending_batches_converges_instead_of_restarting(shared, tmp_path):

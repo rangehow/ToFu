@@ -8,7 +8,7 @@ the shared checkout.
 
 Entry points
     ``Binding``, ``record_path``, ``read_binding``, ``write_binding``,
-    ``clear_binding``, ``clear_path_bindings``.
+    ``binding_for_root``, ``clear_binding``, ``clear_path_bindings``.
 
 Dependencies: standard library. Lane identity/validation stays with
 ``lib.project_mod.lanes``; this module only owns the durable record.
@@ -38,6 +38,7 @@ class Binding:
     canonical: Path
     root: Path
     branch: str
+    user_id: int = 0
 
 
 def common_dir(canonical) -> Path | None:
@@ -95,11 +96,14 @@ def read_binding(canonical, conversation: str) -> Binding | None:
         return None
     if not root.is_dir():
         return None
+    user_id = payload.get('userId')
     return Binding(str(conversation), canonical_path, root,
-                   str(payload.get('branch') or ''))
+                   str(payload.get('branch') or ''),
+                   user_id if isinstance(user_id, int) and user_id > 0 else 0)
 
 
-def write_binding(canonical, conversation: str, root, branch: str) -> Path:
+def write_binding(canonical, conversation: str, root, branch: str, *,
+                  user_id: int = 0) -> Path:
     """Atomically record CONVERSATION's lane ROOT under CANONICAL's Git directory."""
     path = record_path(canonical, conversation)
     if path is None:
@@ -114,6 +118,7 @@ def write_binding(canonical, conversation: str, root, branch: str) -> Path:
         'canonical': str(canonical_path),
         'root': str(root_path),
         'branch': str(branch or ''),
+        'userId': int(user_id) if int(user_id or 0) > 0 else 0,
         'updatedAt': int(time.time()),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -145,6 +150,26 @@ def clear_binding(canonical, conversation: str) -> bool:
         return False
     except OSError:
         return False
+
+
+def binding_for_root(canonical, root) -> Binding | None:
+    """The conversation bound to ROOT, when one record names it."""
+    common = common_dir(canonical)
+    if common is None:
+        return None
+    target = Path(root).expanduser().resolve()
+    for path in (common / RECORD_DIR).glob(f'*{_RECORD_SUFFIX}'):
+        try:
+            payload = json.loads(path.read_text(encoding='utf-8'))
+            recorded = Path(str(payload.get('root') or '')).expanduser().resolve()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if recorded != target:
+            continue
+        conversation = str(payload.get('conversation') or '')
+        if conversation:
+            return read_binding(canonical, conversation)
+    return None
 
 
 def bound_roots(canonical, *, excluding: str = '') -> set[Path]:

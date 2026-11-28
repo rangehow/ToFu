@@ -101,15 +101,15 @@ def test_gateway_schema_teaches_search_execute_and_javascript_precisely():
     search = schemas[0]['function']
     batch = schemas[1]['function']
     assert 'only finds tools' in search['description']
-    assert 'call execute' in search['description']
+    assert 'call `execute`' in search['description']
+    assert '`arguments` matching the returned `arguments_schema`' in search['description']
     search_properties = search['parameters']['properties']
     assert search_properties['query']['maxLength'] == 512
     assert search_properties['namespace']['maxLength'] == 128
     assert search_properties['cursor']['maxLength'] == 128
     properties = batch['parameters']['properties']
-    assert set(properties) == {'calls', 'execution', 'input'}
+    assert set(properties) == {'calls', 'input'}
     assert properties['calls']['maxItems'] == 16
-    assert set(properties['execution']['enum']) == {'auto', 'sequential', 'parallel'}
     assert not re.search(r'\b(?:JS|JavaScript)\b', batch['description'])
     assert 'permissions' in batch['description'].lower()
     assert 'approvals' in batch['description'].lower()
@@ -117,7 +117,7 @@ def test_gateway_schema_teaches_search_execute_and_javascript_precisely():
 
     program = gateway_tool_schemas(include_program_action=True)[1]['function']
     assert program['name'] == EXECUTE_NAME
-    assert set(program['parameters']['properties']) == {'calls', 'execution', 'input'}
+    assert set(program['parameters']['properties']) == {'calls', 'input'}
     description = program['description']
     assert re.search(r'\b(?:JS|JavaScript)\b', description)
     assert 'tools.invoke(name,args)' in description
@@ -170,19 +170,20 @@ def test_named_tool_choice_restores_only_its_live_authorized_schema(name):
 
 def test_search_result_names_the_stable_execution_gateway():
     result = search_executable_catalog([_tool('read_doc')], 'read document')
-    assert result['execute_with'] == EXECUTE_TOOLS_NAME
-    assert result['notice'] == (
+    assert result['execute_with'] == EXECUTE_NAME
+    assert 'Call execute' in result['notice']
+    assert 'arguments_schema' in result['notice']
+    assert 'execute_tools' not in result['notice']
+    empty = search_executable_catalog([], 'read document')
+    assert empty['execute_with'] == EXECUTE_NAME
+    assert empty['notice'] == result['notice']
+    legacy = search_executable_catalog(
+        [_tool('read_doc')], 'read document',
+        execution_gateway=EXECUTE_TOOLS_NAME)
+    assert legacy['execute_with'] == EXECUTE_TOOLS_NAME
+    assert legacy['notice'] == (
         "Call execute_tools with a result's exact name and arguments matching "
         'arguments_schema.')
-    empty = search_executable_catalog([], 'read document')
-    assert empty['execute_with'] == EXECUTE_TOOLS_NAME
-    assert empty['notice'] == result['notice']
-    unified = search_executable_catalog(
-        [_tool('read_doc')], 'read document', execution_gateway=EXECUTE_NAME)
-    assert unified['execute_with'] == EXECUTE_NAME
-    assert 'execute' in unified['notice']
-    assert 'arguments_schema' in unified['notice']
-    assert 'execute_tools' not in unified['notice']
 
 
 def test_batch_only_search_notice_does_not_offer_disabled_javascript(monkeypatch):

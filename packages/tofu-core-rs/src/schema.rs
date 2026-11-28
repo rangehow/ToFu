@@ -1339,12 +1339,108 @@ fn project_decoded_result_schema(keep: &mut Msg) -> Result<()> {
     }
 }
 
+// Canonical key order (`lib/tools/wire_schema.py`): the same semantics must
+// serialize to the same provider bytes regardless of producer insertion order.
+const TOOL_KEY_ORDER: &[&str] = &[
+    "type",
+    "function",
+    "name",
+    "description",
+    "input_schema",
+    "parameters",
+    "strict",
+    "cache_control",
+];
+const FUNCTION_KEY_ORDER: &[&str] = &["name", "description", "parameters", "strict"];
+const SCHEMA_ROOT_KEY_ORDER: &[&str] = &[
+    "type",
+    "description",
+    "title",
+    "properties",
+    "required",
+    "additionalProperties",
+    "patternProperties",
+    "items",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "not",
+    "$defs",
+    "$ref",
+];
+
+fn ordered_keys(node: &Map<String, Value>, order: &[&str]) -> Vec<String> {
+    let known: std::collections::HashSet<&str> = order.iter().copied().collect();
+    let mut keys: Vec<String> = order
+        .iter()
+        .filter(|key| node.contains_key(**key))
+        .map(|key| (*key).to_owned())
+        .collect();
+    let mut unknown: Vec<String> = node
+        .keys()
+        .filter(|key| !known.contains(key.as_str()))
+        .cloned()
+        .collect();
+    unknown.sort();
+    keys.extend(unknown);
+    keys
+}
+
+fn canonical_dict(node: &Map<String, Value>, order: &[&str]) -> Map<String, Value> {
+    let keys = ordered_keys(node, order);
+    if keys.iter().eq(node.keys()) {
+        return node.clone();
+    }
+    let mut out = Map::with_capacity(node.len());
+    for key in keys {
+        out.insert(key.clone(), node[&key].clone());
+    }
+    out
+}
+
+fn canonical_schema(node: &Map<String, Value>) -> Map<String, Value> {
+    canonical_dict(node, SCHEMA_ROOT_KEY_ORDER)
+}
+
+fn canonical_function(node: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = canonical_dict(node, FUNCTION_KEY_ORDER);
+    if let Some(Value::Object(parameters)) = out.get("parameters").cloned() {
+        out.insert(
+            "parameters".to_owned(),
+            Value::Object(canonical_schema(&parameters)),
+        );
+    }
+    out
+}
+
+fn canonicalize_tool_definition(tool: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = canonical_dict(tool, TOOL_KEY_ORDER);
+    if let Some(Value::Object(function)) = out.get("function").cloned() {
+        out.insert(
+            "function".to_owned(),
+            Value::Object(canonical_function(&function)),
+        );
+    }
+    for key in ["parameters", "input_schema"] {
+        if let Some(Value::Object(schema)) = out.get(key).cloned() {
+            out.insert(key.to_owned(), Value::Object(canonical_schema(&schema)));
+        }
+    }
+    out
+}
+
 /// `sanitize_wire_tools`: the provider-compatible tools in order, plus every
-/// tool the boundary dropped.
-pub fn sanitize_wire_tools(tools: &[Value], model: &str) -> Result<(Vec<Value>, Vec<Isolated>)> {
+/// tool the boundary dropped. Requests that reuse the task's settled rows keep
+/// their previous bytes, so `canonicalize` is false on that path.
+pub fn sanitize_wire_tools_with(
+    tools: &[Value],
+    model: &str,
+    canonicalize: bool,
+) -> Result<(Vec<Value>, Vec<Isolated>)> {
     let kimi = is_kimi(model);
     let mut out = Vec::with_capacity(tools.len());
     let mut dropped = Vec::new();
+    let mut kept_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     for tool in tools {
         let Value::Object(source) = tool else {
             dropped.push(isolated(
@@ -1388,13 +1484,29 @@ pub fn sanitize_wire_tools(tools: &[Value], model: &str) -> Result<(Vec<Value>, 
             dropped.push(isolated(&name, "invalid_schema", error));
             continue;
         }
-        if keep.get("type").and_then(Value::as_str) != Some("function") {
+        if !kept_names.insert(name.clone()) {
+            dropped.push(isolated(
+                &name,
+                "duplicate_name",
+                "another entry already defines this provider name".to_owned(),
+            ));
+            continue;
+        }
+        let repaired_type = keep.get("type").and_then(Value::as_str) != Some("function");
+        if repaired_type {
             keep.insert("type".to_owned(), json!("function"));
         }
         project_decoded_result_schema(&mut keep)?;
+        if canonicalize {
+            keep = canonicalize_tool_definition(&keep);
+        }
         out.push(Value::Object(keep));
     }
     Ok((out, dropped))
+}
+
+pub fn sanitize_wire_tools(tools: &[Value], model: &str) -> Result<(Vec<Value>, Vec<Isolated>)> {
+    sanitize_wire_tools_with(tools, model, true)
 }
 
 #[cfg(test)]

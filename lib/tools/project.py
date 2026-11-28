@@ -11,6 +11,7 @@ PROJECT_TOOL_SEARCH_FILES = {
         "name": "search_files",
         "description": (
             "Search project file content and return paths, line numbers, and matches. "
+            "Provide `pattern` for one search or `searches` for a batch. "
             "Prefer this over shell grep/rg: a persistent file index plus ripgrep over "
             "exact candidates avoids recursive walks on huge/network (FUSE) trees, "
             "includes hidden files, skips ignored paths unless `path` is inside one, "
@@ -64,15 +65,16 @@ PROJECT_TOOL_FIND = {
     "function": {
         "name": "find_files",
         "description": (
-            "Find files by name pattern (glob) in the project. Useful for discovering "
-            "test files, configs, etc.\n\n"
-            "**Prefer this over ``run_command find``** — find_files is served from a "
+            "Find files by name pattern (glob) in the project. Provide `pattern` for "
+            "one search or `searches` for a batch. Useful for discovering test files, "
+            "configs, etc.\n\n"
+            "**Prefer this over `run_command find`** — find_files is served from a "
             "persistent project file index (near-instant even on huge or network-mounted "
-            "trees), supports ``max_results``, includes hidden files, and auto-filters "
+            "trees), supports `max_results`, includes hidden files, and auto-filters "
             "ignored paths (node_modules, .venv, .gitignore matches, etc.) unless "
-            "``path`` points inside one.\n\n"
-            "For MULTIPLE searches, provide a 'searches' array — each entry has the same "
-            "fields as the top-level parameters. Batch mode cuts round trips."
+            "`path` points inside one.\n\n"
+            "Batch entries have the same fields as the top-level parameters; batch mode "
+            "cuts round trips."
         ),
         "parameters": {
             "type": "object",
@@ -413,16 +415,19 @@ PROJECT_TOOL_RUN_COMMAND = {
     "function": {
         "name": "run_command",
         "description": (
-            "Run builds, tests, lint, installs, Git or pipelines; returns stdout/stderr. "
+            "Run system commands: builds, tests, lint, installs, Git, pipelines; returns stdout/stderr. "
+            "Do not use it to read, search, or edit repository files: use `read_files`, "
+            "`search_files`, `find_files`, `edit_file`, `write_file` for repository data. "
+            "A filesystem `grep` segment uses a bounded FUSE-safe engine or returns a "
+            "`search_files` translation; `rg` and `git grep` are not intercepted, and "
+            "filtering another command's output is allowed. "
+            "`browser_download_url_to_server` handles authenticated browser downloads. "
+            "Text helpers: `sd`, `mlr`, `goawk`.\n\n"
             f"NO timeout: {RUN_COMMAND_STOP} "
             f"{RUN_COMMAND_HANDOFF}"
             "Avoid waiting for stdin.\n\n"
             f"{RUN_COMMAND_START}; no persistent shell or environment changes. "
             "Start with `cd <dir> && ` to run elsewhere.\n\n"
-            "Use `read_files`, `search_files`, `find_files`, `edit_file`, `write_file` for repository data. "
-            "Filesystem grep uses a bounded FUSE-safe engine or returns a `search_files` translation; "
-            "filtering command output is allowed. `browser_download_url_to_server` handles authenticated "
-            "browser downloads. Text helpers: `sd`, `mlr`, `goawk`.\n\n"
             "Never use a shell no-op as a placeholder (`true`, `:`, `exit 0`); repetition is a tool loop."
         ),
         "parameters": {

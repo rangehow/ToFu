@@ -11,7 +11,7 @@ from lib.tasks_pkg.context_composer import ComposeRequest
 from lib.tasks_pkg.context_composer._providers import _programmatic_guidance
 from lib.tasks_pkg.orchestrator._tool_assembly_prep import attach_gateway_contract_documents
 from lib.tasks_pkg.orchestrator._tool_request_metadata import attach_tool_request_metadata
-from lib.tools.gateway import tool_schema_fingerprint
+from lib.tools.gateway import search_tools_schema, tool_schema_fingerprint
 
 pytestmark = pytest.mark.unit
 
@@ -40,8 +40,7 @@ def assert_local_execute(body, *, program):
     action = next((t.get('function') or t) for t in body['tools']
                   if (t.get('function') or t).get('name') == 'execute')
     params = action.get('parameters') or action.get('input_schema')
-    assert set(params['properties']) == {'calls', 'execution', 'input'}
-    assert 'parallel' in params['properties']['execution']['enum']
+    assert set(params['properties']) == {'calls', 'input'}
     description = action['description']
     assert bool(re.search(r'\b(?:JS|JavaScript)\b', description)) == program
 
@@ -167,3 +166,9 @@ def test_auto_code_api_request_preserves_direct_tools_and_json_discovery():
     sink = body['_tool_orchestration_decision_sink']
     assert sink['programmaticExposure'] == 'additive'
     assert sink['programmaticCodeApi']['reason'] == 'code_api_required_direct_tools'
+
+
+def test_search_tools_description_names_execute_arguments_not_arguments_schema():
+    description = search_tools_schema()['function']['description']
+    assert '`arguments` matching the returned `arguments_schema`' in description
+    assert "exact name and arguments_schema" not in description

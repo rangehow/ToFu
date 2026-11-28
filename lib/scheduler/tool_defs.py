@@ -230,11 +230,12 @@ TIMER_TOOL_CREATE = {
         "name": "timer_create",
         "description": (
             "Start a readiness watcher that injects one continuation. "
-            "For deferred follow-ups. Cron/once jobs use "
-            "schedule_create. Durable single-shot: return "
-            "immediately; do not wait or poll manually. Survives tasks and server restarts. "
-            "timer_manage exposes evidence; ready starts a fresh authoritative turn with "
-            "continuation_message and auto-disables when ready.\n"
+            "For deferred follow-ups. Cron/once jobs use `schedule_create`, and "
+            "`timer_manage` exposes evidence; find either with `search_tools` if "
+            "it is not directly visible. Durable single-shot: return immediately; "
+            "do not wait or poll manually. Survives tasks and server restarts. "
+            "Ready starts a fresh authoritative turn with continuation_message "
+            "and auto-disables when ready.\n"
             "Only self-resolving external conditions (CI/job/file/download), "
             "never a human-only action such as restarting/redeploying this Tofu "
             "server; stop and ask the user, verify after they act. Polls are "

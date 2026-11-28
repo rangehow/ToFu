@@ -147,6 +147,25 @@ def clear_binding(canonical, conversation: str) -> bool:
         return False
 
 
+def bound_roots(canonical, *, excluding: str = '') -> set[Path]:
+    """Lane roots bound to a conversation; EXCLUDING may release its own lane."""
+    common = common_dir(canonical)
+    if common is None:
+        return set()
+    roots: set[Path] = set()
+    for path in (common / RECORD_DIR).glob(f'*{_RECORD_SUFFIX}'):
+        try:
+            payload = json.loads(path.read_text(encoding='utf-8'))
+            if excluding and str(payload.get('conversation') or '') == str(excluding):
+                continue
+            root = Path(str(payload.get('root') or '')).expanduser().resolve()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if root.is_dir():
+            roots.add(root)
+    return roots
+
+
 def clear_path_bindings(canonical, root) -> int:
     """Remove every record pointing at ROOT, so a reused lane path starts clean."""
     common = common_dir(canonical)

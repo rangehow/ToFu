@@ -10,8 +10,8 @@ Responsibility
 
 Entry points
     ``main(argv=None, *, cwd=None, environ=None) -> int``. Commands: ``new``,
-    ``restore``, ``use``, ``release``, ``status``, ``save``, ``remove``, ``list``,
-    ``prepare-spare``. When the command runs under a task command environment
+    ``restore``, ``use``, ``release``, ``status``, ``save``, ``remove``, ``cleanup``,
+    ``list``, ``prepare-spare``. When the command runs under a task command environment
     (``TOFU_CONV_ID``), ``new``/``restore``/``use`` also record the lane as that
     conversation's workspace; the task layer restores it on the next tool call.
 
@@ -22,12 +22,13 @@ Contract: docs/modules/project_integration.md, "Lanes".
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
 from typing import Any, Mapping
 
-_BOUND_COMMANDS = frozenset({'new', 'restore', 'save', 'use'})
+_BOUND_COMMANDS = frozenset({'cleanup', 'new', 'restore', 'save', 'use'})
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -56,6 +57,14 @@ def _parser() -> argparse.ArgumentParser:
     remove = commands.add_parser('remove', help='remove a lane that holds no work')
     remove.add_argument('branch', help='lane branch to remove')
 
+    cleanup = commands.add_parser(
+        'cleanup', help='retire lanes whose work is already merged')
+    cleanup.add_argument('--dry-run', action='store_true',
+                         help='report the plan without changing anything')
+    cleanup.add_argument('--force', action='store_true',
+                         help='also sweep lanes still bound to a conversation')
+    cleanup.add_argument('--json', action='store_true', help='print the full report as JSON')
+
     commands.add_parser('list', help='show divergence and uncommitted files')
     commands.add_parser('prepare-spare', help='prepare the next lane checkout')
     return parser
@@ -64,13 +73,37 @@ def _parser() -> argparse.ArgumentParser:
 def _format_lanes(rows: list[dict[str, Any]], bound: str = '') -> list[str]:
     if not rows:
         return ['no lanes']
-    return [
-        f"{'*' if bound and row['checkout'] == bound else ' '}"
-        f"{row['branch']}  ahead={row['ahead']} behind={row['behind']} "
-        f"uncommitted={row['uncommitted']} "
-        f"saved={row['savedWork'] or '-'}  {row['checkout']}"
-        for row in rows
-    ]
+    lines = []
+    for row in rows:
+        checkout = row['checkout'] or (
+            f"(saved only; lane.py restore {row['branch']})")
+        lines.append(
+            f"{'*' if bound and row['checkout'] == bound else ' '}"
+            f"{row['branch']}  ahead={row['ahead']} behind={row['behind']} "
+            f"uncommitted={row['uncommitted']} "
+            f"saved={row['savedWork'] or '-'}  {checkout}")
+    return lines
+
+
+def _format_cleanup(result: dict[str, Any]) -> list[str]:
+    if result.get('busy'):
+        return ['lane cleanup: another sweep is running; nothing changed']
+    dry = bool(result.get('dryRun'))
+    lines = []
+    for item in result.get('cleaned') or ():
+        action = item.get('outcome') or 'cleaned'
+        lines.append(f"{'would clean' if dry else 'cleaned'} {item['branch']}: {action}")
+    for item in result.get('saved') or ():
+        where = item.get('checkout') or 'saved ref only'
+        kept = '; checkout kept' if item.get('kept') else ''
+        lines.append(
+            f"{'would save' if dry else 'saved'} {item['branch']} at "
+            f"{item.get('wip') or '?'} ({where}){kept}; restore with "
+            f"`lane.py restore {item['branch']}`")
+    for item in result.get('kept') or ():
+        extra = f" ({item['ahead']} ahead)" if item.get('ahead') else ''
+        lines.append(f"kept {item['branch']}: {item.get('reason')}{extra}")
+    return lines or ['lane cleanup: nothing to clean']
 
 
 def _conversation(environ: Mapping[str, str]) -> str:
@@ -125,6 +158,14 @@ def _dispatch(args: argparse.Namespace, cwd: Path, lanes: Any,
         # One invocation resolves its Repository once: creation and the next
         # spare preparation share that identity (docs/modules/project_integration.md).
         repo = lanes.repository(cwd)
+        try:
+            sweep = lanes.cleanup_merged_lanes(
+                repo.top, repo=repo, active_conversation=_conversation(environ))
+            if sweep.get('cleaned') or sweep.get('saved') or sweep.get('kept'):
+                for line in _format_cleanup(sweep):
+                    print(f'lane sweep: {line}', file=sys.stderr)
+        except Exception:  # a sweep is advice; lane creation remains primary
+            pass
         checkout, _recycled = lanes.create_lane(
             repo.top, args.branch, base=args.base, repo=repo)
         _clear_path(cwd, checkout, lanes, repo)
@@ -192,6 +233,16 @@ def _dispatch(args: argparse.Namespace, cwd: Path, lanes: Any,
     if args.command == 'save':
         checkout = Path(args.checkout) if args.checkout else cwd
         print(lanes.save_wip(checkout) or 'no uncommitted work')
+        return 0
+    if args.command == 'cleanup':
+        result = lanes.cleanup_merged_lanes(
+            cwd, dry_run=args.dry_run, force=args.force,
+            active_conversation=_conversation(environ))
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        else:
+            for line in _format_cleanup(result):
+                print(line)
         return 0
     if args.command == 'remove':
         checkout, outcome = lanes.remove_lane(cwd, args.branch)

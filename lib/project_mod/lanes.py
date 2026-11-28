@@ -16,8 +16,9 @@ Responsibility
 
 Entry points
     ``create_lane``, ``restore_lane``, ``remove_lane``, ``retire_lane``, ``save_wip``,
-    ``save_task_lanes``, ``list_lanes``, ``drop_wip``, ``repository``,
-    ``is_lane``, ``bound_task_checkout``, ``prepare_spare``, ``ensure_next_spare``.
+    ``cleanup_merged_lanes``, ``save_task_lanes``, ``list_lanes``, ``drop_wip``,
+    ``repository``, ``is_lane``, ``bound_task_checkout``, ``prepare_spare``,
+    ``ensure_next_spare``.
     CLI: ``lib.project_mod.lane_cli`` (``python -m``, wrapped for the documented
     command spelling by the export-excluded ``scripts/lane.py``); ``new`` and
     ``restore`` call ``ensure_next_spare``; ``scripts/git_land.py`` retires a
@@ -31,6 +32,7 @@ Contract: docs/modules/project_integration.md, "Lanes".
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import fcntl
 import hashlib
@@ -293,14 +295,28 @@ def create_lane(path, branch: str, base: str | None = None,
 
 
 def restore_lane(path, branch: str) -> tuple[Path, str]:
-    """Give BRANCH a checkout again, reapplying its saved uncommitted work."""
+    """Give BRANCH a checkout again, reapplying its saved uncommitted work.
+
+    A branch removed after landing can still be recovered from its WIP ref: the
+    ref's parent becomes the branch and the saved tree is reapplied. This keeps
+    a retired merged lane's leftover work discoverable with ``lane.py list``.
+    """
     repo = repository(path)
     for item in checkouts(repo):
         if item.branch == branch:
             return item.path, 'its checkout already exists'
+    wip = _git(repo.top, 'rev-parse', '--verify', '--quiet', WIP_REF_PREFIX + branch,
+               check=False).stdout.strip()
     tip = _branch_tip(repo, branch)
+    recovered = False
     if not tip:
-        raise LaneError(f'branch {branch} does not exist')
+        if not wip:
+            raise LaneError(f'branch {branch} does not exist')
+        parent = _git(repo.top, 'rev-parse', '-q', '--verify', f'{wip}^', check=False).stdout.strip()
+        if not parent:
+            raise LaneError(f'saved work {wip[:12]} for {branch} has no parent commit')
+        _git(repo.top, 'branch', '--quiet', branch, parent)
+        tip, recovered = parent, True
     root = lane_root(repo)
     target = _free_path(root, branch)
     if _take_spare(root, target):
@@ -308,16 +324,16 @@ def restore_lane(path, branch: str) -> tuple[Path, str]:
     else:
         _git(repo.top, 'worktree', 'add', '-q', str(target), branch)
     _bridge(repo, target)
-    wip = _git(repo.top, 'rev-parse', '--verify', '--quiet', WIP_REF_PREFIX + branch,
-               check=False).stdout.strip()
     if not wip:
-        return target, 'restored; no uncommitted work was saved'
+        return target, ('recovered the branch from its saved work; no working tree was saved'
+                        if recovered else 'restored; no uncommitted work was saved')
     if _git(repo.top, 'rev-parse', f'{wip}^').stdout.strip() != tip:
         return target, (f'restored; the saved uncommitted work ({wip[:12]}) predates the '
                         f'branch tip, inspect it with `git show {wip[:12]}`')
     _git(target, 'read-tree', '-m', '-u', 'HEAD', wip)
     _git(target, 'reset', '-q')
-    return target, 'restored with its saved uncommitted work'
+    return target, ('recovered the branch and its saved uncommitted work'
+                    if recovered else 'restored with its saved uncommitted work')
 
 
 def capture_working_tree(checkout) -> tuple[str, str]:
@@ -389,7 +405,8 @@ def retire_lane(repo: Repository, checkout: Path, tip: str) -> str:
     root = Path(os.path.realpath(lane_root(repo)))
     # Only the directory new lanes come from can reuse a spare; a lane placed
     # elsewhere (an earlier placement, the in-repository fallback) is removed.
-    if Path(os.path.realpath(checkout)).parent == root and has_free_space(root):
+    if (Path(os.path.realpath(checkout)).parent == root and has_free_space(root)
+            and not any(root.glob(f'{_SPARE_PREFIX}*'))):
         _git(checkout, 'checkout', '-q', '--detach', tip)
         move_checkout(checkout, root / f'{_SPARE_PREFIX}{uuid.uuid4().hex[:12]}')
         return 'spare'
@@ -433,6 +450,223 @@ def remove_lane(path, branch: str) -> tuple[Path, str]:
     return checkout, outcome
 
 
+def _branch_contained(repo: Repository, trunk: str, branch: str) -> tuple[bool, int]:
+    """Whether BRANCH's commits are all in TRUNK, by ancestry or patch identity."""
+    tip = _branch_tip(repo, branch)
+    if not tip:
+        return False, 0
+    if _git(repo.top, 'merge-base', '--is-ancestor', tip, trunk,
+            check=False).returncode == 0:
+        return True, 0
+    ahead_total = int(_git(repo.top, 'rev-list', '--count', f'{trunk}..{branch}',
+                           check=False).stdout or 0)
+    merges = int(_git(repo.top, 'rev-list', '--count', '--merges', f'{trunk}..{branch}',
+                      check=False).stdout or 0)
+    if merges:
+        return False, ahead_total
+    cherry = _git(repo.top, 'cherry', trunk, branch, check=False)
+    if cherry.returncode:
+        return False, 1
+    ahead = sum(1 for line in cherry.stdout.splitlines() if line.startswith('+'))
+    return ahead == 0, ahead
+
+
+def _wip_contained(repo: Repository, trunk: str, wip: str) -> bool:
+    """Whether WIP's patch is empty or already present on TRUNK."""
+    if not wip:
+        return True
+    if _git(repo.top, 'diff', '--quiet', f'{wip}^', wip, check=False).returncode == 0:
+        return True
+    cherry = _git(repo.top, 'cherry', trunk, wip, check=False)
+    if cherry.returncode:
+        return False
+    return not any(line.startswith('+') for line in cherry.stdout.splitlines())
+
+
+@contextlib.contextmanager
+def _cleanup_lock(repo: Repository):
+    """One sweep at a time; a concurrent sweep returns ``busy`` and changes nothing."""
+    try:
+        handle = open(repo.common / 'tofu-lanes-cleanup.lock', 'a+')
+    except OSError:
+        yield False
+        return
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+def cleanup_merged_lanes(path, *, repo: Repository | None = None, dry_run: bool = False,
+                         force: bool = False, active_conversation: str = '',
+                         skip_branches: set[str] | frozenset[str] = frozenset()) -> dict:
+    """Retire merged lanes; preserve, surface and report every unmerged byte.
+
+    A merged branch's clean checkout becomes a spare and its branch is deleted.
+    Uncommitted bytes are captured at the WIP ref first: a patch already on
+    trunk is dropped, otherwise the checkout is still recycled but the branch
+    and WIP ref remain for ``restore_lane``. A branch with unlanded commits
+    keeps its checkout and is reported. WIP-only refs are swept too.
+    """
+    repo = repo or repository(path)
+    trunk = _trunk(repo)
+    result: dict = {'dryRun': dry_run, 'busy': False, 'force': force,
+                    'cleaned': [], 'saved': [], 'kept': []}
+    with _cleanup_lock(repo) as locked:
+        if not locked:
+            result['busy'] = True
+            return result
+        active = set()
+        if not force:
+            try:
+                from lib.project_mod.workspace_binding import bound_roots
+                active = bound_roots(repo.top, excluding=active_conversation)
+            except Exception:
+                active = set()
+        seen: set[str] = set()
+        cwd = Path(os.path.realpath(Path.cwd()))
+        for item in checkouts(repo):
+            if not is_lane(repo, item.path) or not item.branch:
+                continue
+            branch = item.branch
+            seen.add(branch)
+            checkout = Path(os.path.realpath(item.path))
+            if cwd == checkout or cwd.is_relative_to(checkout):
+                result['kept'].append({'branch': branch, 'checkout': str(item.path),
+                                       'reason': 'current-checkout'})
+                continue
+            if branch in skip_branches:
+                result['kept'].append({'branch': branch, 'checkout': str(item.path),
+                                       'reason': 'requested'})
+                continue
+            if Path(item.path).resolve() in active:
+                result['kept'].append({'branch': branch, 'checkout': str(item.path),
+                                       'reason': 'active-binding'})
+                continue
+            merged, ahead = _branch_contained(repo, trunk, branch)
+            if not merged:
+                result['kept'].append({'branch': branch, 'checkout': str(item.path),
+                                       'reason': 'unmerged-commits', 'ahead': ahead})
+                continue
+            wip_ref = WIP_REF_PREFIX + branch
+            wip = _git(repo.top, 'rev-parse', '--verify', '--quiet', wip_ref,
+                       check=False).stdout.strip()
+            status = _git(item.path, 'status', '--porcelain', '--untracked-files=normal',
+                          check=False)
+            if status.returncode:
+                result['kept'].append({'branch': branch, 'checkout': str(item.path),
+                                       'reason': 'status-failed',
+                                       'detail': status.stderr.strip()[:300]})
+                continue
+            dirty = bool(status.stdout.strip())
+            wip_unmerged = bool(wip) and not _wip_contained(repo, trunk, wip)
+            if dry_run:
+                if dirty:
+                    result['saved'].append({'branch': branch, 'checkout': str(item.path),
+                                            'wip': (wip or '')[:12], 'kept': True,
+                                            'reason': 'unmerged-working-tree',
+                                            'outcome': 'would-save'})
+                elif wip_unmerged:
+                    result['saved'].append({'branch': branch, 'checkout': str(item.path),
+                                            'wip': wip[:12], 'outcome': 'would-save'})
+                else:
+                    result['cleaned'].append({'branch': branch, 'checkout': str(item.path),
+                                              'outcome': 'would-clean'})
+                continue
+            saved_wip = ''
+            if dirty:
+                try:
+                    saved_wip = save_wip(item.path) or ''
+                except (LaneError, OSError) as error:
+                    result['kept'].append({'branch': branch, 'checkout': str(item.path),
+                                           'reason': 'save-failed',
+                                           'detail': str(error)[:300]})
+                    continue
+                if saved_wip:
+                    wip_unmerged = not _wip_contained(repo, trunk, saved_wip)
+                if not force:
+                    # Uncommitted bytes are unmerged work, not stale residue: save
+                    # them and leave the checkout for its writer. `--force` is the
+                    # explicit decision to recycle it after the save.
+                    result['saved'].append({
+                        'branch': branch, 'checkout': str(item.path),
+                        'wip': saved_wip[:12], 'kept': True,
+                        'reason': 'unmerged-working-tree', 'outcome': 'saved'})
+                    continue
+                tip = _branch_tip(repo, branch)
+                _git(item.path, 'reset', '--hard', tip)
+                _git(item.path, 'clean', '-fd')
+            tip = _branch_tip(repo, branch)
+            ancestor = _git(repo.top, 'merge-base', '--is-ancestor', tip, trunk,
+                            check=False).returncode == 0
+            outcome = retire_lane(repo, item.path, tip)
+            if outcome == 'kept':
+                result['kept'].append({'branch': branch, 'checkout': str(item.path),
+                                       'reason': 'retire-kept'})
+                continue
+            try:
+                from lib.project_mod.workspace_binding import clear_path_bindings
+                clear_path_bindings(repo.top, item.path)
+            except Exception:  # binding cleanup is advice; the checkout is already retired
+                pass
+            if wip_unmerged:
+                result['saved'].append({
+                    'branch': branch, 'checkout': str(item.path),
+                    'wip': (saved_wip or wip)[:12], 'outcome': outcome,
+                    'reason': 'unmerged-working-tree' if saved_wip else 'unmerged-wip'})
+                continue
+            deleted = _git(repo.top, 'branch', '-q', '-D' if not ancestor else '-d',
+                           branch, check=False)
+            if deleted.returncode:
+                result['kept'].append({'branch': branch, 'checkout': str(item.path),
+                                       'reason': 'branch-delete-failed',
+                                       'detail': deleted.stderr.strip()[:300]})
+                continue
+            if wip or saved_wip:
+                drop_wip(repo, branch)
+            result['cleaned'].append({'branch': branch, 'checkout': str(item.path),
+                                      'outcome': outcome})
+        for ref in _git(repo.top, 'for-each-ref', '--format=%(refname)',
+                        WIP_REF_PREFIX, check=False).stdout.splitlines():
+            branch = ref[len(WIP_REF_PREFIX):]
+            if not branch or branch in seen or branch in skip_branches:
+                continue
+            wip = _git(repo.top, 'rev-parse', '--verify', '--quiet', ref,
+                       check=False).stdout.strip()
+            if not wip:
+                continue
+            tip = _branch_tip(repo, branch)
+            if tip:
+                merged, ahead = _branch_contained(repo, trunk, branch)
+                if not merged:
+                    result['kept'].append({'branch': branch, 'checkout': '',
+                                           'reason': 'unmerged-commits', 'ahead': ahead,
+                                           'wip': wip[:12]})
+                    continue
+            contained = _wip_contained(repo, trunk, wip)
+            if dry_run:
+                result['cleaned' if contained else 'saved'].append(
+                    {'branch': branch, 'checkout': '', 'wip': wip[:12],
+                     'outcome': 'would-drop-wip' if contained else 'would-save'})
+                continue
+            if contained:
+                drop_wip(repo, branch)
+                result['cleaned'].append({'branch': branch, 'checkout': '',
+                                          'outcome': 'wip-dropped'})
+            else:
+                result['saved'].append({'branch': branch, 'checkout': '',
+                                        'wip': wip[:12], 'reason': 'unmerged-wip'})
+    return result
+
+
 def save_task_lanes(task: dict, *, capture=None) -> list[dict]:
     """Save the uncommitted work of every lane this task wrote in (integration radar records)."""
     saved = []
@@ -465,6 +699,24 @@ def list_lanes(path) -> list[dict]:
                       'behind': int(counts[0]) if len(counts) == 2 else None,
                       'ahead': int(counts[1]) if len(counts) == 2 else None,
                       'uncommitted': len(dirty), 'savedWork': saved[:12]})
+    seen = {lane['branch'] for lane in lanes}
+    for ref in _git(repo.top, 'for-each-ref', '--format=%(refname)',
+                    WIP_REF_PREFIX, check=False).stdout.splitlines():
+        branch = ref[len(WIP_REF_PREFIX):]
+        if not branch or branch in seen:
+            continue
+        wip = _git(repo.top, 'rev-parse', '--verify', '--quiet', ref,
+                   check=False).stdout.strip()
+        if not wip:
+            continue
+        tip = _branch_tip(repo, branch)
+        counts = (_git(repo.top, 'rev-list', '--left-right', '--count',
+                       f'{trunk}...refs/heads/{branch}', check=False).stdout.split()
+                  if tip else [])
+        lanes.append({'branch': branch, 'checkout': '',
+                      'behind': int(counts[0]) if len(counts) == 2 else None,
+                      'ahead': int(counts[1]) if len(counts) == 2 else None,
+                      'uncommitted': 0, 'savedWork': wip[:12]})
     return lanes
 
 
@@ -511,9 +763,14 @@ def _retire_unreachable_spares(repo: Repository, root: Path) -> None:
     """
     current = Path(os.path.realpath(root))
     for parent in _lane_parents(repo):
-        if parent == current or not parent.is_dir():
+        if not parent.is_dir():
             continue
-        for spare in sorted(parent.glob(f'{_SPARE_PREFIX}*')):
+        spares = sorted(parent.glob(f'{_SPARE_PREFIX}*'))
+        if parent == current:
+            # One warm checkout is all the next lane can take; extra retired
+            # lanes are removed, never accumulated as registered worktrees.
+            spares = spares[1:]
+        for spare in spares:
             _git(repo.top, 'worktree', 'remove', str(spare), check=False)
 
 

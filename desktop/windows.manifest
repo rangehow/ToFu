@@ -13,6 +13,17 @@
   dpiAware=true/pm covers Windows 7/8.1. Keep the Common Controls v6
   dependency and supportedOS list: supplying a manifest replaces
   PyInstaller's default one.
+
+  activeCodePage=UTF-8 (Windows 10 1903+) is the encoding equivalent: the ANSI
+  code page becomes 65001, so every locale-defaulted text open in the frozen
+  server decodes UTF-8. Without it a Chinese Windows (cp936) read Tofu's own
+  UTF-8 state as GBK and startup phase 5 died with
+  UnicodeDecodeError: 'gbk' codec can't decode byte 0x94. PYTHONUTF8 is not an
+  alternative: the PyInstaller bootloader pins utf8_mode=0, so the env var is
+  ignored in the shipped exe. Declaring the code page fixes the whole class at
+  the process boundary instead of auditing hundreds of call sites, and readers
+  of user project files already decode with errors='replace', so a legacy GBK
+  file degrades to mojibake instead of raising.
 -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity type="win32" name="Tofu.Desktop" version="1.0.0.0"/>
@@ -37,6 +48,7 @@
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
       <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
     </windowsSettings>
   </application>
   <dependency>

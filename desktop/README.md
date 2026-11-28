@@ -195,6 +195,19 @@ the frozen payload's revision, then check interactive uninstall. The installed
 app reports the **payload** revision; the installer SHA-256 distinguishes
 rewraps that use the same payload.
 
+### Language and encoding (Windows)
+
+`desktop/windows.manifest` declares `activeCodePage=UTF-8` (Windows 10 1903+),
+so the frozen process runs with ANSI code page 65001 and every
+locale-defaulted text read decodes UTF-8. Tofu always writes UTF-8; without
+this declaration a Chinese Windows (cp936) decoded its own state as GBK and
+startup phase 5 failed with `UnicodeDecodeError: 'gbk' codec can't decode byte
+0x94`. `PYTHONUTF8=1` is not a substitute: the PyInstaller bootloader pins
+`utf8_mode=0`, so the variable is ignored in the shipped exe. Readers of user
+project files keep `errors='replace'`, so a legacy GBK file shows mojibake
+instead of failing. Child processes inherit the UTF-8 code page, so a legacy
+tool that prints GBK is decoded with replacement characters.
+
 ## CI / Automated Builds
 
 A push to `main` triggers `.github/workflows/build-desktop.yml` when `VERSION`

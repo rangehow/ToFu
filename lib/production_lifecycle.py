@@ -338,7 +338,12 @@ class BootRunner:
         self._logger.error(
             '[Boot] startup phase %d/%d failed permanently (process stays '
             'up; POST /api/v4/boot/retry re-runs from here): %s',
-            spec.index, self._phase_total, self._error_message)
+            spec.index, self._phase_total, self._error_message,
+            # The latched message names the exception but never where it was
+            # raised. Without the traceback a shipped build reports only
+            # "UnicodeDecodeError: 'gbk' ..." and the guilty file is
+            # unrecoverable from the user's diagnostics.
+            exc_info=(type(exc), exc, exc.__traceback__))
         self._mark_done()
         if self._on_failed is not None:
             self._on_failed(self)

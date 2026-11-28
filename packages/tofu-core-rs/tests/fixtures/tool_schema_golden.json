@@ -12,53 +12,7 @@
  "temperature": 1.0,
  "api_key": "sk-golden",
  "working_dir": "/",
- "gateway_profiles": [
-  {
-   "id": "catpaw",
-   "hosts": [
-    "mcli.internal.example.com"
-   ],
-   "provider_ids": [],
-   "traits": {
-    "anthropic_system_identity": {
-     "text": "You are Claude Code, Anthropic's official CLI for Claude.",
-     "accepted_prefix": "you are claude code"
-    },
-    "working_directory_header": "X-Working-Dir"
-   }
-  },
-  {
-   "id": "friday",
-   "hosts": [
-    "your-llm-gateway.example.com"
-   ],
-   "provider_ids": [
-    "yourprovider",
-    "example-corp"
-   ],
-   "traits": {
-    "anthropic_claude_tool_name_budget_bytes": 448,
-    "claude_cache_multipliers": {
-     "cacheWriteMul": 1.25,
-     "cacheWrite1hMul": 2.0,
-     "cacheReadMul": 0.1
-    },
-    "image_generation_api": "friday_async"
-   }
-  },
-  {
-   "id": "friday-keyword-filter",
-   "hosts": [
-    ".internal.example.com"
-   ],
-   "provider_ids": [
-    "example-corp*"
-   ],
-   "traits": {
-    "blocked_term_sanitize": true
-   }
-  }
- ],
+ "gateway_profiles": [],
  "messages": [
   {
    "role": "system",
@@ -1385,8 +1339,8 @@
        },
        "reply_to": {
         "type": "string",
-        "pattern": "^dx:(gid|uid|pid):[0-9]{1,32}/[0-9]{1,32}$",
-        "description": "大象 event ID to quote-reply to (same thread)."
+        "pattern": "^(dx:(gid|uid|pid):[0-9]{1,32}|wechat:(uid|gid):[a-z2-7]{1,128})/[0-9]{1,32}$",
+        "description": "Native quote: 大象 only, same-thread event ID. Personal 微信 IDs are accepted for an explicit reply_to_unsupported refusal; omit reply_to to send plain text instead."
        },
        "idempotency_key": {
         "type": "string",
@@ -1400,7 +1354,7 @@
        "attachments": {
         "type": "array",
         "minItems": 1,
-        "description": "Files to send with the text. On 大象 each goes as its own message: jpg, jpeg, png, gif and bmp as image messages that preview inline; pdf, ppt, pptx, doc, docx, xls, xlsx, csv, txt, zip and rar as file messages; each under 30 MiB (大象's documented upload limits; other types are refused, so zip them). On a platform without files (GitHub, 企业微信, QQ, 微信) the text names each file instead, with no type or size limit. A pptx exported from a Tofu deck (a slide deck URL, or a pptx beside its deck.pptd) also gets a PDF copy and one image per slide; docx, xlsx and other pptx files have no converter on this server, so the message says that no preview copy was made.",
+        "description": "Files to send with the text. On 大象 each goes as its own message: jpg, jpeg, png, gif and bmp as image messages that preview inline; pdf, ppt, pptx, doc, docx, xls, xlsx, csv, txt, zip and rar as file messages; each under 30 MiB (大象's documented upload limits; other types are refused, so zip them). On personal 微信, each original goes as a generic file without a generated preview. On a platform without files (GitHub, 企业微信, QQ) the text names each file instead, with no type or size limit. On 大象, a pptx exported from a Tofu deck (a slide deck URL, or a pptx beside its deck.pptd) also gets a PDF copy and one image per slide; docx, xlsx and other pptx files have no converter on this server, so the message says that no preview copy was made.",
         "items": {
          "type": "object",
          "additionalProperties": false,
@@ -1638,7 +1592,7 @@
         "type": "string",
         "minLength": 1,
         "maxLength": 2048,
-        "description": "set_model only: why the owner asked for this model change."
+        "description": "set_model only: why the model should change; audited (max 2000 characters when using standing delegation)."
        },
        "expected_revision": {
         "type": "integer",
@@ -1842,6 +1796,15 @@
         "type": "string",
         "minLength": 1,
         "maxLength": 65536
+       },
+       "board_task_keys": {
+        "type": "array",
+        "uniqueItems": true,
+        "items": {
+         "type": "string",
+         "pattern": "^[0-9a-f]{32}$"
+        },
+        "description": "Descriptive stable task-history keys of this assignment's owner/project/binding. Many assignments may cover the same keys. Absent means unknown, not inferred from titles; an empty list explicitly names no board tasks. Never grants scope or execution authority."
        },
        "acceptance": {
         "type": "array",
@@ -2077,11 +2040,6 @@
           "content"
          ]
         }
-       },
-       "atomic": {
-        "type": "boolean",
-        "default": true,
-        "description": "Preflight all edits before writing. False permits partial application."
        }
       },
       "required": [
@@ -2198,6 +2156,66 @@
    {
     "type": "function",
     "function": {
+     "name": "execute",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "calls": {
+        "type": "array",
+        "maxItems": 16,
+        "description": "Tool calls. Use a task-executable exact name and arguments that match its schema; search_tools is optional.",
+        "items": {
+         "type": "object",
+         "properties": {
+          "name": {
+           "type": "string"
+          },
+          "arguments": {
+           "type": "object"
+          },
+          "call_id": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "name",
+          "arguments"
+         ],
+         "additionalProperties": false
+        }
+       },
+       "input": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Raw JSON batch. JavaScript is disabled."
+       }
+      },
+      "additionalProperties": false
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "execute_program",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "code": {
+        "type": "string",
+        "minLength": 1
+       }
+      },
+      "required": [
+       "code"
+      ],
+      "additionalProperties": false
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
      "name": "execute_tools",
      "parameters": {
       "type": "object",
@@ -2234,6 +2252,10 @@
          "parallel"
         ],
         "default": "auto"
+       },
+       "program": {
+        "type": "string",
+        "description": "Async JavaScript function body. Await tool results, process them locally, then return compact evidence or tools.observe. Example: const rows=await tools.invoke(name,args); return rows.filter(r=>r.score>threshold).map(r=>r.id);"
        }
       },
       "additionalProperties": false
@@ -4449,13 +4471,6 @@
            "default": "0",
            "maxLength": 2048
           },
-          "limit": {
-           "type": "integer",
-           "minimum": 1,
-           "maximum": 65536,
-           "default": 8192,
-           "description": "UTF-8 bytes to return (1–65536); codepoints stay whole."
-          },
           "selector": {
            "type": "string",
            "maxLength": 1024,
@@ -4477,13 +4492,6 @@
         "type": "string",
         "default": "0",
         "maxLength": 2048
-       },
-       "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 65536,
-        "default": 8192,
-        "description": "UTF-8 bytes to return (1–65536); codepoints stay whole."
        },
        "selector": {
         "type": "string",
@@ -5695,6 +5703,13 @@
      "parameters": {
       "type": "object",
       "properties": {
+       "action": {
+        "enum": [
+         "open_repair_conversation",
+         "replace_own_binding"
+        ],
+        "description": "Global Router: open_repair_conversation (default). Running Project Lead: replace_own_binding only, without project_path, title or note, and with under_delegation=true."
+       },
        "project_path": {
         "type": "string",
         "minLength": 1,
@@ -5763,9 +5778,6 @@
        }
       },
       "required": [
-       "project_path",
-       "title",
-       "note",
        "reason",
        "idempotency_key"
       ],
@@ -5843,7 +5855,7 @@
         "items": {
          "type": "string",
          "minLength": 1,
-         "maxLength": 120
+         "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
         },
         "description": "Titles of the tasks on your task board (update_task_progress) this report is about, as written there. Optional; a title that matches no task leaves the report unlinked from it, never refused. When you complete a task without naming it in a delivery report, Tofu adds its final progress note as the task's work report."
        }
@@ -6232,11 +6244,24 @@
         "pattern": "\\S",
         "description": "Instead of source_turn_id: the steer_id of an owner message sent while you were replying (labelled 'Owner message sent while you were replying · steer_id=...'); that exact text is forwarded as their request. Not combined with source_turn_id, event_id or instruction_id."
        },
+       "owner_excerpt": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S",
+        "description": "Optional exact, contiguous part of the owner's source message that is this project's request. When one owner message contains work for more than one project, forward each project only its own part, verbatim; that part alone is delivered, so unrelated items cannot be read as this Project Router's task. Non-contiguous parts for one project are separate calls, one excerpt each. Parts that belong to no project stay with you and are never attached to a project forward. Omit only when the whole message belongs to this project. Not combined with instruction_id."
+       },
        "note": {
         "type": "string",
         "minLength": 1,
         "pattern": "\\S",
-        "description": "Optional context for the Project Router; for an instruction, the triggering event. Delivered separately as nonhuman context, never as part of the owner's request."
+        "description": "Optional context for the Project Router; for an instruction, the triggering event. Delivered inside the same request as labelled nonhuman reference, never as part of the owner's request and never as a task of its own."
+       },
+       "answers_question_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "pattern": "^hg_[A-Za-z0-9_-]+$",
+        "description": "When the owner's message answers a question (your ask_human card, or a Project Router question its notice relayed), that question's hg_ id. The forwarded request then names the question and restates it, so its Project Router cannot read the answer as a new instruction. Only a question this Global Router or the target Project Router asked is accepted. Not combined with instruction_id."
        },
        "instruction_id": {
         "type": "string",
@@ -7125,13 +7150,6 @@
         "minLength": 1,
         "maxLength": 255,
         "description": "An item id from search results, <relevant_memories> or a citation; returns that item and why it is believed."
-       },
-       "top_k": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 50,
-        "default": 30,
-        "description": "Maximum results."
        }
       },
       "required": [],
@@ -7152,12 +7170,6 @@
         "minLength": 1,
         "maxLength": 160,
         "description": "Short capability or workflow needed."
-       },
-       "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 8,
-        "default": 5
        },
        "online": {
         "type": "boolean",
@@ -7200,13 +7212,6 @@
            "type": "string",
            "default": "0",
            "maxLength": 2048
-          },
-          "limit": {
-           "type": "integer",
-           "minimum": 1,
-           "maximum": 20,
-           "default": 8,
-           "description": "Hits to return (1–20)."
           }
          },
          "required": [
@@ -7230,13 +7235,6 @@
         "type": "string",
         "default": "0",
         "maxLength": 2048
-       },
-       "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 20,
-        "default": 8,
-        "description": "Hits to return (1–20)."
        }
       },
       "additionalProperties": false
@@ -7751,11 +7749,6 @@
         "type": "string",
         "description": "Readiness regex over successful condition_command stdout; omit to use exit code 0."
        },
-       "poll_interval": {
-        "type": "integer",
-        "description": "Seconds between polls. Minimum 10. Default 60.",
-        "default": 60
-       },
        "max_polls": {
         "type": "integer",
         "description": "Polls before exhausted; default 120, 0=unlimited (caution).",
@@ -7985,17 +7978,17 @@
     "type": "function",
     "function": {
      "name": "update_search_settings",
-     "description": "SERVER-WIDE source blocklist: URLs no tool may reach (web_search listings, fetch_url, browser navigation, URLs in run_command). No arguments: PURE READ of the current list. block_domain/unblock_domain add or remove one normalized host; changes persist, hot-reload and affect every conversation. Block only when the user asks. Search limits are fixed defaults, not settings. Returns applied and rejected values and the new list; explain the outcome.",
+     "description": "SERVER-WIDE source blocklist for web_search listings, fetch_url and browser navigation. run_command scans literal URLs only, not a network sandbox. No arguments: PURE READ of the current list. block_domain/unblock_domain add or remove one source rule (host, optional port and path); www, ports and path scope are preserved. Changes persist, hot-reload and affect every conversation. Block only when the user asks. Search limits are fixed defaults, not settings. Returns applied and rejected values and the new list; explain the outcome.",
      "parameters": {
       "type": "object",
       "properties": {
        "block_domain": {
         "type": "string",
-        "description": "Host every tool must refuse, e.g. example.com."
+        "description": "Source rule to refuse, e.g. www.example.com:8443/private."
        },
        "unblock_domain": {
         "type": "string",
-        "description": "Blocked host to allow again."
+        "description": "The blocked source rule to remove (same host, port and path scope)."
        }
       }
      }
@@ -8011,13 +8004,11 @@
        "summary": {
         "type": "string",
         "minLength": 1,
-        "maxLength": 280,
-        "pattern": "^[^\\r\\n]*\\S[^\\r\\n]*$",
-        "description": "One sentence for the human on where things stand overall."
+        "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$",
+        "description": "Overall progress for the human. Required for the first board or a full replacement; omitted in a change-only update keeps it."
        },
        "tasks": {
         "type": "array",
-        "maxItems": 24,
         "items": {
          "type": "object",
          "additionalProperties": false,
@@ -8030,43 +8021,455 @@
           "title": {
            "type": "string",
            "minLength": 1,
-           "maxLength": 120,
-           "pattern": "^[^\\r\\n]*\\S[^\\r\\n]*$",
-           "description": "The task in the human's words."
+           "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
           },
           "status": {
+           "type": "string",
            "enum": [
             "pending",
             "in_progress",
             "completed",
             "cancelled"
-           ],
-           "description": "pending: not started; in_progress; completed; cancelled: dropped."
+           ]
           },
           "progress": {
            "type": "string",
            "minLength": 1,
-           "maxLength": 280,
-           "pattern": "^[^\\r\\n]*\\S[^\\r\\n]*$",
-           "description": "One line: what is done and what happens next."
+           "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+          },
+          "reason": {
+           "type": "string",
+           "minLength": 1,
+           "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+          },
+          "blocker": {
+           "description": "Typed, falsifiable claim about why a pending task is not being worked now (or what an in-progress task waits on). Exactly one kind, each carrying the exact thing that ends the wait: an active dispatch (starting/queued/running), a dependency pin, an external resource with its proving check and either the owner's action that obtains it or the limit when it cannot be obtained now, the owner's open decision plus its plain-language question, or a next action a Worker can start now. A free-text note (reason, progress) is supplemental prose and never satisfies this requirement.",
+           "oneOf": [
+            {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "kind",
+              "assignmentId"
+             ],
+             "description": "A Worker this board's Coordinator dispatched owns this task now: its birth is starting, or its execution is queued/pending/running.",
+             "properties": {
+              "kind": {
+               "const": "active_dispatch"
+              },
+              "assignmentId": {
+               "type": "string",
+               "minLength": 1,
+               "maxLength": 256,
+               "pattern": "^[^\\r\\n]+$",
+               "description": "Exact identifier a typed blocker points at: a dispatch assignment id or a question/guidance id."
+              }
+             }
+            },
+            {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "kind",
+              "assignmentId",
+              "revision"
+             ],
+             "description": "Another assignment this task waits on, pinned to the exact grant revision that must settle; the assignment must still be starting, queued, pending or running.",
+             "properties": {
+              "kind": {
+               "const": "blocked_by_dependency"
+              },
+              "assignmentId": {
+               "type": "string",
+               "minLength": 1,
+               "maxLength": 256,
+               "pattern": "^[^\\r\\n]+$",
+               "description": "Exact identifier a typed blocker points at: a dispatch assignment id or a question/guidance id."
+              },
+              "revision": {
+               "type": "integer",
+               "minimum": 1,
+               "description": "The depended assignment's grant revision the wait is pinned to; the write refuses an assignment at another revision or one that already settled."
+              }
+             }
+            },
+            {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "kind",
+              "resource",
+              "check",
+              "ownerAction"
+             ],
+             "description": "A thing outside the project that must arrive first, named exactly with the check that proves it is present, plus the one concrete action the owner does elsewhere to obtain it.",
+             "properties": {
+              "kind": {
+               "const": "needs_external_resource"
+              },
+              "resource": {
+               "type": "string",
+               "minLength": 1,
+               "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+              },
+              "check": {
+               "type": "string",
+               "minLength": 1,
+               "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+              },
+              "ownerAction": {
+               "type": "string",
+               "minLength": 1,
+               "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+              }
+             }
+            },
+            {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "kind",
+              "resource",
+              "check",
+              "unavailable",
+              "limit"
+             ],
+             "description": "A thing outside the project that cannot be obtained now. Terminal: the row is a limit, never a wait, and states what stays unverified.",
+             "properties": {
+              "kind": {
+               "const": "needs_external_resource"
+              },
+              "resource": {
+               "type": "string",
+               "minLength": 1,
+               "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+              },
+              "check": {
+               "type": "string",
+               "minLength": 1,
+               "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+              },
+              "unavailable": {
+               "const": true,
+               "description": "The resource cannot be obtained now; this row is a terminal limit."
+              },
+              "limit": {
+               "type": "string",
+               "minLength": 1,
+               "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+              }
+             }
+            },
+            {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "kind",
+              "questionId",
+              "question"
+             ],
+             "description": "The owner must decide; questionId is the ask_human card or guidance the answer arrives through, and question is the one-line question in plain language.",
+             "properties": {
+              "kind": {
+               "const": "needs_owner_decision"
+              },
+              "questionId": {
+               "type": "string",
+               "minLength": 1,
+               "maxLength": 256,
+               "pattern": "^[^\\r\\n]+$",
+               "description": "Exact identifier a typed blocker points at: a dispatch assignment id or a question/guidance id."
+              },
+              "question": {
+               "type": "string",
+               "minLength": 1,
+               "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+              }
+             }
+            },
+            {
+             "type": "object",
+             "additionalProperties": false,
+             "required": [
+              "kind",
+              "action"
+             ],
+             "description": "Nothing blocks it: the concrete action a Worker can start now.",
+             "properties": {
+              "kind": {
+               "const": "next_action"
+              },
+              "action": {
+               "type": "string",
+               "minLength": 1,
+               "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+              }
+             }
+            }
+           ]
           },
           "due": {
            "type": "string",
            "minLength": 16,
            "maxLength": 40,
            "pattern": "^\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}(:\\d{2}(\\.\\d{1,6})?)?(Z|[+-]\\d{2}:?\\d{2})?$",
-           "description": "Only for a promise: ISO 8601 date-time with offset, in the future. Example: 2026-11-09T23:20:00+08:00."
+           "description": "ISO 8601 date-time (with offset; without one it is the server's local time) by which the Coordinator committed to the owner that this task is done or reported. A task carrying it while pending or in_progress is an open commitment (docs/PROJECT_COORDINATION.md, Commitments on the task board)."
           }
          }
         },
-        "description": "The complete board in display order."
+        "description": "Complete replacement in display order. Use only to initialize, reorder, rename or explicitly remove rows. For an existing board, first read the complete current board in this turn; reconcile any changes before replacing it. List each intentionally omitted title in remove_titles."
+       },
+       "remove_titles": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "minLength": 1,
+         "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+        },
+        "description": "For a complete replacement only: explicitly list each task title omitted from the previously read board. Repeat a title for each omitted duplicate. Omit or use [] when no task is removed."
+       },
+       "changes": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "additionalProperties": false,
+         "required": [
+          "title"
+         ],
+         "minProperties": 2,
+         "properties": {
+          "title": {
+           "type": "string",
+           "minLength": 1,
+           "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+          },
+          "status": {
+           "type": "string",
+           "enum": [
+            "pending",
+            "in_progress",
+            "completed",
+            "cancelled"
+           ]
+          },
+          "progress": {
+           "type": "string",
+           "minLength": 1,
+           "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+          },
+          "reason": {
+           "anyOf": [
+            {
+             "type": "string",
+             "minLength": 1,
+             "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+            },
+            {
+             "type": "null"
+            }
+           ],
+           "description": "Set the note for the resulting status, or null to clear it. On status changes an omitted reason never carries forward."
+          },
+          "blocker": {
+           "anyOf": [
+            {
+             "description": "Typed, falsifiable claim about why a pending task is not being worked now (or what an in-progress task waits on). Exactly one kind, each carrying the exact thing that ends the wait: an active dispatch (starting/queued/running), a dependency pin, an external resource with its proving check and either the owner's action that obtains it or the limit when it cannot be obtained now, the owner's open decision plus its plain-language question, or a next action a Worker can start now. A free-text note (reason, progress) is supplemental prose and never satisfies this requirement.",
+             "oneOf": [
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "kind",
+                "assignmentId"
+               ],
+               "description": "A Worker this board's Coordinator dispatched owns this task now: its birth is starting, or its execution is queued/pending/running.",
+               "properties": {
+                "kind": {
+                 "const": "active_dispatch"
+                },
+                "assignmentId": {
+                 "type": "string",
+                 "minLength": 1,
+                 "maxLength": 256,
+                 "pattern": "^[^\\r\\n]+$",
+                 "description": "Exact identifier a typed blocker points at: a dispatch assignment id or a question/guidance id."
+                }
+               }
+              },
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "kind",
+                "assignmentId",
+                "revision"
+               ],
+               "description": "Another assignment this task waits on, pinned to the exact grant revision that must settle; the assignment must still be starting, queued, pending or running.",
+               "properties": {
+                "kind": {
+                 "const": "blocked_by_dependency"
+                },
+                "assignmentId": {
+                 "type": "string",
+                 "minLength": 1,
+                 "maxLength": 256,
+                 "pattern": "^[^\\r\\n]+$",
+                 "description": "Exact identifier a typed blocker points at: a dispatch assignment id or a question/guidance id."
+                },
+                "revision": {
+                 "type": "integer",
+                 "minimum": 1,
+                 "description": "The depended assignment's grant revision the wait is pinned to; the write refuses an assignment at another revision or one that already settled."
+                }
+               }
+              },
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "kind",
+                "resource",
+                "check",
+                "ownerAction"
+               ],
+               "description": "A thing outside the project that must arrive first, named exactly with the check that proves it is present, plus the one concrete action the owner does elsewhere to obtain it.",
+               "properties": {
+                "kind": {
+                 "const": "needs_external_resource"
+                },
+                "resource": {
+                 "type": "string",
+                 "minLength": 1,
+                 "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+                },
+                "check": {
+                 "type": "string",
+                 "minLength": 1,
+                 "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+                },
+                "ownerAction": {
+                 "type": "string",
+                 "minLength": 1,
+                 "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+                }
+               }
+              },
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "kind",
+                "resource",
+                "check",
+                "unavailable",
+                "limit"
+               ],
+               "description": "A thing outside the project that cannot be obtained now. Terminal: the row is a limit, never a wait, and states what stays unverified.",
+               "properties": {
+                "kind": {
+                 "const": "needs_external_resource"
+                },
+                "resource": {
+                 "type": "string",
+                 "minLength": 1,
+                 "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+                },
+                "check": {
+                 "type": "string",
+                 "minLength": 1,
+                 "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+                },
+                "unavailable": {
+                 "const": true,
+                 "description": "The resource cannot be obtained now; this row is a terminal limit."
+                },
+                "limit": {
+                 "type": "string",
+                 "minLength": 1,
+                 "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+                }
+               }
+              },
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "kind",
+                "questionId",
+                "question"
+               ],
+               "description": "The owner must decide; questionId is the ask_human card or guidance the answer arrives through, and question is the one-line question in plain language.",
+               "properties": {
+                "kind": {
+                 "const": "needs_owner_decision"
+                },
+                "questionId": {
+                 "type": "string",
+                 "minLength": 1,
+                 "maxLength": 256,
+                 "pattern": "^[^\\r\\n]+$",
+                 "description": "Exact identifier a typed blocker points at: a dispatch assignment id or a question/guidance id."
+                },
+                "question": {
+                 "type": "string",
+                 "minLength": 1,
+                 "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+                }
+               }
+              },
+              {
+               "type": "object",
+               "additionalProperties": false,
+               "required": [
+                "kind",
+                "action"
+               ],
+               "description": "Nothing blocks it: the concrete action a Worker can start now.",
+               "properties": {
+                "kind": {
+                 "const": "next_action"
+                },
+                "action": {
+                 "type": "string",
+                 "minLength": 1,
+                 "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+                }
+               }
+              }
+             ]
+            },
+            {
+             "type": "null"
+            }
+           ],
+           "description": "Set the typed blocker for the resulting status, or null to clear it. On status changes an omitted blocker never carries forward; a pending result needs one."
+          },
+          "due": {
+           "type": "string",
+           "minLength": 16,
+           "maxLength": 40,
+           "pattern": "^\\d{4}-\\d{2}-\\d{2}[T ]\\d{2}:\\d{2}(:\\d{2}(\\.\\d{1,6})?)?(Z|[+-]\\d{2}:?\\d{2})?$",
+           "description": "ISO 8601 date-time (with offset; without one it is the server's local time) by which the Coordinator committed to the owner that this task is done or reported. A task carrying it while pending or in_progress is an open commitment (docs/PROJECT_COORDINATION.md, Commitments on the task board)."
+          }
+         }
+        },
+        "description": "Only the tasks that changed, by exact title. Specify changed fields only; new titles need status and append in this order. Other tasks and fields stay unchanged. Use [] with summary for a summary-only update."
+       },
+       "read": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+         "title": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(?=[^\\r\\n]*\\S)[^\\r\\n]+$"
+         }
+        },
+        "description": "Read the current board without changing it. Use {} for the complete board; a title-filtered read cannot authorize a full replacement."
        }
       },
-      "required": [
-       "summary",
-       "tasks"
-      ],
-      "additionalProperties": false
+      "required": [],
+      "additionalProperties": true
      }
     }
    },
@@ -8275,7 +8678,7 @@
     "type": "function",
     "function": {
      "name": "web_search",
-     "description": "Search the web; results contain summaries and partial page content. Review evidence, fetch_url promising pages for details, then refine if needed. Batch independent searches with queries:[{query,freshness?,vertical?}]; they run concurrently. When queries is present, top-level query is ignored.\n\nAuto vertical enrichment recognizes CVE IDs (CVE-2024-1234), arXiv IDs (2301.07041), DOIs (10.1038/s41586-023-06221-2), stock tickers (AAPL/$TSLA), pypi:requests, npm:express, github:facebook/react, and IPs (8.8.8.8). HF daily/trending papers uses query wording for day/week/month; related-work/citation queries use Semantic Scholar. Vertical records accompany Web results. freshness affects only Web results, best-effort per engine, never the HF time window.\n\n",
+     "description": "Search the web; results contain summaries and partial page content. Review evidence, fetch_url promising pages for details, then refine if needed. Batch independent searches with queries:[{query,freshness?,vertical?}]; they run concurrently. When queries is present, top-level query is ignored.\n\nAuto vertical enrichment recognizes CVE IDs (CVE-2024-1234), arXiv IDs (2301.07041), DOIs (10.1038/s41586-023-06221-2), stock tickers (AAPL/$TSLA), pypi:requests, npm:express, github:facebook/react, and IPs (8.8.8.8). HF daily/trending papers uses query wording for day/week/month; related-work/citation queries use Semantic Scholar. Vertical records accompany Web results. freshness affects only Web results, best-effort per engine, never the HF time window.\n\n**Explicit vertical**: set ``vertical='<domain>'`` to force one source.\n- ``academic`` — Papers, citations and related work.\n- ``code`` — Package and repository metadata.\n- ``finance`` — Live quote and recent price history.\n- ``security`` — Vulnerability details from NVD/NIST.\n- ``network`` — IP geolocation and owning organisation.\n- ``travel`` — Real bookable travel inventory — flights and hotels with live prices.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -8297,6 +8700,12 @@
         "type": "string",
         "enum": [
          "auto",
+         "academic",
+         "code",
+         "finance",
+         "security",
+         "network",
+         "travel",
          "off"
         ],
         "description": "Force a vertical data source. 'auto' (default) phrase-detects. 'off' = web only. See the tool description for what each domain covers and which need an identifier."
@@ -8325,6 +8734,12 @@
            "type": "string",
            "enum": [
             "auto",
+            "academic",
+            "code",
+            "finance",
+            "security",
+            "network",
+            "travel",
             "off"
            ],
            "description": "Force a vertical data source for this query. 'off' = web only. See the tool description for per-domain coverage."
@@ -11095,11 +11510,6 @@
         "name": "await_device",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
-         "required": [
-          "device",
-          "reason"
-         ],
          "properties": {
           "device": {
            "type": "string",
@@ -11109,7 +11519,12 @@
            "type": "string",
            "description": "What must run on the device once it is online. It is repeated to you in the wake notice."
           }
-         }
+         },
+         "required": [
+          "device",
+          "reason"
+         ],
+         "additionalProperties": false
         }
        }
       }
@@ -11783,7 +12198,6 @@
         "name": "browser_site",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "site": {
            "type": "string"
@@ -11794,7 +12208,8 @@
           "params": {
            "type": "object"
           }
-         }
+         },
+         "additionalProperties": false
         }
        }
       }
@@ -11883,7 +12298,6 @@
         "name": "channel_configure_thread",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "thread": {
            "type": "string"
@@ -11908,7 +12322,8 @@
          },
          "required": [
           "thread"
-         ]
+         ],
+         "additionalProperties": false
         }
        }
       }
@@ -11940,7 +12355,6 @@
         "name": "channel_outbox",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "item_id": {
            "type": "string"
@@ -11949,7 +12363,8 @@
            "type": "string"
           }
          },
-         "required": []
+         "required": [],
+         "additionalProperties": false
         }
        }
       }
@@ -11981,7 +12396,6 @@
         "name": "channel_outbox_approve",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "item_id": {
            "type": "string"
@@ -11997,7 +12411,8 @@
          "required": [
           "item_id",
           "decision"
-         ]
+         ],
+         "additionalProperties": false
         }
        }
       }
@@ -12029,7 +12444,6 @@
         "name": "channel_read",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "thread": {
            "type": "string",
@@ -12044,7 +12458,8 @@
            "description": "next_before from a previous page of the same thread."
           }
          },
-         "required": []
+         "required": [],
+         "additionalProperties": false
         }
        }
       }
@@ -12076,7 +12491,6 @@
         "name": "channel_send",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "thread": {
            "type": "string"
@@ -12086,7 +12500,7 @@
           },
           "reply_to": {
            "type": "string",
-           "description": "大象 event ID to quote-reply to (same thread)."
+           "description": "Native quote: 大象 only, same-thread event ID. Personal 微信 IDs are accepted for an explicit reply_to_unsupported refusal; omit reply_to to send plain text instead."
           },
           "idempotency_key": {
            "type": "string"
@@ -12097,7 +12511,7 @@
           },
           "attachments": {
            "type": "array",
-           "description": "Files to send with the text. On 大象 each goes as its own message: jpg, jpeg, png, gif and bmp as image messages that preview inline; pdf, ppt, pptx, doc, docx, xls, xlsx, csv, txt, zip and rar as file messages; each under 30 MiB (大象's documented upload limits; other types are refused, so zip them). On a platform without files (GitHub, 企业微信, QQ, 微信) the text names each file instead, with no type or size limit. A pptx exported from a Tofu deck (a slide deck URL, or a pptx beside its deck.pptd) also gets a PDF copy and one image per slide; docx, xlsx and other pptx files have no converter on this server, so the message says that no preview copy was made.",
+           "description": "Files to send with the text. On 大象 each goes as its own message: jpg, jpeg, png, gif and bmp as image messages that preview inline; pdf, ppt, pptx, doc, docx, xls, xlsx, csv, txt, zip and rar as file messages; each under 30 MiB (大象's documented upload limits; other types are refused, so zip them). On personal 微信, each original goes as a generic file without a generated preview. On a platform without files (GitHub, 企业微信, QQ) the text names each file instead, with no type or size limit. On 大象, a pptx exported from a Tofu deck (a slide deck URL, or a pptx beside its deck.pptd) also gets a PDF copy and one image per slide; docx, xlsx and other pptx files have no converter on this server, so the message says that no preview copy was made.",
            "items": {
             "type": "object",
             "additionalProperties": false,
@@ -12125,7 +12539,8 @@
           "thread",
           "text",
           "idempotency_key"
-         ]
+         ],
+         "additionalProperties": false
         }
        }
       }
@@ -12157,7 +12572,6 @@
         "name": "channel_subscribe",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "thread": {
            "type": "string"
@@ -12169,7 +12583,8 @@
          "required": [
           "thread",
           "conversation_id"
-         ]
+         ],
+         "additionalProperties": false
         }
        }
       }
@@ -12201,7 +12616,6 @@
         "name": "channel_threads",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "channel": {
            "type": "string",
@@ -12229,7 +12643,8 @@
            "description": "next_cursor from a previous page."
           }
          },
-         "required": []
+         "required": [],
+         "additionalProperties": false
         }
        }
       }
@@ -12261,7 +12676,6 @@
         "name": "channel_unsubscribe",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "thread": {
            "type": "string"
@@ -12273,7 +12687,8 @@
          "required": [
           "thread",
           "conversation_id"
-         ]
+         ],
+         "additionalProperties": false
         }
        }
       }
@@ -12351,13 +12766,6 @@
         "description": "Delivered messages are accepted on delivery; call this only to record a rejected, deferred or conflict decision (or to change one) and explain why. Reads the immutable original message; this action never starts another worker, grants tools, or proves delivery. accepted is a stated commitment only and does not authorize new external side effects. Use the revision the delivered message shows (or get_project_messages) as expected_revision; a conflict requires reading current authority, not overwriting another decision. No automatic ACK-of-ACK notification is generated.",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
-         "required": [
-          "message_id",
-          "decision",
-          "note",
-          "expected_revision"
-         ],
          "properties": {
           "message_id": {
            "type": "string"
@@ -12377,7 +12785,14 @@
           "expected_revision": {
            "type": "integer"
           }
-         }
+         },
+         "required": [
+          "message_id",
+          "decision",
+          "note",
+          "expected_revision"
+         ],
+         "additionalProperties": false
         }
        }
       }
@@ -12445,7 +12860,7 @@
           },
           "reason": {
            "type": "string",
-           "description": "set_model only: why the owner asked for this model change."
+           "description": "set_model only: why the model should change; audited (max 2000 characters when using standing delegation)."
           },
           "expected_revision": {
            "type": "integer"
@@ -12669,6 +13084,13 @@
           },
           "brief": {
            "type": "string"
+          },
+          "board_task_keys": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           },
+           "description": "Descriptive stable task-history keys of this assignment's owner/project/binding. Many assignments may cover the same keys. Absent means unknown, not inferred from titles; an empty list explicitly names no board tasks. Never grants scope or execution authority."
           },
           "acceptance": {
            "type": "array",
@@ -12935,11 +13357,6 @@
              "content"
             ]
            }
-          },
-          "atomic": {
-           "type": "boolean",
-           "default": true,
-           "description": "Preflight all edits before writing. False permits partial application."
           }
          },
          "required": [
@@ -13056,6 +13473,107 @@
       {
        "type": "function",
        "function": {
+        "name": "execute",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "calls": {
+           "type": "array",
+           "description": "Tool calls. Use a task-executable exact name and arguments that match its schema; search_tools is optional.",
+           "items": {
+            "type": "object",
+            "properties": {
+             "name": {
+              "type": "string"
+             },
+             "arguments": {
+              "type": "object"
+             },
+             "call_id": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "name",
+             "arguments"
+            ],
+            "additionalProperties": false
+           }
+          },
+          "input": {
+           "type": "string",
+           "description": "Raw JSON batch. JavaScript is disabled."
+          }
+         },
+         "additionalProperties": false
+        }
+       }
+      }
+     ],
+     "isolated": []
+    },
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 48,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 1,
+    "gpt-5.5": 1,
+    "glm-5.3": 1
+   },
+   "results": [
+    {
+     "tools": [
+      {
+       "type": "function",
+       "function": {
+        "name": "execute_program",
+        "parameters": {
+         "type": "object",
+         "properties": {
+          "code": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "code"
+         ],
+         "additionalProperties": false
+        }
+       }
+      }
+     ],
+     "isolated": []
+    },
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 49,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 1,
+    "gpt-5.5": 1,
+    "glm-5.3": 1
+   },
+   "results": [
+    {
+     "tools": [
+      {
+       "type": "function",
+       "function": {
         "name": "execute_tools",
         "parameters": {
          "type": "object",
@@ -13091,6 +13609,10 @@
             "parallel"
            ],
            "default": "auto"
+          },
+          "program": {
+           "type": "string",
+           "description": "Async JavaScript function body. Await tool results, process them locally, then return compact evidence or tools.observe. Example: const rows=await tools.invoke(name,args); return rows.filter(r=>r.score>threshold).map(r=>r.id);"
           }
          },
          "additionalProperties": false
@@ -13107,41 +13629,41 @@
   },
   {
    "corpus": "builtin",
-   "index": 48,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
-   "index": 49,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
    "index": 50,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 51,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 52,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -13188,7 +13710,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 51,
+   "index": 53,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -13205,7 +13727,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 52,
+   "index": 54,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -13224,7 +13746,6 @@
         "description": "Read durable message evidence for exactly one target without starting work. Two target forms exist; choose one and do not mix their fields. Form A, exact run: pass agent_id AND swarm_run_id, plus optional message_id, to inspect input receipts in a temporary spawn_agents run, including a worker's own inbox. Example: {\"agent_id\":\"child\",\"swarm_run_id\":\"launch\"}. Form B, stable colleague: pass retained_agent_id AND the original idempotency_key, plus optional scope, to inspect that message's pinned assignment and outcome; stable-agent reads remain root-only. Read on demand after uncertainty; input_confirmed does not prove acceptance or completion. Old messages never steer or activate replacement runs.",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "agent_id": {
            "type": "string"
@@ -13249,7 +13770,8 @@
            "type": "string",
            "description": "Required for a stable-agent receipt lookup."
           }
-         }
+         },
+         "additionalProperties": false
         }
        }
       }
@@ -13265,7 +13787,6 @@
         "description": "Read durable message evidence for exactly one target without starting work. Two target forms exist; choose one and do not mix their fields. Form A, exact run: pass agent_id AND swarm_run_id, plus optional message_id, to inspect input receipts in a temporary spawn_agents run, including a worker's own inbox. Example: {\"agent_id\":\"child\",\"swarm_run_id\":\"launch\"}. Form B, stable colleague: pass retained_agent_id AND the original idempotency_key, plus optional scope, to inspect that message's pinned assignment and outcome; stable-agent reads remain root-only. Read on demand after uncertainty; input_confirmed does not prove acceptance or completion. Old messages never steer or activate replacement runs.",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "agent_id": {
            "type": "string",
@@ -13300,7 +13821,8 @@
            "maxLength": 256,
            "description": "Required for a stable-agent receipt lookup."
           }
-         }
+         },
+         "additionalProperties": false
         }
        }
       }
@@ -13311,7 +13833,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 53,
+   "index": 55,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -13328,7 +13850,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 54,
+   "index": 56,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -13389,7 +13911,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 55,
+   "index": 57,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -13440,7 +13962,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 56,
+   "index": 58,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -13480,7 +14002,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 57,
+   "index": 59,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -13499,7 +14021,6 @@
         "description": "Read a bounded incoming or outgoing mailbox for this same-project conversation. Does not read private transcripts or start work. State input_confirmed is distinct from an explicit recipient consideration decision, and accepted is not proof of execution or delivery. Do not busy-poll. A conversation_id is required for outgoing; it identifies the recipient mailbox, which may be another project's lead you messaged.",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "direction": {
            "type": "string",
@@ -13518,7 +14039,8 @@
           "before_id": {
            "type": "string"
           }
-         }
+         },
+         "additionalProperties": false
         }
        }
       }
@@ -13532,7 +14054,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 58,
+   "index": 60,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -13582,7 +14104,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 59,
+   "index": 61,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -13621,7 +14143,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 60,
+   "index": 62,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -13722,7 +14244,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 61,
+   "index": 63,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -13781,40 +14303,6 @@
      ],
      "isolated": []
     },
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
-   "index": 62,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
-   "index": 63,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
     {
      "unchanged": true
     }
@@ -13929,6 +14417,40 @@
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
     "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 71,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 72,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
     "claude-opus-4.8": 1,
     "gpt-5.5": 1,
     "glm-5.3": 1
@@ -13967,7 +14489,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 71,
+   "index": 73,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -14001,40 +14523,6 @@
      ],
      "isolated": []
     },
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
-   "index": 72,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
-   "index": 73,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
     {
      "unchanged": true
     }
@@ -14149,6 +14637,40 @@
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
     "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 81,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 82,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
     "claude-opus-4.8": 1,
     "gpt-5.5": 1,
     "glm-5.3": 1
@@ -14224,7 +14746,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 81,
+   "index": 83,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -14241,7 +14763,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 82,
+   "index": 84,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -14325,40 +14847,6 @@
   },
   {
    "corpus": "builtin",
-   "index": 83,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
-   "index": 84,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
    "index": 85,
    "models": {
     "kimi-k3": 0,
@@ -14428,6 +14916,40 @@
   {
    "corpus": "builtin",
    "index": 89,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 90,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 91,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -14523,41 +15045,41 @@
   },
   {
    "corpus": "builtin",
-   "index": 90,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
-   "index": 91,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
    "index": 92,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 93,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 94,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -14599,7 +15121,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 93,
+   "index": 95,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -14673,7 +15195,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 94,
+   "index": 96,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -14718,7 +15240,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 95,
+   "index": 97,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -14759,7 +15281,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 96,
+   "index": 98,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -14776,7 +15298,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 97,
+   "index": 99,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -14846,7 +15368,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 98,
+   "index": 100,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -14888,7 +15410,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 99,
+   "index": 101,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -14940,7 +15462,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 100,
+   "index": 102,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -15048,7 +15570,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 101,
+   "index": 103,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -15106,7 +15628,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 102,
+   "index": 104,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -15123,7 +15645,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 103,
+   "index": 105,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -15183,40 +15705,6 @@
   },
   {
    "corpus": "builtin",
-   "index": 104,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
-   "index": 105,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
    "index": 106,
    "models": {
     "kimi-k3": 0,
@@ -15235,6 +15723,40 @@
   {
    "corpus": "builtin",
    "index": 107,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 108,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 109,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -15308,7 +15830,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 108,
+   "index": 110,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -15357,7 +15879,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 109,
+   "index": 111,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -15389,11 +15911,6 @@
               "type": "string",
               "default": "0"
              },
-             "limit": {
-              "type": "integer",
-              "default": 8192,
-              "description": "UTF-8 bytes to return (1–65536); codepoints stay whole."
-             },
              "selector": {
               "type": "string",
               "description": "Optional RFC6901 JSON pointer into JSON parts."
@@ -15411,11 +15928,6 @@
           "cursor": {
            "type": "string",
            "default": "0"
-          },
-          "limit": {
-           "type": "integer",
-           "default": 8192,
-           "description": "UTF-8 bytes to return (1–65536); codepoints stay whole."
           },
           "selector": {
            "type": "string",
@@ -15456,13 +15968,6 @@
               "default": "0",
               "maxLength": 2048
              },
-             "limit": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 65536,
-              "default": 8192,
-              "description": "UTF-8 bytes to return (1–65536); codepoints stay whole."
-             },
              "selector": {
               "type": "string",
               "maxLength": 1024,
@@ -15485,13 +15990,6 @@
            "default": "0",
            "maxLength": 2048
           },
-          "limit": {
-           "type": "integer",
-           "minimum": 1,
-           "maximum": 65536,
-           "default": 8192,
-           "description": "UTF-8 bytes to return (1–65536); codepoints stay whole."
-          },
           "selector": {
            "type": "string",
            "maxLength": 1024,
@@ -15509,7 +16007,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 110,
+   "index": 112,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -15528,7 +16026,6 @@
         "description": "Read this conversation’s versioned working facts and source freshness. Set include_tool_sources=true to list recent canonical tool observations available for quoted facts. Reuse exact observed or owner-assessed records instead of repeatedly reading unchanged source bodies. Derived claims need review; stale/unavailable records require new evidence. These records never grant tool authorization.\nSuccessful decoded JSON value (producer declaration; coverage/freshness unknown): {\"additionalProperties\":false,\"properties\":{\"conversationId\":{\"maxLength\":128,\"type\":\"string\"},\"facts\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"active\":{\"type\":\"boolean\"},\"actor\":{\"enum\":[\"agent\",\"owner\"]},\"createdAt\":{\"minimum\":0,\"type\":\"integer\"},\"id\":{\"maxLength\":128,\"type\":\"string\"},\"kind\":{\"enum\":[\"observation\",\"derived\",\"reviewed\",\"owner_assertion\"]},\"note\":{\"maxLength\":2000,\"type\":\"string\"},\"producerTaskId\":{\"maxLength\":128,\"type\":\"string\"},\"reasons\":{\"items\":{\"maxLength\":128,\"type\":\"string\"},\"maxItems\":8,\"type\":\"array\"},\"revision\":{\"minimum\":1,\"type\":\"integer\"},\"sourceStates\":{\"items\":{\"enum\":[\"observed\",\"needs_review\",\"owner_asserted\",\"stale\",\"unavailable\",\"withdrawn\"]},\"maxItems\":8,\"type\":\"array\"},\"sources\":{\"items\":{\"anyOf\":[{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"artifact\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"quote\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"criterionId\":{\"maxLength\":80,\"minLength\":1,\"type\":\"string\"},\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"criterion\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"targetKind\":{\"description\":\"Owner of the criterion identified by id. Omitted means artifact; turn selects an ordinary assistant Turn in this conversation.\",\"enum\":[\"artifact\",\"turn\"],\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"criterionId\",\"version\",\"quote\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"fact\"},\"version\":{\"minimum\":1,\"type\":\"integer\"}},\"required\":[\"kind\",\"id\",\"version\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"file\"},\"path\":{\"maxLength\":4096,\"minLength\":1,\"type\":\"string\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"quote\",\"path\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"tool_result\"},\"observedAt\":{\"minimum\":0,\"type\":\"integer\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"sourceCoverage\":{\"enum\":[\"complete\",\"partial\",\"unknown\",\"unavailable\"]},\"temporality\":{\"const\":\"historical_execution\"},\"toolCallId\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"toolName\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"toolName\",\"toolCallId\",\"observedAt\",\"sourceCoverage\",\"temporality\",\"quote\"],\"type\":\"object\"}]},\"maxItems\":8,\"type\":\"array\"},\"status\":{\"enum\":[\"observed\",\"needs_review\",\"owner_asserted\",\"stale\",\"unavailable\",\"withdrawn\"]},\"subject\":{\"maxLength\":256,\"type\":\"string\"},\"text\":{\"maxLength\":2000,\"type\":\"string\"},\"updatedAt\":{\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"id\",\"revision\",\"text\",\"kind\",\"sources\",\"active\",\"actor\",\"subject\",\"producerTaskId\",\"note\",\"createdAt\",\"updatedAt\",\"status\",\"sourceStates\",\"reasons\"],\"type\":\"object\"},\"maxItems\":256,\"type\":\"array\"},\"revision\":{\"minimum\":0,\"type\":\"integer\"},\"schemaVersion\":{\"const\":1},\"semantics\":{\"const\":\"source_binding_and_owner_assessment_not_automatic_truth\"},\"toolSources\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"tool_result\"},\"observedAt\":{\"minimum\":0,\"type\":\"integer\"},\"sourceCoverage\":{\"enum\":[\"complete\",\"partial\",\"unknown\",\"unavailable\"]},\"temporality\":{\"const\":\"historical_execution\"},\"toolCallId\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"toolName\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"toolName\",\"toolCallId\",\"observedAt\",\"sourceCoverage\",\"temporality\"],\"type\":\"object\"},\"maxItems\":50,\"type\":\"array\"},\"toolSourcesNextCursor\":{\"maxLength\":128,\"type\":\"string\"}},\"required\":[\"schemaVersion\",\"conversationId\",\"revision\",\"facts\",\"semantics\"],\"type\":\"object\"}",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "ids": {
            "type": "array",
@@ -15543,7 +16040,8 @@
            "type": "string"
           }
          },
-         "required": []
+         "required": [],
+         "additionalProperties": false
         }
        }
       }
@@ -15559,7 +16057,6 @@
         "description": "Read this conversation’s versioned working facts and source freshness. Set include_tool_sources=true to list recent canonical tool observations available for quoted facts. Reuse exact observed or owner-assessed records instead of repeatedly reading unchanged source bodies. Derived claims need review; stale/unavailable records require new evidence. These records never grant tool authorization.\nSuccessful decoded JSON value (producer declaration; coverage/freshness unknown): {\"additionalProperties\":false,\"properties\":{\"conversationId\":{\"maxLength\":128,\"type\":\"string\"},\"facts\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"active\":{\"type\":\"boolean\"},\"actor\":{\"enum\":[\"agent\",\"owner\"]},\"createdAt\":{\"minimum\":0,\"type\":\"integer\"},\"id\":{\"maxLength\":128,\"type\":\"string\"},\"kind\":{\"enum\":[\"observation\",\"derived\",\"reviewed\",\"owner_assertion\"]},\"note\":{\"maxLength\":2000,\"type\":\"string\"},\"producerTaskId\":{\"maxLength\":128,\"type\":\"string\"},\"reasons\":{\"items\":{\"maxLength\":128,\"type\":\"string\"},\"maxItems\":8,\"type\":\"array\"},\"revision\":{\"minimum\":1,\"type\":\"integer\"},\"sourceStates\":{\"items\":{\"enum\":[\"observed\",\"needs_review\",\"owner_asserted\",\"stale\",\"unavailable\",\"withdrawn\"]},\"maxItems\":8,\"type\":\"array\"},\"sources\":{\"items\":{\"anyOf\":[{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"artifact\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"quote\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"criterionId\":{\"maxLength\":80,\"minLength\":1,\"type\":\"string\"},\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"criterion\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"targetKind\":{\"description\":\"Owner of the criterion identified by id. Omitted means artifact; turn selects an ordinary assistant Turn in this conversation.\",\"enum\":[\"artifact\",\"turn\"],\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"criterionId\",\"version\",\"quote\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"fact\"},\"version\":{\"minimum\":1,\"type\":\"integer\"}},\"required\":[\"kind\",\"id\",\"version\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"file\"},\"path\":{\"maxLength\":4096,\"minLength\":1,\"type\":\"string\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"quote\",\"path\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"tool_result\"},\"observedAt\":{\"minimum\":0,\"type\":\"integer\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"sourceCoverage\":{\"enum\":[\"complete\",\"partial\",\"unknown\",\"unavailable\"]},\"temporality\":{\"const\":\"historical_execution\"},\"toolCallId\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"toolName\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"toolName\",\"toolCallId\",\"observedAt\",\"sourceCoverage\",\"temporality\",\"quote\"],\"type\":\"object\"}]},\"maxItems\":8,\"type\":\"array\"},\"status\":{\"enum\":[\"observed\",\"needs_review\",\"owner_asserted\",\"stale\",\"unavailable\",\"withdrawn\"]},\"subject\":{\"maxLength\":256,\"type\":\"string\"},\"text\":{\"maxLength\":2000,\"type\":\"string\"},\"updatedAt\":{\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"id\",\"revision\",\"text\",\"kind\",\"sources\",\"active\",\"actor\",\"subject\",\"producerTaskId\",\"note\",\"createdAt\",\"updatedAt\",\"status\",\"sourceStates\",\"reasons\"],\"type\":\"object\"},\"maxItems\":256,\"type\":\"array\"},\"revision\":{\"minimum\":0,\"type\":\"integer\"},\"schemaVersion\":{\"const\":1},\"semantics\":{\"const\":\"source_binding_and_owner_assessment_not_automatic_truth\"},\"toolSources\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"tool_result\"},\"observedAt\":{\"minimum\":0,\"type\":\"integer\"},\"sourceCoverage\":{\"enum\":[\"complete\",\"partial\",\"unknown\",\"unavailable\"]},\"temporality\":{\"const\":\"historical_execution\"},\"toolCallId\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"toolName\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"toolName\",\"toolCallId\",\"observedAt\",\"sourceCoverage\",\"temporality\"],\"type\":\"object\"},\"maxItems\":50,\"type\":\"array\"},\"toolSourcesNextCursor\":{\"maxLength\":128,\"type\":\"string\"}},\"required\":[\"schemaVersion\",\"conversationId\",\"revision\",\"facts\",\"semantics\"],\"type\":\"object\"}",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "ids": {
            "type": "array",
@@ -15578,7 +16075,8 @@
            "maxLength": 128
           }
          },
-         "required": []
+         "required": [],
+         "additionalProperties": false
         }
        }
       }
@@ -15589,7 +16087,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 111,
+   "index": 113,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -15608,7 +16106,6 @@
         "description": "Save or revise a conversation working fact using the revision from read_working_facts. An observation must exactly quote one current artifact, acceptance criterion, file source, historical tool result, or observed fact. Criterion sources use targetKind=turn for ordinary task requirements; omitted targetKind means artifact. File sources require the id/version/path returned by read_files with bind_sources=true plus an exact quote. Use a tool source descriptor from read_working_facts(include_tool_sources=true) plus an exact quote. Tool observations are historical, not a check of current external state. Use derived for an inference: saving does not verify it. Sources bind exact digests/revisions. Owner-confirmed or corrected records cannot be overwritten; submit a new sourced proposal instead.\nSuccessful decoded JSON value (producer declaration; coverage/freshness unknown): {\"additionalProperties\":false,\"properties\":{\"conversationId\":{\"maxLength\":128,\"type\":\"string\"},\"facts\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"active\":{\"type\":\"boolean\"},\"actor\":{\"enum\":[\"agent\",\"owner\"]},\"createdAt\":{\"minimum\":0,\"type\":\"integer\"},\"id\":{\"maxLength\":128,\"type\":\"string\"},\"kind\":{\"enum\":[\"observation\",\"derived\",\"reviewed\",\"owner_assertion\"]},\"note\":{\"maxLength\":2000,\"type\":\"string\"},\"producerTaskId\":{\"maxLength\":128,\"type\":\"string\"},\"reasons\":{\"items\":{\"maxLength\":128,\"type\":\"string\"},\"maxItems\":8,\"type\":\"array\"},\"revision\":{\"minimum\":1,\"type\":\"integer\"},\"sourceStates\":{\"items\":{\"enum\":[\"observed\",\"needs_review\",\"owner_asserted\",\"stale\",\"unavailable\",\"withdrawn\"]},\"maxItems\":8,\"type\":\"array\"},\"sources\":{\"items\":{\"anyOf\":[{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"artifact\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"quote\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"criterionId\":{\"maxLength\":80,\"minLength\":1,\"type\":\"string\"},\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"criterion\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"targetKind\":{\"description\":\"Owner of the criterion identified by id. Omitted means artifact; turn selects an ordinary assistant Turn in this conversation.\",\"enum\":[\"artifact\",\"turn\"],\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"criterionId\",\"version\",\"quote\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"fact\"},\"version\":{\"minimum\":1,\"type\":\"integer\"}},\"required\":[\"kind\",\"id\",\"version\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"file\"},\"path\":{\"maxLength\":4096,\"minLength\":1,\"type\":\"string\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"quote\",\"path\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"tool_result\"},\"observedAt\":{\"minimum\":0,\"type\":\"integer\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"sourceCoverage\":{\"enum\":[\"complete\",\"partial\",\"unknown\",\"unavailable\"]},\"temporality\":{\"const\":\"historical_execution\"},\"toolCallId\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"toolName\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"toolName\",\"toolCallId\",\"observedAt\",\"sourceCoverage\",\"temporality\",\"quote\"],\"type\":\"object\"}]},\"maxItems\":8,\"type\":\"array\"},\"status\":{\"enum\":[\"observed\",\"needs_review\",\"owner_asserted\",\"stale\",\"unavailable\",\"withdrawn\"]},\"subject\":{\"maxLength\":256,\"type\":\"string\"},\"text\":{\"maxLength\":2000,\"type\":\"string\"},\"updatedAt\":{\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"id\",\"revision\",\"text\",\"kind\",\"sources\",\"active\",\"actor\",\"subject\",\"producerTaskId\",\"note\",\"createdAt\",\"updatedAt\",\"status\",\"sourceStates\",\"reasons\"],\"type\":\"object\"},\"maxItems\":256,\"type\":\"array\"},\"revision\":{\"minimum\":0,\"type\":\"integer\"},\"schemaVersion\":{\"const\":1},\"semantics\":{\"const\":\"source_binding_and_owner_assessment_not_automatic_truth\"},\"toolSources\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"tool_result\"},\"observedAt\":{\"minimum\":0,\"type\":\"integer\"},\"sourceCoverage\":{\"enum\":[\"complete\",\"partial\",\"unknown\",\"unavailable\"]},\"temporality\":{\"const\":\"historical_execution\"},\"toolCallId\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"toolName\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"toolName\",\"toolCallId\",\"observedAt\",\"sourceCoverage\",\"temporality\"],\"type\":\"object\"},\"maxItems\":50,\"type\":\"array\"},\"toolSourcesNextCursor\":{\"maxLength\":128,\"type\":\"string\"}},\"required\":[\"schemaVersion\",\"conversationId\",\"revision\",\"facts\",\"semantics\"],\"type\":\"object\"}",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "revision": {
            "type": "integer",
@@ -15810,7 +16307,8 @@
           "text",
           "kind",
           "sources"
-         ]
+         ],
+         "additionalProperties": false
         }
        }
       }
@@ -15826,7 +16324,6 @@
         "description": "Save or revise a conversation working fact using the revision from read_working_facts. An observation must exactly quote one current artifact, acceptance criterion, file source, historical tool result, or observed fact. Criterion sources use targetKind=turn for ordinary task requirements; omitted targetKind means artifact. File sources require the id/version/path returned by read_files with bind_sources=true plus an exact quote. Use a tool source descriptor from read_working_facts(include_tool_sources=true) plus an exact quote. Tool observations are historical, not a check of current external state. Use derived for an inference: saving does not verify it. Sources bind exact digests/revisions. Owner-confirmed or corrected records cannot be overwritten; submit a new sourced proposal instead.\nSuccessful decoded JSON value (producer declaration; coverage/freshness unknown): {\"additionalProperties\":false,\"properties\":{\"conversationId\":{\"maxLength\":128,\"type\":\"string\"},\"facts\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"active\":{\"type\":\"boolean\"},\"actor\":{\"enum\":[\"agent\",\"owner\"]},\"createdAt\":{\"minimum\":0,\"type\":\"integer\"},\"id\":{\"maxLength\":128,\"type\":\"string\"},\"kind\":{\"enum\":[\"observation\",\"derived\",\"reviewed\",\"owner_assertion\"]},\"note\":{\"maxLength\":2000,\"type\":\"string\"},\"producerTaskId\":{\"maxLength\":128,\"type\":\"string\"},\"reasons\":{\"items\":{\"maxLength\":128,\"type\":\"string\"},\"maxItems\":8,\"type\":\"array\"},\"revision\":{\"minimum\":1,\"type\":\"integer\"},\"sourceStates\":{\"items\":{\"enum\":[\"observed\",\"needs_review\",\"owner_asserted\",\"stale\",\"unavailable\",\"withdrawn\"]},\"maxItems\":8,\"type\":\"array\"},\"sources\":{\"items\":{\"anyOf\":[{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"artifact\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"quote\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"criterionId\":{\"maxLength\":80,\"minLength\":1,\"type\":\"string\"},\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"criterion\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"targetKind\":{\"description\":\"Owner of the criterion identified by id. Omitted means artifact; turn selects an ordinary assistant Turn in this conversation.\",\"enum\":[\"artifact\",\"turn\"],\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"criterionId\",\"version\",\"quote\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"fact\"},\"version\":{\"minimum\":1,\"type\":\"integer\"}},\"required\":[\"kind\",\"id\",\"version\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"file\"},\"path\":{\"maxLength\":4096,\"minLength\":1,\"type\":\"string\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"quote\",\"path\"],\"type\":\"object\"},{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"tool_result\"},\"observedAt\":{\"minimum\":0,\"type\":\"integer\"},\"quote\":{\"maxLength\":4000,\"minLength\":1,\"type\":\"string\"},\"sourceCoverage\":{\"enum\":[\"complete\",\"partial\",\"unknown\",\"unavailable\"]},\"temporality\":{\"const\":\"historical_execution\"},\"toolCallId\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"toolName\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"toolName\",\"toolCallId\",\"observedAt\",\"sourceCoverage\",\"temporality\",\"quote\"],\"type\":\"object\"}]},\"maxItems\":8,\"type\":\"array\"},\"status\":{\"enum\":[\"observed\",\"needs_review\",\"owner_asserted\",\"stale\",\"unavailable\",\"withdrawn\"]},\"subject\":{\"maxLength\":256,\"type\":\"string\"},\"text\":{\"maxLength\":2000,\"type\":\"string\"},\"updatedAt\":{\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"id\",\"revision\",\"text\",\"kind\",\"sources\",\"active\",\"actor\",\"subject\",\"producerTaskId\",\"note\",\"createdAt\",\"updatedAt\",\"status\",\"sourceStates\",\"reasons\"],\"type\":\"object\"},\"maxItems\":256,\"type\":\"array\"},\"revision\":{\"minimum\":0,\"type\":\"integer\"},\"schemaVersion\":{\"const\":1},\"semantics\":{\"const\":\"source_binding_and_owner_assessment_not_automatic_truth\"},\"toolSources\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":128,\"minLength\":1,\"type\":\"string\"},\"kind\":{\"const\":\"tool_result\"},\"observedAt\":{\"minimum\":0,\"type\":\"integer\"},\"sourceCoverage\":{\"enum\":[\"complete\",\"partial\",\"unknown\",\"unavailable\"]},\"temporality\":{\"const\":\"historical_execution\"},\"toolCallId\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"toolName\":{\"maxLength\":200,\"minLength\":1,\"type\":\"string\"},\"version\":{\"pattern\":\"^[a-f0-9]{64}$\",\"type\":\"string\"}},\"required\":[\"kind\",\"id\",\"version\",\"toolName\",\"toolCallId\",\"observedAt\",\"sourceCoverage\",\"temporality\"],\"type\":\"object\"},\"maxItems\":50,\"type\":\"array\"},\"toolSourcesNextCursor\":{\"maxLength\":128,\"type\":\"string\"}},\"required\":[\"schemaVersion\",\"conversationId\",\"revision\",\"facts\",\"semantics\"],\"type\":\"object\"}",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "revision": {
            "type": "integer",
@@ -16055,7 +16552,8 @@
           "text",
           "kind",
           "sources"
-         ]
+         ],
+         "additionalProperties": false
         }
        }
       }
@@ -16066,7 +16564,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 112,
+   "index": 114,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -16085,6 +16583,13 @@
         "parameters": {
          "type": "object",
          "properties": {
+          "action": {
+           "enum": [
+            "open_repair_conversation",
+            "replace_own_binding"
+           ],
+           "description": "Global Router: open_repair_conversation (default). Running Project Lead: replace_own_binding only, without project_path, title or note, and with under_delegation=true."
+          },
           "project_path": {
            "type": "string",
            "description": "Absolute local path of the project whose Project Router cannot run."
@@ -16127,9 +16632,6 @@
           }
          },
          "required": [
-          "project_path",
-          "title",
-          "note",
           "reason",
           "idempotency_key"
          ],
@@ -16147,7 +16649,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 113,
+   "index": 115,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -16164,7 +16666,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 114,
+   "index": 116,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -16235,7 +16737,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 115,
+   "index": 117,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -16298,7 +16800,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 116,
+   "index": 118,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -16347,7 +16849,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 117,
+   "index": 119,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -16418,7 +16920,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 118,
+   "index": 120,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -16435,7 +16937,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 119,
+   "index": 121,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -16484,41 +16986,41 @@
   },
   {
    "corpus": "builtin",
-   "index": 120,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
-   "index": 121,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
    "index": 122,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 123,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 124,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -16608,7 +17110,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 123,
+   "index": 125,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -16639,9 +17141,17 @@
            "type": "string",
            "description": "Instead of source_turn_id: the steer_id of an owner message sent while you were replying (labelled 'Owner message sent while you were replying · steer_id=...'); that exact text is forwarded as their request. Not combined with source_turn_id, event_id or instruction_id."
           },
+          "owner_excerpt": {
+           "type": "string",
+           "description": "Optional exact, contiguous part of the owner's source message that is this project's request. When one owner message contains work for more than one project, forward each project only its own part, verbatim; that part alone is delivered, so unrelated items cannot be read as this Project Router's task. Non-contiguous parts for one project are separate calls, one excerpt each. Parts that belong to no project stay with you and are never attached to a project forward. Omit only when the whole message belongs to this project. Not combined with instruction_id."
+          },
           "note": {
            "type": "string",
-           "description": "Optional context for the Project Router; for an instruction, the triggering event. Delivered separately as nonhuman context, never as part of the owner's request."
+           "description": "Optional context for the Project Router; for an instruction, the triggering event. Delivered inside the same request as labelled nonhuman reference, never as part of the owner's request and never as a task of its own."
+          },
+          "answers_question_id": {
+           "type": "string",
+           "description": "When the owner's message answers a question (your ask_human card, or a Project Router question its notice relayed), that question's hg_ id. The forwarded request then names the question and restates it, so its Project Router cannot read the answer as a new instruction. Only a question this Global Router or the target Project Router asked is accepted. Not combined with instruction_id."
           },
           "instruction_id": {
            "type": "string",
@@ -16669,7 +17179,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 124,
+   "index": 126,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -16709,7 +17219,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 125,
+   "index": 127,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -16767,7 +17277,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 126,
+   "index": 128,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -16813,7 +17323,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 127,
+   "index": 129,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -17070,7 +17580,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 128,
+   "index": 130,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -17213,7 +17723,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 129,
+   "index": 131,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -17269,40 +17779,6 @@
   },
   {
    "corpus": "builtin",
-   "index": 130,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
-   "index": 131,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
    "index": 132,
    "models": {
     "kimi-k3": 0,
@@ -17321,6 +17797,40 @@
   {
    "corpus": "builtin",
    "index": 133,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 134,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 135,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -17422,7 +17932,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 134,
+   "index": 136,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -17439,7 +17949,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 135,
+   "index": 137,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -17475,11 +17985,6 @@
           "memory_id": {
            "type": "string",
            "description": "An item id from search results, <relevant_memories> or a citation; returns that item and why it is believed."
-          },
-          "top_k": {
-           "type": "integer",
-           "default": 30,
-           "description": "Maximum results."
           }
          },
          "required": [],
@@ -17497,7 +18002,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 136,
+   "index": 138,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -17521,10 +18026,6 @@
            "type": "string",
            "description": "Short capability or workflow needed."
           },
-          "limit": {
-           "type": "integer",
-           "default": 5
-          },
           "online": {
            "type": "boolean",
            "default": true,
@@ -17547,7 +18048,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 137,
+   "index": 139,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -17581,11 +18082,6 @@
              "cursor": {
               "type": "string",
               "default": "0"
-             },
-             "limit": {
-              "type": "integer",
-              "default": 8,
-              "description": "Hits to return (1–20)."
              }
             },
             "required": [
@@ -17604,11 +18100,6 @@
           "cursor": {
            "type": "string",
            "default": "0"
-          },
-          "limit": {
-           "type": "integer",
-           "default": 8,
-           "description": "Hits to return (1–20)."
           }
          },
          "additionalProperties": false
@@ -17649,13 +18140,6 @@
               "type": "string",
               "default": "0",
               "maxLength": 2048
-             },
-             "limit": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 20,
-              "default": 8,
-              "description": "Hits to return (1–20)."
              }
             },
             "required": [
@@ -17679,13 +18163,6 @@
            "type": "string",
            "default": "0",
            "maxLength": 2048
-          },
-          "limit": {
-           "type": "integer",
-           "minimum": 1,
-           "maximum": 20,
-           "default": 8,
-           "description": "Hits to return (1–20)."
           }
          },
          "additionalProperties": false
@@ -17699,7 +18176,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 138,
+   "index": 140,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -17751,7 +18228,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 139,
+   "index": 141,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -17770,7 +18247,6 @@
         "description": "Send one durable message to exactly one target. Two target forms exist; choose one and do not mix their fields. Form A, exact run: pass agent_id AND swarm_run_id from a launch handle. This steers or informs a running temporary spawn_agents child or the coordinator (set agent_id equal to swarm_run_id); it never starts or redirects work after that run ends. Example: {\"agent_id\":\"child\",\"swarm_run_id\":\"launch\",\"content\":\"Evidence\",\"idempotency_key\":\"evidence-1\"}. Form B, stable colleague: pass retained_agent_id (from manage_agents/list_agents); optional scope selects the project or conversation binding, and intent=resume explicitly authorizes a fresh turn after cancellation. A busy colleague receives the message in its current owned assignment; an idle one starts a fresh turn with remembered dialogue and current tools, policy and budget. Supply a unique idempotency_key and reuse unchanged content, kind and intent after uncertainty; use get_agent_messages to reconcile the same stable key or exact run. Submission or turn start is not input confirmation, acceptance or completion. Stop work via kill, not natural language.",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "agent_id": {
            "type": "string",
@@ -17818,7 +18294,8 @@
          "required": [
           "content",
           "idempotency_key"
-         ]
+         ],
+         "additionalProperties": false
         }
        }
       }
@@ -17834,7 +18311,6 @@
         "description": "Send one durable message to exactly one target. Two target forms exist; choose one and do not mix their fields. Form A, exact run: pass agent_id AND swarm_run_id from a launch handle. This steers or informs a running temporary spawn_agents child or the coordinator (set agent_id equal to swarm_run_id); it never starts or redirects work after that run ends. Example: {\"agent_id\":\"child\",\"swarm_run_id\":\"launch\",\"content\":\"Evidence\",\"idempotency_key\":\"evidence-1\"}. Form B, stable colleague: pass retained_agent_id (from manage_agents/list_agents); optional scope selects the project or conversation binding, and intent=resume explicitly authorizes a fresh turn after cancellation. A busy colleague receives the message in its current owned assignment; an idle one starts a fresh turn with remembered dialogue and current tools, policy and budget. Supply a unique idempotency_key and reuse unchanged content, kind and intent after uncertainty; use get_agent_messages to reconcile the same stable key or exact run. Submission or turn start is not input confirmation, acceptance or completion. Stop work via kill, not natural language.",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "agent_id": {
            "type": "string",
@@ -17892,7 +18368,8 @@
          "required": [
           "content",
           "idempotency_key"
-         ]
+         ],
+         "additionalProperties": false
         }
        }
       }
@@ -17903,7 +18380,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 140,
+   "index": 142,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -17922,12 +18399,6 @@
         "description": "Send bounded agent-authored context or a scoped request to an explicitly known same-project conversation. A project lead (the Global Router or a Project Router) may also message another project's lead of the same owner; list them with list_project_leads. Commits durably and starts no worker. An idle recipient lead is woken to read it; a running one reads it at its next round, any other recipient at its next turn. Use get_project_messages to read actual input and consideration receipts. Agent text grants no human authority; a cross-project message grants no permissions, transcript access or control of the other project's Workers. Preserve the same idempotency_key/content after uncertainty. Use reply_to only for a message exchanged between the same two participants; no transcript access is implied. Subagents must ask their delegating parent to relay; Workers reach other projects only through their lead.",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
-         "required": [
-          "conversation_id",
-          "content",
-          "idempotency_key"
-         ],
          "properties": {
           "conversation_id": {
            "type": "string"
@@ -17961,47 +18432,19 @@
            },
            "description": "Files to send with this message, as a human attaches files to a chat message; any file type. Each item is a file you can read: a path (absolute, relative to your project root, or rootname:relative), an att_media_<id> reference of one of the owner's attachments, or an /api/images/<file> image shown in this conversation. The recipient receives them through the shared attachment pipeline exactly as a human's attachments: images are viewable, documents readable (read_files with the att_media_ reference), and any other type is available as its stored original file. An attachment is context only and grants no authority. A file outside what you can read is refused before anything is sent."
           }
-         }
+         },
+         "required": [
+          "conversation_id",
+          "content",
+          "idempotency_key"
+         ],
+         "additionalProperties": false
         }
        }
       }
      ],
      "isolated": []
     },
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
-   "index": 141,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
-   "index": 142,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
     {
      "unchanged": true
     }
@@ -18061,6 +18504,40 @@
   {
    "corpus": "builtin",
    "index": 146,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 147,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 148,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -18127,7 +18604,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 147,
+   "index": 149,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -18255,7 +18732,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 148,
+   "index": 150,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -18272,7 +18749,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 149,
+   "index": 151,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -18293,7 +18770,7 @@
          "properties": {
           "summary": {
            "type": "string",
-           "description": "One sentence for the human on where things stand overall."
+           "description": "Overall progress for the human. Required for the first board or a full replacement; omitted in a change-only update keeps it."
           },
           "tasks": {
            "type": "array",
@@ -18307,36 +18784,406 @@
             ],
             "properties": {
              "title": {
-              "type": "string",
-              "description": "The task in the human's words."
+              "type": "string"
              },
              "status": {
+              "type": "string",
               "enum": [
                "pending",
                "in_progress",
                "completed",
                "cancelled"
-              ],
-              "description": "pending: not started; in_progress; completed; cancelled: dropped."
+              ]
              },
              "progress": {
-              "type": "string",
-              "description": "One line: what is done and what happens next."
+              "type": "string"
+             },
+             "reason": {
+              "type": "string"
+             },
+             "blocker": {
+              "description": "Typed, falsifiable claim about why a pending task is not being worked now (or what an in-progress task waits on). Exactly one kind, each carrying the exact thing that ends the wait: an active dispatch (starting/queued/running), a dependency pin, an external resource with its proving check and either the owner's action that obtains it or the limit when it cannot be obtained now, the owner's open decision plus its plain-language question, or a next action a Worker can start now. A free-text note (reason, progress) is supplemental prose and never satisfies this requirement.",
+              "anyOf": [
+               {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                 "kind",
+                 "assignmentId"
+                ],
+                "description": "A Worker this board's Coordinator dispatched owns this task now: its birth is starting, or its execution is queued/pending/running.",
+                "properties": {
+                 "kind": {
+                  "enum": [
+                   "active_dispatch"
+                  ]
+                 },
+                 "assignmentId": {
+                  "type": "string",
+                  "description": "Exact identifier a typed blocker points at: a dispatch assignment id or a question/guidance id."
+                 }
+                }
+               },
+               {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                 "kind",
+                 "assignmentId",
+                 "revision"
+                ],
+                "description": "Another assignment this task waits on, pinned to the exact grant revision that must settle; the assignment must still be starting, queued, pending or running.",
+                "properties": {
+                 "kind": {
+                  "enum": [
+                   "blocked_by_dependency"
+                  ]
+                 },
+                 "assignmentId": {
+                  "type": "string",
+                  "description": "Exact identifier a typed blocker points at: a dispatch assignment id or a question/guidance id."
+                 },
+                 "revision": {
+                  "type": "integer",
+                  "description": "The depended assignment's grant revision the wait is pinned to; the write refuses an assignment at another revision or one that already settled."
+                 }
+                }
+               },
+               {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                 "kind",
+                 "resource",
+                 "check",
+                 "ownerAction"
+                ],
+                "description": "A thing outside the project that must arrive first, named exactly with the check that proves it is present, plus the one concrete action the owner does elsewhere to obtain it.",
+                "properties": {
+                 "kind": {
+                  "enum": [
+                   "needs_external_resource"
+                  ]
+                 },
+                 "resource": {
+                  "type": "string"
+                 },
+                 "check": {
+                  "type": "string"
+                 },
+                 "ownerAction": {
+                  "type": "string"
+                 }
+                }
+               },
+               {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                 "kind",
+                 "resource",
+                 "check",
+                 "unavailable",
+                 "limit"
+                ],
+                "description": "A thing outside the project that cannot be obtained now. Terminal: the row is a limit, never a wait, and states what stays unverified.",
+                "properties": {
+                 "kind": {
+                  "enum": [
+                   "needs_external_resource"
+                  ]
+                 },
+                 "resource": {
+                  "type": "string"
+                 },
+                 "check": {
+                  "type": "string"
+                 },
+                 "unavailable": {
+                  "description": "The resource cannot be obtained now; this row is a terminal limit.",
+                  "type": "boolean"
+                 },
+                 "limit": {
+                  "type": "string"
+                 }
+                }
+               },
+               {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                 "kind",
+                 "questionId",
+                 "question"
+                ],
+                "description": "The owner must decide; questionId is the ask_human card or guidance the answer arrives through, and question is the one-line question in plain language.",
+                "properties": {
+                 "kind": {
+                  "enum": [
+                   "needs_owner_decision"
+                  ]
+                 },
+                 "questionId": {
+                  "type": "string",
+                  "description": "Exact identifier a typed blocker points at: a dispatch assignment id or a question/guidance id."
+                 },
+                 "question": {
+                  "type": "string"
+                 }
+                }
+               },
+               {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                 "kind",
+                 "action"
+                ],
+                "description": "Nothing blocks it: the concrete action a Worker can start now.",
+                "properties": {
+                 "kind": {
+                  "enum": [
+                   "next_action"
+                  ]
+                 },
+                 "action": {
+                  "type": "string"
+                 }
+                }
+               }
+              ]
              },
              "due": {
               "type": "string",
-              "description": "Only for a promise: ISO 8601 date-time with offset, in the future. Example: 2026-11-09T23:20:00+08:00."
+              "description": "ISO 8601 date-time (with offset; without one it is the server's local time) by which the Coordinator committed to the owner that this task is done or reported. A task carrying it while pending or in_progress is an open commitment (docs/PROJECT_COORDINATION.md, Commitments on the task board)."
              }
             }
            },
-           "description": "The complete board in display order."
+           "description": "Complete replacement in display order. Use only to initialize, reorder, rename or explicitly remove rows. For an existing board, first read the complete current board in this turn; reconcile any changes before replacing it. List each intentionally omitted title in remove_titles."
+          },
+          "remove_titles": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           },
+           "description": "For a complete replacement only: explicitly list each task title omitted from the previously read board. Repeat a title for each omitted duplicate. Omit or use [] when no task is removed."
+          },
+          "changes": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+             "title"
+            ],
+            "properties": {
+             "title": {
+              "type": "string"
+             },
+             "status": {
+              "type": "string",
+              "enum": [
+               "pending",
+               "in_progress",
+               "completed",
+               "cancelled"
+              ]
+             },
+             "progress": {
+              "type": "string"
+             },
+             "reason": {
+              "anyOf": [
+               {
+                "type": "string"
+               },
+               {
+                "type": "null"
+               }
+              ],
+              "description": "Set the note for the resulting status, or null to clear it. On status changes an omitted reason never carries forward."
+             },
+             "blocker": {
+              "anyOf": [
+               {
+                "description": "Typed, falsifiable claim about why a pending task is not being worked now (or what an in-progress task waits on). Exactly one kind, each carrying the exact thing that ends the wait: an active dispatch (starting/queued/running), a dependency pin, an external resource with its proving check and either the owner's action that obtains it or the limit when it cannot be obtained now, the owner's open decision plus its plain-language question, or a next action a Worker can start now. A free-text note (reason, progress) is supplemental prose and never satisfies this requirement.",
+                "anyOf": [
+                 {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "kind",
+                   "assignmentId"
+                  ],
+                  "description": "A Worker this board's Coordinator dispatched owns this task now: its birth is starting, or its execution is queued/pending/running.",
+                  "properties": {
+                   "kind": {
+                    "enum": [
+                     "active_dispatch"
+                    ]
+                   },
+                   "assignmentId": {
+                    "type": "string",
+                    "description": "Exact identifier a typed blocker points at: a dispatch assignment id or a question/guidance id."
+                   }
+                  }
+                 },
+                 {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "kind",
+                   "assignmentId",
+                   "revision"
+                  ],
+                  "description": "Another assignment this task waits on, pinned to the exact grant revision that must settle; the assignment must still be starting, queued, pending or running.",
+                  "properties": {
+                   "kind": {
+                    "enum": [
+                     "blocked_by_dependency"
+                    ]
+                   },
+                   "assignmentId": {
+                    "type": "string",
+                    "description": "Exact identifier a typed blocker points at: a dispatch assignment id or a question/guidance id."
+                   },
+                   "revision": {
+                    "type": "integer",
+                    "description": "The depended assignment's grant revision the wait is pinned to; the write refuses an assignment at another revision or one that already settled."
+                   }
+                  }
+                 },
+                 {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "kind",
+                   "resource",
+                   "check",
+                   "ownerAction"
+                  ],
+                  "description": "A thing outside the project that must arrive first, named exactly with the check that proves it is present, plus the one concrete action the owner does elsewhere to obtain it.",
+                  "properties": {
+                   "kind": {
+                    "enum": [
+                     "needs_external_resource"
+                    ]
+                   },
+                   "resource": {
+                    "type": "string"
+                   },
+                   "check": {
+                    "type": "string"
+                   },
+                   "ownerAction": {
+                    "type": "string"
+                   }
+                  }
+                 },
+                 {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "kind",
+                   "resource",
+                   "check",
+                   "unavailable",
+                   "limit"
+                  ],
+                  "description": "A thing outside the project that cannot be obtained now. Terminal: the row is a limit, never a wait, and states what stays unverified.",
+                  "properties": {
+                   "kind": {
+                    "enum": [
+                     "needs_external_resource"
+                    ]
+                   },
+                   "resource": {
+                    "type": "string"
+                   },
+                   "check": {
+                    "type": "string"
+                   },
+                   "unavailable": {
+                    "description": "The resource cannot be obtained now; this row is a terminal limit.",
+                    "type": "boolean"
+                   },
+                   "limit": {
+                    "type": "string"
+                   }
+                  }
+                 },
+                 {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "kind",
+                   "questionId",
+                   "question"
+                  ],
+                  "description": "The owner must decide; questionId is the ask_human card or guidance the answer arrives through, and question is the one-line question in plain language.",
+                  "properties": {
+                   "kind": {
+                    "enum": [
+                     "needs_owner_decision"
+                    ]
+                   },
+                   "questionId": {
+                    "type": "string",
+                    "description": "Exact identifier a typed blocker points at: a dispatch assignment id or a question/guidance id."
+                   },
+                   "question": {
+                    "type": "string"
+                   }
+                  }
+                 },
+                 {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                   "kind",
+                   "action"
+                  ],
+                  "description": "Nothing blocks it: the concrete action a Worker can start now.",
+                  "properties": {
+                   "kind": {
+                    "enum": [
+                     "next_action"
+                    ]
+                   },
+                   "action": {
+                    "type": "string"
+                   }
+                  }
+                 }
+                ]
+               },
+               {
+                "type": "null"
+               }
+              ],
+              "description": "Set the typed blocker for the resulting status, or null to clear it. On status changes an omitted blocker never carries forward; a pending result needs one."
+             },
+             "due": {
+              "type": "string",
+              "description": "ISO 8601 date-time (with offset; without one it is the server's local time) by which the Coordinator committed to the owner that this task is done or reported. A task carrying it while pending or in_progress is an open commitment (docs/PROJECT_COORDINATION.md, Commitments on the task board)."
+             }
+            }
+           },
+           "description": "Only the tasks that changed, by exact title. Specify changed fields only; new titles need status and append in this order. Other tasks and fields stay unchanged. Use [] with summary for a summary-only update."
+          },
+          "read": {
+           "type": "object",
+           "additionalProperties": false,
+           "properties": {
+            "title": {
+             "type": "string"
+            }
+           },
+           "description": "Read the current board without changing it. Use {} for the complete board; a title-filtered read cannot authorize a full replacement."
           }
          },
-         "required": [
-          "summary",
-          "tasks"
-         ],
-         "additionalProperties": false
+         "required": [],
+         "additionalProperties": true
         }
        }
       }
@@ -18350,7 +19197,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 150,
+   "index": 152,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -18395,7 +19242,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 151,
+   "index": 153,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -18451,7 +19298,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 152,
+   "index": 154,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -18502,7 +19349,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 153,
+   "index": 155,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -18550,7 +19397,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 154,
+   "index": 156,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -18600,7 +19447,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 155,
+   "index": 157,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -18643,41 +19490,41 @@
   },
   {
    "corpus": "builtin",
-   "index": 156,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
-   "index": 157,
-   "models": {
-    "kimi-k3": 0,
-    "kimi-k2.7-code": 0,
-    "kimi-k2.6": 0,
-    "claude-opus-4.8": 0,
-    "gpt-5.5": 0,
-    "glm-5.3": 0
-   },
-   "results": [
-    {
-     "unchanged": true
-    }
-   ]
-  },
-  {
-   "corpus": "builtin",
    "index": 158,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 159,
+   "models": {
+    "kimi-k3": 0,
+    "kimi-k2.7-code": 0,
+    "kimi-k2.6": 0,
+    "claude-opus-4.8": 0,
+    "gpt-5.5": 0,
+    "glm-5.3": 0
+   },
+   "results": [
+    {
+     "unchanged": true
+    }
+   ]
+  },
+  {
+   "corpus": "builtin",
+   "index": 160,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -18734,8 +19581,8 @@
            "description": "End line (inclusive, optional) — only with top-level 'path'."
           }
          },
-         "additionalProperties": false,
-         "required": []
+         "required": [],
+         "additionalProperties": false
         }
        }
       }
@@ -18749,7 +19596,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 159,
+   "index": 161,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -18766,7 +19613,7 @@
   },
   {
    "corpus": "builtin",
-   "index": 160,
+   "index": 162,
    "models": {
     "kimi-k3": 0,
     "kimi-k2.7-code": 0,
@@ -19010,7 +19857,6 @@
         "description": "Hand-written schema case.",
         "parameters": {
          "type": "object",
-         "additionalProperties": false,
          "properties": {
           "a": {
            "type": "string"
@@ -19018,7 +19864,8 @@
           "b": {
            "type": "integer"
           }
-         }
+         },
+         "additionalProperties": false
         }
        }
       }
@@ -19510,6 +20357,7 @@
         "description": "Hand-written schema case.",
         "parameters": {
          "type": "object",
+         "title": "multi",
          "properties": {
           "a": {
            "type": "string"
@@ -19517,8 +20365,7 @@
           "b": {
            "type": "string"
           }
-         },
-         "title": "multi"
+         }
         }
        }
       }
@@ -20574,15 +21421,15 @@
         "name": "definitions_only",
         "description": "Hand-written schema case.",
         "parameters": {
-         "$defs": {
-          "a/b~c": {
-           "type": "string"
-          }
-         },
          "type": "object",
          "properties": {
           "v": {
            "$ref": "#/$defs/a~1b~0c"
+          }
+         },
+         "$defs": {
+          "a/b~c": {
+           "type": "string"
           }
          }
         }
@@ -20617,16 +21464,16 @@
         "description": "Hand-written schema case.",
         "parameters": {
          "type": "object",
+         "properties": {
+          "p": {
+           "$ref": "#/$defs/x"
+          }
+         },
          "$defs": {
           "x": {
            "type": "string"
           },
           "y": {
-           "$ref": "#/$defs/x"
-          }
-         },
-         "properties": {
-          "p": {
            "$ref": "#/$defs/x"
           }
          }
@@ -20662,6 +21509,11 @@
         "description": "Hand-written schema case.",
         "parameters": {
          "type": "object",
+         "properties": {
+          "p": {
+           "$ref": "#/$defs/legacy_n_2"
+          }
+         },
          "$defs": {
           "n": {
            "type": "string"
@@ -20671,11 +21523,6 @@
           },
           "legacy_n_2": {
            "type": "boolean"
-          }
-         },
-         "properties": {
-          "p": {
-           "$ref": "#/$defs/legacy_n_2"
           }
          }
         }
@@ -20915,6 +21762,14 @@
         "description": "Hand-written schema case.",
         "parameters": {
          "type": "object",
+         "properties": {
+          "root": {
+           "$ref": "#/$defs/tree"
+          }
+         },
+         "required": [
+          "root"
+         ],
          "$defs": {
           "tree": {
            "anyOf": [
@@ -20939,15 +21794,7 @@
             }
            ]
           }
-         },
-         "properties": {
-          "root": {
-           "$ref": "#/$defs/tree"
-          }
-         },
-         "required": [
-          "root"
-         ]
+         }
         }
        }
       }
@@ -20980,10 +21827,6 @@
         "description": "Hand-written schema case.",
         "parameters": {
          "type": "object",
-         "required": [
-          "mode",
-          "extra"
-         ],
          "properties": {
           "mode": {
            "type": "string",
@@ -21071,7 +21914,11 @@
            "type": "object"
           },
           "extra": {}
-         }
+         },
+         "required": [
+          "mode",
+          "extra"
+         ]
         }
        }
       }
@@ -21951,13 +22798,13 @@
     {
      "tools": [
       {
+       "type": "function",
        "function": {
         "name": "untyped_function",
         "parameters": {
          "type": "object"
         }
-       },
-       "type": "function"
+       }
       }
      ],
      "isolated": []
@@ -22237,7 +23084,9 @@
     157,
     158,
     159,
-    160
+    160,
+    161,
+    162
    ]
   ],
   "hand": [
@@ -22364,8 +23213,8 @@
      "Bearer sk-golden"
     ]
    ],
-   "payload_sha256": "f5b1f819011a8a805721019c69161b425283573dc462f3d72203de500e225ff7",
-   "payload_len": 184699,
+   "payload_sha256": "58f088b17d7877022cc1e1447cbf3a6e191bef4293a9f5d8ae2593fff4e61662",
+   "payload_len": 178401,
    "tools": "builtin"
   },
   {
@@ -22384,8 +23233,8 @@
      "Bearer sk-golden"
     ]
    ],
-   "payload_sha256": "5a2f52575579a96c5cbb342d6be9295a48f9ed87bd58a00e8c9379caed65794a",
-   "payload_len": 188145,
+   "payload_sha256": "3bcf0eb14a18073c19e3c3205d933dc91efb243d78241e51b0b81da3db20fabf",
+   "payload_len": 181784,
    "tools": "builtin"
   },
   {
@@ -22412,8 +23261,8 @@
      "Bearer sk-golden"
     ]
    ],
-   "payload_sha256": "fdaaed9392fd8567c01dbc46e43b2017196c6b8c7df6e4d92b90ed3b59603505",
-   "payload_len": 53841,
+   "payload_sha256": "129324f014092e142d8b5d5a2d9740f11a53c7118416b22e8c49777401cd2c35",
+   "payload_len": 192861,
    "tools": "builtin"
   },
   {
@@ -22432,8 +23281,8 @@
      "Bearer sk-golden"
     ]
    ],
-   "payload_sha256": "391825cd1abfd52b155ed1818eaeec207632835d56a959c9666664374c247d17",
-   "payload_len": 200971,
+   "payload_sha256": "a69e6e3d38c3012e9cbaef3b841bd2b9e24998e1385c0b624950abdc1a15859c",
+   "payload_len": 196254,
    "tools": "builtin"
   },
   {
@@ -22460,8 +23309,8 @@
      "Bearer sk-golden"
     ]
    ],
-   "payload_sha256": "21cff5d4b0ca47299547d11ad2d3e632274ea601d77556b0e176996af9415a16",
-   "payload_len": 9989,
+   "payload_sha256": "4608137b4891809d7d866203fdd93e7c91a98b04c5a75239265ab6cf704a5270",
+   "payload_len": 9855,
    "tools": "hand"
   },
   {
@@ -22480,8 +23329,8 @@
      "Bearer sk-golden"
     ]
    ],
-   "payload_sha256": "9d0a07a91938af01bd609e635bb7f842ebc7c8eddde97cf6174c746b72cd5aad",
-   "payload_len": 11232,
+   "payload_sha256": "66b2db7bca314697b5b587d3ffd47502098c7b54f3691606456a3a4a56eabe0f",
+   "payload_len": 11098,
    "tools": "hand"
   },
   {
@@ -22508,8 +23357,8 @@
      "Bearer sk-golden"
     ]
    ],
-   "payload_sha256": "f042dfe4c8d92c01889c95c69056a0f0e39fc3a4f1a377e75c59a7fd1ce06a3e",
-   "payload_len": 12594,
+   "payload_sha256": "8a1391939c2e07aa7846d630e9a55f45e70839eb82fb7520525e9952c1e6dd3a",
+   "payload_len": 12460,
    "tools": "hand"
   },
   {
@@ -22528,8 +23377,8 @@
      "Bearer sk-golden"
     ]
    ],
-   "payload_sha256": "af739d17f9a3cb64d43f648ddd7a7ff87e3258a348793fe68eff2a49fef87c31",
-   "payload_len": 14311,
+   "payload_sha256": "322c50622609c254f8164eff325b93519512aae67438c8c917a27d2d02cc010b",
+   "payload_len": 14177,
    "tools": "hand"
   },
   {

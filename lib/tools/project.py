@@ -371,11 +371,6 @@ PROJECT_TOOL_EDIT_FILE = {
                         "required": ["anchor", "content"],
                     },
                 },
-                "atomic": {
-                    "type": "boolean",
-                    "default": True,
-                    "description": "Preflight all edits before writing. False permits partial application.",
-                },
             },
             "required": ["edits"],
             # `path` is deliberately NOT required at either level: the two

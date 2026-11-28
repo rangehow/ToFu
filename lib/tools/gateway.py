@@ -238,9 +238,10 @@ def execute_schema(*, include_program: bool = True) -> dict[str, Any]:
     action = execute_tools_schema(include_program=False)
     function = action['function']
     function['name'] = EXECUTE_NAME
-    # The shared repair/validation layer injects schema defaults. Adding an
-    # execution default would contaminate raw input with a second lane field.
-    function['parameters']['properties']['execution'].pop('default', None)
+    # Scheduling is an internal default: the batch pipeline already honors
+    # ordered write targets, and sequential execution is a rare recovery choice
+    # that old calls may still submit. Do not spend model tokens advertising it.
+    function['parameters']['properties'].pop('execution', None)
     function['parameters']['properties']['input'] = {
         'type': 'string', 'minLength': 1,
         'description': ('Raw JSON batch or async JavaScript body. '
@@ -249,8 +250,8 @@ def execute_schema(*, include_program: bool = True) -> dict[str, Any]:
     }
     description = (
         'Prefer a direct tool for a single action. Execute a JSON calls batch '
-        'with execution=parallel for independent work, or pass the batch as raw '
-        'JSON in input. Sequential calls do not substitute prior results: inspect '
+        'for independent work, or pass the batch as raw JSON in input. '
+        'Sequential calls do not substitute prior results: inspect '
         'a prerequisite before calling a dependent tool. Use exact names and '
         'arguments; search_tools discovers schemas. Permissions and approvals '
         'still apply. Do not combine calls with input or repeat completed effects.')
@@ -286,8 +287,9 @@ def gateway_tool_schemas(*, include_search: bool = True,
 
 
 def tool_schema_tokens(tools: Any, *, model: str = '') -> int:
-    """Count canonical schema JSON with the repository token authority."""
-    tools = list(tools or ())
+    """Count the provider payload, not harness-only declaration metadata."""
+    from lib.tools.contracts import provider_tool_definitions
+    tools = provider_tool_definitions(list(tools or ()))
     payload = rows_memo(tools, ('tool-schema', 'sorted-json'), lambda: json.dumps(
         tools, ensure_ascii=False, sort_keys=True,
         separators=(',', ':'), default=str))

@@ -781,6 +781,25 @@ fn inject_gemini_thought_signatures(messages: &mut [Msg], model: &str) {
     }
 }
 
+/// Provider declarations omit harness-only catalog metadata.
+///
+/// `decoded_result_schema` documents local decoding/program results; the
+/// provider never consumes it. Python strips it in `build_body`, so the port
+/// must produce the same bytes.
+fn provider_tool_definitions(tools: &[Value]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|tool| match tool.as_object() {
+            Some(map) if map.contains_key("decoded_result_schema") => {
+                let mut copy = map.clone();
+                copy.remove("decoded_result_schema");
+                Value::Object(copy)
+            }
+            _ => tool.clone(),
+        })
+        .collect()
+}
+
 /// The canonical OpenAI-shaped body `build_body` returns for `messages`.
 pub fn build_body(messages: &[Value], spec: &BodySpec<'_>) -> Result<Msg> {
     if messages.is_empty() {
@@ -804,7 +823,10 @@ pub fn build_body(messages: &[Value], spec: &BodySpec<'_>) -> Result<Msg> {
     body.insert("max_tokens".to_owned(), json!(spec.max_tokens));
     body.insert("stream".to_owned(), json!(true));
     if let Some(tools) = spec.tools.filter(|tools| !tools.is_empty()) {
-        body.insert("tools".to_owned(), Value::Array(tools.to_vec()));
+        body.insert(
+            "tools".to_owned(),
+            Value::Array(provider_tool_definitions(tools)),
+        );
     }
     // `extra` keys land in the body before compilation, which clears every
     // ported one (wire spellings and sampling) again.

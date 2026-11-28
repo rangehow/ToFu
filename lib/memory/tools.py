@@ -10,9 +10,6 @@ from lib.memory.contracts import (
     MEMORY_RECORD_AS_NEW,
     MEMORY_SEARCH_MODES,
     MEMORY_SEARCH_QUERY_MAX_CHARS,
-    MEMORY_SEARCH_TOP_K_DEFAULT,
-    MEMORY_SEARCH_TOP_K_MAX,
-    MEMORY_SEARCH_TOP_K_MIN,
     MEMORY_STATUSES,
     MEMORY_STATUS_REASONS,
     MEMORY_TAG_MAX_CHARS,
@@ -354,13 +351,6 @@ SEARCH_MEMORIES_TOOL = {
                         "An item id from search results, <relevant_memories> or a "
                         "citation; returns that item and why it is believed."),
                 },
-                "top_k": {
-                    "type": "integer",
-                    "minimum": MEMORY_SEARCH_TOP_K_MIN,
-                    "maximum": MEMORY_SEARCH_TOP_K_MAX,
-                    "default": MEMORY_SEARCH_TOP_K_DEFAULT,
-                    "description": "Maximum results."
-                }
             },
             "required": [],
             "additionalProperties": False,

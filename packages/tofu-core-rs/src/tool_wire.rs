@@ -394,8 +394,8 @@ fn search_tools_schema() -> Value {
 fn execute_schema(include_program: bool) -> Value {
     let batch_description = concat!(
         "Prefer a direct tool for a single action. Execute a JSON calls batch ",
-        "with execution=parallel for independent work, or pass the batch as raw ",
-        "JSON in input. Sequential calls do not substitute prior results: inspect ",
+        "for independent work, or pass the batch as raw JSON in input. ",
+        "Sequential calls do not substitute prior results: inspect ",
         "a prerequisite before calling a dependent tool. Use exact names and ",
         "arguments; search_tools discovers schemas. Permissions and approvals ",
         "still apply. Do not combine calls with input or repeat completed effects."
@@ -433,7 +433,6 @@ fn execute_schema(include_program: bool) -> Value {
                             "additionalProperties": false,
                         },
                     },
-                    "execution": {"type": "string", "enum": ["auto", "sequential", "parallel"]},
                     "input": {"type": "string", "minLength": 1, "description": input_description},
                 },
                 "additionalProperties": false,
@@ -1066,13 +1065,13 @@ mod tests {
             ),
             (
                 execute_schema(false),
-                1078,
-                "ff7c9b15dffb88080b9683aba54669413a91256f040f45a7b2bf8a4f8fc21c2a",
+                984,
+                "af16ab2e37bac1d73b1c205acb28b2a5d7728e8453799a45457a4f6ca62bc82c",
             ),
             (
                 execute_schema(true),
-                2139,
-                "c5427ce341006c0c712f8575aafde3944f3f1040eaceb640ae58da2e3dc0f6c0",
+                2045,
+                "000185a66485105357ba29ae6d46729c0b1134e3f9e5c483050065f8f65a64c1",
             ),
         ] {
             let bytes = compact(&schema);
@@ -1081,8 +1080,8 @@ mod tests {
         }
         let batch_description = concat!(
             "Prefer a direct tool for a single action. Execute a JSON calls batch ",
-            "with execution=parallel for independent work, or pass the batch as raw ",
-            "JSON in input. Sequential calls do not substitute prior results: inspect ",
+            "for independent work, or pass the batch as raw JSON in input. ",
+            "Sequential calls do not substitute prior results: inspect ",
             "a prerequisite before calling a dependent tool. Use exact names and ",
             "arguments; search_tools discovers schemas. Permissions and approvals ",
             "still apply. Do not combine calls with input or repeat completed effects."
@@ -1137,7 +1136,6 @@ mod tests {
                                     "additionalProperties": false,
                                 },
                             },
-                            "execution": {"type": "string", "enum": ["auto", "sequential", "parallel"]},
                             "input": {"type": "string", "minLength": 1, "description": input_description},
                         },
                         "additionalProperties": false,

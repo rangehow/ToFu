@@ -1036,10 +1036,11 @@ tests, and the merge/resolve/commit/resubmit steps. The conversation's own
 project binding makes relative paths, the default search root and `run_command`
 resolve in its lane; Plan mode, busy lanes and missing owners keep their
 existing rules. A missing owner or user id is a durable `owner_unavailable`
-record, never a guessed dispatch. Repair is requested once per input
-fingerprint; a branch or shared-branch move is the next input. The repair notice
-is accepted into a busy lane's queue instead of steering it, so an active
-conversation is not interrupted mid-Turn.
+record, never a guessed dispatch; a binding written before the owner id was
+recorded is refreshed by `lane.py use <branch>`. Repair is requested once per
+input fingerprint; a branch or shared-branch move is the next input. The repair
+notice is accepted into a busy lane's queue instead of steering it, so an
+active conversation is not interrupted mid-Turn.
 
 **Merged-result verification (owner decision 2026-11-28).** A non-fast-forward
 landing runs the merged result's affected tests in the same private merge
@@ -2031,9 +2032,9 @@ creates one **lane** (a branch plus a warm checkout on fast local storage) per u
 `lib/project_mod/lanes.py` owns placement, recycling, saving and restoring. A new lane takes
 the checkout a landed lane left behind when one is available and rewrites only the files
 that differ (0.29 s measured for a branch switch in an existing checkout). A lane keeps its
-durable state in Git: the branch's commits and, after every task that wrote in it, a
-work-in-progress commit at `refs/tofu/lanes/<branch>` (the branch never moves), so a lost
-checkout is rebuilt by `lane.py restore`. Placement is the new `PURPOSE_LANES` of
+durable state in Git: the branch's commits, including the per-round checkpoints below,
+and a work-in-progress commit at `refs/tofu/lanes/<branch>` as the fallback when the
+branch cannot move, so a lost checkout is rebuilt by `lane.py restore`. Placement is the new `PURPOSE_LANES` of
 `serverctl_pkg/local_placement.py`: like task checkouts it has no switch and always takes a
 qualifying private local volume, including one of unknown persistence, because lane checkouts
 are reconstructible (owner decision 2026-11-12). Temporary directories stay refused (except

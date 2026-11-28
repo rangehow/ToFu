@@ -391,6 +391,16 @@ def save_wip(checkout, *, capture=None) -> str | None:
     return commit
 
 
+def _in_progress(checkout: Path) -> list[str]:
+    """Git operations this checkout must finish before a checkpoint or sync."""
+    from lib.project_mod.checkout_landing import operations_in_progress
+    return operations_in_progress(Path(checkout))
+
+
+def _unmerged(checkout: Path) -> bool:
+    return bool(_git(checkout, 'ls-files', '-u', '-z', check=False).stdout)
+
+
 def commit_checkpoint(checkout, *, capture=None, message: str = '') -> str | None:
     """Commit CHECKOUT's current bytes to its branch without touching the files.
 
@@ -404,6 +414,11 @@ def commit_checkpoint(checkout, *, capture=None, message: str = '') -> str | Non
     branch = _git(checkout, 'symbolic-ref', '-q', '--short', 'HEAD', check=False).stdout.strip()
     if not branch:
         return None
+    busy = _in_progress(checkout)
+    if busy:
+        raise LaneError(f'the lane has an operation in progress ({', '.join(busy)})')
+    if _unmerged(checkout):
+        raise LaneError('the lane has unresolved merge conflicts')
     head, tree = (capture or capture_working_tree)(checkout)
     ref = WIP_REF_PREFIX + branch
     if tree == _git(checkout, 'rev-parse', 'HEAD^{tree}').stdout.strip():
@@ -434,12 +449,17 @@ def sync_lane_with_trunk(checkout) -> dict:
     branch = _git(checkout, 'symbolic-ref', '-q', '--short', 'HEAD', check=False).stdout.strip()
     if not branch:
         return {'status': 'detached'}
+    busy = _in_progress(checkout)
+    if busy:
+        return {'status': 'busy', 'detail': 'operation in progress: ' + ', '.join(busy)}
+    if _unmerged(checkout):
+        return {'status': 'busy', 'detail': 'unresolved merge conflicts'}
     head = _git(checkout, 'rev-parse', 'HEAD').stdout.strip()
     trunk_tip = _git(repo.top, 'rev-parse', _trunk(repo)).stdout.strip()
     if _git(checkout, 'merge-base', '--is-ancestor', trunk_tip, head,
             check=False).returncode == 0:
         return {'status': 'up-to-date', 'tip': head}
-    merged = _git(checkout, 'merge', '-q', '--no-edit', '--no-ff', trunk_tip, check=False)
+    merged = _git(checkout, 'merge', '-q', '--no-edit', trunk_tip, check=False)
     if merged.returncode == 0:
         return {'status': 'merged', 'tip': _git(checkout, 'rev-parse', 'HEAD').stdout.strip()}
     unmerged = _git(checkout, 'diff', '--name-only', '--diff-filter=U', '-z', check=False)
@@ -512,6 +532,28 @@ def remove_lane(path, branch: str) -> tuple[Path, str]:
     return checkout, outcome
 
 
+def _content_contained(repo: Repository, trunk: str, branch: str) -> bool:
+    """Whether merging BRANCH into TRUNK changes no tracked content at all.
+
+    A lane that synced trunk into itself has a merge commit, so patch identity
+    alone cannot prove it empty. The merged tree is the exact answer: equal to
+    trunk's tree means there is nothing left to land (including a resolution
+    that added no content trunk lacks). A conflicting or failed merge is never
+    proof; the lane is kept.
+    """
+    merged = _git(repo.top, 'merge-tree', '--write-tree', trunk, branch, check=False)
+    if merged.returncode != 0:
+        return False
+    tree = merged.stdout.splitlines()[0].strip() if merged.stdout else ''
+    trunk_tree = _git(repo.top, 'rev-parse', f'{trunk}^{{tree}}', check=False).stdout.strip()
+    return bool(tree) and tree == trunk_tree
+
+
+def branch_integrated(repo: Repository, trunk: str, branch: str) -> bool:
+    """Whether BRANCH adds no tracked content to TRUNK."""
+    return _content_contained(repo, trunk, branch)
+
+
 def _branch_contained(repo: Repository, trunk: str, branch: str) -> tuple[bool, int]:
     """Whether BRANCH's commits are all in TRUNK, by ancestry or patch identity."""
     tip = _branch_tip(repo, branch)
@@ -525,7 +567,8 @@ def _branch_contained(repo: Repository, trunk: str, branch: str) -> tuple[bool, 
     merges = int(_git(repo.top, 'rev-list', '--count', '--merges', f'{trunk}..{branch}',
                       check=False).stdout or 0)
     if merges:
-        return False, ahead_total
+        contained = _content_contained(repo, trunk, branch)
+        return contained, 0 if contained else ahead_total
     cherry = _git(repo.top, 'cherry', trunk, branch, check=False)
     if cherry.returncode:
         return False, 1

@@ -25,6 +25,17 @@ def git(cwd, *args: str) -> str:
     return result.stdout
 
 
+def try_git(cwd, *args: str):
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith('GIT_')}
+    return subprocess.run(['git', '-C', str(cwd), *args], env=environment,
+                          text=True, capture_output=True, timeout=60)
+
+
+def git_path(cwd, name: str) -> Path:
+    return Path(git(cwd, 'rev-parse', '--path-format=absolute', '--git-path', name).strip())
+
+
 def rev(cwd, revision: str = 'HEAD') -> str:
     return git(cwd, 'rev-parse', revision).strip()
 
@@ -128,3 +139,57 @@ def test_a_sync_conflict_becomes_advice_for_the_next_round():
     assert len(advice) == 1
     assert '[Trunk sync]' in advice[0]['value']
     assert 'lib/x.py' in advice[0]['value']
+
+
+def _leave_conflicting_merge(shared: Path, lane: Path) -> str:
+    (lane / 'notes.txt').write_text('branch line\n')
+    checkpoint = commit_all(lane, 'branch work')
+    (shared / 'notes.txt').write_text('shared line\n')
+    commit_all(shared, 'shared work')
+    merged = try_git(lane, 'merge', 'main')
+    assert merged.returncode != 0
+    assert git_path(lane, 'MERGE_HEAD').exists()
+    return checkpoint
+
+
+def test_an_in_progress_merge_is_never_checkpointed_or_aborted(shared, lane):
+    checkpoint = _leave_conflicting_merge(shared, lane)
+
+    with pytest.raises(lanes.LaneError, match='operation in progress'):
+        lanes.commit_checkpoint(lane)
+
+    result = lanes.sync_lane_with_trunk(lane)
+
+    assert result['status'] == 'busy'
+    assert rev(lane) == checkpoint
+    assert git_path(lane, 'MERGE_HEAD').exists(), 'the owner\'s merge was aborted'
+
+
+def test_settlement_keeps_the_branch_when_a_merge_is_in_progress(shared, lane):
+    checkpoint = _leave_conflicting_merge(shared, lane)
+
+    saved = lanes.save_task_lanes({'id': 'task-2', '_radarCheckouts': [str(lane)]})
+
+    entry = saved[0]
+    assert entry.get('wip') and 'operation in progress' in entry.get('error', '')
+    assert 'checkpoint' not in entry and 'sync' not in entry
+    assert rev(lane) == checkpoint
+    assert git_path(lane, 'MERGE_HEAD').exists()
+
+
+def test_a_landing_queues_an_in_progress_lane_merge_instead_of_committing_it(shared, lane):
+    from lib.project_mod import branch_landing, merge_queue
+
+    checkpoint = _leave_conflicting_merge(shared, lane)
+    shared_head = rev(shared)
+
+    result = branch_landing.land('feature', cwd=shared, verify=False,
+                                 submit_on_refusal=True)
+
+    assert result['status'] == 'queued'
+    assert 'operation in progress' in result['reason']
+    assert rev(shared) == shared_head
+    assert rev(lane) == checkpoint
+    assert git_path(lane, 'MERGE_HEAD').exists()
+    record = merge_queue.branch_state(shared, 'feature')
+    assert record is not None and 'operation in progress' in record.reason

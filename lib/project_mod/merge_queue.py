@@ -421,6 +421,7 @@ def _classify(result: dict) -> str:
         return 'conflict'
     if ('index.lock' in reason or 'operation is in progress' in reason
             or 'an operation is in progress' in reason
+            or 'operation in progress' in reason
             or 'could not be checkpointed' in reason):
         return 'busy'
     if ('uncommitted work this landing would overwrite' in reason

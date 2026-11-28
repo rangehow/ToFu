@@ -351,9 +351,12 @@ def _cleanup(top: Path, source_ref: str, tip: str) -> list[str]:
     name = source_ref.removeprefix('refs/heads/')
     worktree = _worktree_of(top, source_ref)
     source_tip = _rev(top, source_ref)
+    integrated = False
     if source_tip and not _is_ancestor(top, source_tip, tip):
-        return [f'kept branch {name}: it has unlanded commits; land it again',
-                *([f'kept worktree {worktree}'] if worktree is not None else [])]
+        integrated = lanes.branch_integrated(lanes.repository(top), tip, name)
+        if not integrated:
+            return [f'kept branch {name}: it has unlanded commits; land it again',
+                    *([f'kept worktree {worktree}'] if worktree is not None else [])]
     if worktree is not None:
         repo = lanes.repository(top)
         if lanes.is_lane(repo, worktree):
@@ -369,7 +372,9 @@ def _cleanup(top: Path, source_ref: str, tip: str) -> list[str]:
                 return [f'kept worktree {worktree}: {removed.stderr.strip()}',
                         f'kept branch {name}: its worktree remains']
             notes.append(f'removed worktree {worktree}')
-    deleted = _git(top, 'branch', '-d', name, check=False)
+    # -D is safe only after branch_integrated proved the content is on TIP;
+    # --no-ff merges of patch-equivalent branches are not ancestors.
+    deleted = _git(top, 'branch', '-D' if integrated else '-d', name, check=False)
     notes.append(f'deleted branch {name}' if deleted.returncode == 0
                  else f'kept branch {name}: {deleted.stderr.strip()}')
     if deleted.returncode == 0:
@@ -395,8 +400,13 @@ def _checkpoint_lane(top: Path, branch: str) -> str | None:
     try:
         return lanes.commit_checkpoint(checkout, message=f'Lane submission: {branch}')
     except (lanes.LaneError, OSError) as error:
-        raise Refused('the lane checkout could not be checkpointed',
-                      [str(checkout)], str(error)[:600]) from error
+        detail = str(error)[:600]
+        reason = ('the lane checkout has an operation in progress'
+                  if 'operation in progress' in detail else
+                  'the lane has unresolved merge conflicts'
+                  if 'unresolved merge conflict' in detail else
+                  'the lane checkout could not be checkpointed')
+        raise Refused(reason, [str(checkout)], detail) from error
 
 
 def _retriable(refusal: Refused) -> bool:
@@ -408,6 +418,7 @@ def _retriable(refusal: Refused) -> bool:
             or 'uncommitted work this landing would overwrite' in reason
             or 'staged changes' in reason
             or 'operation is in progress' in reason
+            or 'operation in progress' in reason
             or 'could not be checkpointed' in reason
             or 'index.lock' in reason)
 
@@ -502,6 +513,12 @@ def _land_now(branch: str, *, into: str | None = None, keep: bool = False,
         if merged_for != head:
             tree = _merge_tree(top, head, source, verify=verify and not check, result=result)
         merged_for = head
+        if tree == _git(top, 'rev-parse', f'{head}^{{tree}}').stdout.strip():
+            # The branch adds no content the shared branch lacks (already
+            # applied elsewhere, or a sync merge with nothing left). Publishing
+            # an empty merge would be noise; cleanup retires the branch.
+            result['status'] = 'already-merged'
+            break
         try:
             steps = _plan(top, head, tree, file_mode, residue=_stale_residue)
             result.update(paths=len(steps), carried=[step.path for step in steps if step.carried],

@@ -323,6 +323,19 @@ def test_already_merged_branch_is_only_cleaned_up(shared, feature):
     assert not feature.exists() and git(shared, 'branch', '--list', 'feature') == ''
 
 
+def test_a_patch_equivalent_branch_is_already_merged(shared, feature):
+    replace_line(feature / 'notes.txt', 2, 'line 2 changed identically')
+    commit_all(feature, 'feature work')
+    replace_line(shared / 'notes.txt', 2, 'line 2 changed identically')
+    git(shared, 'commit', '-qam', 'same change on trunk')
+    head = rev(shared)
+
+    result = land.land('feature', cwd=shared)
+
+    assert result['status'] == 'already-merged' and rev(shared) == head
+    assert not feature.exists() and git(shared, 'branch', '--list', 'feature') == ''
+
+
 def test_check_reports_without_changing_anything(shared, feature):
     replace_line(feature / 'notes.txt', 2, 'line 2 from the branch')
     commit_all(feature, 'feature work')

@@ -4,8 +4,10 @@ Every test builds a small repository under tmp_path with its own
 ``scripts/test_select.py`` (the selector the verification loads from the
 merged tree) and real pytest tests, then verifies a worktree branch merged in
 the private merge checkout (``verify``), or lands it through
-``scripts/git_land.py``, which runs no tests (owner decision 2026-11-08).
-Nothing touches the checkout running the suite.
+``scripts/git_land.py``. A fast-forward publishes the lane's verified tree
+without a second ladder; a non-fast-forward landing verifies the merged result
+and queues a reproduced regression (owner decision 2026-11-28). Nothing
+touches the checkout running the suite.
 """
 from __future__ import annotations
 

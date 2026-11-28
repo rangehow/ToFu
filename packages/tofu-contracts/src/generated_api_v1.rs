@@ -3925,6 +3925,21 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "database_migration",
     },
     Operation {
+        method: "POST",
+        path: Some("/api/v4/database/migration/cancel"),
+        rule: "/api/v4/database/migration/cancel",
+        operation_id: Some("api_v1_database_panel_v4_database_migration_cancel_6_post"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        documented: true,
+        owner: "routes/api_v1/database_panel.py",
+        handler: "database_migration_cancel",
+    },
+    Operation {
         method: "GET",
         path: Some("/api/v4/database/paths"),
         rule: "/api/v4/database/paths",
@@ -63494,6 +63509,47 @@ pub type ApiV1DatabasePanelV4DatabaseMigration5GetResponseN429 = Problem;
 
 /// `500` JSON response of `GET /api/v4/database/migration`.
 pub type ApiV1DatabasePanelV4DatabaseMigration5GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/database/migration/cancel`.
+pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostRequest =
+    serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/database/migration/cancel`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/database/migration/cancel`.
+pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/database/migration/cancel`.
+pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/database/migration/cancel`.
+pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/database/migration/cancel`.
+pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/database/migration/cancel`.
+pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/database/migration/cancel`.
+pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/database/backup`.
 pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostRequest =

@@ -319,6 +319,9 @@ class _WriteJob:
     result: Any = None
     error: BaseException | None = None
     cancelled: bool = False
+    # Set once this job leaves the writer's in-flight accounting, whichever
+    # resolution path (success, typed failure, acquisition/batch timeout) wins.
+    settled: bool = False
     # Group-commit scratch slot: the op's return value between SAVEPOINT
     # release and the segment's COMMIT (the job resolves only on commit).
     result_pending: Any = None
@@ -398,6 +401,12 @@ class _FairWriter:
         self._condition = threading.Condition()
         self._stop = False
         self._cycle_index = 0
+        # Migration pause: once set, new submissions fail with a retryable
+        # ``database_unavailable``. Jobs already queued or handed to the
+        # writer drain first; ``begin_migration`` returns only when the queue
+        # and every in-flight job are empty.
+        self._migration_gate = False
+        self._inflight = 0
         self._thread = threading.Thread(
             target=self._run, name='storage-sqlite-writer', daemon=True)
         self.metrics = {
@@ -542,6 +551,48 @@ class _FairWriter:
         with self._condition:
             return {name: len(q) for name, q in self._queues.items()}
 
+    def begin_migration(self, deadline_at: float) -> dict[str, Any]:
+        """Stop accepting writes and wait for the accepted queue to drain.
+
+        New submissions immediately receive a retryable
+        ``database_unavailable``; already-queued jobs run to completion. The
+        caller must not take its database snapshot before this returns.
+        """
+        with self._condition:
+            if self._migration_gate and self._inflight == 0 and not any(
+                    self._queues.values()):
+                return {'paused': True, 'pending': 0}
+            self._migration_gate = True
+            self._condition.notify_all()
+            while self._inflight > 0 or any(self._queues.values()):
+                if not self._migration_gate:
+                    raise StorageError(
+                        'database_cancelled',
+                        'Database migration was cancelled while writes drained',
+                        False,
+                    )
+                remaining = deadline_at - time.monotonic()
+                if remaining <= 0:
+                    self._migration_gate = False
+                    self._condition.notify_all()
+                    raise StorageError(
+                        'database_timeout',
+                        'Timed out waiting for storage writes to drain',
+                        True,
+                        100,
+                    )
+                self._condition.wait(min(remaining, 0.1))
+        return {'paused': True, 'pending': 0}
+
+    def end_migration(self) -> None:
+        with self._condition:
+            self._migration_gate = False
+            self._condition.notify_all()
+
+    def migration_paused(self) -> bool:
+        with self._condition:
+            return self._migration_gate
+
     def _watchdog_loop(self) -> None:
         while not self._watchdog_stop.wait(self._watchdog_interval_s):
             if not self._thread.is_alive():
@@ -644,7 +695,10 @@ class _FairWriter:
                 self._condition.wait()
             if self._stop and not any(self._queues.values()):
                 return None
-            return self._pop_fair()
+            job = self._pop_fair()
+            if job is not None:
+                self._inflight += 1
+            return job
 
     def _take_batch(self) -> list[_WriteJob] | None:
         # Block for the first job, then drain everything already queued (in
@@ -661,8 +715,17 @@ class _FairWriter:
                 nxt = self._pop_fair()
                 if nxt is None:
                     break
+                self._inflight += 1
                 batch.append(nxt)
         return batch
+
+    def _settle(self, job: _WriteJob) -> None:
+        if job.settled:
+            return
+        job.settled = True
+        with self._condition:
+            self._inflight = max(0, self._inflight - 1)
+            self._condition.notify_all()
 
     def _resolve(
         self,
@@ -670,6 +733,7 @@ class _FairWriter:
         result: Any = None,
         error: BaseException | None = None,
     ) -> None:
+        self._settle(job)
         # A defensive failure path may resolve a job before its normal
         # execution site arms ``started``. Wake acquisition waiters in that
         # case so they receive the real classified error immediately instead
@@ -716,6 +780,7 @@ class _FairWriter:
         job.done.set()
 
     def _resolve_acquisition_timeout(self, job: _WriteJob) -> None:
+        self._settle(job)
         job.error = StorageError(
             'database_timeout', 'Storage writer acquisition timed out', True, 25)
         if not job.cancelled:
@@ -729,6 +794,7 @@ class _FairWriter:
         # Keeping the labels separate protects stall diagnosis (the
         # acquisition metric was the key evidence in the 2026-08-20
         # postmortem — conflating the two would silently re-blur it).
+        self._settle(job)
         job.error = StorageError(
             'database_timeout', 'Storage writer batch wait timed out', True, 25)
         if not job.cancelled:
@@ -1230,6 +1296,14 @@ class _FairWriter:
             if self._stop:
                 raise StorageError(
                     'database_unavailable', 'Storage writer is stopping', True, 100)
+            if self._migration_gate:
+                self.metrics['queue_rejections'] += 1
+                raise StorageError(
+                    'database_unavailable',
+                    'Storage writes are paused for database migration',
+                    True,
+                    1000,
+                )
             depth = sum(len(items) for items in self._queues.values())
             self._queues[priority].append(job)
             depth += 1
@@ -1365,6 +1439,9 @@ class SQLiteBackend(Backend):
         self._worker_lease_clock = WorkerLeaseClock()
         self._startup_progress = startup_progress
         self._writer: _FairWriter | None = None
+        # Set by the migration cancel path so an in-progress online backup
+        # abandons at its next progress tick and removes its temporary file.
+        self._backup_cancel = threading.Event()
         self._deferred_schema_missing: tuple[str, ...] = ()
         self._readers = DemandSQLiteReadPool(
             lambda: self._connect(query_only=True), idle_reuse_hint=config.read_pool_size,
@@ -1976,7 +2053,27 @@ class SQLiteBackend(Backend):
 
         return self.query('system.integrity_check', check, deadline_at)
 
+    def begin_migration(self, deadline_at: float) -> dict[str, Any]:
+        """Pause storage writes for the database-panel migration window."""
+        if self._writer is None:
+            raise StorageError(
+                'database_unavailable', 'SQLite writer is not ready', True, 100)
+        self._backup_cancel.clear()
+        return self._writer.begin_migration(deadline_at)
+
+    def end_migration(self) -> dict[str, Any]:
+        """Resume writes and abandon any snapshot still in progress."""
+        self._backup_cancel.set()
+        if self._writer is not None:
+            self._writer.end_migration()
+        return {'paused': False}
+
+    def migration_paused(self) -> bool:
+        return self._writer is not None and self._writer.migration_paused()
+
     def backup(self, deadline_at: float) -> dict[str, Any]:
+        if not self.migration_paused():
+            self._backup_cancel.clear()
         if not self._backup_lock.acquire(blocking=False):
             raise StorageError(
                 'database_busy', 'A SQLite backup is already running', True, 1000)
@@ -2016,6 +2113,9 @@ class SQLiteBackend(Backend):
             )
             destination = _open_backup_target(temporary, deadline_at)
             def progress(_status, remaining, total):
+                if self._backup_cancel.is_set():
+                    raise StorageError(
+                        'database_cancelled', 'SQLite backup was cancelled', False)
                 if time.monotonic() >= deadline_at:
                     raise StorageError(
                         'database_timeout', 'SQLite backup deadline expired', True, 100)

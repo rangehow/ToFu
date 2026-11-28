@@ -15,9 +15,11 @@ is retained untouched and the SQLite side starts fresh.
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -35,10 +37,19 @@ _BACKEND_ENV = 'TOFU_PERSONAL_STORAGE_BACKEND'
 _VALID_BACKENDS = frozenset({'sqlite', 'tofudb'})
 _IMPORT_TIMEOUT_S = 4 * 60 * 60
 _CHECKPOINT_NAME = 'tofudb-import-checkpoint.json'
+_PROGRESS_NAME = 'tofudb-import-progress.json'
 _AUTHORITY_UUID_RE = re.compile(r'authority_uuid=([0-9a-fA-F-]{36})')
+# A writer drain only needs to cover the transaction watchdog window; the
+# import itself is not bounded by this value.
+_DRAIN_TIMEOUT_S = 60.0
+_PROGRESS_POLL_S = 0.5
 
 _lock = threading.Lock()
 _migration_job: dict[str, Any] | None = None
+
+
+class _MigrationCancelled(Exception):
+    """The operator abandoned the migration; cleanup owns the outcome."""
 
 
 class SwitchError(RuntimeError):
@@ -163,18 +174,175 @@ def _job_snapshot() -> dict[str, Any] | None:
     with _lock:
         if _migration_job is None:
             return None
-        return {key: _migration_job[key] for key in
-                ('id', 'state', 'phase', 'startedAt', 'finishedAt', 'error',
-                 'resumeSupported')}
+        snapshot = {key: _migration_job.get(key, False) for key in (
+            'id', 'state', 'phase', 'startedAt', 'finishedAt', 'error',
+            'resumeSupported', 'cancelRequested', 'writesPaused',
+            'restartRequired')}
+        snapshot['progress'] = dict(_migration_job.get('progress') or {})
+        return snapshot
 
 
 def migration_status() -> dict[str, Any]:
     return {'job': _job_snapshot()}
 
 
-def _set_phase(job: dict[str, Any], phase: str) -> None:
+def _finish_completed_cancel(job: dict[str, Any]) -> None:
+    _end_migration_gate()
     with _lock:
-        job['phase'] = phase
+        switched = bool(job.get('switched'))
+    _cleanup_migration_artifacts(switched=switched)
+    with _lock:
+        job['state'] = 'cancelled'
+        job['error'] = ''
+        job['writesPaused'] = False
+        job['restartRequired'] = False
+        job['cancelRequested'] = True
+        job['finishedAt'] = time.time()
+    _set_progress(job, phase='cancelled', percent=0,
+                  message='Migration abandoned; SQLite writes resumed.')
+
+
+def cancel_migration() -> dict[str, Any]:
+    """Abandon the current migration and restore writable SQLite service."""
+    with _lock:
+        job = _migration_job
+        if job is None:
+            raise SwitchError('no_migration', 'no database migration is available')
+        if job.get('state') in ('cancelled', 'failed'):
+            return {'cancelled': False, 'state': job.get('state')}
+        job['cancelRequested'] = True
+        completed = job.get('state') == 'done'
+        if not completed:
+            job['state'] = 'cancelling'
+        process = job.get('process')
+    if process is not None and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+    if completed:
+        with _lock:
+            job['state'] = 'cancelling'
+        threading.Thread(
+            target=_finish_completed_cancel, args=(job,),
+            name='database-panel-cancel', daemon=True).start()
+    else:
+        # This aborts a snapshot immediately; the migration thread observes
+        # the cancel flag and owns artifact cleanup.
+        _end_migration_gate()
+    return {'cancelled': True, 'state': job.get('state')}
+
+
+def _set_progress(
+    job: dict[str, Any], *, phase: str | None = None,
+    percent: float | None = None, message: str | None = None,
+    domain: str | None = None, rows: int | None = None,
+    total: int | None = None,
+) -> None:
+    with _lock:
+        if phase is not None:
+            job['phase'] = phase
+        progress = job.setdefault('progress', {})
+        if phase is not None:
+            progress['phase'] = phase
+        if percent is not None:
+            progress['percent'] = max(0.0, min(100.0, float(percent)))
+        if message is not None:
+            progress['message'] = message
+        if domain is not None:
+            progress['domain'] = domain
+        if rows is not None:
+            progress['rows'] = int(rows)
+        if total is not None:
+            progress['total'] = int(total)
+        progress['updatedAt'] = time.time()
+
+
+def _set_phase(job: dict[str, Any], phase: str) -> None:
+    _set_progress(job, phase=phase)
+
+
+def _cancelled(job: dict[str, Any]) -> bool:
+    with _lock:
+        return bool(job.get('cancelRequested'))
+
+
+def _check_cancel(job: dict[str, Any]) -> None:
+    if _cancelled(job):
+        raise _MigrationCancelled()
+
+
+def _storage_client():
+    from lib.storage.service import get_storage_client
+
+    return get_storage_client(write=True)
+
+
+def _end_migration_gate() -> None:
+    try:
+        _storage_client().maintenance(
+            'system.end_migration', deadline=30.0)
+    except Exception:  # noqa: BLE001 - best-effort release after a failed job
+        logger.warning('[DatabasePanel] could not release the migration gate',
+                       exc_info=True)
+
+
+def _cleanup_migration_artifacts(*, switched: bool) -> None:
+    """Remove only artifacts this panel owns; the SQLite source is untouched."""
+    if switched:
+        try:
+            _write_backend_env('sqlite')
+        except Exception:  # noqa: BLE001 - the source still holds the data
+            logger.warning('[DatabasePanel] could not revert backend selection',
+                           exc_info=True)
+    authority = _authority_dir()
+    try:
+        if authority.is_dir():
+            shutil.rmtree(authority, ignore_errors=True)
+    except OSError:
+        logger.warning('[DatabasePanel] abandoned authority cleanup failed',
+                       exc_info=True)
+    try:
+        (Path(data_root()) / _CHECKPOINT_NAME).unlink(missing_ok=True)
+        (Path(data_root()) / _PROGRESS_NAME).unlink(missing_ok=True)
+    except OSError:
+        logger.warning('[DatabasePanel] abandoned checkpoint cleanup failed',
+                       exc_info=True)
+
+
+def _read_import_progress() -> dict[str, Any] | None:
+    path = Path(data_root()) / _PROGRESS_NAME
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _update_import_progress(job: dict[str, Any]) -> None:
+    value = _read_import_progress()
+    if not value:
+        return
+    try:
+        index = max(0, int(value.get('index') or 0))
+        domains = max(1, int(value.get('domains') or 1))
+        rows = max(0, int(value.get('rows') or 0))
+        total = max(0, int(value.get('total') or 0))
+    except (TypeError, ValueError):
+        return
+    fraction = min(1.0, rows / total) if total else 0.0
+    if value.get('complete'):
+        fraction = 1.0
+    percent = 15.0 + 75.0 * ((index + fraction) / domains)
+    domain = str(value.get('domain') or '')
+    message = f'Importing {domain}'
+    if total:
+        message += f' ({rows:,}/{total:,} rows)'
+    elif rows:
+        message += f' ({rows:,} rows)'
+    _set_progress(job, phase='import', percent=percent, message=message,
+                  domain=domain, rows=rows, total=total)
 
 
 def _uuid_from_checkpoint(checkpoint: Path) -> str:
@@ -212,16 +380,32 @@ def _uuid_from_checkpoint(checkpoint: Path) -> str:
 
 
 def _run_migration(job: dict[str, Any], binary: str) -> None:
-    """Snapshot → init → import → flip .env.  Source stays read-only."""
+    """Pause writes, snapshot, import, verify, then await the restart.
+
+    Writes stay paused from the first snapshot byte until the service is
+    restarted on TofuDB or the operator abandons the job. That is what makes
+    the migrated snapshot exact instead of a losing race with live writers.
+    """
     global _migration_job
     authority = _authority_dir()
     checkpoint = Path(data_root()) / _CHECKPOINT_NAME
+    progress_path = Path(data_root()) / _PROGRESS_NAME
+    log_path = Path(data_root()) / 'tofudb-import.log'
+    client = None
+    process = None
     try:
-        _set_phase(job, 'snapshot')
-        from lib.storage.service import get_storage_client
         from runtime_guards import storage_backup_timeout_seconds
 
-        client = get_storage_client(write=True)
+        _set_progress(job, phase='pause', percent=1,
+                      message='Pausing database writes')
+        client = _storage_client()
+        client.maintenance(
+            'system.begin_migration', deadline=_DRAIN_TIMEOUT_S)
+        with _lock:
+            job['writesPaused'] = True
+        _check_cancel(job)
+        _set_progress(job, phase='snapshot', percent=8,
+                      message='Creating a verified snapshot; writes are paused')
         summary = client.maintenance(
             'system.backup',
             deadline=float(storage_backup_timeout_seconds()))
@@ -230,6 +414,7 @@ def _run_migration(job: dict[str, Any], binary: str) -> None:
             raise SwitchError('snapshot_failed', 'verified backup returned an invalid result')
         source = str(resolve_authority_path(str(summary['backup'])))
         job['snapshotBytes'] = int(summary.get('bytes') or 0)
+        _check_cancel(job)
 
         def _init_authority() -> str:
             init = subprocess.run(
@@ -247,7 +432,8 @@ def _run_migration(job: dict[str, Any], binary: str) -> None:
 
         authority_present = authority.is_dir() and any(authority.iterdir())
         if not authority_present:
-            _set_phase(job, 'init')
+            _set_progress(job, phase='init', percent=12,
+                          message='Initializing the TofuDB authority')
             authority_uuid = _init_authority()
         elif checkpoint.is_file():
             # Resume mode: the checkpoint journal binds source and target;
@@ -256,16 +442,18 @@ def _run_migration(job: dict[str, Any], binary: str) -> None:
         elif _is_empty_initialized_authority(authority):
             # Crash window between init and import: no user content exists,
             # so re-initializing loses nothing.
-            _set_phase(job, 'init')
-            import shutil as _shutil
-
-            _shutil.rmtree(authority)
+            _set_progress(job, phase='init', percent=12,
+                          message='Initializing the TofuDB authority')
+            shutil.rmtree(authority)
             authority_uuid = _init_authority()
         else:
             raise SwitchError(
                 'authority_not_empty',
                 'a TofuDB authority with user content already exists')
-        _set_phase(job, 'import')
+        with _lock:
+            job['ownsTarget'] = True
+        _set_progress(job, phase='import', percent=15,
+                      message='Importing SQLite data into TofuDB')
         from lib.storage.supervisor import _tofudb_scope_ids
 
         owner_id, tenant_id = _tofudb_scope_ids()
@@ -286,38 +474,132 @@ def _run_migration(job: dict[str, Any], binary: str) -> None:
         ]
         if authority_uuid:
             command += ['--authority-uuid', authority_uuid]
+        progress_path.unlink(missing_ok=True)
+        command += ['--progress-file', str(progress_path)]
         # The documented cutover bulk lane: write-time re-reads are redundant
         # with completion/resume verification. Domains with a batch verifier
         # (events, receipts) still authenticate every committed run before any
         # checkpoint advances.
         environment = dict(os.environ)
         environment.setdefault('TOFU_MIGRATION_SKIP_ROW_VERIFY', '1')
-        result = subprocess.run(
-            command, cwd=str(_REPO_ROOT), capture_output=True, text=True,
-            timeout=_IMPORT_TIMEOUT_S, env=environment)
-        if result.returncode != 0:
+        started = time.monotonic()
+        with log_path.open('w', encoding='utf-8') as log:
+            process = subprocess.Popen(
+                command, cwd=str(_REPO_ROOT), stdin=subprocess.DEVNULL,
+                stdout=log, stderr=subprocess.STDOUT, env=environment)
+            with _lock:
+                job['process'] = process
+            while process.poll() is None:
+                _update_import_progress(job)
+                if _cancelled(job):
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                    raise _MigrationCancelled()
+                if time.monotonic() - started > _IMPORT_TIMEOUT_S:
+                    process.terminate()
+                    raise SwitchError(
+                        'import_timeout', 'native import exceeded its window')
+                time.sleep(_PROGRESS_POLL_S)
+        with _lock:
+            job['process'] = None
+        _update_import_progress(job)
+        if process.returncode != 0:
             with _lock:
                 job['resumeSupported'] = checkpoint.is_file()
+            tail = ''
+            try:
+                tail = log_path.read_text(encoding='utf-8', errors='replace')[-600:]
+            except OSError:
+                pass
             raise SwitchError(
                 'import_failed',
-                f'migration import exited {result.returncode}: '
-                f'{(result.stderr or result.stdout)[-400:]}')
-        _set_phase(job, 'switch')
+                f'migration import exited {process.returncode}: {tail}')
+        _check_cancel(job)
+        _set_progress(job, phase='verify', percent=92,
+                      message='Verifying the imported TofuDB authority')
+        verify = subprocess.run(
+            [binary, 'verify', '--data-dir', str(authority)],
+            capture_output=True, text=True, timeout=_IMPORT_TIMEOUT_S)
+        verdict = (verify.stdout or '') + (verify.stderr or '')
+        if verify.returncode != 0 or 'verdict=ok' not in verdict \
+                or 'missing_blocks=0' not in verdict:
+            raise SwitchError(
+                'verify_failed',
+                f'native verification refused the import: {verdict[-400:]}')
+        _check_cancel(job)
+        _set_progress(job, phase='switch', percent=99,
+                      message='Activating TofuDB on restart')
         _write_backend_env('tofudb')
         with _lock:
+            job['switched'] = True
             job['state'] = 'done'
+            job['restartRequired'] = True
             job['finishedAt'] = time.time()
+        _set_progress(job, phase='done', percent=100,
+                      message='Migration complete. Restart to activate TofuDB.')
         logger.info('[DatabasePanel] sqlite→tofudb migration complete')
+    except _MigrationCancelled:
+        if process is not None and process.poll() is None:
+            process.terminate()
+        _end_migration_gate()
+        with _lock:
+            owns_target = bool(job.get('ownsTarget'))
+            switched = bool(job.get('switched'))
+        _cleanup_migration_artifacts(switched=switched) if owns_target else None
+        with _lock:
+            job['state'] = 'cancelled'
+            job['error'] = ''
+            job['writesPaused'] = False
+            job['restartRequired'] = False
+            job['finishedAt'] = time.time()
+        _set_progress(job, phase='cancelled', percent=0,
+                      message='Migration abandoned; SQLite writes resumed.')
     except Exception as exc:  # noqa: BLE001 - job failure must surface
+        if getattr(exc, 'code', '') == 'database_cancelled' or _cancelled(job):
+            if process is not None and process.poll() is None:
+                process.terminate()
+            _end_migration_gate()
+            with _lock:
+                owns_target = bool(job.get('ownsTarget'))
+                switched = bool(job.get('switched'))
+            if owns_target:
+                _cleanup_migration_artifacts(switched=switched)
+            with _lock:
+                job['state'] = 'cancelled'
+                job['error'] = ''
+                job['writesPaused'] = False
+                job['restartRequired'] = False
+                job['finishedAt'] = time.time()
+            _set_progress(job, phase='cancelled', percent=0,
+                          message='Migration abandoned; SQLite writes resumed.')
+            return
         logger.warning('[DatabasePanel] migration failed: %s: %s',
                        type(exc).__name__, str(exc)[:400])
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        _end_migration_gate()
+        with _lock:
+            owns_target = bool(job.get('ownsTarget'))
+            switched = bool(job.get('switched'))
+        if owns_target:
+            _cleanup_migration_artifacts(switched=switched)
         with _lock:
             job['state'] = 'failed'
             job['error'] = (f'{getattr(exc, "code", type(exc).__name__)}: '
                             f'{str(exc)[:400]}')
+            job['writesPaused'] = False
+            job['restartRequired'] = False
             job['finishedAt'] = time.time()
-            job['resumeSupported'] = (
-                job.get('resumeSupported') or checkpoint.is_file())
+            job['resumeSupported'] = False
+        _set_progress(job, phase='failed', percent=0,
+                      message=job['error'])
 
 
 def request_switch(target: str, *, migrate: bool = False) -> dict[str, Any]:
@@ -334,8 +616,12 @@ def request_switch(target: str, *, migrate: bool = False) -> dict[str, Any]:
         raise SwitchError('already_active', f'{target} is already active')
 
     snapshot = _job_snapshot()
-    if snapshot is not None and snapshot['state'] == 'running':
+    if snapshot is not None and snapshot['state'] in ('running', 'cancelling'):
         raise SwitchError('migration_running', 'a migration is already running')
+    if snapshot is not None and snapshot['state'] == 'done':
+        raise SwitchError(
+            'migration_completed',
+            'the migration is complete; restart to activate it or abandon it')
 
     notices: list[str] = []
     if target == 'tofudb':
@@ -361,6 +647,16 @@ def request_switch(target: str, *, migrate: bool = False) -> dict[str, Any]:
                 'finishedAt': 0.0,
                 'error': '',
                 'resumeSupported': False,
+                'cancelRequested': False,
+                'writesPaused': False,
+                'restartRequired': False,
+                'ownsTarget': False,
+                'switched': False,
+                'progress': {
+                    'phase': 'prepare', 'percent': 0,
+                    'message': 'Preparing the database migration',
+                    'domain': '', 'rows': 0, 'total': 0,
+                },
             }
             with _lock:
                 _migration_job = job

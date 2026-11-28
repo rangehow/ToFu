@@ -49,7 +49,7 @@ def _render_vertical_section(domains: list[dict]) -> str:
     if not domains:
         return ''
     lines = [
-        "**Explicit vertical**: set ``vertical='<domain>'`` to force one "
+        "**Explicit vertical**: set `vertical='<domain>'` to force one "
         "source."
     ]
     for d in domains:
@@ -58,7 +58,7 @@ def _render_vertical_section(domains: list[dict]) -> str:
             purpose = (
                 purpose[:_VERTICAL_PURPOSE_MAX_CHARS - 1].rstrip() + '…'
             )
-        line = f"- ``{d['domain']}``"
+        line = f"- `{d['domain']}`"
         if purpose:
             line += f" — {purpose}"
         # A partially-available domain must say so, or the model will ask it for

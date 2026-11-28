@@ -146,6 +146,8 @@ def test_description_carries_recovery_rule():
     assert 'Re-spawn the same task' in _DESC, (
         'recovery rule must say: re-spawn the task with a covering role '
         "('general'), not work around or abandon")
+    assert 'management or team-message' in _DESC
+    assert 'search_tools' in _DESC
 
 
 def test_catalogue_has_one_prompt_owner_and_bounded_control_prose():

@@ -340,6 +340,30 @@ def database_migration():
         return api_internal_error(exc, context="api_v1.database.migration")
 
 
+@api_v1_database_panel_bp.route("/api/v1/database/migration/cancel", methods=["POST"])
+@require_scope(_SCOPE)
+@api_meta(
+    summary="Abandon the current SQLite→TofuDB migration",
+    description=(
+        "Stops the snapshot/import, releases the write pause and removes only "
+        "migration-owned artifacts. The SQLite source is never modified."
+    ),
+    tags=_TAG, scope=_SCOPE,
+)
+def database_migration_cancel():
+    guard = _personal_only_error()
+    if guard is not None:
+        return guard
+    try:
+        from lib.database_panel import switch
+
+        return api_ok(switch.cancel_migration())
+    except switch.SwitchError as exc:
+        return api_error(str(exc), status=409, error_code=exc.code)
+    except Exception as exc:
+        return api_internal_error(exc, context="api_v1.database.migration.cancel")
+
+
 @api_v1_database_panel_bp.route("/api/v1/database/backup", methods=["POST"])
 @require_scope(_SCOPE)
 @api_meta(

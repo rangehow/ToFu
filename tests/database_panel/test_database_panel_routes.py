@@ -122,6 +122,28 @@ class DatabasePanelRouteTest(unittest.TestCase):
                                                 json={'backend': 'tofudb'}))
         self.assertEqual(response.status_code, 409)
 
+    def test_migration_cancel_maps_typed_refusal(self):
+        from lib.database_panel import switch
+
+        with patch('lib.database_panel.probe.deployment_mode',
+                   return_value='personal'), \
+                patch.object(switch, 'cancel_migration',
+                             return_value={'cancelled': True,
+                                           'state': 'cancelling'}):
+            response = _run(self._client().post('/api/v1/database/migration/cancel'))
+        self.assertEqual(response.status_code, 200)
+        body = _run(response.get_json())
+        self.assertTrue(body['ok'])
+        self.assertTrue(body['cancelled'])
+
+        with patch('lib.database_panel.probe.deployment_mode',
+                   return_value='personal'), \
+                patch.object(switch, 'cancel_migration',
+                             side_effect=switch.SwitchError(
+                                 'no_migration', 'no database migration is available')):
+            response = _run(self._client().post('/api/v1/database/migration/cancel'))
+        self.assertEqual(response.status_code, 409)
+
     def test_switch_refusal_keeps_typed_code_and_reason_on_both_wires(self):
         """The canonical /api/v4 wire must carry the specific refusal code,
         not the generic status-table ``bad_request``; the legacy wire keeps

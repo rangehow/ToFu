@@ -4257,6 +4257,24 @@
       "handler": "database_migration"
     },
     {
+      "method": "POST",
+      "path": "/api/v4/database/migration/cancel",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Abandon the current SQLite→TofuDB migration",
+      "tags": [
+        "system"
+      ],
+      "scope": "admin",
+      "public": false,
+      "requiredScopes": [
+        "admin"
+      ],
+      "documented": true,
+      "owner": "routes/api_v1/database_panel.py",
+      "handler": "database_migration_cancel"
+    },
+    {
       "method": "GET",
       "path": "/api/v4/database/paths",
       "transport": "http",

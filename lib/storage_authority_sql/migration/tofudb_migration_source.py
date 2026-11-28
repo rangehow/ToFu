@@ -201,6 +201,16 @@ class SQLiteMigrationSource:
             raise MigrationSourceError('migration key order requires an unbounded sort')
         self._plan_checked.add(sql)
 
+    def count_rows(self, table: str) -> int:
+        """Exact source cardinality for migration progress (read-only)."""
+        if self._closed:
+            raise MigrationSourceError('migration source is closed')
+        if table not in self._tables:
+            raise MigrationSourceError('migration source table is unavailable')
+        row = self._connection.execute(
+            f'SELECT COUNT(*) FROM {_identifier(table)}').fetchone()
+        return int(row[0])
+
     def table_columns(self, table: str) -> tuple[str, ...]:
         """Return the bounded declared column catalog for source admission."""
         return self._columns(table)[0]

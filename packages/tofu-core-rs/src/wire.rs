@@ -68,6 +68,12 @@ pub fn preflight_tools(tools: &[Value], model: &str) -> Result<Vec<Value>> {
     Ok(crate::schema::sanitize_wire_tools(tools, model)?.0)
 }
 
+/// A settled-row request keeps the task's previous tool bytes; Python's final
+/// `settle_items` swap restores them after preflight, so do not canonicalize.
+pub fn preflight_tools_preserving_order(tools: &[Value], model: &str) -> Result<Vec<Value>> {
+    Ok(crate::schema::sanitize_wire_tools_with(tools, model, false)?.0)
+}
+
 // ── tool-call IDs ──────────────────────────────────────────────────────────
 
 fn conversion_error<T>(code: &str) -> Result<T> {
@@ -673,7 +679,11 @@ pub fn prepare(mut body: Msg, protocol: Protocol, route: &RouteSpec<'_>) -> Resu
         crate::call_ids::respell(messages, &contract);
     }
     if let Some(Value::Array(tools)) = body.get("tools") {
-        let tools = preflight_tools(tools, &model)?;
+        let tools = if body.get("_wire_tool_rows").is_some() {
+            preflight_tools_preserving_order(tools, &model)?
+        } else {
+            preflight_tools(tools, &model)?
+        };
         if tools.is_empty() {
             body.shift_remove("tools");
             body.shift_remove("tool_choice");

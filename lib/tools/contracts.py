@@ -670,6 +670,16 @@ ARGUMENT_ALTERNATIVES: dict[str, ArgumentAlternatives] = {
         next_action=(
             "Pass path for one file, or reads with one "
             "{path, start_line?, end_line?} entry per file.")),
+    "search_files": ArgumentAlternatives(
+        ("pattern", "searches"), exactly_one=False,
+        next_action=(
+            "Pass pattern for one search, or searches with one "
+            "{pattern, path?} entry per operation.")),
+    "find_files": ArgumentAlternatives(
+        ("pattern", "searches"), exactly_one=False,
+        next_action=(
+            "Pass pattern for one find, or searches with one "
+            "{pattern, path?} entry per operation.")),
     "channel_read": ArgumentAlternatives(
         ("thread", "event_id"), exactly_one=True,
         next_action=(

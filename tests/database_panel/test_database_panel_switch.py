@@ -15,6 +15,7 @@ import pytest
 pytestmark = pytest.mark.unit
 
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -141,6 +142,80 @@ class SwitchValidationTest(unittest.TestCase):
             with self.assertRaises(switch.SwitchError) as ctx:
                 switch.request_switch('sqlite')
         self.assertEqual(ctx.exception.code, 'migration_running')
+
+
+class MigrationCancellationTest(unittest.TestCase):
+
+    def tearDown(self):
+        switch._migration_job = None
+
+    def test_snapshot_exposes_progress_and_write_pause(self):
+        switch._migration_job = {
+            'id': 'job-1', 'state': 'running', 'phase': 'import',
+            'startedAt': 1.0, 'finishedAt': 0.0, 'error': '',
+            'resumeSupported': False, 'cancelRequested': False,
+            'writesPaused': True, 'restartRequired': False,
+            'progress': {'phase': 'import', 'percent': 42.5,
+                         'message': 'Importing', 'domain': 'storage_events',
+                         'rows': 4, 'total': 10},
+        }
+        job = switch.migration_status()['job']
+        self.assertEqual(job['writesPaused'], True)
+        self.assertEqual(job['progress']['percent'], 42.5)
+        self.assertEqual(job['progress']['domain'], 'storage_events')
+        self.assertNotIn('process', job)
+
+    def test_cancel_completed_job_releases_gate_and_cleans(self):
+        switch._migration_job = {
+            'id': 'job-2', 'state': 'done', 'phase': 'done',
+            'startedAt': 1.0, 'finishedAt': 2.0, 'error': '',
+            'resumeSupported': True, 'cancelRequested': False,
+            'writesPaused': True, 'restartRequired': True,
+            'switched': True, 'ownsTarget': True, 'progress': {},
+        }
+        released = threading.Event()
+        cleaned = threading.Event()
+        with patch.object(switch, '_end_migration_gate',
+                          side_effect=released.set), \
+                patch.object(switch, '_cleanup_migration_artifacts',
+                             side_effect=lambda **_: cleaned.set()):
+            result = switch.cancel_migration()
+            self.assertTrue(result['cancelled'])
+            self.assertTrue(released.wait(2))
+            self.assertTrue(cleaned.wait(2))
+            deadline = time.monotonic() + 2
+            while switch._migration_job['state'] != 'cancelled' \
+                    and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(switch._migration_job['state'], 'cancelled')
+        self.assertFalse(switch._migration_job['writesPaused'])
+
+    def test_import_progress_maps_domain_fraction(self):
+        job = {'phase': 'import', 'progress': {}}
+        with patch.object(switch, '_read_import_progress', return_value={
+                'domain': 'storage_events', 'index': 2, 'domains': 10,
+                'rows': 4, 'total': 10, 'complete': False}):
+            switch._update_import_progress(job)
+        progress = job['progress']
+        self.assertEqual(progress['domain'], 'storage_events')
+        self.assertEqual(progress['rows'], 4)
+        self.assertEqual(progress['total'], 10)
+        self.assertAlmostEqual(progress['percent'], 15 + 75 * ((2 + 0.4) / 10))
+        self.assertIn('4/10 rows', progress['message'])
+
+    def test_cancel_running_job_sets_cancel_flag(self):
+        switch._migration_job = {
+            'id': 'job-3', 'state': 'running', 'phase': 'snapshot',
+            'startedAt': 1.0, 'finishedAt': 0.0, 'error': '',
+            'resumeSupported': False, 'cancelRequested': False,
+            'writesPaused': True, 'restartRequired': False,
+            'progress': {},
+        }
+        with patch.object(switch, '_end_migration_gate'):
+            result = switch.cancel_migration()
+        self.assertTrue(result['cancelled'])
+        self.assertTrue(switch._migration_job['cancelRequested'])
+        self.assertEqual(switch._migration_job['state'], 'cancelling')
 
 
 class CheckpointUuidTest(unittest.TestCase):

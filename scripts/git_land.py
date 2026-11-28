@@ -23,7 +23,10 @@ verification before landing is the evidence, and a cleanly merged result is
 published without a test ladder. After a landing, conversations whose unlanded
 work changes a landed file receive a notice
 (lib/project_mod/integration_radar.py), and a landed lane's checkout is
-recycled for the next lane (lib/project_mod/lanes.py).
+recycled for the next lane (lib/project_mod/lanes.py). The same landing also
+sweeps every other lane whose branch is already on trunk; unmerged commits and
+unmerged working trees keep their checkout (the latter also save their bytes at
+the lane's WIP ref for `lane.py restore`).
 
 --check previews a landing without changing anything: it merges, rebuilds
 generated outputs and validates the publication plan exactly as a landing
@@ -373,7 +376,30 @@ def land(branch: str, *, into: str | None = None, keep: bool = False,
                                                         source_ref if is_branch else '')
     if not keep and is_branch:
         result['cleanup'] = _cleanup(top, source_ref, result.get('commit') or head)
+    result['laneSweep'] = _sweep_lanes(top, skip={label} if keep else ())
     return result
+
+
+def _sweep_lanes(top: Path, *, skip=()) -> list[str]:
+    """Retire every other merged lane; never fail the landing that triggered it."""
+    try:
+        from lib.project_mod import lanes
+        result = lanes.cleanup_merged_lanes(top, skip_branches=set(skip))
+    except Exception as error:  # noqa: BLE001 - the published landing is already durable
+        return [f'lane sweep skipped: {error}']
+    notes = []
+    if result.get('busy'):
+        notes.append('lane sweep: another sweep is running; nothing changed')
+    for item in result.get('cleaned') or ():
+        notes.append(f"lane sweep: cleaned {item['branch']} ({item.get('outcome') or 'retired'})")
+    for item in result.get('saved') or ():
+        kept = ' (checkout kept)' if item.get('kept') else ''
+        notes.append(f"lane sweep: saved {item['branch']} at {item.get('wip') or '?'}{kept}; "
+                     f"restore with `lane.py restore {item['branch']}`")
+    for item in result.get('kept') or ():
+        extra = f" ({item['ahead']} ahead)" if item.get('ahead') else ''
+        notes.append(f"lane sweep: kept {item['branch']}: {item.get('reason')}{extra}")
+    return notes
 
 
 def _notify_concurrent_writers(top: Path, head: str, commit: str, label: str,
@@ -440,6 +466,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Notified {who}, whose unlanded work in {item['checkout']} also changes: "
               + ', '.join(item['paths']))
     for note in result.get('cleanup', []):
+        print(note)
+    for note in result.get('laneSweep', []):
         print(note)
     return 0
 

@@ -247,10 +247,15 @@ partially executed file is never trusted. `lanes.py` owns a branch plus a
 recycled local checkout per unit of work, its saved uncommitted state
 (`refs/tofu/lanes/<branch>`, written during settlement by
 `commit_round/_commit.py`) and its placement (`PURPOSE_LANES` in
-`serverctl_pkg/local_placement.py`). Contracts: "Landing verification" and
-"Lanes" in `docs/modules/project_integration.md`. Verify
+`serverctl_pkg/local_placement.py`). `cleanup_merged_lanes` retires merged
+lanes after a landing and before a new lane: a bound lane waits for release or
+`--force`, unmerged commits keep their checkout, and unmerged working-tree
+bytes stay restorable at the WIP ref (visible as a saved-only `lane.py list`
+row). Contracts: "Landing verification" and "Lanes" in
+`docs/modules/project_integration.md`. Verify
 `test_integration_radar.py`, `test_landing_verification.py`,
-`test_impact_selection.py`, `test_lane_cli.py` and both `test_git_land_*` suites.
+`test_impact_selection.py`, `test_lane_cli.py`, `test_lane_cleanup.py` and both
+`test_git_land_*` suites.
 
 `task_spares.py` owns the prepared checkouts task workspaces take instead of
 checking out a whole tree, the recycling of retired task checkouts into them,

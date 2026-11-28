@@ -28,9 +28,15 @@ verification.
   explicit absolute canonical path is mapped to the lane (use `ToFu:path` to
   read the shared copy). `python3 scripts/lane.py release` returns to the shared
   checkout, `lane.py use <branch>` binds an existing lane, and `lane.py status`
-  shows the binding. Resume a lane whose checkout is gone with
-  `python3 scripts/lane.py restore <branch>`; settlement saves its uncommitted
-  work at `refs/tofu/lanes/<branch>`.
+  shows the binding. A landing and every `lane.py new` sweep lanes whose branch
+  is already on trunk: a clean checkout is recycled and its branch deleted;
+  unmerged commits keep their checkout and are reported; unmerged working-tree
+  bytes are saved at `refs/tofu/lanes/<branch>` and the checkout is kept for
+  its writer (only `lane.py cleanup --force` recycles it after the save).
+  `lane.py list` shows saved work and `python3 scripts/lane.py restore
+  <branch>` recovers it. `lane.py cleanup` runs the sweep explicitly; the
+  current checkout and a lane bound to a conversation are not swept
+  automatically, so an active writer is never yanked.
   Commits made in an isolated worktree
   never reach the current branch by themselves: the
   executing agent (the model — never the human user) must land them itself,
@@ -39,7 +45,8 @@ verification.
   shared checkout. Unlike `git merge`, it does not refuse when other writers
   have uncommitted edits in the same files; it carries those edits forward
   with a three-way merge, recycles a lane's clean checkout for the next lane
-  and deletes the branch. Known generated outputs are rebuilt from merged
+  and deletes the branch. It also sweeps every other lane whose branch is
+  already on trunk (see the lane lifecycle above). Known generated outputs are rebuilt from merged
   sources; uncommitted sources and their outputs stay uncommitted. Do not
   reset generated files to unblock it. If it refuses, nothing was changed;
   follow its printed instruction (merge the current branch into the worktree

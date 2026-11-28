@@ -2060,6 +2060,30 @@ PYTHONPATH reset already select the lane). Specifications:
 `tests/project_mod/test_lane_workspace_binding.py` and
 `tests/tasks_pkg/test_workspace_binding.py`.
 
+**A merged lane retires itself; unmerged work is saved and surfaced (2026-11-28).** Problem:
+`git_land` recycled only the lane it landed. Lanes merged by another writer, and lanes whose
+branch was merged while their checkout held leftover WIP, stayed as checkouts; `remove_lane`
+refused any lane with a WIP ref, and the 24h `git_hygiene` sweep was manual and late. Decision:
+`lanes.cleanup_merged_lanes` runs after every landing (`scripts/git_land.py`) and before every
+new lane (`lane.py new`), plus `lane.py cleanup [--dry-run|--force|--json]`. It treats a branch
+as merged only when its commits are ancestors of trunk or every non-merge commit is
+patch-equivalent (`git cherry`); merge commits that are not ancestors keep the lane. A merged
+lane's checkout is first captured at the WIP ref when dirty. A dirty checkout is kept for its
+writer by default (the save makes the bytes durable and `lane.py list` shows the saved work);
+`--force` is the explicit decision to recycle it. A clean checkout is recycled immediately:
+if its WIP patch is already on trunk, the branch/WIP are dropped; otherwise the branch and WIP
+ref remain and `lane.py list` shows the saved-only row (`checkout` empty), restored with
+`lane.py restore <branch>` (which recreates a deleted branch from the WIP parent). The sweep
+never touches the process's current checkout, and a lane bound to a conversation is never
+swept automatically: it is kept with `active-binding` until that conversation releases/lands
+or an explicit `lane.py cleanup --force` runs, so a sweep never yanks a checkout from an
+active writer. A conversation creating a new lane may release only its own old merged lane. The sweep is
+serialized by `<git-common-dir>/tofu-lanes-cleanup.lock`; a concurrent sweep reports `busy`.
+WIP-only refs are swept too. Alternatives rejected: relying on the 24h idle hygiene (manual and
+too late, and it cannot retire a WIP-bearing lane); auto-landing unmerged lanes (merging
+without verification); deleting dirty lanes (loses work); removing a bound lane automatically
+(races the active command). Specifications: `tests/project_mod/test_lane_cleanup.py`.
+
 **A lane that holds no work is removed with `lane.py remove` (2026-11-13).** Problem: a lane
 created by mistake (platform Workers left empty ones on 2026-11-13) had no supported removal:
 `git_land` deletes a lane only as the cleanup of a landing, and by hand `git branch -D` drops

@@ -195,12 +195,15 @@ def probe_route(url: str, route: Route) -> ProbeResult:
     session.trust_env = route.mode == 'env'
     try:
         parts = urlsplit(url)
+        # A WebSocket origin is reached over its HTTP(S) TLS origin; probing
+        # the ws/wss scheme itself is not an HTTP operation.
+        scheme = {'ws': 'http', 'wss': 'https'}.get(parts.scheme, parts.scheme)
         subscription = is_subscription_host((parts.hostname or '').lower())
         host = parts.hostname or ''
         authority = f'[{host}]' if ':' in host else host
         if parts.port:
             authority += f':{parts.port}'
-        probe_url = urlunsplit((parts.scheme, authority,
+        probe_url = urlunsplit((scheme, authority,
                                parts.path if subscription else '/', '', ''))
         response = session.request(
             'POST' if subscription else 'HEAD',

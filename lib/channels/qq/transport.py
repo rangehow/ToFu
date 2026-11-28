@@ -33,7 +33,8 @@ Responsibility, following the QQ 机器人 documents:
 
 Entry points: ``QQTransport``, ``open_transport``, ``probe``. Dependencies:
 ``lib.channels.bots.http``, ``lib.http_transport.outbound`` (owner
-interruption), ``websockets`` (sync client), the vault.
+interruption), ``lib.http_transport.websocket`` (shared route plan and connect
+failover), the vault.
 """
 from __future__ import annotations
 
@@ -161,7 +162,7 @@ class QQTransport:
         self._clock = clock or time.time
         self._heartbeat_override = heartbeat_s
         if connect is None:
-            from websockets.sync.client import connect
+            from lib.http_transport.websocket import connect_routed as connect
         self._connect = connect
         self._http = http
         self._token_lock = threading.Lock()

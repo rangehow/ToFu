@@ -301,6 +301,19 @@ class MihomoController:
             {'name': node},
         )
 
+    def put_config(self, payload: str, *, force: bool = False) -> None:
+        """Load a full runtime config from memory; the config file is untouched."""
+        path = '/configs' + ('?force=true' if force else '')
+        self._request('PUT', path, {'path': '', 'payload': payload})
+
+    def config(self) -> dict:
+        data = self._request('GET', '/configs')
+        return data if isinstance(data, dict) else {}
+
+    def patch_config(self, **fields) -> None:
+        """Restore runtime-only fields a payload reload resets."""
+        self._request('PATCH', '/configs', fields)
+
 
 def _normalize_controller_url(value: str) -> str:
     text = str(value or '').strip()

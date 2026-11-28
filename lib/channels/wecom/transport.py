@@ -24,7 +24,8 @@ connection; a close that races the connect is honored before
 replacement.
 
 Entry points: ``WeComTransport``, ``open_transport``. Dependencies:
-``websockets`` (sync client; proxies from the environment), the vault.
+``lib.http_transport.websocket`` (shared route plan and connect failover),
+the vault.
 """
 from __future__ import annotations
 
@@ -99,7 +100,7 @@ class WeComTransport:
         self._url = ws_url
         self._heartbeat_s = heartbeat_s
         if connect is None:
-            from websockets.sync.client import connect
+            from lib.http_transport.websocket import connect_routed as connect
         self._connect = connect
         self._ws = None  # set once the subscription is accepted: sends go only to an authenticated socket
         self._conn = None

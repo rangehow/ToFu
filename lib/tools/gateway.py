@@ -264,13 +264,14 @@ def execute_schema(*, include_program: bool = True) -> dict[str, Any]:
     if include_program:
         description += (
             ' In JavaScript, No imports/timers/files/processes/network; external '
-            'effects use tools.*. Host APIs: await tools.invoke(name,args) (new '
-            'calls; stops on failure), await tools.call(name,args) and '
-            'tools.value(receipt), tools.callMany(calls,execution), '
-            'tools.parallel(calls); Promise.all batches sibling calls, '
-            'tools.result(...), tools.inputs(...), tools.keep(...), '
-            'tools.observe(reason,data) (ends the program), tools.parseJSON(text), '
-            'catalog.search(...). programInput is result metadata, not a global. '
+            'effects use tools.*. Host APIs: await tools.invoke(name,args) runs '
+            'NEW calls and stops on failure; await tools.call(name,args) returns '
+            'a receipt: check .status, then await tools.value(receipt); '
+            'tools.callMany(calls,execution) and tools.parallel(calls); '
+            'Promise.all batches sibling calls; tools.result(...), tools.inputs(...), '
+            'tools.keep(...), tools.observe(reason,data) (ends the program), '
+            'tools.parseJSON(text), catalog.search(...). programInput is metadata, '
+            'NOT a global; paste programInput.read. jsonType=type, not coverage. '
             'Return JSON, never console.log. Limits: 32 KiB source, '
             '16 calls/reads/queries/keeps, 1 MiB inputs. This is not a shell '
             'executor.')

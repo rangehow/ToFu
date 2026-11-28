@@ -1424,3 +1424,18 @@ def test_recycled_gateway_id_creates_distinct_program_and_child_occurrences(monk
     parents=[row for row in task['toolRounds'] if row.get('_programSynthetic')]
     assert len(parents) == 2
     assert parents[0]['childCallIds'] != parents[1]['childCallIds']
+
+
+def test_execute_description_states_exactly_one_batch_shape_and_js_apis():
+    batch = gw.execute_schema(include_program=False)['function']['description']
+    program = gw.execute_schema(include_program=True)['function']['description']
+    for description in (batch, program):
+        assert 'Provide exactly one of input or calls' in description
+        assert 'raw JSON batch' in description
+        assert 'non-empty array' in description
+        assert 'arguments_schema' not in description
+    assert 'execution=parallel' not in batch
+    assert 'JavaScript' not in batch
+    assert 'callMany' in program
+    assert 'catalog.search' in program
+    assert 'Same permissions/approvals' not in program

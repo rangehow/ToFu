@@ -495,6 +495,9 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
     _native_compaction_mode = ''
 
     from lib.llm.tool_wire import project_tool_wire
+    # The admission evidence was built from this pre-projection list. Keep it
+    # so an unchanged final projection can still reuse the sealed count.
+    _original_tools = body.get('tools')
     projection = project_tool_wire(body, api_protocol=api_protocol, base_url=base_url,
         oauth=oauth, log_prefix=log_prefix, responses_profile=_responses_feature_profile,
         inference_profile=_route_inference_profile, activity_sink=_request_activity_sink)
@@ -577,7 +580,7 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
     # detach_input deep-copies the count-bearing containers; keep both sides
     # so the request-local schema-evidence identity check can still match when
     # no projection replaces the tools array downstream.
-    _pre_detach_tools = body.get('tools')
+    _pre_detach_tools = _original_tools
     detach_input(body)
     # Its encode also proves the detached input is valid JSON before counting.
     _semantic_id = semantic_request_id(body)
@@ -674,14 +677,16 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
             body, model=body.get('model') or '', provider_id=_admission_provider,
             text_count_view=_text_count_view,
             logical_model=_admission_logical_model, admitted=_admitted_units)
-    # The request-local schema-evidence identity check compares tool lists
-    # by identity, so capture the list that this projection is about to seal.
+    # The request-local schema-evidence check accepts identity or exact
+    # structural equality; keep the pre-projection list so an unchanged final
+    # projection can reuse the sealed count.
     _pre_seal_tools = body.get('tools')
     # When the tools array is provably untouched since detach (same list,
     # same elements), its content still equals the caller's pre-detach
     # source the evidence was built from; validate against those originals.
     if (_detached_tools_snapshot is not None
             and _pre_seal_tools is _detached_tools
+            and _pre_seal_tools == _pre_detach_tools
             and len(_pre_seal_tools) == len(_detached_tools_snapshot)
             and all(current is snapshot for current, snapshot in
                     zip(_pre_seal_tools, _detached_tools_snapshot))):

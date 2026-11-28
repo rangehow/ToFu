@@ -13,6 +13,12 @@ Every step fails closed. A failure before step 6 leaves SQLite selected and the
 source untouched; a failure after step 6 is rolled back by step 9. Nothing in
 this runbook deletes `data/tofu.db`, `data/tofudb-authority`, or a backup.
 
+The Settings → Database switch now implements the same boundary interactively:
+`system.begin_migration` drains and pauses SQLite writes, the panel shows
+phase/domain/row progress, and `Abandon migration` releases the pause and
+removes only migration-owned artifacts. The manual procedure below remains the
+certification/rollback authority and the path for a fully stopped deployment.
+
 ---
 
 ## 0. Preconditions

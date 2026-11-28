@@ -82,9 +82,9 @@ def search_tools_schema() -> dict[str, Any]:
         'function': {
             'name': SEARCH_TOOLS_NAME,
             'description': (
-                'Find task-available tools absent from this request. This '
-                "only finds tools; call execute with a result's exact "
-                'name and arguments_schema.'),
+                'Find task-available tools absent from this request. This only '
+                'finds tools. To use a result, call `execute` with its exact '
+                '`name` and `arguments` matching the returned `arguments_schema`.'),
             'parameters': {
                 'type': 'object',
                 'properties': {
@@ -248,14 +248,29 @@ def execute_schema(*, include_program: bool = True) -> dict[str, Any]:
                         else 'Raw JSON batch. JavaScript is disabled.'),
     }
     description = (
-        'Prefer a direct tool for a single action. Execute a JSON calls batch '
-        'with execution=parallel for independent work, or pass the batch as raw '
-        'JSON in input. Sequential calls do not substitute prior results: inspect '
-        'a prerequisite before calling a dependent tool. Use exact names and '
-        'arguments; search_tools discovers schemas. Permissions and approvals '
-        'still apply. Do not combine calls with input or repeat completed effects.')
+        'Run one execution action. Provide exactly one of input or calls. '
+        'input is a raw JSON batch {"calls":[...],"execution"?:...}'
+        + (', or an async JavaScript function body' if include_program else '')
+        + '. calls is a non-empty array (max 16) of '
+        '{name, arguments, call_id?} entries; execution is optional. '
+        'Prefer a direct tool for a single action; use calls for independent '
+        'batch work with execution=parallel'
+        + (' and JavaScript for data-dependent work' if include_program else '')
+        + '. Sequential calls do not substitute prior results: inspect a '
+        'prerequisite before calling a dependent tool. Use exact names and '
+        'arguments; search_tools discovers hidden schemas. Permissions and '
+        'approvals still apply; do not repeat completed effects.')
     if include_program:
-        description += ' ' + execute_program_schema()['function']['description']
+        description += (
+            ' In JavaScript, host APIs: await tools.invoke(name,args) (new calls; '
+            'stops on failure), await tools.call(name,args) and '
+            'tools.value(receipt), tools.callMany(calls,execution), '
+            'tools.parallel(calls), tools.result(...), tools.inputs(...), '
+            'tools.keep(...), tools.observe(reason,data) (ends the program), '
+            'tools.parseJSON(text), catalog.search(...). programInput is result '
+            'metadata, not a global. Return JSON, never console.log. Limits: '
+            '32 KiB source, 16 calls/reads/queries/keeps, 1 MiB inputs. This '
+            'is not a shell executor.')
     function['description'] = description
     return action
 
@@ -2066,7 +2081,7 @@ def _mcp_tail_name(name: str) -> str:
     return parts[2] if len(parts) == 3 else ''
 
 
-def _ambiguous_suffix_notice(query_text: str, matches: list[str], execution_gateway=EXECUTE_TOOLS_NAME) -> str:
+def _ambiguous_suffix_notice(query_text: str, matches: list[str], execution_gateway=EXECUTE_NAME) -> str:
     shown = ', '.join(matches[:8])
     if execution_gateway in {EXECUTE_NAME, EXECUTE_PROGRAM_NAME}:
         return (f"Short name '{query_text}' matches several tools: {shown}. "
@@ -2111,7 +2126,7 @@ def _search_notice(
     total: int,
     already_visible: str = '',
     already_disclosed: str = '',
-    execution_gateway: str = EXECUTE_TOOLS_NAME,
+    execution_gateway: str = EXECUTE_NAME,
 ) -> str:
     if already_visible:
         return (
@@ -2242,7 +2257,7 @@ def search_executable_catalog(
     contract_documents_by_name: dict[str, Any] | None = None,
     visible_names: set[str] | frozenset[str] | None = None,
     disclosed_names: set[str] | frozenset[str] | None = None,
-    execution_gateway: str = EXECUTE_TOOLS_NAME,
+    execution_gateway: str = EXECUTE_NAME,
 ) -> dict[str, Any]:
     """Rank hidden members of the immutable catalog without issuing authority.
 

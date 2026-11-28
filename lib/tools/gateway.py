@@ -238,9 +238,10 @@ def execute_schema(*, include_program: bool = True) -> dict[str, Any]:
     action = execute_tools_schema(include_program=False)
     function = action['function']
     function['name'] = EXECUTE_NAME
-    # The shared repair/validation layer injects schema defaults. Adding an
-    # execution default would contaminate raw input with a second lane field.
-    function['parameters']['properties']['execution'].pop('default', None)
+    # Scheduling is an internal default: the batch pipeline already honors
+    # ordered write targets, and sequential execution is a rare recovery choice
+    # that old calls may still submit. Do not spend model tokens advertising it.
+    function['parameters']['properties'].pop('execution', None)
     function['parameters']['properties']['input'] = {
         'type': 'string', 'minLength': 1,
         'description': ('Raw JSON batch or async JavaScript body. '
@@ -249,12 +250,12 @@ def execute_schema(*, include_program: bool = True) -> dict[str, Any]:
     }
     description = (
         'Run one execution action. Provide exactly one of input or calls. '
-        'input is a raw JSON batch {"calls":[...],"execution"?:...}'
+        'input is a raw JSON batch {"calls":[...]}'
         + (', or an async JavaScript function body' if include_program else '')
         + '. calls is a non-empty array (max 16) of '
-        '{name, arguments, call_id?} entries; execution is optional. '
+        '{name, arguments, call_id?} entries. '
         'Prefer a direct tool for a single action; use calls for independent '
-        'batch work with execution=parallel'
+        'batch work'
         + (' and JavaScript for data-dependent work' if include_program else '')
         + '. Sequential calls do not substitute prior results: inspect a '
         'prerequisite before calling a dependent tool. Use exact names and '
@@ -262,15 +263,17 @@ def execute_schema(*, include_program: bool = True) -> dict[str, Any]:
         'approvals still apply; do not repeat completed effects.')
     if include_program:
         description += (
-            ' In JavaScript, host APIs: await tools.invoke(name,args) (new calls; '
-            'stops on failure), await tools.call(name,args) and '
+            ' In JavaScript, No imports/timers/files/processes/network; external '
+            'effects use tools.*. Host APIs: await tools.invoke(name,args) (new '
+            'calls; stops on failure), await tools.call(name,args) and '
             'tools.value(receipt), tools.callMany(calls,execution), '
-            'tools.parallel(calls), tools.result(...), tools.inputs(...), '
-            'tools.keep(...), tools.observe(reason,data) (ends the program), '
-            'tools.parseJSON(text), catalog.search(...). programInput is result '
-            'metadata, not a global. Return JSON, never console.log. Limits: '
-            '32 KiB source, 16 calls/reads/queries/keeps, 1 MiB inputs. This '
-            'is not a shell executor.')
+            'tools.parallel(calls); Promise.all batches sibling calls, '
+            'tools.result(...), tools.inputs(...), tools.keep(...), '
+            'tools.observe(reason,data) (ends the program), tools.parseJSON(text), '
+            'catalog.search(...). programInput is result metadata, not a global. '
+            'Return JSON, never console.log. Limits: 32 KiB source, '
+            '16 calls/reads/queries/keeps, 1 MiB inputs. This is not a shell '
+            'executor.')
     function['description'] = description
     return action
 
@@ -301,8 +304,9 @@ def gateway_tool_schemas(*, include_search: bool = True,
 
 
 def tool_schema_tokens(tools: Any, *, model: str = '') -> int:
-    """Count canonical schema JSON with the repository token authority."""
-    tools = list(tools or ())
+    """Count the provider payload, not harness-only declaration metadata."""
+    from lib.tools.contracts import provider_tool_definitions
+    tools = provider_tool_definitions(list(tools or ()))
     payload = rows_memo(tools, ('tool-schema', 'sorted-json'), lambda: json.dumps(
         tools, ensure_ascii=False, sort_keys=True,
         separators=(',', ':'), default=str))

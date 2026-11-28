@@ -1400,3 +1400,18 @@ Template-supply probe demand — Problem: independent curated recipe cells queue
 ## One owner for non-stream dispatch
 
 Problem: `smart_chat` caught routed failures and sent a new request with a legacy default credential, producing repeated HTTP 401 after slot exhaustion and bypassing owner, pin, billing and budget authority. Decision: this convenience API delegates to `dispatch_chat` and propagates its original failure. The dispatcher still owns configured model retries/fallback. Alternatives rejected: checking that a default key is nonempty still bypasses routing authority; catching only selected errors leaves a second request loop. Timer verification passes its explicit owner and live cancellation callback through this boundary; proactive polls, scheduled prompts and daily-report analysis also pass their caller-owned identity. Tests: dispatch owner propagation, nonstream budgets and timer readiness. <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->
+
+## Provider tool payload
+
+`decoded_result_schema` stays on the task catalog for local decoding and program
+descriptors, but it is removed before any provider request by
+`lib/tools/contracts.py:provider_tool_definitions`; the native catalog path
+already enforced the same boundary. `tool_schema_tokens` counts that provider
+payload, so schema budgets measure what the model actually receives.
+
+Retired tuning arguments are no longer advertised: `execute.execution`,
+`search_memories.top_k`, `search_skills.limit`, artifact `limit`,
+`edit_file.atomic` and `timer_create.poll_interval`. Admission still accepts
+them through `RETIRED_ARGUMENTS`, so a replayed call or an older client keeps
+working; the handler's own default supplies the value. Truly unknown arguments
+still fail closed.

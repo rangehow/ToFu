@@ -40,8 +40,7 @@ def assert_local_execute(body, *, program):
     action = next((t.get('function') or t) for t in body['tools']
                   if (t.get('function') or t).get('name') == 'execute')
     params = action.get('parameters') or action.get('input_schema')
-    assert set(params['properties']) == {'calls', 'execution', 'input'}
-    assert 'parallel' in params['properties']['execution']['enum']
+    assert set(params['properties']) == {'calls', 'input'}
     description = action['description']
     assert bool(re.search(r'\b(?:JS|JavaScript)\b', description)) == program
 

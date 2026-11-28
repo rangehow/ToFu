@@ -146,9 +146,9 @@ def test_local_guidance_tiers():
     assert 'schema' in prog and 'approval' in prog
     # The unified surface still advertises the simpler parallel-calls path
     # for independent lookups (the former batch-tier guidance, merged).
-    assert 'execution=parallel' in prog
+    assert 'runs in parallel' in prog or 'runs them in parallel' in prog
     batch = local_ptc_guidance('batch', ['read_files'])
-    assert 'execution=parallel' in batch
+    assert 'runs them in parallel' in batch
     assert 'read_files' not in batch
     # Batch override shape must not advertise free-form programs.
     assert 'JavaScript' not in batch
@@ -234,7 +234,7 @@ def test_ptc_projection_appends_program_tier():
     assert not {'execute_tools', 'execute_program'} & set(_wire_names(out))
     execute = out[-1]
     props = execute['function']['parameters']['properties']
-    assert set(props) == {'calls', 'execution', 'input'}
+    assert set(props) == {'calls', 'input'}
     assert re.search(r'\b(?:JS|JavaScript)\b', execute['function']['description'])
     assert 'task-executable tool' not in execute['function']['description']
     assert 'read_files' not in execute['function']['description']
@@ -245,9 +245,9 @@ def test_ptc_projection_batch_tier_strips_program():
                                   eligible=['read_files'])
     execute = out[-1]
     props = execute['function']['parameters']['properties']
-    assert set(props) == {'calls', 'execution', 'input'}
-    assert 'parallel' in props['execution']['enum']
-    assert 'execution=parallel' in execute['function']['description']
+    assert set(props) == {'calls', 'input'}
+    assert 'execution' not in props
+    assert 'execution=parallel' not in execute['function']['description']
     assert not re.search(r'\b(?:JS|JavaScript)\b', execute['function']['description'])
     assert 'JavaScript' not in execute['function']['description']
     assert 'read_files' not in execute['function']['description']
@@ -264,7 +264,7 @@ def test_ptc_projection_replaces_existing_gateway_schema():
                if (t.get('function') or {}).get('name')
                == 'execute'][0]
     assert set(execute['function']['parameters']['properties']) == {
-        'calls', 'execution', 'input'}
+        'calls', 'input'}
     assert not re.search(r'\b(?:JS|JavaScript)\b', execute['function']['description'])
 
 
@@ -590,7 +590,7 @@ def test_wire_boundary_local_backend_chat_completions():
                if (t.get('function') or {}).get('name')
                == 'execute'][0]
     assert set(execute['function']['parameters']['properties']) == {
-        'calls', 'execution', 'input'}
+        'calls', 'input'}
     assert not re.search(r'\b(?:JS|JavaScript)\b', execute['function']['description'])
     # Provider projection must not append body-only guidance: it would vanish
     # from task history and break the next request's cache prefix.
@@ -615,7 +615,7 @@ def test_wire_boundary_local_backend_anthropic():
     execute = [t for t in plan.body['tools']
                if t.get('name') == 'execute'][0]
     assert set((execute.get('input_schema') or {}).get('properties', {})) == {
-        'calls', 'execution', 'input'}
+        'calls', 'input'}
     assert not re.search(r'\b(?:JS|JavaScript)\b', execute['description'])
 
 
@@ -1007,7 +1007,7 @@ def test_ptc_projection_eligible_names_cannot_change_gateway_schema():
                    if tool['function']['name'] == gw.EXECUTE_NAME)
     assert oversized_name not in execute['function']['description']
     assert set(execute['function']['parameters']['properties']) == {
-        'calls', 'execution', 'input'}
+        'calls', 'input'}
 
 
 def test_oversized_gateway_stays_byte_stable_instead_of_compacting():

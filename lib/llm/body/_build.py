@@ -170,7 +170,8 @@ def build_body(model, messages, *, max_tokens=128000, temperature=1.0,
     }
 
     if tools:
-        body['tools'] = tools
+        from lib.tools.contracts import provider_tool_definitions
+        body['tools'] = provider_tool_definitions(tools)
 
     # OpenAI-style structured output. Forwarded verbatim to the upstream
     # engine; whether a given provider enforces json_schema vs. json_object

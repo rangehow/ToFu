@@ -31,15 +31,16 @@ def test_contracts_keep_single_shape_and_add_bounded_batches():
 
     read = READ_TOOL_ARTIFACT.parameters['properties']
     search = SEARCH_TOOL_ARTIFACT.parameters['properties']
-    assert {'artifact_ref', 'cursor', 'limit', 'reads'} <= set(read)
-    assert {'artifact_ref', 'query', 'cursor', 'limit', 'searches'} <= set(search)
+    assert {'artifact_ref', 'cursor', 'reads'} <= set(read)
+    assert {'artifact_ref', 'query', 'cursor', 'searches'} <= set(search)
+    assert 'limit' not in read and 'limit' not in search
     assert read['reads']['maxItems'] == 16
     assert search['searches']['maxItems'] == 16
 
+    # Page size is a harness default, not a model decision; replayed calls keep
+    # the field and the handler's own default still supplies it.
     assert READ_TOOL_ARTIFACT.validate_arguments({
-        'artifact_ref': 'tool-result:legacy'})['limit'] == 8192
-    assert SEARCH_TOOL_ARTIFACT.validate_arguments({
-        'artifact_ref': 'tool-result:legacy', 'query': 'needle'})['limit'] == 8
+        'artifact_ref': 'tool-result:legacy', 'limit': 16})['limit'] == 16
     with pytest.raises(Exception) as exc_info:
         READ_TOOL_ARTIFACT.validate_arguments({
             'reads': [{'artifact_ref': f'tool-result:{index}'}

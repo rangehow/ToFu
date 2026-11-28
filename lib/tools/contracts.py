@@ -22,6 +22,46 @@ ToolResultRecovery = Literal["artifact", "source", "none"]
 ToolEffectRecovery = Literal["read_only", "idempotent", "reconcile"]
 MAX_DECODED_RESULT_SCHEMA_BYTES = 32768
 
+# Harness-only producer metadata. It documents decoded values for local
+# projection and program APIs; providers reject or ignore it, and paying for it
+# in every request only inflates the prompt.
+_PROVIDER_OMITTED_TOOL_FIELDS = frozenset({"decoded_result_schema"})
+
+# Fields no longer advertised to models because their only value was an
+# internal default or a tuning knob. Historical calls and replayed transcripts
+# may still carry them; admission accepts and ignores them instead of turning a
+# compatibility argument into a `unknown_arguments` failure.
+RETIRED_ARGUMENTS: dict[str, frozenset[str]] = {
+    "execute": frozenset({"execution"}),
+    "search_memories": frozenset({"top_k"}),
+    "search_skills": frozenset({"limit"}),
+    "read_tool_artifact": frozenset({"limit"}),
+    "search_tool_artifact": frozenset({"limit"}),
+    "edit_file": frozenset({"atomic"}),
+    "timer_create": frozenset({"poll_interval"}),
+}
+
+
+def provider_tool_definitions(tools: Any) -> list[Any]:
+    """Return provider-safe declarations; harness metadata stays local.
+
+    Only top-level producer metadata is removed. A tool without it is returned
+    unchanged so request projection keeps its settled identity.
+    """
+    if not tools:
+        return []
+    out: list[Any] = []
+    changed = False
+    for tool in tools:
+        if isinstance(tool, Mapping) and any(
+                key in tool for key in _PROVIDER_OMITTED_TOOL_FIELDS):
+            out.append({key: value for key, value in tool.items()
+                        if key not in _PROVIDER_OMITTED_TOOL_FIELDS})
+            changed = True
+        else:
+            out.append(tool)
+    return out if changed else list(tools)
+
 
 def clone_decoded_result_schema(value: Any) -> dict[str, Any]:
     """Freeze producer-declared decoded JSON metadata; never infer from output.
@@ -266,7 +306,8 @@ class ToolContractV2:
 
     def validate_arguments(self, value: Any) -> dict[str, Any]:
         validated = _validate(value, dict(self.parameters), path="$",
-                              content_paths=_long_content_paths(self.name))
+                              content_paths=_long_content_paths(self.name),
+                              allowed_extras=RETIRED_ARGUMENTS.get(self.name, frozenset()))
         if not isinstance(validated, dict):
             raise ToolContractError(
                 "invalid_argument_type", "Tool arguments must be an object.")
@@ -310,7 +351,8 @@ def _matches_type(value: Any, expected: str) -> bool:
 
 
 def _validate(value: Any, schema: Mapping[str, Any], *, path: str,
-              content_paths: frozenset[str] = frozenset()) -> Any:
+              content_paths: frozenset[str] = frozenset(),
+              allowed_extras: frozenset[str] = frozenset()) -> Any:
     expected = schema.get("type")
     expected_types = expected if isinstance(expected, list) else [expected]
     expected_types = [str(item) for item in expected_types if item]
@@ -438,7 +480,7 @@ def _validate(value: Any, schema: Mapping[str, Any], *, path: str,
                 path=path,
             )
         if schema.get("additionalProperties") is False:
-            extras = sorted(set(value) - set(properties))
+            extras = sorted(set(value) - set(properties) - set(allowed_extras))
             if extras:
                 raise ToolContractError(
                     "unknown_arguments",
@@ -572,7 +614,8 @@ def validate_tool_arguments_from_documents(
             next_action="Do not execute this tool; report the contract error.",
         )
     validated = _validate(value, schema, path="$",
-                          content_paths=_long_content_paths(tool_name))
+                          content_paths=_long_content_paths(tool_name),
+                          allowed_extras=RETIRED_ARGUMENTS.get(tool_name, frozenset()))
     if not isinstance(validated, dict):
         raise ToolContractError(
             "invalid_argument_type", "Tool arguments must be an object.")
@@ -627,6 +670,16 @@ ARGUMENT_ALTERNATIVES: dict[str, ArgumentAlternatives] = {
         next_action=(
             "Pass path for one file, or reads with one "
             "{path, start_line?, end_line?} entry per file.")),
+    "search_files": ArgumentAlternatives(
+        ("pattern", "searches"), exactly_one=False,
+        next_action=(
+            "Pass pattern for one search, or searches with one "
+            "{pattern, path?} entry per operation.")),
+    "find_files": ArgumentAlternatives(
+        ("pattern", "searches"), exactly_one=False,
+        next_action=(
+            "Pass pattern for one find, or searches with one "
+            "{pattern, path?} entry per operation.")),
     "channel_read": ArgumentAlternatives(
         ("thread", "event_id"), exactly_one=True,
         next_action=(

@@ -21,12 +21,6 @@ SEARCH_SKILLS_TOOL = {
                     'maxLength': 160,
                     'description': 'Short capability or workflow needed.',
                 },
-                'limit': {
-                    'type': 'integer',
-                    'minimum': 1,
-                    'maximum': 8,
-                    'default': 5,
-                },
                 'online': {
                     'type': 'boolean',
                     'default': True,

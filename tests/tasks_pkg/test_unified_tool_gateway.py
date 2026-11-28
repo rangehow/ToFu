@@ -107,9 +107,8 @@ def test_gateway_schema_teaches_search_execute_and_javascript_precisely():
     assert search_properties['namespace']['maxLength'] == 128
     assert search_properties['cursor']['maxLength'] == 128
     properties = batch['parameters']['properties']
-    assert set(properties) == {'calls', 'execution', 'input'}
+    assert set(properties) == {'calls', 'input'}
     assert properties['calls']['maxItems'] == 16
-    assert set(properties['execution']['enum']) == {'auto', 'sequential', 'parallel'}
     assert not re.search(r'\b(?:JS|JavaScript)\b', batch['description'])
     assert 'permissions' in batch['description'].lower()
     assert 'approvals' in batch['description'].lower()
@@ -117,7 +116,7 @@ def test_gateway_schema_teaches_search_execute_and_javascript_precisely():
 
     program = gateway_tool_schemas(include_program_action=True)[1]['function']
     assert program['name'] == EXECUTE_NAME
-    assert set(program['parameters']['properties']) == {'calls', 'execution', 'input'}
+    assert set(program['parameters']['properties']) == {'calls', 'input'}
     description = program['description']
     assert re.search(r'\b(?:JS|JavaScript)\b', description)
     assert 'tools.invoke(name,args)' in description

@@ -65,7 +65,7 @@ handler 侧还对同一任务内逐字节相同的搜索计数：第二次起结
 
 搜索不是 admission receipt，也不是执行前置条件：如果模型已经知道任务目录中的精确工具名并给出符合该工具 schema 的参数，可以直接使用 `execute` 的 `calls` 批次或 JavaScript 程序；网关仍会重新校验名称、schema、权限与审批。
 
-数据处理使用 `execute` 中的原始异步 JavaScript 函数体：支持 freeform 的 Responses 路由接收裸文本；需要对象根的协议以 `{ "input": "..." }` 承载完全相同的文本。JSON 批次可直接作为 `{calls, execution?}`，也可作为 `input` 中的 JSON 文本。`await tools.exact_tool_name(args)` 或 `await tools.invoke(name, args)` 返回解码后的完整数据；`await tools.call(...)`、`await tools.callMany(...)` 和 `await tools.parallel(...)` 返回收据。`catalog.search(...)` 只检索 schema。JavaScript 可调用 executable catalog 中的任何真实工具，包括写入或需要审批的工具；这些子调用仍进入原权限、审批、串行化和执行流水线。程序运行在独立 WASM 实例内；动态 JS 求值仍在相同实例中。程序没有 import、定时器、宿主文件系统、进程或直接网络能力。
+数据处理使用 `execute` 中的原始异步 JavaScript 函数体：支持 freeform 的 Responses 路由接收裸文本；需要对象根的协议以 `{ "input": "..." }` 承载完全相同的文本。JSON 批次直接作为 `{calls}`，也可作为 `input` 中的 JSON 文本；历史调用中的 `execution` 仍被接受，但不再占用模型 schema。`await tools.exact_tool_name(args)` 或 `await tools.invoke(name, args)` 返回解码后的完整数据；`await tools.call(...)`、`await tools.callMany(...)` 和 `await tools.parallel(...)` 返回收据。`catalog.search(...)` 只检索 schema。JavaScript 可调用 executable catalog 中的任何真实工具，包括写入或需要审批的工具；这些子调用仍进入原权限、审批、串行化和执行流水线。程序运行在独立 WASM 实例内；动态 JS 求值仍在相同实例中。程序没有 import、定时器、宿主文件系统、进程或直接网络能力。
 
 JavaScript 在执行端处理循环、分支、筛选和结果组合，仅把有界证据交给模型。无依赖的调用使用 `calls[]` 或 `await tools.parallel(calls)`；需要模型逐步理解结果的任务可以直接调用工具。遇到无法确定的语义决策时，`tools.observe(reason, data)` 立即结束整个程序（包括嵌套循环和回调），返回判断原因及证据，后续调用不执行。它是成功交回模型，不是异常重试，也不保留隐式续执行栈；下一程序使用已有证据，不能重复先前副作用。
 
@@ -250,7 +250,7 @@ the 2026-11-02 default change, active modes pay the program-surface cost.
 **Problem:** Separate `execute_tools` and `execute_program` actions exposed two
 model interfaces over the same execution authority. A previous mixed-object
 schema did not establish that two names improve adoption. **Decision:** expose
-one `execute` action. A strictly validated `{calls, execution?}` JSON object is
+one `execute` action. A strictly validated `{calls}` JSON object is
 a batch; raw input is JavaScript unless it is a JSON object with reserved
 `calls` or `execution` keys. Malformed double-quoted object text, duplicate
 JSON keys, mixed lanes and unknown batch fields fail before any child effect;

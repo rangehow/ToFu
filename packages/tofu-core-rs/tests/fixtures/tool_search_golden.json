@@ -100,7 +100,7 @@
   }
  ],
  "catalogs": {
-  "101fa29ae052368d": [
+  "9fd889f059376311": [
    {
     "type": "function",
     "function": {
@@ -552,11 +552,6 @@
           "content"
          ]
         }
-       },
-       "atomic": {
-        "type": "boolean",
-        "default": true,
-        "description": "Preflight all edits before writing. False permits partial application."
        }
       },
       "required": [
@@ -1486,13 +1481,6 @@
         "minLength": 1,
         "maxLength": 255,
         "description": "An item id from search results, <relevant_memories> or a citation; returns that item and why it is believed."
-       },
-       "top_k": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 50,
-        "default": 30,
-        "description": "Maximum results."
        }
       },
       "required": [],
@@ -1513,12 +1501,6 @@
         "minLength": 1,
         "maxLength": 160,
         "description": "Short capability or workflow needed."
-       },
-       "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 8,
-        "default": 5
        },
        "online": {
         "type": "boolean",
@@ -1867,11 +1849,6 @@
         "type": "string",
         "description": "Readiness regex over successful condition_command stdout; omit to use exit code 0."
        },
-       "poll_interval": {
-        "type": "integer",
-        "description": "Seconds between polls. Minimum 10. Default 60.",
-        "default": 60
-       },
        "max_polls": {
         "type": "integer",
         "description": "Polls before exhausted; default 120, 0=unlimited (caution).",
@@ -1943,13 +1920,6 @@
            "default": "0",
            "maxLength": 2048
           },
-          "limit": {
-           "type": "integer",
-           "minimum": 1,
-           "maximum": 65536,
-           "default": 8192,
-           "description": "UTF-8 bytes to return (1–65536); codepoints stay whole."
-          },
           "selector": {
            "type": "string",
            "maxLength": 1024,
@@ -1971,13 +1941,6 @@
         "type": "string",
         "default": "0",
         "maxLength": 2048
-       },
-       "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 65536,
-        "default": 8192,
-        "description": "UTF-8 bytes to return (1–65536); codepoints stay whole."
        },
        "selector": {
         "type": "string",
@@ -2155,13 +2118,6 @@
            "type": "string",
            "default": "0",
            "maxLength": 2048
-          },
-          "limit": {
-           "type": "integer",
-           "minimum": 1,
-           "maximum": 20,
-           "default": 8,
-           "description": "Hits to return (1–20)."
           }
          },
          "required": [
@@ -2185,13 +2141,6 @@
         "type": "string",
         "default": "0",
         "maxLength": 2048
-       },
-       "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 20,
-        "default": 8,
-        "description": "Hits to return (1–20)."
        }
       },
       "additionalProperties": false
@@ -5093,7 +5042,7 @@
     }
    }
   ],
-  "e65a4d476fe99ed2": [
+  "8b4db279d419a0ea": [
    {
     "type": "function",
     "function": {
@@ -5545,11 +5494,6 @@
           "content"
          ]
         }
-       },
-       "atomic": {
-        "type": "boolean",
-        "default": true,
-        "description": "Preflight all edits before writing. False permits partial application."
        }
       },
       "required": [
@@ -6269,13 +6213,6 @@
         "minLength": 1,
         "maxLength": 255,
         "description": "An item id from search results, <relevant_memories> or a citation; returns that item and why it is believed."
-       },
-       "top_k": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 50,
-        "default": 30,
-        "description": "Maximum results."
        }
       },
       "required": [],
@@ -6296,12 +6233,6 @@
         "minLength": 1,
         "maxLength": 160,
         "description": "Short capability or workflow needed."
-       },
-       "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 8,
-        "default": 5
        },
        "online": {
         "type": "boolean",
@@ -6650,11 +6581,6 @@
         "type": "string",
         "description": "Readiness regex over successful condition_command stdout; omit to use exit code 0."
        },
-       "poll_interval": {
-        "type": "integer",
-        "description": "Seconds between polls. Minimum 10. Default 60.",
-        "default": 60
-       },
        "max_polls": {
         "type": "integer",
         "description": "Polls before exhausted; default 120, 0=unlimited (caution).",
@@ -6726,13 +6652,6 @@
            "default": "0",
            "maxLength": 2048
           },
-          "limit": {
-           "type": "integer",
-           "minimum": 1,
-           "maximum": 65536,
-           "default": 8192,
-           "description": "UTF-8 bytes to return (1–65536); codepoints stay whole."
-          },
           "selector": {
            "type": "string",
            "maxLength": 1024,
@@ -6754,13 +6673,6 @@
         "type": "string",
         "default": "0",
         "maxLength": 2048
-       },
-       "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 65536,
-        "default": 8192,
-        "description": "UTF-8 bytes to return (1–65536); codepoints stay whole."
        },
        "selector": {
         "type": "string",
@@ -6938,13 +6850,6 @@
            "type": "string",
            "default": "0",
            "maxLength": 2048
-          },
-          "limit": {
-           "type": "integer",
-           "minimum": 1,
-           "maximum": 20,
-           "default": 8,
-           "description": "Hits to return (1–20)."
           }
          },
          "required": [
@@ -6968,13 +6873,6 @@
         "type": "string",
         "default": "0",
         "maxLength": 2048
-       },
-       "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 20,
-        "default": 8,
-        "description": "Hits to return (1–20)."
        }
       },
       "additionalProperties": false
@@ -9876,7 +9774,7 @@
     }
    }
   ],
-  "11682c235b408bd0": [
+  "eff6aae5eb40f4fa": [
    {
     "type": "function",
     "function": {
@@ -10328,11 +10226,6 @@
           "content"
          ]
         }
-       },
-       "atomic": {
-        "type": "boolean",
-        "default": true,
-        "description": "Preflight all edits before writing. False permits partial application."
        }
       },
       "required": [
@@ -11262,13 +11155,6 @@
         "minLength": 1,
         "maxLength": 255,
         "description": "An item id from search results, <relevant_memories> or a citation; returns that item and why it is believed."
-       },
-       "top_k": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 50,
-        "default": 30,
-        "description": "Maximum results."
        }
       },
       "required": [],
@@ -11289,12 +11175,6 @@
         "minLength": 1,
         "maxLength": 160,
         "description": "Short capability or workflow needed."
-       },
-       "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 8,
-        "default": 5
        },
        "online": {
         "type": "boolean",
@@ -11643,11 +11523,6 @@
         "type": "string",
         "description": "Readiness regex over successful condition_command stdout; omit to use exit code 0."
        },
-       "poll_interval": {
-        "type": "integer",
-        "description": "Seconds between polls. Minimum 10. Default 60.",
-        "default": 60
-       },
        "max_polls": {
         "type": "integer",
         "description": "Polls before exhausted; default 120, 0=unlimited (caution).",
@@ -11719,13 +11594,6 @@
            "default": "0",
            "maxLength": 2048
           },
-          "limit": {
-           "type": "integer",
-           "minimum": 1,
-           "maximum": 65536,
-           "default": 8192,
-           "description": "UTF-8 bytes to return (1–65536); codepoints stay whole."
-          },
           "selector": {
            "type": "string",
            "maxLength": 1024,
@@ -11747,13 +11615,6 @@
         "type": "string",
         "default": "0",
         "maxLength": 2048
-       },
-       "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 65536,
-        "default": 8192,
-        "description": "UTF-8 bytes to return (1–65536); codepoints stay whole."
        },
        "selector": {
         "type": "string",
@@ -11931,13 +11792,6 @@
            "type": "string",
            "default": "0",
            "maxLength": 2048
-          },
-          "limit": {
-           "type": "integer",
-           "minimum": 1,
-           "maximum": 20,
-           "default": 8,
-           "description": "Hits to return (1–20)."
           }
          },
          "required": [
@@ -11961,13 +11815,6 @@
         "type": "string",
         "default": "0",
         "maxLength": 2048
-       },
-       "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 20,
-        "default": 8,
-        "description": "Hits to return (1–20)."
        }
       },
       "additionalProperties": false
@@ -14887,7 +14734,7 @@
     }
    }
   ],
-  "d14820ba1472feb1": [
+  "4590f99350365cd7": [
    {
     "type": "function",
     "function": {
@@ -15075,11 +14922,6 @@
           "content"
          ]
         }
-       },
-       "atomic": {
-        "type": "boolean",
-        "default": true,
-        "description": "Preflight all edits before writing. False permits partial application."
        }
       },
       "required": [
@@ -15200,7 +15042,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -15326,10 +15168,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -15414,8 +15256,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "9d1ee0d32e2d19c32a39a5d4bb8af199d58161dd1d19d7881c7f53a4777ca672",
-   "payload_len": 51319,
+   "payload_sha256": "82ad949d8f8ec1454c0097a1f5bc9a1275ad6e47ea79f09a3a131389f18d29f8",
+   "payload_len": 50325,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -15600,7 +15442,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -15726,10 +15568,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -15814,8 +15656,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "c8cedc69fa9cf4dbff6333bd785cb5e83a470504369e29a47c1b520b560d973e",
-   "payload_len": 103965,
+   "payload_sha256": "c174226f5686ca514f180275e81fd6774366539708aedb57e814844eb78f5b4b",
+   "payload_len": 102971,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -16026,7 +15868,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -16152,10 +15994,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -16240,8 +16082,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "7ca13fc940b59fab3698fa4147e5d13da7f0bab09cf77b8804f72b94f908b0cc",
-   "payload_len": 107956,
+   "payload_sha256": "462601de9e0c644b31ca436e623fdb840ec7453aabd2bd48c3491d2cc77e3abf",
+   "payload_len": 106962,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -16454,7 +16296,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -16580,10 +16422,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -16668,8 +16510,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "9d1ee0d32e2d19c32a39a5d4bb8af199d58161dd1d19d7881c7f53a4777ca672",
-   "payload_len": 51319,
+   "payload_sha256": "82ad949d8f8ec1454c0097a1f5bc9a1275ad6e47ea79f09a3a131389f18d29f8",
+   "payload_len": 50325,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -16854,7 +16696,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -16982,10 +16824,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -17070,8 +16912,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "4d0b2c1c8a21e72f4cb9fac1dfc86e499d806c64c89e41f655603f184605d47a",
-   "payload_len": 53625,
+   "payload_sha256": "4c6d5f7f2b1e7f81267fdb3290b0163c2d454f8a625ba6d0c5920177683772e2",
+   "payload_len": 52631,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -17258,7 +17100,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -17392,10 +17234,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -17480,8 +17322,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "5b97d4af0512fac5313911c551ddd5f0eade572fafcc1a38224f1157c498c7c1",
-   "payload_len": 62020,
+   "payload_sha256": "10837147f82b82fd331f7eec1f089135d467281fbcd3bc2de7f4fe867fb05036",
+   "payload_len": 61026,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -17674,7 +17516,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -17801,10 +17643,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "11682c235b408bd0"
+     "$ref": "eff6aae5eb40f4fa"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -17895,8 +17737,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "9d1ee0d32e2d19c32a39a5d4bb8af199d58161dd1d19d7881c7f53a4777ca672",
-   "payload_len": 51319,
+   "payload_sha256": "82ad949d8f8ec1454c0097a1f5bc9a1275ad6e47ea79f09a3a131389f18d29f8",
+   "payload_len": 50325,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -18081,7 +17923,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -18207,10 +18049,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -18295,8 +18137,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "9d1ee0d32e2d19c32a39a5d4bb8af199d58161dd1d19d7881c7f53a4777ca672",
-   "payload_len": 51319,
+   "payload_sha256": "82ad949d8f8ec1454c0097a1f5bc9a1275ad6e47ea79f09a3a131389f18d29f8",
+   "payload_len": 50325,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -18481,7 +18323,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -18607,10 +18449,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -18695,8 +18537,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "915ce50fa8b4b1f162d6e18b6d2c7cd3ec7f4e7ef5737415f61a12d711d360a9",
-   "payload_len": 50258,
+   "payload_sha256": "3e9d6d56daa68098f5d061290c6d85eef2a9c7945d2b8ac0e9d206acb1daa641",
+   "payload_len": 49264,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -18881,7 +18723,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -19007,10 +18849,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -19095,8 +18937,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "915ce50fa8b4b1f162d6e18b6d2c7cd3ec7f4e7ef5737415f61a12d711d360a9",
-   "payload_len": 50258,
+   "payload_sha256": "3e9d6d56daa68098f5d061290c6d85eef2a9c7945d2b8ac0e9d206acb1daa641",
+   "payload_len": 49264,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -19281,7 +19123,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -19407,10 +19249,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -19495,8 +19337,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "9d1ee0d32e2d19c32a39a5d4bb8af199d58161dd1d19d7881c7f53a4777ca672",
-   "payload_len": 51319,
+   "payload_sha256": "82ad949d8f8ec1454c0097a1f5bc9a1275ad6e47ea79f09a3a131389f18d29f8",
+   "payload_len": 50325,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -19681,7 +19523,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "d14820ba1472feb1"
+    "$ref": "4590f99350365cd7"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -19787,10 +19629,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "d14820ba1472feb1"
+     "$ref": "4590f99350365cd7"
     },
     "_tool_wire_catalog": {
-     "$ref": "d14820ba1472feb1"
+     "$ref": "4590f99350365cd7"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -19829,8 +19671,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "7c30d5dcb23e65280ea4a9e42868b9ce262fbe9b089db4392d2539436a3646e3",
-   "payload_len": 13316,
+   "payload_sha256": "8dece7735eace8f14feb7f4fb790dd894ade85149ab46e0f571a8fbb6f93de2f",
+   "payload_len": 13092,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -19995,7 +19837,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -20121,10 +19963,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -20209,8 +20051,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "9fa428ebcbf05a714e07f474733e380d4861cab393e125aba7b6712e6d507df2",
-   "payload_len": 23926,
+   "payload_sha256": "b31aa9995c9326b9c6cfbf2695c8e4a22dddd33376fa3f1b0d51e3d1cb8b8b47",
+   "payload_len": 23591,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -20380,7 +20222,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -20506,10 +20348,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -20594,8 +20436,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "9d1ee0d32e2d19c32a39a5d4bb8af199d58161dd1d19d7881c7f53a4777ca672",
-   "payload_len": 51319,
+   "payload_sha256": "82ad949d8f8ec1454c0097a1f5bc9a1275ad6e47ea79f09a3a131389f18d29f8",
+   "payload_len": 50325,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -20781,7 +20623,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -20907,10 +20749,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -20996,8 +20838,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "9d1ee0d32e2d19c32a39a5d4bb8af199d58161dd1d19d7881c7f53a4777ca672",
-   "payload_len": 51319,
+   "payload_sha256": "82ad949d8f8ec1454c0097a1f5bc9a1275ad6e47ea79f09a3a131389f18d29f8",
+   "payload_len": 50325,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -21183,7 +21025,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -21309,10 +21151,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -21389,8 +21231,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "9abf26a6c0b5fab5484e65e6fa7d1d3d6aeb1fadc91a756060b77cfca2b14f39",
-   "payload_len": 52118,
+   "payload_sha256": "9f5cb871e43dcb9bc47ce525991e484961cea07222b744d6d0cc5de8bacb09ee",
+   "payload_len": 51124,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -21565,7 +21407,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -21691,10 +21533,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -21771,8 +21613,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "79f77fdc1227bf8e037e025257ac291a7e1fa2a0c01a5250eb20b4f06890b774",
-   "payload_len": 105518,
+   "payload_sha256": "8866e46c5ade84d5cc9cd3e08ee77e914a9938c0495cb827ada7201f9d21ec5c",
+   "payload_len": 104524,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -21973,7 +21815,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -22099,10 +21941,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -22179,8 +22021,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "2ce7e48e7754f39e725d5f5e9a33fa875a6c8d7649c548280fda28e0cb2b0fdb",
-   "payload_len": 109567,
+   "payload_sha256": "c5bf293857a41986d1c0737b860877860f9bf24e4eab9995a89987921f30e191",
+   "payload_len": 108573,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -22383,7 +22225,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -22510,10 +22352,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "11682c235b408bd0"
+     "$ref": "eff6aae5eb40f4fa"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -22596,8 +22438,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "9abf26a6c0b5fab5484e65e6fa7d1d3d6aeb1fadc91a756060b77cfca2b14f39",
-   "payload_len": 52118,
+   "payload_sha256": "9f5cb871e43dcb9bc47ce525991e484961cea07222b744d6d0cc5de8bacb09ee",
+   "payload_len": 51124,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -22772,7 +22614,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -22898,10 +22740,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -22984,8 +22826,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "f08562bea7636ca345f0df8a17661bcceb363074cf51a49456322d5ca3dc5a6b",
-   "payload_len": 53362,
+   "payload_sha256": "cbc3abdfc5726210af278974ba76d2245d67490024cf4ea25aebe64befb657e3",
+   "payload_len": 52368,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -23167,7 +23009,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -23301,10 +23143,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -23381,8 +23223,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "f8ecf9ca27c3ec68042a5e8e60b481cdedf5e31c2613fe54d591b411155f4fb3",
-   "payload_len": 63051,
+   "payload_sha256": "904efd59b19923ddeee67bb7ad26f0f6e4041b56872f7491adf122ee388b360e",
+   "payload_len": 62057,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -23565,7 +23407,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -23691,10 +23533,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -23771,8 +23613,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "9abf26a6c0b5fab5484e65e6fa7d1d3d6aeb1fadc91a756060b77cfca2b14f39",
-   "payload_len": 52118,
+   "payload_sha256": "9f5cb871e43dcb9bc47ce525991e484961cea07222b744d6d0cc5de8bacb09ee",
+   "payload_len": 51124,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -23947,7 +23789,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -24073,10 +23915,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -24153,8 +23995,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "eb6b75020ce1f07417258d5c14fbeb4e1339ef05c9fdf5770f603418164f5e63",
-   "payload_len": 51057,
+   "payload_sha256": "a4df3ad2e1074e3465c3799fc7708b978db0bab342da9a07c96503657f53261c",
+   "payload_len": 50063,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -24329,7 +24171,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "d14820ba1472feb1"
+    "$ref": "4590f99350365cd7"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -24435,10 +24277,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "d14820ba1472feb1"
+     "$ref": "4590f99350365cd7"
     },
     "_tool_wire_catalog": {
-     "$ref": "d14820ba1472feb1"
+     "$ref": "4590f99350365cd7"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -24469,8 +24311,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "c80570871e5f23c401a619f065cdbf5c2871a7cced8678270fca98599e76a9c7",
-   "payload_len": 13535,
+   "payload_sha256": "a7ce3391b8a99fe88398b43d8c9dc302916afea387b02e18d345acdb4ecfd587",
+   "payload_len": 13311,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -24625,7 +24467,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -24751,10 +24593,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -24839,8 +24681,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "36deedf632c74cb9383cdd09e0a49eda2cd794bd35b5cfa06a74d33daefc1ae9",
-   "payload_len": 49634,
+   "payload_sha256": "a96624286bc24602bfcc3c6a782fc37b220b0c8760f5eefbb1b953b0fdc73530",
+   "payload_len": 48795,
    "payload_skeleton": {
     "model": "kimi-k3",
     "max_tokens": 4096,
@@ -25001,7 +24843,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -25127,10 +24969,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -25215,8 +25057,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "5d493b16f03cd02b161cee542dbaf8e42b963f36dabb12b8f7ce296ad7a98d93",
-   "payload_len": 96690,
+   "payload_sha256": "bf74dc4b583ef04851609d00c7464f95f405816aa098b3c968c3f7174605e41b",
+   "payload_len": 95851,
    "payload_skeleton": {
     "model": "kimi-k3",
     "max_tokens": 4096,
@@ -25403,7 +25245,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -25530,10 +25372,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "11682c235b408bd0"
+     "$ref": "eff6aae5eb40f4fa"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -25624,8 +25466,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "36deedf632c74cb9383cdd09e0a49eda2cd794bd35b5cfa06a74d33daefc1ae9",
-   "payload_len": 49634,
+   "payload_sha256": "a96624286bc24602bfcc3c6a782fc37b220b0c8760f5eefbb1b953b0fdc73530",
+   "payload_len": 48795,
    "payload_skeleton": {
     "model": "kimi-k3",
     "max_tokens": 4096,
@@ -25786,7 +25628,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -25912,10 +25754,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -25992,8 +25834,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "66b8065f0df53d032c933c3ce7840afc1b79d403c6e6158cdb3929aa45fc0ccc",
-   "payload_len": 50319,
+   "payload_sha256": "05a62b805eccb61829593d0d455f729b4bc4ff87972854f88a07dad0327aad91",
+   "payload_len": 49480,
    "payload_skeleton": {
     "model": "kimi-k3",
     "messages": [
@@ -26124,7 +25966,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -26250,10 +26092,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -26330,8 +26172,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "c75a0c93010a9b41ba28174f1db90bc9679e6e2cb45870e044191137ed056ff9",
-   "payload_len": 52101,
+   "payload_sha256": "6db05351cbfaadeff9dfa5ccdf7ac98df7e01b40e923d5733fcf164cab820ff0",
+   "payload_len": 51107,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -26471,7 +26313,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -26597,10 +26439,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -26677,8 +26519,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "9b40dd045971fcf6f115f719a75c257a7bc8edeaa3e1bf2cc87859cf41f174a6",
-   "payload_len": 105553,
+   "payload_sha256": "8e40737978522dac5c86d07056863fe821637257f53f8b527c9fb61de8ee0fc0",
+   "payload_len": 104559,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -26844,7 +26686,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -26970,10 +26812,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -27050,8 +26892,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "68bd19514bb472674c467edf334cae9d091793ee6dd1dc17e2a2a4152acea87c",
-   "payload_len": 109606,
+   "payload_sha256": "e033eaffb5868d011245e013d41cec61a9af94648bb6c83671d9767914ea0989",
+   "payload_len": 108612,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -27219,7 +27061,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -27346,10 +27188,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "11682c235b408bd0"
+     "$ref": "eff6aae5eb40f4fa"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -27432,8 +27274,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "c75a0c93010a9b41ba28174f1db90bc9679e6e2cb45870e044191137ed056ff9",
-   "payload_len": 52101,
+   "payload_sha256": "6db05351cbfaadeff9dfa5ccdf7ac98df7e01b40e923d5733fcf164cab820ff0",
+   "payload_len": 51107,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -27573,7 +27415,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -27699,10 +27541,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -27779,8 +27621,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "c75a0c93010a9b41ba28174f1db90bc9679e6e2cb45870e044191137ed056ff9",
-   "payload_len": 52101,
+   "payload_sha256": "6db05351cbfaadeff9dfa5ccdf7ac98df7e01b40e923d5733fcf164cab820ff0",
+   "payload_len": 51107,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -27920,7 +27762,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "e65a4d476fe99ed2"
+    "$ref": "8b4db279d419a0ea"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -28046,10 +27888,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "101fa29ae052368d"
+     "$ref": "9fd889f059376311"
     },
     "_tool_wire_catalog": {
-     "$ref": "e65a4d476fe99ed2"
+     "$ref": "8b4db279d419a0ea"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -28126,8 +27968,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "c75a0c93010a9b41ba28174f1db90bc9679e6e2cb45870e044191137ed056ff9",
-   "payload_len": 52101,
+   "payload_sha256": "6db05351cbfaadeff9dfa5ccdf7ac98df7e01b40e923d5733fcf164cab820ff0",
+   "payload_len": 51107,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,

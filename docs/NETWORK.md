@@ -94,6 +94,65 @@ post-switch verification, rollback, all-candidates-failed, dry-run, rule-based
 group discovery, loopback/secret constraints, and a real loopback HTTP
 controller exercising the actual PUT/DELAY client.
 
+## Machine proxy integration (mihomo/Clash)
+
+A healthy proxy process can still be an unusable egress for one destination:
+the local rule sends it `DIRECT` while the machine's direct path is down, or
+the rule selects a group whose node is dead. The shared route layer sees one
+`environment proxy` route and cannot see the decision inside the proxy.
+
+`lib/http_transport/local_proxy.py` explains and repairs that layer without
+writing the proxy configuration file:
+
+- **Explain.** It discovers the loopback mihomo controller, matches the target's
+  host against `GET /rules` (simple domain rule types; an opaque earlier rule
+  marks the decision uncertain), resolves the rule target through
+  `GET /proxies`, probes the direct path with the shared `probe_route`, and
+  probes the rule's proxy/group and the final `Match` group through
+  `GET /proxies/{name}/delay`. The report names the rule (index, type,
+  payload, target), each probed layer, and a verdict such as
+  `rule_direct_dead`.
+- **Repair.** A dead `Selector` is reported for the existing `proxy_rotation`
+  assessment; this adapter never moves a selector automatically (apply there
+  still requires a controller-bound verifier). When the direct path is dead
+  but the final `Match` group reaches the target, Tofu provisions one loopback listener
+  (`tofu-egress`, `127.0.0.1:17895`, `proxy: <Match group>`) by sending a full
+  runtime config to `PUT /configs` with `payload` built from the same file.
+  The file is only read; the listener lives in the running process, inherits
+  the proxy's `authentication`, and disappears when the proxy restarts.
+  Selector selections are snapshotted and restored around the reload.
+- **Route.** `lib.proxy.network_route_specs` appends the verified listener as
+  an ordinary proxy route after the environment proxy, carrying the proxy's
+  credentials only inside the route's `proxy_url` (omitted from repr, logs and
+  audit). The existing `RouteManager` health and connect-only failover decide
+  when it is used; there is no per-domain branch in a transport.
+- **Trigger.** `send_routed_request` and `websocket.connect_routed` schedule
+  one coalesced background repair per origin when every route failed before
+  delivery. The failed request stays failed; the next request or the channel
+  supervisor's next tick uses the repaired plan. Business requests are never
+  replayed.
+- **WebSockets.** `lib/http_transport/websocket.py` gives `wss` transports the
+  same plan: one attempt per route, `proxy=` only for proxy routes, and health
+  reported through the shared manager. `probe_route` maps `ws`/`wss` to
+  `http`/`https`, so a WebSocket origin is probed over its TLS origin.
+
+Problem (2026-11-28): 企业微信 and 微信 bot sessions failed with
+`SSLEOFError`/`NetworkRoutesExhausted`. The local mihomo rule
+`DOMAIN-SUFFIX,qq.com,DIRECT` matched `openws.work.weixin.qq.com` and
+`ilinkai.weixin.qq.com`; the direct path timed out while the default group
+reached both. Decision: explain and repair the proxy layer through its runtime
+API, with a scoped listener instead of rewriting the user's rules. Alternatives
+rejected: writing `config.yaml` or a rule override (global to every application
+and fights subscription-managed rules); switching mihomo to global mode
+(affects unrelated traffic); a second route selector; replaying the failed
+request; a second mihomo process (duplicate providers and credentials).
+
+Verification: `tests/proxy/test_machine_egress.py` (rule/group explanation,
+runtime-payload provisioning, file immutability, selection restore, opaque-rule
+safety, exhaustion coalescing, route-plan membership) and
+`tests/proxy/test_websocket_routing.py` (connect-only failover, non-replay of a
+server refusal, explicit proxy, `wss` probe mapping).
+
 ## Provider pacing
 
 A provider that limits requests per window states the limit only in its

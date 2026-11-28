@@ -4347,7 +4347,55 @@ summary.stg-provider-head-v2:focus-visible{outline:3px solid var(--s-gold,#c9993
 }
 
 #settingsTab_database .db-migration {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
   margin-top: var(--space-4);
+}
+
+#settingsTab_database .db-progress-track {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--s-line);
+}
+
+#settingsTab_database .db-progress-fill {
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--s-accent);
+  transition: width 240ms ease;
+}
+
+#settingsTab_database .db-progress-fill--indeterminate {
+  width: 35% !important;
+  animation: dbMigrationSlide 1.2s ease-in-out infinite;
+}
+
+@keyframes dbMigrationSlide {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(310%); }
+}
+
+#settingsTab_database .db-migration-paused {
+  color: var(--s-danger);
+  font-size: var(--font-size-sm);
+  font-weight: var(--weight-medium);
+}
+
+#settingsTab_database .db-migration-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+#settingsTab_database.db-migration-locked #dbPathCard,
+#settingsTab_database.db-migration-locked #dbEngineOptions,
+#settingsTab_database.db-migration-locked #dbSwitchRow,
+#settingsTab_database.db-migration-locked .db-disclosure > summary {
+  opacity: 0.5;
+  pointer-events: none;
 }
 
 /* Overview and exact launch evidence are separate from editable drafts. */

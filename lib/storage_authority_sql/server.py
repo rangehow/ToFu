@@ -604,6 +604,18 @@ class _StorageHandler(socketserver.BaseRequestHandler):
                 result = self.server.backend.health().get('preflight', {})
             elif operation == 'system.backup':
                 result = self.server.backend.backup(deadline_at)
+            elif operation == 'system.begin_migration':
+                begin = getattr(self.server.backend, 'begin_migration', None)
+                if begin is None:
+                    raise StorageError(
+                        'database_unavailable',
+                        'This storage backend cannot pause writes for migration',
+                        False,
+                    )
+                result = begin(deadline_at)
+            elif operation == 'system.end_migration':
+                end = getattr(self.server.backend, 'end_migration', None)
+                result = end() if end is not None else {'paused': False}
             elif operation == 'system.baseline':
                 result = self.server.backend.baseline(deadline_at)
             else:

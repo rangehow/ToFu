@@ -62,6 +62,10 @@ const client = {
  preferences: async payload => { calls.push(clone(payload)); Object.assign(state.preferences.backup,payload.backup); return {preferences:clone(state.preferences)}; },
  backupNow: async () => { calls.push({backupNow:true}); },
  backendSwitch: async payload => { calls.push(clone(payload)); return {restartRequired:false}; },
+ migration: async () => ({job: state.migration?.job || null}),
+ migrationCancel: async () => { calls.push({migrationCancel:true});
+  state.migration.job = {...state.migration.job, state:'cancelled', writesPaused:false};
+  return {cancelled:true, state:'cancelled'}; },
 };
 window.Api = {databasePanel:client};
 const populate = async () => {window._populateDatabaseTab();await settle();};
@@ -270,6 +274,32 @@ check('envelope_error_variant',toastTypes.includes('error'));
 check('envelope_no_object_string',!toasts.some(t=>String(t).includes('[object Object]')));
 check('failure_never_restarts',confirmations.length===0);
 ''', min_pass=7, label='switch-failure-readable-reason')
+
+
+def test_migration_locks_page_shows_progress_and_can_be_abandoned(database_bundle):
+    exercise(database_bundle, r'''
+state = fixture('sqlite');
+state.migration = {job: {id:'mig-1', state:'running', phase:'import',
+  startedAt:1, finishedAt:0, error:'', resumeSupported:false,
+  cancelRequested:false, writesPaused:true, restartRequired:false,
+  progress:{phase:'import', percent:42, message:'Importing storage_events',
+            domain:'storage_events', rows:4, total:10}}};
+window.showConfirm = async message => { confirmations.push(message); return true; };
+await populate();
+check('migration_visible', visible(byId('dbMigration')));
+check('progress_width', byId('dbMigrationFill').style.width === '42%');
+check('progress_label_has_percent', byId('dbMigrationLabel').textContent.includes('42%'));
+check('writes_paused_visible', visible(byId('dbMigrationPaused')));
+check('cancel_visible', visible(byId('dbMigrationCancel')));
+check('engine_locked', byId('dbEngineSqlite').disabled && byId('dbEngineTofudb').disabled && byId('dbSwitchBtn').disabled);
+check('backup_locked', byId('dbBackupNowBtn').disabled);
+byId('dbMigrationCancel').click();
+await settle();
+check('confirm_requested', confirmations.length === 1);
+check('cancel_called', calls.some(c => c.migrationCancel));
+check('cancel_result_visible', byId('dbMigrationLabel').textContent.includes(messages['settings.dbMigrationCancelled']));
+check('page_unlocked', !document.getElementById('settingsTab_database').classList.contains('db-migration-locked'));
+''', min_pass=11, label='database-migration-lock-progress-cancel')
 
 
 def test_section_cancel_read_dedup_and_copy_feedback(database_bundle):

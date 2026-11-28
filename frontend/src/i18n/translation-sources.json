@@ -7094,6 +7094,15 @@
     "settings.oauthQuotaReasonTimeout": "b844aef224527892",
     "settings.oauthQuotaReasonReadFailed": "f8d2621a26b6738b",
     "settings.oauthQuotaReasonCliUsageOnly": "6ccb8828f6908085",
-    "stream.phase.waitingQuotaResetAction": "3162fce875b88b18"
+    "stream.phase.waitingQuotaResetAction": "3162fce875b88b18",
+    "settings.dbMigrationAbandon": "5eddf6cd7cd5aba5",
+    "settings.dbMigrationAbandonConfirm": "365e1bf61a11b408",
+    "settings.dbMigrationAbandoned": "4a7d84904b5de1d4",
+    "settings.dbMigrationCancelled": "b3ee2505b74eab33",
+    "settings.dbMigrationCancelling": "50be4afa685d2d88",
+    "settings.dbMigrationRestart": "bb911be31f6e72f9",
+    "settings.dbMigrationWritesPaused": "b05fe61e08d03bac",
+    "settings.dbPhasePause": "d3968f2d789460ec",
+    "settings.dbPhaseVerify": "142068e4befc2157"
   }
 }

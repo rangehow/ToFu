@@ -58,6 +58,46 @@ from lib.storage_authority_sql.migration.tofudb_migration_metadata import POLICY
 
 logger = get_logger(__name__)
 
+# Optional parent-owned progress sink for the database panel. The importer
+# remains the authority for row accounting; this only publishes the latest
+# durable progress point, atomically, at a bounded cadence.
+_PROGRESS_FILE: Path | None = None
+_PROGRESS_LAST_WRITE = 0.0
+_PROGRESS_DOMAIN_INDEX: dict[str, int] = {}
+_PROGRESS_DOMAIN_COUNT = 0
+
+
+def _progress(domain: str, rows: int, total: int, *, complete: bool = False) -> None:
+    global _PROGRESS_LAST_WRITE
+    path = _PROGRESS_FILE
+    if path is None:
+        return
+    now = time.monotonic()
+    if not complete and now - _PROGRESS_LAST_WRITE < 0.5:
+        return
+    _PROGRESS_LAST_WRITE = now
+    payload = {
+        'domain': domain,
+        'index': _PROGRESS_DOMAIN_INDEX.get(domain, 0),
+        'domains': _PROGRESS_DOMAIN_COUNT,
+        'rows': int(rows),
+        'total': int(total),
+        'complete': bool(complete),
+        'updatedAt': time.time(),
+    }
+    temporary = path.with_name(path.name + '.tmp')
+    try:
+        temporary.write_text(
+            json.dumps(payload, separators=(',', ':')), encoding='utf-8')
+        os.replace(temporary, path)
+    except OSError:
+        # Progress is observational; never fail a certified import for it.
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        logger.debug('migration progress write failed', exc_info=True)
+
 
 class MigrationImportError(ValueError):
     """Source, target, plan, or independent verification failed closed."""
@@ -5485,6 +5525,10 @@ def _import_document_domain(
     # an unverified prefix is never described as verified by the new lane.
     skip_row_verify = os.environ.get('TOFU_MIGRATION_SKIP_ROW_VERIFY', '') == '1'
     progress = _resume_or_empty(checkpoint, domain)
+    domain_total = (source.count_rows(table['name'])
+                    if _PROGRESS_FILE is not None and table['name'] in source.tables
+                    else 0)
+    _progress(domain, 0 if progress is None else progress['rows'], domain_total)
 
     def verify(document: dict[str, Any]) -> None:
         if verify_document is not None:
@@ -5557,6 +5601,7 @@ def _import_document_domain(
             _publish(checkpoint, domain, cursor=last, rows=rows, digest=digest,
                      complete=False, after_verified_prefix=after_verified_prefix)
             pending = 0
+        _progress(domain, rows, domain_total)
 
     batch: list[tuple[dict[str, Any], dict[str, Any]]] = []
 
@@ -5660,6 +5705,7 @@ def _import_document_domain(
         verify_catalog()
     _publish(checkpoint, domain, cursor=last or [], rows=rows, digest=digest,
              complete=True, after_verified_prefix=after_verified_prefix)
+    _progress(domain, rows, domain_total, complete=True)
 
 
 def _attempt_event_document(row):
@@ -8023,10 +8069,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument('--authority-uuid')
     parser.add_argument('--batch-rows', type=int, default=16)
     parser.add_argument(
+        '--progress-file', type=Path,
+        help='Optional parent-owned atomic JSON progress sink.',
+    )
+    parser.add_argument(
         '--rollback', action='store_true',
         help='certify abandoning the partial target is safe; deletes nothing.',
     )
     args = parser.parse_args(argv)
+    global _PROGRESS_FILE, _PROGRESS_DOMAIN_INDEX, _PROGRESS_DOMAIN_COUNT
+    _PROGRESS_DOMAIN_INDEX = {
+        domain['name']: index for index, domain in enumerate(PLAN['domains'])}
+    _PROGRESS_DOMAIN_COUNT = len(PLAN['domains'])
+    if args.progress_file is not None:
+        progress_file = args.progress_file.expanduser()
+        if not progress_file.is_absolute():
+            print(json.dumps({
+                'ok': False, 'error': 'MigrationImportError',
+                'message': 'migration progress file requires an absolute path',
+            }, separators=(',', ':')), file=sys.stderr)
+            return 2
+        _PROGRESS_FILE = progress_file
     source = args.source.expanduser()
     checkpoint = args.checkpoint.expanduser()
     if not source.is_absolute() or not checkpoint.is_absolute():

@@ -85,7 +85,7 @@ def test_swarm_result_recovery_is_searchable_without_changing_execution(exposure
     assert 'get_agent_result' not in names
     assert {'spawn_agents', 'poll', 'kill', 'read_files', 'search_files',
             'find_files', 'edit_file', 'run_command', 'search_tools',
-            'execute_tools'} <= names
+            'execute'} <= names
     spawn = next(tool for tool in visible
                  if tool['function']['name'] == 'spawn_agents')
     assert 'discover it with search_tools' in spawn['function']['description']
@@ -98,7 +98,7 @@ def test_swarm_result_recovery_is_searchable_without_changing_execution(exposure
             search_text_by_name=ctx.search_text_by_name,
             contract_documents_by_name=ctx.tool_contract_documents_by_name)
         assert found['items'][0]['name'] == 'get_agent_result'
-        assert found['execute_with'] == 'execute_tools'
+        assert found['execute_with'] == 'execute'
         properties = found['items'][0]['arguments_schema']['properties']
         assert {'swarm_run_id', 'agent_id', 'agent_ids'} <= properties.keys()
 
@@ -263,7 +263,7 @@ class TestOrdering(unittest.TestCase):
         self.assertNotIn('request_skill_install', projected_names)
         self.assertTrue({
             'search_skills', 'load_skill', 'read_skill_resource',
-            'search_tools', 'execute_tools',
+            'search_tools', 'execute',
         } <= projected_names)
 
     def test_v2_artifact_recovery_tools_are_eager_and_directly_callable(self):

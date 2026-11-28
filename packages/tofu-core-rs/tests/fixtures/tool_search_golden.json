@@ -100,12 +100,12 @@
   }
  ],
  "catalogs": {
-  "9fd889f059376311": [
+  "f4819982bfe41bf7": [
    {
     "type": "function",
     "function": {
      "name": "web_search",
-     "description": "Search the web; results contain summaries and partial page content. Review evidence, fetch_url promising pages for details, then refine if needed. Batch independent searches with queries:[{query,freshness?,vertical?}]; they run concurrently. When queries is present, top-level query is ignored.\n\nAuto vertical enrichment recognizes CVE IDs (CVE-2024-1234), arXiv IDs (2301.07041), DOIs (10.1038/s41586-023-06221-2), stock tickers (AAPL/$TSLA), pypi:requests, npm:express, github:facebook/react, and IPs (8.8.8.8). HF daily/trending papers uses query wording for day/week/month; related-work/citation queries use Semantic Scholar. Vertical records accompany Web results. freshness affects only Web results, best-effort per engine, never the HF time window.\n\n**Explicit vertical**: set ``vertical='<domain>'`` to force one source.\n- ``academic`` — Papers, citations and related work.\n- ``code`` — Package and repository metadata.\n- ``finance`` — Live quote and recent price history.\n- ``security`` — Vulnerability details from NVD/NIST.\n- ``network`` — IP geolocation and owning organisation.\n- ``travel`` — Real bookable travel inventory — flights and hotels with live prices.",
+     "description": "Search the web; results contain summaries and partial page content. Review evidence, fetch_url promising pages for details, then refine if needed. Batch independent searches with queries:[{query,freshness?,vertical?}]; they run concurrently. When queries is present, top-level query is ignored.\n\nAuto vertical enrichment recognizes CVE IDs (CVE-2024-1234), arXiv IDs (2301.07041), DOIs (10.1038/s41586-023-06221-2), stock tickers (AAPL/$TSLA), pypi:requests, npm:express, github:facebook/react, and IPs (8.8.8.8). HF daily/trending papers uses query wording for day/week/month; related-work/citation queries use Semantic Scholar. Vertical records accompany Web results. freshness affects only Web results, best-effort per engine, never the HF time window.\n\n**Explicit vertical**: set `vertical='<domain>'` to force one source.\n- `academic` — Papers, citations and related work.\n- `code` — Package and repository metadata.\n- `finance` — Live quote and recent price history.\n- `security` — Vulnerability details from NVD/NIST.\n- `network` — IP geolocation and owning organisation.\n- `travel` — Real bookable travel inventory — flights and hotels with live prices.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -323,7 +323,7 @@
     "type": "function",
     "function": {
      "name": "search_files",
-     "description": "Search project file content and return paths, line numbers, and matches. Prefer this over shell grep/rg: a persistent file index plus ripgrep over exact candidates avoids recursive walks on huge/network (FUSE) trees, includes hidden files, skips ignored paths unless `path` is inside one, and is case-insensitive by default. Prefer short literal keywords; regex uses Rust/ripgrep syntax (`A|B`, `\\.` for a literal dot, per-line `^`/`$`), not GNU BRE. `path` is one relative path or project root. For independent roots/patterns use one `searches` batch; every operation runs and avoids sequential model rounds.",
+     "description": "Search project file content and return paths, line numbers, and matches. Provide `pattern` for one search or `searches` for a batch. Prefer this over shell grep/rg: a persistent file index plus ripgrep over exact candidates avoids recursive walks on huge/network (FUSE) trees, includes hidden files, skips ignored paths unless `path` is inside one, and is case-insensitive by default. Prefer short literal keywords; regex uses Rust/ripgrep syntax (`A|B`, `\\.` for a literal dot, per-line `^`/`$`), not GNU BRE. `path` is one relative path or project root. For independent roots/patterns use one `searches` batch; every operation runs and avoids sequential model rounds.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -405,7 +405,7 @@
     "type": "function",
     "function": {
      "name": "find_files",
-     "description": "Find files by name pattern (glob) in the project. Useful for discovering test files, configs, etc.\n\n**Prefer this over ``run_command find``** — find_files is served from a persistent project file index (near-instant even on huge or network-mounted trees), supports ``max_results``, includes hidden files, and auto-filters ignored paths (node_modules, .venv, .gitignore matches, etc.) unless ``path`` points inside one.\n\nFor MULTIPLE searches, provide a 'searches' array — each entry has the same fields as the top-level parameters. Batch mode cuts round trips.",
+     "description": "Find files by name pattern (glob) in the project. Provide `pattern` for one search or `searches` for a batch. Useful for discovering test files, configs, etc.\n\n**Prefer this over `run_command find`** — find_files is served from a persistent project file index (near-instant even on huge or network-mounted trees), supports `max_results`, includes hidden files, and auto-filters ignored paths (node_modules, .venv, .gitignore matches, etc.) unless `path` points inside one.\n\nBatch entries have the same fields as the top-level parameters; batch mode cuts round trips.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -565,7 +565,7 @@
     "type": "function",
     "function": {
      "name": "run_command",
-     "description": "Run builds, tests, lint, installs, Git or pipelines; returns stdout/stderr. NO timeout: runs until it finishes, the user stops it, or you stop a backgrounded one with `kill`. A command still running after 120 s, or when a new message arrives, moves to the background and returns a `bg_*` handle; results arrive automatically. Avoid waiting for stdin.\n\nFresh subprocess starting in the project root; no persistent shell or environment changes. Start with `cd <dir> && ` to run elsewhere.\n\nUse `read_files`, `search_files`, `find_files`, `edit_file`, `write_file` for repository data. Filesystem grep uses a bounded FUSE-safe engine or returns a `search_files` translation; filtering command output is allowed. `browser_download_url_to_server` handles authenticated browser downloads. Text helpers: `sd`, `mlr`, `goawk`.\n\nNever use a shell no-op as a placeholder (`true`, `:`, `exit 0`); repetition is a tool loop.",
+     "description": "Run system commands: builds, tests, lint, installs, Git, pipelines; returns stdout/stderr. Do not use it to read, search, or edit repository files: use `read_files`, `search_files`, `find_files`, `edit_file`, `write_file` for repository data. A filesystem `grep` segment uses a bounded FUSE-safe engine or returns a `search_files` translation; `rg` and `git grep` are not intercepted, and filtering another command's output is allowed. `browser_download_url_to_server` handles authenticated browser downloads. Text helpers: `sd`, `mlr`, `goawk`.\n\nNO timeout: runs until it finishes, the user stops it, or you stop a backgrounded one with `kill`. A command still running after 120 s, or when a new message arrives, moves to the background and returns a `bg_*` handle; results arrive automatically. Avoid waiting for stdin.\n\nFresh subprocess starting in the project root; no persistent shell or environment changes. Start with `cd <dir> && ` to run elsewhere.\n\nNever use a shell no-op as a placeholder (`true`, `:`, `exit 0`); repetition is a tool loop.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -1825,7 +1825,7 @@
     "type": "function",
     "function": {
      "name": "timer_create",
-     "description": "Start a readiness watcher that injects one continuation. For deferred follow-ups. Cron/once jobs use schedule_create. Durable single-shot: return immediately; do not wait or poll manually. Survives tasks and server restarts. timer_manage exposes evidence; ready starts a fresh authoritative turn with continuation_message and auto-disables when ready.\nOnly self-resolving external conditions (CI/job/file/download), never a human-only action such as restarting/redeploying this Tofu server; stop and ask the user, verify after they act. Polls are independent with no cross-poll history and can use the same search, shell, and file tools as this task.",
+     "description": "Start a readiness watcher that injects one continuation. For deferred follow-ups. Cron/once jobs use `schedule_create`, and `timer_manage` exposes evidence; find either with `search_tools` if it is not directly visible. Durable single-shot: return immediately; do not wait or poll manually. Survives tasks and server restarts. Ready starts a fresh authoritative turn with continuation_message and auto-disables when ready.\nOnly self-resolving external conditions (CI/job/file/download), never a human-only action such as restarting/redeploying this Tofu server; stop and ask the user, verify after they act. Polls are independent with no cross-poll history and can use the same search, shell, and file tools as this task.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -3360,7 +3360,7 @@
     "type": "function",
     "function": {
      "name": "spawn_agents",
-     "description": "Launch independent subtasks concurrently; use manage_agents for reusable workers. Returns an async handle immediately; results arrive as `<swarm-update>` messages. send_agent_message adds context using exact agent_id + swarm_run_id; get_agent_messages reads input receipts on demand. Messages grant no permissions. manage_agents assign starts an idle identity, never steers a live run.\n\nRoles and exact tool scopes:\n  - researcher: Open-ended research questions and information gathering — web searches, doc lookups, comparing libraries, surveying APIs. Choose this role when the answer requires reading multiple web pages or external sources. [tools: web_search, fetch_url, browser_research_page, browser_read_page, browser_list_tabs]\n  - coder: Multi-file code investigations or modifications — find usages of X, audit a refactor, write a unit test, run a command and report. Use coder when the task touches code in the project. [tools: read_files, write_file, edit_file, search_files, find_files, run_command, poll, kill]\n  - analyst: Quantitative analysis of data already on disk — log parsing, metric extraction, finding patterns in CSV / JSON / structured output. Choose this when the answer is numbers / tables. [tools: read_files, search_files, run_command, poll, kill]\n  - browser: Tasks that require interacting with already-open browser tabs — click buttons, fill forms, scrape JS-rendered pages, take screenshots, or download a visible page asset into server staging. Use this when web_search / fetch_url cannot reach the content because it needs interaction. [tools: browser_list_tabs, browser_read_page, browser_research_page, browser_devtools, browser_execute_js, browser_screenshot, browser_click, browser_type, browser_press_key, browser_check, browser_select_option, browser_menu_click, browser_fill_form, browser_navigate, browser_close_tab, browser_preview_page, browser_download_url_to_server, fetch_url]\n  - reviewer: Get a fresh, independent read on code or design — security review, bug hunting, code-style audit. Choose this for \"second opinion\" tasks where you want eyes that have not seen your analysis. Outputs a concrete punch list. [tools: read_files, search_files, find_files, run_command, poll, kill]\n  - writer: Compose a long-form document — release notes, README sections, design docs, migration guides — from raw inputs you already have. Choose this when the task is mostly prose generation. [tools: read_files, write_file, search_files]\n  - general: Mixed / unclear tasks where no single specialist role fits — a sub-task that needs a couple of different tool families together. Default fallback when in doubt. [tools: ALL tools minus ask_human/consider_project_message/get_agent_result/get_project_messages/list_agents/manage_agents/send_project_message/set_approval_delegate/spawn_agents]\n  Every role additionally receives the shared artifact tools: store_artifact, read_artifact, list_artifacts.\n  Team messages when granted: get_agent_messages, send_agent_message.\n\nChoose this for 2+ independent branches or context isolation; keep trivial or sequential work local. Hand a worker exact tools through its `tools` allowlist instead of loading them yourself. If the task needs a tool not listed by any specialist, use 'general'. Sub-agents cannot spawn or ask the user; provide self-contained objectives. When a worker reports a missing tool, Re-spawn the same task with general or a covering role; preserve scope.\n\nPut all parallel agents in one `agents[]` call. Use `depends_on` only for a true prerequisite; otherwise maximize parallelism. This is fire-and-forget: continue useful local work or end the turn for automatic delivery. Do not sleep, predict results, or read `output_file` for progress. If only waiting remains, use `poll(ids=[<returned agent ids>], wait_s=1500, mode='any')`, which returns as soon as an agent finishes; no-id `poll` is a dashboard, not a wait. Each completion arrives with the agent's full result; `get_agent_result` re-reads it later by agent id and swarm_run_id, also after the run ends. If get_agent_result is not visible, discover it with search_tools. A running main agent receives individual results at round boundaries; an idle conversation is auto-resumed only after the whole swarm settles, subject to Stop. Agents launched during such an automatic continuation never wake another one; their results arrive with the next turn. Failures may trigger one bounded diagnosis/closure pass, not an unlimited retry loop. Do not promise a wakeup on each agent completion or treat failed work as side-effect-free.\n\nEach objective states the goal and why, needed context, paths, constraints, and expected bounded output. The root synthesizes results.",
+     "description": "Launch independent subtasks concurrently; use manage_agents for reusable workers. Returns an async handle immediately; results arrive as `<swarm-update>` messages. send_agent_message adds context using exact agent_id + swarm_run_id; get_agent_messages reads input receipts on demand. Messages grant no permissions. manage_agents assign starts an idle identity, never steers a live run.\n\nRoles and exact tool scopes:\n  - researcher: Open-ended research questions and information gathering — web searches, doc lookups, comparing libraries, surveying APIs. Choose this role when the answer requires reading multiple web pages or external sources. [tools: web_search, fetch_url, browser_research_page, browser_read_page, browser_list_tabs]\n  - coder: Multi-file code investigations or modifications — find usages of X, audit a refactor, write a unit test, run a command and report. Use coder when the task touches code in the project. [tools: read_files, write_file, edit_file, search_files, find_files, run_command, poll, kill]\n  - analyst: Quantitative analysis of data already on disk — log parsing, metric extraction, finding patterns in CSV / JSON / structured output. Choose this when the answer is numbers / tables. [tools: read_files, search_files, run_command, poll, kill]\n  - browser: Tasks that require interacting with already-open browser tabs — click buttons, fill forms, scrape JS-rendered pages, take screenshots, or download a visible page asset into server staging. Use this when web_search / fetch_url cannot reach the content because it needs interaction. [tools: browser_list_tabs, browser_read_page, browser_research_page, browser_devtools, browser_execute_js, browser_screenshot, browser_click, browser_type, browser_press_key, browser_check, browser_select_option, browser_menu_click, browser_fill_form, browser_navigate, browser_close_tab, browser_preview_page, browser_download_url_to_server, fetch_url]\n  - reviewer: Get a fresh, independent read on code or design — security review, bug hunting, code-style audit. Choose this for \"second opinion\" tasks where you want eyes that have not seen your analysis. Outputs a concrete punch list. [tools: read_files, search_files, find_files, run_command, poll, kill]\n  - writer: Compose a long-form document — release notes, README sections, design docs, migration guides — from raw inputs you already have. Choose this when the task is mostly prose generation. [tools: read_files, write_file, search_files]\n  - general: Mixed / unclear tasks where no single specialist role fits — a sub-task that needs a couple of different tool families together. Default fallback when in doubt. [tools: ALL tools minus ask_human/consider_project_message/get_agent_result/get_project_messages/list_agents/manage_agents/send_project_message/set_approval_delegate/spawn_agents]\n  Every role additionally receives the shared artifact tools: store_artifact, read_artifact, list_artifacts.\n  Team messages when granted: get_agent_messages, send_agent_message.\n\nChoose this for 2+ independent branches or context isolation; keep trivial or sequential work local. Hand a worker exact tools through its `tools` allowlist instead of loading them yourself. If the task needs a tool not listed by any specialist, use 'general'. Sub-agents cannot spawn or ask the user; provide self-contained objectives. When a worker reports a missing tool, Re-spawn the same task with general or a covering role; preserve scope.\n\nPut all parallel agents in one `agents[]` call. Use `depends_on` only for a true prerequisite; otherwise maximize parallelism. This is fire-and-forget: continue useful local work or end the turn for automatic delivery. Do not sleep, predict results, or read `output_file` for progress. If only waiting remains, use `poll(ids=[<returned agent ids>], wait_s=1500, mode='any')`, which returns as soon as an agent finishes; no-id `poll` is a dashboard, not a wait. Each completion arrives with the agent's full result; `get_agent_result` re-reads it later by agent id and swarm_run_id, also after the run ends. If a management or team-message tool (get_agent_result, send_agent_message, get_agent_messages, manage_agents, list_agents) is not visible, discover it with search_tools. A running main agent receives individual results at round boundaries; an idle conversation is auto-resumed only after the whole swarm settles, subject to Stop. Agents launched during such an automatic continuation never wake another one; their results arrive with the next turn. Failures may trigger one bounded diagnosis/closure pass, not an unlimited retry loop. Do not promise a wakeup on each agent completion or treat failed work as side-effect-free.\n\nEach objective states the goal and why, needed context, paths, constraints, and expected bounded output. The root synthesizes results.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -5042,12 +5042,12 @@
     }
    }
   ],
-  "8b4db279d419a0ea": [
+  "e76246b597dcef8b": [
    {
     "type": "function",
     "function": {
      "name": "web_search",
-     "description": "Search the web; results contain summaries and partial page content. Review evidence, fetch_url promising pages for details, then refine if needed. Batch independent searches with queries:[{query,freshness?,vertical?}]; they run concurrently. When queries is present, top-level query is ignored.\n\nAuto vertical enrichment recognizes CVE IDs (CVE-2024-1234), arXiv IDs (2301.07041), DOIs (10.1038/s41586-023-06221-2), stock tickers (AAPL/$TSLA), pypi:requests, npm:express, github:facebook/react, and IPs (8.8.8.8). HF daily/trending papers uses query wording for day/week/month; related-work/citation queries use Semantic Scholar. Vertical records accompany Web results. freshness affects only Web results, best-effort per engine, never the HF time window.\n\n**Explicit vertical**: set ``vertical='<domain>'`` to force one source.\n- ``academic`` — Papers, citations and related work.\n- ``code`` — Package and repository metadata.\n- ``finance`` — Live quote and recent price history.\n- ``security`` — Vulnerability details from NVD/NIST.\n- ``network`` — IP geolocation and owning organisation.\n- ``travel`` — Real bookable travel inventory — flights and hotels with live prices.",
+     "description": "Search the web; results contain summaries and partial page content. Review evidence, fetch_url promising pages for details, then refine if needed. Batch independent searches with queries:[{query,freshness?,vertical?}]; they run concurrently. When queries is present, top-level query is ignored.\n\nAuto vertical enrichment recognizes CVE IDs (CVE-2024-1234), arXiv IDs (2301.07041), DOIs (10.1038/s41586-023-06221-2), stock tickers (AAPL/$TSLA), pypi:requests, npm:express, github:facebook/react, and IPs (8.8.8.8). HF daily/trending papers uses query wording for day/week/month; related-work/citation queries use Semantic Scholar. Vertical records accompany Web results. freshness affects only Web results, best-effort per engine, never the HF time window.\n\n**Explicit vertical**: set `vertical='<domain>'` to force one source.\n- `academic` — Papers, citations and related work.\n- `code` — Package and repository metadata.\n- `finance` — Live quote and recent price history.\n- `security` — Vulnerability details from NVD/NIST.\n- `network` — IP geolocation and owning organisation.\n- `travel` — Real bookable travel inventory — flights and hotels with live prices.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -5265,7 +5265,7 @@
     "type": "function",
     "function": {
      "name": "search_files",
-     "description": "Search project file content and return paths, line numbers, and matches. Prefer this over shell grep/rg: a persistent file index plus ripgrep over exact candidates avoids recursive walks on huge/network (FUSE) trees, includes hidden files, skips ignored paths unless `path` is inside one, and is case-insensitive by default. Prefer short literal keywords; regex uses Rust/ripgrep syntax (`A|B`, `\\.` for a literal dot, per-line `^`/`$`), not GNU BRE. `path` is one relative path or project root. For independent roots/patterns use one `searches` batch; every operation runs and avoids sequential model rounds.",
+     "description": "Search project file content and return paths, line numbers, and matches. Provide `pattern` for one search or `searches` for a batch. Prefer this over shell grep/rg: a persistent file index plus ripgrep over exact candidates avoids recursive walks on huge/network (FUSE) trees, includes hidden files, skips ignored paths unless `path` is inside one, and is case-insensitive by default. Prefer short literal keywords; regex uses Rust/ripgrep syntax (`A|B`, `\\.` for a literal dot, per-line `^`/`$`), not GNU BRE. `path` is one relative path or project root. For independent roots/patterns use one `searches` batch; every operation runs and avoids sequential model rounds.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -5347,7 +5347,7 @@
     "type": "function",
     "function": {
      "name": "find_files",
-     "description": "Find files by name pattern (glob) in the project. Useful for discovering test files, configs, etc.\n\n**Prefer this over ``run_command find``** — find_files is served from a persistent project file index (near-instant even on huge or network-mounted trees), supports ``max_results``, includes hidden files, and auto-filters ignored paths (node_modules, .venv, .gitignore matches, etc.) unless ``path`` points inside one.\n\nFor MULTIPLE searches, provide a 'searches' array — each entry has the same fields as the top-level parameters. Batch mode cuts round trips.",
+     "description": "Find files by name pattern (glob) in the project. Provide `pattern` for one search or `searches` for a batch. Useful for discovering test files, configs, etc.\n\n**Prefer this over `run_command find`** — find_files is served from a persistent project file index (near-instant even on huge or network-mounted trees), supports `max_results`, includes hidden files, and auto-filters ignored paths (node_modules, .venv, .gitignore matches, etc.) unless `path` points inside one.\n\nBatch entries have the same fields as the top-level parameters; batch mode cuts round trips.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -5507,7 +5507,7 @@
     "type": "function",
     "function": {
      "name": "run_command",
-     "description": "Run builds, tests, lint, installs, Git or pipelines; returns stdout/stderr. NO timeout: runs until it finishes, the user stops it, or you stop a backgrounded one with `kill`. A command still running after 120 s, or when a new message arrives, moves to the background and returns a `bg_*` handle; results arrive automatically. Avoid waiting for stdin.\n\nFresh subprocess starting in the project root; no persistent shell or environment changes. Start with `cd <dir> && ` to run elsewhere.\n\nUse `read_files`, `search_files`, `find_files`, `edit_file`, `write_file` for repository data. Filesystem grep uses a bounded FUSE-safe engine or returns a `search_files` translation; filtering command output is allowed. `browser_download_url_to_server` handles authenticated browser downloads. Text helpers: `sd`, `mlr`, `goawk`.\n\nNever use a shell no-op as a placeholder (`true`, `:`, `exit 0`); repetition is a tool loop.",
+     "description": "Run system commands: builds, tests, lint, installs, Git, pipelines; returns stdout/stderr. Do not use it to read, search, or edit repository files: use `read_files`, `search_files`, `find_files`, `edit_file`, `write_file` for repository data. A filesystem `grep` segment uses a bounded FUSE-safe engine or returns a `search_files` translation; `rg` and `git grep` are not intercepted, and filtering another command's output is allowed. `browser_download_url_to_server` handles authenticated browser downloads. Text helpers: `sd`, `mlr`, `goawk`.\n\nNO timeout: runs until it finishes, the user stops it, or you stop a backgrounded one with `kill`. A command still running after 120 s, or when a new message arrives, moves to the background and returns a `bg_*` handle; results arrive automatically. Avoid waiting for stdin.\n\nFresh subprocess starting in the project root; no persistent shell or environment changes. Start with `cd <dir> && ` to run elsewhere.\n\nNever use a shell no-op as a placeholder (`true`, `:`, `exit 0`); repetition is a tool loop.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -6557,7 +6557,7 @@
     "type": "function",
     "function": {
      "name": "timer_create",
-     "description": "Start a readiness watcher that injects one continuation. For deferred follow-ups. Cron/once jobs use schedule_create. Durable single-shot: return immediately; do not wait or poll manually. Survives tasks and server restarts. timer_manage exposes evidence; ready starts a fresh authoritative turn with continuation_message and auto-disables when ready.\nOnly self-resolving external conditions (CI/job/file/download), never a human-only action such as restarting/redeploying this Tofu server; stop and ask the user, verify after they act. Polls are independent with no cross-poll history and can use the same search, shell, and file tools as this task.",
+     "description": "Start a readiness watcher that injects one continuation. For deferred follow-ups. Cron/once jobs use `schedule_create`, and `timer_manage` exposes evidence; find either with `search_tools` if it is not directly visible. Durable single-shot: return immediately; do not wait or poll manually. Survives tasks and server restarts. Ready starts a fresh authoritative turn with continuation_message and auto-disables when ready.\nOnly self-resolving external conditions (CI/job/file/download), never a human-only action such as restarting/redeploying this Tofu server; stop and ask the user, verify after they act. Polls are independent with no cross-poll history and can use the same search, shell, and file tools as this task.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -8092,7 +8092,7 @@
     "type": "function",
     "function": {
      "name": "spawn_agents",
-     "description": "Launch independent subtasks concurrently; use manage_agents for reusable workers. Returns an async handle immediately; results arrive as `<swarm-update>` messages. send_agent_message adds context using exact agent_id + swarm_run_id; get_agent_messages reads input receipts on demand. Messages grant no permissions. manage_agents assign starts an idle identity, never steers a live run.\n\nRoles and exact tool scopes:\n  - researcher: Open-ended research questions and information gathering — web searches, doc lookups, comparing libraries, surveying APIs. Choose this role when the answer requires reading multiple web pages or external sources. [tools: web_search, fetch_url, browser_research_page, browser_read_page, browser_list_tabs]\n  - coder: Multi-file code investigations or modifications — find usages of X, audit a refactor, write a unit test, run a command and report. Use coder when the task touches code in the project. [tools: read_files, write_file, edit_file, search_files, find_files, run_command, poll, kill]\n  - analyst: Quantitative analysis of data already on disk — log parsing, metric extraction, finding patterns in CSV / JSON / structured output. Choose this when the answer is numbers / tables. [tools: read_files, search_files, run_command, poll, kill]\n  - browser: Tasks that require interacting with already-open browser tabs — click buttons, fill forms, scrape JS-rendered pages, take screenshots, or download a visible page asset into server staging. Use this when web_search / fetch_url cannot reach the content because it needs interaction. [tools: browser_list_tabs, browser_read_page, browser_research_page, browser_devtools, browser_execute_js, browser_screenshot, browser_click, browser_type, browser_press_key, browser_check, browser_select_option, browser_menu_click, browser_fill_form, browser_navigate, browser_close_tab, browser_preview_page, browser_download_url_to_server, fetch_url]\n  - reviewer: Get a fresh, independent read on code or design — security review, bug hunting, code-style audit. Choose this for \"second opinion\" tasks where you want eyes that have not seen your analysis. Outputs a concrete punch list. [tools: read_files, search_files, find_files, run_command, poll, kill]\n  - writer: Compose a long-form document — release notes, README sections, design docs, migration guides — from raw inputs you already have. Choose this when the task is mostly prose generation. [tools: read_files, write_file, search_files]\n  - general: Mixed / unclear tasks where no single specialist role fits — a sub-task that needs a couple of different tool families together. Default fallback when in doubt. [tools: ALL tools minus ask_human/consider_project_message/get_agent_result/get_project_messages/list_agents/manage_agents/send_project_message/set_approval_delegate/spawn_agents]\n  Every role additionally receives the shared artifact tools: store_artifact, read_artifact, list_artifacts.\n  Team messages when granted: get_agent_messages, send_agent_message.\n\nChoose this for 2+ independent branches or context isolation; keep trivial or sequential work local. Hand a worker exact tools through its `tools` allowlist instead of loading them yourself. If the task needs a tool not listed by any specialist, use 'general'. Sub-agents cannot spawn or ask the user; provide self-contained objectives. When a worker reports a missing tool, Re-spawn the same task with general or a covering role; preserve scope.\n\nPut all parallel agents in one `agents[]` call. Use `depends_on` only for a true prerequisite; otherwise maximize parallelism. This is fire-and-forget: continue useful local work or end the turn for automatic delivery. Do not sleep, predict results, or read `output_file` for progress. If only waiting remains, use `poll(ids=[<returned agent ids>], wait_s=1500, mode='any')`, which returns as soon as an agent finishes; no-id `poll` is a dashboard, not a wait. Each completion arrives with the agent's full result; `get_agent_result` re-reads it later by agent id and swarm_run_id, also after the run ends. If get_agent_result is not visible, discover it with search_tools. A running main agent receives individual results at round boundaries; an idle conversation is auto-resumed only after the whole swarm settles, subject to Stop. Agents launched during such an automatic continuation never wake another one; their results arrive with the next turn. Failures may trigger one bounded diagnosis/closure pass, not an unlimited retry loop. Do not promise a wakeup on each agent completion or treat failed work as side-effect-free.\n\nEach objective states the goal and why, needed context, paths, constraints, and expected bounded output. The root synthesizes results.",
+     "description": "Launch independent subtasks concurrently; use manage_agents for reusable workers. Returns an async handle immediately; results arrive as `<swarm-update>` messages. send_agent_message adds context using exact agent_id + swarm_run_id; get_agent_messages reads input receipts on demand. Messages grant no permissions. manage_agents assign starts an idle identity, never steers a live run.\n\nRoles and exact tool scopes:\n  - researcher: Open-ended research questions and information gathering — web searches, doc lookups, comparing libraries, surveying APIs. Choose this role when the answer requires reading multiple web pages or external sources. [tools: web_search, fetch_url, browser_research_page, browser_read_page, browser_list_tabs]\n  - coder: Multi-file code investigations or modifications — find usages of X, audit a refactor, write a unit test, run a command and report. Use coder when the task touches code in the project. [tools: read_files, write_file, edit_file, search_files, find_files, run_command, poll, kill]\n  - analyst: Quantitative analysis of data already on disk — log parsing, metric extraction, finding patterns in CSV / JSON / structured output. Choose this when the answer is numbers / tables. [tools: read_files, search_files, run_command, poll, kill]\n  - browser: Tasks that require interacting with already-open browser tabs — click buttons, fill forms, scrape JS-rendered pages, take screenshots, or download a visible page asset into server staging. Use this when web_search / fetch_url cannot reach the content because it needs interaction. [tools: browser_list_tabs, browser_read_page, browser_research_page, browser_devtools, browser_execute_js, browser_screenshot, browser_click, browser_type, browser_press_key, browser_check, browser_select_option, browser_menu_click, browser_fill_form, browser_navigate, browser_close_tab, browser_preview_page, browser_download_url_to_server, fetch_url]\n  - reviewer: Get a fresh, independent read on code or design — security review, bug hunting, code-style audit. Choose this for \"second opinion\" tasks where you want eyes that have not seen your analysis. Outputs a concrete punch list. [tools: read_files, search_files, find_files, run_command, poll, kill]\n  - writer: Compose a long-form document — release notes, README sections, design docs, migration guides — from raw inputs you already have. Choose this when the task is mostly prose generation. [tools: read_files, write_file, search_files]\n  - general: Mixed / unclear tasks where no single specialist role fits — a sub-task that needs a couple of different tool families together. Default fallback when in doubt. [tools: ALL tools minus ask_human/consider_project_message/get_agent_result/get_project_messages/list_agents/manage_agents/send_project_message/set_approval_delegate/spawn_agents]\n  Every role additionally receives the shared artifact tools: store_artifact, read_artifact, list_artifacts.\n  Team messages when granted: get_agent_messages, send_agent_message.\n\nChoose this for 2+ independent branches or context isolation; keep trivial or sequential work local. Hand a worker exact tools through its `tools` allowlist instead of loading them yourself. If the task needs a tool not listed by any specialist, use 'general'. Sub-agents cannot spawn or ask the user; provide self-contained objectives. When a worker reports a missing tool, Re-spawn the same task with general or a covering role; preserve scope.\n\nPut all parallel agents in one `agents[]` call. Use `depends_on` only for a true prerequisite; otherwise maximize parallelism. This is fire-and-forget: continue useful local work or end the turn for automatic delivery. Do not sleep, predict results, or read `output_file` for progress. If only waiting remains, use `poll(ids=[<returned agent ids>], wait_s=1500, mode='any')`, which returns as soon as an agent finishes; no-id `poll` is a dashboard, not a wait. Each completion arrives with the agent's full result; `get_agent_result` re-reads it later by agent id and swarm_run_id, also after the run ends. If a management or team-message tool (get_agent_result, send_agent_message, get_agent_messages, manage_agents, list_agents) is not visible, discover it with search_tools. A running main agent receives individual results at round boundaries; an idle conversation is auto-resumed only after the whole swarm settles, subject to Stop. Agents launched during such an automatic continuation never wake another one; their results arrive with the next turn. Failures may trigger one bounded diagnosis/closure pass, not an unlimited retry loop. Do not promise a wakeup on each agent completion or treat failed work as side-effect-free.\n\nEach objective states the goal and why, needed context, paths, constraints, and expected bounded output. The root synthesizes results.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -9774,12 +9774,12 @@
     }
    }
   ],
-  "eff6aae5eb40f4fa": [
+  "b9798ddf77655ee2": [
    {
     "type": "function",
     "function": {
      "name": "web_search",
-     "description": "Search the web; results contain summaries and partial page content. Review evidence, fetch_url promising pages for details, then refine if needed. Batch independent searches with queries:[{query,freshness?,vertical?}]; they run concurrently. When queries is present, top-level query is ignored.\n\nAuto vertical enrichment recognizes CVE IDs (CVE-2024-1234), arXiv IDs (2301.07041), DOIs (10.1038/s41586-023-06221-2), stock tickers (AAPL/$TSLA), pypi:requests, npm:express, github:facebook/react, and IPs (8.8.8.8). HF daily/trending papers uses query wording for day/week/month; related-work/citation queries use Semantic Scholar. Vertical records accompany Web results. freshness affects only Web results, best-effort per engine, never the HF time window.\n\n**Explicit vertical**: set ``vertical='<domain>'`` to force one source.\n- ``academic`` — Papers, citations and related work.\n- ``code`` — Package and repository metadata.\n- ``finance`` — Live quote and recent price history.\n- ``security`` — Vulnerability details from NVD/NIST.\n- ``network`` — IP geolocation and owning organisation.\n- ``travel`` — Real bookable travel inventory — flights and hotels with live prices.",
+     "description": "Search the web; results contain summaries and partial page content. Review evidence, fetch_url promising pages for details, then refine if needed. Batch independent searches with queries:[{query,freshness?,vertical?}]; they run concurrently. When queries is present, top-level query is ignored.\n\nAuto vertical enrichment recognizes CVE IDs (CVE-2024-1234), arXiv IDs (2301.07041), DOIs (10.1038/s41586-023-06221-2), stock tickers (AAPL/$TSLA), pypi:requests, npm:express, github:facebook/react, and IPs (8.8.8.8). HF daily/trending papers uses query wording for day/week/month; related-work/citation queries use Semantic Scholar. Vertical records accompany Web results. freshness affects only Web results, best-effort per engine, never the HF time window.\n\n**Explicit vertical**: set `vertical='<domain>'` to force one source.\n- `academic` — Papers, citations and related work.\n- `code` — Package and repository metadata.\n- `finance` — Live quote and recent price history.\n- `security` — Vulnerability details from NVD/NIST.\n- `network` — IP geolocation and owning organisation.\n- `travel` — Real bookable travel inventory — flights and hotels with live prices.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -9997,7 +9997,7 @@
     "type": "function",
     "function": {
      "name": "search_files",
-     "description": "Search project file content and return paths, line numbers, and matches. Prefer this over shell grep/rg: a persistent file index plus ripgrep over exact candidates avoids recursive walks on huge/network (FUSE) trees, includes hidden files, skips ignored paths unless `path` is inside one, and is case-insensitive by default. Prefer short literal keywords; regex uses Rust/ripgrep syntax (`A|B`, `\\.` for a literal dot, per-line `^`/`$`), not GNU BRE. `path` is one relative path or project root. For independent roots/patterns use one `searches` batch; every operation runs and avoids sequential model rounds.",
+     "description": "Search project file content and return paths, line numbers, and matches. Provide `pattern` for one search or `searches` for a batch. Prefer this over shell grep/rg: a persistent file index plus ripgrep over exact candidates avoids recursive walks on huge/network (FUSE) trees, includes hidden files, skips ignored paths unless `path` is inside one, and is case-insensitive by default. Prefer short literal keywords; regex uses Rust/ripgrep syntax (`A|B`, `\\.` for a literal dot, per-line `^`/`$`), not GNU BRE. `path` is one relative path or project root. For independent roots/patterns use one `searches` batch; every operation runs and avoids sequential model rounds.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -10079,7 +10079,7 @@
     "type": "function",
     "function": {
      "name": "find_files",
-     "description": "Find files by name pattern (glob) in the project. Useful for discovering test files, configs, etc.\n\n**Prefer this over ``run_command find``** — find_files is served from a persistent project file index (near-instant even on huge or network-mounted trees), supports ``max_results``, includes hidden files, and auto-filters ignored paths (node_modules, .venv, .gitignore matches, etc.) unless ``path`` points inside one.\n\nFor MULTIPLE searches, provide a 'searches' array — each entry has the same fields as the top-level parameters. Batch mode cuts round trips.",
+     "description": "Find files by name pattern (glob) in the project. Provide `pattern` for one search or `searches` for a batch. Useful for discovering test files, configs, etc.\n\n**Prefer this over `run_command find`** — find_files is served from a persistent project file index (near-instant even on huge or network-mounted trees), supports `max_results`, includes hidden files, and auto-filters ignored paths (node_modules, .venv, .gitignore matches, etc.) unless `path` points inside one.\n\nBatch entries have the same fields as the top-level parameters; batch mode cuts round trips.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -10239,7 +10239,7 @@
     "type": "function",
     "function": {
      "name": "run_command",
-     "description": "Run builds, tests, lint, installs, Git or pipelines; returns stdout/stderr. NO timeout: runs until it finishes, the user stops it, or you stop a backgrounded one with `kill`. A command still running after 120 s, or when a new message arrives, moves to the background and returns a `bg_*` handle; results arrive automatically. Avoid waiting for stdin.\n\nFresh subprocess starting in the project root; no persistent shell or environment changes. Start with `cd <dir> && ` to run elsewhere.\n\nUse `read_files`, `search_files`, `find_files`, `edit_file`, `write_file` for repository data. Filesystem grep uses a bounded FUSE-safe engine or returns a `search_files` translation; filtering command output is allowed. `browser_download_url_to_server` handles authenticated browser downloads. Text helpers: `sd`, `mlr`, `goawk`.\n\nNever use a shell no-op as a placeholder (`true`, `:`, `exit 0`); repetition is a tool loop.",
+     "description": "Run system commands: builds, tests, lint, installs, Git, pipelines; returns stdout/stderr. Do not use it to read, search, or edit repository files: use `read_files`, `search_files`, `find_files`, `edit_file`, `write_file` for repository data. A filesystem `grep` segment uses a bounded FUSE-safe engine or returns a `search_files` translation; `rg` and `git grep` are not intercepted, and filtering another command's output is allowed. `browser_download_url_to_server` handles authenticated browser downloads. Text helpers: `sd`, `mlr`, `goawk`.\n\nNO timeout: runs until it finishes, the user stops it, or you stop a backgrounded one with `kill`. A command still running after 120 s, or when a new message arrives, moves to the background and returns a `bg_*` handle; results arrive automatically. Avoid waiting for stdin.\n\nFresh subprocess starting in the project root; no persistent shell or environment changes. Start with `cd <dir> && ` to run elsewhere.\n\nNever use a shell no-op as a placeholder (`true`, `:`, `exit 0`); repetition is a tool loop.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -11499,7 +11499,7 @@
     "type": "function",
     "function": {
      "name": "timer_create",
-     "description": "Start a readiness watcher that injects one continuation. For deferred follow-ups. Cron/once jobs use schedule_create. Durable single-shot: return immediately; do not wait or poll manually. Survives tasks and server restarts. timer_manage exposes evidence; ready starts a fresh authoritative turn with continuation_message and auto-disables when ready.\nOnly self-resolving external conditions (CI/job/file/download), never a human-only action such as restarting/redeploying this Tofu server; stop and ask the user, verify after they act. Polls are independent with no cross-poll history and can use the same search, shell, and file tools as this task.",
+     "description": "Start a readiness watcher that injects one continuation. For deferred follow-ups. Cron/once jobs use `schedule_create`, and `timer_manage` exposes evidence; find either with `search_tools` if it is not directly visible. Durable single-shot: return immediately; do not wait or poll manually. Survives tasks and server restarts. Ready starts a fresh authoritative turn with continuation_message and auto-disables when ready.\nOnly self-resolving external conditions (CI/job/file/download), never a human-only action such as restarting/redeploying this Tofu server; stop and ask the user, verify after they act. Polls are independent with no cross-poll history and can use the same search, shell, and file tools as this task.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -13034,7 +13034,7 @@
     "type": "function",
     "function": {
      "name": "spawn_agents",
-     "description": "Launch independent subtasks concurrently; use manage_agents for reusable workers. Returns an async handle immediately; results arrive as `<swarm-update>` messages. send_agent_message adds context using exact agent_id + swarm_run_id; get_agent_messages reads input receipts on demand. Messages grant no permissions. manage_agents assign starts an idle identity, never steers a live run.\n\nRoles and exact tool scopes:\n  - researcher: Open-ended research questions and information gathering — web searches, doc lookups, comparing libraries, surveying APIs. Choose this role when the answer requires reading multiple web pages or external sources. [tools: web_search, fetch_url, browser_research_page, browser_read_page, browser_list_tabs]\n  - coder: Multi-file code investigations or modifications — find usages of X, audit a refactor, write a unit test, run a command and report. Use coder when the task touches code in the project. [tools: read_files, write_file, edit_file, search_files, find_files, run_command, poll, kill]\n  - analyst: Quantitative analysis of data already on disk — log parsing, metric extraction, finding patterns in CSV / JSON / structured output. Choose this when the answer is numbers / tables. [tools: read_files, search_files, run_command, poll, kill]\n  - browser: Tasks that require interacting with already-open browser tabs — click buttons, fill forms, scrape JS-rendered pages, take screenshots, or download a visible page asset into server staging. Use this when web_search / fetch_url cannot reach the content because it needs interaction. [tools: browser_list_tabs, browser_read_page, browser_research_page, browser_devtools, browser_execute_js, browser_screenshot, browser_click, browser_type, browser_press_key, browser_check, browser_select_option, browser_menu_click, browser_fill_form, browser_navigate, browser_close_tab, browser_preview_page, browser_download_url_to_server, fetch_url]\n  - reviewer: Get a fresh, independent read on code or design — security review, bug hunting, code-style audit. Choose this for \"second opinion\" tasks where you want eyes that have not seen your analysis. Outputs a concrete punch list. [tools: read_files, search_files, find_files, run_command, poll, kill]\n  - writer: Compose a long-form document — release notes, README sections, design docs, migration guides — from raw inputs you already have. Choose this when the task is mostly prose generation. [tools: read_files, write_file, search_files]\n  - general: Mixed / unclear tasks where no single specialist role fits — a sub-task that needs a couple of different tool families together. Default fallback when in doubt. [tools: ALL tools minus ask_human/consider_project_message/get_agent_result/get_project_messages/list_agents/manage_agents/send_project_message/set_approval_delegate/spawn_agents]\n  Every role additionally receives the shared artifact tools: store_artifact, read_artifact, list_artifacts.\n  Team messages when granted: get_agent_messages, send_agent_message.\n\nChoose this for 2+ independent branches or context isolation; keep trivial or sequential work local. Hand a worker exact tools through its `tools` allowlist instead of loading them yourself. If the task needs a tool not listed by any specialist, use 'general'. Sub-agents cannot spawn or ask the user; provide self-contained objectives. When a worker reports a missing tool, Re-spawn the same task with general or a covering role; preserve scope.\n\nPut all parallel agents in one `agents[]` call. Use `depends_on` only for a true prerequisite; otherwise maximize parallelism. This is fire-and-forget: continue useful local work or end the turn for automatic delivery. Do not sleep, predict results, or read `output_file` for progress. If only waiting remains, use `poll(ids=[<returned agent ids>], wait_s=1500, mode='any')`, which returns as soon as an agent finishes; no-id `poll` is a dashboard, not a wait. Each completion arrives with the agent's full result; `get_agent_result` re-reads it later by agent id and swarm_run_id, also after the run ends. If get_agent_result is not visible, discover it with search_tools. A running main agent receives individual results at round boundaries; an idle conversation is auto-resumed only after the whole swarm settles, subject to Stop. Agents launched during such an automatic continuation never wake another one; their results arrive with the next turn. Failures may trigger one bounded diagnosis/closure pass, not an unlimited retry loop. Do not promise a wakeup on each agent completion or treat failed work as side-effect-free.\n\nEach objective states the goal and why, needed context, paths, constraints, and expected bounded output. The root synthesizes results.",
+     "description": "Launch independent subtasks concurrently; use manage_agents for reusable workers. Returns an async handle immediately; results arrive as `<swarm-update>` messages. send_agent_message adds context using exact agent_id + swarm_run_id; get_agent_messages reads input receipts on demand. Messages grant no permissions. manage_agents assign starts an idle identity, never steers a live run.\n\nRoles and exact tool scopes:\n  - researcher: Open-ended research questions and information gathering — web searches, doc lookups, comparing libraries, surveying APIs. Choose this role when the answer requires reading multiple web pages or external sources. [tools: web_search, fetch_url, browser_research_page, browser_read_page, browser_list_tabs]\n  - coder: Multi-file code investigations or modifications — find usages of X, audit a refactor, write a unit test, run a command and report. Use coder when the task touches code in the project. [tools: read_files, write_file, edit_file, search_files, find_files, run_command, poll, kill]\n  - analyst: Quantitative analysis of data already on disk — log parsing, metric extraction, finding patterns in CSV / JSON / structured output. Choose this when the answer is numbers / tables. [tools: read_files, search_files, run_command, poll, kill]\n  - browser: Tasks that require interacting with already-open browser tabs — click buttons, fill forms, scrape JS-rendered pages, take screenshots, or download a visible page asset into server staging. Use this when web_search / fetch_url cannot reach the content because it needs interaction. [tools: browser_list_tabs, browser_read_page, browser_research_page, browser_devtools, browser_execute_js, browser_screenshot, browser_click, browser_type, browser_press_key, browser_check, browser_select_option, browser_menu_click, browser_fill_form, browser_navigate, browser_close_tab, browser_preview_page, browser_download_url_to_server, fetch_url]\n  - reviewer: Get a fresh, independent read on code or design — security review, bug hunting, code-style audit. Choose this for \"second opinion\" tasks where you want eyes that have not seen your analysis. Outputs a concrete punch list. [tools: read_files, search_files, find_files, run_command, poll, kill]\n  - writer: Compose a long-form document — release notes, README sections, design docs, migration guides — from raw inputs you already have. Choose this when the task is mostly prose generation. [tools: read_files, write_file, search_files]\n  - general: Mixed / unclear tasks where no single specialist role fits — a sub-task that needs a couple of different tool families together. Default fallback when in doubt. [tools: ALL tools minus ask_human/consider_project_message/get_agent_result/get_project_messages/list_agents/manage_agents/send_project_message/set_approval_delegate/spawn_agents]\n  Every role additionally receives the shared artifact tools: store_artifact, read_artifact, list_artifacts.\n  Team messages when granted: get_agent_messages, send_agent_message.\n\nChoose this for 2+ independent branches or context isolation; keep trivial or sequential work local. Hand a worker exact tools through its `tools` allowlist instead of loading them yourself. If the task needs a tool not listed by any specialist, use 'general'. Sub-agents cannot spawn or ask the user; provide self-contained objectives. When a worker reports a missing tool, Re-spawn the same task with general or a covering role; preserve scope.\n\nPut all parallel agents in one `agents[]` call. Use `depends_on` only for a true prerequisite; otherwise maximize parallelism. This is fire-and-forget: continue useful local work or end the turn for automatic delivery. Do not sleep, predict results, or read `output_file` for progress. If only waiting remains, use `poll(ids=[<returned agent ids>], wait_s=1500, mode='any')`, which returns as soon as an agent finishes; no-id `poll` is a dashboard, not a wait. Each completion arrives with the agent's full result; `get_agent_result` re-reads it later by agent id and swarm_run_id, also after the run ends. If a management or team-message tool (get_agent_result, send_agent_message, get_agent_messages, manage_agents, list_agents) is not visible, discover it with search_tools. A running main agent receives individual results at round boundaries; an idle conversation is auto-resumed only after the whole swarm settles, subject to Stop. Agents launched during such an automatic continuation never wake another one; their results arrive with the next turn. Failures may trigger one bounded diagnosis/closure pass, not an unlimited retry loop. Do not promise a wakeup on each agent completion or treat failed work as side-effect-free.\n\nEach objective states the goal and why, needed context, paths, constraints, and expected bounded output. The root synthesizes results.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -14734,7 +14734,7 @@
     }
    }
   ],
-  "4590f99350365cd7": [
+  "9260e70c72a62f9e": [
    {
     "type": "function",
     "function": {
@@ -14795,7 +14795,7 @@
     "type": "function",
     "function": {
      "name": "search_files",
-     "description": "Search project file content and return paths, line numbers, and matches. Prefer this over shell grep/rg: a persistent file index plus ripgrep over exact candidates avoids recursive walks on huge/network (FUSE) trees, includes hidden files, skips ignored paths unless `path` is inside one, and is case-insensitive by default. Prefer short literal keywords; regex uses Rust/ripgrep syntax (`A|B`, `\\.` for a literal dot, per-line `^`/`$`), not GNU BRE. `path` is one relative path or project root. For independent roots/patterns use one `searches` batch; every operation runs and avoids sequential model rounds.",
+     "description": "Search project file content and return paths, line numbers, and matches. Provide `pattern` for one search or `searches` for a batch. Prefer this over shell grep/rg: a persistent file index plus ripgrep over exact candidates avoids recursive walks on huge/network (FUSE) trees, includes hidden files, skips ignored paths unless `path` is inside one, and is case-insensitive by default. Prefer short literal keywords; regex uses Rust/ripgrep syntax (`A|B`, `\\.` for a literal dot, per-line `^`/`$`), not GNU BRE. `path` is one relative path or project root. For independent roots/patterns use one `searches` batch; every operation runs and avoids sequential model rounds.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -14935,7 +14935,7 @@
     "type": "function",
     "function": {
      "name": "run_command",
-     "description": "Run builds, tests, lint, installs, Git or pipelines; returns stdout/stderr. NO timeout: runs until it finishes, the user stops it, or you stop a backgrounded one with `kill`. A command still running after 120 s, or when a new message arrives, moves to the background and returns a `bg_*` handle; results arrive automatically. Avoid waiting for stdin.\n\nFresh subprocess starting in the project root; no persistent shell or environment changes. Start with `cd <dir> && ` to run elsewhere.\n\nUse `read_files`, `search_files`, `find_files`, `edit_file`, `write_file` for repository data. Filesystem grep uses a bounded FUSE-safe engine or returns a `search_files` translation; filtering command output is allowed. `browser_download_url_to_server` handles authenticated browser downloads. Text helpers: `sd`, `mlr`, `goawk`.\n\nNever use a shell no-op as a placeholder (`true`, `:`, `exit 0`); repetition is a tool loop.",
+     "description": "Run system commands: builds, tests, lint, installs, Git, pipelines; returns stdout/stderr. Do not use it to read, search, or edit repository files: use `read_files`, `search_files`, `find_files`, `edit_file`, `write_file` for repository data. A filesystem `grep` segment uses a bounded FUSE-safe engine or returns a `search_files` translation; `rg` and `git grep` are not intercepted, and filtering another command's output is allowed. `browser_download_url_to_server` handles authenticated browser downloads. Text helpers: `sd`, `mlr`, `goawk`.\n\nNO timeout: runs until it finishes, the user stops it, or you stop a backgrounded one with `kill`. A command still running after 120 s, or when a new message arrives, moves to the background and returns a `bg_*` handle; results arrive automatically. Avoid waiting for stdin.\n\nFresh subprocess starting in the project root; no persistent shell or environment changes. Start with `cd <dir> && ` to run elsewhere.\n\nNever use a shell no-op as a placeholder (`true`, `:`, `exit 0`); repetition is a tool loop.",
      "parameters": {
       "type": "object",
       "properties": {
@@ -15042,7 +15042,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -15168,10 +15168,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -15256,8 +15256,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "82ad949d8f8ec1454c0097a1f5bc9a1275ad6e47ea79f09a3a131389f18d29f8",
-   "payload_len": 50325,
+   "payload_sha256": "0ab1c4c3f5bab2bbdf532d85ce1ac3f713cd81b7cf399471527d1268347c99a4",
+   "payload_len": 50635,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -15442,7 +15442,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -15568,10 +15568,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -15656,8 +15656,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "c174226f5686ca514f180275e81fd6774366539708aedb57e814844eb78f5b4b",
-   "payload_len": 102971,
+   "payload_sha256": "87d4daa10f860313492b1a273b4ad597b28f696d7e987b574049bb820465c169",
+   "payload_len": 103231,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -15868,7 +15868,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -15994,10 +15994,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -16082,8 +16082,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "462601de9e0c644b31ca436e623fdb840ec7453aabd2bd48c3491d2cc77e3abf",
-   "payload_len": 106962,
+   "payload_sha256": "b0ea55224e29c60b3c5b00c1913bbe75edc7d0d8cd52283d9d01734047fbbb06",
+   "payload_len": 107222,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -16296,7 +16296,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -16422,10 +16422,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -16510,8 +16510,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "82ad949d8f8ec1454c0097a1f5bc9a1275ad6e47ea79f09a3a131389f18d29f8",
-   "payload_len": 50325,
+   "payload_sha256": "0ab1c4c3f5bab2bbdf532d85ce1ac3f713cd81b7cf399471527d1268347c99a4",
+   "payload_len": 50635,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -16696,7 +16696,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -16824,10 +16824,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -16912,8 +16912,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "4c6d5f7f2b1e7f81267fdb3290b0163c2d454f8a625ba6d0c5920177683772e2",
-   "payload_len": 52631,
+   "payload_sha256": "8b874f88bcccd9b1843a1b0566273d52f4106c0e543dc41493dc75479e6d33f7",
+   "payload_len": 52941,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -17100,7 +17100,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -17234,10 +17234,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -17322,8 +17322,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "10837147f82b82fd331f7eec1f089135d467281fbcd3bc2de7f4fe867fb05036",
-   "payload_len": 61026,
+   "payload_sha256": "5067102b17bb02666907fea3d9f27a3c516fefce186801d94d8f1f499b78bd3a",
+   "payload_len": 61336,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -17516,7 +17516,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -17643,10 +17643,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "eff6aae5eb40f4fa"
+     "$ref": "b9798ddf77655ee2"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -17737,8 +17737,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "82ad949d8f8ec1454c0097a1f5bc9a1275ad6e47ea79f09a3a131389f18d29f8",
-   "payload_len": 50325,
+   "payload_sha256": "0ab1c4c3f5bab2bbdf532d85ce1ac3f713cd81b7cf399471527d1268347c99a4",
+   "payload_len": 50635,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -17923,7 +17923,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -18049,10 +18049,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -18137,8 +18137,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "82ad949d8f8ec1454c0097a1f5bc9a1275ad6e47ea79f09a3a131389f18d29f8",
-   "payload_len": 50325,
+   "payload_sha256": "0ab1c4c3f5bab2bbdf532d85ce1ac3f713cd81b7cf399471527d1268347c99a4",
+   "payload_len": 50635,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -18323,7 +18323,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -18449,10 +18449,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -18537,8 +18537,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "3e9d6d56daa68098f5d061290c6d85eef2a9c7945d2b8ac0e9d206acb1daa641",
-   "payload_len": 49264,
+   "payload_sha256": "47d54d7bccbaba6268e135aa4334370c5db03f74d938b0cc015cce48f3d25e8b",
+   "payload_len": 49792,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -18723,7 +18723,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -18849,10 +18849,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -18937,8 +18937,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "3e9d6d56daa68098f5d061290c6d85eef2a9c7945d2b8ac0e9d206acb1daa641",
-   "payload_len": 49264,
+   "payload_sha256": "47d54d7bccbaba6268e135aa4334370c5db03f74d938b0cc015cce48f3d25e8b",
+   "payload_len": 49792,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -19123,7 +19123,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -19249,10 +19249,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -19337,8 +19337,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "82ad949d8f8ec1454c0097a1f5bc9a1275ad6e47ea79f09a3a131389f18d29f8",
-   "payload_len": 50325,
+   "payload_sha256": "0ab1c4c3f5bab2bbdf532d85ce1ac3f713cd81b7cf399471527d1268347c99a4",
+   "payload_len": 50635,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -19523,7 +19523,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "4590f99350365cd7"
+    "$ref": "9260e70c72a62f9e"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -19629,10 +19629,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4590f99350365cd7"
+     "$ref": "9260e70c72a62f9e"
     },
     "_tool_wire_catalog": {
-     "$ref": "4590f99350365cd7"
+     "$ref": "9260e70c72a62f9e"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -19671,8 +19671,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "8dece7735eace8f14feb7f4fb790dd894ade85149ab46e0f571a8fbb6f93de2f",
-   "payload_len": 13092,
+   "payload_sha256": "10bef7a3701f0c7c18c9548ea116269025025ed1d2290dbbab75becc3226b6ad",
+   "payload_len": 13187,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -19837,7 +19837,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -19963,10 +19963,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -20051,8 +20051,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "b31aa9995c9326b9c6cfbf2695c8e4a22dddd33376fa3f1b0d51e3d1cb8b8b47",
-   "payload_len": 23591,
+   "payload_sha256": "685894930911ca9ae99fc08d7ba399abc5506937f648aacec67b0c7b768344f4",
+   "payload_len": 23915,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -20222,7 +20222,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -20348,10 +20348,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -20436,8 +20436,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "82ad949d8f8ec1454c0097a1f5bc9a1275ad6e47ea79f09a3a131389f18d29f8",
-   "payload_len": 50325,
+   "payload_sha256": "0ab1c4c3f5bab2bbdf532d85ce1ac3f713cd81b7cf399471527d1268347c99a4",
+   "payload_len": 50635,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -20623,7 +20623,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -20749,10 +20749,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -20838,8 +20838,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "82ad949d8f8ec1454c0097a1f5bc9a1275ad6e47ea79f09a3a131389f18d29f8",
-   "payload_len": 50325,
+   "payload_sha256": "0ab1c4c3f5bab2bbdf532d85ce1ac3f713cd81b7cf399471527d1268347c99a4",
+   "payload_len": 50635,
    "payload_skeleton": {
     "model": "aws.claude-opus-4.8",
     "max_tokens": 4096,
@@ -21025,7 +21025,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -21151,10 +21151,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -21231,8 +21231,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "9f5cb871e43dcb9bc47ce525991e484961cea07222b744d6d0cc5de8bacb09ee",
-   "payload_len": 51124,
+   "payload_sha256": "4d01a3bc761fa46943e7b6cae582af485c890acc65b0f5155b50587ff4a2ace4",
+   "payload_len": 51434,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -21407,7 +21407,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -21533,10 +21533,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -21613,8 +21613,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "8866e46c5ade84d5cc9cd3e08ee77e914a9938c0495cb827ada7201f9d21ec5c",
-   "payload_len": 104524,
+   "payload_sha256": "c29bacad588aa93389784bc628806f10444f7d796f8f7d2fb20469bc6b2ee590",
+   "payload_len": 104784,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -21815,7 +21815,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -21941,10 +21941,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -22021,8 +22021,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "c5bf293857a41986d1c0737b860877860f9bf24e4eab9995a89987921f30e191",
-   "payload_len": 108573,
+   "payload_sha256": "b34f7ec2d76c485dd03e4ba9f0ea127dcea1439180fdf108d12ff419b8b71860",
+   "payload_len": 108833,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -22225,7 +22225,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -22352,10 +22352,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "eff6aae5eb40f4fa"
+     "$ref": "b9798ddf77655ee2"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -22438,8 +22438,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "9f5cb871e43dcb9bc47ce525991e484961cea07222b744d6d0cc5de8bacb09ee",
-   "payload_len": 51124,
+   "payload_sha256": "4d01a3bc761fa46943e7b6cae582af485c890acc65b0f5155b50587ff4a2ace4",
+   "payload_len": 51434,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -22614,7 +22614,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -22740,10 +22740,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -22826,8 +22826,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "cbc3abdfc5726210af278974ba76d2245d67490024cf4ea25aebe64befb657e3",
-   "payload_len": 52368,
+   "payload_sha256": "da31e6f2c77bc8c5422454a26fbb0c035ab7f6e0c7744085d403a43a5e9797f1",
+   "payload_len": 52678,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -23009,7 +23009,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -23143,10 +23143,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -23223,8 +23223,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "904efd59b19923ddeee67bb7ad26f0f6e4041b56872f7491adf122ee388b360e",
-   "payload_len": 62057,
+   "payload_sha256": "891c1e465f83a8443b05f8dd410431712a7e99a5c94a7606f81da185c33d271a",
+   "payload_len": 62367,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -23407,7 +23407,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -23533,10 +23533,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -23613,8 +23613,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "9f5cb871e43dcb9bc47ce525991e484961cea07222b744d6d0cc5de8bacb09ee",
-   "payload_len": 51124,
+   "payload_sha256": "4d01a3bc761fa46943e7b6cae582af485c890acc65b0f5155b50587ff4a2ace4",
+   "payload_len": 51434,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -23789,7 +23789,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -23915,10 +23915,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -23995,8 +23995,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "a4df3ad2e1074e3465c3799fc7708b978db0bab342da9a07c96503657f53261c",
-   "payload_len": 50063,
+   "payload_sha256": "dda9e7ed4cf50ffed6bb38181f3ef91a02206bd23c298c63ada2b82975b532c7",
+   "payload_len": 50591,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -24171,7 +24171,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "4590f99350365cd7"
+    "$ref": "9260e70c72a62f9e"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -24277,10 +24277,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "4590f99350365cd7"
+     "$ref": "9260e70c72a62f9e"
     },
     "_tool_wire_catalog": {
-     "$ref": "4590f99350365cd7"
+     "$ref": "9260e70c72a62f9e"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -24311,8 +24311,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "a7ce3391b8a99fe88398b43d8c9dc302916afea387b02e18d345acdb4ecfd587",
-   "payload_len": 13311,
+   "payload_sha256": "eec6bad1fb21f0576c703c1583f332155a45b7fcd59da32743b7c67950615395",
+   "payload_len": 13406,
    "payload_skeleton": {
     "model": "glm-5.3",
     "messages": [
@@ -24467,7 +24467,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -24593,10 +24593,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -24681,8 +24681,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "a96624286bc24602bfcc3c6a782fc37b220b0c8760f5eefbb1b953b0fdc73530",
-   "payload_len": 48795,
+   "payload_sha256": "710644a565a13f67baf4175c76f8981eb6cbd1a7f96bc4cc62829daf76c0a149",
+   "payload_len": 49105,
    "payload_skeleton": {
     "model": "kimi-k3",
     "max_tokens": 4096,
@@ -24843,7 +24843,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -24969,10 +24969,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -25057,8 +25057,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "bf74dc4b583ef04851609d00c7464f95f405816aa098b3c968c3f7174605e41b",
-   "payload_len": 95851,
+   "payload_sha256": "4c8b62dbd569ec7ebae7848fa42963311c0f963530e9ffeabb0637f84a5c34e0",
+   "payload_len": 96111,
    "payload_skeleton": {
     "model": "kimi-k3",
     "max_tokens": 4096,
@@ -25245,7 +25245,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -25372,10 +25372,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "eff6aae5eb40f4fa"
+     "$ref": "b9798ddf77655ee2"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -25466,8 +25466,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "a96624286bc24602bfcc3c6a782fc37b220b0c8760f5eefbb1b953b0fdc73530",
-   "payload_len": 48795,
+   "payload_sha256": "710644a565a13f67baf4175c76f8981eb6cbd1a7f96bc4cc62829daf76c0a149",
+   "payload_len": 49105,
    "payload_skeleton": {
     "model": "kimi-k3",
     "max_tokens": 4096,
@@ -25628,7 +25628,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -25754,10 +25754,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -25834,8 +25834,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "05a62b805eccb61829593d0d455f729b4bc4ff87972854f88a07dad0327aad91",
-   "payload_len": 49480,
+   "payload_sha256": "38e1a08b38dd0fcbf51bddb076bdcca38d5cc9a72ffc44848fbf2684f6ca43be",
+   "payload_len": 49790,
    "payload_skeleton": {
     "model": "kimi-k3",
     "messages": [
@@ -25966,7 +25966,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -26092,10 +26092,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -26172,8 +26172,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "6db05351cbfaadeff9dfa5ccdf7ac98df7e01b40e923d5733fcf164cab820ff0",
-   "payload_len": 51107,
+   "payload_sha256": "54ec07071ef6c2f0cd9cef2c0e3f15e1412305adc1bc45da55b47d7a279b8d88",
+   "payload_len": 51417,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -26313,7 +26313,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -26439,10 +26439,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -26519,8 +26519,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "8e40737978522dac5c86d07056863fe821637257f53f8b527c9fb61de8ee0fc0",
-   "payload_len": 104559,
+   "payload_sha256": "4ba72863c0adfe60a224a46118321b488c723480c77c647d6db62218bcb0242b",
+   "payload_len": 104819,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -26686,7 +26686,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -26812,10 +26812,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -26892,8 +26892,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "e033eaffb5868d011245e013d41cec61a9af94648bb6c83671d9767914ea0989",
-   "payload_len": 108612,
+   "payload_sha256": "c6f0aa7be9017f5faf6cbfd3b7d318d406b37099a435736122888562e4b94db6",
+   "payload_len": 108872,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -27061,7 +27061,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -27188,10 +27188,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "eff6aae5eb40f4fa"
+     "$ref": "b9798ddf77655ee2"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -27274,8 +27274,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "6db05351cbfaadeff9dfa5ccdf7ac98df7e01b40e923d5733fcf164cab820ff0",
-   "payload_len": 51107,
+   "payload_sha256": "54ec07071ef6c2f0cd9cef2c0e3f15e1412305adc1bc45da55b47d7a279b8d88",
+   "payload_len": 51417,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -27415,7 +27415,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -27541,10 +27541,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -27621,8 +27621,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "6db05351cbfaadeff9dfa5ccdf7ac98df7e01b40e923d5733fcf164cab820ff0",
-   "payload_len": 51107,
+   "payload_sha256": "54ec07071ef6c2f0cd9cef2c0e3f15e1412305adc1bc45da55b47d7a279b8d88",
+   "payload_len": 51417,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,
@@ -27762,7 +27762,7 @@
    },
    "lineage": "golden-conv",
    "tools": {
-    "$ref": "8b4db279d419a0ea"
+    "$ref": "e76246b597dcef8b"
    },
    "body_extra": {
     "_gpt56_breakpoint_mode": "explicit",
@@ -27888,10 +27888,10 @@
      "publish_rich_response": "artifacts"
     },
     "_executable_tool_catalog": {
-     "$ref": "9fd889f059376311"
+     "$ref": "f4819982bfe41bf7"
     },
     "_tool_wire_catalog": {
-     "$ref": "8b4db279d419a0ea"
+     "$ref": "e76246b597dcef8b"
     },
     "_wire_tool_rows": {},
     "_wire_message_rows": {},
@@ -27968,8 +27968,8 @@
      "49fd67a0-dc81-5f7b-83fa-78aa2393dff4"
     ]
    ],
-   "payload_sha256": "6db05351cbfaadeff9dfa5ccdf7ac98df7e01b40e923d5733fcf164cab820ff0",
-   "payload_len": 51107,
+   "payload_sha256": "54ec07071ef6c2f0cd9cef2c0e3f15e1412305adc1bc45da55b47d7a279b8d88",
+   "payload_len": 51417,
    "payload_skeleton": {
     "model": "kunlunbedrock.gpt-5.5",
     "store": false,

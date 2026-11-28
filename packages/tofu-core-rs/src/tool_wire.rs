@@ -373,7 +373,7 @@ fn search_tools_schema() -> Value {
         "type": "function",
         "function": {
             "name": SEARCH_TOOLS,
-            "description": "Find task-available tools absent from this request. This only finds tools; call execute with a result's exact name and arguments_schema.",
+            "description": "Find task-available tools absent from this request. This only finds tools. To use a result, call `execute` with its exact `name` and `arguments` matching the returned `arguments_schema`.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -392,19 +392,31 @@ fn search_tools_schema() -> Value {
 }
 
 fn execute_schema(include_program: bool) -> Value {
-    let batch_description = concat!(
-        "Prefer a direct tool for a single action. Execute a JSON calls batch ",
-        "for independent work, or pass the batch as raw JSON in input. ",
-        "Sequential calls do not substitute prior results: inspect ",
-        "a prerequisite before calling a dependent tool. Use exact names and ",
-        "arguments; search_tools discovers schemas. Permissions and approvals ",
-        "still apply. Do not combine calls with input or repeat completed effects."
-    );
-    let description = if include_program {
-        format!("{batch_description} {PROGRAM_DESCRIPTION}")
-    } else {
-        batch_description.to_owned()
-    };
+    let mut description = String::from(concat!(
+        "Run one execution action. Provide exactly one of input or calls. ",
+        "input is a raw JSON batch {\"calls\":[...]}",
+    ));
+    if include_program {
+        description.push_str(", or an async JavaScript function body");
+    }
+    description.push_str(concat!(
+        ". calls is a non-empty array (max 16) of {name, arguments, call_id?} ",
+        "entries. Prefer a direct tool for a single action; use calls for ",
+        "independent batch work",
+    ));
+    if include_program {
+        description.push_str(" and JavaScript for data-dependent work");
+    }
+    description.push_str(concat!(
+        ". Sequential calls do not substitute prior results: inspect a ",
+        "prerequisite before calling a dependent tool. Use exact names and ",
+        "arguments; search_tools discovers hidden schemas. Permissions and ",
+        "approvals still apply; do not repeat completed effects."
+    ));
+    if include_program {
+        description.push(' ');
+        description.push_str(PROGRAM_DESCRIPTION);
+    }
     let input_description = if include_program {
         "Raw JSON batch or async JavaScript body. Do not supply input together with calls."
     } else {
@@ -442,21 +454,18 @@ fn execute_schema(include_program: bool) -> Value {
 }
 
 const PROGRAM_DESCRIPTION: &str = concat!(
-    "Same permissions/approvals. No imports/timers/files/processes/network; ",
-    "external effects use tools.*. ",
-    "Async JS body, no wrapper; return, not console.log. ",
-    "Example: return {sum:1+2+3}; ",
-    "await tools.invoke(name,args) runs NEW calls and stops on failure; Promise.all batches. ",
-    "await tools.call(name,args) returns a receipt: check .status, then await tools.value(receipt). ",
-    "programInput is metadata, NOT a global; paste programInput.read. ",
-    "tools.result(name,args) or tools.result({ref}): retained decoded data only; unavailable hands off. ",
-    "tools.inputs({name,offset:0,limit:16}): {inputs,total,nextOffset}; check inputs.length before inputs[i].ref. ",
-    "Empty page is not empty source. Use input_ refs; artifactRef needs read_tool_artifact. ",
-    "jsonType=type, not coverage. tools.keep(value): computed JSON only. ",
-    "tools.observe(reason,data): unresolved judgment; stops with no resume. ",
-    "tools.parseJSON(text) preserves BigInt; serialize with String(). ",
-    "Never replay completed actions. ",
-    "32KiB code;16 calls/reads/queries/keeps each;1MiB inputs."
+    "In JavaScript, No imports/timers/files/processes/network; external ",
+    "effects use tools.*. Host APIs: await tools.invoke(name,args) runs ",
+    "NEW calls and stops on failure; await tools.call(name,args) returns ",
+    "a receipt: check .status, then await tools.value(receipt); ",
+    "tools.callMany(calls,execution) and tools.parallel(calls); ",
+    "Promise.all batches sibling calls; tools.result(...), tools.inputs(...), ",
+    "tools.keep(...), tools.observe(reason,data) (ends the program), ",
+    "tools.parseJSON(text), catalog.search(...). programInput is metadata, ",
+    "NOT a global; paste programInput.read. jsonType=type, not coverage. ",
+    "Return JSON, never console.log. Limits: 32 KiB source, ",
+    "16 calls/reads/queries/keeps, 1 MiB inputs. This is not a shell ",
+    "executor."
 );
 
 // ── schema cost target ─────────────────────────────────────────────────────
@@ -1060,18 +1069,18 @@ mod tests {
         for (schema, length, digest) in [
             (
                 search_tools_schema(),
-                634,
-                "8a711d18a2debfffeef037854db795bb9ff2d0707f848a87cb4544aee5363764",
+                684,
+                "ce24894ef5621dac3b8e00067556e7f83bccf4e7b3f6d5e58597e3752a40a814",
             ),
             (
                 execute_schema(false),
-                984,
-                "af16ab2e37bac1d73b1c205acb28b2a5d7728e8453799a45457a4f6ca62bc82c",
+                1098,
+                "8018097163164ddd5e4cf9d228fc371c6154e332178f4eea3275b709ceb95303",
             ),
             (
                 execute_schema(true),
-                2045,
-                "000185a66485105357ba29ae6d46729c0b1134e3f9e5c483050065f8f65a64c1",
+                1941,
+                "7678e1384cc63c6c2666decc1e4698a928d6ba396c6bad44a24717df9032dfc1",
             ),
         ] {
             let bytes = compact(&schema);
@@ -1079,36 +1088,48 @@ mod tests {
             assert_eq!(format!("{:x}", Sha256::digest(&bytes)), digest);
         }
         let batch_description = concat!(
-            "Prefer a direct tool for a single action. Execute a JSON calls batch ",
-            "for independent work, or pass the batch as raw JSON in input. ",
-            "Sequential calls do not substitute prior results: inspect ",
-            "a prerequisite before calling a dependent tool. Use exact names and ",
-            "arguments; search_tools discovers schemas. Permissions and approvals ",
-            "still apply. Do not combine calls with input or repeat completed effects."
+            "Run one execution action. Provide exactly one of input or calls. ",
+            "input is a raw JSON batch {\"calls\":[...]}",
+        );
+        let batch_middle = concat!(
+            ". calls is a non-empty array (max 16) of {name, arguments, call_id?} ",
+            "entries. Prefer a direct tool for a single action; use calls for ",
+            "independent batch work",
+        );
+        let batch_tail = concat!(
+            ". Sequential calls do not substitute prior results: inspect a ",
+            "prerequisite before calling a dependent tool. Use exact names and ",
+            "arguments; search_tools discovers hidden schemas. Permissions and ",
+            "approvals still apply; do not repeat completed effects."
         );
         let program_description = concat!(
-            "Same permissions/approvals. No imports/timers/files/processes/network; ",
-            "external effects use tools.*. ",
-            "Async JS body, no wrapper; return, not console.log. ",
-            "Example: return {sum:1+2+3}; ",
-            "await tools.invoke(name,args) runs NEW calls and stops on failure; Promise.all batches. ",
-            "await tools.call(name,args) returns a receipt: check .status, then await tools.value(receipt). ",
-            "programInput is metadata, NOT a global; paste programInput.read. ",
-            "tools.result(name,args) or tools.result({ref}): retained decoded data only; unavailable hands off. ",
-            "tools.inputs({name,offset:0,limit:16}): {inputs,total,nextOffset}; check inputs.length before inputs[i].ref. ",
-            "Empty page is not empty source. Use input_ refs; artifactRef needs read_tool_artifact. ",
-            "jsonType=type, not coverage. tools.keep(value): computed JSON only. ",
-            "tools.observe(reason,data): unresolved judgment; stops with no resume. ",
-            "tools.parseJSON(text) preserves BigInt; serialize with String(). ",
-            "Never replay completed actions. ",
-            "32KiB code;16 calls/reads/queries/keeps each;1MiB inputs."
+            "In JavaScript, No imports/timers/files/processes/network; external ",
+            "effects use tools.*. Host APIs: await tools.invoke(name,args) runs ",
+            "NEW calls and stops on failure; await tools.call(name,args) returns ",
+            "a receipt: check .status, then await tools.value(receipt); ",
+            "tools.callMany(calls,execution) and tools.parallel(calls); ",
+            "Promise.all batches sibling calls; tools.result(...), tools.inputs(...), ",
+            "tools.keep(...), tools.observe(reason,data) (ends the program), ",
+            "tools.parseJSON(text), catalog.search(...). programInput is metadata, ",
+            "NOT a global; paste programInput.read. jsonType=type, not coverage. ",
+            "Return JSON, never console.log. Limits: 32 KiB source, ",
+            "16 calls/reads/queries/keeps, 1 MiB inputs. This is not a shell ",
+            "executor."
         );
         for program in [false, true] {
-            let description = if program {
-                format!("{batch_description} {program_description}")
-            } else {
-                batch_description.to_owned()
-            };
+            let mut description = batch_description.to_owned();
+            if program {
+                description.push_str(", or an async JavaScript function body");
+            }
+            description.push_str(batch_middle);
+            if program {
+                description.push_str(" and JavaScript for data-dependent work");
+            }
+            description.push_str(batch_tail);
+            if program {
+                description.push(' ');
+                description.push_str(program_description);
+            }
             let input_description = if program {
                 "Raw JSON batch or async JavaScript body. Do not supply input together with calls."
             } else {
@@ -1148,7 +1169,7 @@ mod tests {
         }
         assert_eq!(
             search_tools_schema()["function"]["description"],
-            "Find task-available tools absent from this request. This only finds tools; call execute with a result's exact name and arguments_schema."
+            "Find task-available tools absent from this request. This only finds tools. To use a result, call `execute` with its exact `name` and `arguments` matching the returned `arguments_schema`."
         );
     }
 

@@ -462,6 +462,9 @@ def _get_cmd_env(cwd=None, credential_env=None, strip_credential_vars=None,
         task_id = str(task.get('id') or '')
         if task_id:
             env['TOFU_TASK_ID'] = task_id
+        owner = str(owner_user_id or '')
+        if owner:
+            env['TOFU_USER_ID'] = owner
 
     # The caller resolved this additional set from the same strict vault
     # snapshot as the selected overlay. No vault I/O happens here.

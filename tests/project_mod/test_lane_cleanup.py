@@ -86,6 +86,28 @@ def test_bound_merged_lane_waits_for_an_explicit_force(tmp_path):
     assert not lane.exists()
 
 
+def test_a_synced_branch_whose_content_is_on_trunk_is_contained(tmp_path):
+    """A forward-sync merge commit must not hide that nothing is left to land."""
+    repo = _repo(tmp_path)
+    lane, _ = lanes.create_lane(repo, 'feat/synced')
+    (lane / 'feature.txt').write_text('same change\n', encoding='utf-8')
+    _git(lane, 'add', 'feature.txt')
+    _git(lane, 'commit', '-qm', 'feature work')
+    work = _git(lane, 'rev-parse', 'HEAD').stdout.strip()
+    (repo / 'other.txt').write_text('shared advance\n', encoding='utf-8')
+    _git(repo, 'add', 'other.txt')
+    _git(repo, 'commit', '-qm', 'shared advance')
+    trunk = lanes._trunk(lanes.repository(repo)).removeprefix('refs/heads/')
+    _git(lane, 'merge', '-q', '--no-edit', trunk)
+    _git(repo, 'cherry-pick', work)
+
+    assert lanes._branch_contained(lanes.repository(repo), f'refs/heads/{trunk}',
+                                   'feat/synced') == (True, 0)
+    result = lanes.cleanup_merged_lanes(repo)
+    assert [item['branch'] for item in result['cleaned']] == ['feat/synced']
+    assert not _branch_exists(repo, 'feat/synced')
+
+
 def test_retiring_two_lanes_keeps_one_warm_spare(tmp_path):
     repo = _repo(tmp_path)
     lanes_to_clean = []

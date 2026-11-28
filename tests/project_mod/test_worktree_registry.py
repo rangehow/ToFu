@@ -111,8 +111,8 @@ def test_repository_without_a_main_checkout(tmp_path: Path):
 
 
 def _load_git_land():
-    spec = importlib.util.spec_from_file_location('git_land_registry_test',
-                                                  ROOT / 'scripts' / 'git_land.py')
+    spec = importlib.util.spec_from_file_location(
+        'git_land_registry_test', ROOT / 'lib' / 'project_mod' / 'branch_landing.py')
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)

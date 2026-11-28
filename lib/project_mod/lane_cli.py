@@ -11,9 +11,11 @@ Responsibility
 Entry points
     ``main(argv=None, *, cwd=None, environ=None) -> int``. Commands: ``new``,
     ``restore``, ``use``, ``release``, ``status``, ``save``, ``remove``, ``cleanup``,
-    ``list``, ``prepare-spare``. When the command runs under a task command environment
-    (``TOFU_CONV_ID``), ``new``/``restore``/``use`` also record the lane as that
-    conversation's workspace; the task layer restores it on the next tool call.
+    ``list``, ``queue``, ``prepare-spare``. When the command runs under a task command
+    environment (``TOFU_CONV_ID``/``TOFU_USER_ID``), ``new``/``restore``/``use`` also
+    record the lane as that conversation's workspace and its owner; the task layer
+    restores it on the next tool call, and the merge queue uses the owner for one
+    automatic repair Turn.
 
 Dependencies: standard library; ``lib.project_mod.lanes`` (lazily imported so
     ``--help`` costs no Git work).
@@ -66,6 +68,7 @@ def _parser() -> argparse.ArgumentParser:
     cleanup.add_argument('--json', action='store_true', help='print the full report as JSON')
 
     commands.add_parser('list', help='show divergence and uncommitted files')
+    commands.add_parser('queue', help='show durable landing intents')
     commands.add_parser('prepare-spare', help='prepare the next lane checkout')
     return parser
 
@@ -77,11 +80,12 @@ def _format_lanes(rows: list[dict[str, Any]], bound: str = '') -> list[str]:
     for row in rows:
         checkout = row['checkout'] or (
             f"(saved only; lane.py restore {row['branch']})")
+        landing = f" landing={row['landing']}" if row.get('landing') else ''
         lines.append(
             f"{'*' if bound and row['checkout'] == bound else ' '}"
             f"{row['branch']}  ahead={row['ahead']} behind={row['behind']} "
             f"uncommitted={row['uncommitted']} "
-            f"saved={row['savedWork'] or '-'}  {checkout}")
+            f"saved={row['savedWork'] or '-'}{landing}  {checkout}")
     return lines
 
 
@@ -110,6 +114,13 @@ def _conversation(environ: Mapping[str, str]) -> str:
     return str(environ.get('TOFU_CONV_ID') or environ.get('TOFU_CONVERSATION_ID') or '')
 
 
+def _user(environ: Mapping[str, str]) -> int:
+    try:
+        return max(0, int(environ.get('TOFU_USER_ID') or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _bind(cwd: Path, checkout: Path, branch: str,
           environ: Mapping[str, str], lanes: Any) -> Path | None:
     """Record CHECKOUT as this conversation's lane; no-op outside a task command."""
@@ -120,7 +131,7 @@ def _bind(cwd: Path, checkout: Path, branch: str,
     try:
         repo = lanes.repository(cwd)
         record = workspace_binding.write_binding(
-            repo.top, conversation, checkout, branch)
+            repo.top, conversation, checkout, branch, user_id=_user(environ))
         print(f'bound this conversation to {checkout}', file=sys.stderr)
         return record
     except Exception as error:  # a lane exists; binding is the recoverable part
@@ -260,6 +271,17 @@ def _dispatch(args: argparse.Namespace, cwd: Path, lanes: Any,
         for line in _format_lanes(lanes.list_lanes(cwd), _bound_root(cwd, environ, lanes)):
             print(line)
         return 0
+    if args.command == 'queue':
+        from lib.project_mod import merge_queue
+        rows = merge_queue.queue_summary(cwd)
+        if not rows:
+            print('merge queue: empty')
+            return 0
+        for row in rows:
+            detail = (', '.join(row.get('paths') or ()) or row.get('error')
+                      or row.get('reason') or '-')
+            print(f"{row['state']:10} {row['branch']}  owner={row['owner'] or '-'}  {detail}")
+        return 0
     if args.command == 'prepare-spare':
         print(lanes.prepare_spare(cwd))
         return 0
@@ -269,7 +291,7 @@ def _dispatch(args: argparse.Namespace, cwd: Path, lanes: Any,
 def main(argv: list[str] | None = None, *, cwd: Any = None,
          environ: Mapping[str, str] | None = None) -> int:
     """Run one lane command; return 0 on success, 1 on a typed lane refusal."""
-    from lib.project_mod import lanes
+    from lib.project_mod import lanes, merge_queue
 
     args = _parser().parse_args(argv)
     here = Path(cwd) if cwd is not None else Path.cwd()
@@ -280,7 +302,7 @@ def main(argv: list[str] | None = None, *, cwd: Any = None,
             if bound is not None:
                 raise lanes.BoundWorktreeError(bound)
         return _dispatch(args, here, lanes, env)
-    except (lanes.LaneError, OSError) as error:
+    except (lanes.LaneError, merge_queue.MergeQueueError, OSError) as error:
         print(f'lane: {error}', file=sys.stderr)
         return 1
 

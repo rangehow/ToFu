@@ -232,8 +232,9 @@ notices ("Integration radar" in `docs/modules/conversations_project_brain.md`).
 Keep the ordinary write path free of Git processes and whole-tree walks: Git runs
 only for a candidate overlap, a first touch or a landing. It never waits, locks or
 refuses. `landing_verification.py` verifies merged trees for the CI candidate
-check and linear-checkpoint gate attribution; `git_land` runs no tests (owner
-decision 2026-11-08). Only the test files the merge can affect run (recorded
+check, linear-checkpoint gate attribution and a non-fast-forward lane landing
+(owner decision 2026-11-28); a fast-forward landing uses the lane's verified
+tree. Only the test files the merge can affect run (recorded
 runs decide), a record at the current tip answers its outcome without
 rerunning, and only a reproduced regression counts as `regressed`. `impact_recorder.py` (pytest plugin, `sys.monitoring` plus an audit
 hook) and `impact_selection.py` own the observations and selection policy;
@@ -244,18 +245,25 @@ recording semantics only — selection/orchestration edits must not invalidate
 evidence. Conftest dependencies are unit-level, but a helper reached from
 import-time setup is still an input to every test in scope. No records means the static selector answers, and an unrecorded or
 partially executed file is never trusted. `lanes.py` owns a branch plus a
-recycled local checkout per unit of work, its saved uncommitted state
-(`refs/tofu/lanes/<branch>`, written during settlement by
-`commit_round/_commit.py`) and its placement (`PURPOSE_LANES` in
-`serverctl_pkg/local_placement.py`). `cleanup_merged_lanes` retires merged
-lanes after a landing and before a new lane: a bound lane waits for release or
+recycled local checkout per unit of work, its checkpointed state and its
+placement (`PURPOSE_LANES` in `serverctl_pkg/local_placement.py`). Every task
+settlement commits the captured working tree onto the lane branch
+(`commit_checkpoint`) and merges the shared branch forward
+(`sync_lane_with_trunk`); a conflict leaves the checkpoint and becomes
+next-round advice. The WIP ref (`refs/tofu/lanes/<branch>`) remains the
+fallback when a branch cannot move. `cleanup_merged_lanes` retires merged lanes
+after a landing and before a new lane: a bound lane waits for release or
 `--force`, unmerged commits keep their checkout, and unmerged working-tree
 bytes stay restorable at the WIP ref (visible as a saved-only `lane.py list`
-row). Contracts: "Landing verification" and "Lanes" in
+row). `branch_landing.py` owns the landing command (`scripts/git_land.py` is its
+thin wrapper); `merge_queue.py` owns durable landing intents, condition-based
+retry, repair-Turn dispatch and the per-repository driver. A non-fast-forward
+landing verifies the merged result; a fast-forward uses the lane's verified
+tree. Contracts: "Landing verification", "Merge queue" and "Lanes" in
 `docs/modules/project_integration.md`. Verify
 `test_integration_radar.py`, `test_landing_verification.py`,
-`test_impact_selection.py`, `test_lane_cli.py`, `test_lane_cleanup.py` and both
-`test_git_land_*` suites.
+`test_impact_selection.py`, `test_lane_cli.py`, `test_lane_cleanup.py`,
+`test_lane_sync.py`, `test_merge_queue.py` and both `test_git_land_*` suites.
 
 `task_spares.py` owns the prepared checkouts task workspaces take instead of
 checking out a whole tree, the recycling of retired task checkouts into them,

@@ -55,5 +55,6 @@ jobs:
             tests/conversation_sync/test_attempt_identity_native_parity.py \
             tests/conversation_sync/test_settings_policy_native_parity.py \
             tests/conversation_sync/test_execution_identity_native_parity.py \
+            tests/conversation_sync/test_turn_images_native_parity.py \
             tests/model_routing/test_model_routing_native_parity.py \
             tests/model_routing/test_authorization_diff_native_parity.py

@@ -10,6 +10,7 @@
 use sha2::{Digest, Sha256};
 
 pub mod attempt_identity;
+pub mod turn_image;
 pub mod worker_control;
 
 pub const MAX_CURSOR_CHARS: usize = 128;
@@ -339,6 +340,8 @@ mod python {
         Ok(filtered)
     }
 
+    // The keyword list mirrors the machine contract one field at a time.
+    #[allow(clippy::too_many_arguments)]
     #[pyfunction(name = "bind_accepted_capabilities")]
     fn bind_accepted_capabilities_py<'py>(
         py: Python<'py>,
@@ -350,13 +353,13 @@ mod python {
         turn_id: &Bound<'py, PyAny>,
         attempt_id: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let Some(config_dict) = config.downcast::<PyDict>().ok() else {
+        let Some(config_dict) = config.cast::<PyDict>().ok() else {
             return Ok(config.clone());
         };
         let Some(envelope) = config_dict.get_item(envelope_key)? else {
             return Ok(config.clone());
         };
-        let Ok(envelope_dict) = envelope.downcast::<PyDict>() else {
+        let Ok(envelope_dict) = envelope.cast::<PyDict>() else {
             return Ok(config.clone());
         };
         let Some(binding) = envelope_dict.get_item(binding_field)? else {
@@ -385,6 +388,13 @@ mod python {
         Ok(new_config.into_any())
     }
 
+    #[pyfunction(name = "decode_stored_turn_image")]
+    fn decode_stored_turn_image_py(value: &str) -> PyResult<(Vec<u8>, String, String)> {
+        turn_image::decode_stored_turn_image(value)
+            .map(|image| (image.content, image.media_type.to_owned(), image.digest))
+            .map_err(|error| PyValueError::new_err(error.message()))
+    }
+
     #[pymodule]
     fn tofu_conversation_sync(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(encode_cursor_py, module)?)?;
@@ -401,6 +411,7 @@ mod python {
             module
         )?)?;
         module.add_function(wrap_pyfunction!(public_conversation_settings_py, module)?)?;
+        module.add_function(wrap_pyfunction!(decode_stored_turn_image_py, module)?)?;
         module.add_function(wrap_pyfunction!(public_execution_fields_py, module)?)?;
         module.add_function(wrap_pyfunction!(bind_accepted_capabilities_py, module)?)?;
         Ok(())

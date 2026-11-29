@@ -7,7 +7,7 @@ pub mod manager;
 #[cfg(feature = "python")]
 mod python_api {
     use pyo3::prelude::*;
-    use pyo3::types::{PyDict, PyModule};
+    use pyo3::types::{PyDict, PyModule, PySet};
 
     use crate::cron;
     use crate::manager;
@@ -160,6 +160,86 @@ mod python_api {
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
+    #[pyfunction]
+    pub fn claim_request<'py>(
+        py: Python<'py>,
+        task: &Bound<'py, PyAny>,
+        now_text: &str,
+        claimant: &str,
+        minimum_interval: &Bound<'py, PyAny>,
+    ) -> PyResult<(String, Bound<'py, PyDict>, String)> {
+        let task_id_value =
+            get_or_none(task, "id")?.ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("id"))?;
+        let task_id = task_id_value.str()?.to_string_lossy().into_owned();
+        let user_value = get_or_none(task, "user_id")?
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("user_id"))?;
+        let user_id: i64 = py
+            .import("builtins")?
+            .getattr("int")?
+            .call1((user_value,))?
+            .extract()?;
+        let task_type = get_or_none(task, "task_type")?
+            .and_then(|value| value.extract::<String>().ok())
+            .unwrap_or_default();
+        let lane = if task_type == "agent" { "poll" } else { "run" };
+        let payload = PyDict::new(py);
+        payload.set_item("task_id", &task_id)?;
+        payload.set_item("user_id", user_id)?;
+        payload.set_item("lane", lane)?;
+        payload.set_item("now", now_text)?;
+        payload.set_item("minimum_interval_seconds", minimum_interval)?;
+        let command_id = format!("scheduler.claim:{task_id}:{now_text}:{claimant}");
+        Ok(("scheduler.task.claim_due".to_owned(), payload, command_id))
+    }
+
+    #[pyfunction]
+    pub fn claim_outcome(result: &Bound<'_, PyAny>) -> PyResult<bool> {
+        Ok(get_or_none(result, "claimed")?.is_some_and(|value| value.is_truthy().unwrap_or(false)))
+    }
+
+    fn startup_set<'py>(
+        py: Python<'py>,
+        existing: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PySet>> {
+        let set = PySet::empty(py)?;
+        if let Some(existing) = existing {
+            for value in existing.try_iter()? {
+                set.add(value?.extract::<String>()?)?;
+            }
+        }
+        Ok(set)
+    }
+
+    #[pyfunction]
+    pub fn startup_queue<'py>(
+        py: Python<'py>,
+        existing: Option<&Bound<'py, PyAny>>,
+        task_id: &str,
+    ) -> PyResult<Bound<'py, PySet>> {
+        let set = startup_set(py, existing)?;
+        set.add(task_id)?;
+        Ok(set)
+    }
+
+    #[pyfunction]
+    pub fn startup_snapshot<'py>(
+        py: Python<'py>,
+        existing: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PySet>> {
+        startup_set(py, existing)
+    }
+
+    #[pyfunction]
+    pub fn startup_complete<'py>(
+        py: Python<'py>,
+        existing: Option<&Bound<'py, PyAny>>,
+        task_id: &str,
+    ) -> PyResult<Bound<'py, PySet>> {
+        let set = startup_set(py, existing)?;
+        set.discard(task_id)?;
+        Ok(set)
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -173,6 +253,11 @@ mod python_api {
         module.add_function(wrap_pyfunction!(require_code_exec_allowed, module)?)?;
         module.add_function(wrap_pyfunction!(require_schedulable_type_change, module)?)?;
         module.add_function(wrap_pyfunction!(validate_cron_schedule, module)?)?;
+        module.add_function(wrap_pyfunction!(claim_request, module)?)?;
+        module.add_function(wrap_pyfunction!(claim_outcome, module)?)?;
+        module.add_function(wrap_pyfunction!(startup_queue, module)?)?;
+        module.add_function(wrap_pyfunction!(startup_snapshot, module)?)?;
+        module.add_function(wrap_pyfunction!(startup_complete, module)?)?;
         Ok(())
     }
 }

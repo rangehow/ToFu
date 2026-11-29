@@ -339,6 +339,12 @@ class ScheduledTaskManager:
         task_id = str(task["id"])
         now_text = now.isoformat()
         claimant = self.__dict__.setdefault("_claimant_id", uuid.uuid4().hex)
+        if _native is not None:
+            operation, payload, command_id = _native.claim_request(
+                task, now_text, claimant, DUE_CLAIM_INTERVAL_SECONDS)
+            result = _scheduler_client(write=True).command(
+                operation, payload, command_id)
+            return _native.claim_outcome(result)
         result = _scheduler_client(write=True).command(
             "scheduler.task.claim_due",
             {
@@ -1165,6 +1171,10 @@ class ScheduledTaskManager:
             # execution seams they exercised.
             maintenance_lock = self._maintenance_lock = threading.Lock()
         with maintenance_lock:
+            if _native is not None:
+                self._startup_task_ids = _native.startup_queue(
+                    getattr(self, '_startup_task_ids', None), str(task_id))
+                return
             if not hasattr(self, '_startup_task_ids'):
                 self._startup_task_ids = set()
             self._startup_task_ids.add(str(task_id))
@@ -1175,6 +1185,9 @@ class ScheduledTaskManager:
         if maintenance_lock is None:
             return set()
         with maintenance_lock:
+            if _native is not None:
+                return set(_native.startup_snapshot(
+                    getattr(self, '_startup_task_ids', None)))
             startup_task_ids = getattr(self, '_startup_task_ids', set())
             return set(startup_task_ids)
 
@@ -1183,6 +1196,10 @@ class ScheduledTaskManager:
         if maintenance_lock is None:
             return
         with maintenance_lock:
+            if _native is not None:
+                self._startup_task_ids = _native.startup_complete(
+                    getattr(self, '_startup_task_ids', None), str(task_id))
+                return
             getattr(self, '_startup_task_ids', set()).discard(str(task_id))
 
     def _dispatch_claimed_task(self, task: dict) -> bool:

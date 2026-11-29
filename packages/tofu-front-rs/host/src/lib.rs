@@ -44,6 +44,8 @@ pub struct Config {
     pub upstream: Uri,
     /// Checkout `static/` directory served for `/static/*`.
     pub static_root: PathBuf,
+    /// SPA entry document served for `/` and `/index.html`.
+    pub index_file: PathBuf,
     /// Secret shared with the Python `/api/push` bridge. When set, the host
     /// owns `/api/push` sockets through `tofu-front-push`.
     pub push_secret: Option<String>,
@@ -65,6 +67,9 @@ impl Config {
         let static_root = std::env::var("TOFU_FRONT_STATIC")
             .unwrap_or_else(|_| "static".to_string())
             .into();
+        let index_file = std::env::var("TOFU_FRONT_INDEX")
+            .unwrap_or_else(|_| "index.html".to_string())
+            .into();
         let push_secret = std::env::var("TOFU_PUSH_SECRET")
             .ok()
             .filter(|value| !value.is_empty());
@@ -75,6 +80,7 @@ impl Config {
             listen,
             upstream,
             static_root,
+            index_file,
             push_secret,
             push_bridge,
         })
@@ -84,6 +90,7 @@ impl Config {
 pub struct FrontHost {
     upstream: Uri,
     static_root: PathBuf,
+    index_file: PathBuf,
     client: Client<HttpConnector, BoxBody>,
     push: Option<Arc<PushFrontDoor>>,
 }
@@ -108,6 +115,7 @@ impl FrontHost {
         Ok(Arc::new(Self {
             upstream: config.upstream,
             static_root: config.static_root,
+            index_file: config.index_file,
             client: Client::builder(TokioExecutor::new()).build_http(),
             push,
         }))
@@ -124,6 +132,11 @@ impl FrontHost {
                 return Ok(response.map(|body| body.map_err(BoxError::from).boxed()));
             }
         }
+        if request.method() == Method::GET && matches!(request.uri().path(), "/" | "/index.html") {
+            if let Some(response) = self.index().await {
+                return Ok(response);
+            }
+        }
         let response = match (request.method(), request.uri().path()) {
             (&Method::GET, "/healthz") => self.health(),
             (&Method::GET, path) if path.starts_with("/static/") => self.static_file(path).await,
@@ -137,6 +150,16 @@ impl FrontHost {
             StatusCode::OK,
             serde_json::json!({"ok": true, "service": "tofu-front-host"}),
         )
+    }
+
+    async fn index(&self) -> Option<Response<BoxBody>> {
+        let bytes = tokio::fs::read(&self.index_file).await.ok()?;
+        let mut response = Response::new(full_body(Bytes::from(bytes)));
+        response.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        Some(response)
     }
 
     async fn static_file(&self, path: &str) -> Response<BoxBody> {

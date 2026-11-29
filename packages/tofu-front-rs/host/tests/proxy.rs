@@ -62,7 +62,8 @@ async fn host(upstream: std::net::SocketAddr, static_root: PathBuf) -> std::net:
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         upstream: format!("http://{upstream}").parse().unwrap(),
-        static_root,
+        static_root: static_root.clone(),
+        index_file: static_root.join("index.html"),
         push_secret: None,
         push_bridge: None,
     };
@@ -117,7 +118,20 @@ async fn health_and_static_are_local() {
     let root = std::env::temp_dir().join(format!("tofu-front-static-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("app.css"), b"body{}").unwrap();
+    std::fs::write(
+        root.join("index.html"),
+        b"<!doctype html><title>tofu</title>",
+    )
+    .unwrap();
     let address = host(upstream, root.clone()).await;
+    let index = request(
+        address,
+        "GET / HTTP/1.1\r\nHost: front\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(index.starts_with("HTTP/1.1 200"), "{index}");
+    assert!(index.contains("text/html"), "{index}");
+    assert!(index.ends_with("<title>tofu</title>"), "{index}");
 
     let health = request(
         address,
@@ -143,6 +157,23 @@ async fn health_and_static_are_local() {
     .await;
     assert!(escape.starts_with("HTTP/1.1 404"), "{escape}");
 
+    let _ = std::fs::remove_dir_all(root);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_missing_index_falls_back_to_the_upstream() {
+    let (upstream, server) = upstream().await;
+    let root = std::env::temp_dir().join(format!("tofu-front-noindex-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let address = host(upstream, root.clone()).await;
+    let response = request(
+        address,
+        "GET / HTTP/1.1\r\nHost: front\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 201"), "{response}");
+    assert!(response.contains("echo:GET / HTTP/1.1"), "{response}");
     let _ = std::fs::remove_dir_all(root);
     server.abort();
 }

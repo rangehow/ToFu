@@ -21,6 +21,11 @@ from lib.turn_projection_patch import build_turn_ctx_snapshot as build_turn_ctx_
 
 logger = get_logger(__name__)
 
+try:
+    import tofu_scheduler as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 
 def predicate_audit_fields(record: Mapping[str, Any]) -> dict[str, Any]:
     """An audit record names a predicate command by size and digest, never its text (docs/LOGGING.md)."""
@@ -228,7 +233,7 @@ def _matched_to_col(matched: bool | None) -> int:
     return -1
 
 
-def reconcile_and_decide(kind: str, predicate: PredicateResult | None,
+def _python_reconcile_and_decide(kind: str, predicate: PredicateResult | None,
                          llm_ready: bool | None, llm_available: bool,
                          current_streak: int, fallback_streak: int = 0,
                          promotion_threshold: int | None = None,
@@ -355,7 +360,7 @@ def validate_condition_regex(condition_command: str, condition_regex: str) -> No
         raise ValueError(f'invalid condition_regex: {exc}') from exc
 
 
-def derive_condition_kind(check_instruction: str, condition_command: str) -> str:
+def _python_derive_condition_kind(check_instruction: str, condition_command: str) -> str:
     """Infer condition_kind from the caller's parameter combination.
 
     Not exposed to the LLM — the backend derives it:
@@ -372,7 +377,7 @@ def derive_condition_kind(check_instruction: str, condition_command: str) -> str
     return 'llm'
 
 
-def derive_scheduled_condition_kind(task_type: str, condition_command: str) -> str:
+def _python_derive_scheduled_condition_kind(task_type: str, condition_command: str) -> str:
     """Infer a ``schedule_create`` task's condition_kind (creation or type change).
 
     A scheduled agent's ``command`` is the instruction it executes when ready,
@@ -626,3 +631,35 @@ def parse_json_decision(content: str | None, key: str = 'ready') -> tuple[bool, 
     if not isinstance(decision, dict) or not isinstance(decision.get(key), bool):
         raise TypeError(f'{key} must be a JSON boolean in an object')
     return decision[key], str(decision.get('reason', ''))[:200]
+
+def reconcile_and_decide(kind, predicate, llm_ready, llm_available,
+                         current_streak, fallback_streak=0,
+                         promotion_threshold=None, fallback_threshold=None,
+                         allow_promotion=True, allow_demotion=True):
+    if _native is not None:
+        promotion = (promotion_threshold if promotion_threshold is not None
+                     else promotion_streak_threshold())
+        fallback = (fallback_threshold if fallback_threshold is not None
+                    else fallback_streak_threshold())
+        return _native.reconcile_and_decide(
+            kind, predicate, None if llm_ready is None else bool(llm_ready),
+            bool(llm_available), int(current_streak), int(fallback_streak),
+            int(promotion), int(fallback), bool(allow_promotion),
+            bool(allow_demotion))
+    return _python_reconcile_and_decide(
+        kind, predicate, llm_ready, llm_available, current_streak,
+        fallback_streak=fallback_streak, promotion_threshold=promotion_threshold,
+        fallback_threshold=fallback_threshold, allow_promotion=allow_promotion,
+        allow_demotion=allow_demotion)
+
+
+def derive_condition_kind(check_instruction, condition_command):
+    if _native is not None and isinstance(check_instruction, str) and isinstance(condition_command, str):
+        return _native.derive_condition_kind(check_instruction, condition_command)
+    return _python_derive_condition_kind(check_instruction, condition_command)
+
+
+def derive_scheduled_condition_kind(task_type, condition_command):
+    if _native is not None and isinstance(task_type, str) and isinstance(condition_command, str):
+        return _native.derive_scheduled_condition_kind(task_type, condition_command)
+    return _python_derive_scheduled_condition_kind(task_type, condition_command)

@@ -3,6 +3,7 @@
 pub mod calendar;
 pub mod cron;
 pub mod manager;
+pub mod proactive;
 
 #[cfg(feature = "python")]
 mod python_api {
@@ -575,6 +576,92 @@ mod python_api {
         Ok((success, result))
     }
 
+    fn predicate_facts(
+        value: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Option<crate::proactive::Predicate>> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        if value.is_none() {
+            return Ok(None);
+        }
+        let matched = match value.getattr("matched")? {
+            matched if matched.is_none() => None,
+            matched => Some(matched.is_truthy()?),
+        };
+        let exit_code = value
+            .getattr("exit_code")
+            .ok()
+            .and_then(|item| item.extract::<i64>().ok())
+            .unwrap_or(-1);
+        let error_note = value
+            .getattr("error_note")
+            .ok()
+            .and_then(|item| item.extract::<String>().ok())
+            .unwrap_or_default();
+        Ok(Some(crate::proactive::Predicate {
+            matched,
+            exit_code,
+            error_note,
+        }))
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_and_decide<'py>(
+        py: Python<'py>,
+        kind: &str,
+        predicate: Option<&Bound<'py, PyAny>>,
+        llm_ready: Option<bool>,
+        llm_available: bool,
+        current_streak: i64,
+        fallback_streak: i64,
+        promotion_threshold: i64,
+        fallback_threshold: i64,
+        allow_promotion: bool,
+        allow_demotion: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let predicate = predicate_facts(predicate)?;
+        let outcome = crate::proactive::reconcile(
+            kind,
+            predicate.as_ref(),
+            llm_ready,
+            llm_available,
+            current_streak,
+            fallback_streak,
+            promotion_threshold,
+            fallback_threshold,
+            allow_promotion,
+            allow_demotion,
+        );
+        let class = py
+            .import("lib.scheduler._shared")?
+            .getattr("ReconcileOutcome")?;
+        class.call1((
+            outcome.authoritative_ready,
+            outcome.tier,
+            outcome.new_kind,
+            outcome.new_streak,
+            outcome.new_fallback_streak,
+            outcome.predicate_matched,
+            outcome.llm_agreed,
+            outcome.fallback_to_llm,
+            outcome.promoted,
+            outcome.demoted,
+            outcome.note,
+        ))
+    }
+
+    #[pyfunction]
+    fn derive_condition_kind(check_instruction: &str, condition_command: &str) -> &'static str {
+        crate::proactive::derive_condition_kind(check_instruction, condition_command)
+    }
+
+    #[pyfunction]
+    fn derive_scheduled_condition_kind(task_type: &str, condition_command: &str) -> &'static str {
+        crate::proactive::derive_scheduled_condition_kind(task_type, condition_command)
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -593,6 +680,9 @@ mod python_api {
         module.add_function(wrap_pyfunction!(run_result_request, module)?)?;
         module.add_function(wrap_pyfunction!(execution_log_entry, module)?)?;
         module.add_function(wrap_pyfunction!(run_and_record, module)?)?;
+        module.add_function(wrap_pyfunction!(reconcile_and_decide, module)?)?;
+        module.add_function(wrap_pyfunction!(derive_condition_kind, module)?)?;
+        module.add_function(wrap_pyfunction!(derive_scheduled_condition_kind, module)?)?;
         module.add_function(wrap_pyfunction!(claim_request, module)?)?;
         module.add_function(wrap_pyfunction!(claim_outcome, module)?)?;
         module.add_function(wrap_pyfunction!(startup_queue, module)?)?;

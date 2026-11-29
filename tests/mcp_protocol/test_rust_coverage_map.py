@@ -24,6 +24,11 @@ HERE = Path(__file__).resolve().parent
 CRATE = HERE.parents[1] / 'packages' / 'tofu-mcp'
 RUST_TEST = re.compile(r'#\[(?:tokio::)?test(?:\([^)]*\))?\]\s*(?:#\[[^\]]*\]\s*)*(?:async\s+)?fn\s+(\w+)')
 
+# Oracle files owned by Python-side MCP servers/CLI connectors, not by the
+# client port. Their replacement is a separate server owner in the Phase 5
+# domain list; a client COVERS entry would falsely claim that coverage.
+SERVER_SIDE_ORACLES = {'test_antigravity_local.py'}
+
 
 def _oracle_files() -> set[str]:
     return {path.name for path in HERE.glob('test_*.py')
@@ -60,7 +65,8 @@ def test_every_oracle_file_is_covered_by_a_rust_backed_test():
     for suite, (_, covers) in _suites().items():
         for oracle, tests in covers.items():
             covered.setdefault(oracle, []).extend(f'{suite}::{test}' for test in tests)
-    missing = sorted(name for name in _oracle_files() if not covered.get(name))
+    missing = sorted(name for name in _oracle_files() - SERVER_SIDE_ORACLES
+                     if not covered.get(name))
     assert not missing, f'Python-only oracle files (no Rust-backed test in any COVERS): {missing}'
     unknown = sorted(set(covered) - _oracle_files())
     assert not unknown, f'COVERS names files that are not oracle files here: {unknown}'

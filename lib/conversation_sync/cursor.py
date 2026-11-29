@@ -37,6 +37,12 @@ class ConversationCursorError(ValueError):
     """The caller supplied a malformed or wrong-conversation cursor."""
 
 
+try:
+    import tofu_conversation_sync as _native
+except ImportError:  # source checkout / pure install: the Python oracle below.
+    _native = None
+
+
 @dataclass(frozen=True)
 class ReplayPosition:
     """The last change a cursor's holder observed.
@@ -55,7 +61,7 @@ class ReplayPosition:
 STREAM_START = ReplayPosition(0)
 
 
-def is_lineage_value(value: Any) -> bool:
+def _python_is_lineage_value(value: Any) -> bool:
     """Whether ``value`` is an epoch or digest exactly as storage reports one."""
     return isinstance(value, str) and _LINEAGE_VALUE.fullmatch(value) is not None
 
@@ -92,10 +98,10 @@ def _base36(value: int) -> str:
     return encoded
 
 
-def encode_cursor(conversation_id: str, user_id: Any, position: ReplayPosition) -> str:
+def _python_encode_cursor(conversation_id: str, user_id: Any, position: ReplayPosition) -> str:
     """Encode a replay position minted from one authority read."""
-    if not is_lineage_value(position.epoch) or (
-        position.digest and not is_lineage_value(position.digest)
+    if not _python_is_lineage_value(position.epoch) or (
+        position.digest and not _python_is_lineage_value(position.digest)
     ):
         raise ValueError("a replay cursor needs its authority epoch and change digest")
     return (
@@ -104,7 +110,7 @@ def encode_cursor(conversation_id: str, user_id: Any, position: ReplayPosition) 
     )
 
 
-def decode_cursor(
+def _python_decode_cursor(
     conversation_id: str, user_id: Any, cursor: str | None,
 ) -> ReplayPosition:
     """Decode and scope-check a cursor; an omitted cursor means stream start."""
@@ -126,18 +132,76 @@ def decode_cursor(
     raise ConversationCursorError("cursor_invalid")
 
 
-def encode_sequence_hint(conversation_id: str, user_id: Any, sequence: int) -> str:
+def _python_encode_sequence_hint(conversation_id: str, user_id: Any, sequence: int) -> str:
     """Name a committed sequence for an invalidation hint, without lineage."""
     return f"c1.{_scope_fingerprint(conversation_id, user_id)}.{_base36(int(sequence))}"
 
 
-def stream_start_cursor(conversation_id: str, user_id: Any) -> str:
+def _python_stream_start_cursor(conversation_id: str, user_id: Any) -> str:
     """The cursor of a holder that has seen no change.
 
     Sequence 0 names no change, so it has no lineage to verify; the
     lineage-free form decodes to the stream start in every authority open.
     """
-    return encode_sequence_hint(conversation_id, user_id, 0)
+    return _python_encode_sequence_hint(conversation_id, user_id, 0)
+
+
+def _python_decode_sequence_hint(conversation_id: str, user_id: Any, hint: str | None) -> int:
+    """Read the sequence an invalidation hint names; either cursor form is accepted."""
+    if not hint:
+        raise ConversationCursorError("cursor_invalid")
+    return _python_decode_cursor(conversation_id, user_id, hint).sequence
+
+
+def is_lineage_value(value: Any) -> bool:
+    """Whether ``value`` is an epoch or digest exactly as storage reports one."""
+    if not isinstance(value, str):
+        return False
+    if _native is not None:
+        return _native.is_lineage_value(value)
+    return _python_is_lineage_value(value)
+
+
+def encode_cursor(conversation_id: str, user_id: Any, position: ReplayPosition) -> str:
+    """Encode a replay position minted from one authority read."""
+    if _native is not None:
+        return _native.encode_cursor(
+            conversation_id, str(user_id), int(position.sequence),
+            position.epoch, position.digest)
+    return _python_encode_cursor(conversation_id, user_id, position)
+
+
+def decode_cursor(
+    conversation_id: str, user_id: Any, cursor: str | None,
+) -> ReplayPosition:
+    """Decode and scope-check a cursor; an omitted cursor means stream start."""
+    if _native is None:
+        return _python_decode_cursor(conversation_id, user_id, cursor)
+    if cursor in (None, ""):
+        return STREAM_START
+    if not isinstance(cursor, str) or len(cursor) > 128:
+        raise ConversationCursorError("cursor_invalid")
+    try:
+        sequence, epoch, digest = _native.decode_cursor(
+            conversation_id, str(user_id), cursor)
+    except ValueError:
+        raise ConversationCursorError("cursor_invalid") from None
+    return ReplayPosition(int(sequence), epoch, digest)
+
+
+def encode_sequence_hint(conversation_id: str, user_id: Any, sequence: int) -> str:
+    """Name a committed sequence for an invalidation hint, without lineage."""
+    if _native is not None:
+        return _native.encode_sequence_hint(
+            conversation_id, str(user_id), int(sequence))
+    return _python_encode_sequence_hint(conversation_id, user_id, sequence)
+
+
+def stream_start_cursor(conversation_id: str, user_id: Any) -> str:
+    """The cursor of a holder that has seen no change."""
+    if _native is not None:
+        return _native.stream_start_cursor(conversation_id, str(user_id))
+    return _python_stream_start_cursor(conversation_id, user_id)
 
 
 def decode_sequence_hint(conversation_id: str, user_id: Any, hint: str | None) -> int:

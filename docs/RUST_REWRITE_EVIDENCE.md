@@ -2468,8 +2468,12 @@ What these numbers mean:
 Two Phase 5 leaf owners have complete Rust ports. Neither depends on Phase 0.
 The MCP client is selectable now: `lib.mcp.client._state.local_bridge` builds
 `RustMCPBridge` when `TOFU_MCP_HOST_BIN` names `tofu-mcp-host` or a packaged
-`tofu-mcp-host` is on `PATH`, and keeps the Python bridge otherwise. The channel stdio link remains unwired. The Python
-owners remain the oracle and production path until their cutovers delete them.
+`tofu-mcp-host` is on `PATH`, and keeps the Python bridge otherwise. The
+conversation-sync cursor codec now has a native implementation in
+`packages/tofu-conversation-sync` (PyO3); `lib/conversation_sync/cursor.py`
+prefers it and keeps the Python oracle as fallback. The channel stdio link
+remains unwired. The Python owners remain the oracle and production path until
+their cutovers delete them.
 
 | Owner | Rust port | Python binding (parity seam) | Parity evidence |
 |---|---|---|---|

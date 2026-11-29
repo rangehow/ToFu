@@ -1,0 +1,24 @@
+[package]
+name = "tofu-conversation-sync"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Rust conversation-sync cursor codec (Phase 5 conversations and sync leaf)"
+publish = false
+
+[workspace]
+
+[lib]
+name = "tofu_conversation_sync"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
+sha2 = "0.10"
+
+[lints.rust]
+unsafe_code = "forbid"

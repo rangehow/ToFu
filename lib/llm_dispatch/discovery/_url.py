@@ -12,6 +12,11 @@ from urllib.parse import urlparse
 
 from lib.log import get_logger
 
+try:
+    import tofu_llm_dispatch as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 logger = get_logger(__name__)
 
 
@@ -31,7 +36,7 @@ _CHAT_SUFFIXES = (
 )
 
 
-def normalize_base_url(url: str) -> str:
+def _python_normalize_base_url(url: str) -> str:
     """Strip well-known chat/completion suffixes so /models lookup succeeds.
 
     Users frequently paste the full chat-completions URL (e.g.
@@ -82,7 +87,7 @@ def _local_cidrs() -> list:
     return _LOCAL_CIDRS_CACHE
 
 
-def is_local_endpoint(base_url: str) -> bool:
+def _python_is_local_endpoint(base_url: str) -> bool:
     """True when the URL points at a private / loopback / .local host.
 
     Used to tag self-hosted vLLM / SGLang / Ollama endpoints so the
@@ -116,7 +121,7 @@ def is_local_endpoint(base_url: str) -> bool:
     return False
 
 
-def is_raw_ip_host(base_url: str) -> bool:
+def _python_is_raw_ip_host(base_url: str) -> bool:
     """True when *base_url*'s host is a bare IPv4/IPv6 literal (not a domain)."""
     if not base_url:
         return False
@@ -135,7 +140,7 @@ def is_raw_ip_host(base_url: str) -> bool:
         return False
 
 
-def should_bypass_proxy(base_url: str) -> bool:
+def _python_should_bypass_proxy(base_url: str) -> bool:
     """True when traffic to *base_url* should bypass the corporate HTTP proxy.
 
     Self-hosted LLM endpoints are reached directly, never through the corp
@@ -146,4 +151,31 @@ def should_bypass_proxy(base_url: str) -> bool:
     internal-but-publicly-routable corp ranges (e.g. ``33.x``) which
     :func:`is_local_endpoint` cannot classify without ``TOFU_LOCAL_CIDRS``.
     """
-    return is_local_endpoint(base_url) or is_raw_ip_host(base_url)
+    return _python_is_local_endpoint(base_url) or _python_is_raw_ip_host(base_url)
+
+def _native_cidrs() -> list[str]:
+    return [str(net) for net in _local_cidrs()]
+
+
+def normalize_base_url(url: str) -> str:
+    if _native is not None and isinstance(url, str) and url.isascii():
+        return _native.normalize_base_url(url)
+    return _python_normalize_base_url(url)
+
+
+def is_local_endpoint(base_url: str) -> bool:
+    if _native is not None and isinstance(base_url, str) and base_url.isascii():
+        return _native.is_local_endpoint(base_url, _native_cidrs())
+    return _python_is_local_endpoint(base_url)
+
+
+def is_raw_ip_host(base_url: str) -> bool:
+    if _native is not None and isinstance(base_url, str) and base_url.isascii():
+        return _native.is_raw_ip_host(base_url)
+    return _python_is_raw_ip_host(base_url)
+
+
+def should_bypass_proxy(base_url: str) -> bool:
+    if _native is not None and isinstance(base_url, str) and base_url.isascii():
+        return _native.should_bypass_proxy(base_url, _native_cidrs())
+    return _python_should_bypass_proxy(base_url)

@@ -2396,7 +2396,7 @@ def _python_frame_projection_patch(
     }
 
 
-def _is_frame_overflow_error(exc: 'StorageError') -> bool:
+def _python_is_frame_overflow_error(exc: 'StorageError') -> bool:
     """Both deterministic fences that make one authoritative frame unwritable.
 
     ``storage_payload_too_large`` is the sidecar payload cap; the 64 MiB wire
@@ -2419,26 +2419,27 @@ def _is_frame_overflow_error(exc: 'StorageError') -> bool:
 _SETTLEABLE_BUDGET_REFUSAL = 'Turn reconstructed state exceeds its settleable snapshot budget'
 
 
-def _is_settleable_budget_refusal(exc: 'StorageError') -> bool:
+def _python_is_settleable_budget_refusal(exc: 'StorageError') -> bool:
     return (exc.code == 'database_resource_exhausted'
             and exc.message == _SETTLEABLE_BUDGET_REFUSAL)
 
 
-def _refused_frame_is_loggable(exc: 'StorageError', raw_event: Mapping[str, Any],
-                               task_event: Mapping[str, Any] | None) -> bool:
+def _python_refused_frame_is_loggable(
+        exc: 'StorageError', raw_event: Mapping[str, Any],
+        task_event: Mapping[str, Any] | None) -> bool:
     """A settleable-budget refusal of a carried frame that queues in a FIFO.
 
     Barrier frames (terminal, interaction, receipt, effect) keep their own
     transaction and fail to their producer; they never wedge a FIFO head.
     """
-    if not _is_settleable_budget_refusal(exc) or task_event is None:
+    if not _python_is_settleable_budget_refusal(exc) or task_event is None:
         return False
     from lib.tasks_pkg.event_delivery import is_barrier_event
     return not is_barrier_event(raw_event)
 
 
-def _signal_frame_overflow_abort(task: dict[str, Any], attempt_id: str,
-                                 event_kind: str) -> None:
+def _python_signal_frame_overflow_abort(
+        task: dict[str, Any], attempt_id: str, event_kind: str) -> None:
     """Plant the cooperative abort triple when even a text-only frame is
     unwritable, so the worker stops emitting events nothing can persist.
 
@@ -2465,9 +2466,9 @@ def _signal_frame_overflow_abort(task: dict[str, Any], attempt_id: str,
                      '(non-fatal)', exc_info=True)
 
 
-def _signal_authority_integrity_abort(task: dict[str, Any], attempt_id: str,
-                                      event_kind: str,
-                                      *, detail: str = '') -> None:
+def _python_signal_authority_integrity_abort(
+        task: dict[str, Any], attempt_id: str, event_kind: str,
+        *, detail: str = '') -> None:
     """Stop work after a deterministic corruption fence rejects authority.
 
     Retrying ``database_integrity`` on every stream/tool event cannot recover
@@ -2489,6 +2490,81 @@ def _signal_authority_integrity_abort(task: dict[str, Any], attempt_id: str,
         task['aborted'] = True
         task['_abort_timestamp'] = time.time()
         task['_abort_reason'] = 'storage_authority_integrity'
+        abort_event = task.get('abort_event')
+        if abort_event is not None:
+            abort_event.set()
+    except Exception:
+        logger.debug('[TurnLifecycle] authority-integrity abort signal failed '
+                     '(non-fatal)', exc_info=True)
+
+
+def _is_frame_overflow_error(exc: 'StorageError') -> bool:
+    if _native is not None and isinstance(exc, StorageError):
+        return _native.is_frame_overflow_error(
+            str(getattr(exc, 'code', '')), str(exc))
+    return _python_is_frame_overflow_error(exc)
+
+
+def _is_settleable_budget_refusal(exc: 'StorageError') -> bool:
+    if _native is not None and isinstance(exc, StorageError):
+        return _native.is_settleable_budget_refusal(
+            str(getattr(exc, 'code', '')), str(getattr(exc, 'message', '')))
+    return _python_is_settleable_budget_refusal(exc)
+
+
+def _refused_frame_is_loggable(exc: 'StorageError', raw_event: Mapping[str, Any],
+                               task_event: Mapping[str, Any] | None) -> bool:
+    if _native is not None and isinstance(exc, StorageError):
+        from lib.tasks_pkg.event_delivery import is_barrier_event
+        return _native.refused_frame_is_loggable(
+            str(getattr(exc, 'code', '')), str(getattr(exc, 'message', '')),
+            task_event is not None, is_barrier_event(raw_event))
+    return _python_refused_frame_is_loggable(exc, raw_event, task_event)
+
+
+def _stamp_task_abort(task: dict[str, Any], reason: str) -> bool:
+    if _native is not None and isinstance(task, dict):
+        return _native.stamp_task_abort(task, reason)
+    if task.get('aborted'):
+        return False
+    task['aborted'] = True
+    task['_abort_timestamp'] = time.time()
+    task['_abort_reason'] = reason
+    return True
+
+
+def _signal_frame_overflow_abort(task: dict[str, Any], attempt_id: str,
+                                 event_kind: str) -> None:
+    if task.get('aborted'):
+        return
+    logger.error('[TurnLifecycle] unwritable frame for task=%s attempt=%s '
+                 'event=%s; signaling abort (storage_frame_overflow)',
+                 str(task.get('id') or '?'), str(attempt_id or '?'),
+                 event_kind)
+    try:
+        _stamp_task_abort(task, 'storage_frame_overflow')
+        abort_event = task.get('abort_event')
+        if abort_event is not None:
+            abort_event.set()
+    except Exception:
+        logger.debug('[TurnLifecycle] frame-overflow abort signal failed '
+                     '(non-fatal)', exc_info=True)
+
+
+def _signal_authority_integrity_abort(task: dict[str, Any], attempt_id: str,
+                                      event_kind: str,
+                                      *, detail: str = '') -> None:
+    if task.get('aborted'):
+        return
+    logger.error(
+        '[TurnLifecycle] conversation authority integrity failure for task=%s '
+        'attempt=%s event=%s; signaling cooperative abort (authority detail: '
+        '%s)',
+        str(task.get('id') or '?'), str(attempt_id or '?'), event_kind,
+        detail or 'no authority diagnostic',
+    )
+    try:
+        _stamp_task_abort(task, 'storage_authority_integrity')
         abort_event = task.get('abort_event')
         if abort_event is not None:
             abort_event.set()

@@ -30,7 +30,8 @@ use crate::generated_tofudb_ir::{
     MAX_TASK_RESULT_DOCUMENT_BYTES, MAX_TASK_RESULT_RECOVERY_ROWS,
     MAX_TASK_RESULT_RECOVERY_SCAN_ROWS, MAX_TASK_RESULT_SUMMARY_ROWS,
     MAX_TASK_RESULT_SUMMARY_SCAN_ROWS, MAX_TENANT_USER_LIST_ROWS, MAX_TENANT_USER_LIST_SCAN_ROWS,
-    MAX_WORKER_JOB_CLAIM_KINDS, MAX_WORKER_JOB_CLOCK_MILLISECONDS, MAX_WORKER_JOB_ERROR_BYTES,
+    MAX_TURN_PRESENTATION_ID_CHARACTERS, MAX_WORKER_JOB_CLAIM_KINDS,
+    MAX_WORKER_JOB_CLOCK_MILLISECONDS, MAX_WORKER_JOB_ERROR_BYTES,
     MAX_WORKER_JOB_FUTURE_CLOCK_SKEW_MILLISECONDS, MAX_WORKER_JOB_PAYLOAD_BYTES,
     MAX_WORKER_JOB_PRIORITY, RECORD_DOCUMENT_NAMESPACE, TASK_RESULT_CACHE_SETTINGS_CONTRACT,
     TASK_RESULT_CHECKPOINT_GUARD_CONTRACT,
@@ -1425,6 +1426,43 @@ fn compile_turn_event_record_batch(
     Ok(requests)
 }
 
+fn compile_receipt_prune(
+    admitted: AdmittedRequest<'_>,
+    now_unix_ms: u64,
+) -> Result<TransactionIr, SemanticExecutionError> {
+    let payload = payload_object(&admitted.request.payload)?;
+    let tenant_id = admitted
+        .request
+        .tenant_id
+        .ok_or(SemanticExecutionError::AuthorityScopeMismatch)?;
+    let user_id = positive_identity(&payload, "user_id")?;
+    let committed_before_ms = payload
+        .get("created_before_ms")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0 && *value <= MAX_WORKER_JOB_CLOCK_MILLISECONDS)
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    let max_rows = usize::try_from(optional_nonnegative_integer(&payload, "limit", 1_000)?)
+        .ok()
+        .filter(|value| (1..=20_000).contains(value))
+        .ok_or(SemanticExecutionError::InvalidPayload)?;
+    Ok(TransactionIr {
+        tenant_id,
+        owner_user_id: user_id,
+        operation: admitted.operation.name.to_owned(),
+        operation_kind: admitted.operation.kind,
+        steps: vec![TransactionIrStep::CommandReceiptPrune {
+            committed_before_ms,
+            max_rows,
+            slot: 0,
+        }],
+        result: TransactionIrResult::SlotOrLiteral {
+            slot: 0,
+            missing: br#"{"deleted":0,"has_more":false}"#.to_vec(),
+        },
+        command_effects: Some(command_effects(admitted, &payload, now_unix_ms)?),
+    })
+}
+
 fn compile_turn(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
@@ -2539,12 +2577,15 @@ fn compile_turn(
                     )?,
                 })
             };
-            let input_presentation_id =
-                defaulted_text("input_presentation_id", &format!("{command_id}:input"), 512)?;
+            let input_presentation_id = defaulted_text(
+                "input_presentation_id",
+                &format!("{command_id}:input"),
+                MAX_TURN_PRESENTATION_ID_CHARACTERS,
+            )?;
             let output_presentation_id = defaulted_text(
                 "output_presentation_id",
                 &format!("{command_id}:output"),
-                512,
+                MAX_TURN_PRESENTATION_ID_CHARACTERS,
             )?;
             let input_attempt_id = (input_actor != "human").then(|| Uuid::new_v4().to_string());
             (
@@ -6572,23 +6613,9 @@ fn compile_swarm(
     now_unix_ms: u64,
 ) -> Result<TransactionIr, SemanticExecutionError> {
     let payload = payload_object(&admitted.request.payload)?;
-    // SQL exact lifecycle variants must not fall through to the native legacy
-    // handlers. Refuse before compiling any mutation, receipt, or outbox effects.
-    // task_id on session.save (without save_mode) and acknowledge_results is legacy.
-    let exact_field = match admitted.operation.name {
-        "swarm.session.save" => Some("save_mode"),
-        "swarm.session.terminate"
-        | "swarm.agent.save"
-        | "swarm.agent.append"
-        | "swarm.agent.checkpoint.mark" => Some("run_id"),
-        "swarm.agents.mark_delivered" => Some("task_id"),
-        _ => None,
-    };
-    if exact_field.is_some_and(|field| payload.contains_key(field)) {
-        return Err(SemanticExecutionError::InvalidPayloadFence(
-            "Native exact swarm lifecycle is unsupported",
-        ));
-    }
+    // Exact-run lifecycle variants (save_mode, run_id, task_id) are executed by
+    // the swarm authority's lifecycle module; legacy shapes without those
+    // selectors keep their existing handlers.
     let tenant_id = admitted
         .request
         .tenant_id
@@ -11297,6 +11324,8 @@ fn compile_admitted_transaction(
     );
     let ir = if admitted.operation.name == "rate_limit.record_and_check" {
         compile_rate_limit(admitted, now_unix_ms)?
+    } else if admitted.operation.name == "command.receipt.prune" {
+        compile_receipt_prune(admitted, now_unix_ms)?
     } else if admitted.operation.name.starts_with("integration.") {
         compile_integration_workspace(admitted, now_unix_ms)?
     } else if admitted.operation.name.starts_with("swarm.") {
@@ -11451,6 +11480,7 @@ pub(crate) fn compile_parallel_transaction(
                 | TransactionIrStep::TurnAttemptStart { .. }
                 | TransactionIrStep::TurnProjectionUpdate { .. }
                 | TransactionIrStep::TurnSyncPrune { .. }
+                | TransactionIrStep::CommandReceiptPrune { .. }
                 | TransactionIrStep::TurnEventsPrune { .. }
                 | TransactionIrStep::WorkerJobClaimNext { .. }
                 | TransactionIrStep::WorkerJobHeartbeat { .. }

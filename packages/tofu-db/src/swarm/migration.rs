@@ -600,6 +600,42 @@ pub(crate) fn execute(
         }
         "migration.swarm.agent.get" => get_agent(database, &mut tx, payload),
         "migration.swarm.agent.scan" => scan_agents(database, &mut tx, payload),
+        "migration.swarm.lifecycle.restore" => {
+            let swarm_key = payload
+                .get("swarm_key")
+                .and_then(Value::as_str)
+                .filter(|key| !key.is_empty() && key.chars().count() <= 512)
+                .ok_or_else(|| migration_invalid("invalid swarm lifecycle restore request"))?;
+            let owner = payload
+                .get("owner_id")
+                .and_then(Value::as_u64)
+                .filter(|owner| *owner > 0)
+                .ok_or_else(|| migration_invalid("invalid swarm lifecycle restore request"))?;
+            let receipt = payload
+                .get("receipt")
+                .filter(|value| value.is_object())
+                .ok_or_else(|| migration_invalid("invalid swarm lifecycle restore request"))?;
+            let inserted =
+                super::lifecycle::restore_receipt(database, &mut tx, swarm_key, owner, receipt)?;
+            if inserted {
+                database.commit(tx)?;
+            }
+            Ok(json!({"inserted": inserted}))
+        }
+        "migration.swarm.lifecycle.get" => {
+            let run = payload
+                .get("run_id")
+                .and_then(Value::as_str)
+                .filter(|run| !run.is_empty())
+                .ok_or_else(|| migration_invalid("invalid swarm lifecycle get request"))?;
+            Ok(super::lifecycle::lifecycle_row(database, &mut tx, run, None)?
+                .unwrap_or(Value::Null))
+        }
+        "migration.swarm.lifecycle.scan" => {
+            let request: CatalogScan = serde_json::from_value(payload)
+                .map_err(|_| migration_invalid("invalid swarm lifecycle scan request"))?;
+            super::lifecycle::scan_receipts(database, &mut tx, request.cursor.as_deref())
+        }
         _ => Err(migration_invalid("unknown swarm migration operation")),
     }
 }
@@ -607,6 +643,10 @@ pub(crate) fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generated_tofudb_ir::{
+        MAX_ENTITY_INLINE_VALUE_BYTES, SWARM_RUN_LIFECYCLE_NAMESPACE,
+        SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE,
+    };
     use crate::vfs::{DeterministicVfs, Vfs};
     use std::path::Path;
     use std::sync::Arc;
@@ -710,6 +750,119 @@ mod tests {
             .unwrap(),
             Value::Null
         );
+    }
+
+    #[test]
+    fn large_lifecycle_receipt_uses_blob_document_and_round_trips() {
+        let (vfs, mut database) = prepared();
+        let receipt = json!({
+            "identity": {"run_id": "run-large", "swarm_key": "swarm-a", "owner_id": 11},
+            "parent": null,
+            "roster": [{"id": "agent-1"}],
+            "disposition": null,
+            "updated_at": 100,
+            "payload": "x".repeat(24_000),
+        });
+        let payload = |receipt: &Value| json!({
+            "swarm_key": "swarm-a", "owner_id": 11, "receipt": receipt.clone(),
+        });
+        assert_eq!(
+            execute(
+                &mut database,
+                7,
+                11,
+                "migration.swarm.lifecycle.restore",
+                payload(&receipt),
+            )
+            .unwrap()["inserted"],
+            true
+        );
+        assert_eq!(
+            execute(
+                &mut database,
+                7,
+                11,
+                "migration.swarm.lifecycle.restore",
+                payload(&receipt),
+            )
+            .unwrap()["inserted"],
+            false
+        );
+        assert_eq!(
+            execute(
+                &mut database,
+                7,
+                11,
+                "migration.swarm.lifecycle.get",
+                json!({"run_id": "run-large"}),
+            )
+            .unwrap(),
+            receipt
+        );
+        // The receipt row is compact; the large receipt lives in one bounded
+        // versioned document rather than overflowing the 8 KiB entity value.
+        let mut transaction = database
+            .begin_with_identity_claim_scopes(7, 11)
+            .unwrap();
+        let (start, end) = EntityKey::prefix_range(
+            7,
+            TENANT_GLOBAL_OWNER_ID,
+            SWARM_RUN_LIFECYCLE_NAMESPACE,
+            b"",
+        )
+        .unwrap();
+        let rows = database
+            .entity_scan(&mut transaction, &start, &end, 16)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].1.len() <= MAX_ENTITY_INLINE_VALUE_BYTES);
+        let (receipt_start, receipt_end) = EntityKey::prefix_range(
+            7,
+            TENANT_GLOBAL_OWNER_ID,
+            SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE,
+            b"",
+        )
+        .unwrap();
+        let documents = database
+            .entity_scan(&mut transaction, &receipt_start, &receipt_end, 16)
+            .unwrap();
+        assert_eq!(documents.len(), 1);
+        assert!(documents[0].1.len() <= MAX_ENTITY_INLINE_VALUE_BYTES);
+        drop(transaction);
+        let scan = execute(
+            &mut database,
+            7,
+            11,
+            "migration.swarm.lifecycle.scan",
+            json!({"cursor": Value::Null}),
+        )
+        .unwrap();
+        assert_eq!(scan["rows"], json!([{"run_id": "run-large"}]));
+        drop(database);
+        vfs.crash().unwrap();
+        let mut database =
+            AuthorityDatabase::open_with_vfs(Path::new("/swarm"), vfs).unwrap();
+        assert_eq!(
+            execute(
+                &mut database,
+                7,
+                11,
+                "migration.swarm.lifecycle.get",
+                json!({"run_id": "run-large"}),
+            )
+            .unwrap(),
+            receipt
+        );
+        let mut divergent = receipt.clone();
+        divergent["disposition"] = json!("aborted");
+        assert!(execute(
+            &mut database,
+            7,
+            11,
+            "migration.swarm.lifecycle.restore",
+            payload(&divergent),
+        )
+        .is_err());
     }
 
     #[test]

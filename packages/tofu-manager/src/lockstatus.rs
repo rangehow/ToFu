@@ -272,11 +272,17 @@ mod tests {
 
     #[test]
     fn a_live_lock_holder_reports_running_with_identity() {
+        use std::os::unix::process::CommandExt;
+
         let directory =
             std::env::temp_dir().join(format!("tofu-manager-lock-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "exec -a server.py sleep 30"])
+        // argv[0] must name server.py, as the production worker does. Setting
+        // it directly is portable; `sh -c 'exec -a ...'` is a bashism and fails
+        // on hosts whose /bin/sh is dash, leaving the holder already exited.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .arg0("server.py")
             .spawn()
             .unwrap();
         std::fs::write(

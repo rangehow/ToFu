@@ -229,6 +229,24 @@ def _translate_settled_turns(task: dict[str, Any]) -> None:
                     or content_guard_refusal_recorded(projection)):
                 continue
 
+            from lib.tasks_pkg.orchestrator._tool_loop_breaker import IDLE_COORDINATOR_WAIT_TEXT
+            if (turn_id == root_turn_id and content == IDLE_COORDINATOR_WAIT_TEXT
+                    and (task.get("_toolLoopCleanFinish") or {}).get("reason")
+                    == "coordinator_idle_wait"):
+                # A fixed harness status, not prose: never spend a model
+                # translation on it (and never show its mistranslation).
+                from lib.translate.commit import mark_turn_translation_complete
+
+                mark_turn_translation_complete(
+                    conversation_id, turn_id, user_id=user_id,
+                    reason="coordinator_idle_wait")
+                _push_noop(
+                    conversation_id, turn_id,
+                    str(task.get("_assistantMsgId") or "") if turn_id == root_turn_id else "",
+                    user_id=user_id,
+                )
+                continue
+
             from lib.translate.skip_policy import (
                 should_skip_automatic_translation,
             )
@@ -387,9 +405,12 @@ def sweep_conversation_translations(
     terminally translated: no ``translatedContent`` and ``_translateDone`` not
     True. A recorded ``_translateFailed`` verdict makes a turn eligible again
     (that is its purpose) but is not required — turns that predate the marker
-    are recovered too. The one exception is a content-guard refusal: that
-    verdict is a property of the text, so re-spawning would buy the same
-    refusal again (content_guard_refusal_recorded). Skips content already in the target language via the
+    are recovered too. Two verdicts are terminal for the sweep: a content-guard
+    refusal is a property of the text, so re-spawning would buy the same
+    refusal (content_guard_refusal_recorded); a provider-unavailability
+    verdict (timeout/no_slot) says the last attempt waited out a full deadline
+    with no provider, so re-spawning it on every boot/open repeats that wait
+    (translation_unavailable_recorded, 2026-11-26 outage). Skips content already in the target language via the
     shared skip gate. Fail-soft per turn and overall: the sweep runs on
     boot / conversation open and must never wedge the caller.
 
@@ -413,7 +434,10 @@ def sweep_conversation_translations(
             resolve_translate_target,
             target_lang_code,
         )
-        from lib.translate.commit import content_guard_refusal_recorded
+        from lib.translate.commit import (
+            content_guard_refusal_recorded,
+            translation_unavailable_recorded,
+        )
         from lib.translate.skip_policy import should_skip_automatic_translation
         from lib.turn_lifecycle import iter_turn_translation_states_newest_first
 
@@ -446,6 +470,10 @@ def sweep_conversation_translations(
                 if not content:
                     continue
                 if content_guard_refusal_recorded(projection):
+                    continue
+                if translation_unavailable_recorded(projection):
+                    # The provider could not answer the last attempt; a boot
+                    # or open sweep must not repeat that wait in a fan-out.
                     continue
                 # Read the normalized verdict, not the translated body: the
                 # light read deliberately omits bodies, and a settled turn

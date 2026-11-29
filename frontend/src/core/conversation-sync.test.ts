@@ -103,6 +103,21 @@ describe('snapshot recovery barrier', () => {
     expect(sources[0].request.after).toBe('cursor-1');
   });
 
+  it('retries a snapshot-only hydration that failed and reports recovering', async () => {
+    const { coordinator, api, sources } = fixture();
+    api.snapshot.mockRejectedValueOnce(new Error('storage unavailable'));
+    await expect(coordinator.hydrate(false)).rejects.toThrow('storage unavailable');
+    // The shell must learn the read failed even though no stream was requested.
+    expect(conversationConnectionHealth.get('conv')).toMatchObject({
+      state: 'recovering', reason: 'hydrate', retryCount: 1,
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(api.snapshot).toHaveBeenCalledTimes(2);
+    // Snapshot-only demand stays snapshot-only after recovery.
+    expect(sources).toHaveLength(0);
+    expect(conversationConnectionHealth.get('conv')?.state).toBe('idle');
+  });
+
   it('keeps cursor publication behind successful projection ingestion', async () => {
     const onSnapshot = vi.fn().mockImplementationOnce(() => {})
       .mockImplementationOnce(() => { throw new Error('projection failed'); });

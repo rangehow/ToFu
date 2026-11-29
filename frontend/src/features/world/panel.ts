@@ -39,7 +39,10 @@ export interface PanelPorts {
   downloadUrl(artifactId: string): string;
   /** Read the next older page of the timeline; retry a failed read. */
   more(): void;
+  /** The owner asked again after the journal's read failed. */
   retry(): void;
+  /** Stop a first-page read that has not yet answered. */
+  cancel(): void;
   /** Settles a non-blocking question on its stated default without sending the lead anything; rejects on failure. */
   confirmDefault(decision: BriefDecision): Promise<void>;
 }
@@ -465,13 +468,22 @@ export function createPanel(ports: PanelPorts) {
     if (journal.status === 'loading') {
       el('p', 'w-visually-hidden', block).textContent = t('world.brief.loading');
       skeleton(block);
+      const cancel = createButton({ label: t('common.cancel'), size: 'sm', variant: 'secondary', onClick: () => ports.cancel() });
+      cancel.classList.add('w-journal-action');
+      block.append(cancel);
       return;
     }
     if (stand) return;
     if (journal.status === 'error') {
       const note = el('p', 'w-empty-note', block);
       note.textContent = t('world.brief.failed');
+      if (journal.error) {
+        const reason = el('span', 'w-error-reason', note);
+        reason.textContent = ` ${journal.error}`;
+        reason.title = journal.error;
+      }
       const retry = createButton({ label: t('world.brief.retry'), size: 'sm', variant: 'secondary', onClick: () => ports.retry() });
+      retry.classList.add('w-journal-action');
       note.append(' ', retry);
       return;
     }
@@ -544,6 +556,8 @@ export function createPanel(ports: PanelPorts) {
     status.dataset.tone = identity.tone;
     team.textContent = identity.team;
     team.hidden = !identity.team;
+    const restoreJournalFocus = body.contains(document.activeElement)
+      && document.activeElement?.classList.contains('w-journal-action');
     body.replaceChildren();
     const listed = new Set(brief.decisions.map(item => item.guidanceId));
     const decisions = [...brief.decisions, ...[...answeredHere.values()].filter(item => !listed.has(item.guidanceId))]
@@ -570,6 +584,7 @@ export function createPanel(ports: PanelPorts) {
     el('p', '', footer).textContent = t('world.brief.classicNote');
     const classic = createButton({ label: t('world.brief.openClassic'), size: 'sm', variant: 'secondary', onClick: () => ports.conversation(null) });
     footer.append(classic);
+    if (restoreJournalFocus) body.querySelector<HTMLElement>('.w-journal-action')?.focus({ preventScroll: true });
   }
 
   return {

@@ -122,6 +122,14 @@ def test_bound_coordinator_role_is_ordinary_root_guidance(setup, monkeypatch):
     assert role == module.COORDINATOR_ROLE_GUIDANCE
     assert 'dispatch-only' in role and 'never perform concrete file reads/edits' in role
     assert 'delegate_project_work in that same turn' in role and 'poll your Workers' in role
+    # A batch of settlements is one poll, one message/board update per Worker,
+    # and a yielded Turn; never a 500-round drain of the whole backlog.
+    assert 'Pass every pending assignment id to one poll call' in role
+    assert 'one message per Worker per batch' in role
+    assert 'emit independent sends, board updates and polls together in one round' in role
+    assert 'do not call get_conversation_status per Worker' in role
+    assert 'yield even if more work remains' in role
+    assert 'default summary view' in role
     # Independent paper outcomes must not collapse into one main-paper lane.
     assert 'one accountable Worker per independent paper or outcome' in role
     assert 'never one main-paper Worker' in role
@@ -136,6 +144,7 @@ def test_bound_coordinator_role_is_ordinary_root_guidance(setup, monkeypatch):
     assert 'update_task_progress' in role and 'ask_human' in role
     # One progress source: the board is the Coordinator's checklist too.
     assert 'todo_write writes the same board' in role and 'keep no separate plan' in role
+    assert 'read={} in an earlier response' in role and 'remove_titles' in role
     assert 'blocking=false' in role and 'blocking=true' in role
     assert 'request_user_decision' not in role
     for changes in ({'_parentTaskId': 'parent'}, {'_userId': 2}, {'_transientRuntime': True}, {'convId': 'other'}):

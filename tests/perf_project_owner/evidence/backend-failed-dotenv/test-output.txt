@@ -1,0 +1,49 @@
+ISOLATION_PREFLIGHT={"features_config": "/tmp/tofu-1000-tmp/426dce45b812/owner-eval-iEUrKEe5/root/xdg/Tofu/data/config/features.json", "lib_file": "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/lib/__init__.py", "network": "Python audit: owned IPv4 loopback bind/connect only; native code not confined", "outside_open_stat_and_network_canaries_denied": true, "preimport_guard": true, "pytest_temp_pin_override": true, "repo": "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d", "root": "/tmp/tofu-1000-tmp/426dce45b812/owner-eval-iEUrKEe5/root", "seccomp": "AF_UNIX plus IPv4 stream only; destination separately guarded", "server_config": "/tmp/tofu-1000-tmp/426dce45b812/owner-eval-iEUrKEe5/root/xdg/Tofu/data/config/server_config.json", "synthetic_config_canaries": true, "sys_path": ["/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/perf_project_owner/isolation", "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/tests/perf_project_owner/isolation", "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d", "/mnt/rangehow/miniconda3/lib/python312.zip", "/mnt/rangehow/miniconda3/lib/python3.12", "/mnt/rangehow/miniconda3/lib/python3.12/lib-dynload", "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d/.venv/lib/python3.12/site-packages", "/mnt/rangehow/github-recovery-2026-11/ToFu/.venv/lib/python3.12/site-packages"]}
+20:27:49 INFO    [tofu_search.native_kernels] [NativeKernels] backend=python reason=unsupported-interpreter interpreter=3.12.2 extension=None
+20:27:49 INFO    [tofu_search.fetch.readers] [Reader] registered twitter
+============================= test session starts ==============================
+platform linux -- Python 3.12.2, pytest-9.1.1, pluggy-1.6.0
+rootdir: /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d
+configfile: pyproject.toml
+plugins: cov-7.1.0, xdist-3.8.0, hypothesis-6.168.0
+timeout: 300.0s
+timeout method: signal
+timeout func_only: False
+collected 1 item
+
+tests/perf_project_owner/backend_interleaved.py 2026-11-27 20:27:55,589 INFO tofu.storage.sidecar.sqlite [deferred-schema] installed 9 index(es) on fresh authority
+[boot] mlockall skipped — disabled via TOFU_MLOCK=0
+[36m[boot +  0.0s][0m 🫧 Tofu async bootstrap — importing core libraries…
+[boot] libstdc++ soname -> mapped=/mnt/rangehow/miniconda3/lib/libstdc++.so.6.0.33 | LD_PRELOAD=<unset> | LD_LIBRARY_PATH=<unset>
+E
+
+==================================== ERRORS ====================================
+__________ ERROR at setup of test_interleaved_assignment_measurement ___________
+tests/perf_project_owner/backend_interleaved.py:175: in flask_app
+    import server
+server.py:313: in <module>
+    _load_dotenv()
+server.py:66: in _load_dotenv
+    _impl()
+lib/server/server_boot_env.py:165: in _load_dotenv
+    load_dotenv_file(os.path.join(_PROJ_DIR, '.env'))
+tests/support/production_api_guard.py:184: in load
+    return loader(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^
+tofu_dotenv.py:135: in load_dotenv_file
+    values = read_dotenv_values(path)
+             ^^^^^^^^^^^^^^^^^^^^^^^^
+tofu_dotenv.py:72: in read_dotenv_values
+    size = source.stat().st_size
+           ^^^^^^^^^^^^^
+/mnt/rangehow/miniconda3/lib/python3.12/pathlib.py:840: in stat
+    return os.stat(self, follow_symlinks=follow_symlinks)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/perf_project_owner/isolation/sitecustomize.py:116: in _stat
+    _check_path(path, metadata=True)
+tests/perf_project_owner/isolation/sitecustomize.py:112: in _check_path
+    raise PermissionError(errno.EACCES, 'assessment isolation forbids path category=' + category)
+E   PermissionError: [Errno 13] assessment isolation forbids path category=checkout
+=========================== short test summary info ============================
+ERROR tests/perf_project_owner/backend_interleaved.py::test_interleaved_assignment_measurement
+============================== 1 error in 12.74s ===============================

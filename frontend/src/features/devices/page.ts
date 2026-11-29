@@ -1,5 +1,6 @@
-/** Devices page: the Home card, the fleet grouped by kind with live health and effective capabilities, and
- * the topology explainer. Detail and onboarding open as a drawer and a wizard over the list.
+/** Devices page: three answer cards (where this Tofu lives, which devices are usable now, what needs the
+ * owner), the fleet grouped by kind with plain-language capability sentences, and the topology explainer.
+ * Detail and onboarding open as a drawer and a wizard over the list.
  *
  * Everything shown is the shared store's projection; the page never fetches by itself, so it updates exactly
  * when the Home reports a change or the push channel reconnects. Stable control keys let focus survive
@@ -11,11 +12,12 @@ import {
 } from '../../ui';
 import { clockTime, el, fullTime, svg } from './dom';
 import {
-  ageLabel, kindGroupLabel, kindShortLabel, routeLabel, stateLabel, tierLabel,
+  ageLabel, capabilityReasonLabel, deviceDisplayName, kindGroupHint, kindGroupLabel, kindShortLabel,
+  roleLabel, stateLabel, tierLabel,
 } from './labels';
 import type { DevicesSnapshot, DevicesStore } from './live';
 import {
-  KIND_ORDER, TIERS, summarizeFleet, tierChipState, type DeviceKind, type DeviceRow, type FleetSources,
+  KIND_ORDER, capabilityAvailability, summarizeFleet, type DeviceKind, type DeviceRow, type FleetSources,
 } from './model';
 import { renderTopology } from './topology';
 import { relayStatusText, subscribeRelay, type RelayState } from './relay';
@@ -71,44 +73,46 @@ function statusDot(row: DeviceRow, stale: boolean): HTMLElement {
   return dot;
 }
 
-export function capabilityChips(row: DeviceRow): HTMLElement {
-  const list = el('span', 'devices-chips');
+/** One sentence a non-engineer can act on; technical switches stay in Details. */
+export function capabilityLine(row: DeviceRow): HTMLElement {
+  const box = el('div', 'devices-abilities');
+  if (row.kind === 'self') return box;
+  if (row.state !== 'online') {
+    const reason = row.state === 'offline' ? 'devicesPage.abilities.offline'
+      : row.state === 'never' ? 'devicesPage.abilities.never'
+        : row.state === 'pending' ? 'devicesPage.abilities.pending' : 'devicesPage.abilities.conflict';
+    box.append(el('span', 'devices-abilities__note', t(reason)));
+    return box;
+  }
+  const separator = t('devicesPage.abilities.separator');
   if (row.kind === 'browser') {
-    list.append(el('span', 'ui-badge ui-badge--success devices-chip', t('devicesPage.chip.readPages')));
+    const items = [t('devicesPage.chip.readPages')];
     if (row.capabilities.some(cap => cap === 'click' || cap === 'fill')) {
-      list.append(el('span', 'ui-badge ui-badge--success devices-chip', t('devicesPage.chip.actPages')));
+      items.push(t('devicesPage.chip.actPages'));
     }
-    return list;
+    box.append(el('span', 'devices-abilities__on', t('devicesPage.abilities.can', { items: items.join(separator) })));
+    return box;
   }
-  for (const tier of TIERS) {
-    const state = tierChipState(row, tier);
-    if (!state || (state !== 'on' && tier === 'codex_login')) continue;
-    const chip = el('span', 'ui-badge devices-chip', tierLabel(tier));
-    if (state === 'on') {
-      chip.classList.add('ui-badge--success');
-      chip.title = t('devicesPage.chip.on');
-    } else if (state === 'unknown-home') {
-      chip.classList.add('ui-badge--info');
-      chip.title = t('devicesPage.chip.unknownHome');
-    } else if (state === 'device-off') {
-      chip.classList.add('ui-badge--warning');
-      chip.title = t('devicesPage.chip.deviceOff');
-    } else {
-      chip.classList.add('devices-chip--off');
-      chip.title = t('devicesPage.chip.homeOff');
-    }
-    chip.setAttribute('aria-label', `${tierLabel(tier)}: ${chip.title}`);
-    list.append(chip);
+  const { on, off } = capabilityAvailability(row);
+  if (on.length) {
+    box.append(el('span', 'devices-abilities__on', t('devicesPage.abilities.can', {
+      items: on.map(tier => tierLabel(tier)).join(separator),
+    })));
   }
-  return list;
+  if (off.length) {
+    const items = off.map(({ tier, reason }) => t('devicesPage.abilities.withReason', {
+      capability: tierLabel(tier), reason: capabilityReasonLabel(reason),
+    })).join(separator);
+    box.append(el('span', 'devices-abilities__off', t('devicesPage.abilities.off', { items })));
+  }
+  return box;
 }
 
 export function statusCell(row: DeviceRow, now: number, stale: boolean): HTMLElement {
   const cell = el('div', 'devices-status');
   const main = el('div', `devices-status__main devices-status__main--${stale ? 'stale' : row.state}`);
-  const parts = [stateLabel(row.state)];
-  if (row.state === 'online' && row.rttMs !== null) parts.push(t('devicesPage.status.rtt', { ms: String(row.rttMs) }));
-  main.append(statusDot(row, stale), el('span', '', (stale ? `${t('devicesPage.status.lastKnown')}: ` : '') + parts.join(' · ')));
+  const label = row.kind === 'self' ? t('devicesPage.state.home') : stateLabel(row.state);
+  main.append(statusDot(row, stale), el('span', '', (stale ? `${t('devicesPage.status.lastKnown')}: ` : '') + label));
   cell.append(main);
   const details: string[] = [];
   if (row.state === 'offline' && row.lastSeenMs !== null) {
@@ -150,7 +154,9 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     closeFilter = undefined;
     const title = el('h1', 'devices-page__title', t('devicesPage.title'));
     title.id = 'devicesPageTitle';
-    page.replaceChildren(nav(), title, ...banners(snapshot), homeCard(snapshot), fleetSection(snapshot), topology(snapshot, topologyOpen));
+    const heading = el('div', 'devices-page__heading');
+    heading.append(title, el('p', 'devices-page__subtitle', t('devicesPage.subtitle')));
+    page.replaceChildren(nav(), heading, ...banners(snapshot), overview(snapshot), fleetSection(snapshot), topology(snapshot, topologyOpen));
     if (focusKey) focus(focusKey);
   };
 
@@ -210,8 +216,14 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     return out;
   };
 
+  const overview = (snapshot: DevicesSnapshot) => {
+    const grid = el('div', 'devices-overview');
+    grid.append(homeCard(snapshot), readyCard(snapshot), attentionCard(snapshot));
+    return grid;
+  };
+
   const homeCard = (snapshot: DevicesSnapshot) => {
-    const card = el('section', 'ui-card ui-stack devices-home');
+    const card = el('section', 'ui-card ui-stack devices-home devices-summary devices-summary--home');
     card.setAttribute('aria-labelledby', 'devicesHomeTitle');
     const home = snapshot.sources?.home.state === 'ok' ? snapshot.sources.home.value : null;
     const self = snapshot.fleet?.rows.find(row => row.kind === 'self');
@@ -226,7 +238,6 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     if (self) header.append(detailsButton(self));
     const meta = el('div', 'devices-home__meta ui-row ui-row--wrap');
     if (self) meta.append(statusCell(self, now(), snapshot.disconnected));
-    if (home?.storage) meta.append(el('span', '', t('devicesPage.home.storage', { backend: home.storage })));
     if (home?.version) meta.append(el('span', '', t('devicesPage.home.version', { version: home.version })));
     if (home?.bootedAt) meta.append(el('span', '', t('devicesPage.home.uptime', { age: ageLabel(home.bootedAt, now()) })));
     card.append(header, el('p', 'devices-home__body devices-muted', t('devicesPage.home.body')));
@@ -236,6 +247,74 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
       line.setAttribute('role', 'status');
       card.append(line);
     }
+    return card;
+  };
+
+  const readyCard = (snapshot: DevicesSnapshot) => {
+    const card = el('section', 'ui-card ui-stack devices-summary devices-ready');
+    card.setAttribute('aria-labelledby', 'devicesReadyTitle');
+    const title = el('h2', 'devices-summary__title', t('devicesPage.ready.title'));
+    title.id = 'devicesReadyTitle';
+    card.append(title);
+    const fleet = snapshot.fleet;
+    if (!fleet) {
+      card.append(el('p', 'devices-muted', t('devicesPage.loading')));
+      return card;
+    }
+    const ready = fleet.rows.filter(row => row.kind !== 'self' && row.state === 'online');
+    const count = el('p', 'devices-summary__count', t('devicesPage.ready.count', { count: String(ready.length) }));
+    card.append(count);
+    if (!ready.length) {
+      card.append(el('p', 'devices-muted', t('devicesPage.ready.none')));
+      return card;
+    }
+    const separator = t('devicesPage.abilities.separator');
+    card.append(
+      el('p', 'devices-summary__names', ready.map(deviceDisplayName).join(separator)),
+      el('p', 'devices-muted', snapshot.disconnected
+        ? t('devicesPage.ready.stale') : t('devicesPage.ready.body')),
+    );
+    return card;
+  };
+
+  const attentionCard = (snapshot: DevicesSnapshot) => {
+    const card = el('section', 'ui-card ui-stack devices-summary devices-attention');
+    card.setAttribute('aria-labelledby', 'devicesAttentionTitle');
+    const title = el('h2', 'devices-summary__title', t('devicesPage.attention.title'));
+    title.id = 'devicesAttentionTitle';
+    card.append(title);
+    if (!snapshot.fleet) {
+      card.append(el('p', 'devices-muted', t('devicesPage.loading')));
+      return card;
+    }
+    const items: HTMLElement[] = [];
+    if (snapshot.disconnected) {
+      items.push(el('p', 'devices-attention__item', t('devicesPage.attention.homeDown')));
+    }
+    const rows = snapshot.fleet?.rows.filter(row => row.kind !== 'self') ?? [];
+    for (const row of rows) {
+      const focusKey = `attention:${row.key}`;
+      let label = '';
+      if (row.state === 'pending') label = t('devicesPage.attention.pending', { name: deviceDisplayName(row) });
+      else if (row.state === 'conflict') label = t('devicesPage.attention.conflict', { name: deviceDisplayName(row) });
+      else if (row.state === 'offline' && row.waiting > 0) {
+        label = t('devicesPage.attention.offlineWaiting', {
+          name: deviceDisplayName(row), count: String(row.waiting),
+        });
+      } else if (row.state === 'online' && row.outdated) {
+        label = t('devicesPage.attention.update', { name: deviceDisplayName(row) });
+      }
+      if (!label) continue;
+      const nodeId = row.state === 'pending' ? row.nodeId : null;
+      const button = createButton({ label, variant: 'ghost', size: 'sm',
+        onClick: () => (nodeId ? ports.openWizard(nodeId, focusKey) : ports.openDevice(row.key)) });
+      button.classList.add('devices-attention__item');
+      button.append(glyph('m9 6 6 6-6 6'));
+      button.dataset.focusKey = focusKey;
+      items.push(button);
+    }
+    if (!items.length) card.append(el('p', 'devices-attention__none', t('devicesPage.attention.none')));
+    else card.append(...items);
     return card;
   };
 
@@ -260,7 +339,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     if (!snapshot.disconnected && summary.total) {
       const counts = el('div', 'devices-fleet__counts ui-row ui-row--wrap');
       counts.append(el('span', 'ui-badge ui-badge--success',
-        t('devicesPage.pill.online', { online: String(summary.online), total: String(summary.total) })));
+        t('devicesPage.fleet.ready', { ready: String(summary.online), total: String(summary.total) })));
       if (summary.attention) counts.append(el('span', 'ui-badge ui-badge--warning',
         t('devicesPage.pill.attention', { count: String(summary.attention) })));
       lead.append(counts);
@@ -286,7 +365,8 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
       list.setAttribute('aria-labelledby', label.id);
       for (const row of group.rows) list.append(fleetRow(row, snapshot.disconnected));
       const box = el('section', 'devices-group');
-      box.append(label, list);
+      const hint = kindGroupHint(group.kind);
+      box.append(label, ...(hint ? [el('p', 'devices-group__hint', hint)] : []), list);
       section.append(box);
     }
     section.append(el('p', 'devices-muted devices-legend', t('devicesPage.legend')));
@@ -315,11 +395,15 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     const name = el('div', 'devices-row__identity');
     const text = el('div', 'devices-row__text');
     const title = el('div', 'devices-row__title ui-row ui-row--wrap');
-    title.append(el('strong', '', row.name));
+    const display = deviceDisplayName(row);
+    const strong = el('strong', '', display);
+    if (display !== row.name) strong.title = row.name;
+    title.append(strong);
     if (row.isDefault) title.append(el('span', 'ui-badge devices-chip', t('devicesPage.defaultBadge')));
-    const sub = [row.system !== row.name ? row.system : '', row.version ? `v${row.version}` : '',
-      routeLabel(row.route)].filter(Boolean);
-    text.append(title, el('div', 'devices-muted', sub.join(' · ')));
+    const role = row.kind === 'self' ? '' : roleLabel(row.kind);
+    const sub = [display !== role ? role : '', row.system !== row.name ? row.system : ''].filter(Boolean);
+    text.append(title);
+    if (sub.length) text.append(el('div', 'devices-muted', sub.join(' · ')));
     if (row.outdated) text.append(el('div', 'devices-muted devices-warn', t('devicesPage.updateAvailable')));
     name.append(deviceIcon(row.kind), text);
     const status = el('div', 'devices-row__status');
@@ -327,7 +411,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     const allowed = el('div', 'devices-row__caps');
     allowed.setAttribute('role', 'group');
     allowed.setAttribute('aria-label', t('devicesPage.col.allowed'));
-    allowed.append(capabilityChips(row));
+    allowed.append(capabilityLine(row));
     const actions = el('div', 'devices-row__actions ui-row ui-row--wrap');
     if (row.state === 'pending' && row.nodeId) {
       const nodeId = row.nodeId;

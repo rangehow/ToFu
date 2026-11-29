@@ -37,6 +37,7 @@ def apply_floor_retry(
     on_retry: Callable[..., Any],
     avoid_pairs: Any,
     on_waiting: Callable[..., Any],
+    provider_wait_scope: Callable[..., Any] | None = None,
     round_base_content: str,
     round_base_thinking: str,
     stream_result: ProviderStreamResult | None = None,
@@ -127,7 +128,9 @@ def apply_floor_retry(
                         prefer_model=model, log_prefix=f'{pfx}[floor-retry{_fr_i+1}]',
                         strict_model=True, on_retry=on_retry,
                         avoid_pairs=avoid_pairs,
-                        on_waiting=on_waiting))
+                        on_waiting=on_waiting,
+                        **({'provider_wait_scope': provider_wait_scope}
+                           if provider_wait_scope is not None else {})))
                     _rmsg, _rfin, _rusage = retry_result
                 except (MessageInputScopeError, AbortedError):
                     # Scope denial/Stop cannot become a successful cache retry.

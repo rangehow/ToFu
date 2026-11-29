@@ -3,7 +3,20 @@ import type { EndpointPorts, JsonObject } from './contracts';
 import type {RequestOptions} from '../transport';
 
 export type AntigravityState = 'unsupported' | 'missing_cli' | 'login_required' | 'ready' | 'unavailable';
-export interface AntigravityStatus { state: AntigravityState; browser_login_available?: boolean; }
+export interface AntigravityModel { id: string; name: string; }
+export interface AntigravityAccount { account_id: string; verified_at: number; }
+export interface AntigravityQuota {
+  source: 'provider_api'; status: 'unavailable'; reason: string;
+}
+export interface AntigravityStatus {
+  state: AntigravityState;
+  browser_login_available?: boolean;
+  /** The signed-in CLI session's own catalog, present only on 'ready'. */
+  models?: AntigravityModel[];
+  /** Host-profile binding recorded by /verify; the Google token is never sent. */
+  account?: AntigravityAccount;
+  quota?: AntigravityQuota;
+}
 /** Result of installing the verified Google release on the Tofu host. */
 export interface AntigravityInstallResult {
   provider: string;
@@ -19,10 +32,14 @@ const ANTIGRAVITY_PATH = '/api/v4/oauth/antigravity';
 export function createOauthEndpoints(ports: EndpointPorts) {
   const { request, get, post } = ports;
   const oauth = {
-    status:      (options: Pick<RequestOptions, 'signal'> = {}) => get('/api/v4/oauth/status', { ...options, onError: 'null' }),
+    status:      (options: Pick<RequestOptions, 'signal' | 'query'> = {}) => get('/api/v4/oauth/status', { ...options, onError: 'null' }),
     antigravityStatus: (options: Pick<RequestOptions, 'signal'>) => get<AntigravityStatus>(ANTIGRAVITY_PATH, options),
     antigravityLogin: (options: Pick<RequestOptions, 'signal'>) =>
       post<AntigravityStatus>(`${ANTIGRAVITY_PATH}/login`, undefined, options),
+    antigravityVerify: (options: Pick<RequestOptions, 'signal'>) =>
+      post<AntigravityStatus>(`${ANTIGRAVITY_PATH}/verify`, undefined, options),
+    antigravityLogout: (options: Pick<RequestOptions, 'signal'>) =>
+      post<AntigravityStatus>(`${ANTIGRAVITY_PATH}/logout`, undefined, options),
     antigravityInstall: (options: Pick<RequestOptions, 'signal'> = {}) =>
       post<AntigravityInstallResult>(`${ANTIGRAVITY_PATH}/install`, undefined, {timeout: 900_000, ...options}),
     antigravityPrompt: (prompt: string, options: Pick<RequestOptions, 'signal'>) =>

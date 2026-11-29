@@ -2,9 +2,9 @@
 
 pub const STORAGE_SCHEMA_VERSION: u32 = 71;
 pub const STORAGE_REGISTRY_VERSION: u32 = 60;
-pub const STORAGE_OPERATION_COUNT: usize = 391;
+pub const STORAGE_OPERATION_COUNT: usize = 392;
 pub const STORAGE_OPERATIONS_SHA256: &str =
-    "4449e88482bf9ced4e02c19fdb061b6e7263864489e4193b770980023116f5ca";
+    "c26f0119e2b152b6181455c1885f3f051c5fb5725807cefb5f50a575b5cd6c29";
 
 pub const EVENT_READ_GUARD_CONTRACT: &str = "event-read-guard/v1";
 pub const EVENT_READ_GUARD_SCOPED_CONTRACT: &str = "event-read-guard/v2";
@@ -331,6 +331,15 @@ pub static STORAGE_OPERATIONS: &[StorageOperationMetadata] = &[
     StorageOperationMetadata {
         name: "browser.site_observation.record",
         domain: "browser",
+        kind: StorageOperationKind::Command,
+        receipt_required: false,
+        receipt_when_true: None,
+        transaction_timeout_millis: None,
+        owner_scope: StorageOwnerScope::HandlerEnforced,
+    },
+    StorageOperationMetadata {
+        name: "command.receipt.prune",
+        domain: "core",
         kind: StorageOperationKind::Command,
         receipt_required: false,
         receipt_when_true: None,

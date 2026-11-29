@@ -3,8 +3,8 @@
   "scenario": "abort_mid_stream",
   "step": 0,
   "protocol": "openai",
-  "sha256": "4454b77fcf8fe7e8aec87232748b47f232922303a0f199842c55c47e8364167e",
-  "bytes": 83081,
+  "sha256": "c0881802e0b6c6fe22fc6d0e9c7e582e622413c6eeda21f9ba2c3ba2bb5d44c4",
+  "bytes": 69448,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -21,8 +21,8 @@
   "scenario": "abort_mid_stream",
   "step": 0,
   "protocol": "anthropic",
-  "sha256": "a95ca694160f8564d1e2263b7938995b62b07064439c58c5a334acbdfc080a8d",
-  "bytes": 82005,
+  "sha256": "c3bdf9023a83b27449d9a0033dfe053f4cbe9a36b36e5a79e878a88a60ccec17",
+  "bytes": 68372,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -47,8 +47,8 @@
   "scenario": "abort_mid_stream",
   "step": 0,
   "protocol": "responses",
-  "sha256": "e4d21275b75444c25a57a5e9a438fbe223d63a9262f9cd94cde363af68b0ad4b",
-  "bytes": 83352,
+  "sha256": "9977a2dba5cf8959e99076a1260424a66c882c36706c6672c3eb97cb009da726",
+  "bytes": 69719,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -65,8 +65,8 @@
   "scenario": "agent_tool_continuation",
   "step": 0,
   "protocol": "openai",
-  "sha256": "232945ccd49e8f75636c29e1def1795005fa0ca2ce31809858cf03b04e4527d0",
-  "bytes": 129173,
+  "sha256": "2c00f0d0100c208ada65424a28c9b0cf87cb876a3337ea31ee7dbc8d83437fb9",
+  "bytes": 115613,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -83,8 +83,8 @@
   "scenario": "agent_tool_continuation",
   "step": 1,
   "protocol": "openai",
-  "sha256": "1ce0fd8c37b68e722fa4cfd61f7398ebc41960ed8cf979815100897bb6458f1c",
-  "bytes": 130110,
+  "sha256": "31f8f8636945f05c92fd22d0e1846a5e87f05689be46c842a89cef90b9f7c798",
+  "bytes": 116550,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -101,8 +101,8 @@
   "scenario": "agent_tool_continuation",
   "step": 2,
   "protocol": "openai",
-  "sha256": "50a31f2a7e922e9eedbd178cb8c40670d8dca92fd05f5c49f549a08d726aa1a6",
-  "bytes": 130612,
+  "sha256": "086bef3a1e5c62403b631d2c717fa405df0995939b81a43a0f8395637d671796",
+  "bytes": 117052,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -119,8 +119,8 @@
   "scenario": "agent_tool_continuation",
   "step": 0,
   "protocol": "anthropic",
-  "sha256": "4c4686861b547cc911afe487a1ff27d97dbfddf30ba898485b451ef1aad203b6",
-  "bytes": 127169,
+  "sha256": "5051c23cd13759756e353cc1214ac404f58386b9603c5899da903900815117d8",
+  "bytes": 113609,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -145,8 +145,8 @@
   "scenario": "agent_tool_continuation",
   "step": 1,
   "protocol": "anthropic",
-  "sha256": "aefbef49dcbd289e1409bcc93132c78e8bde772da56931365bbbc163b0317a59",
-  "bytes": 128141,
+  "sha256": "a1040096fb224fbb496c01b3e6d0843f9035371579e6e2c740723651fe887e40",
+  "bytes": 114581,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -171,8 +171,8 @@
   "scenario": "agent_tool_continuation",
   "step": 2,
   "protocol": "anthropic",
-  "sha256": "9d5b425678985eb84a88f3559e333b9b4e2ab37bb83e54b76c3e980dd01433d4",
-  "bytes": 128650,
+  "sha256": "43c0bb13892e0ed05c33a2611137714d0641149875ce859dffe93d305efef04b",
+  "bytes": 115090,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -197,8 +197,8 @@
   "scenario": "agent_tool_continuation",
   "step": 0,
   "protocol": "responses",
-  "sha256": "dd295d93e5cf7538b0ea603b2c302024e8b206a00c6104387282e0c1d1fbb255",
-  "bytes": 129508,
+  "sha256": "06a4d0eec4013d836962bb1e4730d753c042d12a6e3d98b6ce2bb9fe3e3461f5",
+  "bytes": 115948,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -215,8 +215,8 @@
   "scenario": "agent_tool_continuation",
   "step": 1,
   "protocol": "responses",
-  "sha256": "612711dfe552f26d4267926843b440af942937a3f3b70555f6f1d256844e6190",
-  "bytes": 130534,
+  "sha256": "b4df83598a49bdb2e828f4872ef7514308ceade03cacecef44205a283f26f839",
+  "bytes": 116974,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -233,8 +233,8 @@
   "scenario": "agent_tool_continuation",
   "step": 2,
   "protocol": "responses",
-  "sha256": "27541eb2b35e0cc07641c99288bc7b8ee74291aa6aa4ad7dd9c564e5c804264d",
-  "bytes": 131077,
+  "sha256": "a68da8d3feac5816127fac02841ed711800bebeffe137302546008f598cadd55",
+  "bytes": 117517,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -313,8 +313,8 @@
   "scenario": "edit_file_blocks",
   "step": 0,
   "protocol": "openai",
-  "sha256": "99de15f1b216d0321970d9dfa82cf863f61f043299ca24b9c8e97005e9118031",
-  "bytes": 102540,
+  "sha256": "d31243cc731633398d4839ef30b6e1810a5d41b496e7b9895b513f8fcfd20c5f",
+  "bytes": 88980,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -331,8 +331,8 @@
   "scenario": "edit_file_blocks",
   "step": 1,
   "protocol": "openai",
-  "sha256": "0c9eedb107b9b17aa49fb00d807f84de8e409ff627c35ba5e07c51f7f5617af5",
-  "bytes": 103030,
+  "sha256": "82caf26b8054c8f8e9e77c07097266c6666069e55ac43cc94d66831f0b4acbd8",
+  "bytes": 89470,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -349,8 +349,8 @@
   "scenario": "edit_file_blocks",
   "step": 2,
   "protocol": "openai",
-  "sha256": "171ca5120c768248ac5115299d4a7abf493d77d3991206de8f7cbf32f510111c",
-  "bytes": 104083,
+  "sha256": "ebf786761a1a9772954b175c2b3ca37bbfb5bfbd952a8ba76f3bfbf3514aab7e",
+  "bytes": 90523,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -367,34 +367,8 @@
   "scenario": "edit_file_blocks",
   "step": 0,
   "protocol": "anthropic",
-  "sha256": "140926021c07ad1f4c6c46ae9e105b6ed41b82c0a84edc3f2f2392da3cf641a6",
-  "bytes": 101058,
-  "url": "http://127.0.0.1:9/v1/messages",
-  "headers": [
-   [
-    "Content-Type",
-    "application/json"
-   ],
-   [
-    "anthropic-version",
-    "2023-06-01"
-   ],
-   [
-    "x-api-key",
-    "sk-byte-identity"
-   ],
-   [
-    "Authorization",
-    "Bearer sk-byte-identity"
-   ]
-  ]
- },
- {
-  "scenario": "edit_file_blocks",
-  "step": 1,
-  "protocol": "anthropic",
-  "sha256": "1a9c3ccaff5b797f05202fd6dd2b7c8b23093dd737b6bd179bcde085c4b3863a",
-  "bytes": 101565,
+  "sha256": "bc786f7c729c01105745fe286893093d94d8725bb2f9cfb68c2fce71531cb19a",
+  "bytes": 87498,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -417,10 +391,36 @@
  },
  {
   "scenario": "edit_file_blocks",
+  "step": 1,
+  "protocol": "anthropic",
+  "sha256": "d60a25467cfecb48a4d52464dacf5b1ae6c8387ad73c2894606bead5f1be7878",
+  "bytes": 88005,
+  "url": "http://127.0.0.1:9/v1/messages",
+  "headers": [
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "anthropic-version",
+    "2023-06-01"
+   ],
+   [
+    "x-api-key",
+    "sk-byte-identity"
+   ],
+   [
+    "Authorization",
+    "Bearer sk-byte-identity"
+   ]
+  ]
+ },
+ {
+  "scenario": "edit_file_blocks",
   "step": 2,
   "protocol": "anthropic",
-  "sha256": "5bafcb4d50da9f673719e0067a546c2fcd5197e03322e9df0ee6a7747b78d0c9",
-  "bytes": 102553,
+  "sha256": "e8b3689d855a3956ca0c244a85e86fe79a7db5faad33d54010073f54969d1593",
+  "bytes": 88993,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -445,8 +445,8 @@
   "scenario": "edit_file_blocks",
   "step": 0,
   "protocol": "responses",
-  "sha256": "ff9cce2b3ca857d3cbe0539636247ac962613cf689848ab3bd67e89cc5f05576",
-  "bytes": 102839,
+  "sha256": "3bf98bc45980278e766d11aa8051620409b06fda93d4c0113cc39bf2ec5cae99",
+  "bytes": 89279,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -463,8 +463,8 @@
   "scenario": "edit_file_blocks",
   "step": 1,
   "protocol": "responses",
-  "sha256": "cca7f746dbddf7b3393caf57f2d9ae599d94211ebf3186d8d0963bc7fb22733d",
-  "bytes": 103348,
+  "sha256": "44f41f1eaf780ab3f520ea42ce34d97b1fdc238507a00ebbf384f3155befd01d",
+  "bytes": 89788,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -481,8 +481,8 @@
   "scenario": "edit_file_blocks",
   "step": 2,
   "protocol": "responses",
-  "sha256": "e6d8ddf1c29c360acea47942f3bab6f616753463f8ba33c3e16681492b65a389",
-  "bytes": 104372,
+  "sha256": "dc5efed6cfad2bbb5272a0daeba1a9ab333b625331e89149d4e820e8c28706ad",
+  "bytes": 90812,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -499,8 +499,8 @@
   "scenario": "incomplete_tool_stream",
   "step": 0,
   "protocol": "openai",
-  "sha256": "602ec8dc2dbd0512abe4e9ee0dc5016c6bb7f683a6898ef3ff45eca0e17f0c59",
-  "bytes": 102503,
+  "sha256": "ff62bedf1825a33c7518d2b8e69f891f3be6563253c26bf5c1196d7264e995f0",
+  "bytes": 88943,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -517,8 +517,8 @@
   "scenario": "incomplete_tool_stream",
   "step": 1,
   "protocol": "openai",
-  "sha256": "602ec8dc2dbd0512abe4e9ee0dc5016c6bb7f683a6898ef3ff45eca0e17f0c59",
-  "bytes": 102503,
+  "sha256": "ff62bedf1825a33c7518d2b8e69f891f3be6563253c26bf5c1196d7264e995f0",
+  "bytes": 88943,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -535,8 +535,8 @@
   "scenario": "incomplete_tool_stream",
   "step": 2,
   "protocol": "openai",
-  "sha256": "ac3402aa7ed58a9399f9640823df416268dbe198966894b057dd277f11d32347",
-  "bytes": 103007,
+  "sha256": "409f87e5378536cba788eb48addd8576d912f969a50518135bde86f1aa53e472",
+  "bytes": 89447,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -553,8 +553,8 @@
   "scenario": "incomplete_tool_stream",
   "step": 0,
   "protocol": "anthropic",
-  "sha256": "086f72fda36357c5a2606f9926296b2d31edba6e738697a117d072cf9d1e5091",
-  "bytes": 101021,
+  "sha256": "a6f2288106149955b2a040f2488d08ebd856a16619107fb3dd207dd43bc7b28e",
+  "bytes": 87461,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -579,8 +579,8 @@
   "scenario": "incomplete_tool_stream",
   "step": 1,
   "protocol": "anthropic",
-  "sha256": "086f72fda36357c5a2606f9926296b2d31edba6e738697a117d072cf9d1e5091",
-  "bytes": 101021,
+  "sha256": "a6f2288106149955b2a040f2488d08ebd856a16619107fb3dd207dd43bc7b28e",
+  "bytes": 87461,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -605,8 +605,8 @@
   "scenario": "incomplete_tool_stream",
   "step": 2,
   "protocol": "anthropic",
-  "sha256": "cc9ddb945207dcda33d8c80d730816ecd44d1aab58b25f2432eab354733c68ad",
-  "bytes": 101557,
+  "sha256": "03d64861535e07e0b7234ff0d2d05ec5721c2b044e4ce72be2d6a3de4668e0be",
+  "bytes": 87997,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -631,8 +631,8 @@
   "scenario": "incomplete_tool_stream",
   "step": 0,
   "protocol": "responses",
-  "sha256": "9b4476ea7afca462963d86a75a83ad5521b1ade1d0a02334e00699941cf3eef5",
-  "bytes": 102802,
+  "sha256": "5d56a3fbf2e1e366657525b884c6f7ef38d811946d7146effa751457dd06b334",
+  "bytes": 89242,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -649,8 +649,8 @@
   "scenario": "incomplete_tool_stream",
   "step": 1,
   "protocol": "responses",
-  "sha256": "9b4476ea7afca462963d86a75a83ad5521b1ade1d0a02334e00699941cf3eef5",
-  "bytes": 102802,
+  "sha256": "5d56a3fbf2e1e366657525b884c6f7ef38d811946d7146effa751457dd06b334",
+  "bytes": 89242,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -667,8 +667,8 @@
   "scenario": "incomplete_tool_stream",
   "step": 2,
   "protocol": "responses",
-  "sha256": "2e513516078b7ff0e1eeb94533e84e9424f1556240445e1574b122133486f06d",
-  "bytes": 103395,
+  "sha256": "28e32b1204ddc7170e8d5d338bed274fe429ebadb2f62bfc4486474f596d1430",
+  "bytes": 89835,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -685,8 +685,8 @@
   "scenario": "parallel_tools_timeout",
   "step": 0,
   "protocol": "openai",
-  "sha256": "7a212c4a7c9a79a248d1e9b4b5447b6d711cc40f163be46a998467e636d9a182",
-  "bytes": 102503,
+  "sha256": "f7085033a2e3045e010e3f43677216b0acaada2776e5d07ac4fd30cb0af34d1c",
+  "bytes": 88943,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -703,8 +703,8 @@
   "scenario": "parallel_tools_timeout",
   "step": 1,
   "protocol": "openai",
-  "sha256": "dfbd7a505c6782e102b8e858d9be5dee4ef9c0fc4d696c9c311961a4de73c345",
-  "bytes": 103349,
+  "sha256": "9bf107290bcb88b2cdc077fb7f64d29ab0b4f88a869019077bb739b926b009dd",
+  "bytes": 89789,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -721,8 +721,8 @@
   "scenario": "parallel_tools_timeout",
   "step": 2,
   "protocol": "openai",
-  "sha256": "f24b48aa7a830c9d94b8e78a9e00780703cf7a0e12a6693f924c29157322819b",
-  "bytes": 103703,
+  "sha256": "b2bc8140eaab4ba986fec6f4b3ac7f4d8e0b77bf99175e9173c17374872e8449",
+  "bytes": 90143,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -739,8 +739,8 @@
   "scenario": "parallel_tools_timeout",
   "step": 0,
   "protocol": "anthropic",
-  "sha256": "a7918982e965fbf87096895e25c21807c9acc48f3bb21d6b5716206ea45424d8",
-  "bytes": 101021,
+  "sha256": "14a4ba368293f76f3d8698a7fd8d3625a23486a967c9c9dd4eb7ee4d1268e152",
+  "bytes": 87461,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -765,8 +765,8 @@
   "scenario": "parallel_tools_timeout",
   "step": 1,
   "protocol": "anthropic",
-  "sha256": "dc93824f563ba2d118bcccdac39376da0a32e35c02516f82c10ef12046df3086",
-  "bytes": 101888,
+  "sha256": "8e2204d5d3256b09e0a4412b94b4c0069b93725b6c8e8405f868789e1e5e7849",
+  "bytes": 88328,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -791,8 +791,8 @@
   "scenario": "parallel_tools_timeout",
   "step": 2,
   "protocol": "anthropic",
-  "sha256": "677ea4a98f69c2dc5496af251e3af5832d31b7cbdc20108eb270956c99932277",
-  "bytes": 102259,
+  "sha256": "ea09aaef65e5c78ab65832cd797a7519161590de1eb139697db68521b271334e",
+  "bytes": 88699,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -817,8 +817,8 @@
   "scenario": "parallel_tools_timeout",
   "step": 0,
   "protocol": "responses",
-  "sha256": "35754645873049b1c4edbad6db35a148deaa88612a1dc31f437e1d4da7d57fe0",
-  "bytes": 102802,
+  "sha256": "2078c3f2989553bb8bba56583935f60b4a6c87e7d1ab3efa58c339322c684f86",
+  "bytes": 89242,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -835,8 +835,8 @@
   "scenario": "parallel_tools_timeout",
   "step": 1,
   "protocol": "responses",
-  "sha256": "90a03d7de5351037e14fcdcf7edb4d22d959273f429d1d184b8f2f2fa7666e9b",
-  "bytes": 103744,
+  "sha256": "644b248a07d419231806b071ee1fc356aa8ba6a063f1a619d589c3141f393918",
+  "bytes": 90184,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -853,8 +853,8 @@
   "scenario": "parallel_tools_timeout",
   "step": 2,
   "protocol": "responses",
-  "sha256": "babadb43b744cd27d23fce221c62c404eddd9165179d5275cb07d017cc58caf5",
-  "bytes": 104139,
+  "sha256": "626a035f99ff36374486b45c25fbe31b478e43acbb88d98665651799ab9f098d",
+  "bytes": 90579,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -871,8 +871,8 @@
   "scenario": "partial_stream_cut",
   "step": 0,
   "protocol": "openai",
-  "sha256": "0694c2f71f9ce6219ed55eba6bf6713bdbbc0b7491b48eaae0164fdb9e6dea51",
-  "bytes": 83076,
+  "sha256": "41d312af1ed392303e1c9828a8c02fe6b5b6409351ba1d1e3cbd92f9e2801d09",
+  "bytes": 69443,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -889,8 +889,8 @@
   "scenario": "partial_stream_cut",
   "step": 1,
   "protocol": "openai",
-  "sha256": "0694c2f71f9ce6219ed55eba6bf6713bdbbc0b7491b48eaae0164fdb9e6dea51",
-  "bytes": 83076,
+  "sha256": "41d312af1ed392303e1c9828a8c02fe6b5b6409351ba1d1e3cbd92f9e2801d09",
+  "bytes": 69443,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -907,34 +907,8 @@
   "scenario": "partial_stream_cut",
   "step": 0,
   "protocol": "anthropic",
-  "sha256": "254193d53a3b375eed510f7de170ac4ca2d0f87c4420b826e08a55c586fecb50",
-  "bytes": 82000,
-  "url": "http://127.0.0.1:9/v1/messages",
-  "headers": [
-   [
-    "Content-Type",
-    "application/json"
-   ],
-   [
-    "anthropic-version",
-    "2023-06-01"
-   ],
-   [
-    "x-api-key",
-    "sk-byte-identity"
-   ],
-   [
-    "Authorization",
-    "Bearer sk-byte-identity"
-   ]
-  ]
- },
- {
-  "scenario": "partial_stream_cut",
-  "step": 1,
-  "protocol": "anthropic",
-  "sha256": "254193d53a3b375eed510f7de170ac4ca2d0f87c4420b826e08a55c586fecb50",
-  "bytes": 82000,
+  "sha256": "04f461b37b0b0f1de6321a00aed82112728d86a133fc0e21317bd4c9768bc9f6",
+  "bytes": 68367,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -957,10 +931,36 @@
  },
  {
   "scenario": "partial_stream_cut",
+  "step": 1,
+  "protocol": "anthropic",
+  "sha256": "04f461b37b0b0f1de6321a00aed82112728d86a133fc0e21317bd4c9768bc9f6",
+  "bytes": 68367,
+  "url": "http://127.0.0.1:9/v1/messages",
+  "headers": [
+   [
+    "Content-Type",
+    "application/json"
+   ],
+   [
+    "anthropic-version",
+    "2023-06-01"
+   ],
+   [
+    "x-api-key",
+    "sk-byte-identity"
+   ],
+   [
+    "Authorization",
+    "Bearer sk-byte-identity"
+   ]
+  ]
+ },
+ {
+  "scenario": "partial_stream_cut",
   "step": 0,
   "protocol": "responses",
-  "sha256": "9a4e426e33555c36d81335376b001e24cb1c098fd50a3c6edff1a6b359b6aa63",
-  "bytes": 83347,
+  "sha256": "bd665307373a89962ec03dff9f0d66ce33d0c8592c45bc702f59c392347965aa",
+  "bytes": 69714,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -977,8 +977,8 @@
   "scenario": "partial_stream_cut",
   "step": 1,
   "protocol": "responses",
-  "sha256": "9a4e426e33555c36d81335376b001e24cb1c098fd50a3c6edff1a6b359b6aa63",
-  "bytes": 83347,
+  "sha256": "bd665307373a89962ec03dff9f0d66ce33d0c8592c45bc702f59c392347965aa",
+  "bytes": 69714,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -995,8 +995,8 @@
   "scenario": "rate_limit_fallback",
   "step": 0,
   "protocol": "openai",
-  "sha256": "7fa3ee8591551a4d733850ecf83ee006919cf6464963cf9c483eedf474edaf0f",
-  "bytes": 83074,
+  "sha256": "62ee7c8258c14c26c887b1463001197726c9d2cdc12a05fb4c42a1ffffd3e6aa",
+  "bytes": 69441,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -1013,8 +1013,8 @@
   "scenario": "rate_limit_fallback",
   "step": 1,
   "protocol": "openai",
-  "sha256": "7fa3ee8591551a4d733850ecf83ee006919cf6464963cf9c483eedf474edaf0f",
-  "bytes": 83074,
+  "sha256": "62ee7c8258c14c26c887b1463001197726c9d2cdc12a05fb4c42a1ffffd3e6aa",
+  "bytes": 69441,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -1031,8 +1031,8 @@
   "scenario": "rate_limit_fallback",
   "step": 0,
   "protocol": "anthropic",
-  "sha256": "4c3ed5bd4d26959e8782100ebec9fcbd43d96af11676b7befb88ce54be9114e9",
-  "bytes": 81998,
+  "sha256": "cf01a1b8a90118632f306ae461e060f5fa1281c50a1933f17f31e0c57af136ff",
+  "bytes": 68365,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -1057,8 +1057,8 @@
   "scenario": "rate_limit_fallback",
   "step": 1,
   "protocol": "anthropic",
-  "sha256": "4c3ed5bd4d26959e8782100ebec9fcbd43d96af11676b7befb88ce54be9114e9",
-  "bytes": 81998,
+  "sha256": "cf01a1b8a90118632f306ae461e060f5fa1281c50a1933f17f31e0c57af136ff",
+  "bytes": 68365,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -1083,8 +1083,8 @@
   "scenario": "rate_limit_fallback",
   "step": 0,
   "protocol": "responses",
-  "sha256": "737750b4166f69e25efcd3a78ca40fc1123bee693c74ac6bcbd9c5991f38304a",
-  "bytes": 83345,
+  "sha256": "31b80c3a5860cb74e320a223dfc51e7ea46eeae8ef75d2173a08aedc0dcf3ab6",
+  "bytes": 69712,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -1101,8 +1101,8 @@
   "scenario": "rate_limit_fallback",
   "step": 1,
   "protocol": "responses",
-  "sha256": "737750b4166f69e25efcd3a78ca40fc1123bee693c74ac6bcbd9c5991f38304a",
-  "bytes": 83345,
+  "sha256": "31b80c3a5860cb74e320a223dfc51e7ea46eeae8ef75d2173a08aedc0dcf3ab6",
+  "bytes": 69712,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -1119,8 +1119,8 @@
   "scenario": "text_reply",
   "step": 0,
   "protocol": "openai",
-  "sha256": "a6006d479b53d5e340f0da9de37bc835055a1045fe3a0da844e4f7e63e5e2c57",
-  "bytes": 83072,
+  "sha256": "c765caf9cfb818b9e8e97b7a9b0df6ee281ad48712a1577c9ed41d929d6f22a2",
+  "bytes": 69439,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -1137,8 +1137,8 @@
   "scenario": "text_reply",
   "step": 0,
   "protocol": "anthropic",
-  "sha256": "499a1c81349d2ed25960ffd962504491efaa92516e6469f3216e564833f6cf9b",
-  "bytes": 81996,
+  "sha256": "660dcc93fe57f139f6e6ebabcff5e3e43c1dd7e8e54cf9a3e80467da3a91903d",
+  "bytes": 68363,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -1163,8 +1163,8 @@
   "scenario": "text_reply",
   "step": 0,
   "protocol": "responses",
-  "sha256": "e983608737149461f8e0cb0e388cfddccee797557654448dd9cbe373842cf82a",
-  "bytes": 83343,
+  "sha256": "4eec5e62714c474e0a8456ae64b0daee75dabdc3a4bd9e0e984876dc2b47b7b7",
+  "bytes": 69710,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -1181,8 +1181,8 @@
   "scenario": "upstream_turn_exhaustion",
   "step": 0,
   "protocol": "openai",
-  "sha256": "8bdd7969aae94c6bbbe79c521b0ba67e9b4b536a0b7fc4269e7a3533657b05f6",
-  "bytes": 96537,
+  "sha256": "999088f3dce3417ce6e6d2870533c1beaf03e887baebd50a5995737a1b8fee73",
+  "bytes": 82825,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -1199,8 +1199,8 @@
   "scenario": "upstream_turn_exhaustion",
   "step": 1,
   "protocol": "openai",
-  "sha256": "8bdd7969aae94c6bbbe79c521b0ba67e9b4b536a0b7fc4269e7a3533657b05f6",
-  "bytes": 96537,
+  "sha256": "999088f3dce3417ce6e6d2870533c1beaf03e887baebd50a5995737a1b8fee73",
+  "bytes": 82825,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -1217,8 +1217,8 @@
   "scenario": "upstream_turn_exhaustion",
   "step": 0,
   "protocol": "anthropic",
-  "sha256": "223a56e5271353650ab9a7bc76eabb1c8810d2b8aa356aedeec3bb4b5e26d8ef",
-  "bytes": 95560,
+  "sha256": "2fcdb934802b72dd68d94acb5ed7ae64d6dd8f3cf430c2652fbf7889cb17f819",
+  "bytes": 81848,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -1243,8 +1243,8 @@
   "scenario": "upstream_turn_exhaustion",
   "step": 1,
   "protocol": "anthropic",
-  "sha256": "223a56e5271353650ab9a7bc76eabb1c8810d2b8aa356aedeec3bb4b5e26d8ef",
-  "bytes": 95560,
+  "sha256": "2fcdb934802b72dd68d94acb5ed7ae64d6dd8f3cf430c2652fbf7889cb17f819",
+  "bytes": 81848,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -1269,8 +1269,8 @@
   "scenario": "upstream_turn_exhaustion",
   "step": 0,
   "protocol": "responses",
-  "sha256": "15d5f9858c58c4ccf2eabfee8a61d7ab58e7cd24107e5862d29fdbbb4c8ebbc8",
-  "bytes": 96987,
+  "sha256": "0a517a73cafb1ebb81312f23ebed60ef57fcfddcd4cc32e36a2099796fc43181",
+  "bytes": 83275,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -1287,8 +1287,8 @@
   "scenario": "upstream_turn_exhaustion",
   "step": 1,
   "protocol": "responses",
-  "sha256": "15d5f9858c58c4ccf2eabfee8a61d7ab58e7cd24107e5862d29fdbbb4c8ebbc8",
-  "bytes": 96987,
+  "sha256": "0a517a73cafb1ebb81312f23ebed60ef57fcfddcd4cc32e36a2099796fc43181",
+  "bytes": 83275,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -1305,8 +1305,8 @@
   "scenario": "upstream_turn_recovery",
   "step": 0,
   "protocol": "openai",
-  "sha256": "8bdd7969aae94c6bbbe79c521b0ba67e9b4b536a0b7fc4269e7a3533657b05f6",
-  "bytes": 96537,
+  "sha256": "999088f3dce3417ce6e6d2870533c1beaf03e887baebd50a5995737a1b8fee73",
+  "bytes": 82825,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -1323,8 +1323,8 @@
   "scenario": "upstream_turn_recovery",
   "step": 1,
   "protocol": "openai",
-  "sha256": "8bdd7969aae94c6bbbe79c521b0ba67e9b4b536a0b7fc4269e7a3533657b05f6",
-  "bytes": 96537,
+  "sha256": "999088f3dce3417ce6e6d2870533c1beaf03e887baebd50a5995737a1b8fee73",
+  "bytes": 82825,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -1341,8 +1341,8 @@
   "scenario": "upstream_turn_recovery",
   "step": 0,
   "protocol": "anthropic",
-  "sha256": "223a56e5271353650ab9a7bc76eabb1c8810d2b8aa356aedeec3bb4b5e26d8ef",
-  "bytes": 95560,
+  "sha256": "2fcdb934802b72dd68d94acb5ed7ae64d6dd8f3cf430c2652fbf7889cb17f819",
+  "bytes": 81848,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -1367,8 +1367,8 @@
   "scenario": "upstream_turn_recovery",
   "step": 1,
   "protocol": "anthropic",
-  "sha256": "223a56e5271353650ab9a7bc76eabb1c8810d2b8aa356aedeec3bb4b5e26d8ef",
-  "bytes": 95560,
+  "sha256": "2fcdb934802b72dd68d94acb5ed7ae64d6dd8f3cf430c2652fbf7889cb17f819",
+  "bytes": 81848,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -1393,8 +1393,8 @@
   "scenario": "upstream_turn_recovery",
   "step": 0,
   "protocol": "responses",
-  "sha256": "15d5f9858c58c4ccf2eabfee8a61d7ab58e7cd24107e5862d29fdbbb4c8ebbc8",
-  "bytes": 96987,
+  "sha256": "0a517a73cafb1ebb81312f23ebed60ef57fcfddcd4cc32e36a2099796fc43181",
+  "bytes": 83275,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -1411,8 +1411,8 @@
   "scenario": "upstream_turn_recovery",
   "step": 1,
   "protocol": "responses",
-  "sha256": "15d5f9858c58c4ccf2eabfee8a61d7ab58e7cd24107e5862d29fdbbb4c8ebbc8",
-  "bytes": 96987,
+  "sha256": "0a517a73cafb1ebb81312f23ebed60ef57fcfddcd4cc32e36a2099796fc43181",
+  "bytes": 83275,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -1429,8 +1429,8 @@
   "scenario": "write_file_tool",
   "step": 0,
   "protocol": "openai",
-  "sha256": "602ec8dc2dbd0512abe4e9ee0dc5016c6bb7f683a6898ef3ff45eca0e17f0c59",
-  "bytes": 102503,
+  "sha256": "ff62bedf1825a33c7518d2b8e69f891f3be6563253c26bf5c1196d7264e995f0",
+  "bytes": 88943,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -1447,8 +1447,8 @@
   "scenario": "write_file_tool",
   "step": 1,
   "protocol": "openai",
-  "sha256": "ac3402aa7ed58a9399f9640823df416268dbe198966894b057dd277f11d32347",
-  "bytes": 103007,
+  "sha256": "409f87e5378536cba788eb48addd8576d912f969a50518135bde86f1aa53e472",
+  "bytes": 89447,
   "url": "http://127.0.0.1:9/v1/chat/completions",
   "headers": [
    [
@@ -1465,8 +1465,8 @@
   "scenario": "write_file_tool",
   "step": 0,
   "protocol": "anthropic",
-  "sha256": "086f72fda36357c5a2606f9926296b2d31edba6e738697a117d072cf9d1e5091",
-  "bytes": 101021,
+  "sha256": "a6f2288106149955b2a040f2488d08ebd856a16619107fb3dd207dd43bc7b28e",
+  "bytes": 87461,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -1491,8 +1491,8 @@
   "scenario": "write_file_tool",
   "step": 1,
   "protocol": "anthropic",
-  "sha256": "cc9ddb945207dcda33d8c80d730816ecd44d1aab58b25f2432eab354733c68ad",
-  "bytes": 101557,
+  "sha256": "03d64861535e07e0b7234ff0d2d05ec5721c2b044e4ce72be2d6a3de4668e0be",
+  "bytes": 87997,
   "url": "http://127.0.0.1:9/v1/messages",
   "headers": [
    [
@@ -1517,8 +1517,8 @@
   "scenario": "write_file_tool",
   "step": 0,
   "protocol": "responses",
-  "sha256": "9b4476ea7afca462963d86a75a83ad5521b1ade1d0a02334e00699941cf3eef5",
-  "bytes": 102802,
+  "sha256": "5d56a3fbf2e1e366657525b884c6f7ef38d811946d7146effa751457dd06b334",
+  "bytes": 89242,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [
@@ -1535,8 +1535,8 @@
   "scenario": "write_file_tool",
   "step": 1,
   "protocol": "responses",
-  "sha256": "2e513516078b7ff0e1eeb94533e84e9424f1556240445e1574b122133486f06d",
-  "bytes": 103395,
+  "sha256": "28e32b1204ddc7170e8d5d338bed274fe429ebadb2f62bfc4486474f596d1430",
+  "bytes": 89835,
   "url": "http://127.0.0.1:9/v1/responses",
   "headers": [
    [

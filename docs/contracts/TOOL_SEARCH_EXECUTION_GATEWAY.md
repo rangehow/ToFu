@@ -1,10 +1,10 @@
 # Tool Search 与稳定执行网关
 
-本文记录 Tofu 的任务级工具发现和执行约束。核心原则是：模型可见集合不是权限集合，搜索结果也不是授权凭证；本地搜索通过固定的 `execute_tools` 网关执行命中工具，搜索前后不改变 wire tools。
+本文记录 Tofu 的任务级工具发现和执行约束。核心原则是：模型可见集合不是权限集合，搜索结果也不是授权凭证；本地搜索通过统一的 `execute` 网关执行命中工具，搜索前后不改变 wire tools。旧 `execute_tools` / `execute_program` 名称仅保留执行和历史回放兼容。
 
 `get_agent_result` 作为历史子代理结果回读工具使用 searchable 策略；正常完成通知
 已经携带完整结果，首轮无需预载回读参数。`spawn_agents` 保留直接入口，并说明
-回读工具不可见时先用 `search_tools` 发现，再通过 `execute_tools` 执行。
+回读工具不可见时先用 `search_tools` 发现，再通过 `execute` 执行。
 当前任务仍保存完整 schema 和执行权限；小目录、关闭 Tool Search、检索失败后恢复
 完整目录，以及显式指定工具时仍可直接展示，MCP 工具除外：它们只经 Tool Search 可达
 （[MCP tools are search-only](../modules/tools_execution.md#mcp-boundary)）。`poll`/`kill` 保持可见以控制运行中工作。
@@ -15,9 +15,9 @@
 
 - `executable_tool_catalog`：当前任务真实可执行的完整服务端目录。默认包含环境、连接、租户和 MCP 策略允许的全部工具；Composer 开关只控制曝光，不从这里删工具。兼容模式 `selected_only` 才沿用“显式开启即授权”。
 - wire tools：本轮实际发给模型的 schema。`eager` 工具直接可见，`searchable` 工具可以被本地或 Provider 原生 Tool Search 延迟发现。
-- MCP 工具只属于 `executable_tool_catalog`，策略恒为 `searchable`，从不进入 wire tools（`lib/tools/mcp_exposure.py`）。候选、必需直连名、pin、显式 `tool_choice` 与检索失败恢复都不能让它直连；只要执行目录里有被隐去的 MCP 工具，`search_tools`/`execute_tools` 就保留在 wire 上。
+- MCP 工具只属于 `executable_tool_catalog`，策略恒为 `searchable`，从不进入 wire tools（`lib/tools/mcp_exposure.py`）。候选、必需直连名、pin、显式 `tool_choice` 与检索失败恢复都不能让它直连；只要执行目录里有被隐去的 MCP 工具，`search_tools`/`execute` 就保留在 wire 上。
 
-wire tools 只描述“模型当前看见什么”；执行权限始终由任务级 `executable_tool_catalog` 判定。因此 searchable 工具不需要动态加入 wire schema：本地搜索拿到服务端名称和参数 schema 后，通过固定可见的 `execute_tools` 调用。历史模型直接发出原始名称时仍可准入；搜索是教学和检索机制，不是调用凭证。
+wire tools 只描述“模型当前看见什么”；执行权限始终由任务级 `executable_tool_catalog` 判定。因此 searchable 工具不需要动态加入 wire schema：本地搜索拿到服务端名称和参数 schema 后，通过固定可见的 `execute` 调用。历史模型直接发出原始名称时仍可准入；搜索是教学和检索机制，不是调用凭证。
 
 每一轮都会从当前配置重新生成 wire catalog、direct/deferred policy、namespace、目录规模和 Tool Search 模式。Provider 转换使用本轮投影生成最终 tools 数组；工具开关、MCP 目录和项目状态在下一轮直接生效。`executable_tool_catalog` 同样按本轮环境生成并用于本地搜索和执行准入；组装器从已有 authority 一次建立名称索引并随追加更新，动态大目录不会为每个工具重新扫描正在增长的列表。request-owned ToolContract 文档仍逐轮隔离复制；普通 JSON 字典/列表走带 memo 的专用克隆，非标准扩展类型回退 `deepcopy`，不会因提速而共享可变 schema 或引入进程级权限缓存。本地检索异常后的 fail-open 会恢复更完整的 schema，此时可用性优先。
 
@@ -45,14 +45,14 @@ wire tools 只描述“模型当前看见什么”；执行权限始终由任务
 
 namespace 是搜索域：过滤时只保留该 namespace 下的工具，未过滤时它随结果返回。MCP 工具的 namespace 不是统一的 `'mcp'` 桶，而是其所属 **server id**（从 `mcp__{server_id}__{tool_name}` 解析；解析不到时回退 spec category）。因此 `namespace="xuecheng"` 精确命中该 server 的全部工具，`available_namespaces` 也会列出真实 server 名（`xuecheng`、`llm`、`overleaf`…）。`'mcp'` 仍保留为伞形别名：以 `mcp__` 开头的工具都匹配它，所以旧的 `namespace="mcp"` 过滤继续有效。过滤命中空目录且非精确名查找时，响应附带 `available_namespaces` 并提示改用真实 server 名或不带过滤重试，避免模型把“namespace 不存在”误判为“能力缺失”。
 
-`search_tools` 只检索当前 `executable_tool_catalog` 中**尚未向该任务披露**的成员，并返回其原始注册名、namespace、有界摘要、紧凑参数 schema、`execute_with: "execute_tools"` 和简短执行提示。披露集合合并两类身份：最近一次有界 `tool_wire_projection.toolNames`（Provider 实际收到的最终投影），以及本任务此前搜索页已经返回的 `(精确工具名, 当前完整 catalog schema 指纹)`。排除发生在打分和分页之前，所以同一 schema 即使匹配不同查询，也不会在后续轮次、后续页或故障降级目录中重新出现；schema 修订后指纹变化，工具可再次披露。该状态仅在运行中任务内保留，最多 512 个不含原 schema 的身份，不是注册、导入、授权或跨任务用户偏好。
+`search_tools` 只检索当前 `executable_tool_catalog` 中**尚未向该任务披露**的成员，并返回其原始注册名、namespace、有界摘要、紧凑参数 schema、`execute_with: "execute"` 和简短执行提示。披露集合合并两类身份：最近一次有界 `tool_wire_projection.toolNames`（Provider 实际收到的最终投影），以及本任务此前搜索页已经返回的 `(精确工具名, 当前完整 catalog schema 指纹)`。排除发生在打分和分页之前，所以同一 schema 即使匹配不同查询，也不会在后续轮次、后续页或故障降级目录中重新出现；schema 修订后指纹变化，工具可再次披露。该状态仅在运行中任务内保留，最多 512 个不含原 schema 的身份，不是注册、导入、授权或跨任务用户偏好。
 除 `(名称, schema 指纹)` 外，每条 ledger 身份还携带一份有界参数签名（required/optional 参数名，各至多 16 个、单名截断 64 字符，不含任何参数值），供压缩后的上下文恢复使用。
-精确搜索命中两类已披露身份时行为不同：wire 可见工具返回空 `items`、`already_visible` 和“直接调用”的停止提示；仅搜索披露（不在 wire）的工具返回 `already_disclosed` 并重新附上该工具的完整条目——压缩可能已丢弃早先的披露页，拒绝重发只会让模型猜测参数名（事故会话 mtgzs6bnmglpfa 因此把 `task_id` 猜成 `epic_id`），此时提示明确“不在直接工具列表，走 execute_tools”。
+精确搜索命中两类已披露身份时行为不同：wire 可见工具返回空 `items`、`already_visible` 和“直接调用”的停止提示；仅搜索披露（不在 wire）的工具返回 `already_disclosed` 并重新附上该工具的完整条目——压缩可能已丢弃早先的披露页，拒绝重发只会让模型猜测参数名（事故会话 mtgzs6bnmglpfa 因此把 `task_id` 猜成 `epic_id`），此时提示明确“不在直接工具列表，走 execute”。
 
-披露是一次性投递，但 ledger 是持久的：搜索页本身会随轮次老化、被压缩摘要吞掉，而任务上的 ledger 不会。Composer 因此在每轮尾部注入 `disclosed_tools` 块（`tools.disclosure`，placement=tail，≤700 tokens），从 ledger 恢复“已披露但不在 wire”的 deferred 工具名单及其参数签名（至多 16 条、每条至多 8 个参数名），并明确指示“用 execute_tools 按精确全名调用，不要重跑宽检索；需要完整 schema 时用单个精确名搜索重新披露”。块跳过 wire 已可见或已不在 executable catalog 的名字；ledger 不可用时静默省略（`state_unavailable`），不阻断组装。该块只恢复名字与签名，不重新渲染完整 schema——精确名搜索的 `already_disclosed` 路径仍是唯一的按需全文重披露通道。
+披露是一次性投递，但 ledger 是持久的：搜索页本身会随轮次老化、被压缩摘要吞掉，而任务上的 ledger 不会。Composer 因此在每轮尾部注入 `disclosed_tools` 块（`tools.disclosure`，placement=tail，≤700 tokens），从 ledger 恢复“已披露但不在 wire”的 deferred 工具名单及其参数签名（至多 16 条、每条至多 8 个参数名），并明确指示“用 execute 按精确全名调用，不要重跑宽检索；需要完整 schema 时用单个精确名搜索重新披露”。块跳过 wire 已可见或已不在 executable catalog 的名字；ledger 不可用时静默省略（`state_unavailable`），不阻断组装。该块只恢复名字与签名，不重新渲染完整 schema——精确名搜索的 `already_disclosed` 路径仍是唯一的按需全文重披露通道。
 宽检索仍然省略两类身份；零结果且本任务已有披露时，提示会说明已披露工具被省略、可按精确名重新查看 schema。
 handler 侧还对同一任务内逐字节相同的搜索计数：第二次起结果带 `repeated_query` 字段，宽检索/零结果检索的 notice 替换为破循环指令（目录不变，重搜不会改变结果——直接行动或本轮视为无此能力）；但精确名恢复（`already_disclosed` / `already_visible` / `resolved_name`）是压缩后的合法找回，保留原恢复提示不被破循环文案覆盖。
-普通语义搜索不复制完整 help/errors；精确名称（含唯一维护别名）命中才返回最多 1,200 字符 help 和 8 个紧凑错误条目。完整 JSON 页硬限 24,000 字符，超出时从最低排名尾部分页，参数名和 required 字段不截断。下一步模型把精确名称与匹配 schema 的参数交给 `execute_tools`；搜索不会签发 admission receipt，也不会扩大 executable catalog。
+普通语义搜索不复制完整 help/errors；精确名称（含唯一维护别名）命中才返回最多 1,200 字符 help 和 8 个紧凑错误条目。完整 JSON 页硬限 24,000 字符，超出时从最低排名尾部分页，参数名和 required 字段不截断。下一步模型把精确名称与匹配 schema 的参数交给 `execute`；搜索不会签发 admission receipt，也不会扩大 executable catalog。
 
 普通调用使用：
 
@@ -63,9 +63,9 @@ handler 侧还对同一任务内逐字节相同的搜索计数：第二次起结
 }
 ```
 
-搜索不是 admission receipt，也不是执行前置条件：如果模型已经知道任务目录中的精确工具名并给出符合该工具 schema 的参数，可以直接使用 `execute_tools.calls` 或 JavaScript 程序；网关仍会重新校验名称、schema、权限与审批。
+搜索不是 admission receipt，也不是执行前置条件：如果模型已经知道任务目录中的精确工具名并给出符合该工具 schema 的参数，可以直接使用 `execute` 的 `calls` 批次或 JavaScript 程序；网关仍会重新校验名称、schema、权限与审批。
 
-数据处理使用 `execute_program({code})`，其中 `code` 是异步 JavaScript 函数体。`await tools.exact_tool_name(args)` 或 `await tools.invoke(name, args)` 返回解码后的完整数据；`await tools.call(...)`、`await tools.callMany(...)` 和 `await tools.parallel(...)` 返回收据。`catalog.search(...)` 只检索 schema。JavaScript 可调用 executable catalog 中的任何真实工具，包括写入或需要审批的工具；这些子调用仍进入原权限、审批、串行化和执行流水线。程序运行在独立 WASM 实例内；动态 JS 求值仍在相同实例中。程序没有 import、定时器、宿主文件系统、进程或直接网络能力。
+数据处理使用 `execute` 中的原始异步 JavaScript 函数体：支持 freeform 的 Responses 路由接收裸文本；需要对象根的协议以 `{ "input": "..." }` 承载完全相同的文本。JSON 批次直接作为 `{calls}`，也可作为 `input` 中的 JSON 文本；历史调用中的 `execution` 仍被接受，但不再占用模型 schema。`await tools.exact_tool_name(args)` 或 `await tools.invoke(name, args)` 返回解码后的完整数据；`await tools.call(...)`、`await tools.callMany(...)` 和 `await tools.parallel(...)` 返回收据。`catalog.search(...)` 只检索 schema。JavaScript 可调用 executable catalog 中的任何真实工具，包括写入或需要审批的工具；这些子调用仍进入原权限、审批、串行化和执行流水线。程序运行在独立 WASM 实例内；动态 JS 求值仍在相同实例中。程序没有 import、定时器、宿主文件系统、进程或直接网络能力。
 
 JavaScript 在执行端处理循环、分支、筛选和结果组合，仅把有界证据交给模型。无依赖的调用使用 `calls[]` 或 `await tools.parallel(calls)`；需要模型逐步理解结果的任务可以直接调用工具。遇到无法确定的语义决策时，`tools.observe(reason, data)` 立即结束整个程序（包括嵌套循环和回调），返回判断原因及证据，后续调用不执行。它是成功交回模型，不是异常重试，也不保留隐式续执行栈；下一程序使用已有证据，不能重复先前副作用。
 
@@ -73,7 +73,7 @@ JavaScript 在执行端处理循环、分支、筛选和结果组合，仅把有
 
 `catalog.search({query, namespace?, limit?, cursor?})` 使用 `search_tools` 的参数契约；也接受位置参数 `catalog.search(query, namespace="", limit=8, cursor="")`。对象形式不可混用额外位置参数；未知字段、错误类型、空查询和越界参数返回带重试提示的解释器错误，不能把对象字符串化后继续检索。目录查询不计为真实子工具调用；已知精确工具名和 schema 时不必先搜索。
 
-`tools.call(name, arguments)` 返回回执而非裸业务对象：成功为 `status: "done"` 和 `output`，失败提供 `error`；`output_truncated` 表示内部结果是否不完整。JSON 文本通过 `JSON.parse(receipt.output)` 读取，不对普通文本盲目解析。以下示意使用已知 schema 的两个测试工具，在一次 `execute_program.code` 中完成两步依赖：
+`tools.call(name, arguments)` 返回回执而非裸业务对象：成功为 `status: "done"` 和 `output`，失败提供 `error`；`output_truncated` 表示内部结果是否不完整。JSON 文本通过 `JSON.parse(receipt.output)` 读取，不对普通文本盲目解析。以下示意使用已知 schema 的两个测试工具，在一次 `execute` 程序中完成两步依赖：
 
 ```js
 const first = await tools.call("lookup_record", {key: "example"});
@@ -96,17 +96,19 @@ return JSON.parse(second.output);
 数组，也不会出现在结果或前端卡片中。规范化词项使用有界 LRU；缓存的是索引词，
 不是权限或执行结果。
 
-`search_tools` 与 `execute_tools` 的 schema 在本地模式中固定存在。首次部署会改变一次缓存前缀，但搜索结果和后续执行不会修改 tools 数组；稳定目录内的后续轮次保持相同 tools 字节。每个嵌套调用都会重新按本任务 executable catalog 校验，并照常经过审批、hook 和执行流水线，所以网关不能绕过权限边界。
+`search_tools` 与 `execute` 的 schema 在本地发现模式中固定存在。首次部署会改变一次缓存前缀，但搜索结果和后续执行不会修改 tools 数组；稳定目录内的后续轮次保持相同 tools 字节。每个嵌套调用都会重新按本任务 executable catalog 校验，并照常经过审批、hook 和执行流水线，所以网关不能绕过权限边界。
 
 网关会修正常见外壳、JSON 字符串参数、参数别名、schema default、大小写 enum、标量数组以及数字/布尔字符串。批量数组参数（如 `searches`/`reads`/`urls`）还有两条确定性规则：条目缺少与顶层单数参数同名同型（string）的必填键时，把顶层值拷贝进该条目（`batch_item_promote`，值是模型自己已提供的，不是捏造的）；拷贝后仍缺必填键的条目被丢弃并记录 `drop_invalid_batch_item`，其余有效条目照常执行，全部无效时维持 `missing_required_arguments` 硬错误。工具名按精确名称、namespace、维护别名和高置信模糊名称解析；模糊修复要求相似度至少 `0.90` 且领先第二名至少 `0.15`。缺少无 default 的必填参数、含义不明的 enum 或接近候选会结构化拒绝并返回候选与 `retry_hint`。写工具的名称修复不会绕过审批。
 
-已验证 Provider 的 hosted PTC 继续使用原生协议。新模型请求通过独立的 `execute_program.code` 入口提交本地 JavaScript；已有 `execute_tools.program` 调用继续沿同一结算路径处理；Tofu 不会从 assistant 普通文本中提取代码并执行。
+`search_tools` 的结果用 `arguments_schema` 描述参数形状；`execute` 的 `calls[]` 条目只接受 `{name, arguments}`，模型提示明确要求按返回的 `arguments_schema` 匹配 `arguments`，而不是把 `arguments_schema` 当作执行参数。统一 `execute` 只暴露 `input`/`calls` 两个入口，要求恰好其一；`execution` 是内部默认并作为兼容参数接受，不再出现在 schema 中。`input` 的 JSON 批次必须含顶层 `calls` 数组；`calls` 必须为非空数组（最多 16 条）。`search_files`/`find_files` 的顶层 `pattern` 与 `searches` 至少其一，二者都缺时按 `missing_required_arguments` 拒绝，不再用空 pattern 搜索。仓库文件读取、搜索和编辑的模型提示以 `read_files`/`search_files`/`find_files`/`edit_file`/`write_file` 为首选；`run_command` 只负责系统命令，shell `grep` 仅作为 FUSE 安全回退重写到 `rg` 或返回 `search_files` 翻译。
+
+已验证 Provider 的 hosted PTC 继续使用原生协议。新模型请求通过统一 `execute` 提交 JavaScript 或 JSON 批次；已有 `execute_program.code` 与 `execute_tools.program/calls` 调用继续沿原结算路径处理；Tofu 不会从 assistant 普通文本中提取代码并执行。
 
 **精确整数传输（Problem / Decision / Alternatives）：** JSON 工具数据中的 64 位 ID 经普通 JavaScript `Number` 解码会静默舍入，使后续调用命中错误对象。私有传输包用带路径的十进制字符串保存超出 `Number.MAX_SAFE_INTEGER` 的整数，再在隔离实例中恢复为 `BigInt`；安全整数、浮点数、布尔值和原有字符串保持原类型。`tools.invoke` / `tools.value`、结构化 receipt 和 `catalog.search` 共用此边界，BigInt 子调用参数恢复为精确 JSON 整数并照常接受 schema/权限校验。独立 BigInt 聚合结果与 `tools.observe` 数据显示为精确十进制字符串；原始 receipt 仍保持宿主整数和 canonical 身份。需要自行 `JSON.stringify` 时显式 `String(value)`。Alternatives—静默舍入破坏数据依赖；把所有数值转成字符串改变正常 schema；一律把大整数交回模型则阻断本可精确执行的依赖链。普通 `JSON.parse` 保留 JavaScript 原生数值语义；完整 receipt 使用 `tools.value`。续读拼接出的 JSON 文本使用同步 `tools.parseJSON(text)`：原始整数 token 超出安全范围时转为 BigInt，安全整数和小数/指数 token 保持 Number，字符串保持字符串；这不是任意精度十进制解析。语法错误可在 guest 捕获，非字符串输入拒绝，不能据此推断来源完整性或 canonical 身份。它使用固定引擎的 reviver source，不新增宿主操作，沿用 guest heap/fuel 边界；Alternatives—每段程序重写 reviver 重复开销并易错，新增 host parser 扩大跨边界传输。 在本机 2,400 行、20 次交替热运行中，普通/精确文本解析中位时延为 15.26/26.99 ms，WASM 线性内存为 1.625/1.938 MiB；普通解析的 ID 已舍入，此测量是精度成本，不是模型收益或 RSS。 在本机固定 2,400 行、每行一个 64 位 ID 的 20 次热运行中，精度修复前/后的中位时延为 22.46/33.04 ms，WASM 线性内存为 2.50/3.31 MiB；此差异是精确转换的本地成本，不是模型端收益。仅发生整数转换的容器才复制，传输路径在本次交付后释放；私有 wire 随探测派生 heap 缩放；正常返回值交给结果预算与完整 artifact 交付，模型 handoff 使用相同完整结果交付。
 
 ## Provider 策略
 
-- 所有 Provider（包括官方 OpenAI Responses 与 Anthropic Messages）都使用本地 `search_tools` 发现，命中后通过固定 `execute_tools` 执行；路由声明、能力探测和模型名都不会启用 Provider 托管的 Tool Search。Hosted PTC 能力保持原路径。
+- 所有 Provider（包括官方 OpenAI Responses 与 Anthropic Messages）都使用本地 `search_tools` 发现，命中后通过固定 `execute` 执行；路由声明、能力探测和模型名都不会启用 Provider 托管的 Tool Search。Hosted PTC 能力保持原路径。
 - 旧对话中已保存的托管搜索 blocks（Anthropic `server_tool_use` / `tool_search_tool_result`、Responses `tool_search_call` / `tool_search_output`）仍按原样回放，不改写历史。
 - 本地检索异常时会标记下一轮 fail-open 到完整 executable catalog；当前轮的恢复目录仍只列未直接可见成员，避免以降级为由重复展示 wire tools。
 - 小目录直接发送完整 schema，不额外注入任何 gateway 工具。即使目录较大，只要所有 schema 都已 eager 可见，也不会注入无意义的搜索工具。
@@ -127,7 +129,7 @@ Previously saved generic cached search rows may recover their presentation from 
 
 **Cached search presentation:** A cached `search_tools` response retains the same match/availability rows, total count, pagination cursor and fail-open state as a fresh response, including genuine zero-result pages. Fresh execution and cache replay use one server-owned display projection of the unchanged result JSON; a generic “cached result” row is not a catalog match. Malformed cached responses are discarded and the normal handler runs instead. This fixes successful cached searches being displayed as zero matches without changing tool execution authority or the model-facing payload. Re-executing every valid cached search or adding a second cache metadata format was rejected: the retained JSON already carries the required presentation data.
 
-`search_tools` 的模型结果保持机器可读 JSON；前端事件额外携带最小展示投影：工具名、namespace、描述和参数摘要。界面以卡片明确列出本次命中的工具，并标识必填参数、更多分页结果和 fail-open 状态。`execute_tools` 是纯协议适配层，不显示、不计入工具数；真实子工具照常显示成功、错误和审批。子调用尚未生成生命周期事件就被参数校验拒绝时，活动时间线显示“目标子工具已跳过”、稳定错误码、原因和重试提示，而不是显示 `execute_tools 执行失败`；已执行子工具的错误事件始终优先，外壳不得重复报错。未生成子调用的程序错误保留实际 `execute_tools` 身份及错误消息、恢复建议，不再显示已退役的 ToolScript 名称。冷回放前端会从对应 round 的有界 `toolContent` 恢复旧版校验诊断，无法恢复的外壳行才直接过滤。MCP 私有 `_meta`、完整索引字段和权限信息不会进入展示投影。
+`search_tools` 的模型结果保持机器可读 JSON；前端事件额外携带最小展示投影：工具名、namespace、描述和参数摘要。界面以卡片明确列出本次命中的工具，并标识必填参数、更多分页结果和 fail-open 状态。`execute` 的 JSON 批次是协议适配层，不显示、不计入工具数；程序路径保留可见的程序卡片；真实子工具照常显示成功、错误和审批。子调用尚未生成生命周期事件就被参数校验拒绝时，活动时间线显示“目标子工具已跳过”、稳定错误码、原因和重试提示，而不是显示 `execute_tools 执行失败`；已执行子工具的错误事件始终优先，外壳不得重复报错。未生成子调用的程序错误保留实际 `execute_tools` 身份及错误消息、恢复建议，不再显示已退役的 ToolScript 名称。冷回放前端会从对应 round 的有界 `toolContent` 恢复旧版校验诊断，无法恢复的外壳行才直接过滤。MCP 私有 `_meta`、完整索引字段和权限信息不会进入展示投影。
 
 规范化只接受确定的一对一修复，且 live catalog 中的精确名称永远优先。例如仅有大结果续读工具时，`read_artifact(ref=...)` 可规范化为 `read_tool_artifact(artifact_ref=...)`；若真正的 `read_artifact` 同时可用，则不改名。所有修复写入不含参数值的审计记录，最终仍按请求自有 schema 校验。
 
@@ -174,8 +176,9 @@ The observed empty-input `.ref` failure was one avoidable authoring failure;
 better diagnostics alone cannot establish a model's JavaScript proficiency.
 
 **Decision:** `tools.programmaticCalling` is `on` (default) or `off`. Local
-routes keep ordinary tools; the batch tier uses JSON `execute_tools.calls`, and
-discovery uses the same JSON gateway. Independent calls with known arguments
+routes keep ordinary tools; `execute` accepts JSON `calls` in every admitted
+tier, and accepts JavaScript input only in the program tier. Discovery uses
+the same execution action. Independent calls with known arguments
 can run in parallel. Sequential batching preserves order but does not substitute
 prior results into arguments: the model must inspect a prerequisite result
 before supplying dependent arguments. Both interfaces use the same task
@@ -208,9 +211,9 @@ conversations never saw the code action and no adoption evidence accrued.
 Decision: the former default `auto` and explicit `on` resolve identically;
 since the 2026-11-04 owner decision the setting offers only `on` (default) and
 `off`, and a retired `auto` stored on an older task resolves as `on`. Whenever a
-task has executable tools, local routes expose `execute_program` additively
-beside the unchanged ordinary tools; where discovery exposes `execute_tools`,
-it remains a JSON-only recovery path. Request wording, observed history, model
+task has executable tools, local routes expose `execute` additively beside
+unchanged ordinary tools. The same action accepts a JSON-only recovery batch
+when program execution is disabled. Request wording, observed history, model
 names and context windows neither enable nor demote the action. Repeated
 JavaScript authoring failures move one task to the batch tier (the existing
 per-task fallback); coordinator and delegating roots still run no programs.
@@ -246,15 +249,21 @@ These are gateway-only local estimates, excluding ordinary tools and messages,
 not provider billing or live small-model success/latency measurements. Since
 the 2026-11-02 default change, active modes pay the program-surface cost.
 
-**Problem:** Live optional-adoption diagnostics showed programs used after
-ordinary reads, still fetching known inputs sequentially. Compact output alone
-did not reduce total input tokens; a mixed batch/code parameter obscured the
-code action. **Decision:** local program tier exposes `execute_program` with
-one required `code` field. Discovery retains a separate batch `execute_tools`
-gateway. Ordinary tools stay available; the action is not forced. The adapter
-uses the existing gateway normalizer, task catalog, replay ledger, approvals,
-JavaScript engine and settlement. `programmaticCalling=off`, the batch override
-and batch recovery reject programs at execution, including legacy requests.
+**Problem:** Separate `execute_tools` and `execute_program` actions exposed two
+model interfaces over the same execution authority. A previous mixed-object
+schema did not establish that two names improve adoption. **Decision:** expose
+one `execute` action. A strictly validated `{calls}` JSON object is
+a batch; raw input is JavaScript unless it is a JSON object with reserved
+`calls` or `execution` keys. Malformed double-quoted object text, duplicate
+JSON keys, mixed lanes and unknown batch fields fail before any child effect;
+the parser never retries a rejected batch as JavaScript. Function-only
+providers use the `input` string to carry raw bytes; explicitly supported
+Responses Deployments can use a native freeform call. Ordinary direct tools
+stay available. `off`, the batch override, recovery, Coordinator and Delegate
+Mode reject programs at execution, including historical aliases. Frozen Worker
+grants map the unified action back to the precise legacy lane originally
+allowed; no name migration expands authority. Child permissions, approvals,
+ordering, replay identity and settlement remain with the existing pipeline.
 
 `tools.EXACT_NAME(args)` and dynamic property calls through `tools[name]` use the same complete-value
 bridge as `tools.invoke(name,args)`. Property access grants no authority; the
@@ -263,9 +272,11 @@ colliding tools use `invoke`. The namespace is frozen with no prototype;
 `then` is absent to prevent accidental Promise-assimilation calls. Unknown,
 failed or incomplete calls hand evidence back to the model before later effects.
 
-**Alternatives:** more prose in the mixed gateway leaves the ambiguous action;
-forcing gateway-only exposure confounds adoption and harms semantic/direct
-controls. The model interface states operations once and keeps the context guide
+**Alternatives:** restoring two model-facing names duplicates the choice;
+executing every JSON batch inside JavaScript removes the no-code recovery lane;
+heuristically retrying failed parsing as another language risks side effects.
+Forcing gateway-only exposure confounds adoption and harms direct controls.
+The model interface states operations once and keeps the context guide
 focused on cursor traversal, reuse, independent branches and handoff; its complete
 attributed carrier fits 128 local tokens. Repeating the API manual taxes small tasks.
 The [OpenAI code-action guide](https://developers.openai.com/api/docs/guides/tools-programmatic-tool-calling)
@@ -281,7 +292,7 @@ and child receipts. Large retained children could also make a complete answer
 look like an incomplete source preview. Failed code lacked the observed data
 shape needed to correct mistaken properties such as `array.items`.
 
-**Decision:** `execute_program` returns the exact JSON value on success;
+**Decision:** the `execute` JavaScript lane returns the exact JSON value on success;
 statistics remain in native program events and the UI, including failed runs.
 Actual counters precede Store closure; pre-execution refusal has none. On failure it returns
 the typed error and bounded observed input structures, including settled call
@@ -310,9 +321,9 @@ object encoding can make an incorrect computation look successful. Wrapping
 each item of one fan-out in its own sibling program multiplies programs,
 settlements and model handoffs without adding computation.
 
-**Decision:** Prefer a direct tool for one action and `execute_tools` for known
-independent calls. Use `execute_program` for useful aggregation or data-dependent
-workflows. The same steps over several items belong in one program that loops
+**Decision:** Prefer a direct tool for one action and an `execute` JSON batch
+for known independent calls. Use the same action with JavaScript for useful
+aggregation or data-dependent workflows. The same steps over several items belong in one program that loops
 over or `Promise.all`s them within the action's per-program call limit
 (`MAX_TOOL_CALLS` in `lib/tools/program_contract.py`, stated by the action
 description), never one program per item. `tools.invoke` stops the program at a
@@ -416,8 +427,8 @@ and [Cloudflare's composition and control flow guidance](https://developers.clou
 
 **Problem:** The retired hand-written ToolScript subset rejected familiar JavaScript syntax and adds authoring friction before any measured program benefit. **Decision:** `lib/tools/javascript.execute_javascript_program` supplies a separately verified async-function-body engine in a fresh Wasmtime Store and pinned QuickJS-NG WASM reactor. `tools.invoke(name,args)` yields decoded complete evidence; `tools.call` yields receipts, `tools.value` unwraps them, and `Promise.all` sibling calls enter one existing parallel batch callback after the VM yields. The callback ports must still be bound to the owning task gateway; the engine grants no independent catalog or execution authority. Batch preflight rejects the entire group before dispatch if any name, schema, or authority check fails. It returns one receipt per input in the original order: invalid inputs keep their typed error; valid siblings receive `batch_rejected` with the first rejection as `cause`. Attempts count toward the program quota, successes remain zero, and unwrapping hands the actual rejection and progress back to the model. A shortened error-only list is not a valid callback result. Independently settled execution failures still retain any successful sibling receipts; preflight rejection never dispatches those siblings. **Alternative considered:** executing valid siblings despite a preflight error would change existing effect authority; reporting `invalid_result` hides the repairable name/schema error. Both are rejected. `program_contract.py` is the shared evidence, handoff, search-input and bounds owner for the JavaScript runtime. Host terminal signals belong to one instance and escape guest `try/catch/finally` after returning from WASM; they never pass through Wasmtime's process-global callback-exception slot. The private guest bridge preserves original receipt identity and mutations for gateway witness checks; spread/JSON copies do not gain canonical provenance. Guest dynamic evaluation has only the same bounded JS capabilities. There is no module loader, filesystem, process, inherited descriptor, environment, timer or direct network capability.
 
-This adapter is the sole local JavaScript runtime for `execute_program.code`
-and already-admitted `execute_tools.program` calls. The model-facing
+This adapter is the sole local JavaScript runtime for the `execute` program lane
+and already-admitted `execute_program.code` / `execute_tools.program` calls. The model-facing
 schema describes an async JavaScript function body and requires awaiting tool
 evidence before reading it; standard syntax includes destructuring, classes and
 try/catch. No custom syntax repair rewrites submitted code. Authoring failures
@@ -625,9 +636,8 @@ would prohibit valid helper functions. Keeping silent null hides the error;
 throwing away execution statistics would obscure completed effects. Problem: fixed output rejection confused execution with delivery. Decision: returns and model handoffs use heap-scaled wire and canonical artifact/token-budget delivery. Failures project typed errors, recovery actions and bounded diagnostics while retaining child evidence. Alternatives rejected: unbounded guest memory, replaying completed effects, and merely raising a fixed cap.
 
 搜索回执的执行入口由最新 `tool_wire_projection` 决定；缺少该诊断时使用
-已锁定的 wire schema。仅显示 `execute_program` 时，`execute_with` 与 notice
-提供 `await tools.invoke(name, arguments)` 的代码入口；JSON 入口仍显示时
-保留 `execute_tools`。Problem: 固定回执指向未展示的旧入口会诱导无效调用。
+已锁定的 wire schema。新投影的 `execute_with` 指向 `execute`，并始终提供
+JSON 批次提示，即使程序路径已禁用；历史投影继续识别两个旧名称。Problem: 固定回执指向未展示的旧入口会诱导无效调用。
 Decision: 纯检索保持默认兼容，任务适配器传入实际展示入口；权限和 schema
 校验仍在既有流水线。Alternative: 恢复冗余 schema 增加每轮输入，且没有修复
 回执对实际投影的描述。固定策略内保持 schema 稳定，不要求不同策略同形。

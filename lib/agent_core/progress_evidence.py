@@ -86,6 +86,12 @@ def nonretryable_failure_signature(
     from lib.tools.result_surfaces_generated import CONTRACT
     batch_field = CONTRACT['batchFailureArguments'].get(function.get('name'))
     if code == 'tool_batch_failed' and batch_field:
+        if function.get('name') == 'execute':
+            from lib.tools.gateway import normalize_unified_execute_payload
+            try:
+                arguments = normalize_unified_execute_payload(arguments)
+            except ValueError:
+                return None
         if not isinstance(arguments, dict) or not isinstance(arguments.get(batch_field), list):
             return None
         try:
@@ -110,7 +116,7 @@ def nonretryable_failure_signature(
         # Only this declared receipt-correlation field is transport metadata.
         # Keep child order and every business argument, including call_id
         # inside arguments. Never mutate the provider's original call.
-        if function.get('name') == 'execute_tools':
+        if function.get('name') in {'execute', 'execute_tools'}:
             arguments = {**arguments, 'calls': [
                 {key: value for key, value in child.items() if key != 'call_id'}
                 if isinstance(child, dict) else child for child in arguments['calls']]}

@@ -2459,6 +2459,10 @@ _DEFERRED_INDEXES = (
     CREATE INDEX IF NOT EXISTS idx_storage_conversation_changes_attempt
     ON storage_conversation_changes(attempt_id)
     """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_storage_command_receipts_v2_committed
+    ON storage_command_receipts_v2(committed_at_ms)
+    """,
 )
 
 

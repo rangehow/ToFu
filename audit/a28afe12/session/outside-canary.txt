@@ -1,0 +1,1 @@
+Synthetic guard canary only. No user data or credentials.

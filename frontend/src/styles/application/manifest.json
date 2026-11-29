@@ -24,6 +24,7 @@
     },
     { "path": "01-workspace-dock.css", "responsibility": "World workspace shell grid: the office scene with the conversation column docked beside it" },
     { "path": "38-devices-pill.css", "responsibility": "Sidebar Devices status pill and the Devices workspace shell rules" },
+    { "path": "39-welcome-browser-install.css", "responsibility": "Welcome screen browser-extension install recommendation" },
     { "path": "01-message-surfaces.css", "responsibility": "Avatar letter gradients, reading measure, message media, live translation and search result cards" },
     { "path": "01-conversation-review.css", "responsibility": "Completed replies awaiting review in the conversation sidebar" },
 
@@ -33,7 +34,7 @@
     },
 
     { "path": "32-agent-sidebar-dock.css", "responsibility": "Keyed background-agent dock and responsive right-hand rail" },
-    { "path": "35-global-router.css", "responsibility": "Main coordinator (Global Router) card slot, its compact conversation header and the compact Router controls it hosts: Worker model, standing instructions, Act for me and health checks" },
+    { "path": "35-global-router.css", "responsibility": "Main coordinator (Global Router) card slot, its compact conversation header and the compact Router controls it hosts: Worker model, standing instructions and health checks" },
     { "path": "35-router-watchdog.css", "responsibility": "Health checks (Router Watchdog) fold body in the main coordinator's header (one sentence and the way into its chat), and the Watchdog conversation header" },
     { "path": "02-inspector-tool-anchors.css", "responsibility": "inspector tool anchors" },
     {

@@ -325,7 +325,9 @@ def _candidate_line(el):
     text = (el.get('text') or el.get('ariaLabel') or el.get('placeholder')
             or el.get('title') or '')
     sel = el.get('selector', '')
-    return f'  <{tag}> "{text[:60]}" selector: {sel}'
+    # The browser presentation boundary projects the complete text before its
+    # result/snippet budgets; clipping here could leak part of a known secret.
+    return f'  <{tag}> "{text}" selector: {sel}'
 
 
 # ══════════════════════════════════════════════════════════
@@ -444,6 +446,15 @@ def action_receipt(tab_id, before, *, route_key, send):
     if error or not isinstance(result, list):
         return ''
     before_title, before_url, before_ids = before
+    from .presentation import BrowserPresentation, page_display_allowed
+    presentation = BrowserPresentation(route_key[0])
+
+    def display_destination(title, url):
+        # The original URL is the authority input; never authorize its
+        # redacted projection. Working-tab choice and comparisons stay raw.
+        if not page_display_allowed(route_key[0], url):
+            return '[destination withheld by policy]'
+        return f'{presentation.text(title)} ({presentation.url(url)})'
 
     parts = []
     if before_ids is not None:
@@ -466,7 +477,8 @@ def action_receipt(tab_id, before, *, route_key, send):
             new_id = chosen.get('id')
             new_title, new_url = chosen.get('title', ''), chosen.get('url', '')
             remember_work_tab(route_key, new_id)
-            where = f' — {new_title} ({new_url})' if (new_title or new_url) else ''
+            where = (f' — {display_destination(new_title, new_url)}'
+                     if (new_title or new_url) else '')
             more = f' (+{extras} more new tabs)' if extras else ''
             parts.append(
                 f'→ the action opened a NEW TAB #{new_id}{where}{more}. '
@@ -483,16 +495,19 @@ def action_receipt(tab_id, before, *, route_key, send):
         return '\n' + '\n'.join(parts)
     title, url = current.get('title', ''), current.get('url', '')
     if before_url and url and url != before_url:
-        parts.append(f'→ page navigated: {title} ({url})')
+        parts.append(f'→ page navigated: {display_destination(title, url)}')
     elif before_url and url == before_url:
         if title and before_title and title != before_title:
-            parts.append(f'→ same URL, new title: {title}')
+            shown_title = (presentation.text(title)
+                           if page_display_allowed(route_key[0], url)
+                           else '[destination withheld by policy]')
+            parts.append(f'→ same URL, new title: {shown_title}')
         elif not parts:
             # 'same page' is only worth saying when nothing ELSE happened —
             # next to a NEW TAB line it is noise.
             parts.append('→ same page (URL unchanged)')
     elif url:
-        parts.append(f'→ now on: {title} ({url})')
+        parts.append(f'→ now on: {display_destination(title, url)}')
     # Handlers append the receipt straight onto the result line — the
     # leading newline is the historical separator contract.
     return ('\n' + '\n'.join(parts)) if parts else ''

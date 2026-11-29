@@ -175,6 +175,24 @@ def _placed_local_root() -> Path | None:
     return None if root == _data_workspace_root() else root
 
 
+def task_workspace_roots() -> list[Path]:
+    """Every root a managed task checkout may live under, without creating one.
+
+    Recognition differs from creation: a checkout keeps the root it was created
+    in when placement changes, and a data-root fallback is as managed as a
+    placed local checkout. ``_controlled_workspace_roots`` additionally makes
+    the roots, which a command environment must never do.
+    """
+    roots = [Path(data_root()) / 'integration' / 'worktrees', *_local_workspace_roots()]
+    placed = _placed_local_root()
+    if placed is not None:
+        roots.append(placed)
+    configured = os.environ.get('TOFU_INTEGRATION_WORKSPACE_DIR', '').strip()
+    if configured:
+        roots.append(Path(configured).expanduser())
+    return list(dict.fromkeys(roots))
+
+
 def _checkout_estimate(root: Path, revision: str) -> tuple[int, int]:
     """Bytes and inodes a checkout of REVISION writes: its files and their directories."""
     if not _rev(root, revision + '^{tree}'):
@@ -1228,9 +1246,48 @@ def _borrow_index_stat_cache(workspace: Path, index_path: str, *, cancel=None,
     os.utime(index_path, ns=(version.st_atime_ns, version.st_mtime_ns))
 
 
+def _restore_parent_vite_graph(git, env: dict[str, str], parent: str) -> None:
+    """Keep a captured tree's Vite serving graph at its checkpoint parent.
+
+    ``static/vite`` is rebuilt output: a task worktree's build records its own
+    ``node_modules`` depth and moves content hashes on every source change.
+    Staging that graph would put checkout-local bytes in the task delta, where
+    they can only conflict with the receiving checkout's build. The landing
+    rebuilds the graph from the merged sources (``frontend_refresh``), so the
+    delta carries the parent's graph and never a workspace build.
+    """
+    from lib.project_mod.generated_integration import VITE_GRAPH_ROOT
+    current = [path for path in git(
+        ['ls-files', '-z', '--', VITE_GRAPH_ROOT], env=env).stdout.split('\0') if path]
+    entries = {}
+    if parent:
+        for record in git(['ls-tree', '-r', '-z', parent, '--',
+                           VITE_GRAPH_ROOT]).stdout.split('\0'):
+            if not record:
+                continue
+            meta, path = record.split('\t', 1)
+            mode, kind, oid = meta.split()
+            if kind != 'blob' or mode not in ('100644', '100755', '120000'):
+                raise IntegrationError(
+                    f'Checkpoint Vite graph has an unsupported entry: {path}')
+            entries[path] = (mode, oid)
+    if not current and not entries:
+        return
+    if not parent:
+        git(['update-index', '--force-remove', '-z', '--stdin'], env=env,
+            input_text=''.join(path + '\0' for path in current))
+        return
+    zero = '0' * len(parent)
+    records = [f'{entries[path][0]} {entries[path][1]}\t{path}\0' if path in entries
+               else f'0 {zero}\t{path}\0'
+               for path in sorted(set(current) | set(entries))]
+    git(['update-index', '-z', '--index-info'], env=env, input_text=''.join(records))
+
+
 def _alternate_index_tree(workspace: Path, parent: str, index_path: str, *,
                           cancel=None, progress=None,
-                          withheld: list[str] | None = None) -> str:
+                          withheld: list[str] | None = None,
+                          publication_bound: bool = False) -> str:
     """Stage working bytes into a private index; never write the writer's index.
 
     Every command scales with the tree and the volume, so each runs under the
@@ -1242,7 +1299,8 @@ def _alternate_index_tree(workspace: Path, parent: str, index_path: str, *,
     content policy decides first: untracked paths it never versions are left
     unread and appended to ``withheld``, because Git then holds no copy of them.
     """
-    from lib.project_mod.managed_repository import excludes_file, unversioned_paths
+    from lib.project_mod.managed_repository import (
+        checkpoint_credential_patterns, excludes_file, unversioned_paths)
     env = {'GIT_INDEX_FILE': index_path}
 
     def git(args: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
@@ -1275,8 +1333,12 @@ def _alternate_index_tree(workspace: Path, parent: str, index_path: str, *,
     with measure_task_startup('workspace_index_add'):
         unversioned = unversioned_paths(
             workspace, lambda args: git(args, env=env, binary=True).stdout)
-        with excludes_file(unversioned) as excludes:
+        patterns = checkpoint_credential_patterns(
+            lambda args: _git(workspace, args, cancel=cancel,
+                              stall_seconds=GIT_STALL_SECONDS).stdout)
+        with excludes_file(unversioned, patterns) as excludes:
             git(['add', '-A', '--', '.'], env=env, excludes_file=excludes)
+        _restore_parent_vite_graph(git, env, parent)
     if unversioned:
         logger.info('[Integration] staging %s withheld %d untracked path(s) its content '
                     'policy never versions: %s', workspace, len(unversioned),
@@ -1287,7 +1349,8 @@ def _alternate_index_tree(workspace: Path, parent: str, index_path: str, *,
         staged = (git(['diff', '--cached', '--name-only', '--diff-filter=ACMRT', '-z', parent],
                       env=env).stdout
                   if parent else git(['ls-files', '-z'], env=env).stdout)
-        forbidden = _forbidden_checkpoint_paths([p for p in staged.split('\0') if p])
+        forbidden = _forbidden_checkpoint_paths(
+            [p for p in staged.split('\0') if p], publication_bound=publication_bound)
         if forbidden:
             raise IntegrationError('Checkpoint contains forbidden dependency/generated/runtime paths: ' + ', '.join(forbidden))
     with measure_task_startup('workspace_index_tree'):
@@ -1312,11 +1375,12 @@ def _checkpoint_tree(workspace: Path, parent: str, tree: str, task_id: str, *,
         stall_seconds=GIT_STALL_SECONDS).stdout.strip()
 
 
-def _alternate_index_checkpoint(workspace: Path, parent: str,
-                                task_id: str, *, reuse_commit: str = '', cancel=None) -> str:
+def _alternate_index_checkpoint(workspace: Path, parent: str, task_id: str, *,
+                                reuse_commit: str = '', cancel=None,
+                                publication_bound: bool = False) -> str:
     with tempfile.TemporaryDirectory(prefix='tofu-index-') as directory:
         tree = _alternate_index_tree(workspace, parent, str(Path(directory) / 'index'),
-                                     cancel=cancel)
+                                     cancel=cancel, publication_bound=publication_bound)
         return _checkpoint_tree(workspace, parent, tree, task_id, reuse_commit=reuse_commit)
 
 
@@ -1462,7 +1526,14 @@ def checkpoint_workspace(
         parent = (
             workspace_head if reanchored
             else recorded_checkpoint or recorded_base or workspace_head)
-        checkpoint = _alternate_index_checkpoint(workspace, parent, task_id, cancel=cancel)
+        # A project-dispatch workspace is a publication candidate: refuse the
+        # credential names the publication fence rejects, so capture cannot mint
+        # a checkpoint that would be held forever. An ordinary task capture keeps
+        # them available to semantic_gate_paths.
+        from lib.project_dispatch.admission import KEY as dispatch_admission
+        publication_bound = dispatch_admission in (row.get('origin') or {})
+        checkpoint = _alternate_index_checkpoint(
+            workspace, parent, task_id, cancel=cancel, publication_bound=publication_bound)
         with _repo_lock(root_s, cancel=cancel):
             latest = _state.get_workspace(root_s, task_id, user_id=owner_user_id)
             # The terminal delivery intent lives in origin, not base/checkpoint
@@ -1581,6 +1652,12 @@ def _retire_discarded_checkout(root: Path, task_id: str, owner: int, *,
     row = _state.find_workspace(str(root), task_id, user_id=owner)
     if row is None or row['state'] != 'discarded' or not row.get('managed'):
         return ''
+    # A detached background command may still need its checkout and task
+    # scratch. A later delivery pass or explicit retire call reclaims them
+    # once the command has actually exited; parent settlement is not proof.
+    from lib.tasks_pkg.background_commands import task_has_running_commands
+    if task_has_running_commands(task_id=task_id, user_id=owner):
+        return 'kept'
     workspace = Path(row['workspace_path'])
     if not _is_local_checkout(workspace) or not (workspace / '.git').is_file():
         return ''
@@ -1600,7 +1677,7 @@ def _retire_discarded_checkout(root: Path, task_id: str, owner: int, *,
         from lib.project_mod import task_spares
         if not task_spares.recycle(root, workspace, lifecycle_owned=admitted is not None):
             _remove_controlled_worktree(root, workspace, lifecycle_owned=admitted is not None)
-        task_spares.retire_scratch(workspace)
+        task_spares.retire_scratch(workspace, task_id=task_id, user_id=owner)
     except Exception as error:
         logger.warning('[Integration] discarded checkout retained %s: %s', workspace, error)
         return 'kept'
@@ -2272,7 +2349,7 @@ def _worker_loop() -> None:
     # Boot with a full claim so a crash-interrupted claim from the previous
     # process is considered immediately rather than one cadence later.
     boot_claim_pending = True
-    from lib.project_mod import delivery
+    from lib.project_mod import delivery, merge_queue
     from lib.storage.commit_events import subscribe_committed_operations
     # Boot recovery resumes every pending receipt. Later passes follow commits
     # observed by this worker's subscription, errors and rows awaiting action.
@@ -2288,6 +2365,9 @@ def _worker_loop() -> None:
                 progressed = _dispatch_ready_rows() if claim_due else False
                 # Row work runs on per-project lanes; this loop only dispatches.
                 progressed = delivery.resume_due_workspace_deliveries(lanes=True) or progressed
+                # Lane landings are durable intents too: start a repository's
+                # queue driver when its branch or shared branch moved.
+                progressed = merge_queue.resume_due() or progressed
             except StorageError as exc:
                 delivery.request_workspace_delivery_scan(recovery=True)
                 logger.warning(
@@ -2441,9 +2521,10 @@ def stop_worker(timeout: float = 2.0) -> bool:
             if _WORKER is worker:
                 _WORKER = None
     rows_stopped = _wait_for_inflight_rows(max(0.0, deadline - time.monotonic()))
-    from lib.project_mod import delivery
+    from lib.project_mod import delivery, merge_queue
     lanes_stopped = delivery.stop_project_lanes(max(0.0, deadline - time.monotonic()))
-    return stopped and rows_stopped and lanes_stopped
+    queue_stopped = merge_queue.stop(max(0.0, deadline - time.monotonic()))
+    return stopped and rows_stopped and lanes_stopped and queue_stopped
 
 
 def reconcile_candidate_with_head(

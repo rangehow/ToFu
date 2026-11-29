@@ -183,3 +183,71 @@ def test_a_dispatcher_without_a_pacing_lane_does_not_pace():
     state = SimpleNamespace()
     assert _join_paced_send(SimpleNamespace(), _slot(), state) is None
     assert shared_pacer().snapshot() == []
+
+
+def test_subscription_quota_reset_does_not_hold_the_pacing_lane():
+    """A subscription reset belongs to the account/slot cooldown.
+
+    Applying its multi-hour Retry-After to the provider pacer made every
+    later attempt wait silently behind a lane hold even after the account was
+    topped up. Only request-limit evidence may stay on the lane.
+    """
+    from lib.http_transport.provider_pacing import RateSignals, shared_pacer
+    from lib.llm.llm_errors import RateLimitError
+    from lib.llm_dispatch._api_contention import _note_paced_send_refused
+    from lib.llm_dispatch._api_retry_state import DispatchRetryState
+    slot = _slot('cred-subscription')
+    disp = _dispatcher([slot])
+    lane = disp.pacing_lane(slot)
+    refused = shared_pacer().join(lane, window_s=60.0)
+    assert refused.poll()[0] == 0.0
+    state = DispatchRetryState()
+    state.pacing_ticket = refused
+    error = RateLimitError(
+        'OpenCode Go usage limit reached (5-hour, resets in 3h 9m)',
+        status_code=429)
+    assert error.is_subscription_quota is True
+    error.provider_rate_signals = RateSignals(retry_after_s=3 * 3600 + 9 * 60)
+    _note_paced_send_refused(state, error)
+
+    later = shared_pacer().join(lane, window_s=60.0)
+    try:
+        assert later.poll()[0] == 0.0
+    finally:
+        later.cancel()
+
+
+def test_a_long_paced_wait_reports_liveness_and_quota_cause():
+    """A provider-named hold must beat the task liveness clock instead of
+    going silent until the stuck-task reaper kills the turn."""
+    from lib.http_transport.provider_pacing import RateSignals, shared_pacer
+    from lib.llm import AbortedError
+    from lib.llm_dispatch._api_contention import _wait_for_paced_send
+    from lib.llm_dispatch._api_retry_state import DispatchRetryState
+    slot = _slot('cred-held')
+    disp = _dispatcher([slot])
+    lane = disp.pacing_lane(slot)
+    first = shared_pacer().join(lane, window_s=60.0)
+    assert first.poll()[0] == 0.0
+    first.rejected(RateSignals(retry_after_s=60.0))
+    ticket = shared_pacer().join(lane, window_s=60.0)
+    ticks = []
+
+    def _tick(cause):
+        ticks.append(cause)
+        return True
+
+    calls = {'n': 0}
+
+    def _abort():
+        calls['n'] += 1
+        return calls['n'] > 1
+
+    try:
+        with pytest.raises(AbortedError):
+            _wait_for_paced_send(
+                ticket, state=DispatchRetryState(), abort_check=_abort,
+                log_prefix='[t]', wait_tick=_tick)
+    finally:
+        ticket.cancel()
+    assert ticks and ticks[0] == 'quota'

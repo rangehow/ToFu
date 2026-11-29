@@ -15,6 +15,11 @@ from typing import Any
 
 from lib.identity import PrincipalContext, require_user_id
 
+try:
+    import tofu_conversation_sync as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 _CONTRACT = json.loads((Path(__file__).resolve().parents[2] / 'contracts' /
                         'conversation_execution_identity_v1.json').read_text())
 WORKER_EXECUTION_CONFIG_KEY = json.loads((Path(__file__).resolve().parents[2] /
@@ -51,7 +56,7 @@ class ManualDetectAdmission:
         )
 
 
-def public_execution_fields(value: Mapping[str, Any]) -> dict[str, Any]:
+def _python_public_execution_fields(value: Mapping[str, Any]) -> dict[str, Any]:
     """Drop private execution authority without inspecting untrusted values."""
     return {key: item for key, item in value.items() if key not in RESERVED_EXECUTION_FIELDS}
 
@@ -93,7 +98,7 @@ def capture_execution_identity(
     return accepted
 
 
-def bind_accepted_capabilities(config, conversation_id, turn_id, attempt_id):
+def _python_bind_accepted_capabilities(config, conversation_id, turn_id, attempt_id):
     """Consume an issuance marker atomically with durable Attempt creation.
 
     Never restamp a previously bound capability (including copied configs).
@@ -257,3 +262,21 @@ def restore_manual_detect_admission(
     turn_id, attempt_id = binding['turnId'], binding['attemptId']
     verify_durable_detect(principal, conversation_id, turn_id, attempt_id)
     return conversation_id, turn_id, attempt_id
+
+def public_execution_fields(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop private execution authority without inspecting untrusted values."""
+    if _native is not None and isinstance(value, Mapping):
+        return dict(_native.public_execution_fields(
+            dict(value), sorted(RESERVED_EXECUTION_FIELDS)))
+    return _python_public_execution_fields(value)
+
+
+def bind_accepted_capabilities(config, conversation_id, turn_id, attempt_id):
+    """Consume an issuance marker atomically with durable Attempt creation."""
+    if _native is not None:
+        return _native.bind_accepted_capabilities(
+            config, EXECUTION_IDENTITY_CONFIG_KEY, _BINDING_FIELD,
+            list(_BINDING_FIELDS), conversation_id, turn_id, attempt_id)
+    return _python_bind_accepted_capabilities(
+        config, conversation_id, turn_id, attempt_id)
+

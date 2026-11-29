@@ -329,8 +329,11 @@ for safe reruns, secret-file input, mirrors, and machine-readable outcomes.
 
 Open <http://localhost:15000> and configure a provider under **Settings →
 Providers**, or use the existing `LLM_BASE_URL`, `LLM_API_KEYS`, and `LLM_MODEL`
-deployment variables. SQLite is the personal default; PostgreSQL is an explicit
-distributed alternative behind the same storage contract. After the first
+deployment variables. TofuDB is the personal default for new and existing
+installations; an existing SQLite authority keeps serving until the certified
+import moves it, `TOFU_PERSONAL_STORAGE_BACKEND=sqlite` remains an explicit
+override, and PostgreSQL is an explicit distributed alternative behind the same
+storage contract. After the first
 login, install the browser extension below — every browser-facing feature
 depends on it. The Kubernetes
 package remains a single-replica preview; its enforced activation and scaling
@@ -353,16 +356,18 @@ fetch, and it unlocks capabilities the server alone cannot provide:
 - **Cookie-gated file transfer**: a URL that needs your browser cookies streams
   through the extension into bounded server staging.
 
-The same unpacked build supports Chrome and Edge. Open **Settings → Local
-Control** for the canonical install or upgrade action; it detects which
-supported browser is available and opens that browser's own extensions page
-when Tofu and the browser run on the same machine.
+The same unpacked build supports Chrome and Edge. The welcome screen shows a
+one-click **Install browser extension** card until a browser client connects;
+it opens the canonical install/upgrade dialog, which detects which supported
+browser is available and opens that browser's own extensions page when Tofu
+and the browser run on the same machine. The same dialog is also reachable
+from **Settings → Search & Web Access → Install or upgrade extension**.
 
 For a manual local install, enable Developer mode on `chrome://extensions` in
 Chrome or `edge://extensions` in Edge, then load the repository's
 `browser_extension/` directory as an unpacked extension. If the browser runs on
-a different machine from Tofu, use **Settings → Local Control → Download
-extension ZIP** instead; a remote browser cannot read the server's filesystem.
+a different machine from Tofu, use **Download extension ZIP** in the same
+install dialog instead; a remote browser cannot read the server's filesystem.
 
 ## Develop and release
 

@@ -164,6 +164,12 @@ def _execute_task_invocation(
             if conversation_presentation:
                 cfg = run_turn_prelude(task, cfg, tid)
 
+            # A lane command binds this conversation before the turn starts;
+            # resolve the model and assemble tools against that root so every
+            # default path in this Turn is the lane, not the shared checkout.
+            from lib.tasks_pkg.workspace_binding import restore_task_binding
+            cfg = restore_task_binding(task, cfg, force=True)
+
             # ── Provider binding: hard pin + conv affinity
             #    (slice 31 → _provider_binding; cleared in finally).
             bind_provider_and_affinity(task, tid)
@@ -373,10 +379,6 @@ def _execute_task_invocation(
                 from lib.tools.registry import settle_stream_starts
                 settle_stream_starts(task)
             round_num = loop_result.last_round_num
-        # A deferred input translation that completed during the last request
-        # reaches the final view and its replay proof before the Turn settles.
-        from lib.tasks_pkg.input_translation import apply_input_translation
-        apply_input_translation(task, messages, final=True)
         # ── Post-loop success tail (slice 6 → _post_loop.finalize_after_loop).
         finalize_after_loop(
             task,

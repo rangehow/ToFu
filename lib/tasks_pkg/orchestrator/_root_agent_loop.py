@@ -131,10 +131,6 @@ def prepare_round_context(task, messages, *, round_num, tid, model,
     begin_round_reads(task)
     from lib.llm_sanitize.context_sections import next_text_memo_round
     next_text_memo_round()
-    # Before compaction, so a folded history carries the translated input too.
-    with round_prep_step(task, 'inputs.translation'):
-        from lib.tasks_pkg.input_translation import apply_input_translation
-        apply_input_translation(task, messages, round_num=round_num)
     with round_prep_step(task, 'hygiene'):
         run_round_message_hygiene(
             task, messages,

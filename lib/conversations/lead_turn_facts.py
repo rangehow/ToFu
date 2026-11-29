@@ -40,6 +40,10 @@ from lib.weak_lock_pool import WeakLockPool
 # ``_turns_read._TOMBSTONE_RETENTION_MS``, native ``turn.rs`` TOMBSTONE_RETENTION_MS).
 TURN_TOMBSTONE_RETENTION_SECONDS = 7 * 24 * 60 * 60
 
+# ``turn.sync.page``'s own default page bound (storage operations, ``limit`` max 256). A whole-lane walk
+# reads with it; one page per Turn paid a storage round trip for every Turn of a long conversation.
+TURN_PAGE_LIMIT = 64
+
 Facts = Mapping[str, Any]
 
 
@@ -51,7 +55,8 @@ class _Entry:
 
 def _walk(conversation_id: str, owner: int) -> Iterable[Mapping[str, Any]]:
     from lib.turn_lifecycle import lane_turns_newest_first
-    return (row for row, _attempt in lane_turns_newest_first(conversation_id, user_id=owner))
+    return (row for row, _attempt in lane_turns_newest_first(
+        conversation_id, user_id=owner, page_limit=TURN_PAGE_LIMIT))
 
 
 def _delta(conversation_id: str, owner: int, since_ms: int, known: Mapping[str, int]) -> Mapping[str, Any]:

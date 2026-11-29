@@ -4,7 +4,25 @@ Ordinary maxTokens is a cap, not a bound reservation. Native output_tokens is
 already bound. Completion policy remains in the canonical body clamp.
 """
 
+from lib.log import get_logger
 from lib.tasks_pkg.compaction._tokens import _compaction_trigger_threshold, _get_context_limit
+
+logger = get_logger(__name__)
+_COORDINATOR_CONFIG_LOGGED = False
+
+
+def _audit_coordinator_working_set_once(working_set: int) -> None:
+    """Record the owner-sanctioned role policy once, without a per-round write."""
+    global _COORDINATOR_CONFIG_LOGGED
+    if _COORDINATOR_CONFIG_LOGGED:
+        return
+    _COORDINATOR_CONFIG_LOGGED = True
+    try:
+        from lib.log import audit_log
+        audit_log('config_change', change='coordinator_working_set',
+                  working_set_tokens=int(working_set), approved_by='user')
+    except Exception as error:
+        logger.debug('[Admission] coordinator working-set audit skipped: %s', error)
 
 
 def admission_ceiling_for_resolved_output(
@@ -28,8 +46,21 @@ def resolve_admission_budget(task, *, round_num=0, input_tokens=None):
 
     routed = task_context_profile(task)
     window = int(routed['window']) if routed else _get_context_limit(task)
+    # A task's working window never grows mid-flight. A fallback or model
+    # switch to a larger route keeps the window this task already built its
+    # context for; a new conversation adopts the larger route. The cap only
+    # lowers the admission window and never raises a physical limit.
+    previous = (task or {}).get('_contextBudgetDecision')
+    previous_window = (previous.get('contextWindowTokens')
+                       if isinstance(previous, dict) else None)
+    if type(previous_window) is int and 0 < previous_window < window:
+        window = previous_window
+        routed = ({**routed, 'window': window, 'source': 'continuity_window_cap'}
+                  if routed else {'window': window, 'source': 'continuity_window_cap'})
     effective, window_threshold, working_set = _compaction_trigger_threshold(
         task, context_limit=window)
+    if working_set:
+        _audit_coordinator_working_set_once(working_set)
     ceiling = max(1, window_threshold)
     config = (task or {}).get('config') or {}
     requested_output = config.get('maxTokens')

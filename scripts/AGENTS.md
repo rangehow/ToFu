@@ -45,17 +45,22 @@ an undocumented second source of product policy.
   test, never this tree. `--fixture` is required and only hard-link-snapshotted.
   Verify `tests/deploy/test_engine_certify.py`; contract in
   `docs/NATIVE_STORAGE_LIFECYCLE.md` ("Engine certification gate").
-- `git_land.py` preserves committed and uncommitted source ownership separately
-  and runs no tests (owner decision 2026-11-08); generator families and
-  input/output scopes live in `lib/project_mod/generated_integration.py`. Its
-  private merge checkout lives in `lib/project_mod/landing_verification.py`
-  (also the CI merged-result check) and landing notices in
+- `git_land.py` is the thin wrapper over `lib.project_mod.branch_landing`, the
+  landing owner; `lib.project_mod.merge_queue` owns durable landing intents,
+  condition-based retry, repair-Turn dispatch and the per-repository driver.
+  Committed and uncommitted source ownership stays separate; a fast-forward runs
+  no second test ladder, while a non-fast-forward landing verifies the merged
+  result (owner decision 2026-11-28). Generator families and input/output
+  scopes live in `lib/project_mod/generated_integration.py`. The private merge
+  checkout lives in `lib/project_mod/landing_verification.py` (also the CI
+  merged-result check) and landing notices in
   `lib/project_mod/integration_radar.py`. `lane.py` is the thin wrapper over
   `lib/project_mod/lane_cli`; together they create one branch plus a recycled
-  local checkout per unit of work (`lib/project_mod/lanes.py`). Verify
-  both `test_git_land_*.py` suites, `test_landing_verification.py`,
-  `test_impact_selection.py`, `test_lane_cli.py`, `test_integration_radar.py` and
-  the generated task-delta test in `test_integration_delivery.py`.
+  local checkout per unit of work (`lib/project_mod/lanes.py`). Verify both
+  `test_git_land_*.py` suites, `test_landing_verification.py`,
+  `test_impact_selection.py`, `test_lane_cli.py`, `test_lane_sync.py`,
+  `test_merge_queue.py`, `test_integration_radar.py` and the generated
+  task-delta test in `test_integration_delivery.py`.
   Landing removes the worktree, so first let any swarm worker that still uses
   it finish (or stop it). In a FUSE worktree, `Entry '<path>' not uptodate.
   Cannot merge` with no visible diff is stale index stat data (tool-run git

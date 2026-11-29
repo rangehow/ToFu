@@ -123,7 +123,10 @@ authority. A wake refused `lane_busy` waits for the refusing Turn's settlement
 drain (`hold_lane`), a final authority verdict settles the request once
 (`authority_ended`), and a results wake the lane's last completed Turn was
 already told about waits for its request's next settlement (`observe_turn_end`).
-No synthetic human, durable scheduler or new task store. Verify
+The process-local hint is an accelerator: the completed attempt's durable Turn
+settlement (`coordinatorWorkerObservations`) is read after a cross-process
+recovery pass, including the delivering Workers an empty poll observed. No
+synthetic human, durable scheduler or new task store. Verify
 continuation race/Stop/backoff/decision tests, `test_coordinator_wake_lane_events.py`
 and the native Coordinator journey.
 
@@ -138,8 +141,7 @@ adds no poller, count or interval. Each entry is one Watchdog fault episode, res
 Verify `test_coordinator_wake_durability.py` and the storage contention specs.
 
 `request_budget.py` registers the human source account once the accepted input is
-final (an attempt owing a deferred input translation binds at worker entry in
-`lib/tasks_pkg/input_translation.py`) and records occurrences into that same dispatch CAS for
+final (the command translates it before the Turn exists) and records occurrences into that same dispatch CAS for
 usage projection only; it never refuses work for spend. A model dispatch is
 validated live once before its intent is recorded; a tool reservation only
 advances the count, flushed off the tool path one flush at a time. Its authority refusal at

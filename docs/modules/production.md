@@ -18,7 +18,7 @@ This domain is the shared execution layer for long-running “prompt to delivera
 | Shared candidate critic and blind A/B (slides, film, documents) | `lib/production/critic.py` |
 | Capability recipes | `lib/motion_video/`, `lib/slides/`, `lib/longform/` (reports; staged papers/resumes in `lib/longform/documents/`, [`DOCUMENT_PIPELINE.md`](../DOCUMENT_PIPELINE.md)), `lib/research/`, `lib/paper/podcast_engine/` |
 | Binary publication | each capability’s artifact/deliverable service |
-| Headless launch contract, model-free preflight, run outcome taxonomy | `lib/production/deliverable_launch.py`, `contracts/deliverable_launch_v1.schema.json`, CLI `scripts/deliverable_run.py` ([below](#headless-deliverable-launch-contract)) |
+| Headless launch contract, model-free preflight, run outcome taxonomy | `lib/production/deliverable_launch.py`, `contracts/deliverable_launch_v1.schema.json`, CLI `scripts/document_pipeline.py run` ([below](#headless-deliverable-launch-contract)) |
 
 `lib.production` is the only public Python entry point for shared production contracts. A capability imports the specific owner module when it needs a narrow dependency. Historical capability-local copies and import shims are not part of the architecture.
 
@@ -919,8 +919,9 @@ setup/infra failures distinctly from a gate refusal.
 
 **Decision.** One declared contract (`contracts/deliverable_launch_v1.schema.json`)
 and one entry point, `deliverable_launch.launch`, used by
-`scripts/deliverable_run.py <contract.json>`, `scripts/document_pipeline.py run`
-and `run_tofu.py`. The contract declares kind, input files, output directory,
+`scripts/document_pipeline.py run` and `run_tofu.py`. The documented
+deliverable-run wrapper script is not present in this checkout; callers use
+`deliverable_launch.launch` directly. The contract declares kind, input files, output directory,
 model name and routing endpoint, budget (`deadline_s`), owner and extra
 required tools. `load_contract` requires an exact integer `schema_version: 1`
 (not a boolean, float or string) and an exact, case-sensitive string kind

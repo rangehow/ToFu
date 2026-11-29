@@ -15,6 +15,12 @@ from tofu_search.search.rerank import _tokenize
 _SITE = re.compile(r"(?<![\w:])(?P<excluded>-)?site:(?P<scope>[^\s()]+)", re.I)
 
 
+def _mask_quoted_text(text):
+    """Hide quoted operators while preserving positions and quote boundaries."""
+    return re.sub(r'"[^"]*"', lambda match: '"' + ' ' * (len(match.group()) - 2) + '"',
+                  text or '')
+
+
 def site_scopes(query):
     """Only unambiguous standalone site operators constrain result URLs.
 
@@ -23,11 +29,12 @@ def site_scopes(query):
     """
     text = query or ''
     matches = [m for m in _SITE.finditer(text) if text[:m.start()].count('"') % 2 == 0]
-    if re.search(r'\bOR\b', text):
+    operators = _mask_quoted_text(text)
+    if re.search(r'\bOR\b', operators):
         # A site operator outside a parenthesized disjunction is global.
-        prefix = text.split('(', 1)[0] if '(' in text else ''
+        prefix = operators.split('(', 1)[0] if '(' in operators else ''
         global_scope = bool(_SITE.search(prefix))
-        branches = re.split(r'\bOR\b', text)
+        branches = re.split(r'\bOR\b', operators)
         if not global_scope and any(not _SITE.search(branch) for branch in branches):
             return []  # ambiguous branch-local scopes remain engine-owned
     return [(bool(m['excluded']), m['scope'].strip('"\'')) for m in matches]
@@ -62,6 +69,19 @@ _GENERIC_TERMS = frozenset({
 _LINKS_HEADER = '--- Page Links ---'
 _IDENTIFIER = re.compile(r'\b(?:[A-Za-z0-9]+[-_][A-Za-z0-9_-]+|'
                          r'[A-Za-z]+\d[A-Za-z0-9]*|[A-Z]{2,8})\b')
+_DISTINCTIVE_IDENTIFIER = re.compile(
+    r'\b(?:[A-Za-z0-9]+[-_][A-Za-z0-9_-]+|'
+    r'[A-Za-z]+\d[A-Za-z0-9]*|'
+    r'[A-Za-z]+[A-Z][A-Za-z0-9]*|'
+    r'[A-Z]{2,8})\b')
+_QUOTED_PART = re.compile(r'(?:[+-]?[A-Za-z]+:|[+-])?"[^"]*"')
+_SYMBOLIC_IDENTIFIER = re.compile(
+    r'(?<!\w)[A-Za-z][A-Za-z0-9]*(?:\+\+|#)[0-9]*(?![\w+#])')
+_ABSOLUTE_PATH = re.compile(r'/(?:[^/\s]+/)*[^/\s]+/?')
+_GENERIC_IDENTIFIER_TERMS = _GENERIC_TERMS | frozenset({
+    'api', 'cpu', 'gpu', 'http', 'https', 'sql', 'json', 'html', 'css', 'url',
+    'sdk', 'cli', 'llm', 'ai', 'os', 'ui', 'ux', 'id',
+})
 
 
 def fetched_body(result):
@@ -84,9 +104,8 @@ def _contains_subject(subject, text):
 
 
 def _quoted_subjects(query):
-    return [m.group()[1:-1] for m in re.finditer(
-        r'(?:[+-]?[A-Za-z]+:|[+-])?"[^"]*"', query or '')
-        if m.group().startswith('"')]
+    return [m.group()[1:-1] for m in _QUOTED_PART.finditer(query or '')
+            if m.group().startswith('"')]
 
 
 def _subject_anchors(query):
@@ -97,6 +116,114 @@ def _subject_anchors(query):
     return [s for s in phrases + identifiers if query_terms('"' + s + '"')]
 
 
+def _is_distinctive_subject(subject):
+    """Recognize structural identifiers, not quoted prose by quotation alone."""
+    value = str(subject or '').strip()
+    if not value or value.lower() in _GENERIC_IDENTIFIER_TERMS:
+        return False
+    if (_DISTINCTIVE_IDENTIFIER.fullmatch(value) or _SYMBOLIC_IDENTIFIER.fullmatch(value)
+            or _ABSOLUTE_PATH.fullmatch(value)):
+        return True
+    try:
+        parsed = urlsplit(value)
+        return bool(parsed.scheme.lower() in ('http', 'https') and parsed.hostname
+                    and not any(char.isspace() for char in value))
+    except ValueError:
+        return False
+
+
+def _serp_identifier_query(query):
+    """Mask ambiguous quoted prose while retaining strong embedded tokens.
+
+    A hyphenated word in a multiword quote can be prose (e.g. state-of-the-art),
+    not an identifier. Digits, underscores and internal capitals preserve model
+    and product notation without attempting to interpret a phrase's language.
+    The original query and literal evidence are never changed.
+    """
+    def mask(match):
+        part = match.group()
+        if not part.startswith('"') or not any(c.isspace() for c in part[1:-1]):
+            return part
+        words = _DISTINCTIVE_IDENTIFIER.findall(part[1:-1])
+        strong = [word for word in words if any(c.isdigit() for c in word)
+                  or '_' in word or re.search(r'[a-z][A-Z]', word)]
+        strong.extend(_SYMBOLIC_IDENTIFIER.findall(part[1:-1]))
+        return ' ' + ' '.join(strong) + ' '
+    return _QUOTED_PART.sub(mask, query or '')
+
+
+def query_identifiers(query):
+    """Structured query tokens whose total absence marks a SERP unrelated.
+
+    Standalone composite/model/camel-case tokens, symbolic code names, absolute
+    paths and URLs can provide engine-health evidence. A multiword quotation is
+    not itself such an identifier: translated or paraphrased results may omit
+    it. Literal matching elsewhere still uses the original, unmodified query.
+    """
+    gate_query = _serp_identifier_query(query)
+    identifiers = []
+    subject_query = query_subject(gate_query)
+    subjects = (_DISTINCTIVE_IDENTIFIER.findall(subject_query)
+                + _SYMBOLIC_IDENTIFIER.findall(subject_query))
+    subjects.extend(part for part in subject_query.split()
+                    if _ABSOLUTE_PATH.fullmatch(part)
+                    or part.lower().startswith(('http://', 'https://')))
+    for subject in subjects:
+        if _is_distinctive_subject(subject) and subject not in identifiers:
+            identifiers.append(subject)
+    for subject in _quoted_subjects(gate_query):
+        if _is_distinctive_subject(subject) and subject not in identifiers:
+            identifiers.append(subject)
+    return identifiers
+
+
+def unrelated_serp_evidence(query, results):
+    """Evidence that a whole engine batch shares no distinctive query token.
+
+    Returns ``None`` unless the query names at least one identifier and not a
+    single row's title, snippet, destination URL or received provider body
+    contains any of them. That is the shape of an engine's locale/anti-bot
+    fallback page (trending or regional content served under the requested
+    query), never a judgement that the subject does not exist. This is
+    lexical engine-health evidence only; per-row relevance still does not
+    treat URLs as subject evidence.
+    """
+    rows = [row for row in (results or ()) if isinstance(row, dict)]
+    identifiers = query_identifiers(query)
+    if not rows or not identifiers:
+        return None
+    # Each OR branch is an alternative. An identifier in only one branch is
+    # not a mandatory subject in the others. For grouped/ambiguous expressions
+    # this may retain noise as candidates, but cannot falsely reject a branch.
+    text = query or ''
+    operators = list(re.finditer(r'\bOR\b', _mask_quoted_text(text)))
+    if operators:
+        starts = [0] + [match.end() for match in operators]
+        ends = [match.start() for match in operators] + [len(text)]
+        if any(not query_identifiers(text[start:end])
+               for start, end in zip(starts, ends, strict=True)):
+            return None
+    titles = [str(row.get('title') or '') for row in rows]
+    # This decides whether the engine answered the query at all, not whether a
+    # row is relevant: a provider-crawled body or destination URL that names a
+    # distinctive identifier proves the engine did search it. (Per-row
+    # relevance still treats URLs as non-evidence.) Normalize each row once.
+    normalized = [f" {_normalized(' '.join((title, str(row.get('snippet') or ''),
+                                             str(row.get('url') or ''),
+                                             str(row.get('full_content') or ''))))} "
+                  for title, row in zip(titles, rows, strict=True)]
+    normalized_ids = [f" {_normalized(subject)} " for subject in identifiers]
+    if any(identifier in row for identifier in normalized_ids for row in normalized):
+        return None
+    return {
+        'reason': 'unrelated_serp',
+        'query': str(query or ''),
+        'identifiers': identifiers,
+        'result_count': len(rows),
+        'titles': [title[:160] for title in titles[:5]],
+    }
+
+
 def _classify_text(query, text):
     terms = query_terms(query)
     matched = terms & set(_tokenize(text))
@@ -104,6 +231,10 @@ def _classify_text(query, text):
     anchors = [s for s in subjects if _contains_subject(s, text)]
     identifier_subjects = [s for s in subjects if any(c.isdigit() for c in s)]
     identifier_present = not identifier_subjects or any(s in anchors for s in identifier_subjects)
+    # A generic shared term such as "atomics" cannot verify a different
+    # symbolic language. Evaluate in this source, not the URL or Page Links.
+    symbolic = _SYMBOLIC_IDENTIFIER.findall(query_subject(_serp_identifier_query(query)))
+    symbolic_present = not symbolic or any(_contains_subject(s, text) for s in symbolic)
     quoted = set(_quoted_subjects(query))
     # Bare all-caps generic acronyms (API, CPU, ...) cannot independently
     # establish a substantive multi-term subject. Concrete model IDs, quoted
@@ -114,8 +245,11 @@ def _classify_text(query, text):
     coverage = len(matched) / len(terms) if terms else 0.0
     # Short subjects need no universal exact-AND. Longer queries need either
     # concrete subject evidence or multiple terms with meaningful coverage.
-    strong = identifier_present and (subject_present or bool(matched and (
-        (len(terms) <= 2 and not _quoted_subjects(query)) or
+    # Term overlap cannot establish a quoted phrase when its literal is absent
+    # or reordered. Alternative OR branches are assessed separately below.
+    quoted_present = all(_contains_subject(subject, text) for subject in quoted)
+    strong = identifier_present and symbolic_present and quoted_present and (subject_present or bool(matched and (
+        (len(terms) <= 2 and not quoted) or
         (len(matched) >= 2 and coverage >= 0.4 and
          (len(terms) < 4 or matched - _GENERIC_TERMS)))))
     return {
@@ -226,14 +360,21 @@ def classify_relevance(result, query):
 def is_established_evidence(result):
     """Whether an annotated result may be delivered as evidence, not a candidate.
 
-    Weak or absent lexical evidence leaves a result an unverified candidate,
-    except a fetched body in another script than the query, which stays
-    readable evidence because lexical overlap cannot judge it.
+    Weak or absent lexical evidence leaves a result an unverified candidate.
+    For unquoted, non-identifier queries the existing cross-language fetched-body
+    path keeps uncertain material readable; structured subjects and quotations
+    require actual lexical evidence.
     """
     if result.get('relevance') not in ('weak_match', 'unverified'):
         return True
-    return bool(result.get('full_content')
-                and (result.get('relevance_evidence') or {}).get('cross_language'))
+    evidence = result.get('relevance_evidence') or {}
+    # Neither a different script nor fetching establishes a quoted literal or
+    # technical subject. In a mixed batch, a useful row must not promote a
+    # completely unrelated cross-script page to the primary result pool.
+    query = evidence.get('query')
+    if _quoted_subjects(query) or query_identifiers(query):
+        return False
+    return bool(result.get('full_content') and evidence.get('cross_language'))
 
 
 def annotate_relevance(result, query):
@@ -243,6 +384,10 @@ def annotate_relevance(result, query):
     evidence. ``relevance_evidence`` explains concrete terms and source coverage.
     """
     evidence = classify_relevance(result, query)
+    # Keep the provider and exact query beside the verdict so a delivered row
+    # explains where it came from even after formatting/compaction.
+    evidence['provider'] = str(result.get('source') or '')
+    evidence['query'] = str(query or '')
     result['relevance'] = evidence['status']
     result['relevance_evidence'] = evidence
     return result

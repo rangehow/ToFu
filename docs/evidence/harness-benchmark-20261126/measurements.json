@@ -1,0 +1,180 @@
+{
+  "measured_at_utc": "2026-11-26T17:52:33Z",
+  "measured_at_local": "2026-11-27T01:52:33+08:00",
+  "scope": "read-only snapshot; data/tofu.db opened with mode=ro; logs read with rg -a",
+  "boards": {
+    "board_heads": 8,
+    "board_tasks": 190,
+    "by_status": {
+      "completed": 133,
+      "in_progress": 27,
+      "pending": 8,
+      "cancelled": 22
+    },
+    "in_progress_blockers": {
+      "active_dispatch": 16,
+      "next_action": 5,
+      "needs_external_resource": 1,
+      "none": 5
+    },
+    "in_progress_older_than_6h": {
+      "next_action": 3,
+      "needs_external_resource": 1,
+      "age_hours": 11.9
+    },
+    "completed_older_than_24h": 12,
+    "completed_with_linked_assignment_by_boardTaskKeys": 0,
+    "active_rows_with_board_lastEvidenceAt": 0
+  },
+  "dispatch": {
+    "documents": 2212,
+    "documents_at_profile_query": 2224,
+    "profile_writePaths_non_empty": 411,
+    "profile_writePaths_dot_only": 411,
+    "profile_writePaths_specific": 0,
+    "documents_with_non_empty_boardTaskKeys": 0,
+    "current_board_task_keys": 190,
+    "intersection_dispatch_keys_and_current_board_keys": 0
+  },
+  "reaper": {
+    "stuck_no_progress_log_lines": 93,
+    "stuck_no_progress_line_kind": "REAPED task reached finalize",
+    "burst_log_copies": 3,
+    "burst_log_lines": 87,
+    "historical_log_lines": 6,
+    "burst_unique_tasks": 29,
+    "full_window_unique_tasks": 35,
+    "burst_first_at": "2026-11-26 16:27:36",
+    "burst_last_at": "2026-11-26 17:08:47",
+    "full_window_first_at": "2026-11-24 20:01:49",
+    "full_window_last_at": "2026-11-26 17:08:47",
+    "after_fix_1751_local": 0,
+    "after_fix_1940_local": 0,
+    "quota_wait_phase_log_lines": 339,
+    "rotated_file_with_retry_wait_ge_1800s": {
+      "path": "logs/app.log.2026-11-26.00004",
+      "trace_count": 104,
+      "retry_wait_ge_1800s": 15
+    },
+    "fix_commits": [
+      {
+        "sha": "2ea88251",
+        "committed_at": "2026-11-26T17:51:36+08:00",
+        "subject": "fix(tasks): make a provider quota wait a first-class, resumable state"
+      },
+      {
+        "sha": "5fa658e0",
+        "committed_at": "2026-11-26T19:40:09+08:00",
+        "subject": "fix(tasks): bind provider waits to the invocation, not just the chat stream"
+      }
+    ]
+  },
+  "board_status_source_fix": [
+    {
+      "sha": "3115e7c5",
+      "committed_at": "2026-11-25T11:30:11+08:00",
+      "subject": "Fix task-board active dispatch status validation"
+    },
+    {
+      "sha": "c9ed13c7",
+      "committed_at": "2026-11-25T11:36:14+08:00",
+      "subject": "Document active dispatch validation and cover queued evidence"
+    }
+  ],
+  "latency": {
+    "warm_ttfr_ms": {
+      "median": 102,
+      "p95": 120,
+      "source": "docs/HARNESS_PERFORMANCE.md:76-110"
+    },
+    "settle_after_last_response_ms": {
+      "median": 14.3,
+      "p95": 17.3,
+      "source": "docs/HARNESS_PERFORMANCE.md:76-110"
+    },
+    "prefix_breaks": {
+      "count": 0,
+      "compared_requests": 930,
+      "source": "docs/HARNESS_PERFORMANCE.md:76-110"
+    },
+    "steady_noop_round_ms": {
+      "tofu_median": 45.8,
+      "tofu_p95": 57.4,
+      "codex_median": 38.3,
+      "source": "docs/HARNESS_PERFORMANCE.md:1422-1430"
+    },
+    "twenty_sessions_round_ms_after_shards": {
+      "range": "125-221",
+      "second_turn_range": "99-127",
+      "source": "docs/HARNESS_PERFORMANCE.md:381-386"
+    },
+    "cold_start_seconds": {
+      "serverctl_start_to_both_hosts_ready_median": 7.4,
+      "range": "6.5-8.8",
+      "suite_execution_host_runs": "8.1/7.9/7.3",
+      "target": 2.0,
+      "source": "docs/HARNESS_PERFORMANCE.md:1628-1637,1918-1929"
+    }
+  },
+  "standing_harness_metrics": {
+    "source": "docs/METRICS.md:98-116",
+    "M1_owner_interventions_per_day": {
+      "baseline": 16.1,
+      "target": 3.0
+    },
+    "M2_owner_needed_actions_ratio": {
+      "baseline_percent": 0.13,
+      "target_percent": 0.03
+    },
+    "M3_worker_start_success_percent": {
+      "baseline": 95.0,
+      "target": 99.5
+    },
+    "M3_worker_start_latency_p50_p95_seconds": {
+      "baseline": [26, 1285],
+      "target": [10, 60]
+    },
+    "M4_mttr_minutes": {
+      "baseline_median": 157,
+      "target_median": 15
+    },
+    "M5_completed_delivered_per_day": {
+      "baseline": [89.0, 44.4],
+      "target": "failed+interrupted <= 5% of finished; >=90% file-changing completions delivered"
+    },
+    "M6_cost_per_completed_task_usd": {
+      "baseline": 124.36,
+      "target": 60
+    },
+    "M7_coordinator_turn_success_percent": {
+      "baseline": 88.3,
+      "target": 99.0
+    },
+    "M7_coordinator_availability_percent": {
+      "baseline_all": 93.7,
+      "baseline_worst": 80.9,
+      "target": 99.5
+    }
+  },
+  "commands": [
+    "git status --short",
+    "git show -s --format='%ci %h %s' 2ea88251 5fa658e0 3115e7c5 c9ed13c7",
+    "rg -a -o '^2026-[0-9-]+ [0-9:]+.*stuck_no_progress' logs/app.log* | sed -E 's/^([^ ]+ [^ ]+).*/\\1/' | sort",
+    "rg -a 'stuck_no_progress' logs/app.log* | awk '$1\" \"$2 > \"2026-11-26 17:51:00\"' | wc -l",
+    "rg -a -c 'waitingQuotaReset|stream.phase.waitingQuotaReset|subscription quota' logs/app.log* | awk -F: '{s+=$2} END{print s+0}'",
+    "SELECT namespace, count(*) FROM storage_records GROUP BY namespace",
+    "SELECT record_key, value_json FROM storage_records WHERE namespace='project.coordinator.progress.v1'",
+    "SELECT record_key, value_json FROM storage_records WHERE namespace='project.dispatch.documents.v2'",
+    "SELECT record_key, value_json FROM storage_records WHERE namespace='project.coordinator.progress.history.v1'"
+  ],
+  "unverified": [
+    "Codex CLI resume/fork and exact approval commands were not verified from official CLI docs in this environment (blocked/403).",
+    "Devin session sleep/resume and machine snapshot semantics beyond browser profile were not specified by the fetched docs.",
+    "GitHub Copilot coding agent exact progress states and notification timing were not specified by the fetched docs.",
+    "Claude Code agent teams file ownership enforcement beyond the documented recommendation was not verified.",
+    "ToFu M1-M7 were not recomputed for the current week; the standing 2026-11-06..13 baseline is cited.",
+    "The post-fix reaper observation window is about 7.7 hours, not 7 days.",
+    "The cause of zero boardTaskKeys (model never passes the optional field vs. DB docs predating the feature) is not established.",
+    "Path-overlap delivery-conflict baseline and owner-conversation-open counts were not measured."
+  ]
+}

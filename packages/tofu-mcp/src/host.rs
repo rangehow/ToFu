@@ -529,6 +529,12 @@ impl Host {
                 .bridge(owner_param(params)?)
                 .get_breaker_state(str_param(params, "name")?)
                 .unwrap_or(Value::Null)),
+            "retry_failed_first_connect" => {
+                let config = params.get("config").cloned().unwrap_or(Value::Null);
+                self.bridge(owner_param(params)?)
+                    .retry_failed_first_connect(str_param(params, "name")?, &config);
+                Ok(Value::Null)
+            }
             "lifecycle_state" => Ok(self
                 .bridge(owner_param(params)?)
                 .lifecycle_state(str_param(params, "name")?)),

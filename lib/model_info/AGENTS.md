@@ -13,6 +13,11 @@ The admission and ownership contract is `docs/MODEL_REGISTRATION.md`.
 - `capability_taxonomy.py` owns capability meaning, model kinds, media price
   units and chat exclusion; verify
   `tests/model_routing/test_capability_taxonomy_parity.py` after changing it.
+- `catalog_supply.py` owns which provider `/models` rows are chat supply, from
+  the provider's own `type`, `api` face and plan-usage declarations. Discovery,
+  provider creation and catalog sync call it; verify
+  `tests/model_routing/test_catalog_supply.py` and
+  `tests/providers/test_provider_catalog_sync.py`.
 - `media_model_facts.json` holds maintained official media facts per exact
   Creator/Model identity, each with a checked date and HTTPS sources;
   `media_facts.py` validates it against the model-routing schema definitions.

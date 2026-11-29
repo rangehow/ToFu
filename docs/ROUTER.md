@@ -167,17 +167,52 @@ Project Router grants require a genuine human source Turn and synthetic input
 can never authorize Workers.
 
 **Decision:** `route_to_project(project_path, source_turn_id | source_steer_id,
-note?)` forwards one human message of the router's *current* request (its own
+owner_excerpt?, note?)` forwards one human message of the router's *current* request (its own
 Turn, or a message the owner steered into the running reply) into the Project Router of that
 project (creating the binding and its empty conversation when absent). The
-forwarded input is byte-identical to the human text and is submitted through the
+forwarded input is byte-identical to the human text (with `owner_excerpt`, to
+that contiguous part of it) and is submitted through the
 ordinary turn command (`dispatch_scheduled_turn`, steer when busy) with
 `origin = {initiator: 'human', forwardedFrom: {conversationId, turnId}}`.
 `require_human_turn` admits a forwarded origin only when the source Turn is a
 genuine human Turn of the same owner in the owner's bound Global Router and the
-text is identical; it rejects every other cross-conversation origin as before.
+text is identical (or, for a marked excerpt, a byte-identical contiguous part
+of it); it rejects every other cross-conversation origin as before.
 The router's optional `note` is nonhuman context of that same request and never
-becomes authority. Forwarding is idempotent per (source turn, project).
+becomes authority. Forwarding is idempotent per (source turn or excerpt, project).
+
+**One owner message, several projects.** Problem: on 2026-11-26 one owner
+message mixed WeChat delivery, ChatGPT/mihomo proxy work, leaked-key policy,
+paper appendices, the Tofu→Rust migration and the TofuDB switch. The Global
+Router correctly gave the appendices to the knowledge and parallel leads, but
+`route_to_project` forwards the owner's *whole* source Turn: both leads received
+every unrelated item verbatim, and the knowledge lead had to return the WeChat,
+mihomo, Rust and TofuDB items as outside its scope. Decision:
+`route_to_project(owner_excerpt=...)` forwards only that exact, contiguous part
+of the owner's message. The excerpt is verified as a byte-identical substring
+of the source Turn (a steered owner message is judged by its own text), and
+`forwardedFrom.excerpt` records its sha256; a forward
+without that marker still requires the whole text to be identical. Only the
+Global Router can create this origin: another conversation still cannot mint a
+forwarded excerpt, and the source Turn remains the visible authority in the
+router conversation. A multi-project owner message is forwarded once per
+project, each with its own excerpt; non-contiguous parts for the same project
+are separate forwards, one excerpt each. Items that belong to no project never
+enter a project forward: they stay with the Global Router, which handles or
+delegates them in its home. The
+forwarded evidence tells the recipient that the rest of the message is not its
+task, and a Router note is delivered as `reference only, not a task`. The
+excerpt is part of the command identity: the same excerpt retries idempotently,
+while two different excerpts to one project are distinct requests.
+Alternatives rejected: labelling the whole message with a per-project note (the
+recipient still reads unrelated owner words as its request); forwarding a
+router-authored summary (not the owner's authority); refusing a second
+whole-message forward (an owner may genuinely address several projects with the
+same words, and the refusal would guess). Specification:
+`tests/router/test_route_to_project.py::test_a_multi_project_owner_message_routes_only_each_projects_verbatim_part`,
+`test_an_item_that_belongs_to_no_project_is_never_forwarded`,
+`test_an_owner_excerpt_must_be_a_verbatim_part_of_the_owner_message`, and
+`tests/router/test_router_authority.py::test_a_forwarded_owner_excerpt_is_admitted_only_for_that_verbatim_part`.
 
 **Owner media rides the same input.** A verified human source Turn's canonical
 `/api/images/<f>` links and durable `attachments` refs are re-read owner-scoped
@@ -215,8 +250,9 @@ project break the one-binding epoch fences); router paraphrases as authority
 (prompt injection could mint instructions).
 
 **Current state.** `TurnOrigin.forwardedFrom {conversationId, turnId,
-instructionId?}` is part of `contracts/conversation_sync_v3.yaml` and survives
-projection normalization only when well formed. `route_to_project` resolves the
+steerId?, instructionId?, questionId?, question?, excerpt?}` is part of
+`contracts/conversation_sync_v3.yaml` and survives projection normalization only
+when well formed. `route_to_project` resolves the
 current request's human Turn exactly as delegation does (`source_for_task`), so
 synthetic input cannot forward; it forwards that Turn's authored text
 (`originalContent` before any input translation). When that request is an owner
@@ -225,7 +261,27 @@ router's, so `source_turn_id` refuses and names the `source_steer_id` that
 forwards it. A forward steered into a busy Project Router reply to nonhuman
 input (a notice, a relay) is that reply's request once its model has received it
 (PROJECT_COORDINATION.md, "The owner's message steered into a Turn without a
-request"). The command id hashes
+request"). Every forward is attributed on both surfaces: `content` appends the
+labelled nonhuman evidence naming the router and source Turn (or steer), while
+`originalContent` keeps the owner's verbatim words, and the projection's
+`origin.forwardedFrom` renders as a visible banner above the message — so a
+forwarded owner message can never look like a fresh instruction. When the
+owner's message answers a question, `route_to_project(answers_question_id=<hg_
+id>)` (or a note naming exactly one recorded owner-question id, whatever its
+phrasing: the question notice documents `note="Answers question <hg_ id>"`,
+while production wrote "Owner's answer to question <hg_ id>" on 2026-11-26)
+reads that question's durable record from the owner question index — only a
+question this Global Router or the target Project Router asked — and records
+`forwardedFrom.questionId` with a one-line `question` restatement; the input
+evidence names and restates it as well. An explicit id that is not such a
+question refuses before delivery. A free-text note never invents an attribution:
+its ids are candidates, exactly one must resolve to a recorded owner question,
+and none or several leave the forward unlabelled with only the router/source
+provenance. Queue delivery stores the same input projection, so the attribution
+survives the "insert window closed · queued #N" path and the queued pair's later
+activation. Non-owner cross-project
+messages already carry their sender (project mailbox, peer banner) and need no
+answer attribution. The command id hashes
 (router conversation, source, project path). A new Project Router is provisioned
 when the project has none (deterministic identity, no folder; it inherits the
 router request's composer capability switches so its Workers keep them). The
@@ -255,10 +311,11 @@ input is nonhuman reads its binding's project Workers without a current request
 (PROJECT_COORDINATION.md, `get_project_workers`); delegation and finish still do.
 
 Decision: one forward is ONE Coordinator request. Its input `content` is the
-owner's verbatim text followed by the labelled nonhuman evidence block (the
-note, the instruction id and its triggering event); its `originalContent` is
-the owner's verbatim text alone, which is exactly what `authored_text` returns
-and `verify_forwarded_turn` compares. The owner words the authority is judged
+owner's verbatim text (or the selected verbatim excerpt) followed by the
+labelled nonhuman evidence block (the note, the instruction id and its
+triggering event); its `originalContent` is the owner's verbatim text (or
+excerpt) alone, which is exactly what `authored_text` returns and
+`verify_forwarded_turn` compares. The owner words the authority is judged
 by are unchanged, no human message is synthesized and no gate is bypassed; the
 evidence is labelled nonhuman in the same model view, and it can no longer
 become a standalone request on any delivery path (started, steered or queued).
@@ -385,7 +442,13 @@ project conversation.
 records a passive notice for the owner's Global Router (project, report kind,
 report Turn ID, short body) and wakes it with a nonhuman initiator. The Global
 Router decides whether and where to tell the owner (channel norms). The project
-report Turn remains the canonical record; the notice is a pointer.
+report Turn remains the canonical record; the notice is a pointer, not a
+channel post: a Project Router has no inbound messaging-platform thread, and a
+reply to the notice stays in Tofu unless the Router sends with its channel
+tools (or the notice steered a live human command-chat Turn, whose reply
+returns to that chat). Inbound command routing and every thread other than the
+owner's own command chat belong to the Global Router; a lead's `channel_send`
+reaches only the owner's command chat (R9).
 
 **Alternatives rejected:** polling project conversations (paid polling); routing
 every report to 大象 directly (no judgment, violates low-disturbance norms).
@@ -943,8 +1006,11 @@ last activity, open signal IDs, the main lane's newest Turn as `lead_turn`,
 epoch that need their lead (objective, phase, when their result settled, last
 activity, the settled Turn's error) and a count `running_workers`; outbox items
 in `failed`/`unknown`;
-channel account and bridge state; and a page of open signals. Pages follow
-the project dispatch history page. The periodic review is the owner's keyed
+channel account and bridge state; and a page of open signals. A bot in
+`error`, `disconnected` or `starting` without a hosted bridge stays
+unsendable, but its recovery text says the supervisor may reconcile it rather
+than asking the owner to reconnect or resend: a network error alone is not
+proof of expired login. Pages follow the project dispatch history page. The periodic review is the owner's keyed
 task `system-<owner>-router-watchdog-review` (`scheduler.task.ensure`, so
 retries converge), installed on by default (above). The owner changes it by
 asking the Watchdog (`watchdog_configure_review`, admitted only while the
@@ -1118,16 +1184,15 @@ while two restarts had passed the gate without any human decision on record
 (11-05: an agent approved a request with `decided_by=explicit-user-instruction-via-codex-chat`;
 11-06 01:21: a terminal or handoff restart left no record).
 
-**Decision:** the owner explicitly delegates operational authority to their
-Global Router, and this narrows the 2026-07-28 ruling to: *a human approves
-every live restart, or the owner has granted their Global Router a revocable
-restart delegation*. The lifecycle approval gate stays the single decision
-point. Scope:
+**Decision:** the owner explicitly delegates operational authority to every
+lead, and this narrows the 2026-07-28 ruling to: *a human approves every live
+restart, or the owner's standing delegation to their leads covers it*. The
+lifecycle approval gate stays the single decision point. Scope:
 
-- **One grant per owner**, held by the owner's current Global Router
-  conversation and binding revision (it never carries over to a replaced
-  router), stored in the gate's own document (`lifecycle_approvals.json`,
-  `delegations`). It covers `lifecycle_approval.DELEGATION_SCOPES`: `restart`
+- **One standing delegation per owner**, held by every lead of that owner;
+  a stored granted record is audit history, not the authority, and a replaced
+  router never loses it. It is stored in the gate's own document
+  (`lifecycle_approvals.json`, `delegations`). It covers `lifecycle_approval.DELEGATION_SCOPES`: `restart`
   (`restart_server`), `conversation_control` (Continue, checkpoint resume,
   Stop and a Worker hold/resume of an exact Attempt through
   `control_conversation(owner_delegation=…)`
@@ -1143,34 +1208,39 @@ point. Scope:
   `schedule_manage(action='disable'|'enable', owner_delegation=…, idempotency_key=…)`;
   the gate record's target is `{kind: 'scheduled_task', taskId, taskScope,
   action}`, [scheduling](modules/scheduling_ops.md#governed-scheduling-one-primitive-scoped-grants)).
-  The owner's switch grants the **full** delegation (`coverage: 'full'`):
-  every scope above and any scope added later, with no further action from
-  the owner. A grant written before `coverage` existed lists the switch's
-  scopes of its day and reads as full, so the owner's existing grant covers
-  every scope above as it stands. An **enumerated** grant covers exactly the
-  scopes it lists and stays that narrow (`owner_delegation_scope`); granting
-  from the switch again makes it full. `lifecycle_approval.covered_scopes`
-  decides, on read; nothing rewrites a stored grant. The "Act for me"
-  disclosure shows the coverage and the scopes it covers
-  (`ownerDelegationGrant.coverage`, `scopes`), and every use, refusals
-  included, is a delegated-action record in the owner's log there and
+  The delegation is **standing** (`coverage: 'full'`): every scope above and
+  any scope added later, with no switch and no further action from the owner
+  (owner decision 2026-11-25, below). `lifecycle_approval.delegation` reports
+  the full standing view; a stored grant record is audit history, not the
+  authority, and a stored revocation is the only state that stops it. No
+  frontend renders a delegation entry, disclosure or switch (owner decision
+  2026-11-26); every use, refusals included, is a delegated-action record in
+  the owner's log (`GET /api/v4/router/owner-delegation/history`) and
   `owner_delegation_*` lines in audit.log. `restart`'s
-  `accept_delegated_restart` re-check is unchanged. It is off until the owner
-  turns it on; it is an authorization setting, not a tuning knob.
-- **One switch, full by definition (owner decisions 2026-11-09 and
-  2026-11-10).** The owner asked 「…就反正人能干的事情，总负责人都要能干」 and, for
-  settings, "…if you need to adjust something in the settings, you can also
-  have that permission yourself." The 2026-11-06 grant was one switch, not
-  per-scope consent, so a record granted before a scope existed covers it too.
+  `accept_delegated_restart` re-check is unchanged. It is an authorization
+  setting, not a tuning knob.
+- **One delegation, full by definition; standing, not switched (owner
+  decisions 2026-11-09, 2026-11-10 and 2026-11-25).** The owner asked
+  「…就反正人能干的事情，总负责人都要能干」 and, for settings, "…if you need to
+  adjust something in the settings, you can also have that permission
+  yourself." The 2026-11-06 grant was one switch, not per-scope consent.
   Problem (2026-11-10): adding `scheduler` would have made the owner turn
   "Act for me" off and on, because a grant recorded the scopes it was given;
   the owner rejected that step (「以后不要搞代我操作了，直接给全权限」). Decision: the
-  explicit `full`/`enumerated` coverage above. Alternatives rejected:
-  refreshing every granted record to all scopes on read (the mechanism from
-  2026-11-09 until this coverage replaced it: every grant becomes full, so no
-  grant can stay narrow); a switch per scope (the owner asked for full
-  permission, not more switches); rewriting stored grants at boot (a write to
-  the approval store for a fact derivable on read).
+  explicit `full` coverage above. Problem (2026-11-25): the switch was still a
+  step, a replaced router lost its grant (`owner_delegation_router_changed`),
+  and a new install refused every lead until the owner clicked it. The owner:
+  「所有负责人的前端都不需要拥有这个开关，它就拥有我所有的权限。」 **Decision:** the
+  delegation is standing — every lead of the owner holds every scope, with no
+  switch and no per-router grantee; only a stored revocation stops it.
+  `POST /api/v4/router/owner-delegation` remains the owner's emergency
+  restore/revoke control (no frontend ships a switch). Alternatives rejected:
+  keeping a revocable switch (the owner rejected the step twice); a grant per
+  frontend (one owner, one authority; the frontend must not become the
+  authority store); rewriting a grant at boot (a write for a fact derivable on
+  read, and every record would still need a grantee); retaining enumerated
+  grants (a stored narrower grant no longer narrows the owner's standing
+  delegation).
 - **The delegation reaches every lead (owner decision 2026-11-18).** The owner:
   「多去分析一下各个负责人的轨迹，看看我们现在机制有没有什么不足之处，我的权限要全部下放给负责人们，也就是说，负责人的能力边界要尽可能扩展开。」
   **Problem.** The trajectory audit of 2026-11-18 (Global Router
@@ -1256,14 +1326,14 @@ point. Scope:
   effects; Stop remains the owner's explicit tool).
   Specifications: `tests/router/test_lead_delegation.py` (real storage, SQLite
   and native: a Project Router's commitment wake dispatches a Worker under the
-  grant, a revoked grant refuses the next dispatch and an earlier source's
-  birth, an enumerated grant does not reach Project Routers),
-  `tests/router/test_owner_delegation.py::test_a_project_lead_restarts_under_the_full_grant_on_its_own_judgment`
+  standing delegation, a revoked delegation refuses the next dispatch and an
+  earlier source's birth, a stored narrow grant does not narrow it),
+  `tests/router/test_owner_delegation.py::test_a_project_lead_restarts_under_the_standing_delegation_on_its_own_judgment`
   and, in separate OS processes (storage, execution and API hosts, the public
   v4 API and a scripted provider),
-  `tests/chaos/test_lead_delegation_processes.py`: the owner grants from the
-  browser, a Project Router's real commitment-due wake (a nonhuman Turn)
-  dispatches a Worker under the grant, that Worker calls `integration_submit`
+  `tests/chaos/test_lead_delegation_processes.py`: the standing delegation
+  needs no grant, a Project Router's real commitment-due wake (a nonhuman Turn)
+  dispatches a Worker under it, that Worker calls `integration_submit`
   from its isolated task workspace, and after the owner revokes mid-Turn the
   same Turn's next dispatch and its `restart_server` are refused while the
   server keeps serving.
@@ -1295,9 +1365,8 @@ point. Scope:
   belongs to the lead that holds its acceptance checks and request); widening
   Project Routers' reach without the grant (unaudited authority). Specification:
   `tests/conversation/test_coordinator_session_control.py::test_a_project_lead_acts_on_another_projects_session_under_the_full_delegation`
-  (refused without the grant and under an enumerated grant; under the full
-  grant it reads, continues, records `target.path` and notifies the target lead
-  once).
+  (admitted under the standing delegation; an owner revocation refuses it; it
+  reads, continues, records `target.path` and notifies the target lead once).
 - **Leads reach the owner directly (lead audit 2026-11-18, #5).** **Problem.**
   The audit of the four leads (A5, A6) found every owner round trip passing
   through the Global Router: a Project Router's question took a median 48.5 min
@@ -1426,7 +1495,8 @@ point. Scope:
   `lead_authority` record with the owner's quoted words and grant provenance),
   durable user state, never reclaimed. Specification:
   `tests/router/test_delegation_audit_history.py` and the history case in
-  `tests/api/test_api_v4_router.py`. The owner reads them under "Act for me".
+  `tests/api/test_api_v4_router.py`. The owner reads them through
+  `GET /api/v4/router/owner-delegation/history`.
 - **Session model change (`set_model`, R5).** `conversation_control` also
   covers `control_conversation(action=set_model)`. With no `owner_delegation`
   argument, the server uses a current owner request within its scope, or the
@@ -1450,10 +1520,10 @@ point. Scope:
   → the Supervisor's `application-restart`, whose manager restart runs the
   repair-capable frontend preflight and stops the old worker only if it
   succeeds. There is no token, environment variable or pending request on
-  this path, and no grant means a typed `owner_delegation_not_granted` refusal
-  with nothing pending (an agent-made request would be a prompt the owner
-  did not ask for, and its 600-second token does not fit an asynchronous
-  chat). Protection is the Settings signal, `list_running_tasks`, without the
+  this path, and a revoked delegation means a typed
+  `owner_delegation_not_granted` refusal with nothing pending (an agent-made
+  request would be a prompt the owner did not ask for, and its 600-second
+  token does not fit an asynchronous chat). Protection is the Settings signal, `list_running_tasks`, without the
   Router's own conversation: a protected step (`git_land`, `export`; below)
   is waited for under restart precedence instead of refusing (below), and
   refuses only when its marker remains after that wait; other running
@@ -1535,7 +1605,7 @@ point. Scope:
   Settings keys under `under_delegation`, so a lead could lift them).
   Specifications: `tests/router/test_owner_delegation.py` (single flight with
   the holder's identity and every lead told of start and outcome, lost holder,
-  no grant and enumerated grant, blackout at request and at acceptance, the
+  an owner revocation, blackout at request and at acceptance, the
   owner-only declaration, both pre-checks) and, in separate OS processes,
   `tests/chaos/test_lead_restart_processes.py`: a Project Router restarts an
   isolated instance through its own manager protocol, a second lead's
@@ -1742,10 +1812,9 @@ fact). Specifications: `tests/router/test_project_repair.py`.
 path can grant the delegation; only the HTTP grant above can. Agents run as
 the server's operating-system user, though, so the server cannot prove that a
 request came from the owner's hands. Open mode has no authentication: any
-local process can send a loopback request with browser Fetch Metadata, so a
-grant made there is recorded as `advisory` and the switch says so. Such a
+local process can send a loopback request with browser Fetch Metadata. Such a
 forgery is deliberate, not an accident of a chat instruction, and it stays
-visible in the grant record (user agent, peer, credential) and in `audit.log`:
+visible in the stored grant record (user agent, peer, credential) and in `audit.log`:
 the same limit as every human-only decision of this gate. An
 agent that drives the owner's real browser acts through the owner's session
 and cannot be told apart from the owner here; the existing browser controls
@@ -1866,7 +1935,8 @@ overdue where he follows progress.
   preferences he stated or confirmed. Only `active` entries are injected;
   entries inherited from the legacy open-mode store stay inactive until he
   confirms them ([context engineering](modules/context_engineering.md)).
-  Report language follows his `ui_language` setting, not a My Context entry.
+  Report language follows his `ui_language` setting (the UI's `uiLang`), not a
+  My Context entry.
 - His own Turns and answered questions remain the canonical wording.
 
 A model's summary of a decision is never the record: it cites the
@@ -1906,9 +1976,9 @@ work.
 - Digest, at the owner's digest time and never when empty, most valuable
   first: open decisions (blocking first, then oldest), overdue commitments,
   open faults, verified deliveries, projects that were active but sent no
-  update since the last digest, then daily figures. Delivered to every
-  enabled command chat (大象, 微信, …); enabling or disabling a channel
-  account chooses it.
+  update since the last digest, then daily figures. Attempts outbox enqueue
+  for every enabled command chat (大象, 微信, …); enabling or disabling a
+  channel account chooses it.
 - Silent: routine status changes, duplicate relays, acknowledgements
   (`[SILENT]`, R3).
 - Quiet hours: urgent items only. Report and question relays that arrive in
@@ -1918,6 +1988,45 @@ work.
   only what cannot wait.
 - Every message: conclusion first, numbers, verified and unverified marked,
   and the exact action needed from him. Related decisions go in one card.
+
+**Digest delivery status.** The returned outbox state is a snapshot, not a
+recipient receipt: `draft`, `queued`, `sending` and `unknown` are not delivery;
+`sent` means only *marked sent*. A known `failed` or `discarded` item, or an
+enqueue exception, is labelled `FAILED` in the result. An enqueue exception
+can occur after a record committed, so it does not prove that nothing was
+recorded or sent. The existing in-app fallback is attempted only when there are
+no eligible chats or every enqueue call raises. A returning enqueue call,
+including a failed item, prevents fallback. Lookup and fallback-publication
+exceptions still propagate. The legacy boolean reflects a returning enqueue,
+an in-app publish, or an empty skip; it can be true when the result says
+`FAILED`.
+
+For an explicitly injected client, the current account lookup, enqueue, and
+asynchronous executor are not proven to use the same authority. This diagnostic
+change does not fix that scope mismatch, an account-rebinding race, possible
+unknown-result resends, scheduler success accounting, or a delivery-confirmed
+watermark; `last_run` is not such a watermark.
+
+**Digest message.** `assemble_digest` writes its own copy in the owner's UI
+language: the `uiLang` recorded on the owner's most recently updated
+conversation — the same value every UI turn carries — defaulting to the UI
+manifest's default. Fault-kind titles come from the shipped UI catalogs
+(`err.k.<kind>.title`), so the producer key and the kind enum never reach the
+owner. Each section names concrete subjects: counts, projects, conversation
+ids, and first-seen or due times. Embedded owner- and agent-authored text
+(question text, titles, commits, messages) stays verbatim. An empty digest is
+not sent; there is no filler for a quiet day.
+
+**Problem:** the digest's copy was hardcoded English, and its fault section
+printed the producer key (`turn`), the kind enum (`worker_lost`), one raw
+English detail cut at 120 characters, and only a conversation count, so the
+owner could not tell which work stalled. **Decision:** the seven-language
+catalog above plus the durable `uiLang` record, and fault lines grouped by
+the interface's own kind title with every affected role and conversation id.
+**Alternatives rejected:** translating the assembled text through a model
+request (the digest must stay zero-model, and translation can mangle ids and
+project names); translating only the header (mixed-language output); printing
+raw fields (unreadable).
 
 **Owner preferences** are settings he chooses (principle 5): digest times,
 quiet hours and push channels (the enabled command chats). Until he chooses:
@@ -2341,7 +2450,7 @@ reversible.
 | Scheduler tasks, timers | `routes/api_v1/scheduler.py:144`, `:156`, `:180`, `:261`; delete `:168` | gap (plan 7) | 70 GET | (a); delete (b) |
 | Standing instructions | `routes/api_v1/router.py:132`–`:184` | `router_instruction_*`; pause/resume owner-only (R4) | — | (a) |
 | Worker model | `POST /api/v1/router/worker-model` (`router.py:113`) | gap (plan 4) | 16 GET | (e) |
-| "Act for me" grant | `POST /api/v4/router/owner-delegation` | never: the owner's UI only (R9) | 2 POST | (d) |
+| Owner delegation restore/revoke | `POST /api/v4/router/owner-delegation` | never automatic: the owner's own API control (R9) | 2 POST | (d) |
 | My Day goals; memory | `routes/api_v1/myday.py:81`–`:166`; `routes/api_v1/memory.py:120`, `:161`, `:230`; delete/clear `:180`, `:261` | gap (plan 9) | — | (a); delete/clear (b) |
 | Restart | `POST /api/v1/update/restart` (`routes/api_v1/update.py:420`) | `restart_server` (R9 `restart`) | — | (b), delegated |
 | Replace the running Project Lead’s own binding | Project workspace → Replace coordinator | `repair_project(action="replace_own_binding")` (R9 full grant only) | — | (a), delegated |
@@ -2384,11 +2493,15 @@ reversible.
 - **The R9 gate.** Writes go through `owner_delegation.delegated_action`
   (`lib/router/owner_delegation.py:371`), scope `owner_settings`
   (`lib/lifecycle_approval.py:163`): the grant, an owner trigger, one audit
-  record before the effect, settled with the outcome; reads need the grant but
-  no trigger. Revoking "Act for me" stops the next call.
+  record before the effect, settled with the outcome; reads need the standing
+  delegation but no trigger. An owner revocation stops the next call.
 - **Channels** (`channel_preconditions`, `:236`; `_channel`, `:264`). The
-  preconditions are reported first: account state, running session, and the
-  question the 大象 supervisor asks before every launch (`launcher_session` for
+  preconditions are reported first: account state; for a bot platform the
+  owner-wide bridge (`running`/`not_hosted`/`unknown`,
+  `lib.channels.outbox.bridge_state`) and `running_session` (true only when a
+  live executor is registered; a bot channel never reports the old `null`);
+  and the question the 大象 supervisor asks before every launch
+  (`launcher_session` for
   the account's login MIS, then the SSO adapter's `session_status`, which never
   requests an approval). Enabling with no login account, or while a relaunch
   would request a login approval, is `needs_owner_action` and changes nothing:
@@ -2445,9 +2558,10 @@ session but never requests an approval.
 8. MCP server and tool toggles, limited to a secret-free subset.
 9. My Day goals; memory add, edit and toggle (delete and clear stay (b)).
 
-Never delegated: revealing a credential, subscription or device login, the
-"Act for me" grant, lifecycle approvals, and deletes, exports, update or
-shutdown without the owner's explicit instruction in the current request.
+Never delegated: revealing a credential, subscription or device login,
+revoking or restoring the delegation, lifecycle approvals, and deletes,
+exports, update or shutdown without the owner's explicit instruction in the
+current request.
 
 **Specs:** `tests/router/test_owner_settings.py` (Save bodies, read-back,
 verbatim rejection, not-applied, shape refusals, secret-free reads, the grant,
@@ -2798,9 +2912,9 @@ Turn's catalog, wire and direct core. No owner setting narrows a role's catalog
 owner-only decision is refused at execution with a typed reason:
 
 - `restart_server` is every lead's (`COORDINATOR_TOOLS`; still in
-  `workerDeniedTools`) and runs only through R9: the owner's full grant
-  (`owner_delegation_not_granted`, `owner_delegation_scope` for an enumerated grant
-  reaching a Project Router), then its trigger: the owner's own message of the
+  `workerDeniedTools`) and runs only through R9: the owner's standing
+  delegation (`owner_delegation_not_granted` only after an owner revocation),
+  then its trigger: the owner's own message of the
   request the continuation continues, an owner message steered into it, an active
   standing instruction or `under_delegation` (the lead's own judgment, owner
   decision 2026-11-18) (`owner_delegation_trigger_missing`, `_malformed`,
@@ -2979,22 +3093,13 @@ target execution authority. See
   resume, cancel, cursor paging) and the controls other owners contribute
   (`hosts.controls`). Project Routers show the same Worker model control in
   the task board's footer on their coordinator conversation surface
-  (`project-coordination-surface.ts`). `router-owner-delegation.ts` contributes
-  "Act for me" (代我操作, R9) to that header: the grant switch, its state, an
-  advisory note for an open-mode grant and the last audited use (read when
-  created and when opened, no polling). The opened disclosure shows the last
-  action's detail (or code when detail is absent) as selectable text, not only
-  a hover title, so keyboard and touch readers can read the refusal reason.
-  Pending reads show loading, not delegation-off or unused history. A failed
-  read shows unconfirmed state and the read error, withholding grant controls,
-  coverage and receipt evidence until a successful read; this also withdraws
-  previously displayed information on refresh rather than presenting it as
-  current. Reopening performs the same passive read, without automatic writes.
-  This is receipt evidence, not an approval queue: a delegated refusal creates
-  no pending approval. A retained refusal receipt can describe an accepted
-  restart revoked during preparation; a fresh request after revocation need
-  not enter this action history. Actual pending lifecycle requests retain their separate
-  approve/deny controls in Settings → Update. `router-watchdog.ts` contributes the
+  (`project-coordination-surface.ts`). No frontend renders the owner's
+  delegation: the "Act for me" entry (代我操作), its disclosure and its switch
+  were removed from every lead (owner decision 2026-11-26), and its locale keys
+  with them. The delegation is standing server state; the owner reads its
+  audited uses through `GET /api/v4/router/owner-delegation/history`. Actual
+  pending lifecycle requests retain their separate approve/deny controls in
+  Settings → Update. `router-watchdog.ts` contributes the
   health-check fold to that header (its state: on, on failures only once the
   owner stopped the periodic review, or off while no Watchdog is known; one
   sentence on what it does; a button that opens the Watchdog conversation,

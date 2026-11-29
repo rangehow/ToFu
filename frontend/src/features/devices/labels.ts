@@ -1,6 +1,38 @@
 /** Localized labels of the devices vocabulary: one literal i18n key per value, so the catalog gate sees each. */
 import { t } from '../../i18n';
-import { ageParts, type DefaultKind, type DeviceKind, type DeviceState, type Tier } from './model';
+import { ageParts, isGeneratedName, type CapabilityReason, type DefaultKind, type DeviceKind, type DeviceRow, type DeviceState, type Tier } from './model';
+
+/** What the owner calls this kind of device when it has no meaningful name. */
+export function roleLabel(kind: DeviceKind): string {
+  switch (kind) {
+    case 'self': return t('devicesPage.role.self');
+    case 'computer': return t('devicesPage.role.computer');
+    case 'server': return t('devicesPage.role.server');
+    case 'browser': return t('devicesPage.role.browser');
+  }
+}
+
+/** The row's name: an owner-chosen name when there is one, otherwise the job the device does. */
+export function deviceDisplayName(row: DeviceRow): string {
+  return isGeneratedName(row.name) ? roleLabel(row.kind) : row.name;
+}
+
+export function kindGroupHint(kind: DeviceKind): string {
+  switch (kind) {
+    case 'self': return '';
+    case 'computer': return t('devicesPage.kindHint.computer');
+    case 'server': return t('devicesPage.kindHint.server');
+    case 'browser': return t('devicesPage.kindHint.browser');
+  }
+}
+
+export function capabilityReasonLabel(reason: CapabilityReason): string {
+  switch (reason) {
+    case 'home': return t('devicesPage.abilities.reason.home');
+    case 'device': return t('devicesPage.abilities.reason.device');
+    case 'unsupported': return t('devicesPage.abilities.reason.unsupported');
+  }
+}
 
 export function kindGroupLabel(kind: DeviceKind): string {
   switch (kind) {

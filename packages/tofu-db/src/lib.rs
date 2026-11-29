@@ -143,6 +143,7 @@ mod rate_limit_migration;
 mod raw_archive;
 pub mod receipt;
 mod receipt_migration;
+mod receipt_retention;
 mod recent_project;
 mod recovery_profile;
 pub mod release_signature;

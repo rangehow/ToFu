@@ -67,7 +67,7 @@ def test_settings_oauth_opening_lifetime(browser, live_server, scenario):
         modal = page.locator('#settingsModal')
         expect(modal).to_be_visible(timeout=20000)
         page.locator('.settings-tab[data-tab="oauth"]').click()
-        page.get_by_role('button', name='ChatGPT', exact=True).click()
+        page.get_by_role('button', name='Codex subscription', exact=True).click()
         login = page.locator('#oauthCodexLoginBtn')
         expect(login).to_be_enabled()
         if scenario in ('device_egress_blocked', 'device_egress_network'):
@@ -103,7 +103,7 @@ def test_settings_oauth_opening_lifetime(browser, live_server, scenario):
             expect(feedback).to_have_text('Loading…')
             assert pending
             pending.pop().fulfill(status=400, json={'error': 'synthetic private diagnostic'})
-            expect(feedback).to_have_text('OAuth Login · Failed to load')
+            expect(feedback).to_have_text('Subscriptions · Failed to load')
             expect(feedback).not_to_contain_text('synthetic private diagnostic')
             expect(login).to_be_enabled()
             return
@@ -120,7 +120,7 @@ def test_settings_oauth_opening_lifetime(browser, live_server, scenario):
         opening.click()
         expect(modal).to_be_visible()
         page.locator('.settings-tab[data-tab="oauth"]').click()
-        page.get_by_role('button', name='ChatGPT', exact=True).click()
+        page.get_by_role('button', name='Codex subscription', exact=True).click()
         if scenario == 'device_reopen':
             expect(page.locator('#oauthCodexStatus')).to_have_class('oauth-status-badge authenticated', timeout=10000)
             assert state['reads'] >= 3

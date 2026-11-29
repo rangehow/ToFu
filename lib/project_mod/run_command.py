@@ -451,6 +451,20 @@ def _get_cmd_env(cwd=None, credential_env=None, strip_credential_vars=None,
     env['PYTHONUNBUFFERED'] = '1'
     if os.name != 'nt':
         env.setdefault('TERM', 'dumb')
+    # The lane CLI binds a lane to the conversation that created it; the task
+    # layer restores that record on the next tool call. These are command
+    # identity, never authority: the binding only changes this conversation's
+    # project roots and is revalidated against the repository's lane registry.
+    if task:
+        conversation = str(task.get('convId') or '')
+        if conversation:
+            env['TOFU_CONV_ID'] = conversation
+        task_id = str(task.get('id') or '')
+        if task_id:
+            env['TOFU_TASK_ID'] = task_id
+        owner = str(owner_user_id or '')
+        if owner:
+            env['TOFU_USER_ID'] = owner
 
     # The caller resolved this additional set from the same strict vault
     # snapshot as the selected overlay. No vault I/O happens here.
@@ -565,16 +579,38 @@ def _get_cmd_env(cwd=None, credential_env=None, strip_credential_vars=None,
         from lib.tools.tool_cache_retention import command_uv_cache
         env.setdefault('UV_CACHE_DIR', command_uv_cache(cache_root))
     apply_tool_paths(env, cache_root=cache_root)
-    # The project's declared persistent toolchains (tofu.toolchains.json); a
-    # malformed declaration raises, which refuses the command with its reason.
-    from lib.project_mod.toolchains import apply_project_toolchains
-    apply_project_toolchains(env, root)
     from lib.tasks_pkg.conversation_delivery import storage_free_runtime
     if root and not storage_free_runtime(task or {}):
         from lib.project_mod.task_spares import checkout_scratch
         scratch = checkout_scratch(root)
         if scratch is not None:
-            env['TMPDIR'] = scratch
+            # A managed task checkout cannot silently reuse an installer's
+            # persistent package cache: uv and pip write cache entries even
+            # when every install target is in scratch. Each task gets its own
+            # caches under its command scratch, removed with the checkout.
+            # A project toolchain declaration below may still name persistent
+            # caches/tool directories explicitly.
+            from lib.tools.process_environment import tool_cache_defaults
+            from chromium_env import playwright_registry
+            scratch = os.path.abspath(scratch)
+            # Playwright derives its registry from XDG_CACHE_HOME; pin the
+            # registry this command would have used before redirecting it.
+            registry = playwright_registry(env)
+            for key in ('TMPDIR', 'TMP', 'TEMP'):
+                env[key] = scratch
+            task_caches = tool_cache_defaults(os.path.join(scratch, 'cache'))
+            for key in ('UV_CACHE_DIR', 'XDG_CACHE_HOME', 'npm_config_cache',
+                        'PIP_CACHE_DIR'):
+                env[key] = task_caches[key]
+            env['NPM_CONFIG_CACHE'] = task_caches['npm_config_cache']
+            if registry and playwright_registry(env) != registry:
+                env['PLAYWRIGHT_BROWSERS_PATH'] = registry
+    # The project's declared persistent toolchains (tofu.toolchains.json); a
+    # malformed declaration raises, which refuses the command with its reason.
+    # Applied after task caches so an explicit declaration keeps its persistent
+    # install path, while undeclared caches stay task-local.
+    from lib.project_mod.toolchains import apply_project_toolchains
+    apply_project_toolchains(env, root)
     # A server activation marker does not identify the command's interpreter.
     env.pop('VIRTUAL_ENV', None)
     env.pop('PYTHONHOME', None)
@@ -1436,7 +1472,11 @@ def tool_run_command(base, command, timeout=None, stdin_callback=None, task=None
         from lib.tools.tool_cache_retention import invokes_package_installer, schedule_prune
         if invokes_package_installer(command):
             from lib.project_mod.abs_path_guard import is_restricted
-            if not is_restricted():
+            # A managed checkout's installers wrote only its task-local caches;
+            # the shared tool cache is not their retention owner.
+            from lib.project_mod.task_spares import _scratch_path
+            managed_checkout = bool(base) and _scratch_path(Path(base)) is not None
+            if not is_restricted() and not managed_checkout:
                 from lib.tools.process_environment import tool_cache_root
                 schedule_prune(tool_cache_root())
     return redaction.text(result)

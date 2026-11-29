@@ -4,7 +4,10 @@ The golden file pins the extraction output of the implementation that was
 current when the corpus was captured (trafilatura + BeautifulSoup path), with
 the library versions that produced it. ``tests/test_native_html_corpus.py``
 compares the Python reference and the native kernel against it when the same
-library versions are installed, and against each other always.
+library versions are installed, and against each other always. The recording
+binds the Python oracle explicitly: a native extension present in the
+recording environment must never become the fixture that is supposed to
+catch native defects.
 
 Usage: python3 record_html_corpus_golden.py [--check]
 """
@@ -31,7 +34,9 @@ def versions():
 
 
 def extract_all():
-    from tofu_search.fetch.html_extract import extract_html_text
+    from tofu_search.fetch import html_extract
+    html_extract._assemble_document = html_extract.PYTHON_KERNELS['_assemble_document']
+    extract_html_text = html_extract.extract_html_text
     manifest = json.loads((CORPUS / 'manifest.json').read_text())
     cases = {}
     for page in manifest['pages']:

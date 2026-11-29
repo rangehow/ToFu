@@ -137,8 +137,8 @@ def bind_source_account(task, *, repository=None, expected_input=None):
 
     Call it once the accepted input is final: the account pins the human
     source Turn's projection revision. ``expected_input`` is the
-    ``(turnId, projectionRevision)`` a deferred translation verdict settled
-    for the model view; a source that changed since then refuses.
+    ``(turnId, projectionRevision)`` the accepted attempt's worker settled for
+    its model view; a source that changed since then refuses.
     """
     from lib.identity import PrincipalContext
     from lib.tasks_pkg.coordinator_policy import coordinator_scope

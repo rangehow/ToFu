@@ -9,10 +9,15 @@ import json
 
 from lib.durable_worker import WorkerProtocolError
 
+try:
+    import tofu_conversation_sync as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 _CONTRACT = 'tofu.conversation-cancel/v1'
 
 
-def encode_cancellation(reason='', detail=''):
+def _python_encode_cancellation(reason='', detail=''):
     if not isinstance(reason, str) or not isinstance(detail, str):
         raise TypeError('conversation cancellation cause must be text')
     if not reason:
@@ -21,7 +26,7 @@ def encode_cancellation(reason='', detail=''):
                       ensure_ascii=False, separators=(',', ':'))
 
 
-def decode_cancellation(value):
+def _python_decode_cancellation(value):
     if not isinstance(value, str):
         raise WorkerProtocolError('conversation cancellation cause must be text')
     if value in ('', 'user_stop'):
@@ -37,3 +42,22 @@ def decode_cancellation(value):
             or not isinstance(payload.get('detail'), str)):
         raise WorkerProtocolError('invalid conversation cancellation envelope')
     return payload['reason'], payload['detail']
+
+def encode_cancellation(reason='', detail=''):
+    if not isinstance(reason, str) or not isinstance(detail, str):
+        raise TypeError('conversation cancellation cause must be text')
+    if _native is not None:
+        return _native.encode_cancellation(reason, detail)
+    return _python_encode_cancellation(reason, detail)
+
+
+def decode_cancellation(value):
+    if not isinstance(value, str):
+        raise WorkerProtocolError('conversation cancellation cause must be text')
+    if _native is not None:
+        try:
+            return _native.decode_cancellation(value)
+        except ValueError as error:
+            raise WorkerProtocolError('invalid conversation cancellation envelope') from error
+    return _python_decode_cancellation(value)
+

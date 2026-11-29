@@ -211,7 +211,7 @@ def test_changes_preserve_order_identity_notes_and_open_promises(board):
     assert after['board']['tasks'] == [tasks[0], dict(task, status='completed'), tasks[2], new_task]
     assert progress.read()['taskKeys'][:3] == keys
     assert progress.read()['commitments'][0]['state'] == 'kept'
-    with pytest.raises(ValueError, match='revision'):
+    with pytest.raises(ValueError, match='board changed'):
         progress.publish(b.scope, {'expected_revision': 1, 'changes': [
             {'title': task['title'], 'status': 'pending'}]})
     assert progress.read()['board'] == after['board']
@@ -305,7 +305,7 @@ def coordinator_tool(board, monkeypatch):
 
 def test_coordinator_tool_publishes_through_the_bound_scope(coordinator_tool):
     result = coordinator_tool.run({})
-    assert result['revision'] == 1 and result['task_count'] == 3 and result['changed'] is True
+    assert 'revision' not in result and result['task_count'] == 3 and result['changed'] is True
     refused = coordinator_tool.run({}, {'summary': 'ok', 'tasks': [{'title': 'x', 'status': 'waiting_on_user'}]})
     assert 'Invalid task board at tasks/0/status' in refused['error'] and refused['execution_started'] is False
 
@@ -460,7 +460,7 @@ def test_auto_translating_coordinator_publishes_for_its_reading_language(coordin
     t = coordinator_tool
     task = {'config': {'autoTranslate': True, 'uiLang': 'zh'}}
     result = t.run(task)
-    assert sorted(result) == ['changed', 'next_step', 'plan', 'revision', 'task_count'] and result['changed']
+    assert sorted(result) == ['changed', 'next_step', 'plan', 'task_count'] and result['changed']
     assert t.targets == ['Chinese'] and t.scheduled == [(7, '/project', _PROGRESS_SCOPE, 'Chinese')]
     # An unchanged board schedules again: that retries a translation that failed before.
     assert t.run(task)['changed'] is False
@@ -483,7 +483,9 @@ def test_automatic_turns_follow_the_conversations_reading_language(coordinator_t
     t = coordinator_tool
     t.settings.update(autoTranslate=True, uiLang='ja')
     t.run({'config': {KEY: {'assignmentId': 'continuation'}, 'autoTranslate': False}})
-    t.run({'config': {'model': 'without-translation-keys'}})
+    next_task = {'config': {'model': 'without-translation-keys'}}
+    t.run(next_task, {'read': {}})
+    t.run(next_task)
     assert t.targets == ['Japanese', 'Japanese']
     assert [call[3] for call in t.scheduled] == ['Japanese', 'Japanese']
 
@@ -631,7 +633,7 @@ def test_checklist_and_task_board_are_one_progress_source(board, coordinator_tas
         {'title': 'Release 0.19.0', 'status': 'completed', 'progress': 'Pushed to all three remotes.'},
         {'title': 'Write the release notes', 'status': 'in_progress', 'progress': 'Drafting highlights.'},
         {'title': 'Announce in the group', 'status': 'cancelled'}]})
-    assert result['revision'] == 2 and result['changed'] is True
+    assert 'revision' not in result and result['changed'] is True
     _assert_one_progress_source(b, c.task)
     assert c.task['_todoState']['explanation'] == 'Released; writing the notes.'
     assert c.task['_todos'] == [{'content': 'Release 0.19.0', 'status': 'completed'},
@@ -664,7 +666,7 @@ def test_large_board_tool_keeps_complete_checkpoint_and_a_compact_receipt(board,
               'blocker': {'kind': 'next_action', 'action': f'Start outcome {index}'}} for index in range(150)]
     request = {'summary': '完整摘要' * 600, 'tasks': tasks}
     result = c.run(c.task, request)
-    assert result['task_count'] == 150 and result['revision'] == 1
+    assert result['task_count'] == 150 and 'revision' not in result
     assert tasks[-1]['title'] not in result['plan'] and request['summary'] not in result['plan']
     assert 'update_task_progress(read={})' in result['plan']
     checkpoint = c.task['_todoState']
@@ -700,7 +702,7 @@ def test_both_progress_tools_hand_the_browser_one_view_of_the_write(board, coord
     assert view['todos'] == c.task['_todos'] and view['todoState'] == c.task['_todoState']
     assert view['coordinatorProgress'] == {'projectPath': '/project', 'conversationId': 'coordinator',
                                            'bindingRevision': 1, 'revision': 1}
-    assert json.loads(receipt)['revision'] == 1
+    assert 'revision' not in json.loads(receipt)
     refused = coordinator_tools.execute_coordinator_tool(
         c.task, 'update_task_progress', {'summary': 'ok', 'tasks': [{'title': 'x', 'status': 'stuck'}]})
     assert 'error' in json.loads(refused) and not getattr(refused, 'progress_view', None)
@@ -836,11 +838,121 @@ def test_status_reason_is_explicit_and_never_follows_a_status_change(board):
 # board keep reading and are flagged idle instead of being deleted or restatused.
 
 def _assignment(assignment_id, *, status='running', revoked=False, coordinator='coordinator',
-                revision=1, project='/project', owner=7):
+                revision=1, grant_revision=1, project='/project', owner=7):
+    """An injected assignment view, not the immutable row a repository stores."""
     return {'id': assignment_id,
             'request': {'projectPath': project, 'coordinatorId': coordinator},
-            'grant': {'owner': owner, 'bindingRevision': revision, 'revoked': revoked},
+            'grant': {'owner': owner, 'bindingRevision': revision, 'revision': grant_revision,
+                      'revoked': revoked},
             'execution': {'status': status}}
+
+
+def _stored_worker_repository(status):
+    """A dispatch row as stored: execution is an association, never a status."""
+    association = None if status == 'queued' else {
+        'turnId': 'worker-turn', 'attemptId': 'worker-attempt', 'taskId': 'worker-task'}
+    stored = {'id': 'assignment-1',
+              'request': {'projectPath': '/project', 'coordinatorId': 'coordinator',
+                          'recipientId': 'worker', 'brief': 'Do the work',
+                          'profile': {'mode': 'project'}},
+              'grant': {'owner': 7, 'bindingRevision': 1, 'revoked': False},
+              'execution': association, 'review': None, 'modelAttempts': []}
+    if association is not None:
+        assert 'status' not in association
+        attempt = {'attemptId': association['attemptId'], 'turnId': association['turnId'],
+                   'conversationId': stored['request']['recipientId'], 'status': status,
+                   'taskId': association['taskId']}
+    else:
+        attempt = None
+
+    class Repository:
+        owner = 7
+
+        def read_point(self, assignment_id):
+            assert assignment_id == stored['id']
+            return deepcopy(stored)
+
+        def get_attempt(self, attempt_id):
+            assert attempt_id == association['attemptId']
+            return deepcopy(attempt)
+
+        def turn_get(self, conversation_id, turn_id, *, user_id=None, include_projection=False):
+            assert conversation_id == stored['request']['recipientId']
+            assert turn_id == association['turnId'] and user_id == self.owner
+            return {'turnId': turn_id, 'conversationId': conversation_id,
+                    'settlement': {'cause': 'other'}}
+
+    return Repository()
+
+
+@pytest.mark.parametrize('status, accepted', [
+    ('queued', True), ('pending', True), ('running', True),
+    ('completed', False), ('failed', False), ('interrupted', False),
+])
+def test_active_dispatch_uses_live_execution_status_from_the_stored_assignment(
+        board, monkeypatch, status, accepted):
+    repository = _stored_worker_repository(status)
+    monkeypatch.setattr('lib.project_dispatch.repository.ProjectDispatchRepository',
+                        lambda owner, project, **kwargs: repository)
+    progress = board.factory()
+    request = {'summary': 'One wait.', 'tasks': [
+        {'title': 'Ship the folder fix', 'status': 'pending',
+         'blocker': {'kind': 'active_dispatch', 'assignmentId': 'assignment-1'}}]}
+    if accepted:
+        published = progress.publish(board.scope, request)
+        assert published['board']['tasks'][0]['blocker']['assignmentId'] == 'assignment-1'
+    else:
+        with pytest.raises(ValueError, match='active_dispatch assignment .* is not running \\(status ' + status + '\\)'):
+            progress.publish(board.scope, request)
+        assert board.store.puts == 0
+
+
+def _missing_assignment(assignment_id):
+    from lib.project_dispatch.repository import ProjectDispatchError
+    raise ProjectDispatchError('Dispatch assignment not found in owned project')
+
+
+def test_a_starting_birth_of_the_same_binding_is_an_active_dispatch(board, monkeypatch):
+    from lib.conversations import coordinator_births, coordinator_progress
+    from lib.tasks_pkg import coordinator_policy
+    birth = coordinator_births.Birth(assignment_id='assignment-9', conversation_id='worker-9',
+                                     title='Ship the folder fix', digest='digest')
+    task = {'convId': 'coordinator', coordinator_births.BIRTHS_KEY: {'assignment-9': birth}}
+    monkeypatch.setattr(coordinator_policy, 'coordinator_scope',
+                        lambda task, project_path=None: dict(_COORDINATOR_SCOPE))
+    assert coordinator_progress._starting_assignment_ids(task, board.scope) == {'assignment-9'}
+    progress = board.factory(dispatch=_missing_assignment, starting_assignments={'assignment-9'})
+    published = progress.publish(board.scope, {'summary': 'One wait.', 'tasks': [
+        {'title': 'Ship the folder fix', 'status': 'pending',
+         'blocker': {'kind': 'active_dispatch', 'assignmentId': 'assignment-9'}}]})
+    assert published['board']['tasks'][0]['blocker']['assignmentId'] == 'assignment-9'
+
+
+@pytest.mark.parametrize('change', ['binding', 'refused', 'withdrawn'])
+def test_a_starting_birth_outside_the_exact_binding_or_still_starting_is_not_active(board, monkeypatch, change):
+    from lib.conversations import coordinator_births, coordinator_progress
+    from lib.tasks_pkg import coordinator_policy
+    birth = coordinator_births.Birth(assignment_id='assignment-9', conversation_id='worker-9',
+                                     title='Ship the folder fix', digest='digest')
+    scope = dict(_COORDINATOR_SCOPE)
+    if change == 'binding':
+        scope['binding_revision'] = 2
+    elif change == 'refused':
+        birth.failure = {'error': 'root unavailable'}
+        birth.done.set()
+    else:
+        birth.withdrawn = True
+    task = {'convId': 'coordinator', coordinator_births.BIRTHS_KEY: {'assignment-9': birth}}
+    monkeypatch.setattr(coordinator_policy, 'coordinator_scope',
+                        lambda task, project_path=None: scope)
+    assert coordinator_progress._starting_assignment_ids(task, board.scope) == frozenset()
+    progress = board.factory(dispatch=_missing_assignment,
+                             starting_assignments=coordinator_progress._starting_assignment_ids(task, board.scope))
+    with pytest.raises(ValueError, match="assignment 'assignment-9' does not exist"):
+        progress.publish(board.scope, {'summary': 'One wait.', 'tasks': [
+            {'title': 'Ship the folder fix', 'status': 'pending',
+             'blocker': {'kind': 'active_dispatch', 'assignmentId': 'assignment-9'}}]})
+    assert board.store.puts == 0
 
 
 @pytest.fixture
@@ -913,7 +1025,7 @@ def test_an_owner_decision_without_its_question_is_refused_naming_the_field(boar
 
 @pytest.mark.parametrize('blocker', [
     {'kind': 'active_dispatch', 'assignmentId': 'assignment-1'},
-    {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-2', 'revision': 3},
+    {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-2', 'revision': 1},
     {'kind': 'needs_external_resource', 'resource': 'the read-only storage snapshot',
      'check': 'the snapshot opens read-only and lists the 4,000 events',
      'ownerAction': 'approve the read-only snapshot in the storage console'},
@@ -931,6 +1043,44 @@ def test_each_blocker_kind_is_accepted_with_its_payload(board, blocker):
     assert published['board']['tasks'] == [
         {'title': 'Ship the folder fix', 'status': 'pending', 'blocker': blocker}]
     assert progress.read()['board']['tasks'][0]['blocker'] == blocker
+
+
+@pytest.mark.parametrize('status', ['completed', 'failed', 'cancelled', 'interrupted', 'held'])
+def test_a_dependency_blocker_naming_a_settled_assignment_is_refused(board, status):
+    # The defect: a pending row kept "waiting" on an assignment that already ended.
+    progress = board.factory(dispatch=lambda assignment_id: _assignment(assignment_id, status=status))
+    with pytest.raises(ValueError, match='blocked_by_dependency assignment .* is not running'):
+        progress.publish(board.scope, {'summary': 'One wait.', 'tasks': [
+            {'title': 'Consume the dummy input', 'status': 'pending',
+             'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-2', 'revision': 1}}]})
+    assert board.store.puts == 0
+
+
+def test_a_dependency_blocker_cannot_pin_a_different_revision(board):
+    progress = board.factory(dispatch=lambda assignment_id: _assignment(assignment_id, grant_revision=2))
+    with pytest.raises(ValueError, match='is at revision 2, not the pinned revision 1'):
+        progress.publish(board.scope, {'summary': 'One wait.', 'tasks': [
+            {'title': 'Consume the dummy input', 'status': 'pending',
+             'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-2', 'revision': 1}}]})
+    assert board.store.puts == 0
+
+
+def test_a_dependency_blocker_naming_a_missing_assignment_is_refused(board):
+    progress = board.factory(dispatch=_missing_assignment)
+    with pytest.raises(ValueError, match="blocked_by_dependency assignment 'assignment-2' does not exist"):
+        progress.publish(board.scope, {'summary': 'One wait.', 'tasks': [
+            {'title': 'Consume the dummy input', 'status': 'pending',
+             'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-2', 'revision': 1}}]})
+    assert board.store.puts == 0
+
+
+def test_a_dependency_blocker_cannot_pin_a_starting_birth(board):
+    progress = board.factory(dispatch=_missing_assignment, starting_assignments={'assignment-2'})
+    with pytest.raises(ValueError, match='is still starting and has no stored grant revision to pin'):
+        progress.publish(board.scope, {'summary': 'One wait.', 'tasks': [
+            {'title': 'Consume the dummy input', 'status': 'pending',
+             'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-2', 'revision': 1}}]})
+    assert board.store.puts == 0
 
 
 def test_an_in_progress_row_may_carry_a_typed_blocker_too(board):
@@ -1043,8 +1193,17 @@ def test_an_unavailable_resource_is_a_limit_not_a_wait_and_not_idle():
     assert task_is_idle(actionable) is False
 
 
+def _assume_synthetic_work_evidence_witnessed(monkeypatch):
+    # These unit tests inject projected evidence rather than a versioned store;
+    # exercise idle derivation after that separate authority check succeeds.
+    from lib.conversations import coordinator_evidence_witness
+    monkeypatch.setattr(coordinator_evidence_witness.EvidenceWitness, 'covers', lambda *args: True)
+    monkeypatch.setattr(coordinator_evidence_witness, 'verify_witnesses', lambda *args: [True] * len(args))
+
+
 def test_the_read_projection_flags_parked_pending_rows(pending_board, monkeypatch):
     from lib.conversations import coordinator_work_evidence
+    _assume_synthetic_work_evidence_witnessed(monkeypatch)
     from lib.identity import PrincipalContext
     b = pending_board
     monkeypatch.setattr(coordinator_work_evidence, 'read_evidence', lambda *args, **kwargs: {
@@ -1056,12 +1215,53 @@ def test_the_read_projection_flags_parked_pending_rows(pending_board, monkeypatc
     progress = b.factory()
     state = progress.read(principal=principal)
     assert state['idleTaskKeys'] == [state['taskKeys'][2]]
-    # A row naming the running assignment is not idle; one naming another is.
+    # A running assignment is not idle; an absent assignment is unknown, not proof of idleness.
     head = b.store.rows[b.store.head_key]['value']
     head['board']['tasks'][2]['blocker'] = {'kind': 'active_dispatch', 'assignmentId': 'assignment-1'}
     assert progress.read(principal=principal)['idleTaskKeys'] == []
     head['board']['tasks'][2]['blocker'] = {'kind': 'active_dispatch', 'assignmentId': 'assignment-2'}
-    assert progress.read(principal=principal)['idleTaskKeys'] == [state['taskKeys'][2]]
+    assert progress.read(principal=principal)['idleTaskKeys'] == []
+
+
+def test_the_read_projection_flags_a_pending_row_whose_dependency_settled(pending_board, monkeypatch):
+    from lib.conversations import coordinator_work_evidence
+    _assume_synthetic_work_evidence_witnessed(monkeypatch)
+    from lib.identity import PrincipalContext
+    b = pending_board
+    head = b.store.rows[b.store.head_key]['value']
+    head['board']['tasks'][2]['blocker'] = {
+        'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-2', 'revision': 1}
+    evidence = {'scope': 'latest_request', 'coverage': 'unknown', 'requestId': 'request-1',
+                'sourceTurnId': 'turn-1', 'rows': [
+                    {'assignmentId': 'assignment-2', 'conversationId': 'worker-2', 'taskKeys': [],
+                     'phase': 'ended'}]}
+    monkeypatch.setattr(coordinator_work_evidence, 'read_evidence', lambda *args, **kwargs: deepcopy(evidence))
+    principal = PrincipalContext(kind='user', subject_id='7', owner_user_id=7, tenant_id=None,
+                                 scopes=frozenset({'chat'}))
+    progress = b.factory()
+    key = progress.read(principal=principal)['taskKeys'][2]
+    assert progress.read(principal=principal)['idleTaskKeys'] == [key]
+    # A dependency that is queued or running is a real wait; unknown evidence never flags.
+    evidence['rows'][0]['phase'] = 'active'
+    assert progress.read(principal=principal)['idleTaskKeys'] == []
+    evidence['rows'] = []
+    assert progress.read(principal=principal)['idleTaskKeys'] == []
+
+
+def test_queued_worker_evidence_is_not_idle(pending_board, monkeypatch):
+    from lib.conversations import coordinator_work_evidence
+    _assume_synthetic_work_evidence_witnessed(monkeypatch)
+    from lib.identity import PrincipalContext
+    b = pending_board
+    monkeypatch.setattr(coordinator_work_evidence, 'read_evidence', lambda *args, **kwargs: {
+        'scope': 'latest_request', 'coverage': 'unknown', 'requestId': 'request-1',
+        'sourceTurnId': 'turn-1', 'rows': [
+            {'assignmentId': 'assignment-1', 'conversationId': 'worker-1', 'taskKeys': [], 'phase': 'queued'}]})
+    head = b.store.rows[b.store.head_key]['value']
+    head['board']['tasks'][2]['blocker'] = {'kind': 'active_dispatch', 'assignmentId': 'assignment-1'}
+    principal = PrincipalContext(kind='user', subject_id='7', owner_user_id=7, tenant_id=None,
+                                 scopes=frozenset({'chat'}))
+    assert b.factory().read(principal=principal)['idleTaskKeys'] == []
 
 
 def test_ordinary_in_progress_and_completed_updates_are_unchanged(board):

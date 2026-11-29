@@ -7117,6 +7117,13 @@ impl EntityDatabase {
         Ok(())
     }
 
+    /// Publish the catalog location table once for whole-store readers.
+    /// Offline migration verification resolves every blob through segment
+    /// positions instead of scanning every catalogued segment.
+    pub(crate) fn publish_first_catalog_locations(&self) -> io::Result<bool> {
+        self.writer_engine()?.publish_first_catalog_locations()
+    }
+
     pub(crate) fn writer_engine(&self) -> io::Result<&Engine> {
         match &self.persona {
             EntityPersona::Writer(engine) => Ok(engine),

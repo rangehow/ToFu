@@ -71,7 +71,7 @@ DELEGATE_ROOT_TOOLS = frozenset({
     'ask_human', 'todo_write',
     # Gateway transport only: execute_tools may batch the names above, never a
     # program; search_tools can only find this narrowed catalog.
-    'search_tools', 'execute_tools',
+    'search_tools', 'execute', 'execute_tools',
 })
 
 #: Task field holding the pre-narrowing policy that workers inherit.
@@ -240,15 +240,21 @@ def delegate_call_rejection(task: Mapping, name: str, arguments: Any) -> str | N
     """Return a model-visible denial before approval, hooks, or execution."""
     if not delegate_mode_active(task):
         return None
-    if name in DELEGATE_ROOT_TOOLS and name != 'execute_tools':
+    if name in DELEGATE_ROOT_TOOLS and name not in {'execute', 'execute_tools'}:
         return None
-    if name == 'execute_tools':
+    if name in {'execute', 'execute_tools'}:
         args = arguments if isinstance(arguments, Mapping) else {}
+        if name == 'execute':
+            from lib.tools.gateway import normalize_unified_execute_payload
+            try:
+                args = normalize_unified_execute_payload(args)
+            except ValueError:
+                args = {}
         calls = args.get('calls')
         if (isinstance(calls, list) and calls and not args.get('program')
                 and all(isinstance(call, Mapping)
                         and call.get('name') in DELEGATE_ROOT_TOOLS
-                        and call.get('name') not in {'execute_tools', 'search_tools'}
+                        and call.get('name') not in {'execute', 'execute_tools', 'execute_program', 'search_tools'}
                         for call in calls)):
             return None
     return (

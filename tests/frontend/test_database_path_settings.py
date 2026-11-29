@@ -26,12 +26,12 @@ const { setup } = require(process.env.JSDOM_HARNESS);
 const root = process.argv[3];
 const messages = JSON.parse(fs.readFileSync(path.join(root, 'frontend/src/i18n/locales/en.json')));
 const clone = x => JSON.parse(JSON.stringify(x));
-const calls = [], probes = [], confirmations = [], toasts = [];
+const calls = [], probes = [], confirmations = [], toasts = [], toastTypes = [];
 const { window, document, check, report } = setup({ root,
  html: '<!doctype html><body>' + fs.readFileSync(path.join(root, 'frontend/src/settings-panels/database.html')) + '</body>',
  targets: [process.argv[2]], globals: {
   t: (key, values = {}) => (messages[key] || key).replace(/\{(\w+)\}/g, (m, n) => String(values[n] ?? m)),
-  showToast: message => toasts.push(message),
+  showToast: (message, type) => { toasts.push(message); toastTypes.push(type); },
   showConfirm: async message => { confirmations.push(message); return false; },
   restartServer: () => { throw Error('Never restart in UI tests'); },
  }});
@@ -61,6 +61,11 @@ const client = {
   return {restartRequired:false}; },
  preferences: async payload => { calls.push(clone(payload)); Object.assign(state.preferences.backup,payload.backup); return {preferences:clone(state.preferences)}; },
  backupNow: async () => { calls.push({backupNow:true}); },
+ backendSwitch: async payload => { calls.push(clone(payload)); return {restartRequired:false}; },
+ migration: async () => ({job: state.migration?.job || null}),
+ migrationCancel: async () => { calls.push({migrationCancel:true});
+  state.migration.job = {...state.migration.job, state:'cancelled', writesPaused:false};
+  return {cancelled:true, state:'cancelled'}; },
 };
 window.Api = {databasePanel:client};
 const populate = async () => {window._populateDatabaseTab();await settle();};
@@ -230,6 +235,71 @@ check('refresh_does_not_probe',probes.length===1);
 window._destroyDatabaseTab();await populate();
 check('reopen_discards_drafts',!byId('dbFastPathToggle').checked && !byId('dbBackupToggle').checked && byId('dbSearchProjectionCustom').value==='/base');
 ''', min_pass=8, label='database-draft-cancel-refresh')
+
+
+def test_backend_switch_failure_toasts_readable_engine_reason(database_bundle):
+    exercise(database_bundle, r'''
+window.HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open',''); };
+window.HTMLDialogElement.prototype.close = function () { this.removeAttribute('open'); };
+const reason = 'Storage engine 0e96a9e1f86d does not match this application (745881327ed8). Restart to deploy the certified engine for this source.';
+state = fixture('sqlite');
+const attempt = async error => {
+  client.backendSwitch = async () => { throw error; };
+  toasts.length = 0; toastTypes.length = 0;
+  await populate();
+  window._dbSelectEngine('tofudb');
+  byId('dbSwitchBtn').click();
+  await settle();
+  const dialogs = [...document.querySelectorAll('dialog.ui-dialog')];
+  const dialog = dialogs[dialogs.length-1];
+  const actions = [...dialog.querySelectorAll('button')];
+  actions[actions.length-1].click();
+  await settle();
+};
+const problemError = Object.assign(new Error('Bad request\n' + reason), {
+  status: 400,
+  body: {type:'urn:tofu:problem:engine_unavailable', title:'Bad request', status:400,
+   detail:reason, instance:'/api/v4/database/backend', code:'engine_unavailable', requestId:'rid-1'},
+});
+await attempt(problemError);
+check('v4_problem_reason_visible',toasts.some(t=>String(t).includes('Restart to deploy the certified engine')));
+check('v4_problem_error_variant',toastTypes.includes('error'));
+check('v4_problem_no_object_string',!toasts.some(t=>String(t).includes('[object Object]')));
+const envelopeError = {body:{error:{kind:'internal',severity:'error',retryable:false,
+  message:'Internal error',detail:reason,hint:'Restart to deploy the certified engine.',
+  model:'',context:'',source:'api_v1.database.backend',raw:''}}};
+await attempt(envelopeError);
+check('envelope_reason_visible',toasts.some(t=>String(t).includes('Restart to deploy the certified engine')));
+check('envelope_error_variant',toastTypes.includes('error'));
+check('envelope_no_object_string',!toasts.some(t=>String(t).includes('[object Object]')));
+check('failure_never_restarts',confirmations.length===0);
+''', min_pass=7, label='switch-failure-readable-reason')
+
+
+def test_migration_locks_page_shows_progress_and_can_be_abandoned(database_bundle):
+    exercise(database_bundle, r'''
+state = fixture('sqlite');
+state.migration = {job: {id:'mig-1', state:'running', phase:'import',
+  startedAt:1, finishedAt:0, error:'', resumeSupported:false,
+  cancelRequested:false, writesPaused:true, restartRequired:false,
+  progress:{phase:'import', percent:42, message:'Importing storage_events',
+            domain:'storage_events', rows:4, total:10}}};
+window.showConfirm = async message => { confirmations.push(message); return true; };
+await populate();
+check('migration_visible', visible(byId('dbMigration')));
+check('progress_width', byId('dbMigrationFill').style.width === '42%');
+check('progress_label_has_percent', byId('dbMigrationLabel').textContent.includes('42%'));
+check('writes_paused_visible', visible(byId('dbMigrationPaused')));
+check('cancel_visible', visible(byId('dbMigrationCancel')));
+check('engine_locked', byId('dbEngineSqlite').disabled && byId('dbEngineTofudb').disabled && byId('dbSwitchBtn').disabled);
+check('backup_locked', byId('dbBackupNowBtn').disabled);
+byId('dbMigrationCancel').click();
+await settle();
+check('confirm_requested', confirmations.length === 1);
+check('cancel_called', calls.some(c => c.migrationCancel));
+check('cancel_result_visible', byId('dbMigrationLabel').textContent.includes(messages['settings.dbMigrationCancelled']));
+check('page_unlocked', !document.getElementById('settingsTab_database').classList.contains('db-migration-locked'));
+''', min_pass=11, label='database-migration-lock-progress-cancel')
 
 
 def test_section_cancel_read_dedup_and_copy_feedback(database_bundle):

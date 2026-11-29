@@ -8,6 +8,7 @@
  * module only renders state and issues bounded API calls.
  */
 
+import { apiFailureMessage } from '../../api/errors';
 import { featureRegistry } from '../../feature-registry';
 import { createButton, createChoice, createDialog, createField } from '../../ui';
 
@@ -80,6 +81,18 @@ interface JobInfo {
   error?: string;
   truncated?: boolean;
   resumeSupported?: boolean;
+  cancelRequested?: boolean;
+  writesPaused?: boolean;
+  restartRequired?: boolean;
+  progress?: {
+    phase?: string;
+    percent?: number;
+    message?: string;
+    domain?: string;
+    rows?: number;
+    total?: number;
+    updatedAt?: number;
+  };
 }
 
 interface Preferences {
@@ -133,6 +146,7 @@ interface DatabasePanelApi {
     ok?: boolean; restartRequired?: boolean; migration?: string; notices?: string[];
   } | null>;
   migration(): Promise<{ job?: JobInfo | null } | null>;
+  migrationCancel(): Promise<{ cancelled?: boolean; state?: string } | null>;
   backupNow(payload: { directory?: string }): Promise<unknown>;
 }
 
@@ -142,7 +156,7 @@ interface DatabaseWindow {
   };
   t?: (key: string, values?: Record<string, unknown>) => string;
   showConfirm?: (message: string, options?: { danger?: boolean }) => Promise<boolean>;
-  showToast?: (message: string, options?: Record<string, unknown>) => void;
+  showToast?: (message: string, type?: 'info' | 'error') => void;
   restartServer?: () => void;
   _populateDatabaseTab?: () => void;
   _destroyDatabaseTab?: () => void;
@@ -165,8 +179,8 @@ function t(key: string, values?: Record<string, unknown>): string {
   return translate ? translate(key, values) : key;
 }
 
-function toast(message: string): void {
-  globals().showToast?.(message, { variant: 'info' });
+function toast(message: string, type: 'info' | 'error' = 'info'): void {
+  globals().showToast?.(message, type);
 }
 
 function el<T extends HTMLElement>(id: string): T | null {
@@ -240,6 +254,12 @@ function initializePanelControls(): void {
   button('dbRefreshControls', 'dbPathRefresh', 'settings.dbRefreshStatus', () => { void reloadDatabase(false); });
   button('dbScanControls', 'dbPathScan', 'settings.dbScanPaths', () => { void refreshPaths(true); });
   button('dbSwitchControls', 'dbSwitchBtn', 'settings.dbSwitchConfirm', () => { void confirmSwitch(); });
+  button('dbMigrationActions', 'dbMigrationResume', 'settings.dbMigrationResume',
+    () => { void resumeMigration(); });
+  button('dbMigrationActions', 'dbMigrationRestart', 'settings.dbMigrationRestart',
+    () => { void promptRestart(); });
+  button('dbMigrationActions', 'dbMigrationCancel', 'settings.dbMigrationAbandon',
+    () => { void abandonMigration(); });
   for (const backend of ['tofudb', 'sqlite']) {
     const option = createButton({ label: engineName(backend), onClick: () => selectEngine(backend) });
     option.id = backend === 'tofudb' ? 'dbEngineTofudb' : 'dbEngineSqlite';
@@ -274,6 +294,9 @@ let _pathsRefreshing: Promise<void> | null = null;
 let _statusRequestVersion = 0;
 let _pathError = '';
 let _migrationPoll: number | null = null;
+let _migrationActive = false;
+let _migrationCancelPending = false;
+let _restartPromptedFor: string | null = null;
 
 let _mounted = false;
 let _lifecycleVersion = 0;
@@ -286,7 +309,8 @@ function currentLifecycle(version: number): boolean {
 }
 
 function canEditPaths(): boolean {
-  return _mounted && _statusValid && !_pathsSaving && !_confirmingFastPath;
+  return _mounted && _statusValid && !_pathsSaving && !_confirmingFastPath
+    && !_migrationActive;
 }
 
 function api(): DatabasePanelApi | null {
@@ -404,6 +428,8 @@ async function confirmSwitch(): Promise<void> {
   const current = _status.engine.backend;
 
   let migrate = false;
+  // Migration is mandatory when SQLite holds data and no native authority
+  // exists: a bare switch would persist tofudb and refuse boot on restart.
   const canMigrate = target === 'tofudb' && current === 'sqlite'
     && !!_status.backends?.sqlite?.hasData && !_status.backends?.tofudb?.hasData;
   {
@@ -411,11 +437,15 @@ async function confirmSwitch(): Promise<void> {
     const note = document.createElement('p');
     note.textContent = switchNote(target);
     body.appendChild(note);
-    let migrateInput: HTMLInputElement | null = null;
     if (canMigrate) {
-      const choice = createChoice({ label: t('settings.dbSwitchMigrate'), checked: true });
-      migrateInput = choice.input;
-      body.appendChild(choice.el);
+      migrate = true;
+      const required = createChoice({
+        label: t('settings.dbSwitchMigrate'), checked: true, disabled: true,
+      });
+      body.appendChild(required.el);
+      const caution = document.createElement('p');
+      caution.textContent = t('settings.dbSwitchMigrateCaution');
+      body.appendChild(caution);
     }
     const dialog = createDialog({
       title: t('settings.dbSwitchTo', { name: engineName(target) }),
@@ -427,7 +457,6 @@ async function confirmSwitch(): Promise<void> {
     });
     const choice = await dialog.open();
     if (choice !== 'switch' || !currentLifecycle(lifecycle)) return;
-    migrate = !!migrateInput?.checked;
   }
 
   try {
@@ -446,8 +475,7 @@ async function confirmSwitch(): Promise<void> {
       await refreshStatus();
     }
   } catch (error) {
-    toast(String((error as { body?: { error?: string } })?.body?.error
-      || (error as Error).message || error));
+    toast(apiFailureMessage(error), 'error');
   }
 }
 
@@ -467,35 +495,144 @@ function showMigration(show: boolean): void {
   if (box) box.hidden = !show;
 }
 
+function applyMigrationLock(): void {
+  const panel = el('settingsTab_database');
+  panel?.classList.toggle('db-migration-locked', _migrationActive);
+  panel?.setAttribute('aria-busy', String(_migrationActive));
+  renderPaths();
+}
+
 function renderMigration(job: JobInfo | null | undefined): void {
-  if (!job || job.state === 'done') {
-    if (job?.state === 'done') {
-      showMigration(false);
-    }
+  const box = el('dbMigration');
+  if (!box) return;
+  if (!job) {
+    if (_migrationActive) { _migrationActive = false; applyMigrationLock(); }
+    showMigration(false);
     return;
   }
-  if (job.state === 'failed') {
-    showMigration(true);
-    const label = el('dbMigrationLabel');
-    if (label) {
-      label.textContent = t('settings.dbMigrationFailed', { error: job.error || '' });
-    }
-    return;
-  }
+  const running = job.state === 'running' || job.state === 'cancelling';
+  const done = job.state === 'done';
+  const failed = job.state === 'failed';
+  const cancelled = job.state === 'cancelled';
+  const resumable = job.state === 'resumable';
+  _migrationActive = running || done || resumable || job.writesPaused === true;
   showMigration(true);
+
+  const progress = job.progress || {};
+  const rawPercent = typeof progress.percent === 'number' && Number.isFinite(progress.percent)
+    ? progress.percent : undefined;
+  const percent = rawPercent === undefined ? (done ? 100 : undefined) : rawPercent;
+  const fill = el<HTMLElement>('dbMigrationFill');
+  if (fill) {
+    fill.style.width = percent === undefined ? '0%' : `${Math.max(0, Math.min(100, percent))}%`;
+    fill.classList.toggle('db-progress-fill--indeterminate', percent === undefined && running);
+  }
   const label = el('dbMigrationLabel');
   if (label) {
-    label.textContent = migrationPhaseLabel(job.phase || 'prepare');
+    let text: string;
+    if (failed) {
+      text = t('settings.dbMigrationFailed', { error: job.error || '' });
+    } else if (cancelled) {
+      text = t('settings.dbMigrationCancelled');
+    } else if (resumable) {
+      const rows = typeof progress.rows === 'number' ? progress.rows : 0;
+      const total = typeof progress.total === 'number' ? progress.total : 0;
+      text = total
+        ? t('settings.dbMigrationResumeAvailable', { rows, total })
+        : t('settings.dbMigrationResumeAvailableNoRows');
+      if (percent !== undefined) text += ` · ${Math.round(percent)}%`;
+    } else if (done) {
+      text = t('settings.dbMigrationDone');
+    } else if (job.state === 'cancelling' || job.cancelRequested) {
+      text = t('settings.dbMigrationCancelling');
+    } else {
+      text = progress.message || migrationPhaseLabel(progress.phase || job.phase || 'prepare');
+      if (percent !== undefined) text += ` · ${Math.round(percent)}%`;
+    }
+    label.textContent = text;
   }
+  const paused = el('dbMigrationPaused');
+  if (paused) {
+    paused.hidden = !(job.writesPaused === true || done);
+    paused.textContent = t('settings.dbMigrationWritesPaused');
+  }
+
+  const resume = el<HTMLButtonElement>('dbMigrationResume');
+  if (resume) { resume.hidden = !resumable; resume.disabled = !resumable; }
+  const restart = el<HTMLButtonElement>('dbMigrationRestart');
+  if (restart) { restart.hidden = !done; restart.disabled = !done; }
+  const cancel = el<HTMLButtonElement>('dbMigrationCancel');
+  if (cancel) {
+    cancel.hidden = failed || cancelled;
+    cancel.disabled = _migrationCancelPending || !(running || done || resumable);
+  }
+  applyMigrationLock();
 }
 
 function migrationPhaseLabel(phase: string): string {
   switch (phase) {
+    case 'pause': return t('settings.dbPhasePause');
     case 'snapshot': return t('settings.dbPhaseSnapshot');
     case 'init': return t('settings.dbPhaseInit');
     case 'import': return t('settings.dbPhaseImport');
+    case 'verify': return t('settings.dbPhaseVerify');
     case 'switch': return t('settings.dbPhaseSwitch');
     default: return t('settings.dbPhasePrepare');
+  }
+}
+
+async function abandonMigration(): Promise<void> {
+  const client = api();
+  if (!client || _migrationCancelPending) return;
+  const confirm = globals().showConfirm;
+  const confirmed = confirm
+    ? await confirm(t('settings.dbMigrationAbandonConfirm'), { danger: true })
+    : false;
+  if (!confirmed) return;
+  const lifecycle = _lifecycleVersion;
+  _migrationCancelPending = true;
+  renderMigration(_status?.migration?.job ?? null);
+  try {
+    await client.migrationCancel();
+    if (!currentLifecycle(lifecycle)) return;
+    toast(t('settings.dbMigrationAbandoned'));
+    await refreshStatus();
+  } catch (error) {
+    if (currentLifecycle(lifecycle)) toast(apiFailureMessage(error), 'error');
+  } finally {
+    if (currentLifecycle(lifecycle)) {
+      _migrationCancelPending = false;
+      renderMigration(_status?.migration?.job ?? null);
+    }
+  }
+}
+
+async function resumeMigration(): Promise<void> {
+  const client = api();
+  if (!client) return;
+  const bridge = globals();
+  const confirmed = bridge.showConfirm
+    ? await bridge.showConfirm(t('settings.dbMigrationResumeConfirm'), {})
+    : false;
+  if (!confirmed) return;
+  const lifecycle = _lifecycleVersion;
+  try {
+    const result = await client.backendSwitch({ backend: 'tofudb', migrate: true });
+    if (!currentLifecycle(lifecycle)) return;
+    if (result?.migration === 'running') {
+      _migrationActive = true;
+      applyMigrationLock();
+      showMigration(true);
+      startMigrationPoll();
+      await refreshStatus();
+      return;
+    }
+    if (result?.restartRequired) {
+      await promptRestart();
+      await refreshStatus();
+    }
+  } catch (error) {
+    if (currentLifecycle(lifecycle)) toast(apiFailureMessage(error), 'error');
   }
 }
 
@@ -515,17 +652,20 @@ function startMigrationPoll(): void {
       }
       if (!currentLifecycle(lifecycle)) return;
       const job = state?.job ?? null;
+      if (_status) _status.migration = { job };
       renderMigration(job);
-      if (!job || job.state !== 'running') {
+      const active = job?.state === 'running' || job?.state === 'cancelling';
+      if (!active) {
         stopMigrationPoll();
-        if (job?.state === 'done') {
+        if (job?.state === 'done' && job.id !== _restartPromptedFor) {
+          _restartPromptedFor = job.id || null;
           toast(t('settings.dbMigrationDone'));
           await promptRestart();
         }
         await refreshStatus();
       }
     })();
-  }, 3000);
+  }, 1000);
 }
 
 function stopMigrationPoll(): void {
@@ -767,14 +907,16 @@ function renderPaths(): void {
     state.hidden = ready;
     state.textContent = t(_statusLoading ? 'settings.dbStatusLoading' : 'settings.dbStatusUnavailable');
   }
-  panel?.setAttribute('aria-busy', String(_statusLoading));
+  panel?.setAttribute('aria-busy', String(_statusLoading || _migrationActive));
   for (const id of ['dbEngineTofudb', 'dbEngineSqlite', 'dbSwitchBtn']) {
     const button = el<HTMLButtonElement>(id);
-    if (button) button.disabled = !ready || _pathsSaving;
+    if (button) button.disabled = !ready || _pathsSaving || _migrationActive;
   }
   if (!ready || !_status) {
     const name = el('dbEngineName'); if (name) name.textContent = '—';
-    panel?.querySelectorAll<HTMLInputElement | HTMLButtonElement>('button, input').forEach(control => {
+    panel?.querySelectorAll<HTMLInputElement | HTMLButtonElement>(
+      'button:not(#dbMigrationCancel):not(#dbMigrationRestart), input'
+    ).forEach(control => {
       control.disabled = true;
     });
     for (const id of ['dbFastPathToggle', 'dbBackupToggle']) {
@@ -939,9 +1081,10 @@ function renderPaths(): void {
   if (backupSummary) backupSummary.title = backupSummary.textContent || '';
   const backupButton = el<HTMLButtonElement>('dbBackupNowBtn');
   if (backupButton) backupButton.disabled = !backupSupported || _pathsSaving
-    || !backup.enabled || !backup.directory;
+    || _migrationActive || !backup.enabled || !backup.directory;
   const refreshButton = el<HTMLButtonElement>('dbPathRefresh');
-  if (refreshButton) refreshButton.disabled = _pathsSaving || !!_pathsRefreshing;
+  if (refreshButton) refreshButton.disabled = _pathsSaving || !!_pathsRefreshing
+    || _migrationActive;
   el('dbPathCard')?.setAttribute('aria-busy', String(_pathsSaving || _confirmingFastPath));
   const error = el('dbPathError');
   if (error) {
@@ -961,12 +1104,11 @@ function renderPaths(): void {
 }
 
 function reportPathError(error: unknown, saved = false): void {
-  const detail = String((error as { body?: { error?: string } })?.body?.error
-    || (error as Error)?.message || error);
+  const detail = apiFailureMessage(error);
   _pathError = t(saved ? 'settings.dbPathSavedRefreshFailed' : 'settings.dbPathFailed', {
     error: detail,
   });
-  toast(_pathError);
+  toast(_pathError, 'error');
   renderPaths();
 }
 
@@ -1191,7 +1333,10 @@ async function readStatus(): Promise<void> {
   renderEngineCard();
   renderMigration(status.migration?.job ?? null);
   renderPaths();
-  if (status.migration?.job?.state === 'running') startMigrationPoll();
+  const migrationState = status.migration?.job?.state;
+  if (migrationState === 'running' || migrationState === 'cancelling') {
+    startMigrationPoll();
+  }
 }
 
 async function reloadDatabase(refresh: boolean): Promise<void> {
@@ -1239,6 +1384,10 @@ function destroyDatabaseTab(): void {
 
   _statusRefreshing = null;
   _confirmingFastPath = false;
+  _migrationActive = false;
+  _migrationCancelPending = false;
+  _restartPromptedFor = null;
+  el('settingsTab_database')?.classList.remove('db-migration-locked');
   _fastPathDraft = null;
   _backupDraft = null;
   _projectionDraft = null;

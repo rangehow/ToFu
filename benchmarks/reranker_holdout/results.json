@@ -1,0 +1,7558 @@
+{
+  "scope": "offline component holdout; no live search, agent-task or default-change claim",
+  "manifest": {
+    "path": "benchmarks/reranker_holdout/manifest.json",
+    "sha256": "e3cdbdd50360cc66d97b8ad46e94e0609f4bbe020a4ce565afe28ec52c2081fb",
+    "queries": 64,
+    "candidates": 1356,
+    "selection": {
+      "eligible": "zh dev queries with at least one qrels-positive docid in the BM25 top-1000 run",
+      "eligible_count": 333,
+      "labels": "MIRACL qrels positive=3; tracked qrels zero=0; unjudged pool member=0 (pooled-IR assumption)",
+      "negative_rule": "19 docids from BM25 ranks 21-1000, excluding that query's retrieved positives; sort by sha256(salt + NUL + 'negative' + NUL + query_id + NUL + docid), take 19; fill from ranks 1-20 only if needed",
+      "pool_size": "19 negatives plus all retrieved positives (20-29 candidates)",
+      "positive_rule": "every qrels-positive docid present in the top-1000 run; grade 3",
+      "query_count": 64,
+      "query_rule": "sort by sha256(salt + NUL + 'query' + NUL + query_id), take 64",
+      "salt": "tofu-reranker-holdout-2026-11-26"
+    },
+    "source": {
+      "bm25_run": {
+        "dataset": "miracl/mmteb-miracl-reranking",
+        "license": "Apache-2.0",
+        "revision": "6d1962c527217f8927fca80f890f14f36b2802af",
+        "sha256_gz": "0c7caf0d6428fcb429cc81107b48e79ffa17ee1824b9d545915c2eba53c58b40",
+        "sha256_jsonl": "70615b69447a916e5e9e1eb8fe58a00268ae80cf3ce71a3559ef5430bde76784",
+        "split": "zh dev top-1000 BM25 (Anserini)",
+        "url": "https://huggingface.co/datasets/miracl/mmteb-miracl-reranking/resolve/6d1962c527217f8927fca80f890f14f36b2802af/data/bm25/zh.gz"
+      },
+      "corpus": {
+        "dataset": "miracl/miracl-corpus",
+        "license": "Apache-2.0",
+        "revision": "d921ec7e349ce0d28daf30b2da9da5ee698bef0d",
+        "split": "zh train (10 jsonl.gz shards)",
+        "url": "https://huggingface.co/datasets/miracl/miracl-corpus/tree/d921ec7e349ce0d28daf30b2da9da5ee698bef0d/miracl-corpus-v1.0-zh"
+      },
+      "qrels": {
+        "bytes": 94140,
+        "dataset": "miracl/miracl",
+        "license": "Apache-2.0",
+        "revision": "5be20db9509754dadad47689368639fcec739c00",
+        "sha256": "5546474d3dc8139014e6571e9f4041848bb0a314ca6d2d4bac708174d71c59eb",
+        "split": "zh/dev",
+        "url": "https://huggingface.co/datasets/miracl/miracl/resolve/5be20db9509754dadad47689368639fcec739c00/miracl-v1.0-zh/qrels/qrels.miracl-v1.0-zh-dev.tsv"
+      },
+      "topics": {
+        "bytes": 16903,
+        "dataset": "miracl/miracl",
+        "license": "Apache-2.0",
+        "revision": "5be20db9509754dadad47689368639fcec739c00",
+        "sha256": "5b284a9aabf08bb2d1c88ed7ea276025c9d23846457c5350dc8d391b5e0d0a13",
+        "split": "zh/dev",
+        "url": "https://huggingface.co/datasets/miracl/miracl/resolve/5be20db9509754dadad47689368639fcec739c00/miracl-v1.0-zh/topics/topics.miracl-v1.0-zh-dev.tsv"
+      }
+    }
+  },
+  "environment": {
+    "python": "3.12.2 | packaged by conda-forge | (main, Feb 16 2024, 20:50:58) [GCC 12.3.0]",
+    "python_executable": "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-e7cb451e-3a1a-5f28-b10b-142e5afd7-46dd57a766/.venv/bin/python3",
+    "worker_python": "/mnt/rangehow/.cache/tofu-reranker-clean/bin/python",
+    "pid": 549236
+  },
+  "model_artifact": {
+    "artifact_id": "qwen3-reranker-0.6b-bf16",
+    "repository": "Qwen/Qwen3-Reranker-0.6B",
+    "revision": "e61197ed45024b0ed8a2d74b80b4d909f1255473",
+    "license": "Apache-2.0",
+    "total_bytes": 1207485009,
+    "all_match": true,
+    "files": [
+      {
+        "name": "README.md",
+        "bytes": 14742,
+        "expected_bytes": 14742,
+        "sha256": "5bba8c734f6dd3ae48317b4139317e45a7fce48fc55e15670b23a0dd15492ab6",
+        "expected_sha256": "5bba8c734f6dd3ae48317b4139317e45a7fce48fc55e15670b23a0dd15492ab6",
+        "match": true
+      },
+      {
+        "name": "config.json",
+        "bytes": 727,
+        "expected_bytes": 727,
+        "sha256": "d479c427a9ca5295218063d4f9aca4f297ab4ac27487cca7af42c84643d51ef0",
+        "expected_sha256": "d479c427a9ca5295218063d4f9aca4f297ab4ac27487cca7af42c84643d51ef0",
+        "match": true
+      },
+      {
+        "name": "generation_config.json",
+        "bytes": 214,
+        "expected_bytes": 214,
+        "sha256": "81051cd3f6e77013827148d0b8a6ead93f8ac390d5ab805f849199f0af6a08db",
+        "expected_sha256": "81051cd3f6e77013827148d0b8a6ead93f8ac390d5ab805f849199f0af6a08db",
+        "match": true
+      },
+      {
+        "name": "merges.txt",
+        "bytes": 1671853,
+        "expected_bytes": 1671853,
+        "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+        "expected_sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+        "match": true
+      },
+      {
+        "name": "model.safetensors",
+        "bytes": 1191588280,
+        "expected_bytes": 1191588280,
+        "sha256": "27cd75a405b9c1b46b59abfd88aaa209e6fed2a1972cde9b70e7659537c5e65b",
+        "expected_sha256": "27cd75a405b9c1b46b59abfd88aaa209e6fed2a1972cde9b70e7659537c5e65b",
+        "match": true
+      },
+      {
+        "name": "tokenizer.json",
+        "bytes": 11422654,
+        "expected_bytes": 11422654,
+        "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+        "expected_sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+        "match": true
+      },
+      {
+        "name": "tokenizer_config.json",
+        "bytes": 9706,
+        "expected_bytes": 9706,
+        "sha256": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
+        "expected_sha256": "253153d0738ceb4c668d2eff957714dd2bea0b56de772a9fdccd96cbf517e6a0",
+        "match": true
+      },
+      {
+        "name": "vocab.json",
+        "bytes": 2776833,
+        "expected_bytes": 2776833,
+        "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+        "expected_sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+        "match": true
+      }
+    ]
+  },
+  "corpus_extract": {
+    "dataset": "miracl/miracl-corpus",
+    "revision": "d921ec7e349ce0d28daf30b2da9da5ee698bef0d",
+    "license": "Apache-2.0",
+    "shard_count": 10,
+    "total_download_bytes": 733255826,
+    "shards": [
+      {
+        "index": 0,
+        "bytes": 97061486,
+        "sha256": "b036ba6a927a4598b314de55a1de200d2a619b28b4327f49e97ec4233d324827",
+        "elapsed_s": 5.5
+      },
+      {
+        "index": 1,
+        "bytes": 85538355,
+        "sha256": "d6db9e242bdebeac76f586c0ec9a6301a9ec4a52c64c71949945ba5983467506",
+        "elapsed_s": 5.6
+      },
+      {
+        "index": 2,
+        "bytes": 80287705,
+        "sha256": "29f1b1e3bec59770367be71d1698a7afaf7efb8006d168d40a2815025c8d1b43",
+        "elapsed_s": 5.6
+      },
+      {
+        "index": 3,
+        "bytes": 76098139,
+        "sha256": "9cfc76c7f9ec9edc12d351913ba0f33a96d496a7449b46a6488f77668acf178d",
+        "elapsed_s": 5.1
+      },
+      {
+        "index": 4,
+        "bytes": 60594024,
+        "sha256": "d47cef57928c3452d95cc8499dea37ce6e589808a9315ab2cf9809a23fe349b5",
+        "elapsed_s": 4.8
+      },
+      {
+        "index": 5,
+        "bytes": 50492481,
+        "sha256": "17e1d4bf36d3992ccf5c519522ed1dcf896cb72772907e973bfcf1b2dd993e28",
+        "elapsed_s": 4.6
+      },
+      {
+        "index": 6,
+        "bytes": 76002940,
+        "sha256": "4b3cdc7aeefc01ca4c2f55ba16ac80d773393068b78d4f971fc3c25c6fb9a859",
+        "elapsed_s": 5.3
+      },
+      {
+        "index": 7,
+        "bytes": 71709349,
+        "sha256": "e7541af8c2fb7a96cff271e06047f0b4f00372b205735fabeed6217f9a7bb334",
+        "elapsed_s": 5.3
+      },
+      {
+        "index": 8,
+        "bytes": 72069621,
+        "sha256": "f456671170b8286ede8f81feb9d365750af5027465399f63445a441fc96c41a7",
+        "elapsed_s": 5.3
+      },
+      {
+        "index": 9,
+        "bytes": 63401726,
+        "sha256": "6c8193e14aafd93fb1ee57eac4f1171a44a0c975ebdefd6e9df1903c1b2fd7ca",
+        "elapsed_s": 5.0
+      }
+    ],
+    "passages": 1338,
+    "passages_bytes": 659436,
+    "passages_sha256": "495cc36dbc422ffe92acb7b37a1dbbe7a5520ad830b51896f2c1d64dbe85c690"
+  },
+  "config": {
+    "search_deadline_s": 30.0,
+    "quality_timeout_s": 180.0,
+    "top_k": 5,
+    "workers": 4,
+    "batch_size": 8,
+    "max_tokens": 1024
+  },
+  "metrics": {
+    "baseline_bm25": {
+      "ndcg5": 0.5278647538435509,
+      "mrr5": 0.5299479166666666,
+      "hit1": 0.359375,
+      "fp_top3": 0.984375,
+      "fn": 0.515625,
+      "fn_positives": 63
+    },
+    "candidate_operational": {
+      "ndcg5": 0.5278647538435509,
+      "mrr5": 0.5299479166666666,
+      "hit1": 0.359375,
+      "fp_top3": 0.984375,
+      "fn": 0.515625,
+      "fn_positives": 63
+    },
+    "candidate_quality_only": {
+      "ndcg5": 0.9913589970889797,
+      "mrr5": 1.0,
+      "hit1": 1.0,
+      "fp_top3": 0.7096774193548387,
+      "fn": 0.06451612903225806,
+      "fn_positives": 9
+    },
+    "paired_bootstrap_ndcg5": {
+      "mean_delta": 0.46199622309917776,
+      "ci95_low": 0.3706908794849258,
+      "ci95_high": 0.5502712147792689,
+      "resamples": 10000,
+      "seed": 20261126
+    },
+    "calibration": {
+      "pairs": 1310,
+      "brier": 0.025713932888453295,
+      "ece": 0.038441982200651315,
+      "bins": [
+        {
+          "low": 0.0,
+          "high": 0.1,
+          "count": 1081,
+          "mean_probability": 0.004681245279163917,
+          "mean_label": 0
+        },
+        {
+          "low": 0.1,
+          "high": 0.2,
+          "count": 23,
+          "mean_probability": 0.1400600020652232,
+          "mean_label": 0.043478260869565216
+        },
+        {
+          "low": 0.2,
+          "high": 0.3,
+          "count": 12,
+          "mean_probability": 0.24062181760867438,
+          "mean_label": 0
+        },
+        {
+          "low": 0.3,
+          "high": 0.4,
+          "count": 7,
+          "mean_probability": 0.34311788848468233,
+          "mean_label": 0
+        },
+        {
+          "low": 0.4,
+          "high": 0.5,
+          "count": 14,
+          "mean_probability": 0.43906906460012707,
+          "mean_label": 0
+        },
+        {
+          "low": 0.5,
+          "high": 0.6,
+          "count": 5,
+          "mean_probability": 0.5093658685684204,
+          "mean_label": 0
+        },
+        {
+          "low": 0.6,
+          "high": 0.7,
+          "count": 9,
+          "mean_probability": 0.6584696902169122,
+          "mean_label": 0.1111111111111111
+        },
+        {
+          "low": 0.7,
+          "high": 0.8,
+          "count": 10,
+          "mean_probability": 0.7617686629295349,
+          "mean_label": 0.1
+        },
+        {
+          "low": 0.8,
+          "high": 0.9,
+          "count": 6,
+          "mean_probability": 0.8482353190581003,
+          "mean_label": 0.3333333333333333
+        },
+        {
+          "low": 0.9,
+          "high": 1.0,
+          "count": 143,
+          "mean_probability": 0.9892362339513285,
+          "mean_label": 0.8881118881118881
+        }
+      ]
+    },
+    "latency": {
+      "queries": 64,
+      "p50_s": 104.15108752099331,
+      "p95_s": 152.25572715798626,
+      "max_s": 180.1698686029995,
+      "workers": 4,
+      "wall_s": 1757.2459498579847,
+      "peak_rss_bytes": 1927208960,
+      "fallback_rate": 0.03125,
+      "deadline_fallback_rate": 1.0
+    },
+    "decision": {
+      "adopt_offline_opt_in": false,
+      "checks": {
+        "ndcg5_delta_ge_0.03": true,
+        "bootstrap_ci_excludes_zero": true,
+        "mrr_not_lower": true,
+        "hit1_not_lower": true,
+        "fp_top3_increase_le_1pp": true,
+        "p95_within_search_deadline": false
+      },
+      "quality_coverage": 0.96875,
+      "quality_basis": "pure reranker ranking on all applied queries",
+      "deployability_basis": "latency and fallback under the 30 s production deadline",
+      "rule": {
+        "fp_top3_max_increase_pp": 1.0,
+        "hit1_not_lower": true,
+        "mrr_not_lower": true,
+        "ndcg5_min_delta": 0.03,
+        "no_score_cutoff": true,
+        "p95_within_seconds": 30.0,
+        "paired_bootstrap": "95% percentile CI over 10000 query resamples, seed 20261126; lower bound must exceed 0",
+        "search_deadline_source": "packages/tofu-search/tofu_search/config.py:269 local_rerank_timeout=30.0"
+      },
+      "caveats": {
+        "quality_coverage_note": "2/64 calls timed out at the 180 s offline bound and are counted as production fallbacks; coverage is a data-validity caveat, not an adoption threshold"
+      }
+    }
+  },
+  "per_query": [
+    {
+      "query_id": "1034177#0",
+      "query": "阿塞拜疆属于什么气候类型？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 97.32460726500722,
+      "diag_elapsed_s": 97.31955988996197,
+      "peak_rss_bytes": 1747202048,
+      "worker": {
+        "load_seconds": 0.9452239230158739,
+        "score_seconds": 89.14668196998537,
+        "batch_shapes": [
+          [
+            8,
+            383
+          ],
+          [
+            8,
+            249
+          ],
+          [
+            4,
+            344
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.00043055712012574077,
+        0.002550913020968437,
+        0.9998511075973511,
+        0.0005193049437366426,
+        0.0005193049437366426,
+        0.0035936024505645037,
+        0.0018675661412999034,
+        0.00023050665913615376,
+        0.0006070754607208073,
+        0.0028009272646158934,
+        0.0005527785397134721,
+        0.0008295889711007476,
+        0.00022341642761602998,
+        0.0001195986260427162,
+        0.0071214293129742146,
+        0.0003569705877453089,
+        0.0011335688177496195,
+        0.001410358352586627,
+        0.009708474390208721,
+        0.0002165440673707053
+      ],
+      "baseline_order": [
+        "1666705#1",
+        "7504804#7",
+        "151521#0",
+        "6201153#2",
+        "6536605#0"
+      ],
+      "reranker_order": [
+        "1666705#1",
+        "7599455#0",
+        "6816862#11",
+        "4127246#9",
+        "6201153#2"
+      ],
+      "latency_s": 97.31955988996197,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "1042661#0",
+      "query": "埃及有哪些民族？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 119.05692584399367,
+      "diag_elapsed_s": 119.05165669298731,
+      "peak_rss_bytes": 1778642944,
+      "worker": {
+        "load_seconds": 1.2655451979953796,
+        "score_seconds": 109.91146069997922,
+        "batch_shapes": [
+          [
+            8,
+            576
+          ],
+          [
+            8,
+            317
+          ],
+          [
+            4,
+            218
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        1.7640208170632832e-05,
+        0.3345894515514374,
+        3.0718190828338265e-05,
+        0.024423087015748024,
+        0.010986941866576672,
+        2.0580494037858443e-06,
+        1.4912712686054874e-05,
+        0.9971990585327148,
+        6.709226727252826e-05,
+        0.00024156637664418668,
+        0.0001713081292109564,
+        0.00018235464813187718,
+        3.815013769781217e-06,
+        2.5466397346463054e-05,
+        4.647438618121669e-05,
+        0.0021157029550522566,
+        1.6807765859994106e-05,
+        2.1867901523364708e-05,
+        2.840973684214987e-05,
+        0.0035936024505645037
+      ],
+      "baseline_order": [
+        "3251197#1",
+        "233006#3",
+        "283502#5",
+        "678294#2",
+        "4246910#13"
+      ],
+      "reranker_order": [
+        "3583487#2",
+        "1153532#40",
+        "1680140#6",
+        "233006#3",
+        "898712#6"
+      ],
+      "latency_s": 119.05165669298731,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "1057816#0",
+      "query": "祭天仪式有哪些？",
+      "pool_size": 22,
+      "positives": 3,
+      "status": "applied",
+      "wall_s": 143.25708722602576,
+      "diag_elapsed_s": 143.25080693297787,
+      "peak_rss_bytes": 1888575488,
+      "worker": {
+        "load_seconds": 1.2973019239725545,
+        "score_seconds": 134.81717308802763,
+        "batch_shapes": [
+          [
+            8,
+            336
+          ],
+          [
+            8,
+            601
+          ],
+          [
+            6,
+            293
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.8854598815714875,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          3,
+          0,
+          3
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 0.9674679834891693,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          0,
+          3,
+          0
+        ]
+      },
+      "scores": [
+        6.540436515933834e-06,
+        0.9978172779083252,
+        0.9890130758285522,
+        0.9896718263626099,
+        4.198630995233543e-05,
+        0.00011774464655900374,
+        5.562208025366999e-05,
+        6.339208084682468e-06,
+        0.00031503880745731294,
+        0.00014653125253971666,
+        2.4300252334796824e-05,
+        4.356877980171703e-06,
+        0.00011061159602832049,
+        1.9525894458638504e-05,
+        9.170198609353974e-05,
+        0.0003569705877453089,
+        4.13354100601282e-05,
+        0.00013982201926410198,
+        6.205050158314407e-05,
+        0.0003682978276629001,
+        9.972945917979814e-06,
+        0.957912266254425
+      ],
+      "baseline_order": [
+        "1067355#1",
+        "4980420#43",
+        "1057816#0",
+        "1057816#17",
+        "8199#22"
+      ],
+      "reranker_order": [
+        "1057816#0",
+        "1067355#1",
+        "1057816#17",
+        "8199#22",
+        "658844#6"
+      ],
+      "latency_s": 143.25080693297787,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.8854598815714875,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          3,
+          0,
+          3
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "1148922#0",
+      "query": "Corsair旗下有哪些产品？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 91.4275473470334,
+      "diag_elapsed_s": 91.42216427100357,
+      "peak_rss_bytes": 1747800064,
+      "worker": {
+        "load_seconds": 1.2405564460204914,
+        "score_seconds": 81.56469818297774,
+        "batch_shapes": [
+          [
+            8,
+            259
+          ],
+          [
+            8,
+            254
+          ],
+          [
+            4,
+            383
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.00031503880745731294,
+        0.0071214293129742146,
+        1.644249823584687e-05,
+        0.0027149859815835953,
+        3.083841875195503e-05,
+        0.06008664891123772,
+        0.0019877739250659943,
+        0.9993333220481873,
+        0.0006667022244073451,
+        8.481103577651083e-05,
+        0.0013670255430042744,
+        7.484626257792115e-05,
+        0.00015118207375053316,
+        0.002631674287840724,
+        0.031143831089138985,
+        0.01798621192574501,
+        1.670142955845222e-05,
+        6.92218090989627e-05,
+        0.22270014882087708,
+        0.0005357805057428777
+      ],
+      "baseline_order": [
+        "380480#3",
+        "45699#11",
+        "50808#20",
+        "7650884#1",
+        "51374#5"
+      ],
+      "reranker_order": [
+        "380480#3",
+        "772550#0",
+        "297297#1",
+        "7303834#0",
+        "7425110#2"
+      ],
+      "latency_s": 91.42216427100357,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "1171948#0",
+      "query": "美国总统富兰克林有哪些成就？",
+      "pool_size": 23,
+      "positives": 4,
+      "status": "applied",
+      "wall_s": 158.9443183770054,
+      "diag_elapsed_s": 158.9391039700131,
+      "peak_rss_bytes": 1927208960,
+      "worker": {
+        "load_seconds": 1.3064219490042888,
+        "score_seconds": 149.27737621200504,
+        "batch_shapes": [
+          [
+            8,
+            296
+          ],
+          [
+            8,
+            705
+          ],
+          [
+            7,
+            263
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.16812753627111748,
+        "mrr5": 0.25,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 3,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          3,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 0.7877020569606369,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          3,
+          3,
+          0,
+          0,
+          3
+        ]
+      },
+      "scores": [
+        0.9978172779083252,
+        0.9808759689331055,
+        0.859663724899292,
+        0.05665242299437523,
+        0.9964063763618469,
+        0.9433475732803345,
+        0.004070138093084097,
+        0.6926419734954834,
+        0.6076631546020508,
+        0.9241418242454529,
+        0.4687906503677368,
+        0.010986941866576672,
+        0.053403325378894806,
+        0.0008295889711007476,
+        0.13296422362327576,
+        0.0006878511630930007,
+        0.01495708804577589,
+        0.0014550627674907446,
+        0.29421496391296387,
+        0.00031503880745731294,
+        0.9433475732803345,
+        0.1127954050898552,
+        0.23370636999607086
+      ],
+      "baseline_order": [
+        "4802656#9",
+        "7133646#2",
+        "98686#82",
+        "9501#15",
+        "3434256#0"
+      ],
+      "reranker_order": [
+        "112387#0",
+        "18465#0",
+        "112387#1",
+        "18465#21",
+        "9501#15"
+      ],
+      "latency_s": 158.9391039700131,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.16812753627111748,
+        "mrr5": 0.25,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 3,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          3,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "1448817#0",
+      "query": "福建省有哪些方言？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 96.94228781096172,
+      "diag_elapsed_s": 96.93901806999929,
+      "peak_rss_bytes": 1773125632,
+      "worker": {
+        "load_seconds": 1.2402247149730101,
+        "score_seconds": 88.05235562002053,
+        "batch_shapes": [
+          [
+            8,
+            311
+          ],
+          [
+            8,
+            309
+          ],
+          [
+            4,
+            400
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        8.203529432648793e-06,
+        1.8342898329137824e-05,
+        0.011687260121107101,
+        0.00018522578466217965,
+        2.2125674149719998e-05,
+        0.00016093079466372728,
+        0.00014653125253971666,
+        8.481103577651083e-05,
+        4.90866405016277e-05,
+        0.9971990585327148,
+        7.031182758510113e-05,
+        0.00020988310279790312,
+        0.0016484828665852547,
+        0.0010005044750869274,
+        0.0011335688177496195,
+        0.0011695103021338582,
+        0.7310585975646973,
+        0.0006878511630930007,
+        0.001410358352586627,
+        0.001064962474629283
+      ],
+      "baseline_order": [
+        "113335#7",
+        "97235#8",
+        "3166833#10",
+        "5889162#0",
+        "1432523#30"
+      ],
+      "reranker_order": [
+        "5533678#5",
+        "7685574#0",
+        "1715701#0",
+        "6989101#23",
+        "949672#1"
+      ],
+      "latency_s": 96.93901806999929,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "1510334#0",
+      "query": "旋涡星系旋臂内物质有哪些？",
+      "pool_size": 21,
+      "positives": 2,
+      "status": "applied",
+      "wall_s": 93.88255107501755,
+      "diag_elapsed_s": 93.87868607603014,
+      "peak_rss_bytes": 1790103552,
+      "worker": {
+        "load_seconds": 1.384963702003006,
+        "score_seconds": 84.53773579903645,
+        "batch_shapes": [
+          [
+            8,
+            288
+          ],
+          [
+            8,
+            357
+          ],
+          [
+            5,
+            201
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.23719771276929622,
+        "mrr5": 0.2,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          3
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 0.8772153153380492,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          3,
+          0
+        ]
+      },
+      "scores": [
+        0.0020507436711341143,
+        0.7879312038421631,
+        0.9956685304641724,
+        3.181730426149443e-05,
+        2.44908169406699e-05,
+        0.06754668802022934,
+        0.004070138093084097,
+        0.9973683953285217,
+        9.610239794710651e-05,
+        0.4073334038257599,
+        0.00023050665913615376,
+        0.0024726230185478926,
+        0.0003053490072488785,
+        6.709226727252826e-05,
+        0.00013765468611381948,
+        0.00019716938550118357,
+        0.00011235326383030042,
+        0.0008559005218558013,
+        0.002396731171756983,
+        0.0014550627674907446,
+        0.6791787147521973
+      ],
+      "baseline_order": [
+        "722927#5",
+        "517160#3",
+        "157790#41",
+        "316327#0",
+        "327285#1"
+      ],
+      "reranker_order": [
+        "327285#1",
+        "157790#41",
+        "1140735#5",
+        "91285#2",
+        "3534638#1"
+      ],
+      "latency_s": 93.87868607603014,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.23719771276929622,
+        "mrr5": 0.2,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          3
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "1582015#0",
+      "query": "荷兰有哪些相邻国家？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 110.31216427800246,
+      "diag_elapsed_s": 110.30423778900877,
+      "peak_rss_bytes": 1848725504,
+      "worker": {
+        "load_seconds": 1.1516678339685313,
+        "score_seconds": 100.78305498801637,
+        "batch_shapes": [
+          [
+            8,
+            317
+          ],
+          [
+            8,
+            423
+          ],
+          [
+            4,
+            329
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        5.138672804605449e-06,
+        2.37373369600391e-05,
+        9.387645695824176e-05,
+        0.01590639352798462,
+        0.9979493021965027,
+        1.4912712686054874e-05,
+        1.1389440260245465e-05,
+        0.00011412234744057059,
+        3.5633554944070056e-05,
+        0.665410578250885,
+        0.00019716938550118357,
+        2.8520929845399223e-05,
+        0.00013552079326473176,
+        0.09009300172328949,
+        2.832662721630186e-05,
+        0.7662936449050903,
+        4.8325622628908604e-05,
+        0.020332353189587593,
+        4.822624759981409e-06,
+        0.044680871069431305
+      ],
+      "baseline_order": [
+        "5093242#13",
+        "1168127#0",
+        "7045020#6",
+        "5752505#1",
+        "113335#7"
+      ],
+      "reranker_order": [
+        "1785438#0",
+        "5752505#1",
+        "4036844#9",
+        "514226#1",
+        "7679146#0"
+      ],
+      "latency_s": 110.30423778900877,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "1660061#0",
+      "query": "契丹族信仰什么宗教？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 149.30447394802468,
+      "diag_elapsed_s": 149.29946996597573,
+      "peak_rss_bytes": 1783549952,
+      "worker": {
+        "load_seconds": 1.2674194760038517,
+        "score_seconds": 140.89650076802354,
+        "batch_shapes": [
+          [
+            8,
+            643
+          ],
+          [
+            8,
+            316
+          ],
+          [
+            4,
+            331
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.6309297535714575,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.000626334163825959,
+        1.7917984223458916e-05,
+        0.00015356240328401327,
+        0.0007096703629940748,
+        6.92218090989627e-05,
+        8.750298002269119e-05,
+        0.9984021782875061,
+        0.0006070754607208073,
+        0.044680871069431305,
+        0.0003514382988214493,
+        0.004331503063440323,
+        0.0003569705877453089,
+        0.006692851427942514,
+        4.7206252929754555e-05,
+        0.0010005044750869274,
+        6.502817996079102e-05,
+        0.00011866801651194692,
+        0.0023231622762978077,
+        0.0005884089041501284,
+        0.00011591929069254547
+      ],
+      "baseline_order": [
+        "5705397#0",
+        "36969#20",
+        "182#95",
+        "7486014#0",
+        "179220#50"
+      ],
+      "reranker_order": [
+        "36969#20",
+        "51287#21",
+        "6038244#16",
+        "5427#28",
+        "7839216#0"
+      ],
+      "latency_s": 149.29946996597573,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.6309297535714575,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "1661746#0",
+      "query": "南苏丹面积多大？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 105.59405889397021,
+      "diag_elapsed_s": 105.58854085300118,
+      "peak_rss_bytes": 1806266368,
+      "worker": {
+        "load_seconds": 1.2029255020315759,
+        "score_seconds": 96.29010874399683,
+        "batch_shapes": [
+          [
+            8,
+            301
+          ],
+          [
+            8,
+            391
+          ],
+          [
+            4,
+            283
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.38685280723454163,
+        "mrr5": 0.2,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          3
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        1.468152640882181e-05,
+        0.00010391067189630121,
+        0.00020027377468068153,
+        1.0953127457469236e-05,
+        0.00010391067189630121,
+        0.016914909705519676,
+        0.06754668802022934,
+        0.001810210756957531,
+        1.4796674804529175e-05,
+        1.1982735486526508e-05,
+        0.0071214293129742146,
+        0.0005703158094547689,
+        4.198630995233543e-05,
+        4.331905802246183e-05,
+        0.004609572701156139,
+        1.8851364075089805e-05,
+        4.434629590832628e-05,
+        1.3374223271966912e-05,
+        0.9991958737373352,
+        0.00017674519040156156
+      ],
+      "baseline_order": [
+        "54835#23",
+        "5519511#22",
+        "465237#5",
+        "86166#4",
+        "91555#0"
+      ],
+      "reranker_order": [
+        "91555#0",
+        "3841620#6",
+        "3841620#4",
+        "6190206#2",
+        "6998935#4"
+      ],
+      "latency_s": 105.58854085300118,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.38685280723454163,
+        "mrr5": 0.2,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          3
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "168471#0",
+      "query": "《哈利波特》的作者是谁？",
+      "pool_size": 26,
+      "positives": 7,
+      "status": "applied",
+      "wall_s": 123.0182956919889,
+      "diag_elapsed_s": 123.0142192330095,
+      "peak_rss_bytes": 1805197312,
+      "worker": {
+        "load_seconds": 1.314199413987808,
+        "score_seconds": 112.33208980300697,
+        "batch_shapes": [
+          [
+            8,
+            289
+          ],
+          [
+            8,
+            365
+          ],
+          [
+            8,
+            290
+          ],
+          [
+            2,
+            264
+          ]
+        ],
+        "batches": 4
+      },
+      "baseline": {
+        "ndcg5": 0.6608397947263838,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 3,
+        "top5_grades": [
+          0,
+          3,
+          3,
+          3,
+          3
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 1.0,
+        "fn_positives": 2,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          3,
+          3
+        ]
+      },
+      "scores": [
+        0.7981867790222168,
+        0.9956685304641724,
+        0.9648551344871521,
+        0.7879312038421631,
+        0.00011412234744057059,
+        0.00027803084230981767,
+        0.001410358352586627,
+        0.7431679964065552,
+        0.004609572701156139,
+        0.024423087015748024,
+        0.9961755275726318,
+        0.6926419734954834,
+        0.985042929649353,
+        0.9867772459983826,
+        0.42250463366508484,
+        0.000626334163825959,
+        0.0003353500214871019,
+        0.0005357805057428777,
+        0.00023782213975209743,
+        0.0005527785397134721,
+        0.4687906503677368,
+        0.9890130758285522,
+        0.00015118207375053316,
+        0.0033766126725822687,
+        0.0003353500214871019,
+        0.00017952801135834306
+      ],
+      "baseline_order": [
+        "72780#10",
+        "3796387#4",
+        "233416#22",
+        "16080#13",
+        "155970#11"
+      ],
+      "reranker_order": [
+        "233416#22",
+        "16080#0",
+        "6626180#1",
+        "40039#0",
+        "3796387#4"
+      ],
+      "latency_s": 123.0142192330095,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.6608397947263838,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 3,
+        "top5_grades": [
+          0,
+          3,
+          3,
+          3,
+          3
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "1793396#0",
+      "query": "集英社有哪些漫画作品？",
+      "pool_size": 23,
+      "positives": 4,
+      "status": "applied",
+      "wall_s": 122.96770860499237,
+      "diag_elapsed_s": 122.96155182400253,
+      "peak_rss_bytes": 1807966208,
+      "worker": {
+        "load_seconds": 1.2162511849892326,
+        "score_seconds": 114.17805819300702,
+        "batch_shapes": [
+          [
+            8,
+            304
+          ],
+          [
+            8,
+            362
+          ],
+          [
+            7,
+            271
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.16812753627111748,
+        "mrr5": 0.25,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 3,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          3,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          3,
+          0
+        ]
+      },
+      "scores": [
+        0.5,
+        0.2689414322376251,
+        0.009125635959208012,
+        0.1127954050898552,
+        0.01798621192574501,
+        0.9997387528419495,
+        0.006692851427942514,
+        0.11920291185379028,
+        0.16451646387577057,
+        0.9896718263626099,
+        0.03514484316110611,
+        0.003824483370408416,
+        0.9840936064720154,
+        0.024423087015748024,
+        0.2120688259601593,
+        0.7981867790222168,
+        0.977022647857666,
+        0.004609572701156139,
+        0.3073580265045166,
+        0.0055549247190356255,
+        0.01495708804577589,
+        0.4532618522644043,
+        0.1919327974319458
+      ],
+      "baseline_order": [
+        "3444172#0",
+        "1586912#0",
+        "7502522#0",
+        "5084096#2",
+        "7190049#0"
+      ],
+      "reranker_order": [
+        "315877#1",
+        "4774337#1",
+        "5084096#2",
+        "7092780#6",
+        "7055998#0"
+      ],
+      "latency_s": 122.96155182400253,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.16812753627111748,
+        "mrr5": 0.25,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 3,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          3,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "210354#0",
+      "query": "吴孟超哪一大学毕业？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 77.58919170999434,
+      "diag_elapsed_s": 77.58133602299495,
+      "peak_rss_bytes": 1741012992,
+      "worker": {
+        "load_seconds": 1.3961000200361013,
+        "score_seconds": 66.42366934596794,
+        "batch_shapes": [
+          [
+            8,
+            319
+          ],
+          [
+            8,
+            238
+          ],
+          [
+            4,
+            168
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.00018522578466217965,
+        0.00032503579859621823,
+        0.0011335688177496195,
+        0.0007321813027374446,
+        0.0007793661206960678,
+        0.0005357805057428777,
+        0.9982993006706238,
+        0.0005703158094547689,
+        0.0008295889711007476,
+        0.001410358352586627,
+        0.00028685404686257243,
+        0.00019716938550118357,
+        0.0010987312998622656,
+        0.0010322310263291001,
+        0.00015843624714761972,
+        0.00031503880745731294,
+        0.0004878572071902454,
+        0.0010005044750869274,
+        0.0003799845289904624,
+        0.0002066297602141276
+      ],
+      "baseline_order": [
+        "210354#5",
+        "1293555#1",
+        "691998#4",
+        "7674416#1",
+        "7351747#3"
+      ],
+      "reranker_order": [
+        "210354#5",
+        "5476405#3",
+        "1687415#1",
+        "6294488#2",
+        "691998#4"
+      ],
+      "latency_s": 77.58133602299495,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "2794016#0",
+      "query": "四川省有哪些大学？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 105.52653919201111,
+      "diag_elapsed_s": 105.52280759299174,
+      "peak_rss_bytes": 1757806592,
+      "worker": {
+        "load_seconds": 1.2435460760025308,
+        "score_seconds": 95.78046907100361,
+        "batch_shapes": [
+          [
+            8,
+            406
+          ],
+          [
+            8,
+            274
+          ],
+          [
+            4,
+            284
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.5,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.031143831089138985,
+        0.0071214293129742146,
+        0.00020342704374343157,
+        0.0001195986260427162,
+        3.8831098208902404e-05,
+        1.1591415386646986e-05,
+        0.0007321813027374446,
+        0.9994471669197083,
+        0.00028685404686257243,
+        0.00010229988401988521,
+        0.00010229988401988521,
+        0.0015978452283889055,
+        0.0005527785397134721,
+        0.0004583129775710404,
+        0.003273065434768796,
+        0.0006878511630930007,
+        0.000755405577365309,
+        9.314589988207445e-05,
+        0.001501181977801025,
+        0.003824483370408416
+      ],
+      "baseline_order": [
+        "3956#16",
+        "171028#10",
+        "447#62",
+        "6049154#1",
+        "6057941#0"
+      ],
+      "reranker_order": [
+        "447#62",
+        "171028#10",
+        "265043#1",
+        "974055#0",
+        "6689518#8"
+      ],
+      "latency_s": 105.52280759299174,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.5,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "282799#0",
+      "query": "意大利汽车有哪些著名品牌？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 85.86426685401239,
+      "diag_elapsed_s": 85.85974758199882,
+      "peak_rss_bytes": 1783578624,
+      "worker": {
+        "load_seconds": 1.443163953954354,
+        "score_seconds": 76.65921689500101,
+        "batch_shapes": [
+          [
+            8,
+            206
+          ],
+          [
+            8,
+            354
+          ],
+          [
+            4,
+            268
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.00027803084230981767,
+        7.426380034303293e-05,
+        0.0007793661206960678,
+        0.01495708804577589,
+        0.024423087015748024,
+        0.0019877739250659943,
+        0.00018235464813187718,
+        0.0001195986260427162,
+        0.0015978452283889055,
+        0.9875683784484863,
+        0.0001634647633181885,
+        0.003824483370408416,
+        3.8229114579735324e-05,
+        0.03308597952127457,
+        8.316456842294428e-06,
+        0.00023782213975209743,
+        2.9773120331810787e-05,
+        0.0005442131659947336,
+        0.014063626527786255,
+        4.2647458030842245e-05
+      ],
+      "baseline_order": [
+        "1369301#0",
+        "330350#31",
+        "3295831#0",
+        "506814#1",
+        "1213558#0"
+      ],
+      "reranker_order": [
+        "3448#75",
+        "474988#4",
+        "212213#7",
+        "1820719#7",
+        "7881824#0"
+      ],
+      "latency_s": 85.85974758199882,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "2905831#0",
+      "query": "牛排有哪些种类？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 92.79084084497299,
+      "diag_elapsed_s": 92.78544143994804,
+      "peak_rss_bytes": 1789403136,
+      "worker": {
+        "load_seconds": 1.4750737269641832,
+        "score_seconds": 81.37201670900686,
+        "batch_shapes": [
+          [
+            8,
+            287
+          ],
+          [
+            8,
+            355
+          ],
+          [
+            4,
+            207
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.6309297535714575,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        3.7343575968407094e-05,
+        4.6112763811834157e-05,
+        0.0015978452283889055,
+        0.009125635959208012,
+        0.053403325378894806,
+        1.2219074051245116e-05,
+        0.11920291185379028,
+        0.00019110439461655915,
+        3.169326009810902e-05,
+        0.004609572701156139,
+        3.0718190828338265e-05,
+        0.957912266254425,
+        4.006369272246957e-05,
+        7.141901005525142e-05,
+        2.2125674149719998e-05,
+        0.28140562772750854,
+        0.00013765468611381948,
+        6.814875087002292e-05,
+        0.0071214293129742146,
+        0.00017400551587343216
+      ],
+      "baseline_order": [
+        "722927#5",
+        "5534682#7",
+        "4011210#5",
+        "7493582#0",
+        "8061#4"
+      ],
+      "reranker_order": [
+        "5534682#7",
+        "7217784#7",
+        "3832811#3",
+        "206175#4",
+        "183046#15"
+      ],
+      "latency_s": 92.78544143994804,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.6309297535714575,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "2942377#0",
+      "query": "南沙群岛面积多大？",
+      "pool_size": 22,
+      "positives": 3,
+      "status": "applied",
+      "wall_s": 85.02018710202537,
+      "diag_elapsed_s": 85.0164414360188,
+      "peak_rss_bytes": 1758949376,
+      "worker": {
+        "load_seconds": 1.3443416070076637,
+        "score_seconds": 75.44792506902013,
+        "batch_shapes": [
+          [
+            8,
+            196
+          ],
+          [
+            8,
+            280
+          ],
+          [
+            6,
+            323
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.38364913903790027,
+        "mrr5": 0.25,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          3,
+          3
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.0002165440673707053,
+        0.005220125894993544,
+        0.00019716938550118357,
+        6.709226727252826e-05,
+        0.0001713081292109564,
+        8.481103577651083e-05,
+        0.0008295889711007476,
+        6.814875087002292e-05,
+        0.000345991546055302,
+        0.00020342704374343157,
+        0.008577484637498856,
+        0.000755405577365309,
+        0.9994471669197083,
+        0.012431653216481209,
+        0.9992445707321167,
+        0.013222822919487953,
+        0.00040448157233186066,
+        0.00011061159602832049,
+        0.9991440773010254,
+        0.0006878511630930007,
+        0.01032815407961607,
+        0.00020342704374343157
+      ],
+      "baseline_order": [
+        "1072013#0",
+        "1075537#0",
+        "1184886#1",
+        "23119#0",
+        "23119#4"
+      ],
+      "reranker_order": [
+        "23119#0",
+        "23119#4",
+        "3508744#0",
+        "2891579#0",
+        "23119#3"
+      ],
+      "latency_s": 85.0164414360188,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.38364913903790027,
+        "mrr5": 0.25,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          3,
+          3
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "2980977#0",
+      "query": "湖南长沙有哪些支柱产业？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 114.4262943789945,
+      "diag_elapsed_s": 114.41702101600822,
+      "peak_rss_bytes": 1763000320,
+      "worker": {
+        "load_seconds": 1.3831622779835016,
+        "score_seconds": 103.53216403402621,
+        "batch_shapes": [
+          [
+            8,
+            419
+          ],
+          [
+            8,
+            293
+          ],
+          [
+            4,
+            286
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.0027149859815835953,
+        0.00023050665913615376,
+        0.00020988310279790312,
+        0.003273065434768796,
+        0.0017546142917126417,
+        0.00018522578466217965,
+        0.00028685404686257243,
+        0.01798621192574501,
+        0.9997040629386902,
+        0.00022341642761602998,
+        0.0010005044750869274,
+        0.00028240811661817133,
+        0.00027803084230981767,
+        5.225225686444901e-05,
+        0.0003682978276629001,
+        0.00019716938550118357,
+        0.0005703158094547689,
+        0.00010391067189630121,
+        0.0015487615019083023,
+        0.0001442599022993818
+      ],
+      "baseline_order": [
+        "154922#0",
+        "6063104#0",
+        "4664#114",
+        "1145012#0",
+        "4751911#3"
+      ],
+      "reranker_order": [
+        "4664#52",
+        "4664#114",
+        "154922#0",
+        "107483#8",
+        "243408#14"
+      ],
+      "latency_s": 114.41702101600822,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "2993422#0",
+      "query": "司马懿的父亲是谁？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 104.15513463399839,
+      "diag_elapsed_s": 104.15108752099331,
+      "peak_rss_bytes": 1763794944,
+      "worker": {
+        "load_seconds": 1.697243142989464,
+        "score_seconds": 95.09421246999409,
+        "batch_shapes": [
+          [
+            8,
+            329
+          ],
+          [
+            8,
+            273
+          ],
+          [
+            4,
+            268
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.5156199336051941,
+        6.014152313582599e-05,
+        0.00019716938550118357,
+        4.0694565541343763e-05,
+        0.00010720884165493771,
+        6.108855450293049e-05,
+        8.750298002269119e-05,
+        0.999868631362915,
+        0.013222822919487953,
+        4.231561251799576e-05,
+        0.005911069456487894,
+        0.003824483370408416,
+        3.8831098208902404e-05,
+        6.92218090989627e-05,
+        0.00017952801135834306,
+        7.25436257198453e-05,
+        0.06371498852968216,
+        0.8991213440895081,
+        0.3775406777858734,
+        4.0694565541343763e-05
+      ],
+      "baseline_order": [
+        "49432#2",
+        "107248#0",
+        "7530992#0",
+        "7528584#0",
+        "6003099#1"
+      ],
+      "reranker_order": [
+        "49432#2",
+        "7528584#0",
+        "107248#0",
+        "7530992#0",
+        "7522206#1"
+      ],
+      "latency_s": 104.15108752099331,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "3038409#0",
+      "query": "世界四大宗教是哪些？",
+      "pool_size": 24,
+      "positives": 5,
+      "status": "applied",
+      "wall_s": 104.83470240497263,
+      "diag_elapsed_s": 104.83004011400044,
+      "peak_rss_bytes": 1793150976,
+      "worker": {
+        "load_seconds": 1.3501207180088386,
+        "score_seconds": 95.24255107098725,
+        "batch_shapes": [
+          [
+            8,
+            307
+          ],
+          [
+            8,
+            340
+          ],
+          [
+            8,
+            262
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.13120507751234178,
+        "mrr5": 0.2,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 4,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          3
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          3,
+          3
+        ]
+      },
+      "scores": [
+        4.331905802246183e-05,
+        0.08035746216773987,
+        0.9980732202529907,
+        0.9626730680465698,
+        0.9149009585380554,
+        0.9995417594909668,
+        2.3552611310151406e-05,
+        0.002550913020968437,
+        0.000755405577365309,
+        2.195349043176975e-05,
+        6.402007420547307e-05,
+        0.000300616433378309,
+        3.7746853195130825e-05,
+        0.0001634647633181885,
+        9.028035856317729e-05,
+        0.0005703158094547689,
+        0.0011335688177496195,
+        0.0014550627674907446,
+        0.0011335688177496195,
+        4.6838889829814434e-05,
+        0.00023050665913615376,
+        0.001810210756957531,
+        8.07635296951048e-06,
+        0.9937100410461426
+      ],
+      "baseline_order": [
+        "631#3",
+        "6599#5",
+        "6366813#6",
+        "7513585#1",
+        "316523#0"
+      ],
+      "reranker_order": [
+        "316523#0",
+        "1188358#0",
+        "847#78",
+        "120848#4",
+        "275#47"
+      ],
+      "latency_s": 104.83004011400044,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.13120507751234178,
+        "mrr5": 0.2,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 4,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          3
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "3118545#0",
+      "query": "法国有哪些河流？",
+      "pool_size": 22,
+      "positives": 3,
+      "status": "applied",
+      "wall_s": 118.01071168796625,
+      "diag_elapsed_s": 118.00664107099874,
+      "peak_rss_bytes": 1783750656,
+      "worker": {
+        "load_seconds": 1.6958512030541897,
+        "score_seconds": 105.69608959998004,
+        "batch_shapes": [
+          [
+            8,
+            330
+          ],
+          [
+            8,
+            320
+          ],
+          [
+            6,
+            388
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.2021073465005476,
+        "mrr5": 0.25,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 2,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          3,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        1.7030819435603917e-05,
+        0.0037072531413286924,
+        0.9996199607849121,
+        0.00010229988401988521,
+        1.9260754925198853e-05,
+        1.7460251910961233e-05,
+        0.0028009272646158934,
+        3.7558672829618445e-06,
+        0.00038596600643359125,
+        0.0001442599022993818,
+        3.7636462366208434e-05,
+        0.00043055712012574077,
+        2.9325847208383493e-05,
+        0.9859364032745361,
+        0.999841570854187,
+        2.1910653231316246e-05,
+        4.365876884548925e-05,
+        0.0003053490072488785,
+        4.656024884752696e-06,
+        0.3345894515514374,
+        0.4532618522644043,
+        6.643433152930811e-06
+      ],
+      "baseline_order": [
+        "7206389#6",
+        "2868609#9",
+        "3743282#2",
+        "543#35",
+        "3116570#1"
+      ],
+      "reranker_order": [
+        "543#35",
+        "176722#5",
+        "49198#2",
+        "7647973#0",
+        "7599334#0"
+      ],
+      "latency_s": 118.00664107099874,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.2021073465005476,
+        "mrr5": 0.25,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 2,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          3,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "316047#0",
+      "query": "台湾客流量最大的夜市在哪里？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 100.98699363000924,
+      "diag_elapsed_s": 100.97991409304086,
+      "peak_rss_bytes": 1788215296,
+      "worker": {
+        "load_seconds": 1.3697870320174843,
+        "score_seconds": 90.62017007998656,
+        "batch_shapes": [
+          [
+            8,
+            331
+          ],
+          [
+            8,
+            327
+          ],
+          [
+            4,
+            216
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.5,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        3.647854464361444e-05,
+        9.170198609353974e-05,
+        0.0003682978276629001,
+        3.49614056176506e-05,
+        0.00010637463856255636,
+        0.14033624529838562,
+        7.722191367065534e-05,
+        5.562208025366999e-05,
+        6.709226727252826e-05,
+        3.5081109672319144e-05,
+        6.605216185562313e-05,
+        1.2931145647598896e-05,
+        0.9992445707321167,
+        8.203529432648793e-06,
+        0.00011235326383030042,
+        0.001064962474629283,
+        2.6070314561366104e-05,
+        0.020332353189587593,
+        7.843790808692575e-05,
+        3.219232530682348e-05
+      ],
+      "baseline_order": [
+        "1686680#1",
+        "689237#4",
+        "50119#0",
+        "6302227#30",
+        "5206043#4"
+      ],
+      "reranker_order": [
+        "50119#0",
+        "271#114",
+        "689237#4",
+        "6302227#30",
+        "1448103#1"
+      ],
+      "latency_s": 100.97991409304086,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.5,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "3183818#0",
+      "query": "法国最大的博物馆是哪里？",
+      "pool_size": 21,
+      "positives": 2,
+      "status": "applied",
+      "wall_s": 75.10502269095741,
+      "diag_elapsed_s": 75.10229899798287,
+      "peak_rss_bytes": 1763799040,
+      "worker": {
+        "load_seconds": 1.3534336120355874,
+        "score_seconds": 65.6717171560158,
+        "batch_shapes": [
+          [
+            8,
+            231
+          ],
+          [
+            8,
+            262
+          ],
+          [
+            5,
+            315
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.38685280723454163,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.00023782213975209743,
+        0.00014883848780300468,
+        0.0006462031742557883,
+        0.00012731109745800495,
+        0.0016484828665852547,
+        0.0007793661206960678,
+        0.009708474390208721,
+        0.00017674519040156156,
+        5.064472134108655e-05,
+        0.00023782213975209743,
+        0.00032503579859621823,
+        0.0003682978276629001,
+        0.0001713081292109564,
+        2.046294139290694e-05,
+        9.915272676153108e-05,
+        0.9986749887466431,
+        0.00019110439461655915,
+        0.00016865272482391447,
+        0.0015978452283889055,
+        0.00012931559467688203,
+        0.9908744096755981
+      ],
+      "baseline_order": [
+        "1111925#7",
+        "543#69",
+        "1476598#0",
+        "147204#2",
+        "189131#1"
+      ],
+      "reranker_order": [
+        "543#69",
+        "7793328#6",
+        "1476598#0",
+        "1455730#2",
+        "6450905#1"
+      ],
+      "latency_s": 75.10229899798287,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.38685280723454163,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "3291910#0",
+      "query": "巴拿马运河全长多少？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 83.00583072396694,
+      "diag_elapsed_s": 83.00298318796558,
+      "peak_rss_bytes": 1748340736,
+      "worker": {
+        "load_seconds": 1.1160184090258554,
+        "score_seconds": 74.04411316197366,
+        "batch_shapes": [
+          [
+            8,
+            201
+          ],
+          [
+            8,
+            175
+          ],
+          [
+            4,
+            412
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.0011335688177496195,
+        4.8325622628908604e-05,
+        0.0003053490072488785,
+        0.002631674287840724,
+        0.0016484828665852547,
+        0.0021827169694006443,
+        0.0003569705877453089,
+        0.001410358352586627,
+        9.915272676153108e-05,
+        0.00020988310279790312,
+        0.00012339462409727275,
+        0.00010391067189630121,
+        0.0006878511630930007,
+        7.602477126056328e-05,
+        0.00028240811661817133,
+        0.9997695088386536,
+        0.00015598021855112165,
+        0.00024536956334486604,
+        0.0005614787223748863,
+        3.7636462366208434e-05
+      ],
+      "baseline_order": [
+        "65599#0",
+        "3975056#12",
+        "7800928#7",
+        "41556#5",
+        "4774998#5"
+      ],
+      "reranker_order": [
+        "65599#0",
+        "41556#28",
+        "41556#5",
+        "41556#4",
+        "4774998#5"
+      ],
+      "latency_s": 83.00298318796558,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "3362581#0",
+      "query": "黄帝的妻子叫什么？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 77.40311576897511,
+      "diag_elapsed_s": 77.39750325301429,
+      "peak_rss_bytes": 1803276288,
+      "worker": {
+        "load_seconds": 1.1578841040027328,
+        "score_seconds": 68.67078243702417,
+        "batch_shapes": [
+          [
+            8,
+            319
+          ],
+          [
+            8,
+            367
+          ],
+          [
+            4,
+            298
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.6309297535714575,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.00013135177141521126,
+        0.9971990585327148,
+        7.484626257792115e-05,
+        0.0007793661206960678,
+        8.614653052063659e-05,
+        0.00012148179666837677,
+        3.8229114579735324e-05,
+        0.00011412234744057059,
+        0.0003053490072488785,
+        0.00014883848780300468,
+        0.00041084850090555847,
+        0.0004583129775710404,
+        0.0009697518544271588,
+        0.00011412234744057059,
+        4.03779158659745e-05,
+        0.00023782213975209743,
+        2.885712638089899e-05,
+        3.5633554944070056e-05,
+        8.092756615951657e-05,
+        0.00023782213975209743
+      ],
+      "baseline_order": [
+        "332850#4",
+        "10961#10",
+        "332850#1",
+        "6112277#0",
+        "1252778#0"
+      ],
+      "reranker_order": [
+        "10961#10",
+        "6112277#0",
+        "1764225#0",
+        "592490#15",
+        "5309481#2"
+      ],
+      "latency_s": 77.39750325301429,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.6309297535714575,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "3575034#0",
+      "query": "印度洋的面积有多大？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 103.86164849798661,
+      "diag_elapsed_s": 103.85802376898937,
+      "peak_rss_bytes": 1797287936,
+      "worker": {
+        "load_seconds": 1.1736810519942082,
+        "score_seconds": 95.79989585001022,
+        "batch_shapes": [
+          [
+            8,
+            317
+          ],
+          [
+            8,
+            321
+          ],
+          [
+            4,
+            405
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.5,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        1.439756033505546e-05,
+        0.00012533756671473384,
+        4.2647458030842245e-05,
+        0.0001007139653665945,
+        0.0027149859815835953,
+        0.9994471669197083,
+        0.0007321813027374446,
+        1.6187581422855146e-05,
+        0.0024726230185478926,
+        1.069939935405273e-05,
+        0.00025315649691037834,
+        5.6497945479350165e-05,
+        4.985959458281286e-05,
+        2.5666131477919407e-05,
+        0.0005274785216897726,
+        1.9525894458638504e-05,
+        1.1982735486526508e-05,
+        6.814875087002292e-05,
+        1.5147553312999662e-05,
+        7.26793132344028e-06
+      ],
+      "baseline_order": [
+        "95391#5",
+        "66050#2",
+        "16421#0",
+        "4474864#0",
+        "1110660#2"
+      ],
+      "reranker_order": [
+        "16421#0",
+        "128052#0",
+        "2847158#0",
+        "1696473#0",
+        "66050#2"
+      ],
+      "latency_s": 103.85802376898937,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.5,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "3745646#0",
+      "query": "江苏南京市副市长是谁？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 87.59910426702118,
+      "diag_elapsed_s": 87.59487417101627,
+      "peak_rss_bytes": 1747427328,
+      "worker": {
+        "load_seconds": 1.1952041100012138,
+        "score_seconds": 78.61336460604798,
+        "batch_shapes": [
+          [
+            8,
+            282
+          ],
+          [
+            8,
+            226
+          ],
+          [
+            4,
+            165
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.38685280723454163,
+        "mrr5": 0.2,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          3
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.9867772459983826,
+        0.06754668802022934,
+        0.0009697518544271588,
+        0.0004878572071902454,
+        0.00015356240328401327,
+        0.016914909705519676,
+        0.012431653216481209,
+        0.0003353500214871019,
+        0.000626334163825959,
+        0.0013250221963971853,
+        0.06371498852968216,
+        0.0007793661206960678,
+        0.0004583129775710404,
+        0.0006070754607208073,
+        0.00017952801135834306,
+        0.0008295889711007476,
+        0.0015978452283889055,
+        0.0006070754607208073,
+        0.0002694790600799024,
+        0.000626334163825959
+      ],
+      "baseline_order": [
+        "7452617#0",
+        "5361337#1",
+        "3906979#0",
+        "1269351#3",
+        "1263507#5"
+      ],
+      "reranker_order": [
+        "1263507#5",
+        "1269351#3",
+        "5361337#1",
+        "3906979#0",
+        "433413#1"
+      ],
+      "latency_s": 87.59487417101627,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.38685280723454163,
+        "mrr5": 0.2,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          3
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "384494#0",
+      "query": "澳大利亚国土面积多大？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 86.15664773003664,
+      "diag_elapsed_s": 86.14889407600276,
+      "peak_rss_bytes": 1824841728,
+      "worker": {
+        "load_seconds": 1.3541727929841727,
+        "score_seconds": 76.6458607329987,
+        "batch_shapes": [
+          [
+            8,
+            370
+          ],
+          [
+            8,
+            198
+          ],
+          [
+            4,
+            281
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.6309297535714575,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.00019110439461655915,
+        5.561653324548388e-06,
+        0.00023050665913615376,
+        8.614653052063659e-05,
+        0.9896718263626099,
+        8.922255801735446e-06,
+        0.9993333220481873,
+        0.00025315649691037834,
+        4.331905802246183e-05,
+        4.198630995233543e-05,
+        0.0006070754607208073,
+        0.0003569705877453089,
+        4.9471585953142494e-05,
+        0.00018522578466217965,
+        0.00010391067189630121,
+        5.064472134108655e-05,
+        0.0003406293981242925,
+        3.7636462366208434e-05,
+        0.0008830457227304578,
+        4.575390994432382e-05
+      ],
+      "baseline_order": [
+        "1549266#0",
+        "1930#0",
+        "1136283#13",
+        "3182569#3",
+        "7708104#0"
+      ],
+      "reranker_order": [
+        "1930#0",
+        "176023#0",
+        "7708104#0",
+        "4326074#13",
+        "461817#0"
+      ],
+      "latency_s": 86.14889407600276,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.6309297535714575,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "5048699#0",
+      "query": "晶界有哪些分类？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 90.72081754601095,
+      "diag_elapsed_s": 90.71419490902917,
+      "peak_rss_bytes": 1768792064,
+      "worker": {
+        "load_seconds": 1.4626140239997767,
+        "score_seconds": 79.52286081702914,
+        "batch_shapes": [
+          [
+            8,
+            323
+          ],
+          [
+            8,
+            296
+          ],
+          [
+            4,
+            295
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        4.469406485441141e-05,
+        4.5397850044537336e-05,
+        0.0012065896298736334,
+        8.092756615951657e-05,
+        4.8325622628908604e-05,
+        0.009125635959208012,
+        4.8325622628908604e-05,
+        5.562208025366999e-05,
+        0.0010005044750869274,
+        0.002631674287840724,
+        0.00014883848780300468,
+        0.004070138093084097,
+        6.253711035242304e-05,
+        0.999595582485199,
+        0.0017546142917126417,
+        0.0021827169694006443,
+        0.0006878511630930007,
+        0.00015356240328401327,
+        0.0009399439441040158,
+        0.003945406060665846
+      ],
+      "baseline_order": [
+        "5048699#0",
+        "1466291#1",
+        "113335#7",
+        "3572498#0",
+        "4050492#7"
+      ],
+      "reranker_order": [
+        "5048699#0",
+        "297567#2",
+        "3572498#0",
+        "954251#1",
+        "33660#6"
+      ],
+      "latency_s": 90.71419490902917,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "506820#0",
+      "query": "蒙古发现哪些化石？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 113.19599606498377,
+      "diag_elapsed_s": 113.19049343297957,
+      "peak_rss_bytes": 1816240128,
+      "worker": {
+        "load_seconds": 0.8501783809624612,
+        "score_seconds": 105.40901010704692,
+        "batch_shapes": [
+          [
+            8,
+            370
+          ],
+          [
+            8,
+            435
+          ],
+          [
+            4,
+            259
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.00031503880745731294,
+        0.009125635959208012,
+        0.0035936024505645037,
+        0.0024726230185478926,
+        0.016914909705519676,
+        0.0004728544154204428,
+        0.0011695103021338582,
+        0.009125635959208012,
+        0.002631674287840724,
+        0.001926734228618443,
+        0.9890130758285522,
+        0.001926734228618443,
+        0.0012065896298736334,
+        0.024423087015748024,
+        0.00490540498867631,
+        0.0015487615019083023,
+        0.03963883966207504,
+        0.0007321813027374446,
+        0.016914909705519676,
+        0.0009399439441040158
+      ],
+      "baseline_order": [
+        "507736#2",
+        "1065981#14",
+        "926127#0",
+        "948786#0",
+        "6340981#0"
+      ],
+      "reranker_order": [
+        "507736#2",
+        "809302#5",
+        "597892#8",
+        "2807276#1",
+        "926127#0"
+      ],
+      "latency_s": 113.19049343297957,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "518277#0",
+      "query": "光绪皇帝哪一年登基？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 152.2609744889778,
+      "diag_elapsed_s": 152.25572715798626,
+      "peak_rss_bytes": 1842667520,
+      "worker": {
+        "load_seconds": 1.4089260920300148,
+        "score_seconds": 143.05991555197397,
+        "batch_shapes": [
+          [
+            8,
+            433
+          ],
+          [
+            8,
+            528
+          ],
+          [
+            4,
+            461
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.00027803084230981767,
+        0.022977372631430626,
+        0.007577241864055395,
+        0.0001634647633181885,
+        0.010986941866576672,
+        0.013222822919487953,
+        0.42250463366508484,
+        0.9978172779083252,
+        0.0006878511630930007,
+        0.0022518469486385584,
+        0.00010554682376096025,
+        0.0005703158094547689,
+        0.0005442131659947336,
+        0.004198795184493065,
+        2.046294139290694e-05,
+        0.00039821313112042844,
+        0.0008830457227304578,
+        7.484626257792115e-05,
+        0.013222822919487953,
+        0.005911069456487894
+      ],
+      "baseline_order": [
+        "148455#9",
+        "3533955#1",
+        "5196792#7",
+        "1066275#0",
+        "112897#7"
+      ],
+      "reranker_order": [
+        "3114#0",
+        "3113#11",
+        "112897#7",
+        "2858173#1",
+        "6731856#1"
+      ],
+      "latency_s": 152.25572715798626,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "5219602#0",
+      "query": "波兰国旗有几种颜色？",
+      "pool_size": 29,
+      "positives": 10,
+      "status": "applied",
+      "wall_s": 108.41543461498804,
+      "diag_elapsed_s": 108.40894568903605,
+      "peak_rss_bytes": 1778331648,
+      "worker": {
+        "load_seconds": 1.3529895140090957,
+        "score_seconds": 98.91585024801316,
+        "batch_shapes": [
+          [
+            8,
+            185
+          ],
+          [
+            8,
+            325
+          ],
+          [
+            8,
+            267
+          ],
+          [
+            5,
+            185
+          ]
+        ],
+        "batches": 4
+      },
+      "baseline": {
+        "ndcg5": 0.27727342735504823,
+        "mrr5": 0.25,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 8,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          3,
+          3
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 1.0,
+        "fn_positives": 5,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          3,
+          3
+        ]
+      },
+      "scores": [
+        1.8378757886239327e-05,
+        0.9961755275726318,
+        5.225225686444901e-05,
+        5.738760592066683e-05,
+        0.0011335688177496195,
+        0.00012053653335897252,
+        0.00016865272482391447,
+        0.9998910427093506,
+        0.9997546076774597,
+        0.9998089671134949,
+        0.9984021782875061,
+        0.9996646642684937,
+        0.9997965693473816,
+        0.999783456325531,
+        0.00013765468611381948,
+        0.0008559005218558013,
+        1.2076717212039512e-05,
+        7.936243491712958e-05,
+        0.9996199607849121,
+        0.9998089671134949,
+        2.4973855033749714e-05,
+        6.814875087002292e-05,
+        1.9988918211311102e-05,
+        0.00016865272482391447,
+        0.00027803084230981767,
+        3.5081109672319144e-05,
+        0.00024923260207287967,
+        0.0006462031742557883,
+        5.5189226259244606e-05
+      ],
+      "baseline_order": [
+        "16068#41",
+        "1030422#0",
+        "721857#7",
+        "368178#1",
+        "368178#34"
+      ],
+      "reranker_order": [
+        "368178#0",
+        "368178#19",
+        "5494892#3",
+        "368178#40",
+        "368178#5"
+      ],
+      "latency_s": 108.40894568903605,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.27727342735504823,
+        "mrr5": 0.25,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 8,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          3,
+          3
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "5317888#0",
+      "query": "鼠尾草有什么功效？",
+      "pool_size": 22,
+      "positives": 3,
+      "status": "applied",
+      "wall_s": 108.31292089703493,
+      "diag_elapsed_s": 108.31012889498379,
+      "peak_rss_bytes": 1765867520,
+      "worker": {
+        "load_seconds": 1.1814015079871751,
+        "score_seconds": 99.43276178702945,
+        "batch_shapes": [
+          [
+            8,
+            385
+          ],
+          [
+            8,
+            266
+          ],
+          [
+            6,
+            177
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.4692787260227565,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 2,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        6.962258339626715e-06,
+        0.053403325378894806,
+        2.6274787160218693e-05,
+        4.331905802246183e-05,
+        2.5466397346463054e-05,
+        0.006289900746196508,
+        0.9994471669197083,
+        0.9919379353523254,
+        1.8925145923276432e-05,
+        9.314589988207445e-05,
+        2.4682902221684344e-05,
+        2.6274787160218693e-05,
+        4.6112763811834157e-05,
+        1.8342898329137824e-05,
+        1.2508840882219374e-05,
+        0.9902915358543396,
+        0.7431679964065552,
+        0.8267117738723755,
+        0.04742587357759476,
+        0.6926419734954834,
+        0.7431679964065552,
+        0.4073334038257599
+      ],
+      "baseline_order": [
+        "395279#1",
+        "988556#0",
+        "988715#0",
+        "988720#1",
+        "997906#0"
+      ],
+      "reranker_order": [
+        "395279#1",
+        "395279#4",
+        "879350#0",
+        "988715#0",
+        "988556#0"
+      ],
+      "latency_s": 108.31012889498379,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.4692787260227565,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 2,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "535187#0",
+      "query": "日本料理主要用哪些鱼类？",
+      "pool_size": 21,
+      "positives": 2,
+      "status": "applied",
+      "wall_s": 96.72603047301527,
+      "diag_elapsed_s": 96.72276667400729,
+      "peak_rss_bytes": 1768681472,
+      "worker": {
+        "load_seconds": 1.053757453977596,
+        "score_seconds": 88.61002589802956,
+        "batch_shapes": [
+          [
+            8,
+            444
+          ],
+          [
+            8,
+            283
+          ],
+          [
+            5,
+            249
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.3065735963827292,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.008061990141868591,
+        0.03514484316110611,
+        0.03963883966207504,
+        0.004070138093084097,
+        0.020332353189587593,
+        0.00012931559467688203,
+        0.9990302324295044,
+        0.00011412234744057059,
+        0.00024536956334486604,
+        4.101373633602634e-05,
+        0.9996849298477173,
+        4.006369272246957e-05,
+        0.0017007221467792988,
+        0.00015356240328401327,
+        0.00013342000602278858,
+        0.00032503579859621823,
+        0.00024536956334486604,
+        0.00017952801135834306,
+        8.887471267371438e-06,
+        0.42250463366508484,
+        0.9953904151916504
+      ],
+      "baseline_order": [
+        "7645597#2",
+        "3415492#1",
+        "35016#10",
+        "4474251#3",
+        "5049839#0"
+      ],
+      "reranker_order": [
+        "35016#10",
+        "247418#110",
+        "97175#7",
+        "861626#5",
+        "1031176#0"
+      ],
+      "latency_s": 96.72276667400729,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.3065735963827292,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "5376173#0",
+      "query": "哲学上有哪些概念？",
+      "pool_size": 22,
+      "positives": 3,
+      "status": "applied",
+      "wall_s": 114.18287906399928,
+      "diag_elapsed_s": 114.1785670920508,
+      "peak_rss_bytes": 1768538112,
+      "worker": {
+        "load_seconds": 1.371609450026881,
+        "score_seconds": 103.57474756997544,
+        "batch_shapes": [
+          [
+            8,
+            249
+          ],
+          [
+            8,
+            302
+          ],
+          [
+            6,
+            272
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 3,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.0003053490072488785,
+        0.02931223250925541,
+        0.0009697518544271588,
+        0.0071214293129742146,
+        0.011687260121107101,
+        0.01798621192574501,
+        0.020332353189587593,
+        3.3214189897989854e-05,
+        0.9990890026092529,
+        0.07159119844436646,
+        0.01590639352798462,
+        0.00025315649691037834,
+        0.0008040859247557819,
+        0.0001088969293050468,
+        0.011687260121107101,
+        0.044680871069431305,
+        4.5397850044537336e-05,
+        0.3923368453979492,
+        0.9241418242454529,
+        7.843790808692575e-05,
+        0.0016484828665852547,
+        0.9968273043632507
+      ],
+      "baseline_order": [
+        "3692702#0",
+        "7435949#0",
+        "645715#14",
+        "6918596#1",
+        "538753#10"
+      ],
+      "reranker_order": [
+        "38670#0",
+        "7838623#1",
+        "6949350#1",
+        "6918596#1",
+        "392497#28"
+      ],
+      "latency_s": 114.1785670920508,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 3,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "5389258#0",
+      "query": "乌克兰人口有多少？",
+      "pool_size": 22,
+      "positives": 3,
+      "status": "applied",
+      "wall_s": 123.85935159702785,
+      "diag_elapsed_s": 123.85409710399108,
+      "peak_rss_bytes": 1804447744,
+      "worker": {
+        "load_seconds": 1.6590082720504142,
+        "score_seconds": 113.43802738597151,
+        "batch_shapes": [
+          [
+            8,
+            278
+          ],
+          [
+            8,
+            401
+          ],
+          [
+            6,
+            401
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.7122630665145963,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          3,
+          3,
+          0,
+          3
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.0011335688177496195,
+        3.40018086717464e-05,
+        7.843790808692575e-05,
+        0.0004442183126229793,
+        0.9944451451301575,
+        0.9998205304145813,
+        0.6076631546020508,
+        4.331905802246183e-05,
+        7.484626257792115e-05,
+        0.0055549247190356255,
+        0.00020342704374343157,
+        0.00012731109745800495,
+        0.00017674519040156156,
+        3.0718190828338265e-05,
+        9.610239794710651e-05,
+        0.0019877739250659943,
+        0.004331503063440323,
+        0.0003799845289904624,
+        0.0029810327105224133,
+        0.008061990141868591,
+        0.001501181977801025,
+        0.9961755275726318
+      ],
+      "baseline_order": [
+        "6604994#14",
+        "5438#52",
+        "90349#41",
+        "4285#48",
+        "5438#0"
+      ],
+      "reranker_order": [
+        "5438#52",
+        "90349#41",
+        "5438#0",
+        "5438#65",
+        "90349#23"
+      ],
+      "latency_s": 123.85409710399108,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.7122630665145963,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          3,
+          3,
+          0,
+          3
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "5517620#0",
+      "query": "中国女足有哪些成绩？",
+      "pool_size": 24,
+      "positives": 5,
+      "status": "timeout",
+      "wall_s": 180.16567427798873,
+      "diag_elapsed_s": 180.16549099300755,
+      "peak_rss_bytes": null,
+      "worker": null,
+      "baseline": {
+        "ndcg5": 0.4852285551163225,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 3,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          3,
+          0
+        ]
+      },
+      "quality_only": null,
+      "scores": null,
+      "baseline_order": [
+        "614211#16",
+        "1091612#20",
+        "1407264#2",
+        "614211#4",
+        "2793568#10"
+      ],
+      "reranker_order": null,
+      "latency_s": 180.16549099300755,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.4852285551163225,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 3,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          3,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "5743799#0",
+      "query": "AC米兰有哪些球员？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 106.38152954500401,
+      "diag_elapsed_s": 106.37827002396807,
+      "peak_rss_bytes": 1826123776,
+      "worker": {
+        "load_seconds": 1.6972210509702563,
+        "score_seconds": 93.91473822202533,
+        "batch_shapes": [
+          [
+            8,
+            258
+          ],
+          [
+            8,
+            434
+          ],
+          [
+            4,
+            298
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.0024726230185478926,
+        1.77785459527513e-05,
+        0.001810210756957531,
+        0.010986941866576672,
+        0.9046505093574524,
+        0.6513549089431763,
+        0.9978172779083252,
+        0.4532618522644043,
+        0.10669059306383133,
+        1.4174346688378137e-05,
+        0.008061990141868591,
+        0.009125635959208012,
+        1.9525894458638504e-05,
+        1.9223172785132192e-05,
+        0.0017007221467792988,
+        0.0003799845289904624,
+        9.610239794710651e-05,
+        1.0329783435736317e-05,
+        1.1936031114601064e-05,
+        0.9626730680465698
+      ],
+      "baseline_order": [
+        "30103#36",
+        "5543267#1",
+        "504009#5",
+        "651986#0",
+        "486047#0"
+      ],
+      "reranker_order": [
+        "30103#36",
+        "926015#10",
+        "30103#23",
+        "30103#25",
+        "30103#43"
+      ],
+      "latency_s": 106.37827002396807,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "5867679#0",
+      "query": "翻筋斗有哪些技巧？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 135.6789596559829,
+      "diag_elapsed_s": 135.67289458803134,
+      "peak_rss_bytes": 1826488320,
+      "worker": {
+        "load_seconds": 1.2637803929974325,
+        "score_seconds": 126.66392220201669,
+        "batch_shapes": [
+          [
+            8,
+            512
+          ],
+          [
+            8,
+            388
+          ],
+          [
+            4,
+            229
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.00014653125253971666,
+        2.4682902221684344e-05,
+        5.433364640339278e-05,
+        0.00013552079326473176,
+        0.0021827169694006443,
+        9.170198609353974e-05,
+        1.723157402011566e-05,
+        8.732611604500562e-06,
+        2.195349043176975e-05,
+        0.0001088969293050468,
+        0.00032503579859621823,
+        0.0014550627674907446,
+        8.870129931892734e-06,
+        0.9990890026092529,
+        0.00012632047582883388,
+        1.9223172785132192e-05,
+        2.5268240278819576e-05,
+        0.053403325378894806,
+        0.0002066297602141276,
+        0.00021995330462232232
+      ],
+      "baseline_order": [
+        "5867679#0",
+        "70895#76",
+        "722927#5",
+        "1508718#13",
+        "539569#8"
+      ],
+      "reranker_order": [
+        "5867679#0",
+        "70895#76",
+        "226176#7",
+        "539569#8",
+        "5306457#1"
+      ],
+      "latency_s": 135.67289458803134,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "6069550#0",
+      "query": "浙江省宁波市市长是谁？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 93.18207253899891,
+      "diag_elapsed_s": 93.17849388800096,
+      "peak_rss_bytes": 1771773952,
+      "worker": {
+        "load_seconds": 1.4548373770085163,
+        "score_seconds": 83.17625442898134,
+        "batch_shapes": [
+          [
+            8,
+            263
+          ],
+          [
+            8,
+            289
+          ],
+          [
+            4,
+            234
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.0004878572071902454,
+        0.000626334163825959,
+        0.01495708804577589,
+        0.009125635959208012,
+        0.0029810327105224133,
+        0.0008559005218558013,
+        0.01590639352798462,
+        0.008061990141868591,
+        0.0029810327105224133,
+        0.0015978452283889055,
+        0.0055549247190356255,
+        0.9840936064720154,
+        0.0011695103021338582,
+        0.0033766126725822687,
+        0.004070138093084097,
+        0.0016484828665852547,
+        0.00043055712012574077,
+        0.004070138093084097,
+        0.0003682978276629001,
+        0.001810210756957531
+      ],
+      "baseline_order": [
+        "3397815#4",
+        "1903323#1",
+        "1180475#0",
+        "3459778#1",
+        "6001020#0"
+      ],
+      "reranker_order": [
+        "3397815#4",
+        "1596235#0",
+        "1230293#0",
+        "1256720#0",
+        "183305#0"
+      ],
+      "latency_s": 93.17849388800096,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "6086338#0",
+      "query": "巴西的首都是哪里？",
+      "pool_size": 24,
+      "positives": 5,
+      "status": "applied",
+      "wall_s": 104.08148304896895,
+      "diag_elapsed_s": 104.0765098729753,
+      "peak_rss_bytes": 1778573312,
+      "worker": {
+        "load_seconds": 0.8515685010352172,
+        "score_seconds": 97.2173083369853,
+        "batch_shapes": [
+          [
+            8,
+            373
+          ],
+          [
+            8,
+            311
+          ],
+          [
+            8,
+            278
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.31564845247951445,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 3,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          3,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          3,
+          3
+        ]
+      },
+      "scores": [
+        2.8188676878926344e-05,
+        8.284654904855415e-05,
+        0.00010391067189630121,
+        0.9966233968734741,
+        0.00015843624714761972,
+        0.8080672025680542,
+        0.9465966820716858,
+        0.0003625899844337255,
+        8.415111369686201e-05,
+        0.007577241864055395,
+        0.005220125894993544,
+        0.9970189929008484,
+        0.9961755275726318,
+        8.614653052063659e-05,
+        1.8058517525787465e-05,
+        0.0020507436711341143,
+        0.0016484828665852547,
+        4.7206252929754555e-05,
+        0.00012731109745800495,
+        0.0021827169694006443,
+        0.00017400551587343216,
+        5.967349716229364e-05,
+        0.001410358352586627,
+        0.009708474390208721
+      ],
+      "baseline_order": [
+        "829295#21",
+        "292395#0",
+        "216246#23",
+        "216246#1",
+        "25658#10"
+      ],
+      "reranker_order": [
+        "3444#1",
+        "1836#4",
+        "3444#10",
+        "216246#23",
+        "216246#1"
+      ],
+      "latency_s": 104.0765098729753,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.31564845247951445,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 3,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          3,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "6105722#0",
+      "query": "纽约市有哪些高层建筑？",
+      "pool_size": 22,
+      "positives": 3,
+      "status": "applied",
+      "wall_s": 121.80680835002568,
+      "diag_elapsed_s": 121.80103843798861,
+      "peak_rss_bytes": 1770782720,
+      "worker": {
+        "load_seconds": 1.6754375810269266,
+        "score_seconds": 111.59192317997804,
+        "batch_shapes": [
+          [
+            8,
+            395
+          ],
+          [
+            8,
+            277
+          ],
+          [
+            6,
+            233
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.477623703503218,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          3
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.00023782213975209743,
+        0.0008559005218558013,
+        0.005060332361608744,
+        6.402007420547307e-05,
+        0.00011412234744057059,
+        0.9995417594909668,
+        0.9992903470993042,
+        0.9991440773010254,
+        0.9196425676345825,
+        0.0008040859247557819,
+        0.009708474390208721,
+        0.0002165440673707053,
+        0.03514484316110611,
+        0.25683197379112244,
+        0.9688562154769897,
+        0.0031726830638945103,
+        0.7185944318771362,
+        0.01495708804577589,
+        0.0003920418384950608,
+        0.00028685404686257243,
+        0.037326887249946594,
+        3.9442598790628836e-05
+      ],
+      "baseline_order": [
+        "161595#0",
+        "3948549#2",
+        "6564081#0",
+        "6158172#5",
+        "3948549#1"
+      ],
+      "reranker_order": [
+        "3948549#1",
+        "3948549#2",
+        "3948549#4",
+        "6158172#5",
+        "3952122#0"
+      ],
+      "latency_s": 121.80103843798861,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.477623703503218,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          3
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "6272051#0",
+      "query": "中东有多少国家？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 101.02997839800082,
+      "diag_elapsed_s": 101.0241698329919,
+      "peak_rss_bytes": 1769304064,
+      "worker": {
+        "load_seconds": 2.002775332017336,
+        "score_seconds": 90.64271635899786,
+        "batch_shapes": [
+          [
+            8,
+            438
+          ],
+          [
+            8,
+            310
+          ],
+          [
+            4,
+            298
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        8.13969654700486e-06,
+        2.7003125069313683e-05,
+        0.00028685404686257243,
+        1.1843143511214294e-05,
+        1.6964422684395686e-05,
+        0.00028685404686257243,
+        1.9223172785132192e-05,
+        8.013502338144463e-06,
+        1.1568798072403297e-05,
+        3.9751914300723e-05,
+        6.156767631182447e-05,
+        0.011687260121107101,
+        0.9978172779083252,
+        1.7988113540923223e-05,
+        2.1867901523364708e-05,
+        3.4268487070221454e-05,
+        1.061613602360012e-05,
+        9.818329999689013e-06,
+        4.8325622628908604e-05,
+        4.149719461565837e-05
+      ],
+      "baseline_order": [
+        "5881#1",
+        "181551#1",
+        "565532#0",
+        "3732777#3",
+        "494296#6"
+      ],
+      "reranker_order": [
+        "5881#1",
+        "565532#0",
+        "181551#1",
+        "3732777#3",
+        "5125111#1"
+      ],
+      "latency_s": 101.0241698329919,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "6530715#0",
+      "query": "复旦大学在哪个城市？",
+      "pool_size": 23,
+      "positives": 4,
+      "status": "applied",
+      "wall_s": 121.69920958200237,
+      "diag_elapsed_s": 121.69561865599826,
+      "peak_rss_bytes": 1820487680,
+      "worker": {
+        "load_seconds": 0.8264202160062268,
+        "score_seconds": 114.61839042097563,
+        "batch_shapes": [
+          [
+            8,
+            279
+          ],
+          [
+            8,
+            428
+          ],
+          [
+            7,
+            355
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.41442992501184744,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 2,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          3,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 0.8318724637288826,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.0023231622762978077,
+        0.9990890026092529,
+        0.9553191661834717,
+        0.005911069456487894,
+        0.001501181977801025,
+        0.0023231622762978077,
+        0.01032815407961607,
+        0.024423087015748024,
+        0.0015487615019083023,
+        0.0033766126725822687,
+        0.2689414322376251,
+        0.004609572701156139,
+        0.8438951373100281,
+        0.09534946084022522,
+        0.0023231622762978077,
+        0.985042929649353,
+        0.04742587357759476,
+        0.007577241864055395,
+        0.0009697518544271588,
+        0.0012448434717953205,
+        0.9988304972648621,
+        0.9740425944328308,
+        0.9973683953285217
+      ],
+      "baseline_order": [
+        "2988797#4",
+        "7728216#0",
+        "2853897#12",
+        "1259702#0",
+        "34406#4"
+      ],
+      "reranker_order": [
+        "1259702#0",
+        "7728216#0",
+        "910107#0",
+        "7016059#0",
+        "855319#0"
+      ],
+      "latency_s": 121.69561865599826,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.41442992501184744,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 2,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          3,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "654709#0",
+      "query": "猪肉有哪些烹饪方法？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 92.93920707597863,
+      "diag_elapsed_s": 92.93665584694827,
+      "peak_rss_bytes": 1768493056,
+      "worker": {
+        "load_seconds": 0.9310879069962539,
+        "score_seconds": 85.61566047201632,
+        "batch_shapes": [
+          [
+            8,
+            370
+          ],
+          [
+            8,
+            291
+          ],
+          [
+            4,
+            322
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        9.314589988207445e-05,
+        3.8831098208902404e-05,
+        0.9978172779083252,
+        0.0013670255430042744,
+        0.08035746216773987,
+        0.0022518469486385584,
+        4.985959458281286e-05,
+        9.170198609353974e-05,
+        8.349632116733119e-05,
+        0.001064962474629283,
+        0.0010005044750869274,
+        0.003075369168072939,
+        0.0023231622762978077,
+        0.17328819632530212,
+        0.10087861865758896,
+        0.00032503579859621823,
+        0.00013982201926410198,
+        0.0003920418384950608,
+        2.161313204851467e-05,
+        0.0004442183126229793
+      ],
+      "baseline_order": [
+        "1091612#20",
+        "2894543#21",
+        "661529#9",
+        "6434410#8",
+        "315628#1"
+      ],
+      "reranker_order": [
+        "111024#0",
+        "4203672#0",
+        "6077028#4",
+        "1249906#6",
+        "3169060#7"
+      ],
+      "latency_s": 92.93665584694827,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "6595664#0",
+      "query": "无机化合物分为哪几类？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 65.52248098299606,
+      "diag_elapsed_s": 65.52050369296921,
+      "peak_rss_bytes": 1728020480,
+      "worker": {
+        "load_seconds": 1.3963149330229498,
+        "score_seconds": 55.84219884197228,
+        "batch_shapes": [
+          [
+            8,
+            154
+          ],
+          [
+            8,
+            185
+          ],
+          [
+            4,
+            137
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.6309297535714575,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.003824483370408416,
+        0.001501181977801025,
+        0.004609572701156139,
+        0.0016484828665852547,
+        0.9989677667617798,
+        0.0003406293981242925,
+        0.002631674287840724,
+        0.01032815407961607,
+        0.00490540498867631,
+        0.022977372631430626,
+        0.006692851427942514,
+        0.004755200352519751,
+        0.0037072531413286924,
+        0.0071214293129742146,
+        0.006692851427942514,
+        0.00490540498867631,
+        0.0071214293129742146,
+        0.0053849369287490845,
+        0.006692851427942514,
+        0.003273065434768796
+      ],
+      "baseline_order": [
+        "357491#0",
+        "34681#10",
+        "7252677#0",
+        "1157411#0",
+        "5571097#0"
+      ],
+      "reranker_order": [
+        "34681#10",
+        "5428782#0",
+        "3996042#0",
+        "5792208#0",
+        "6471053#0"
+      ],
+      "latency_s": 65.52050369296921,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.6309297535714575,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "6628609#0",
+      "query": "台湾最大的财阀是什么？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 117.09481227997458,
+      "diag_elapsed_s": 117.08952602703357,
+      "peak_rss_bytes": 1784086528,
+      "worker": {
+        "load_seconds": 0.9961344299954362,
+        "score_seconds": 109.03939684998477,
+        "batch_shapes": [
+          [
+            8,
+            392
+          ],
+          [
+            8,
+            323
+          ],
+          [
+            4,
+            231
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.43067655807339306,
+        "mrr5": 0.25,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          3,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        2.840973684214987e-05,
+        6.695538104395382e-06,
+        1.5206839634629432e-05,
+        5.942662255620235e-07,
+        7.469405773008475e-06,
+        1.750293085933663e-05,
+        6.205050158314407e-05,
+        9.368715836899355e-06,
+        9.08047968550818e-06,
+        0.001064962474629283,
+        0.9968273043632507,
+        1.544631231809035e-05,
+        0.0003053490072488785,
+        4.331905802246183e-05,
+        1.3083561498206109e-05,
+        9.442195732844993e-06,
+        1.3211956684244797e-05,
+        3.1201903766486794e-05,
+        0.004331503063440323,
+        3.3214189897989854e-05
+      ],
+      "baseline_order": [
+        "7411187#1",
+        "5045852#2",
+        "7867433#5",
+        "5339622#1",
+        "546057#5"
+      ],
+      "reranker_order": [
+        "5339622#1",
+        "7411187#1",
+        "5045852#2",
+        "5632935#16",
+        "340802#1"
+      ],
+      "latency_s": 117.08952602703357,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.43067655807339306,
+        "mrr5": 0.25,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          3,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "6743551#0",
+      "query": "《哈利波特》的作者是谁？",
+      "pool_size": 23,
+      "positives": 4,
+      "status": "applied",
+      "wall_s": 99.46748434199253,
+      "diag_elapsed_s": 99.46255189500516,
+      "peak_rss_bytes": 1774694400,
+      "worker": {
+        "load_seconds": 1.3926850439747795,
+        "score_seconds": 89.68110430904198,
+        "batch_shapes": [
+          [
+            8,
+            334
+          ],
+          [
+            8,
+            322
+          ],
+          [
+            7,
+            258
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.8048099750039491,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          3,
+          3,
+          0,
+          3,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          3,
+          0
+        ]
+      },
+      "scores": [
+        0.000503335555549711,
+        0.0013250221963971853,
+        0.06371498852968216,
+        0.9830850958824158,
+        0.0011695103021338582,
+        0.4687906503677368,
+        0.0003799845289904624,
+        0.9950946569442749,
+        0.0006070754607208073,
+        0.00025315649691037834,
+        0.0012843081494793296,
+        0.0009697518544271588,
+        0.001810210756957531,
+        0.9956685304641724,
+        0.9867772459983826,
+        0.00032503579859621823,
+        0.04742587357759476,
+        0.000626334163825959,
+        0.9890130758285522,
+        0.01032815407961607,
+        0.03514484316110611,
+        0.05033062770962715,
+        0.009125635959208012
+      ],
+      "baseline_order": [
+        "233416#22",
+        "6626180#1",
+        "1179984#22",
+        "16080#0",
+        "792024#72"
+      ],
+      "reranker_order": [
+        "233416#22",
+        "16080#0",
+        "6626180#1",
+        "40039#0",
+        "127307#0"
+      ],
+      "latency_s": 99.46255189500516,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.8048099750039491,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          3,
+          3,
+          0,
+          3,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "699798#0",
+      "query": "有机化合物有哪些基本反应？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 85.95407127100043,
+      "diag_elapsed_s": 85.9505341569893,
+      "peak_rss_bytes": 1763057664,
+      "worker": {
+        "load_seconds": 0.8848637269693427,
+        "score_seconds": 78.01005242700921,
+        "batch_shapes": [
+          [
+            8,
+            225
+          ],
+          [
+            8,
+            245
+          ],
+          [
+            4,
+            223
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.07585816830396652,
+        0.020332353189587593,
+        0.01590639352798462,
+        0.013222822919487953,
+        0.004468384198844433,
+        0.01798621192574501,
+        0.531209409236908,
+        0.0012843081494793296,
+        0.3208213150501251,
+        0.0015978452283889055,
+        0.03963883966207504,
+        0.05665242299437523,
+        0.02161533571779728,
+        0.0024726230185478926,
+        0.03963883966207504,
+        0.002631674287840724,
+        0.9998840093612671,
+        0.08035746216773987,
+        0.012431653216481209,
+        0.03514484316110611
+      ],
+      "baseline_order": [
+        "762103#0",
+        "7340988#0",
+        "5680019#0",
+        "7696440#0",
+        "7827548#0"
+      ],
+      "reranker_order": [
+        "762103#0",
+        "668387#2",
+        "7333015#0",
+        "7626841#1",
+        "1279506#0"
+      ],
+      "latency_s": 85.9505341569893,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "705051#0",
+      "query": "北冰洋海域面积多大？",
+      "pool_size": 22,
+      "positives": 3,
+      "status": "applied",
+      "wall_s": 119.44737902301131,
+      "diag_elapsed_s": 119.44329208595445,
+      "peak_rss_bytes": 1818898432,
+      "worker": {
+        "load_seconds": 1.5897650480037555,
+        "score_seconds": 106.89319744304521,
+        "batch_shapes": [
+          [
+            8,
+            207
+          ],
+          [
+            8,
+            275
+          ],
+          [
+            6,
+            509
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.23463936301137825,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 2,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.9997695088386536,
+        0.9995694756507874,
+        0.00015843624714761972,
+        0.00021318747894838452,
+        0.010986941866576672,
+        0.0004583129775710404,
+        0.00017952801135834306,
+        0.00017952801135834306,
+        9.170198609353974e-05,
+        0.0004442183126229793,
+        7.031182758510113e-05,
+        8.750298002269119e-05,
+        9.461264562560245e-05,
+        0.16451646387577057,
+        9.610239794710651e-05,
+        0.00011235326383030042,
+        8.750298002269119e-05,
+        5.562208025366999e-05,
+        3.793161522480659e-05,
+        0.0006070754607208073,
+        0.9994115829467773,
+        1.439756033505546e-05
+      ],
+      "baseline_order": [
+        "7847595#0",
+        "3384574#0",
+        "16406#12",
+        "7336085#5",
+        "3056985#0"
+      ],
+      "reranker_order": [
+        "16406#0",
+        "16406#12",
+        "740027#6",
+        "598183#0",
+        "2965896#0"
+      ],
+      "latency_s": 119.44329208595445,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.23463936301137825,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 2,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "7074783#0",
+      "query": "蚁群有哪些分工？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 108.57738820801023,
+      "diag_elapsed_s": 108.57460053503746,
+      "peak_rss_bytes": 1833680896,
+      "worker": {
+        "load_seconds": 1.507376783003565,
+        "score_seconds": 98.40565717301797,
+        "batch_shapes": [
+          [
+            8,
+            300
+          ],
+          [
+            8,
+            460
+          ],
+          [
+            4,
+            220
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.0003569705877453089,
+        0.000345991546055302,
+        2.7969312213826925e-05,
+        0.2120688259601593,
+        0.2018132358789444,
+        0.22270014882087708,
+        0.0002269338583573699,
+        0.00010554682376096025,
+        2.9773120331810787e-05,
+        0.0012448434717953205,
+        0.00011591929069254547,
+        3.0241950298659503e-05,
+        0.00021995330462232232,
+        9.170198609353974e-05,
+        7.843790808692575e-05,
+        0.001810210756957531,
+        0.00039821313112042844,
+        2.6274787160218693e-05,
+        0.00013982201926410198,
+        0.9992903470993042
+      ],
+      "baseline_order": [
+        "97858#4",
+        "202705#45",
+        "202705#41",
+        "202705#7",
+        "6761305#1"
+      ],
+      "reranker_order": [
+        "97858#4",
+        "202705#7",
+        "202705#41",
+        "202705#45",
+        "539309#24"
+      ],
+      "latency_s": 108.57460053503746,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "7075171#0",
+      "query": "中国历史最后一位皇后是谁？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 102.01081069104839,
+      "diag_elapsed_s": 102.00712312600808,
+      "peak_rss_bytes": 1759711232,
+      "worker": {
+        "load_seconds": 1.4449533559964038,
+        "score_seconds": 92.73464341001818,
+        "batch_shapes": [
+          [
+            8,
+            428
+          ],
+          [
+            8,
+            270
+          ],
+          [
+            4,
+            254
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.00040448157233186066,
+        0.9964063763618469,
+        4.16595685237553e-05,
+        0.09534946084022522,
+        3.244481558795087e-05,
+        0.00040448157233186066,
+        3.453726094448939e-05,
+        0.022977372631430626,
+        6.709226727252826e-05,
+        0.00023782213975209743,
+        8.251738108810969e-06,
+        0.00015598021855112165,
+        0.00018814213399309665,
+        0.0009399439441040158,
+        0.0006462031742557883,
+        0.0003682978276629001,
+        2.840973684214987e-05,
+        0.000503335555549711,
+        0.0006070754607208073,
+        0.004198795184493065
+      ],
+      "baseline_order": [
+        "109587#3",
+        "2911204#1",
+        "905841#0",
+        "109153#0",
+        "1242838#0"
+      ],
+      "reranker_order": [
+        "109587#3",
+        "154683#27",
+        "2911204#1",
+        "905841#0",
+        "6483694#0"
+      ],
+      "latency_s": 102.00712312600808,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "723348#0",
+      "query": "甲骨文公司创始人是谁？",
+      "pool_size": 23,
+      "positives": 4,
+      "status": "applied",
+      "wall_s": 110.03052146499977,
+      "diag_elapsed_s": 110.02634270500857,
+      "peak_rss_bytes": 1778458624,
+      "worker": {
+        "load_seconds": 1.1837527069728822,
+        "score_seconds": 101.78937554504955,
+        "batch_shapes": [
+          [
+            8,
+            321
+          ],
+          [
+            8,
+            312
+          ],
+          [
+            7,
+            333
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.7365896932159578,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          3,
+          0,
+          3,
+          0,
+          3
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          3,
+          0
+        ]
+      },
+      "scores": [
+        0.0004878572071902454,
+        0.005220125894993544,
+        0.9603611826896667,
+        0.0017007221467792988,
+        0.0001088969293050468,
+        0.9998089671134949,
+        0.999841570854187,
+        0.5,
+        0.01032815407961607,
+        0.0012448434717953205,
+        0.01495708804577589,
+        0.0055549247190356255,
+        0.001926734228618443,
+        0.0022518469486385584,
+        0.2120688259601593,
+        0.0003514382988214493,
+        0.16451646387577057,
+        0.0004878572071902454,
+        0.00018814213399309665,
+        0.01495708804577589,
+        0.9933071732521057,
+        0.9976769089698792,
+        0.9984021782875061
+      ],
+      "baseline_order": [
+        "898864#1",
+        "7390038#0",
+        "22981#0",
+        "125058#31",
+        "22981#1"
+      ],
+      "reranker_order": [
+        "22981#1",
+        "22981#0",
+        "903439#2",
+        "898864#1",
+        "7442014#6"
+      ],
+      "latency_s": 110.02634270500857,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.7365896932159578,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          3,
+          0,
+          3,
+          0,
+          3
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "7289294#0",
+      "query": "哪些人员有执法权？",
+      "pool_size": 21,
+      "positives": 2,
+      "status": "applied",
+      "wall_s": 97.13001095602522,
+      "diag_elapsed_s": 97.12595920497552,
+      "peak_rss_bytes": 1784541184,
+      "worker": {
+        "load_seconds": 1.36880461697001,
+        "score_seconds": 87.46827652602224,
+        "batch_shapes": [
+          [
+            8,
+            218
+          ],
+          [
+            8,
+            318
+          ],
+          [
+            5,
+            258
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.6131471927654584,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.14033624529838562,
+        0.0008040859247557819,
+        0.002550913020968437,
+        0.0011335688177496195,
+        0.9896718263626099,
+        8.614653052063659e-05,
+        0.000345991546055302,
+        0.000755405577365309,
+        0.00016865272482391447,
+        0.0005703158094547689,
+        0.002631674287840724,
+        0.01495708804577589,
+        0.0029810327105224133,
+        0.0003406293981242925,
+        0.02931223250925541,
+        7.843790808692575e-05,
+        0.013222822919487953,
+        0.14804719388484955,
+        0.07159119844436646,
+        0.999595582485199,
+        0.0011335688177496195
+      ],
+      "baseline_order": [
+        "4332352#5",
+        "6402406#0",
+        "1220283#2",
+        "7167074#0",
+        "51344#38"
+      ],
+      "reranker_order": [
+        "7509574#0",
+        "4332352#5",
+        "7167074#0",
+        "1220283#2",
+        "742566#13"
+      ],
+      "latency_s": 97.12595920497552,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.6131471927654584,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "7300525#0",
+      "query": "天主教有哪些教义？",
+      "pool_size": 22,
+      "positives": 3,
+      "status": "applied",
+      "wall_s": 116.58307956100907,
+      "diag_elapsed_s": 116.57809270097641,
+      "peak_rss_bytes": 1778745344,
+      "worker": {
+        "load_seconds": 1.4578928510309197,
+        "score_seconds": 105.81085007596994,
+        "batch_shapes": [
+          [
+            8,
+            352
+          ],
+          [
+            8,
+            328
+          ],
+          [
+            6,
+            328
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 3,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.0035936024505645037,
+        0.008577484637498856,
+        1.544631231809035e-05,
+        0.0013250221963971853,
+        0.05033062770962715,
+        1.587448423379101e-05,
+        0.01495708804577589,
+        0.0003920418384950608,
+        0.002631674287840724,
+        0.004609572701156139,
+        2.0145693270023912e-05,
+        0.0027149859815835953,
+        0.9928786158561707,
+        0.09009300172328949,
+        0.1127954050898552,
+        0.000503335555549711,
+        0.0011695103021338582,
+        0.9896718263626099,
+        1.8777869627228938e-05,
+        6.709226727252826e-05,
+        0.1561048924922943,
+        0.10087861865758896
+      ],
+      "baseline_order": [
+        "149108#13",
+        "7425832#0",
+        "1508718#13",
+        "1217304#2",
+        "5754112#1"
+      ],
+      "reranker_order": [
+        "3739068#8",
+        "5865270#0",
+        "764856#36",
+        "51287#28",
+        "796903#3"
+      ],
+      "latency_s": 116.57809270097641,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 3,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "7335325#0",
+      "query": "西班牙足球获得过几次欧洲杯冠军？",
+      "pool_size": 21,
+      "positives": 2,
+      "status": "applied",
+      "wall_s": 96.99463555699913,
+      "diag_elapsed_s": 96.98934747901512,
+      "peak_rss_bytes": 1757724672,
+      "worker": {
+        "load_seconds": 1.069133930024691,
+        "score_seconds": 88.35989691800205,
+        "batch_shapes": [
+          [
+            8,
+            302
+          ],
+          [
+            8,
+            294
+          ],
+          [
+            5,
+            377
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.57064171895532,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          3,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        1.4510481378238183e-05,
+        0.9959298968315125,
+        0.0011695103021338582,
+        0.42250463366508484,
+        0.0011335688177496195,
+        0.0005884089041501284,
+        0.001064962474629283,
+        0.0010322310263291001,
+        2.6070314561366104e-05,
+        0.0002066297602141276,
+        0.0004442183126229793,
+        7.951141014927998e-06,
+        1.3211956684244797e-05,
+        3.2699281291570514e-05,
+        8.463937774649821e-06,
+        2.9311531761777587e-05,
+        0.03308597952127457,
+        1.8414690202916972e-05,
+        1.7537149687996134e-05,
+        0.011687260121107101,
+        0.9990302324295044
+      ],
+      "baseline_order": [
+        "897112#3",
+        "3416195#2",
+        "971#47",
+        "150590#1",
+        "926015#21"
+      ],
+      "reranker_order": [
+        "971#47",
+        "150590#1",
+        "187389#12",
+        "7374474#1",
+        "926015#21"
+      ],
+      "latency_s": 96.98934747901512,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.57064171895532,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          3,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "7427419#0",
+      "query": "中国三国时期有哪些典故？",
+      "pool_size": 21,
+      "positives": 2,
+      "status": "applied",
+      "wall_s": 118.80152673198609,
+      "diag_elapsed_s": 118.79749774304219,
+      "peak_rss_bytes": 1775710208,
+      "worker": {
+        "load_seconds": 1.2695403829566203,
+        "score_seconds": 108.95760577503825,
+        "batch_shapes": [
+          [
+            8,
+            443
+          ],
+          [
+            8,
+            252
+          ],
+          [
+            5,
+            305
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 2,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.02595735713839531,
+        0.009125635959208012,
+        0.01495708804577589,
+        0.9883127808570862,
+        0.00027803084230981767,
+        0.002631674287840724,
+        0.10669059306383133,
+        0.9947799444198608,
+        0.1561048924922943,
+        0.1919327974319458,
+        0.0005357805057428777,
+        0.06008664891123772,
+        0.06371498852968216,
+        0.4073334038257599,
+        2.127807238139212e-05,
+        0.006692851427942514,
+        0.014063626527786255,
+        0.5,
+        0.005911069456487894,
+        0.4687906503677368,
+        0.9284088015556335
+      ],
+      "baseline_order": [
+        "528137#2",
+        "1265756#0",
+        "1265764#0",
+        "3411128#0",
+        "16067#75"
+      ],
+      "reranker_order": [
+        "182#68",
+        "1512196#0",
+        "88945#0",
+        "6318301#12",
+        "87682#9"
+      ],
+      "latency_s": 118.79749774304219,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.0,
+        "mrr5": 0.0,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 2,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "7430037#0",
+      "query": "林俊杰在新加披国庆唱了哪些华语歌曲？",
+      "pool_size": 23,
+      "positives": 4,
+      "status": "applied",
+      "wall_s": 93.66329364600824,
+      "diag_elapsed_s": 93.65992479998386,
+      "peak_rss_bytes": 1789440000,
+      "worker": {
+        "load_seconds": 1.0739107109839097,
+        "score_seconds": 85.72477741504554,
+        "batch_shapes": [
+          [
+            8,
+            397
+          ],
+          [
+            8,
+            340
+          ],
+          [
+            7,
+            309
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.8318724637288826,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          3,
+          0
+        ]
+      },
+      "scores": [
+        0.004070138093084097,
+        0.3345894515514374,
+        6.761841359548271e-05,
+        9.915272676153108e-05,
+        0.0008830457227304578,
+        0.00019716938550118357,
+        1.863175566541031e-05,
+        0.001810210756957531,
+        0.0017007221467792988,
+        8.092756615951657e-05,
+        0.14033624529838562,
+        0.00012148179666837677,
+        0.00022341642761602998,
+        0.01590639352798462,
+        5.562208025366999e-05,
+        6.502817996079102e-05,
+        0.00010391067189630121,
+        0.998498797416687,
+        0.9808759689331055,
+        0.00022341642761602998,
+        5.234909622231498e-06,
+        0.9990890026092529,
+        0.9981897473335266
+      ],
+      "baseline_order": [
+        "7054195#0",
+        "95400#14",
+        "95400#6",
+        "601581#4",
+        "1086184#20"
+      ],
+      "reranker_order": [
+        "95400#14",
+        "7054195#0",
+        "95400#6",
+        "74340#19",
+        "1086184#20"
+      ],
+      "latency_s": 93.65992479998386,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.8318724637288826,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "7443372#0",
+      "query": "联合国五常国家有哪些？",
+      "pool_size": 22,
+      "positives": 3,
+      "status": "applied",
+      "wall_s": 103.92618290899554,
+      "diag_elapsed_s": 103.92129837203538,
+      "peak_rss_bytes": 1789116416,
+      "worker": {
+        "load_seconds": 1.1885710139758885,
+        "score_seconds": 94.43976288801059,
+        "batch_shapes": [
+          [
+            8,
+            271
+          ],
+          [
+            8,
+            337
+          ],
+          [
+            6,
+            331
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.23463936301137825,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 2,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 0.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          3,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.004198795184493065,
+        0.00012148179666837677,
+        0.002550913020968437,
+        0.0071214293129742146,
+        0.00024156637664418668,
+        8.220191375585273e-05,
+        0.0004878572071902454,
+        0.00040448157233186066,
+        0.0027149859815835953,
+        0.00043055712012574077,
+        0.9937100410461426,
+        0.00490540498867631,
+        0.06371498852968216,
+        0.9808759689331055,
+        0.0008295889711007476,
+        0.053403325378894806,
+        0.0029810327105224133,
+        0.006903836969286203,
+        0.001410358352586627,
+        0.0001713081292109564,
+        0.001064962474629283,
+        0.9840936064720154
+      ],
+      "baseline_order": [
+        "1149190#6",
+        "7045020#2",
+        "3524312#6",
+        "627193#38",
+        "3562858#0"
+      ],
+      "reranker_order": [
+        "3524312#6",
+        "7997#2",
+        "494829#1",
+        "3918192#8",
+        "627193#38"
+      ],
+      "latency_s": 103.92129837203538,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.23463936301137825,
+        "mrr5": 0.3333333333333333,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 2,
+        "top5_grades": [
+          0,
+          0,
+          3,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "7514706#0",
+      "query": "复旦大学现任校长是谁？",
+      "pool_size": 20,
+      "positives": 1,
+      "status": "applied",
+      "wall_s": 87.48537489701994,
+      "diag_elapsed_s": 87.48146528296638,
+      "peak_rss_bytes": 1757347840,
+      "worker": {
+        "load_seconds": 1.3010789419640787,
+        "score_seconds": 77.15603108500363,
+        "batch_shapes": [
+          [
+            8,
+            228
+          ],
+          [
+            8,
+            255
+          ],
+          [
+            4,
+            330
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.001501181977801025,
+        0.0015978452283889055,
+        0.008061990141868591,
+        0.006692851427942514,
+        0.9997695088386536,
+        0.01798621192574501,
+        0.00023050665913615376,
+        0.0014550627674907446,
+        0.00016093079466372728,
+        0.020332353189587593,
+        6.92218090989627e-05,
+        0.002631674287840724,
+        8.888086449587718e-05,
+        0.001501181977801025,
+        0.0016484828665852547,
+        0.00011061159602832049,
+        0.005220125894993544,
+        0.0010005044750869274,
+        0.01032815407961607,
+        0.0004728544154204428
+      ],
+      "baseline_order": [
+        "1259702#4",
+        "6996346#1",
+        "3471221#3",
+        "7835551#38",
+        "1259702#36"
+      ],
+      "reranker_order": [
+        "1259702#4",
+        "3354683#5",
+        "1259702#48",
+        "7247747#0",
+        "1259702#20"
+      ],
+      "latency_s": 87.48146528296638,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "7552826#0",
+      "query": "秘鲁国土面积多大？",
+      "pool_size": 21,
+      "positives": 2,
+      "status": "applied",
+      "wall_s": 120.01922223198926,
+      "diag_elapsed_s": 120.01476405601716,
+      "peak_rss_bytes": 1809702912,
+      "worker": {
+        "load_seconds": 1.3012198049691506,
+        "score_seconds": 110.54483543999959,
+        "batch_shapes": [
+          [
+            8,
+            284
+          ],
+          [
+            8,
+            395
+          ],
+          [
+            5,
+            248
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.5012658353418871,
+        "mrr5": 0.25,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          3,
+          3
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        1.1345036909915507e-05,
+        5.255398264125688e-06,
+        3.647854464361444e-05,
+        3.219232530682348e-05,
+        0.0011695103021338582,
+        0.000911051407456398,
+        0.9995121955871582,
+        9.761569526745006e-05,
+        1.7282131011597812e-05,
+        0.00019110439461655915,
+        8.614653052063659e-05,
+        1.1820035069831647e-05,
+        0.0013670255430042744,
+        0.0005357805057428777,
+        0.00012731109745800495,
+        2.9311531761777587e-05,
+        0.00040448157233186066,
+        0.998498797416687,
+        0.0021827169694006443,
+        6.108855450293049e-05,
+        0.00013982201926410198
+      ],
+      "baseline_order": [
+        "3121348#1",
+        "1417932#2",
+        "1522602#0",
+        "33298#17",
+        "822059#0"
+      ],
+      "reranker_order": [
+        "33298#17",
+        "822059#0",
+        "825644#0",
+        "5869639#2",
+        "3121348#1"
+      ],
+      "latency_s": 120.01476405601716,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.5012658353418871,
+        "mrr5": 0.25,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          3,
+          3
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "898037#0",
+      "query": "唐朝魏博现是在哪一城市？",
+      "pool_size": 22,
+      "positives": 3,
+      "status": "timeout",
+      "wall_s": 180.1700733479811,
+      "diag_elapsed_s": 180.1698686029995,
+      "peak_rss_bytes": null,
+      "worker": null,
+      "baseline": {
+        "ndcg5": 0.477623703503218,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          3
+        ]
+      },
+      "quality_only": null,
+      "scores": null,
+      "baseline_order": [
+        "310211#4",
+        "898037#0",
+        "264720#35",
+        "297771#2",
+        "5894174#0"
+      ],
+      "reranker_order": null,
+      "latency_s": 180.1698686029995,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.477623703503218,
+        "mrr5": 0.5,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          3,
+          0,
+          0,
+          3
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "930782#0",
+      "query": "台湾盛产哪些水果？",
+      "pool_size": 21,
+      "positives": 2,
+      "status": "applied",
+      "wall_s": 84.23087772500003,
+      "diag_elapsed_s": 84.22790086496389,
+      "peak_rss_bytes": 1761746944,
+      "worker": {
+        "load_seconds": 1.1036311850184575,
+        "score_seconds": 75.69482977100415,
+        "batch_shapes": [
+          [
+            8,
+            312
+          ],
+          [
+            8,
+            268
+          ],
+          [
+            5,
+            341
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        2.195349043176975e-05,
+        0.0003625899844337255,
+        5.9209171013208106e-05,
+        0.00015843624714761972,
+        0.00017400551587343216,
+        2.6792984499479644e-05,
+        0.0027149859815835953,
+        9.497683095105458e-06,
+        0.00023782213975209743,
+        0.00011412234744057059,
+        3.169326009810902e-05,
+        7.031182758510113e-05,
+        0.0009697518544271588,
+        0.00013342000602278858,
+        0.0002165440673707053,
+        1.1300806363578886e-05,
+        7.967305282363668e-05,
+        9.11601910047466e-06,
+        2.7108811991638504e-05,
+        0.9981897473335266,
+        0.8519527316093445
+      ],
+      "baseline_order": [
+        "77307#45",
+        "7659288#24",
+        "205466#5",
+        "1612464#4",
+        "465627#14"
+      ],
+      "reranker_order": [
+        "7659288#24",
+        "77307#45",
+        "21908#49",
+        "3724787#0",
+        "131600#23"
+      ],
+      "latency_s": 84.22790086496389,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    },
+    {
+      "query_id": "98206#0",
+      "query": "全球知名石油公司有哪些？",
+      "pool_size": 21,
+      "positives": 2,
+      "status": "applied",
+      "wall_s": 118.18766409304226,
+      "diag_elapsed_s": 118.1845356170088,
+      "peak_rss_bytes": 1815851008,
+      "worker": {
+        "load_seconds": 0.9544406780041754,
+        "score_seconds": 110.29413468000712,
+        "batch_shapes": [
+          [
+            8,
+            344
+          ],
+          [
+            8,
+            425
+          ],
+          [
+            5,
+            334
+          ]
+        ],
+        "batches": 3
+      },
+      "baseline": {
+        "ndcg5": 0.23719771276929622,
+        "mrr5": 0.2,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          3
+        ]
+      },
+      "quality_only": {
+        "ndcg5": 1.0,
+        "mrr5": 1.0,
+        "hit1": 1.0,
+        "fp_top3": 1.0,
+        "fn": 0.0,
+        "fn_positives": 0,
+        "top5_grades": [
+          3,
+          3,
+          0,
+          0,
+          0
+        ]
+      },
+      "scores": [
+        0.01590639352798462,
+        0.16451646387577057,
+        0.022977372631430626,
+        0.0029810327105224133,
+        0.0013250221963971853,
+        0.9981897473335266,
+        0.0003682978276629001,
+        0.0021827169694006443,
+        0.00027803084230981767,
+        0.022977372631430626,
+        0.0008830457227304578,
+        0.09009300172328949,
+        0.0001442599022993818,
+        0.0003799845289904624,
+        0.6370307803153992,
+        0.00017674519040156156,
+        0.0003682978276629001,
+        0.0005884089041501284,
+        1.6394396880059503e-05,
+        0.0008040859247557819,
+        0.9953904151916504
+      ],
+      "baseline_order": [
+        "86144#5",
+        "4514302#0",
+        "82984#0",
+        "2729164#22",
+        "951530#1"
+      ],
+      "reranker_order": [
+        "3739526#0",
+        "951530#1",
+        "678924#5",
+        "12239#7",
+        "5505181#0"
+      ],
+      "latency_s": 118.1845356170088,
+      "would_deadline_fallback": true,
+      "operational": {
+        "ndcg5": 0.23719771276929622,
+        "mrr5": 0.2,
+        "hit1": 0.0,
+        "fp_top3": 1.0,
+        "fn": 1.0,
+        "fn_positives": 1,
+        "top5_grades": [
+          0,
+          0,
+          0,
+          0,
+          3
+        ]
+      },
+      "operational_arm": "bm25_fallback"
+    }
+  ]
+}

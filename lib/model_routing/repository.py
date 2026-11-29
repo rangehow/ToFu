@@ -32,6 +32,11 @@ from .domain import (
 _SECRET_PURPOSE = "model-routing-credential"
 _MAX_SECRET_BYTES = 8192
 
+# Stable message prefix both SQL implementations use for a revision CAS miss.
+# It identifies the retryable conflict without treating every
+# ``database_conflict`` (a reused command id, for example) as replayable.
+_CAS_CONFLICT_MESSAGE = "Model-routing revision changed from"
+
 
 @dataclass(frozen=True, slots=True)
 class OwnerBoundary:
@@ -78,6 +83,7 @@ class RepositoryPort(Protocol):
         migration_receipt: Mapping[str, Any] | None = None,
         cancel_event=None,
         account_mutation=False,
+        tier_mutation=False,
     ) -> StoredAuthority: ...
 
     def put_secret(
@@ -201,6 +207,7 @@ class ModelRoutingRepository:
         migration_receipt: Mapping[str, Any] | None = None,
         cancel_event=None,
         account_mutation=False,
+        tier_mutation=False,
     ) -> StoredAuthority:
         if isinstance(expected_revision, bool) or expected_revision < 0:
             raise ModelRoutingError("expected_revision must be non-negative")
@@ -209,7 +216,9 @@ class ModelRoutingRepository:
             raise ModelRoutingError("model-routing aggregate changed concurrently", kind="model_routing_revision_conflict")
         from .registration import prepare_registration_document
         from .subscription_accounts import retain_private_accounts
+        from lib.oauth.subscription_tiers import retain_private_tiers
         document = retain_private_accounts(document, current.document, account_mutation=account_mutation)
+        document = retain_private_tiers(document, current.document, tier_mutation=tier_mutation)
         admitted = prepare_registration_document(document, previous=current.document)
         normalized = normalize_document(admitted, revision=expected_revision + 1)
         command_id = (
@@ -228,7 +237,23 @@ class ModelRoutingRepository:
         # Preparation can block. Already dispatched commands are not rolled back.
         if cancel_event is not None and cancel_event.is_set():
             raise TimeoutError('model routing publication cancelled before dispatch')
-        row = client.command("model_routing.commit", payload, command_id)
+        try:
+            row = client.command("model_routing.commit", payload, command_id)
+        except Exception as exc:
+            # Storage is an adapter detail of this repository. An optimistic
+            # CAS conflict is the aggregate's normal concurrent-change signal:
+            # expose it as the domain conflict so a conflict-aware caller can
+            # re-read and replay. Older/native authorities still raise it.
+            from lib.storage.errors import StorageError
+
+            if (isinstance(exc, StorageError)
+                    and exc.code == "database_conflict"
+                    and str(exc.message).startswith(_CAS_CONFLICT_MESSAGE)):
+                raise ModelRoutingError(
+                    "model-routing aggregate changed concurrently",
+                    kind="model_routing_revision_conflict",
+                ) from exc
+            raise
         if row is None:
             raise ModelRoutingError(
                 "model-routing commit returned no authority",
@@ -261,28 +286,37 @@ class ModelRoutingRepository:
         self,
         boundary: OwnerBoundary,
         mutation: Callable[[dict[str, Any]], Mapping[str, Any] | None],
-        *,
-        max_conflicts: int = 2,
     ) -> StoredAuthority:
-        """Apply one aggregate mutation with a small, explicit CAS retry cap."""
-        last_error: Exception | None = None
-        for _attempt in range(max_conflicts + 1):
+        """Apply one aggregate mutation, re-reading and replaying every CAS race.
+
+        A mutation that leaves the aggregate equal to the stored one returns
+        the current authority WITHOUT a commit. The revision is the change
+        stamp every other writer CASes against and every reader treats as
+        "model routing changed" (settings reload, dispatch rebuild), so a
+        write that only advances it makes concurrent owners lose their CAS for
+        nothing. ``mutation`` may mutate ``working`` in place and return None;
+        equality — not the return value — decides whether there is a change.
+
+        A CAS conflict means another writer committed first. The retry is not
+        a bounded allowance: the loop re-reads the new authority and replays
+        the mutation against it until this writer commits its own change or
+        the authority reports a non-conflict failure. ``mutation`` must be a
+        pure function of the document it receives (and its captured inputs).
+        """
+        while True:
             authority = self.get(boundary)
             working = copy.deepcopy(authority.document)
             replacement = mutation(working)
             candidate = working if replacement is None else replacement
+            if candidate == authority.document:
+                return authority
             try:
                 return self.compare_and_swap(
                     boundary, candidate, expected_revision=authority.revision)
-            except Exception as exc:
-                kind = str(getattr(exc, "kind", "") or getattr(exc, "code", ""))
-                if "conflict" not in kind.lower() and "revision" not in str(exc).lower():
-                    raise
-                last_error = exc
-        raise ModelRoutingError(
-            "model-routing aggregate changed concurrently",
-            kind="model_routing_revision_conflict",
-        ) from last_error
+            except ModelRoutingError as exc:
+                if exc.kind == "model_routing_revision_conflict":
+                    continue
+                raise
 
     def put_secret(
         self,
@@ -433,6 +467,7 @@ class InMemoryModelRoutingRepository:
         migration_receipt: Mapping[str, Any] | None = None,
         cancel_event=None,
         account_mutation=False,
+        tier_mutation=False,
     ) -> StoredAuthority:
         with self._lock:
             current = self._authorities.get(boundary)
@@ -444,8 +479,10 @@ class InMemoryModelRoutingRepository:
                 )
             from .registration import prepare_registration_document
             from .subscription_accounts import retain_private_accounts
+            from lib.oauth.subscription_tiers import retain_private_tiers
             previous = current.document if current else empty_document()
             document = retain_private_accounts(document, previous, account_mutation=account_mutation)
+            document = retain_private_tiers(document, previous, tier_mutation=tier_mutation)
             admitted = prepare_registration_document(document, previous=previous)
             normalized = normalize_document(admitted, revision=expected_revision + 1)
             row = StoredAuthority(
@@ -469,16 +506,22 @@ class InMemoryModelRoutingRepository:
         self,
         boundary: OwnerBoundary,
         mutation: Callable[[dict[str, Any]], Mapping[str, Any] | None],
-        *,
-        max_conflicts: int = 2,
     ) -> StoredAuthority:
         """In-memory mirror of ``ModelRoutingRepository.mutate``."""
-        authority = self.get(boundary)
-        working = copy.deepcopy(authority.document)
-        replacement = mutation(working)
-        candidate = working if replacement is None else replacement
-        return self.compare_and_swap(
-            boundary, candidate, expected_revision=authority.revision)
+        while True:
+            authority = self.get(boundary)
+            working = copy.deepcopy(authority.document)
+            replacement = mutation(working)
+            candidate = working if replacement is None else replacement
+            if candidate == authority.document:
+                return authority
+            try:
+                return self.compare_and_swap(
+                    boundary, candidate, expected_revision=authority.revision)
+            except ModelRoutingError as exc:
+                if exc.kind == "model_routing_revision_conflict":
+                    continue
+                raise
 
     def put_secret(
         self,

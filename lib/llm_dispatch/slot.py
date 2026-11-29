@@ -519,7 +519,8 @@ class Slot:
                      is_quota_exhausted: bool = False, is_gateway: bool = False,
                      is_shared_contention: bool = False,
                      is_account_quota: bool = False,
-                     cooldown_s: float = None):
+                     cooldown_s: float = None,
+                     quota_recovery=None):
         """Call after a failed request.
 
         Args:
@@ -601,8 +602,11 @@ class Slot:
                 # Persistent billing/balance problem — long cooldown so this
                 # process stops cycling to the dead key for at least an hour
                 # (the daily key-stats tracker also disables it).
-                self.cooldown_until = time.time() + 3600
-                self.cooldown_reason = 'quota'
+                # A managed stop has a shared recovery gate. Do not layer
+                # the historical one-hour slot nudge over its due probe.
+                if quota_recovery is None:
+                    self.cooldown_until = time.time() + 3600
+                    self.cooldown_reason = 'quota'
             elif is_rate_limit and not shared_contention:
                 # Reduce effective RPM estimate — but NOT for external
                 # shared-project contention: the pipe is full of OTHER
@@ -616,13 +620,13 @@ class Slot:
                     #   long instead of the generic 0.5s steering nudge.
                     #   Reason 'quota' (long hold — NOT worth a sticky-key
                     #   wait), NOT 'rate_limit'.
-                    self.cooldown_until = time.time() + min(float(cooldown_s), 86400.0)
+                    self.cooldown_until = time.time() + float(cooldown_s)
                     self.cooldown_reason = 'quota'
                     self.provider_retry_at = self.cooldown_until
                     logger.warning('  ⏳ Slot %s:%s cooled down %.0fs '
                                    '(subscription quota reset)',
                                    self.key_name, self.model,
-                                   min(float(cooldown_s), 86400.0))
+                                   float(cooldown_s))
                 else:
                     # Very brief cooldown — just enough to steer picker to
                     # another slot; the caller will keep cycling rapidly.
@@ -655,7 +659,8 @@ class Slot:
                                    self.key_stats_provider_id(),
                                    self.key_stats_key_name(),
                                    reason=error_message or 'quota exhausted (HTTP 402/429)',
-                                   model='' if is_account_quota else self.model)
+                                   model='' if is_account_quota else self.model,
+                                   **({'recovery': quota_recovery} if quota_recovery else {}))
             except Exception as e:
                 logger.debug('[Slot] key_stats mark_key_exhausted failed: %s', e)
         elif shared_contention:

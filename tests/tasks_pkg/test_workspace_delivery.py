@@ -790,6 +790,74 @@ def test_a_write_follows_every_literal_way_of_entering_a_directory(workspace, co
     assert refusal.startswith('Error [workspace-isolation]')
 
 
+# A shell variable is not an escape hatch: admission substitutes the plain
+# literal values the command itself binds before it judges a target. Every
+# literal form above stays refused; these spell the same write through a
+# variable (a Worker admitted one on 2026-11-27 and reported it).
+@pytest.mark.parametrize('command', [
+    'D={root}; touch "$D/variable-probe"',
+    'D="{root}"; printf changed > "$D/base.txt"',
+    'D={root}; touch "${{D}}/brace-probe"',
+    'D={root}; ( cd "$D" && printf changed > base.txt )',
+    'A={root}; B=$A; touch "$B/chained-probe"',
+    'export D={root}; touch "$D/exported-probe"',
+    'readonly D={root}; touch "$D/readonly-probe"',
+    'D={root} >/dev/null; touch "$D/redirected-probe"',
+    'export D={root}; sh -c \'touch "$D/nested-probe"\'',
+])
+@pytest.mark.usefixtures('isolated_mode')
+def test_variable_built_cross_checkout_writes_are_refused(workspace, command):
+    task = _task(workspace['root'])
+    delivery.bind_worker_workspace(task)
+    refusal = delivery.command_workspace_refusal(
+        task, command.format(**workspace), workspace['selected'])
+    assert refusal.startswith('Error [workspace-isolation]')
+    assert 'not started' in refusal
+    assert os.path.realpath(workspace['root']) in refusal
+
+
+@pytest.mark.parametrize('command', [
+    'touch new.txt',
+    'D={selected}; touch "$D/variable-new.txt"',
+    'D="{selected}"; cd "$D" && touch relative-new.txt',
+    'export D={selected}; printf changed > "$D/base.txt"',
+    'A={selected}; B=$A; touch "$B/chained-new.txt"',
+    'git add "$FILE"',
+])
+@pytest.mark.usefixtures('isolated_mode')
+def test_variable_bindings_inside_the_task_worktree_stay_admitted(workspace, command):
+    task = _task(workspace['root'])
+    delivery.bind_worker_workspace(task)
+    assert delivery.command_workspace_refusal(
+        task, command.format(**workspace), workspace['selected']) == ''
+
+
+@pytest.mark.usefixtures('isolated_mode')
+def test_a_variable_binding_outside_every_checkout_stays_admitted(workspace, tmp_path):
+    outside = tmp_path / 'scratch'
+    outside.mkdir()
+    task = _task(workspace['root'])
+    delivery.bind_worker_workspace(task)
+    command = f'D={outside}; touch "$D/out"'
+    assert delivery.command_workspace_refusal(task, command, workspace['selected']) == ''
+
+
+@pytest.mark.usefixtures('isolated_mode')
+def test_a_variable_binding_read_in_another_checkout_stays_admitted(workspace):
+    task = _task(workspace['root'])
+    delivery.bind_worker_workspace(task)
+    command = 'D={root}; cat "$D/base.txt"'.format(**workspace)
+    assert delivery.command_workspace_refusal(task, command, workspace['selected']) == ''
+
+
+@pytest.mark.usefixtures('isolated_mode')
+def test_a_single_quoted_dollar_is_a_filename_not_a_binding(workspace):
+    task = _task(workspace['root'])
+    delivery.bind_worker_workspace(task)
+    command = f"D='{workspace['root']}'; touch '$D/probe'"
+    assert delivery.command_workspace_refusal(task, command, workspace['selected']) == ''
+
+
 @pytest.mark.parametrize('command', [
     'cd {sibling} && git status',
     'pushd {sibling} && git log -1',

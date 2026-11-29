@@ -23,6 +23,7 @@ from ._state import (
     _wake_async_waiters, POLL_WAIT_TIMEOUT,
 )
 from ._registry import _cleanup_stale, is_extension_connected
+from ._operator_ban import browser_command_policy_refusal
 from ._limits import (
     MAX_COMMANDS_PER_POLL,
 )
@@ -68,6 +69,9 @@ def send_browser_command(
         client_id, owner_user_id)
     if cancel_event is not None and cancel_event.is_set():
         return None, 'Browser command cancelled before dispatch'
+    refusal = browser_command_policy_refusal(cmd_type)
+    if refusal:
+        return None, refusal
     logger.info('[Browser] Sending command %s (timeout=%ds, owner=%s, client=%s)',
                 cmd_type, timeout, owner_user_id, client_id[:12])
     if not is_extension_connected(
@@ -96,6 +100,7 @@ def send_browser_command(
         'claimed_owner_user_id': '',
         'timeout': timeout,           # caller's wait budget; delivery cutoff
         'cancelled': False,           # set when the caller gives up (see below)
+        'cancel_event': cancel_event,  # borrowed Stop authority; never sent to the extension
         'owner_user_id': owner_user_id,
     }
     with _commands_lock:
@@ -159,6 +164,17 @@ def _wait_for_result(event, timeout, cancel_event) -> bool:
     return event.is_set()
 
 
+def _withdraw_cancelled_command(cmd):
+    """Under the queue lock, refuse a claim or receipt after caller Stop."""
+    cancel_event = cmd.get('cancel_event')
+    if cancel_event is None or not cancel_event.is_set():
+        return False
+    cmd['cancelled'] = True
+    cmd['error'] = 'Browser command cancelled'
+    cmd['event'].set()
+    return True
+
+
 def _deliverable_to(cmd, client_id, owner_user_id):
     """True when ``cmd`` may be handed to this polling client.
 
@@ -196,6 +212,31 @@ def get_pending_commands(*, client_id, owner_user_id):
                 continue
             # User scope + per-client routing (user check first, fail-closed).
             if not _deliverable_to(cmd, client_id, owner_user_id):
+                continue
+            # Stop may have been signalled before the waiting thread wakes.
+            # Claim is the last owner-side boundary before an external action.
+            if _withdraw_cancelled_command(cmd):
+                continue
+            # Settings can change after enqueue. Refuse before handing the
+            # command to a device, and wake its exact waiting owner.
+            refusal = browser_command_policy_refusal(cmd['type'])
+            if refusal:
+                cmd['cancelled'] = True
+                cmd['error'] = refusal
+                cmd['event'].set()
+                continue
+            # The policy read can wait on a watched settings store longer than
+            # the caller's own delivery window. Re-evaluate that existing
+            # deadline from a fresh clock before publishing a claim; the `now`
+            # sampled for the cheap pre-filter may already be stale.
+            if time.time() - cmd['created_at'] > cmd.get('timeout', 30):
+                continue
+            # Stop can also arrive during the policy read even though the first
+            # check ran before it. Re-check under this same queue lock before
+            # publishing the claim; this check is the claim's linearization
+            # point. A Stop after it is ordered after the claim and cannot
+            # retract an external action.
+            if _withdraw_cancelled_command(cmd):
                 continue
             cmd['picked_up'] = True
             cmd['claimed_client_id'] = client_id
@@ -344,6 +385,12 @@ def resolve_command(
             cmd.get('claimed_client_id') != client_id
             or cmd.get('claimed_owner_user_id') != owner_user_id
         ):
+            return False
+        # First settlement wins. A receipt arriving after Stop cannot revive
+        # the command even if the sender has not yet observed cancellation.
+        if cmd.get('cancelled') or cmd['event'].is_set():
+            return False
+        if _withdraw_cancelled_command(cmd):
             return False
         cmd['result'] = result
         cmd['error'] = error

@@ -2,6 +2,7 @@
 
 pub const RECEIPT_COMPRESSION_THRESHOLD_BYTES: usize = 65536;
 pub const MAX_INLINE_RECEIPT_BYTES: usize = 7168;
+pub const COMMAND_RECEIPT_RETENTION_INDEX_NAMESPACE: &str = "command_receipts_by_committed";
 pub const SCHEMA_IR_VERSION: u32 = 1;
 pub const TRANSACTION_IR_VERSION: u32 = 1;
 pub const EVENT_FORMAT_VERSION: u32 = 1;
@@ -245,6 +246,9 @@ pub const SWARM_SESSION_COUNT_NAMESPACE: &str = "swarm_session_counts";
 pub const SWARM_AGENT_CORE_NAMESPACE: &str = "swarm_agent_cores";
 pub const SWARM_AGENT_STATE_NAMESPACE: &str = "swarm_agent_states";
 pub const SWARM_AGENT_COUNT_NAMESPACE: &str = "swarm_agent_counts";
+pub const SWARM_RUN_LIFECYCLE_NAMESPACE: &str = "swarm_run_lifecycle_receipts";
+pub const SWARM_RUN_LIFECYCLE_RECEIPT_NAMESPACE: &str = "swarm_run_lifecycle_receipt_documents";
+pub const SWARM_RUN_LIFECYCLE_KEY_INDEX_NAMESPACE: &str = "swarm_run_lifecycle_by_swarm_key";
 pub const MAX_SWARM_SESSIONS_PER_OWNER: usize = 512;
 pub const MAX_SWARM_AGENTS_PER_SESSION: usize = 1000;
 pub const MAX_SWARM_SESSION_DOCUMENT_BYTES: usize = 8388608;
@@ -665,6 +669,7 @@ pub const TURN_DOCUMENT_NAMESPACE: &str = "conversation_turns";
 pub const TURN_LANE_INDEX_NAMESPACE: &str = "turns_by_lane_ordinal";
 pub const TURN_ACTIVITY_INDEX_NAMESPACE: &str = "turn_activity_timestamps";
 pub const MAX_ACTIVITY_TURN_ROWS_PER_QUERY: usize = 100000;
+pub const MAX_TURN_PRESENTATION_ID_CHARACTERS: usize = 512;
 pub const TURN_LANE_HEAD_NAMESPACE: &str = "turn_lane_heads";
 pub const TURN_LANE_LIVE_ATTEMPT_NAMESPACE: &str = "turn_lane_live_attempts";
 pub const TURN_LANE_COUNT_NAMESPACE: &str = "turn_lane_counts";
@@ -767,6 +772,7 @@ pub static EXECUTABLE_STORAGE_OPERATIONS: &[&str] = &[
     "billing.wallet.settle",
     "browser.site_observation.get",
     "browser.site_observation.record",
+    "command.receipt.prune",
     "compaction_archive.create",
     "compaction_archive.delete_conversation",
     "compaction_archive.get",
@@ -1032,7 +1038,9 @@ pub static EXECUTABLE_STORAGE_OPERATIONS: &[&str] = &[
     "swarm.agents.page",
     "swarm.resumable.list",
     "swarm.session.delete",
+    "swarm.session.delete_exact",
     "swarm.session.get",
+    "swarm.session.lifecycle.get",
     "swarm.session.quarantine_ownerless",
     "swarm.session.save",
     "swarm.session.terminate",
@@ -1193,7 +1201,9 @@ pub const MIGRATION_SESSION_BILLING_OPERATIONS: &[&str] = &[
 ];
 pub const MIGRATION_SESSION_COMMAND_RECEIPT_OPERATIONS: &[&str] = &[
     "migration.command.receipt.restore",
+    "migration.command.receipt.restore_batch",
     "migration.command.receipt.get",
+    "migration.command.receipt.verify_batch",
     "migration.command.receipt.scan",
     "migration.legacy.receipt.restore",
     "migration.legacy.receipt.get",
@@ -1244,6 +1254,7 @@ pub const MIGRATION_SESSION_ATTEMPT_EVENT_OPERATIONS: &[&str] = &[
     "migration.attempt.event.restore",
     "migration.attempt.event.restore_batch",
     "migration.attempt.event.get",
+    "migration.attempt.event.verify_batch",
     "migration.attempt.event.scan",
     "migration.attempt.event.chunk",
 ];
@@ -1257,11 +1268,14 @@ pub const MIGRATION_SESSION_STORAGE_EVENT_OPERATIONS: &[&str] = &[
     "migration.storage.event.restore",
     "migration.storage.event.restore_batch",
     "migration.storage.event.get",
+    "migration.storage.event.verify_batch",
     "migration.storage.event.scan",
 ];
 pub const MIGRATION_SESSION_CONVERSATION_SYNC_EVENT_OPERATIONS: &[&str] = &[
     "migration.conversation.sync.event.restore",
+    "migration.conversation.sync.event.restore_batch",
     "migration.conversation.sync.event.get",
+    "migration.conversation.sync.event.verify_batch",
     "migration.conversation.sync.event.scan",
 ];
 pub const MIGRATION_SESSION_CONVERSATION_SYNC_HEAD_OPERATIONS: &[&str] = &[
@@ -1418,6 +1432,11 @@ pub const MIGRATION_SESSION_SWARM_AGENT_OPERATIONS: &[&str] = &[
     "migration.swarm.agent.restore",
     "migration.swarm.agent.get",
     "migration.swarm.agent.scan",
+];
+pub const MIGRATION_SESSION_SWARM_RUN_LIFECYCLE_OPERATIONS: &[&str] = &[
+    "migration.swarm.lifecycle.restore",
+    "migration.swarm.lifecycle.get",
+    "migration.swarm.lifecycle.scan",
 ];
 pub const MIGRATION_SESSION_INTEGRATION_WORKSPACE_OPERATIONS: &[&str] = &[
     "migration.integration.workspace.restore",

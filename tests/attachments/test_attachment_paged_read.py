@@ -79,6 +79,25 @@ class TestPagedReadBack:
         assert 'l2\nl3' in out
         assert 'l1' not in out and 'l4' not in out
 
+    def test_repeated_ranges_and_open_end_stay_independent(
+            self, isolated_knowledge):
+        from lib.project_mod.read_tools import tool_read_files
+        ref = _attach(isolated_knowledge, 'l1\nl2\nl3\nl4\nl5', 'repeat.txt')
+        att_ref = f'att_media_{ref["attachmentId"]}'
+        items = []
+        out = tool_read_files('.', [
+            {'path': att_ref, 'start_line': 1, 'end_line': 2},
+            {'path': att_ref, 'start_line': 4, 'end_line': 5},
+        ], result_items=items,
+            task={'_userId': TEST_OWNER_USER_ID, 'messages': []})
+        assert len(items) == 2
+        assert [item['requestedRange'] for item in items] == [
+            {'startLine': 1, 'endLine': 2}, {'startLine': 4, 'endLine': 5}]
+        assert 'l3' not in out
+        assert 'lines 1-2 of 5' in out and 'lines 4-5 of 5' in out
+        tail = _read(att_ref, 4)
+        assert 'lines 4-5 of 5' in tail and 'l4\nl5' in tail
+
     def test_out_of_bounds_range_reports_total(self, isolated_knowledge):
         ref = _attach(isolated_knowledge, 'only\nthree\nlines', 'short.txt')
         out = _read(f'att_media_{ref["attachmentId"]}', 99, 120)

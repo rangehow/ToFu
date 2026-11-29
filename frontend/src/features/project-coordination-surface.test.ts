@@ -14,7 +14,8 @@ function progressState(board: CoordinatorProgressBoard | null = BOARD, revision 
 function fixture(mode?: 'sidebar' | 'canvas') {
   const sidebar = document.createElement('div'), canvas = document.createElement('div');
   document.body.replaceChildren(sidebar, canvas);
-  let current = 'leader', path = '/project', wake = () => {};
+  let current = 'leader', path = '/project';
+  let wake: (reason?: 'reconnect') => void = () => {};
   const unsubscribe = vi.fn(), details = vi.fn(), history = vi.fn(), create = vi.fn();
   const ports: ProjectCoordinationPorts = {
     path, currentConversationId: current, currentPath: () => path, currentConversation: () => current,
@@ -27,7 +28,7 @@ function fixture(mode?: 'sidebar' | 'canvas') {
   };
   const surface = createProjectCoordinationSurface({ sidebar, canvas, mode, scope: () => ({ ...ports, path, currentConversationId: current }),
     sidebarPath: () => path, details, history, create });
-  return { surface, sidebar, canvas, ports, details, history, create, unsubscribe, wake: () => wake(),
+  return { surface, sidebar, canvas, ports, details, history, create, unsubscribe, wake: (reason?: 'reconnect') => wake(reason),
     conversation: (id: string) => { current = id; }, path: (value: string) => { path = value; } };
 }
 
@@ -382,7 +383,7 @@ it("shows an empty or unavailable board explicitly and never a previous binding'
   expect(f.sidebar.querySelector('.coordination-leader-meta')?.textContent).toBe('projectCoordination.sidebarIdle');
   vi.mocked(f.ports.progress!.read).mockResolvedValue(progressState(BOARD, 3));
   await f.surface.refresh(true);
-  expect(f.canvas.querySelector('.coordinator-progress')?.getAttribute('data-state')).toBe('empty');
+  expect(f.canvas.querySelector('.coordinator-progress')?.getAttribute('data-state')).toBe('unavailable');
   vi.mocked(f.ports.progress!.read).mockRejectedValueOnce(new Error('offline'));
   await f.surface.refresh(true);
   expect(f.canvas.querySelector('.coordinator-progress')?.getAttribute('data-state')).toBe('unavailable');
@@ -518,7 +519,11 @@ it('paints the coordinator row synchronously on a folder switch and reuses the c
   void f.surface.refresh();
   /* Returning to a known project restores the identity before the read lands,
    * so the conversation list filters the same chat on the first render. */
-  expect(f.sidebar.querySelector('[data-coordinator-id="leader"]')?.getAttribute('aria-busy')).toBe('true');
+  const cached = f.sidebar.querySelector<HTMLElement>('[data-coordinator-id="leader"]')!;
+  expect(cached.getAttribute('aria-busy')).toBe('true');
+  expect(cached.getAttribute('role')).toBe('button');
+  cached.click();
+  expect(f.ports.navigate).toHaveBeenCalledWith('leader');
   f.surface.destroy();
 });
 
@@ -694,7 +699,7 @@ it('keeps the confirmed Coordinator canvas on a transport failure but surfaces a
     expect(f.canvas.querySelector('.coordination-read-error')).toBeNull();
     vi.mocked(f.ports.binding).mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { code: 'forbidden', status: 403 }));
     await f.surface.refresh(true);
-    expect(f.canvas.querySelector('.coordinator-progress')).toBe(board);
+    expect(f.canvas.querySelector('.coordinator-progress')).toBeNull();
     expect(f.canvas.querySelector('.coordination-read-error[role=status]')?.textContent).toContain('projectCoordination.error · Forbidden');
   } finally { warning.mockRestore(); f.surface.destroy(); }
 });
@@ -828,4 +833,171 @@ it.each(['network', 'timeout'])('retires receipts without losing confirmed bindi
     expect(f.surface.recover()).toBe(true);
     await vi.waitFor(() => expect(f.canvas.querySelector('[data-assignment-id]')).not.toBeNull());
   } finally { f.surface.destroy(); warning.mockRestore(); }
+});
+
+
+it('keeps real board data while a report is pending, then adopts its exact unread report', async () => {
+  const f = fixture('sidebar');
+  let resolve!: (value: CoordinatorReportState) => void;
+  const read = vi.fn(() => new Promise<CoordinatorReportState>(done => { resolve = done; }));
+  f.ports.reports = { read, markRead: vi.fn() };
+  const flight = f.surface.refresh();
+  try {
+    await vi.waitFor(() => expect(f.sidebar.querySelector('.coordination-leader-meta')?.textContent).toBe('coordinatorProgress.sidebar.active'));
+    expect(f.sidebar.querySelector('[data-unread="true"]')).toBeNull();
+    resolve(reportState()); await flight;
+    expect(f.sidebar.querySelector('[data-unread="true"]')?.textContent).toContain('Delivered report-A');
+    expect(read).toHaveBeenCalledTimes(1);
+  } finally { f.surface.destroy(); resolve?.(reportState()); }
+});
+
+it.each([404, 500])('keeps the board but reports HTTP %s rather than pretending a report read succeeded', async status => {
+  const f = fixture('sidebar');
+  f.ports.reports = { read: vi.fn(async () => { throw Object.assign(new Error(`HTTP ${status}`), { status }); }), markRead: vi.fn() };
+  try {
+    await f.surface.refresh();
+    expect(f.sidebar.querySelector('.coordination-leader-meta')?.textContent).toBe('coordinatorProgress.sidebar.active');
+    expect(f.sidebar.querySelector('.coordination-read-error')?.textContent).toContain(`HTTP ${status}`);
+    expect(f.sidebar.querySelector('.coordination-read-error button')).not.toBeNull();
+    await f.surface.refresh(true);
+    expect(f.sidebar.querySelector('.coordination-read-error')?.textContent).toContain(`HTTP ${status}`);
+  } finally { f.surface.destroy(); }
+});
+
+it('fences an uncooperative old response on reconnect, coalesces repeat reconnects and adopts the new report', async () => {
+  const f = fixture('sidebar');
+  let oldResolve!: (value: CoordinatorReportState) => void, nextResolve!: (value: CoordinatorReportState) => void;
+  const old = new Promise<CoordinatorReportState>(resolve => { oldResolve = resolve; });
+  const next = new Promise<CoordinatorReportState>(resolve => { nextResolve = resolve; });
+  const read = vi.fn().mockImplementationOnce(() => old).mockImplementationOnce(() => next).mockResolvedValue(reportState('report-B'));
+  f.ports.reports = { read, markRead: vi.fn() };
+  const first = f.surface.refresh();
+  try {
+    await vi.waitFor(() => expect(f.sidebar.querySelector('.coordination-leader-meta')?.textContent).toBe('coordinatorProgress.sidebar.active'));
+    const oldSignal = read.mock.calls[0][1] as AbortSignal;
+    f.wake('reconnect'); f.wake('reconnect'); f.wake('reconnect');
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    expect(oldSignal.aborted).toBe(true);
+    oldResolve(reportState('report-A')); await Promise.resolve();
+    expect(f.sidebar.textContent).not.toContain('Delivered report-A');
+    nextResolve(reportState('report-B'));
+    await vi.waitFor(() => expect(f.sidebar.textContent).toContain('Delivered report-B'));
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+    expect(f.sidebar.textContent).not.toContain('Delivered report-A');
+    console.info('synthetic-classic-reconnect', JSON.stringify({ initial: 1, recovery: 1, coalescedFollowup: 1, oldAborted: oldSignal.aborted }));
+  } finally { f.surface.destroy(); oldResolve(reportState()); nextResolve(reportState()); await first; }
+});
+
+it('removes a previously visible coordinator row on a definitive permission denial', async () => {
+  const f = fixture('sidebar');
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await f.surface.refresh();
+    f.sidebar.querySelector<HTMLElement>('[role="button"]')!.focus();
+    vi.mocked(f.ports.binding).mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403, code: 'forbidden' }));
+    await f.surface.refresh(true);
+    expect(document.activeElement).toBe(f.sidebar.querySelector('.coordination-read-error button'));
+    expect(f.sidebar.querySelector('[data-coordinator-id="leader"]')).toBeNull();
+    expect(f.sidebar.querySelector('[role="button"]')).toBeNull();
+    expect(f.sidebar.textContent).toContain('Forbidden');
+    expect(f.surface.coordinatorId()).toBe('');
+  } finally { f.surface.destroy(); warning.mockRestore(); }
+});
+
+it('does not adopt board or unread metadata from a different project even if the leader id and revision match', async () => {
+  const f = fixture('sidebar');
+  f.path('/other');
+  f.ports.reports = { read: vi.fn(async () => reportState()), markRead: vi.fn() };
+  try {
+    await f.surface.refresh();
+    expect(f.sidebar.textContent).not.toContain('Delivered report-A');
+    expect(f.sidebar.querySelector('.coordination-leader-meta')?.textContent).toBe('projectCoordination.boardUnavailable');
+  } finally { f.surface.destroy(); }
+});
+
+
+it('settles an empty report separately from a completed nonempty board', async () => {
+  const f = fixture('sidebar');
+  f.ports.reports = { read: vi.fn(async () => ({ projectPath: '/project', conversationId: 'leader', bindingRevision: 4,
+    latest: null, unread: false })), markRead: vi.fn() };
+  try {
+    await f.surface.refresh();
+    expect(f.sidebar.querySelector('.coordination-leader-meta')?.textContent).toBe('coordinatorProgress.sidebar.active');
+    expect(f.sidebar.querySelector('[data-unread="true"], .coordination-read-error')).toBeNull();
+  } finally { f.surface.destroy(); }
+});
+
+it('ignores the old project report when it arrives after switching to another project', async () => {
+  const f = fixture('sidebar');
+  let oldResolve!: (state: CoordinatorReportState) => void;
+  const old = new Promise<CoordinatorReportState>(resolve => { oldResolve = resolve; });
+  f.ports.reports = { read: vi.fn((path: string) => path === '/project' ? old
+    : Promise.resolve({ ...reportState('report-B'), projectPath: '/other' })), markRead: vi.fn() };
+  const first = f.surface.refresh();
+  try {
+    await vi.waitFor(() => expect(f.sidebar.querySelector('.coordination-leader-meta')?.textContent).toBe('coordinatorProgress.sidebar.active'));
+    f.path('/other');
+    await f.surface.refresh();
+    expect(f.sidebar.textContent).toContain('Delivered report-B');
+    oldResolve(reportState('report-A')); await first;
+    expect(f.sidebar.textContent).toContain('Delivered report-B');
+    expect(f.sidebar.textContent).not.toContain('Delivered report-A');
+  } finally { f.surface.destroy(); oldResolve(reportState()); }
+});
+
+
+it('preserves keyboard focus on the leader when independently arriving work data repaints the row', async () => {
+  const f = fixture('sidebar');
+  let finish!: (value: CoordinatorProgressState) => void;
+  vi.mocked(f.ports.progress!.read).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  let report!: (value: CoordinatorReportState) => void;
+  f.ports.reports = { read: vi.fn(() => new Promise<CoordinatorReportState>(resolve => { report = resolve; })), markRead: vi.fn() };
+  const flight = f.surface.refresh();
+  try {
+    await vi.waitFor(() => expect(f.sidebar.querySelector('[role="button"]')).not.toBeNull());
+    f.sidebar.querySelector<HTMLElement>('[role="button"]')!.focus();
+    finish(progressState());
+    await vi.waitFor(() => expect(f.sidebar.querySelector('.coordination-leader-meta')?.textContent).toBe('coordinatorProgress.sidebar.active'));
+    const row = f.sidebar.querySelector<HTMLElement>('[role="button"]')!;
+    expect(document.activeElement).toBe(row);
+    row.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    expect(f.ports.navigate).toHaveBeenCalledWith('leader');
+    report(reportState()); await flight;
+    expect(document.activeElement).toBe(f.sidebar.querySelector('[role="button"]'));
+  } finally { f.surface.destroy(); finish?.(progressState()); report?.(reportState()); }
+});
+
+
+it('withdraws a previously visible report immediately on a denial, without waiting for a slow board', async () => {
+  const f = fixture('sidebar');
+  let finishProgress!: (value: CoordinatorProgressState) => void;
+  const read = vi.fn().mockResolvedValueOnce(reportState())
+    .mockRejectedValueOnce(Object.assign(new Error('Forbidden'), { status: 403 }));
+  f.ports.reports = { read, markRead: vi.fn() };
+  try {
+    await f.surface.refresh();
+    expect(f.sidebar.querySelector('[data-unread="true"]')?.textContent).toContain('Delivered report-A');
+    vi.mocked(f.ports.progress!.read).mockImplementationOnce(() => new Promise(resolve => { finishProgress = resolve; }));
+    const flight = f.surface.refresh(true);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(f.sidebar.querySelector('.coordination-read-error')?.textContent).toContain('Forbidden'));
+    expect(f.sidebar.querySelector('[data-unread="true"]')).toBeNull();
+    expect(f.sidebar.textContent).not.toContain('Delivered report-A');
+    expect(f.sidebar.querySelector('.coordination-leader-meta')?.textContent).toBe('coordinatorProgress.sidebar.active');
+    finishProgress(progressState()); await flight;
+    expect(f.sidebar.querySelector('.coordination-read-error')?.textContent).toContain('Forbidden');
+  } finally { f.surface.destroy(); finishProgress?.(progressState()); }
+});
+
+it('publishes the authorized Coordinator identity while report metadata is still pending', async () => {
+  const f = fixture('sidebar');
+  let finishReport!: (value: CoordinatorReportState) => void;
+  f.ports.reports = { read: vi.fn(() => new Promise<CoordinatorReportState>(resolve => { finishReport = resolve; })), markRead: vi.fn() };
+  const flight = f.surface.refresh();
+  try {
+    await vi.waitFor(() => expect(f.surface.coordinatorId()).toBe('leader'));
+    expect(f.sidebar.querySelector('[data-coordinator-id="leader"]')).not.toBeNull();
+    finishReport(reportState()); await flight;
+    expect(f.surface.coordinatorId()).toBe('leader');
+  } finally { f.surface.destroy(); finishReport?.(reportState()); }
 });

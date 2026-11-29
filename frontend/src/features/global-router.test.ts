@@ -9,7 +9,7 @@ const available: RouterState = { projectPath: '/data/router/1', conversationId: 
   availability: 'available', capabilities, workerModel: '' };
 const unbound: RouterState = { ...available, conversationId: '', revision: 0, availability: 'unbound' };
 
-function setup(read: RouterState | Error, ensure: RouterState | Error = available) {
+function setup(read: RouterState | Error | Promise<RouterState>, ensure: RouterState | Error = available) {
   let active = '';
   const ports: GlobalRouterPorts = {
     read: vi.fn(() => (read instanceof Error ? Promise.reject(read) : Promise.resolve(read))),
@@ -257,4 +257,20 @@ describe('Global Router entry (the main coordinator)', () => {
     expect(view.isConnected).toBe(false);
     expect(contributed.isConnected).toBe(false);
   });
+});
+
+
+it('does not let an older passive unbound read erase a successfully ensured main coordinator', async () => {
+  let finish!: (value: RouterState) => void;
+  const old = new Promise<RouterState>(resolve => { finish = resolve; });
+  const { card, entry, view } = setup(old);
+  try {
+    card.click(); await settle();
+    expect(entry.conversationId()).toBe('coordinator-router');
+    expect(view.hidden).toBe(false);
+    finish(unbound); await settle();
+    console.info('synthetic-router-order', JSON.stringify({ id: entry.conversationId(), headerHidden: view.hidden }));
+    expect(entry.conversationId()).toBe('coordinator-router');
+    expect(view.hidden).toBe(false);
+  } finally { entry.destroy(); finish(unbound); }
 });

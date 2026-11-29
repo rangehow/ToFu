@@ -70,12 +70,25 @@ def test_invalid_key_refuses_before_conversation_and_does_not_reveal_candidates(
     assert r.c.repo.list() == []
 
 
-def test_explicit_empty_and_legacy_unknown_are_distinct(linked):
+def test_omitted_coverage_is_automatic_and_explicit_empty_or_no_board_stays_unknown(linked):
     r = linked
-    unknown = r.call('delegate_project_work', **r.args)
-    assert 'boardTaskKeys' not in r.c.repo.read(unknown['assignment_id'])['request']
+    auto = r.call('delegate_project_work', **r.args)
+    request = r.c.repo.read(auto['assignment_id'])['request']
+    key = request['boardTaskKeys'][0]
+    board = r.progress.read_for_coordinator(r.board_scope)
+    index = board['taskKeys'].index(key)
+    assert board['tasks'][index]['title'] == r.args['title']
+    assert board['tasks'][index]['status'] == 'in_progress'
+    # The row the delegation registered is reused, never duplicated.
+    again = r.call('delegate_project_work', **{**r.args, 'idempotency_key': 'same-outcome'})
+    assert r.c.repo.read(again['assignment_id'])['request']['boardTaskKeys'] == [key]
+    assert r.progress.read_for_coordinator(r.board_scope)['taskKeys'].count(key) == 1
     empty = r.call('delegate_project_work', **{**r.args, 'idempotency_key': 'empty', 'board_task_keys': []})
     assert r.c.repo.read(empty['assignment_id'])['request']['boardTaskKeys'] == []
+    # Without a board there is no outcome to name: coverage stays unknown.
+    del r.c.repo.client.rows[(POLICY['namespace'], r.progress.key)]
+    unknown = r.call('delegate_project_work', **{**r.args, 'idempotency_key': 'no-board'})
+    assert 'boardTaskKeys' not in r.c.repo.read(unknown['assignment_id'])['request']
 
 
 def test_new_binding_does_not_adopt_old_keys(linked):

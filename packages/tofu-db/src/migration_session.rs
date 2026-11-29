@@ -496,7 +496,8 @@ fn process(
         }
         operation
             if MIGRATION_SESSION_SWARM_SESSION_OPERATIONS.contains(&operation)
-                || MIGRATION_SESSION_SWARM_AGENT_OPERATIONS.contains(&operation) =>
+                || MIGRATION_SESSION_SWARM_AGENT_OPERATIONS.contains(&operation)
+                || MIGRATION_SESSION_SWARM_RUN_LIFECYCLE_OPERATIONS.contains(&operation) =>
         {
             if operation.ends_with(".restore") && request.command_id.is_none() {
                 return Err(invalid("swarm restore requires a command identity"));
@@ -755,6 +756,11 @@ pub fn run(
         ));
     }
     let mut database = AuthorityDatabase::open(path)?;
+    // Offline migration performs whole-store verification reads. Publish the
+    // catalog location table once so every blob get resolves its segment
+    // position instead of scanning all catalogued segments (the 2026-11-30
+    // resume read 1.5 TB in two hours from that fallback).
+    database.publish_first_catalog_locations()?;
     writer.write_all(&serde_json::to_vec(&json!({"format":FORMAT,"authority_uuid":database.authority_uuid().to_string(),"tenant_id":tenant,"owner_id":owner})).unwrap())?;
     writer.write_all(b"\n")?;
     writer.flush()?;

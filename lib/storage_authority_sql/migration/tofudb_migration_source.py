@@ -102,6 +102,13 @@ class SQLiteMigrationSource:
         self._connection = connection
         self._maximum_row_bytes = maximum_row_bytes
         self._closed = False
+        # The source is one pinned read transaction: its schema cannot change,
+        # so declared columns and each statement's plan shape are stable for
+        # this reader's lifetime. Caching them removes one PRAGMA per point
+        # read and one EXPLAIN per source batch (millions of calls during a
+        # production-sized import) without weakening admission or ordering.
+        self._columns_cache: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+        self._plan_checked: set[str] = set()
         try:
             # SQLite checks its own row allocation, rather than discovering an
             # oversized value after a fetchmany() has already filled memory.
@@ -157,6 +164,9 @@ class SQLiteMigrationSource:
             raise MigrationSourceError('migration source is closed')
         if table not in self._tables:
             raise MigrationSourceError('migration source table is unavailable')
+        cached = self._columns_cache.get(table)
+        if cached is not None:
+            return cached
         cursor = self._connection.execute(f'PRAGMA table_info({_identifier(table)})')
         names: list[str] = []
         keys: list[tuple[int, str]] = []
@@ -167,7 +177,39 @@ class SQLiteMigrationSource:
             names.append(row['name'])
             if row['pk']:
                 keys.append((row['pk'], row['name']))
-        return tuple(names), tuple(name for _, name in sorted(keys))
+        result = (tuple(names), tuple(name for _, name in sorted(keys)))
+        self._columns_cache[table] = result
+        return result
+
+    def _require_query_plan(self, sql: str, parameters: Sequence[Any], *,
+                            require_search: bool = False) -> None:
+        """Reject a full sort or missing index once per statement shape.
+
+        The source is pinned to one read transaction, so the schema and SQLite
+        statistics a plan depends on cannot change under this reader. Some
+        statements recur once per imported row; re-planning each call is pure
+        overhead. A failed admission is never cached, so a retry still reports
+        the same refusal.
+        """
+        if sql in self._plan_checked:
+            return
+        plan = list(self._connection.execute('EXPLAIN QUERY PLAN ' + sql, parameters))
+        details = [row['detail'].upper() for row in plan]
+        if require_search and not any('SEARCH ' in detail for detail in details):
+            raise MigrationSourceError('migration query requires a source index')
+        if any('TEMP B-TREE' in detail for detail in details):
+            raise MigrationSourceError('migration key order requires an unbounded sort')
+        self._plan_checked.add(sql)
+
+    def count_rows(self, table: str) -> int:
+        """Exact source cardinality for migration progress (read-only)."""
+        if self._closed:
+            raise MigrationSourceError('migration source is closed')
+        if table not in self._tables:
+            raise MigrationSourceError('migration source table is unavailable')
+        row = self._connection.execute(
+            f'SELECT COUNT(*) FROM {_identifier(table)}').fetchone()
+        return int(row[0])
 
     def table_columns(self, table: str) -> tuple[str, ...]:
         """Return the bounded declared column catalog for source admission."""
@@ -252,10 +294,7 @@ class SQLiteMigrationSource:
                    "AND kind IN ('reserve','reserve_release')")
             parameters = (user_id, ref_id)
         try:
-            plan = list(self._connection.execute('EXPLAIN QUERY PLAN ' + sql, parameters))
-            if (not any('SEARCH ' in row['detail'].upper() for row in plan)
-                    or any('TEMP B-TREE' in row['detail'].upper() for row in plan)):
-                raise MigrationSourceError('billing aggregate requires a source index')
+            self._require_query_plan(sql, parameters, require_search=True)
             row = self._connection.execute(sql, parameters).fetchone()
             if any(type(value) is not int for value in row):
                 raise MigrationSourceError('billing aggregate is outside integer bounds')
@@ -349,9 +388,7 @@ class SQLiteMigrationSource:
             parameters = (batch_rows,) if previous is None else (previous, batch_rows)
             cursor = None
             try:
-                for step in self._connection.execute('EXPLAIN QUERY PLAN ' + sql, parameters):
-                    if 'TEMP B-TREE' in step['detail'].upper():
-                        raise MigrationSourceError('digest key order requires an unbounded sort')
+                self._require_query_plan(sql, parameters)
                 cursor = self._connection.execute(sql, parameters)
                 count = 0
                 for row in cursor:
@@ -517,14 +554,14 @@ class SQLiteMigrationSource:
             raise MigrationSourceError('migration scan requires the exact declared primary key')
         if after is not None and (
                 len(after) != len(key_columns)
-                or any(not isinstance(value, str) and type(value) is not int for value in after)
+                or any(not isinstance(value, (str, bytes)) and type(value) is not int for value in after)
                 or any(type(value) is int and not -(2**63) <= value <= 2**63 - 1 for value in after)
                 or _row_bytes(after) > self._maximum_row_bytes):
             raise MigrationSourceError('invalid migration resume key')
         prefix = () if key_prefix is None else tuple(key_prefix)
         if key_prefix is not None and (
                 not 1 <= len(prefix) <= len(key_columns)
-                or any(not isinstance(value, str) and type(value) is not int for value in prefix)
+                or any(not isinstance(value, (str, bytes)) and type(value) is not int for value in prefix)
                 or any(type(value) is int and not -(2**63) <= value <= 2**63 - 1 for value in prefix)
                 or _row_bytes(prefix) > self._maximum_row_bytes
                 or (after is not None and tuple(after[:len(prefix)]) != prefix)):
@@ -542,17 +579,14 @@ class SQLiteMigrationSource:
             sql = (f'SELECT {selected} FROM {_identifier(table)}{where} '
                    f'ORDER BY {ordered} LIMIT ?')
             try:
-                plan = self._connection.execute('EXPLAIN QUERY PLAN ' + sql, parameters)
-                for step in plan:
-                    if 'TEMP B-TREE' in step['detail'].upper():
-                        raise MigrationSourceError('migration key order requires an unbounded sort')
+                self._require_query_plan(sql, parameters)
                 cursor = self._connection.execute(sql, parameters)
                 count = 0
                 for row in cursor:
                     if _row_bytes(row) > self._maximum_row_bytes:
                         raise MigrationSourceError('migration source row exceeds its byte bound')
                     current = tuple(row[key] for key in key_columns)
-                    if (current == last or any(not isinstance(value, str) and type(value) is not int
+                    if (current == last or any(not isinstance(value, (str, bytes)) and type(value) is not int
                                                for value in current)):
                         raise MigrationSourceError('migration primary key is nullable or unsupported')
                     count += 1

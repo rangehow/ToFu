@@ -933,6 +933,21 @@
       "category": "application-owner",
       "note": "Application/storage liveness consumers of zombie processes; not the manager.",
       "rust": []
+    },
+    "tests/server/test_boot_phase_diagnostics.py": {
+      "category": "application-owner",
+      "note": "Startup-phase diagnostics in server.py/lib; the manager's restart preparation is separately covered by the parity cases.",
+      "rust": []
+    },
+    "tests/server/test_loop_watchdog_hooks_provider.py": {
+      "category": "application-owner",
+      "note": "Application loop-watchdog helper ownership in server.py/lib; not the lifecycle manager.",
+      "rust": []
+    },
+    "tests/server/test_upload_image_shrink_quality.py": {
+      "category": "application-owner",
+      "note": "Upload image encoding in routes/lib; not Phase 2.",
+      "rust": []
     }
   },
   "version": 1

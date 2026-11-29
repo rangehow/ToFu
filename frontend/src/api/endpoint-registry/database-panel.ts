@@ -10,6 +10,7 @@ export function createDatabasePanelEndpoints(ports: EndpointPorts) {
     preferences: (payload: JsonObject) => post('/api/v4/database/preferences', payload, { onError: 'throw' }),
     backendSwitch: (payload: JsonObject) => post('/api/v4/database/backend', payload, { onError: 'throw' }),
     migration: () => get('/api/v4/database/migration', { onError: 'null' }),
+    migrationCancel: () => post('/api/v4/database/migration/cancel', {}, { onError: 'throw' }),
     backupNow: (payload: JsonObject) => post('/api/v4/database/backup', payload || {}, { onError: 'throw' }),
   };
   return databasePanel;

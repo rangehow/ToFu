@@ -20,6 +20,7 @@ from lib.llm import request_repair
 from lib.llm.llm_errors import (
     REPAIRABLE_PARAMETER_WIRE_NAMES,
     BadRequestError,
+    MissingRequestHeaderError,
     RequestScopedError,
     ThinkingBlockBindingError,
     UnsupportedRequestParameterError,
@@ -51,6 +52,8 @@ def isolated_repair_state(monkeypatch, tmp_path):
         else real(*parts))
     monkeypatch.setattr(request_repair, '_ROUTE_OMISSIONS',
                         request_repair._RouteOmissionStore())
+    monkeypatch.setattr(request_repair, '_ROUTE_HEADERS',
+                        request_repair._RouteHeaderStore())
     monkeypatch.setattr(request_repair, '_WITHDRAWN_THINKING',
                         request_repair._WithdrawnThinkingMemory())
     monkeypatch.setattr('lib.desktop.egress.route_request',
@@ -115,6 +118,13 @@ UNSUPPORTED_POSITIVE = [
     ('anthropic-tagged-thinking-display', _anthropic_error(
         'thinking.adaptive.display: Extra inputs are not permitted'),
      'thinking.display', 'invalid_request_error'),
+    # A gateway that serves an Anthropic-messages backend behind an OpenAI
+    # front names the one optional control it cannot represent. Its own text
+    # says to scope that control elsewhere; omitting it is the repair.
+    ('gateway-protocol-effort', 'API HTTP 400: ' + _anthropic_error(
+        'effort: cannot be represented by anthropic-messages; use scoped '
+        'provider_options when the destination has an equivalent option'),
+     'reasoning_effort', 'invalid_request_error'),
     ('plain-text-body', 'temperature: Extra inputs are not permitted',
      'temperature', ''),
 ]
@@ -185,6 +195,52 @@ def test_repairable_shapes_are_400_only():
             'model-x', '[t]')
 
 
+MISSING_HEADER_POSITIVE = [
+    ('opencode-session', json.dumps({'type': 'error', 'error': {
+        'type': 'MissingSessionID',
+        'message': 'Request is missing x-opencode-session and cannot be routed '
+                   'efficiently. Please see docs.'}}),
+     'x-opencode-session', 'MissingSessionID'),
+    ('required-header', _openai_error(
+        'Missing required header: x-acme-session-id',
+        code='missing_header'), 'x-acme-session-id', 'missing_header'),
+    ('header-required', _anthropic_error('Header X-Request-Id is required.'),
+     'x-request-id', 'invalid_request_error'),
+    ('quoted-missing', "missing 'x-correlation-id' header",
+     'x-correlation-id', ''),
+    ('suffix-missing', 'x-api-session-id header is missing',
+     'x-api-session-id', ''),
+    ('header-absent', 'Header X-Trace-Id is absent', 'x-trace-id', ''),
+]
+
+UNSAFE_MISSING_HEADERS = [
+    'Missing required header: authorization',
+    'Header x-api-key is required',
+    'Missing required header: x-auth-session',
+    'Header content-length is required',
+    'Missing required header: x-request-id; Header x-trace-id is required',
+]
+
+
+@pytest.mark.parametrize(
+    'body,header,code', [case[1:] for case in MISSING_HEADER_POSITIVE],
+    ids=[case[0] for case in MISSING_HEADER_POSITIVE])
+def test_missing_required_header_is_typed(body, header, code):
+    with pytest.raises(MissingRequestHeaderError) as raised:
+        _classify_http_error(400, body, 'model-x', '[t]')
+    assert raised.value.header == header
+    assert raised.value.error_code == code
+    assert isinstance(raised.value, BadRequestError)
+
+
+@pytest.mark.parametrize('body', UNSAFE_MISSING_HEADERS,
+                         ids=lambda value: value[:30])
+def test_unsafe_or_ambiguous_missing_headers_stay_generic(body):
+    with pytest.raises(BadRequestError) as raised:
+        _classify_http_error(400, body, 'model-x', '[t]')
+    assert type(raised.value) is BadRequestError
+
+
 @pytest.mark.parametrize('body', [
     _anthropic_error(BINDING_MESSAGE),
     'API HTTP 400: ' + _anthropic_error(BINDING_MESSAGE),
@@ -207,6 +263,31 @@ def test_vocabulary_is_closed_and_excludes_required_fields():
 
 # ── Body transforms ──────────────────────────────────────────────────────
 
+def test_effort_repair_drops_both_wire_spellings():
+    """A Messages-shaped route spells the canonical effort ``effort``."""
+    body = {'model': 'm', 'messages': [], 'effort': 'low',
+            'reasoning_effort': 'low', 'temperature': 0}
+    assert request_repair.omit_request_parameter(body, 'reasoning_effort')
+    assert body == {'model': 'm', 'messages': [], 'temperature': 0}
+    assert not request_repair.omit_request_parameter(body, 'reasoning_effort')
+
+
+def test_gateway_protocol_effort_400_is_repaired_in_place():
+    """The real opencode 400 retries the same body without ``effort``."""
+    with pytest.raises(UnsupportedRequestParameterError) as raised:
+        _classify_http_error(400, _anthropic_error(
+            'effort: cannot be represented by anthropic-messages; use scoped '
+            'provider_options when the destination has an equivalent option'),
+            'claude-haiku-5-5', '[t]')
+    state = request_repair.RequestRepairState()
+    body = {'model': 'claude-haiku-5-5', 'effort': 'low'}
+    reason = request_repair.repair_rejected_request(
+        body, raised.value, state, now=NOW)
+    assert reason == 'request repair: omit unsupported parameter reasoning_effort'
+    assert body == {'model': 'claude-haiku-5-5'}
+    assert state.omitted_parameters == {'reasoning_effort'}
+
+
 def test_omission_removes_only_the_named_optional_state():
     thinking = {'type': 'adaptive', 'display': 'summarized'}
     body = {'model': 'm', 'messages': [], 'temperature': 0.2, 'stop': ['x'],
@@ -219,6 +300,88 @@ def test_omission_removes_only_the_named_optional_state():
     assert body == {'model': 'm', 'messages': [], 'temperature': 0.2,
                     'thinking': {'type': 'adaptive'}}
     assert thinking == {'type': 'adaptive', 'display': 'summarized'}
+
+
+def test_missing_header_repair_adds_one_uuid_and_learns_route():
+    state = request_repair.RequestRepairState()
+    error = MissingRequestHeaderError('missing', header='x-acme-session-id',
+                                      error_code='missing_header')
+    body = {'model': 'm', '_route_output_limit_key': ROUTE_A}
+    reason = request_repair.repair_rejected_request(
+        body, error, state, now=NOW)
+    assert reason == 'request repair: add required header x-acme-session-id'
+    value = body[request_repair.REQUEST_HEADERS_KEY]['x-acme-session-id']
+    assert value == state.required_headers['x-acme-session-id']
+    assert len(value) == 36
+    assert request_repair._ROUTE_HEADERS.headers_for(
+        ROUTE_A, NOW) == ('x-acme-session-id',)
+    assert request_repair.repair_rejected_request(
+        body, error, state, now=NOW) == ''
+
+
+def test_learned_required_header_reaches_prepared_request():
+    request_repair._ROUTE_HEADERS.learn(
+        ROUTE_A, 'x-acme-session-id', 'missing_header', NOW)
+    body = {'model': 'gpt-test', 'messages': [{'role': 'user', 'content': 'hi'}],
+            'max_tokens': 64, '_route_output_limit_key': ROUTE_A}
+    headers = request_repair.apply_learned_request_facts(body, now=NOW)
+    assert headers == {'x-acme-session-id': body[
+        request_repair.REQUEST_HEADERS_KEY]['x-acme-session-id']}
+    assert len(headers['x-acme-session-id']) == 36
+
+
+def test_learned_required_header_reaches_wire_headers_without_body_leak():
+    from lib.llm._sse_core import prepare_request
+
+    request_repair._ROUTE_HEADERS.learn(
+        ROUTE_A, 'x-acme-session-id', 'missing_header', NOW)
+    body = {'model': 'gpt-test', 'messages': [{'role': 'user', 'content': 'hi'}],
+            'max_tokens': 64, '_route_output_limit_key': ROUTE_A}
+    plan = prepare_request(body, base_url='https://example.invalid/v1',
+                           api_key='synthetic', api_protocol='openai')
+    assert len(plan.hdrs['x-acme-session-id']) == 36
+    wire = json.dumps(plan.body.wire_body(), ensure_ascii=False)
+    assert request_repair.REQUEST_HEADERS_KEY not in wire
+    assert plan.hdrs['x-acme-session-id'] not in wire
+
+
+def test_learned_required_header_persists_and_reloads(isolated_repair_state):
+    path = isolated_repair_state
+    request_repair._RouteHeaderStore().learn(
+        ROUTE_A, 'x-acme-session-id', 'missing_header', NOW)
+    persisted = json.loads(path.read_text(encoding='utf-8'))
+    fact = persisted[request_repair.ROUTE_HEADERS_CONFIG_KEY][ROUTE_A][
+        'x-acme-session-id']
+    assert fact['header'] == 'x-acme-session-id'
+    assert fact['error_code'] == 'missing_header'
+    reloaded = request_repair._RouteHeaderStore()
+    assert reloaded.headers_for(ROUTE_A, NOW) == ('x-acme-session-id',)
+
+
+def test_unsafe_persisted_required_header_is_ignored(isolated_repair_state):
+    path = isolated_repair_state
+    now = time.time()
+    path.write_text(json.dumps({
+        request_repair.ROUTE_HEADERS_CONFIG_KEY: {
+            ROUTE_A: {
+                'authorization': {
+                    'header': 'authorization', 'first_seen': now - 5,
+                    'last_seen': now - 1, 'count': 1, 'error_code': ''},
+                'x-api-key': {
+                    'header': 'x-api-key', 'first_seen': now - 5,
+                    'last_seen': now - 1, 'count': 1, 'error_code': ''},
+            }
+        }
+    }), encoding='utf-8')
+    assert request_repair._RouteHeaderStore().headers_for(
+        ROUTE_A, now) == ()
+
+
+def test_required_header_owner_value_wins_but_learned_header_is_added():
+    headers = {'X-Acme-Session-Id': 'owner-value'}
+    request_repair.merge_required_request_headers(
+        headers, {'x-acme-session-id': 'generated'})
+    assert headers == {'X-Acme-Session-Id': 'owner-value'}
 
 
 def test_parameter_repair_runs_once_and_only_when_it_changes_the_body():
@@ -273,13 +436,15 @@ class _SyncResp:
         pass
 
 
-def _run_sync_stream(monkeypatch, body, responses):
+def _run_sync_stream(monkeypatch, body, responses, capture_headers=None):
     import lib.llm.stream as smod
 
     queue, posted, restarts = list(responses), [], []
 
     def post(url, **kwargs):
         posted.append(_payload(kwargs))
+        if capture_headers is not None:
+            capture_headers.append(dict(kwargs.get('headers') or {}))
         return _SyncResp(*queue.pop(0))
 
     class _Session:
@@ -321,7 +486,7 @@ class _AsyncResp:
         return b''.join(line.encode('utf-8') for line in self._lines)
 
 
-def _run_async_stream(monkeypatch, body, responses):
+def _run_async_stream(monkeypatch, body, responses, capture_headers=None):
     import lib.llm.astream as amod
 
     queue, posted, restarts = list(responses), [], []
@@ -329,6 +494,8 @@ def _run_async_stream(monkeypatch, body, responses):
     class _Client:
         def stream(self, method, url, **kwargs):
             posted.append(_payload(kwargs))
+            if capture_headers is not None:
+                capture_headers.append(dict(kwargs.get('headers') or {}))
             return _AsyncResp(*queue.pop(0))
 
     monkeypatch.setattr(amod, 'get_async_client', lambda *a, **k: _Client())
@@ -346,6 +513,53 @@ def _run_async_stream(monkeypatch, body, responses):
 
 
 RUNNERS = [_run_sync_stream, _run_async_stream]
+
+
+MISSING_HEADER_400 = (400, [_openai_error(
+    'Missing required header: x-acme-session-id',
+    param='x-acme-session-id', code='missing_header')])
+
+
+@pytest.mark.parametrize('run', RUNNERS, ids=['sync', 'async'])
+def test_stream_repairs_a_missing_required_header(monkeypatch, run):
+    headers = []
+    body = _stream_body(ROUTE_A)
+    result, posted, restarts = run(
+        monkeypatch, body, [MISSING_HEADER_400, OK_200],
+        capture_headers=headers)
+    assert result[0]['content'] == 'ok'
+    assert len(posted) == 2
+    assert 'x-acme-session-id' not in headers[0]
+    value = headers[1]['x-acme-session-id']
+    assert len(value) == 36
+    assert restarts == ['request repair: add required header x-acme-session-id']
+    assert request_repair._ROUTE_HEADERS.headers_for(
+        ROUTE_A, time.time()) == ('x-acme-session-id',)
+
+
+def test_nonstream_repairs_a_missing_required_header(monkeypatch):
+    headers = []
+    rejection = _ChatResp(400, json.loads(MISSING_HEADER_400[1][0]))
+    (content, _usage), posted = _run_chat(
+        monkeypatch, [rejection, _ChatResp(200, _completion())],
+        capture_headers=headers)
+    assert content == 'ok'
+    assert len(posted) == 2
+    assert 'x-acme-session-id' not in headers[0]
+    assert len(headers[1]['x-acme-session-id']) == 36
+
+
+def test_generated_required_header_keeps_owner_value(monkeypatch):
+    request_repair._ROUTE_HEADERS.learn(
+        ROUTE_A, 'x-acme-session-id', 'missing_header', time.time())
+    headers = []
+    _run_chat(monkeypatch, [_ChatResp(200, _completion())],
+              capture_headers=headers,
+              extra_headers={'X-Acme-Session-Id': 'pinned-by-owner'},
+              route_output_limit_key=ROUTE_A)
+    assert [name for name in headers[0]
+            if name.lower() == 'x-acme-session-id'] == ['X-Acme-Session-Id']
+    assert headers[0]['X-Acme-Session-Id'] == 'pinned-by-owner'
 
 
 def _stream_body(route=ROUTE_A, **extra):
@@ -409,6 +623,9 @@ STREAMED_OUTPUT = {
 }
 REJECTION_FRAMES = {
     'unsupported-parameter': 'data: ' + TEMPERATURE_400[1][0],
+    'missing-required-header': 'data: ' + _openai_error(
+        'Missing required header: x-acme-session-id',
+        param='x-acme-session-id', code='missing_header'),
     'thinking-binding': 'data: ' + json.dumps({'error': {
         'type': 'invalid_request_error', 'message': BINDING_MESSAGE}}),
 }
@@ -512,12 +729,14 @@ def _completion(text='ok'):
             'usage': {'prompt_tokens': 3, 'completion_tokens': 1}}
 
 
-def _run_chat(monkeypatch, responses, **kwargs):
+def _run_chat(monkeypatch, responses, capture_headers=None, **kwargs):
     chat_module = importlib.import_module('lib.llm.chat')
     queue, posted = list(responses), []
 
     def post(url, **post_kwargs):
         posted.append(_payload(post_kwargs))
+        if capture_headers is not None:
+            capture_headers.append(dict(post_kwargs.get('headers') or {}))
         return queue.pop(0)
 
     monkeypatch.setattr(chat_module, 'http_post', post)

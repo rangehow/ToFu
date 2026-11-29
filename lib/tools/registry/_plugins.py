@@ -82,6 +82,14 @@ def discover_plugin_specs() -> int:
     except Exception as e:
         logger.debug('[ToolRegistry] entry_points lookup failed: %s', e)
         return 0
+    # Entry-point enumeration follows installation/metadata order, which is not
+    # a contract and differs between hosts. Specs append to the process-global
+    # canonical list, so loading in that order would reorder the provider tool
+    # array across restarts — a different cached prefix for identical history.
+    # Plugin name (then target) is the stable key; within one plugin its own
+    # registration order is preserved.
+    eps = sorted(eps, key=lambda ep: (str(getattr(ep, 'name', '')),
+                                      str(getattr(ep, 'value', ''))))
     for ep in eps:
         ep_name = getattr(ep, 'name', '?')
         try:

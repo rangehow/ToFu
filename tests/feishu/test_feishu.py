@@ -290,16 +290,13 @@ def _preserve_feishu_state():
     """Snapshot/restore _state scalars, allow-list, and the client singleton."""
     import lib.feishu._state as st
     snap = dict(app_id=st.APP_ID, app_secret=st.APP_SECRET, enabled=st.ENABLED,
-                allowed=set(st.ALLOWED_USERS), default=st.DEFAULT_PROJECT_PATH,
-                root=st.WORKSPACE_ROOT, client=st._lark_client)
+                allowed=set(st.ALLOWED_USERS), client=st._lark_client)
     yield st
     st.APP_ID = snap['app_id']
     st.APP_SECRET = snap['app_secret']
     st.ENABLED = snap['enabled']
     st.ALLOWED_USERS.clear()
     st.ALLOWED_USERS.update(snap['allowed'])
-    st.DEFAULT_PROJECT_PATH = snap['default']
-    st.WORKSPACE_ROOT = snap['root']
     st._lark_client = snap['client']
 
 
@@ -309,15 +306,12 @@ class TestApplyConfig:
         st._lark_client = object()
         changed = st.apply_config({
             'app_id': 'cli_new', 'app_secret': 'sec_new',
-            'allowed_users': ['ou_a'], 'default_project': '/tmp/p',
-            'workspace_root': '/tmp/r',
+            'allowed_users': ['ou_a'],
         })
         assert changed is True
         assert (st.APP_ID, st.APP_SECRET, st.ENABLED) == ('cli_new', 'sec_new', True)
         assert st._lark_client is None  # singleton forced to rebuild with new creds
         assert st.ALLOWED_USERS == {'ou_a'}
-        assert st.DEFAULT_PROJECT_PATH == '/tmp/p'
-        assert st.WORKSPACE_ROOT == '/tmp/r'
 
     def test_allowed_users_set_is_mutated_in_place(self, _preserve_feishu_state):
         """By-reference importers (events/commands) must observe GUI updates."""
@@ -327,14 +321,17 @@ class TestApplyConfig:
         assert ref is st.ALLOWED_USERS
         assert 'ou_gui' in ref
 
-    def test_default_project_reader_observes_live_config(
+    def test_project_selection_starts_empty_and_ignores_a_legacy_default(
         self, _preserve_feishu_state,
     ):
-        from lib.feishu.conversation import get_project
+        from lib.feishu.conversation import get_project, set_project
 
         st = _preserve_feishu_state
-        st.apply_config({'default_project': '/tmp/live-feishu-project'})
-        assert get_project('ou-live-config') == '/tmp/live-feishu-project'
+        st.apply_config({'default_project': '/tmp/legacy-feishu-project'})
+        assert get_project('ou-live-config') == '', (
+            'no configured project default: the bridge belongs to the owner')
+        set_project('ou-live-config', '/tmp/explicit-selection')
+        assert get_project('ou-live-config') == '/tmp/explicit-selection'
 
     def test_unchanged_credentials_keep_client(self, _preserve_feishu_state):
         st = _preserve_feishu_state
@@ -354,10 +351,57 @@ class TestApplyConfig:
     def test_absent_keys_are_left_untouched(self, _preserve_feishu_state):
         st = _preserve_feishu_state
         st.APP_ID, st.APP_SECRET = 'cli_keep', 'sec_keep'
-        before_paths = (st.DEFAULT_PROJECT_PATH, st.WORKSPACE_ROOT)
         assert st.apply_config({'allowed_users': []}) is False
         assert (st.APP_ID, st.APP_SECRET) == ('cli_keep', 'sec_keep')
-        assert (st.DEFAULT_PROJECT_PATH, st.WORKSPACE_ROOT) == before_paths
+
+
+def test_settings_projection_omits_retired_paths(_preserve_feishu_state):
+    """The settings API no longer offers or returns a project/workspace path."""
+    from routes.config import _feishu_save_block, _get_feishu_config
+
+    info = _get_feishu_config({'feishu': {
+        'app_id': 'cli_x', 'allowed_users': ['ou_a'],
+        'default_project': '/tmp/legacy-project',
+        'workspace_root': '/tmp/legacy-root',
+    }})
+    assert 'default_project' not in info
+    assert 'workspace_root' not in info
+    assert info['app_id'] == 'cli_x'
+    assert info['allowed_users'] == ['ou_a']
+    assert _feishu_save_block({
+        'app_id': 'cli_x', 'app_secret': 'sec_x', 'allowed_users': ['ou_a'],
+        'default_project': '/tmp/legacy-project',
+        'workspace_root': '/tmp/legacy-root',
+    }) == {'app_id': 'cli_x', 'app_secret': 'sec_x', 'allowed_users': ['ou_a']}
+
+
+def test_server_config_save_drops_retired_feishu_paths(tmp_path, monkeypatch):
+    """An older client's saved paths never reach server_config.json again."""
+    from quart import Quart
+
+    import lib
+    import routes.config as config_routes
+
+    path = tmp_path / 'server_config.json'
+    applied = []
+    monkeypatch.setattr(config_routes, '_SERVER_CONFIG_PATH', str(path))
+    monkeypatch.setattr(config_routes, '_hot_reload_feishu',
+                        lambda block: applied.append(dict(block)))
+    monkeypatch.setattr(lib, 'reload_config', lambda: None)
+
+    async def save():
+        async with Quart(__name__).app_context():
+            return config_routes.apply_server_config({'feishu': {
+                'app_id': 'cli_x', 'allowed_users': ['ou_a'],
+                'default_project': '/tmp/legacy-project',
+                'workspace_root': '/tmp/legacy-root',
+            }})
+
+    _, status = asyncio.run(save())
+    assert status == 200
+    saved = json.loads(path.read_text())['feishu']
+    assert saved == {'app_id': 'cli_x', 'allowed_users': ['ou_a']}
+    assert applied == [saved]
 
 
 def _fake_lark_oapi(record):
@@ -510,6 +554,7 @@ class TestHotReloadFeishuRoute:
         assert status == 200
         assert body['ok'] is True
         assert body['active_users'] == 2
+        assert 'default_project' not in body and 'workspace_root' not in body
 
     def test_gui_save_applies_and_starts_bot(self, monkeypatch, _preserve_feishu_state):
         from routes.config import _hot_reload_feishu

@@ -475,6 +475,11 @@ fn wait_for_connection(_listener: &TcpListener, timeout: Duration) -> io::Result
 }
 
 fn configure_stream(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
+    // Winsock accept inherits the listener's nonblocking mode. Workers
+    // require a blocking stream with deadlines, including for the first
+    // handshake byte; otherwise a scheduling gap closes the connection.
+    #[cfg(windows)]
+    stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))
@@ -852,6 +857,20 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn accepted_stream_waits_for_the_first_byte_on_windows() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
+        // Drive the inherited Winsock mode explicitly, even if a future
+        // stdlib or compatibility layer normalizes it during accept.
+        accepted.set_nonblocking(true).unwrap();
+        configure_stream(&accepted, config().io_timeout).unwrap();
+        let error = accepted.read_exact(&mut [0]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
     #[test]
     fn fatal_accept_failure_is_preserved_without_spinning() {
         let error = accept_connection::<()>(|| {
@@ -962,7 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_swarm_wire_refuses_sql_exact_lifecycle_without_legacy_mutations() {
+    fn raw_swarm_wire_fences_exact_lifecycle_without_legacy_mutations() {
         let directory = tempfile::tempdir().unwrap();
         let (address, parent_alive, worker) = start_server(config(), &directory);
         let mut client = TcpStream::connect(address).unwrap();
@@ -995,27 +1014,34 @@ mod tests {
         assert_eq!(before["task_id"], "current");
         assert_eq!(before["agents"][0]["delivered"], false);
 
-        let refuse = |response: crate::protocol::Response| {
+        let conflict = |response: crate::protocol::Response| {
             assert_eq!(
                 response.error_code.as_deref(),
-                Some("database_protocol_error"),
+                Some("database_conflict"),
                 "{response:?}"
-            );
-            assert_eq!(
-                response.error_message.as_deref(),
-                Some("Native exact swarm lifecycle is unsupported")
             );
             assert!(!response.retryable);
         };
+        // Exact save modes naming a replacement run are fenced on the live
+        // legacy session, exactly as in the SQL authority.
         for mode in ["launch", "update", "roster"] {
             let mut exact = seed.clone();
             exact["save_mode"] = json!(mode);
             exact["task_id"] = json!("replacement");
             exact["now_ms"] = json!(300);
-            refuse(send("swarm.session.save", exact, Some(mode)));
+            conflict(send("swarm.session.save", exact, Some(mode)));
         }
+        // A stale run id changes nothing on terminate.
+        assert_eq!(
+            ok(send(
+                "swarm.session.terminate",
+                json!({"swarm_key":"shared", "run_id":"stale", "now_ms":300}),
+                Some("stale-terminate"),
+            )),
+            json!({"changed":false})
+        );
+        // Stale checkpoint writers are refused without touching the agent.
         for (operation, mut payload) in [
-            ("swarm.session.terminate", key.clone()),
             ("swarm.agent.save", checkpoint),
             (
                 "swarm.agent.append",
@@ -1027,27 +1053,28 @@ mod tests {
             ),
         ] {
             payload["run_id"] = json!("stale");
-            refuse(send(operation, payload, Some(operation)));
+            conflict(send(operation, payload, Some(operation)));
         }
         let mut exact_delivery = delivery.clone();
         exact_delivery["task_id"] = json!("stale");
-        refuse(send(
-            "swarm.agents.mark_delivered",
-            exact_delivery,
-            Some("delivery"),
-        ));
+        assert_eq!(
+            ok(send(
+                "swarm.agents.mark_delivered",
+                exact_delivery,
+                Some("stale-delivery"),
+            )),
+            json!({"changed":0})
+        );
+        // delete_exact/lifecycle.get without a full run identity are protocol
+        // errors; they no longer fall through to unknown-operation admission.
         for (operation, command) in [
             ("swarm.session.delete_exact", Some("delete-exact")),
             ("swarm.session.lifecycle.get", None),
         ] {
             let response = send(operation, key.clone(), command);
-            // Before the SQL catalog is integrated this is unknown; after it
-            // is registered, native executable admission still refuses it.
-            assert!(
-                matches!(
-                    response.error_code.as_deref(),
-                    Some("unknown_operation" | "operation_not_implemented")
-                ),
+            assert_eq!(
+                response.error_code.as_deref(),
+                Some("database_protocol_error"),
                 "{response:?}"
             );
             assert!(!response.retryable);

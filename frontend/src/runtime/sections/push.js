@@ -60,6 +60,12 @@ const _push = (() => {
   }
   let _pingTimer = null;
   let _pingTimeoutTimer = null;    // per-ping watchdog emits before the next tick
+  // A socket that never opens is as dead as a silent open one: a client-side
+  // forwarder can accept TCP while its tunnel carries no bytes, leaving the
+  // browser's WebSocket in CONNECTING forever with no open/error/close event.
+  // The deadline reuses the liveness ceiling already defined for inbound
+  // silence, so an unopened transport cannot pin the badge to "reconnecting".
+  let _connectTimer = null;
   let _lastPingSentAt = 0;         // outstanding proof-of-life watchdog timestamp
   let _pendingRttSentAt = 0;       // latest socket-local RTT correlation, even after data
   let _lastInboundAt = 0;          // last time ANY frame arrived (proof-of-life ledger)
@@ -264,6 +270,7 @@ const _push = (() => {
     if (_connectedAt && Date.now() - _connectedAt >= MIN_UPTIME_MS) {
       _reconnectAttempt = 0;
     }
+    if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
     _downReason = _policyRefused ? 'refused'
       : latencyState === 'timeout' ? 'timeout'
         : _connected ? 'dropped' : 'handshake';
@@ -287,6 +294,21 @@ const _push = (() => {
     catch (e) { console.debug('[Push] force-close after ping timeout failed:', e); }
     // A dead transport may never complete its closing handshake, or report
     // normal closure after our explicit close. Neither cancels recovery.
+    if (!_ws) _scheduleReconnect();
+  }
+
+  // A forwarder that accepts the TCP connection but carries no bytes never
+  // fires onopen/onerror/onclose, so no ping watchdog ever starts. Retire the
+  // unopened socket at the same liveness ceiling and request a replacement;
+  // the badge then reports reason=handshake instead of a permanent spinner.
+  function _fireConnectTimeout(socket) {
+    _connectTimer = null;
+    if (!socket || _ws !== socket || socket.readyState === WebSocket.OPEN) return;
+    console.warn('[Push] handshake timed out (%dms) — retrying the push channel',
+      PING_TIMEOUT_MAX_MS);
+    if (!_retireSocket(socket)) return;
+    try { socket.close(); }
+    catch (e) { console.debug('[Push] force-close after handshake timeout failed:', e); }
     if (!_ws) _scheduleReconnect();
   }
 
@@ -444,10 +466,17 @@ const _push = (() => {
       return;
     }
 
+    // A WebSocket stuck in CONNECTING receives none of onopen/onerror/onclose
+    // when a local forwarder accepts TCP but forwards nothing. Bound the
+    // handshake with the module's existing liveness ceiling so it is retired
+    // and retried instead of leaving the channel down with no timer at all.
+    _connectTimer = setTimeout(() => _fireConnectTimeout(socket), PING_TIMEOUT_MAX_MS);
+
     socket.onopen = () => {
       // A late event from a superseded socket must not mutate or send through
       // the current generation.
       if (_ws !== socket) return;
+      if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
       _connected = true;
       _connectedAt = Date.now();
       _downReason = null;

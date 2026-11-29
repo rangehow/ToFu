@@ -183,9 +183,10 @@ explicitly reset.
 
 `bootstrap_pkg/process.py` owns portable deadlines after Python is available: wheel/main conda install 900 seconds, pip/browser repair 300 seconds, frontend download 240 seconds. Bootstrap conda repair has a 600-second deadline. `python -` heredoc programs (wheelhouse preparation) are the only children that receive stdin: `process.py --stdin-program` forwards exactly the heredoc bytes, reused for its single network retry; every other command keeps `/dev/null`, so a `curl | bash` installer body can never be consumed by a child. The uv bootstrap pins `UV_INSTALL_DIR` to the directory it then puts on `PATH` (the astral installer otherwise follows `XDG_BIN_HOME`/`XDG_DATA_HOME`), and the Miniforge fallback keeps the installer's canonical `.sh` name because Miniforge refuses any other `$0`. Each subprocess retains a 64 KiB diagnostic tail and forwards at most 2 MiB; overlong lines and recognizable URL credentials are redacted/omitted. Bootstrap repair only accepts bounded package specifications for declared dependencies or its fixed mypyc repair mapping; it cannot inject pip flags, URLs, or local paths. It targets the current interpreter's conda prefix and never updates shared base/solver settings or preemptively uninstalls its entire dependency stack. Before Python/`timeout` exists, the installer uses Bash-owned process groups with a finite watchdog for downloads/bootstrap commands (including on macOS). No package-manager command inherits stdin. The standalone Python-facade script (`scripts/install_on_server.sh`, not the web-app installer) also runs without prompts: pip has a 900-second deadline, optional Chromium 300 seconds; verification ignores cwd and `PYTHONPATH` so it checks the target Python's installed package instead of a local checkout.
 
-The install-time SQLite check writes/reads/deletes in a disposable directory
-on the project volume, not the user's active database. The post-launch runtime
-probe separately verifies the real application's readiness/storage boundary.
+The install-time storage check writes/reads/deletes through the selected
+authority in a disposable directory on the project volume, never the user's
+active database. The post-launch runtime probe separately verifies the real
+application's readiness/storage boundary.
 
 The bootstrap repair page is a **local-only** control plane, bound to
 `127.0.0.1` even when the application uses a public bind. It requires a matching
@@ -219,20 +220,21 @@ uses [uv](https://github.com/astral-sh/uv):
    PyMuPDF trio and performs a real Markdown extraction. **If either check
    fails — e.g. an old glibc with no
    compatible wheel — it falls back cleanly to the conda path.**
-5. Detects a system `ripgrep`/`fd` (optional speedups; the app degrades
-   to a pure-Python search fallback if absent — never a source build).
-6. With `--with-playwright`, installs and verifies Playwright Chromium;
+5. With `--with-playwright`, installs and verifies Playwright Chromium;
    the default defers its download until browser automation is needed.
-7. Writes `.tofu_env.json` (`backend: uv`) so `python server.py` re-execs
+6. Writes `.tofu_env.json` (`backend: uv`) so `python server.py` re-execs
    into the venv even from an unactivated shell.
-8. Installs the modern text tools `sd`, `goawk` and `miller` (pinned
-   static binaries — musl/Go, no glibc floor) into the env's `bin/`,
-   which the server prepends to `PATH` on every boot. This is a standard
-   step on both install paths, not an optional extra: the run_command
-   tool guidance tells the agent to prefer `sd` over `sed` for
-   substitutions and `mlr` over hand-rolled `awk` for CSV/TSV/JSON
-   column work. Hosts with no reachable download source keep GNU
-   `sed`/`awk` as the documented fallback.
+7. Provisions the search + text CLI set — ripgrep (`rg`), `fd`, `sd`,
+   `goawk` and `miller` — into the env's `bin/`, which the server
+   prepends to `PATH` on every boot. These are pinned, self-contained
+   release binaries (musl/Rust/Go; no glibc floor). `rg` and `fd` are
+   required product dependencies, not speedups: `search_files`,
+   `find_files` and the run_command guidance resolve them by name, so an
+   install that cannot provision either one stops with the mirror
+   override (`TOFU_GH_RELEASE_BASE`) and OS-package remedies instead of
+   silently degrading every search. `sd`/`goawk`/`miller` are part of
+   every install too; hosts with no reachable source keep GNU `sed`/`awk`
+   as their documented fallback.
 
 ### Fallback path: conda
 
@@ -248,14 +250,14 @@ The conda path:
    exact-pinned and installed together with dependency resolution. This avoids
    the `GLIBC_2.25 not found` trap for packages such as `lxml` while preventing
    a conda PyMuPDF + unrelated PyMuPDF4LLM split-brain.
-4. Installs `ripgrep`, `fd-find`, and Chromium shared libs from
-   conda-forge — no `sudo`, no system packages.
+4. Installs `ripgrep` and `fd-find` (required search tools) plus Chromium
+   shared libs from conda-forge — no `sudo`, no system packages.
 5. With `--with-playwright`, installs the Playwright Chromium binary.
 6. Writes `.tofu_env.json` so `python server.py` re-execs into the right
    interpreter even from an unactivated shell.
 7. Installs `sd`, `goawk` and `miller` from conda-forge (falling back to
    pinned static binaries when a feedstock is unavailable) — the same
-   standard text-tool set as the fast path's step 8.
+   required search + text set as the fast path's step 7.
 
 Both paths then configure `.env`, start the server through the project-local
 lifecycle manager, and wait for readiness. The installer runs the live runtime
@@ -486,13 +488,18 @@ when an operator wants any occupied port to be a hard preflight failure.
 ## Database deployment modes
 
 The standalone installer and Docker Compose are the personal topology:
-`TOFU_DEPLOYMENT_MODE=personal`, `TOFU_PROCESS_ROLE=all`, and one SQLite
-authority at `data/tofu.db`. They never install or start a PostgreSQL server.
-The role contract also accepts the local split into `api` and `execution`.
-`execution` combines worker, recovery, scheduler and event maintenance
-ownership; it has no HTTP watchdog or API restart watcher. Backend selection
-remains explicit and unchanged. The existing all-in-one entry point remains
-available; declaring a role alone does not compose a resident execution host.
+`TOFU_DEPLOYMENT_MODE=personal`, `TOFU_PROCESS_ROLE=all`, and the native
+authority at `data/tofudb-authority` (the Docker image builds and bundles the
+engine). They never install or start a PostgreSQL server. A fresh install
+defaults to TofuDB; an existing `data/tofu.db` keeps serving SQLite, reports
+`storage_migration_required`, and is migrated through Settings → Database using
+the certified sqlite→tofudb import — the installer never writes a native
+authority over it. `--no-tofudb` (or `TOFU_PERSONAL_STORAGE_BACKEND=sqlite`)
+is the explicit SQLite override. The role contract also accepts the local split
+into `api` and `execution`. `execution` combines worker, recovery, scheduler and
+event maintenance ownership; it has no HTTP watchdog or API restart watcher.
+The existing all-in-one entry point remains available; declaring a role alone
+does not compose a resident execution host.
 
 The distributed topology is delivered through Kubernetes. Each API, worker,
 or scheduler Pod runs a local Storage Sidecar that connects to the same
@@ -674,8 +681,10 @@ explicitly; they are never silently ignored by the default uv path.
 This is preservation, not a startup error. Current Tofu does not own database
 server processes or local PostgreSQL data directories. Keep the directory
 read-only until a matching legacy PostgreSQL toolchain has produced and
-verified an export. The personal service continues on SQLite; a distributed
-cutover imports the verified export into an external PostgreSQL authority.
+verified an export. The personal service continues on its selected authority
+(TofuDB by default; an existing SQLite authority stays readable); a
+distributed cutover imports the verified export into an external PostgreSQL
+authority.
 
 ### Behind a corporate proxy that blocks GitHub releases
 

@@ -9,8 +9,8 @@ compaction so pre-compaction result bytes cannot survive in that mirror.
 Conversation attempts persist their complete timeline only in the authoritative
 Turn projection; this serializer remains the task-result authority for
 inline/headless tasks.
-``rehydrate_segments`` is the inverse — re-zips the k-th ``tool_use`` segment
-with the k-th co-persisted round so ``derive_tool_rounds`` is byte-identical
+``rehydrate_segments`` binds each ``tool_use`` segment to its compatible
+co-persisted round occurrence so ``derive_tool_rounds`` is byte-identical
 again.
 
 Pure functions; no Flask, no DB, no LLM.
@@ -62,7 +62,9 @@ def segments_to_json(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _text_identity(value: Any) -> str:
-    return value.strip() if isinstance(value, str) else ''
+    # Call ids and names are correlation fields, not display prose. A
+    # trimmed spelling cannot borrow the original occurrence's receipt.
+    return value if isinstance(value, str) else ''
 
 
 def _segment_round_compatible(segment: dict[str, Any], round_entry: dict[str, Any]
@@ -79,9 +81,8 @@ def _segment_round_compatible(segment: dict[str, Any], round_entry: dict[str, An
 
     segment_attempt, segment_task = execution_identity(segment)
     round_attempt, round_task = execution_identity(round_entry)
-    segment_scope = segment_attempt or segment_task
-    round_scope = round_attempt or round_task
-    if segment_scope and round_scope and segment_scope != round_scope:
+    if ((segment_attempt and round_attempt and segment_attempt != round_attempt)
+            or (segment_task and round_task and segment_task != round_task)):
         return False
 
     segment_llm_round = execution_llm_round(segment)
@@ -148,15 +149,14 @@ def rehydrate_segments(thin_segments: list[dict[str, Any]],
         if segment.get('type') == SEG_TOOL_USE:
             identity_key = _carrier_identity_key(segment, segment=True)
             candidate_queue = candidates_by_identity.get(identity_key)
-            round_entry = candidate_queue.popleft() if candidate_queue else None
-            if (round_entry is None
-                    or not _segment_round_compatible(segment, round_entry)):
-                unmatched_tool_uses += 1
+            if candidate_queue and _segment_round_compatible(segment, candidate_queue[0]):
+                segment = {**segment, '_round': candidate_queue.popleft()}
             else:
-                segment = {
-                    **segment,
-                    '_round': round_entry,
-                }
+                unmatched_tool_uses += 1
+                if '_round' in segment:
+                    # Persisted/legacy mirrors cannot supply authority when
+                    # the co-persisted occurrence does not match.
+                    segment = {key: value for key, value in segment.items() if key != '_round'}
         out.append(segment)
     if unmatched_tool_uses:
         logger.warning(

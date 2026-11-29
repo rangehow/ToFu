@@ -90,6 +90,8 @@ def test_timer_create_keeps_durability_safety_and_poll_modes():
     assert "stop and ask the user" in desc and "verify after they act" in desc
     assert "independent" in desc and "no cross-poll history" in desc
     assert "same search, shell, and file tools" in desc
+    assert "search_tools" in desc
+    assert "not directly visible" in desc
 
     assert "optional" in instruction and "tool-capable poll llm" in instruction
     assert "ready/error" in instruction and "omit only with" in instruction
@@ -100,8 +102,7 @@ def test_timer_create_keeps_durability_safety_and_poll_modes():
     assert "condition_regex" in predicate and "zero-llm" in predicate
     assert "cheapest" in predicate and "hybrid" in predicate
     assert "retains model verification" in predicate and "deterministic" in predicate
-    assert props["poll_interval"]["default"] == 60
-    assert "minimum 10" in props["poll_interval"]["description"].lower()
+    assert "poll_interval" not in props
     assert props["max_polls"]["default"] == 120
     assert "0=unlimited" in props["max_polls"]["description"].lower()
     assert params["required"] == ["continuation_message"]
@@ -197,7 +198,8 @@ def test_schedule_and_timer_create_are_distinct_jobs():
     t_props = set(t_fn["parameters"]["properties"])
     assert "schedule" in s_props and "continuation_message" not in s_props
     assert "continuation_message" in t_props and "schedule" not in t_props
-    assert "poll_interval" in t_props and "poll_interval" not in s_props
+    assert "max_polls" in t_props and "max_polls" not in s_props
+    assert "poll_interval" not in t_props
     assert s_fn["parameters"]["required"] == ["name", "schedule", "command"]
     assert t_fn["parameters"]["required"] == ["continuation_message"]
 

@@ -197,3 +197,56 @@ def test_atexit_stops_maintenance_then_drains_batcher(monkeypatch):
 
     event_log._shutdown_event_storage()
     assert calls == [('stop', 3.0), ('batcher', 3.0)]
+
+
+def test_backlog_sweep_honors_explicit_batch_rows(monkeypatch):
+    """A backlog tier may pass the operation ceiling instead of 25 rows."""
+    import lib.tasks_pkg.event_log as event_log
+
+    class Client:
+        def __init__(self):
+            self.calls = []
+
+        def command(self, _operation, payload, _command_id, **_kwargs):
+            self.calls.append(payload)
+            return {'deleted': 1000 if len(self.calls) == 1 else 3}
+
+    monkeypatch.setattr(
+        event_log._SIDECAR_MAINTENANCE_STOP, 'is_set', lambda: False)
+    client = Client()
+    result = event_log._prune_sidecar_event_backlog(
+        client, 1234, retention_class='streaming', batch_rows=1000)
+
+    assert [call['limit'] for call in client.calls] == [1000, 1000]
+    assert result['deleted'] == 1003
+    assert result['remaining'] is False
+
+
+def test_task_event_retention_passes_backlog_batch_to_both_tiers(monkeypatch):
+    import lib.tasks_pkg.event_log as event_log
+
+    class Client:
+        def __init__(self):
+            self.calls = []
+
+        def command(self, _operation, payload, _command_id, **_kwargs):
+            self.calls.append(payload)
+            return {'deleted': 3}
+
+    monkeypatch.setattr(
+        event_log._SIDECAR_MAINTENANCE_STOP, 'is_set', lambda: False)
+    client = Client()
+    event_log.prune_task_event_retention(client, 10_000, batch_rows=1000)
+
+    assert [call['limit'] for call in client.calls] == [1000, 1000]
+    assert {call['retention_class'] for call in client.calls} == {
+        'streaming', 'structural'}
+
+
+def test_migration_pause_is_retried_without_a_failure_backoff():
+    import lib.tasks_pkg.event_log as event_log
+
+    assert event_log._maintenance_paused(
+        RuntimeError('Storage writes are paused for database migration'))
+    assert not event_log._maintenance_paused(RuntimeError('database is locked'))
+    assert not event_log._maintenance_paused(RuntimeError('no such table'))

@@ -19,6 +19,17 @@ signals and stamps paced requests as the managed transports write them
 `lib/proxy.py` and `lib/network_routes.py` own the shared route policy
 (`docs/NETWORK.md`). Keep raw transport/probe I/O at this boundary; preserve
 explicit proxy and bypass policy, prepared bodies and connect-only failover.
+`proxy_rotation.py` repairs the upstream node behind the configured proxy
+(loopback mihomo external-controller): dry-run probe/select/apply/verify with
+rollback, never a second route selector (`docs/NETWORK.md` "Upstream proxy
+node rotation"); verify `tests/proxy/test_proxy_node_rotation.py`.
+`local_proxy.py` explains the same proxy's rule/group/node choice and
+provisions a Tofu-owned loopback listener through the controller's runtime
+config payload; it reads but never writes the user's proxy file
+(`docs/NETWORK.md` "Machine proxy integration"); verify
+`tests/proxy/test_machine_egress.py`. `websocket.py` gives WebSocket
+transports the shared route plan and connect-only failover; verify
+`tests/proxy/test_websocket_routing.py`.
 
 `plugin_frontend.py` registers the public async `tofu_plugin_assets()` template
 helper. It offloads manifest reads to the existing `lib/vite_assets.py` owner;

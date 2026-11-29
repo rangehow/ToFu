@@ -8,9 +8,10 @@ rejection (kimi-k3's invalid-tool-schema 400), which is what the user
 actually saw bubble up as "[LLM error at round 3]".
 
 The classifier now raises ``ModelRouteMissingError`` (a ``BadRequestError``
-subclass, so first-400-wins and turn-level fallback keep working), and the
-dispatch handlers exclude the whole MODEL for the rest of the dispatch and
-process-suppress the provider/wire-model route until dispatcher rebuild.
+subclass, so first-400-wins stays compatible); turn-level fallback recognizes
+the explicit availability verdict. Dispatch excludes the whole model for the
+rest of the dispatch and process-suppresses the provider/wire-model route until
+rebuild.
 Catalog or settings refresh rebuilds that pool; the settings cell probe shares
 the same marker table.
 
@@ -48,13 +49,32 @@ class TestRouteMissingClassifier:
         with pytest.raises(ModelRouteMissingError) as exc:
             _classify_http_error(400, body, 'gpt-5.4-nano', '[T]')
         assert exc.value.model == 'gpt-5.4-nano'
-        # First-400-wins + turn-level fallback key off BadRequestError.
+        # First-400-wins and terminal-envelope compatibility retain this base type.
         assert isinstance(exc.value, BadRequestError)
 
     @pytest.mark.parametrize('marker', ROUTE_MISSING_MARKERS)
     def test_every_marker_matches(self, marker):
         with pytest.raises(ModelRouteMissingError):
             _classify_http_error(400, '{"message":"%s"}' % marker, 'm', '[T]')
+
+    @pytest.mark.parametrize('message', [
+        'The model `gpt-4.1` does not exist',
+        'model example-model does not exist',
+        'Model does not exist',
+    ])
+    def test_named_model_missing_still_classifies_as_route_missing(self, message):
+        import json
+        with pytest.raises(ModelRouteMissingError):
+            _classify_http_error(400, json.dumps({'error': {'message': message}}), 'm', '[T]')
+
+    @pytest.mark.parametrize('message', [
+        'Conversation does not exist', 'Tool result does not exist',
+    ])
+    def test_other_missing_resources_stay_request_scoped(self, message):
+        import json
+        with pytest.raises(BadRequestError) as caught:
+            _classify_http_error(400, json.dumps({'error': {'message': message}}), 'm', '[T]')
+        assert not isinstance(caught.value, ModelRouteMissingError)
 
     def test_schema_conflict_body_stays_plain_bad_request(self):
         body = ('{"error":{"message":"Invalid request: tools.function.parameters '
@@ -68,7 +88,10 @@ class TestRouteMissingClassifier:
 
     def test_probe_and_dispatch_share_one_marker_authority(self):
         from lib.provider import provider_probe
-        assert provider_probe._ROUTE_MISSING_MARKERS is ROUTE_MISSING_MARKERS
+        from lib.llm.llm_errors import _is_route_missing_error
+        assert provider_probe._is_route_missing_error is _is_route_missing_error
+        assert provider_probe._classify_status(400, 'The model `gpt-4.1` does not exist')[0] == 'not_found'
+        assert provider_probe._classify_status(400, 'Conversation does not exist')[0] == 'bad_request'
 
 
 _DEAD_WIRE = 'deepseek-v4.1-flash-m17'
@@ -166,6 +189,9 @@ class _FakeSlot:
 
     def record_success(self, latency, **kw):
         pass
+
+    def subscription_attribution(self):
+        return {}
 
 
 class _RoutingDispatcher:

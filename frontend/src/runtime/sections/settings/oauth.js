@@ -310,7 +310,10 @@ function _loadOAuthStatus(fromRepoll) {
     _autoConfigureOAuthProvider('codex', result, view);
   });
   var feedback = document.getElementById('oauthStatusFeedback');
-  if (!fromRepoll) subscriptionPlans.refresh(_planPorts());
+  if (!fromRepoll) {
+    subscriptionPlans.refresh(_planPorts());
+    subscriptionUsage.refresh();
+  }
   return view.loadStatus({
     read: function(options) { return Api.oauth.status(options); },
     loading: function() {

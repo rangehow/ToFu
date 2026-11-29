@@ -9,7 +9,99 @@ not select another summary algorithm.
 
 This domain compiles owner-authorized v2 routes, emits canonical requests, and normalizes upstream results. Entity/selection rules live in [`../MODEL_REGISTRATION.md`](../MODEL_REGISTRATION.md); `lib.llm` and `lib.llm_dispatch` are lazy execution facades, not configuration authorities. Provider terminal tool-text classification lives in `lib/llm/terminal_tool_text.py`; the standalone harness reuses it, while task recovery owns retries and never imports the CLI runtime or executes text packets. Historical reasoning continuity: body cleanup retains the settled-Turn label. Messages signatures and redacted thinking are source-private reasoning on Responses, not portable task state: checked conversion reports their omission even for a failed/live retained Turn, without rewriting status or stored history. Native Messages replay remains byte-exact. Chat gateways retain their exact signed-extension contract; ambiguous or collapsed signed sequences still refuse. Native server tools, opaque compaction and unknown execution blocks remain mandatory. `test_protocol_conversion_checked.py`, `test_failed_turn_responses_portability.py` and `test_completed_turn_reasoning.py` verify the builder/adapter boundary and caller immutability.
 
+## Responses freeform `execute`
+
+**Problem.** The canonical unified `execute` tool accepts an object containing
+`input` (raw text), or a structured `calls` batch. A Responses-compatible URL,
+OpenAI branding or a model name alone cannot prove that a particular deployed
+model/gateway supports OpenAI's custom-tool dialect; exposing an unsupported
+wire form can break the whole tool round.
+
+**Decision.** The final canonical function declaration may carry the internal
+`function["x-tofu-freeform"] = true` hint only for `execute`. Responses emits
+OpenAI's `{"type":"custom","name":"execute",...}` declaration only when
+that hint is present *and* the selected route explicitly declares
+`inference_profile.features.responses_custom_tool = "supported"` on its
+**Deployment**. Creator/model, Offering and Connection claims alone do not
+inherit this capability into a Deployment. `unknown`, `unsupported`, absence,
+legacy/no profile, other protocols, and subscription dialects all deny it.
+The marker is never provider JSON. No built-in Deployment is currently asserted
+supported: an owner must first verify the exact model and serving route before
+recording that route fact. The official
+[custom-tool guide](https://developers.openai.com/api/docs/guides/function-calling)
+defines the declaration and free-text `custom_tool_call` input. The official
+SDK's generated [delta](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_custom_tool_call_input_delta_event.py)
+and [done](https://github.com/openai/openai-python/blob/main/src/openai/types/responses/response_custom_tool_call_input_done_event.py)
+event models define streaming fields.
+
+HTTP/SSE and WebSocket share the same translation: custom text becomes canonical
+`{"input": <exact string>}` arguments. A private, projection-bound occurrence
+witness records which canonical calls originated as custom calls, not a copy of
+executable input. Replay validates that witness, preserves interleaved normal
+function calls and native item order, pairs custom calls with
+`custom_tool_call_output`, and falls back to portable function calls and outputs
+on a destination that does not advertise the hint/capability. Name aliases and
+call ID repair remain request-local. An unsolicited custom call, conflicting
+stream snapshots, changed canonical arguments, or a missing terminal custom item
+fails closed. Nonstream tuple consumers receive the witness in
+`usage['_responses_items']` alongside `usage['_tool_calls']`; they must carry
+both into the next assistant message to replay the original dialect.
+
+The native Rust loop currently implements function calls only. Its tool
+projection explicitly narrows `responses_custom_tool` and removes the hint,
+without changing the selected route's public facts or other wire capabilities.
+Native Responses replay of a custom-witnessed Python history is not implemented:
+the Rust request adapter refuses that unknown sidecar rather than silently
+replaying it incorrectly. Specifications: `tests/llm/test_responses_execute_freeform.py`,
+`tests/tasks_pkg/test_native_tool_projection.py`, and the selected-route
+inference/native-route tests.
+
+**Alternatives rejected.** Inferring support from a provider, model family,
+Responses endpoint or subscription profile can send unsupported protocol
+fields. Treating every historical `execute` function call as custom changes its
+wire type; retaining provider-supplied executable calls would let stale or
+modified history resurrect old arguments. A hidden global flag cannot prove the
+selected Deployment's capability and would change unrelated routes.
+
 ## Ownership
+
+`llm_errors` owns evidence-backed classification of structured provider
+input-policy rejections across HTTP, stream, WebSocket and non-streaming. The
+round fallback owner applies one terminal decision at the primary, configured
+fallback and pool-rescue boundaries; it does not confuse a provider verdict with
+availability or drop accepted tool history. Exact matching, alternatives,
+checkpoint semantics and executable specifications are in the
+[turn-settlement contract](../contracts/TURN_SETTLEMENT.md#content-filter-outcomes).
+
+When a Responses WebSocket rejects assembled input, the transport logs one
+correlation record before the typed rejection unwinds the stream. It includes
+the local trace, the actual sent frame's kind, hash, byte length and item
+counts, the prior response ID for a continuation, and bounded response and
+request IDs when the provider supplies them in the error event. A rejected
+stream never reaches the success receipt path. This record closes that gap
+without retaining prompts or tool results, and it does not resend the frame.
+
+**Model route unavailable is not a malformed prompt.** Problem: an explicit
+`ModelRouteMissingError` inherits `BadRequestError` for existing wire/envelope
+compatibility, so the turn-level payload guard previously stopped a configured
+fallback even after dispatch proved the selected model had no route. Decision:
+only this typed route verdict enters the existing authorized model-fallback and
+pool-rescue policies; ordinary 400s and ambiguous `invalid_prompt` errors remain
+request-scoped. Bare `does not exist` is not model-route evidence: an explicit
+model subject or route marker is required, and provider probes reuse the same
+classifier so missing conversations or tool results cannot demote a model.
+Each attempt captures the accepted text/reasoning base *before* credential
+preparation or provider dispatch, so an immediate failure cannot restore a
+stale prior-round base. A failed attempt's unverified text and speculative tool
+reads are retired through the common round owner, while completed tool history,
+continuity conversion, fallback opt-out, billing and route admission remain in
+their existing owners. The switch is reported as `upstream_error`, with the
+actual route detail; if no model answers the existing error envelope remains
+unchanged. Alternatives rejected: changing every `BadRequestError`, assuming
+all `invalid_prompt` codes mean route absence, or replaying completed tool
+calls. Specifications: `tests/tasks_pkg/test_model_permission_recovery.py`,
+`tests/swarm/test_swarm_invocation.py`, and
+`tests/tasks_pkg/test_fallback_continuity_attribution.py`.
 
 Explicit aggregate model-routing PUT owns revocation-history capture. Problem:
 client replacement and automatic writes cannot be trusted as evidence of owner
@@ -203,7 +295,7 @@ unknown wire protocols and Responses dialect profiles fail locally instead of
 silently selecting another format. Missing/empty wire protocol retains the
 documented Chat default. Alternative rejected: broad retries cannot repair a
 deterministic local request and would distort provider health or usage accounting.
-Provider refusals and learned restrict-only repair retain their existing owners.
+Provider refusals and learned request repair retain their existing owners.
 Learned signature withdrawal records digests from native blocks, flat signatures
 and signed `reasoning_details`, including redacted state. On a later destination
 requiring unsigned reasoning replay, it removes the rejected signatures while
@@ -575,7 +667,14 @@ state keep existing routing. A marker adds 87–95 serialized bytes (measured fo
 the two production Deployment ids) to an assistant message that already
 carries ciphertext; nothing else is persisted. Separately, a gateway servlet's
 `nested exception is java.lang.OutOfMemoryError` in a 4xx body is classified
-as a gateway transient rather than a payload rejection.
+as a gateway transient rather than a payload rejection. A provider 4xx whose
+body reports that its own multimodal media fetch timed out (Alibaba Model
+Studio's `Temporary multimodal download failure` / data-inspection wording) is
+re-sent on the SAME route through the existing `RetryableAPIError` budget: the
+body carries inline media and no URL of ours, so the payload is valid and the
+vendor itself calls the condition temporary (2026-11-25, task 79ba205e round
+74 died as a deterministic `BadRequestError`). A genuine image or payload
+rejection keeps its typed path.
 
 **Alternatives rejected:** stripping foreign ciphertext loses active-turn
 continuity and is the recovery already rejected above. A hard sticky pin is
@@ -592,14 +691,15 @@ reasoning-state recovery above. Specs: `tests/llm/test_responses_state_origin.py
 
 **Problem:** routes reject optional controls they do not implement
 (`Unsupported parameter: 'temperature'`, Anthropic `top_k: Extra inputs are not
-permitted`), and preserved-thinking Anthropic routes reject a replayed thinking
+permitted`), preserved-thinking Anthropic routes reject a replayed thinking
 block whose prefix changed (``messages.N.content.M: Invalid `signature` in
-`thinking` block. The block is bound to a different conversation.``). Both were
-generic `BadRequestError`s: the request failed, dispatch excluded the
-`(key, wire)` pair for that dispatch only, and the next request repeated the
-mistake.
+`thinking` block. The block is bound to a different conversation.``), and a
+gateway can reject every generation request that lacks one opaque
+session/request header (OpenCode Go's ``MissingSessionID``). All were generic
+`BadRequestError`s: the request failed, dispatch excluded the `(key, wire)`
+pair for that dispatch only, and the next request repeated the mistake.
 
-**Decision:** `lib/llm/llm_errors.py` types two repairable HTTP 400 shapes as
+**Decision:** `lib/llm/llm_errors.py` types three repairable HTTP 400 shapes as
 `BadRequestError` subclasses, so an escaped error keeps existing dispatch
 bookkeeping. `UnsupportedRequestParameterError(param)` requires exactly one
 parameter path named by a recognized phrasing (OpenAI
@@ -608,17 +708,33 @@ parameter: 'X'`, `Unknown parameter: 'X'`, Anthropic `X: Extra inputs are not
 permitted`, `'X' is not supported with this model`) and that path must be in the
 closed `REPAIRABLE_PARAMETER_WIRE_NAMES` vocabulary: temperature, top_p, top_k,
 presence/frequency penalties, stop/stop_sequences, seed, parallel_tool_calls,
-logprobs, explicitly named reasoning_effort and thinking.display. Required
-fields, nested paths, several names, value errors and non-400 statuses stay
-generic. `ThinkingBlockBindingError` matches only the documented binding
+logprobs, reasoning_effort under either wire spelling (`reasoning_effort` or
+the Anthropic-shaped `effort`) and thinking.display. A gateway that maps an
+OpenAI-front request onto one native protocol also names an optional control
+it cannot represent (`effort: cannot be represented by anthropic-messages`);
+its own text says to scope that control elsewhere, so the same repair omits
+it. Required fields, nested paths, several names, value errors and non-400
+statuses stay generic. `ThinkingBlockBindingError` matches only the documented binding
 sentence; a bare invalid (tampered) signature stays generic.
+`MissingRequestHeaderError(header)` requires exactly one syntactically valid
+header name named as missing/required, and the name must end in a session,
+request-id, trace-id, correlation-id or idempotency-key vocabulary. Credential,
+cookie, routing-selector and framing headers, several names and free-text
+hints without a named header stay generic; the provider is never allowed to
+make Tofu synthesize an arbitrary header value.
 
-`lib/llm/request_repair.py` owns the restrict-only repair. Sync/async stream
+`lib/llm/request_repair.py` owns the evidence-driven repair. Sync/async stream
 loops and non-stream `chat` retry the same request once per repair kind
 (per-request `RequestRepairState`, mirroring the `ModelLimitError` same-slot
 retry and `on_attempt_restart`); a repeated or no-op repair re-raises, and
 repairs plus the limit clamp share the stream loop's `MAX_STREAM_RETRIES`
-restart bound on both paths. A clamped or repaired rejection answered by a
+restart bound on both paths. The missing-header repair adds one generated UUID
+only for the provider-named safe header; owner-configured `extra_headers` still
+win case-insensitively. Header values are generated into the private request
+copy, merged at header assembly, never embedded in provider JSON, and learned
+under the same deployment route key in `server_config.json`
+`route_request_headers` with the same TTL/capacity/sanitize discipline as
+omissions. A clamped or repaired rejection answered by a
 non-200 status ran no prompt: `mark_status_line_refusal` (shared classifier
 and `chat`'s non-200 branch) witnesses it as a provider refusal and `chat`
 settles the attempt with `refused=True`, so a finite execution budget admits
@@ -626,8 +742,9 @@ the retry instead of fencing it with `execution_token_usage_unknown`. A
 repairable rejection arriving as an SSE error frame after any content,
 reasoning or tool output is re-raised as a plain `BadRequestError`: the
 provider already ran, so nothing is retried or learned. The parameter repair
-removes the canonical key (only the `display` subkey of `thinking`;
-`top_logprobs` follows `logprobs`) and learns `{param, first_seen, last_seen,
+removes the canonical key (both `effort` and `reasoning_effort` for
+`reasoning_effort`; only the `display` subkey of `thinking`; `top_logprobs`
+follows `logprobs`) and learns `{param, first_seen, last_seen,
 count, error_code}` under the body's `_route_output_limit_key`, the Deployment
 key dispatch stamps on stream bodies and passes to
 `chat(route_output_limit_key=)`, so facts carry across both paths (provider +
@@ -646,7 +763,8 @@ conversation (`_conv_id`, else `_task_id`) in a process-local LRU (1,024
 conversations x 512 digests, 7-day sliding TTL). The pre-send hook
 `apply_learned_request_facts` runs on the canonical body copy before protocol
 translation in `prepare_request` and `chat`: it omits the route's learned
-parameters and withdraws only the Anthropic-signed state bound to remembered
+parameters, supplies freshly generated values for the route's learned required
+headers, and withdraws only the Anthropic-signed state bound to remembered
 digests (thinking blocks, `thinking_signature`, signed `reasoning_details`
 entries and the `reasoning_content` projected into them); plain reasoning stays
 for a later non-Anthropic route, and blocks produced after the withdrawal stay.
@@ -660,7 +778,8 @@ is exact. Dispatch-level exclusion only rotates keys within one dispatch and
 learns nothing, while every key of the deployment rejects the same payload.
 Unbounded learning would let a noisy gateway grow durable config without limit,
 never re-probe a fixed gateway, and could strip required fields; the closed
-vocabulary, TTL and capacity bound keep each fact restrict-only,
+vocabulary, TTL and capacity bound keep each body fact restrict-only, the
+header vocabulary admits only generated opaque identifiers, and every fact is
 provenance-bearing and self-expiring. Witnessing every non-200 as a refusal
 would hide billable policy blocks; only validation rejections the transport
 repairs or clamps qualify. Repairing after streamed output with a restart
@@ -1014,13 +1133,65 @@ capacity-recovery, post-settlement ownership and budget contracts instead.
 
 ### Subscription route recovery
 
-Account-scoped rotation — Problem: every Codex slot bound the single default account, and the bound-invocation terminal guard surfaced any failure without restarting selection, so a second linked account could never serve; a subscription-quota 429 had no account scope, so cooling it penalized the whole Deployment. Decision: the compiler expands a scoped grant into one candidate per authorized account generation (`candidate_compiler._eligible_accounts`: grant fingerprints ∩ inventory, sign-in expiry and `subscription_account` health hard-filter, default first). `dispatch_adapter` binds the selected generation and marks it router-selected (`subscription_account_rotation`); caller-pinned bindings keep the terminal guard. `_api_failures` records `subscription_quota_exhausted` / `subscription_account_rejected` at `subscription_account` scope in the requesting owner's table, honoring the provider-named reset window (`RateLimitError.retry_after_s`) as the cooldown, and durably excludes only that generation's slots (`note_account_exclusion`); `_credential_outage` shares a credential source only between slots bound to the same account (bound × unbound are different sources). Sibling accounts and API-key candidates serve the unchanged request; a cooled account is skipped at the next compilation until its window elapses, and a verified success clears only its own account fact. Quota projections also rank proactively: the transport records each bound generation's windows under `oauth_codex:<account_id>` (`subscription_quota.scoped_quota_cache_key`), and the compiler consumes the latest per-account snapshots (`account_quota` port) — a window at 100% with a future reset excludes that account, 90%+ demotes it below fresher siblings, and rolled or stale projections (older than their window, or 6h without window metadata) are ignored; the provider's own 429 remains the authoritative exhaustion signal. Specs: `tests/model_routing/test_subscription_account_rotation.py`.
+Account-scoped rotation — Problem: every Codex slot bound the single default account, and the bound-invocation terminal guard surfaced any failure without restarting selection, so a second linked account could never serve; a subscription-quota 429 had no account scope, so cooling it penalized the whole Deployment. Decision: the compiler expands a scoped grant into one candidate per authorized account generation (`candidate_compiler._eligible_accounts`: grant fingerprints ∩ inventory, sign-in expiry and `subscription_account` health hard-filter, default first). `dispatch_adapter` binds the selected generation and marks it router-selected (`subscription_account_rotation`); caller-pinned bindings keep the terminal guard. `_api_failures` records `subscription_quota_exhausted` / `subscription_account_rejected` at `subscription_account` scope in the requesting owner's table, honoring the provider-named reset window (`RateLimitError.retry_after_s`) as the cooldown. A timed quota parks only that generation for the window (the slot's own cooldown) so the same dispatch waits and resumes; auth rejections stay durably excluded (`note_account_exclusion`); a wait-qualified invocation handles untimed quota in the recovery gate below (finite or other non-qualifying requests keep the bounded exclusion policy); `_credential_outage` shares a credential source only between slots bound to the same account (bound × unbound are different sources). Sibling accounts and API-key candidates serve the unchanged request; a cooled account is skipped at the next compilation until its window elapses, and a verified success clears only its own account fact. Quota projections also rank proactively: the transport records each bound generation's windows under `oauth_codex:<account_id>` (`subscription_quota.scoped_quota_cache_key`), and the compiler consumes the latest per-account snapshots (`account_quota` port) — a window at 100% with a future reset excludes that account, 90%+ demotes it below fresher siblings, and rolled or stale projections (older than their window, or 6h without window metadata) are ignored; the provider's own 429 remains the authoritative exhaustion signal. Plan-key coding subscriptions that state the window as prose (`OpenCode Go usage limit reached (5-hour, resets in 3h 9m)`) are the same class; the reset parser reads the prose duration. The legacy subscription-cooldown path may recheck its process-local slot hold on an attended first round (`LLMDispatcher.probe_quota_holds`); it does not override an active recovery-gate deadline. Dispatch wait loops read the same fact through `LLMDispatcher.provider_hold` (earliest provider-named reset among capable cooling slots) and publish it as the owning task's `_providerWait`, so a call that merely queues behind another request's parked account has the same waitable, visible state. Specs: `tests/model_routing/test_subscription_account_rotation.py`, `tests/llm_errors/test_subscription_quota_cooldown.py`, `tests/llm_dispatch/test_subscription_quota_phase.py`, `tests/llm_dispatch/test_provider_wait_task_scope.py`.
+
+#### Waitable quota in an admitted Python invocation
+
+**Problem:** An untimed billing or subscription rejection either excluded the
+last usable slot or cycled it at transport retry speed. Silence in a named
+hold could also be mistaken for a wedged task. Neither is proof that the
+owner's request failed.
+
+**Decision:** The sync and async stream and non-stream dispatchers retain an
+already admitted, owner-bound invocation with no finite 429 budget. They
+continue the same model round with the existing payload, tool receipts and
+caller cancellation. Only already eligible routes are considered. A healthy
+sibling can serve sooner. A known `Retry-After`/exhausted provider reset takes
+precedence over local backoff for that route, including a multi-day weekly or
+monthly subscription window; a value beyond one year is treated as missing,
+and only a missing reset falls back to the local cadence. Unclassified 401/403, unsupported routes and deterministic
+payload/policy errors are not quota-wait candidates; optional/finite-attempt
+callers keep their original admission and budgets.
+
+When the provider gives neither a reset nor an authorized replenishment
+signal, `_quota_recovery.py` reuses the existing
+`ROUTE_UNAVAILABLE_BACKOFF_S` recovery cadence (2, 5, 10, 20, 30, then 60 seconds
+per unchanged lane). The probe is one real attempt of the waiting model
+request, not a synthetic paid ping. In-process waiters share a gate per owned
+credential/account, and the existing identity flight serializes due probes
+for a matching credential across local POSIX processes. A verified response
+can retire only the evidence its probe observed. The durable billing evidence
+lives in the existing key stats store; ordinary 429 and subscription holds
+remain in-process. No independent probe, background polling job, credential
+rotation, new setting or time constant is added. The existing `PLAN_READERS`
+are Settings usage readers, not a universal recovery event: some need a
+separate control-plane credential, and neither a routing stamp nor a vendor
+without a usable balance reader signals a cash top-up. A changed authorization
+stamp on a pinned probe fails closed rather than reusing a superseded binding.
+
+In a five-hour persistent unsignaled limit, the synthetic single-lane trace
+had 304 rejected requests including the first refusal, zero extra requests
+from a follower, and one successful request at 18,007 s after the first refusal.
+A five-hour named hold sent zero requests during the wait; one continuation
+request succeeded at opening. Idle sleep itself is free of model calls. A
+rejected response without usage is **unreported**, not proof of zero provider
+cost. At steady state the check cadence is one scheduled probe per minute per continuously rejected
+quota scope with a live waiter. Different model-scoped limits on one account
+can each have a due check (but not simultaneous probes on that account).
+This is not a recovery SLA: a probe can wait for slot admission, take time,
+be cancelled, or fail again.
+There is no finite total number of checks for an indefinite outage.
+
+**Alternatives rejected:** retrying every wait tick, letting every waiter send
+its own probe, inferring provider recovery from a timer without observing it,
+or broadening a pin to reach a healthier credential. Specs: `tests/llm_dispatch/test_quota_recovery.py`
+and `tests/llm/test_untimed_quota_invocation.py`.
 
 Connect recovery ownership — Problem: exhausting the subscription route plan raised an endpoint failure, adding a 30-second model cooldown and a dispatch pair exclusion even when a sibling restored the shared proxy seconds later. Decision: connect-only exhaustion preserves typed evidence through the shared HTTP client and becomes `SubscriptionConnectionError`, handled by the existing bounded transport retry loop (at most `1 + MAX_STREAM_RETRIES` attempts, each trying eligible routes sequentially). Each retry re-enters owner-scoped route admission; the route manager supplies the only recovery delay, so a successful sibling can release the wait immediately. Persistent exhaustion and the recovery-wait deadline stay request-scoped and never penalize model/credential health. Sync, async (including proxy negotiation), and nonstream calls share this behavior. An ambiguous sync disconnect before headers is terminal request-transport failure, not replay-safe connection evidence. Alternatives rejected: disabling route circuits hammers unavailable proxies; another dispatch retry loop duplicates policy; model/key rotation cannot repair the shared path. No worker, cache or durable state is added. Controlled measurement: a route recovered at 2 seconds completes with two connection attempts, one dispatcher selection, zero model errors/cooldowns, and a paired wait/recovery notification; cancellation sends no second request. Specs: `tests/llm/test_subscription_connect_recovery.py`, `test_egress_recovery.py`.
 
 Problem: a single interrupted response opened a host/proxy circuit; sibling requests mistook its cooldown for a new endpoint failure and added a 30-second model cooldown. Decision: midstream I/O/EOF makes the concrete route require one immediate shared probe. Only failed probes/connections open route backoff. `lib/llm/egress_recovery.py` waits before sending, reusing the route manager's deadline and owner-scoped desktop fallback. Sync/async/nonstream transports share this policy, cancellation and the transport-idle wait budget (explicit nonstream timeout wins). No request is resent and no provider/credential error is recorded merely for waiting. Socket idle measurement begins after route admission. Recovery clears the wait HUD immediately; transient wait phases use the existing bounded retry-event budget and never claim a model/route switch. Paired wait/recovery frames share one signature budget (at most 8 + 8), so sampling cannot strand a visible wait after recovery; the 128-frame cap stays. Alternatives rejected: disabling circuits hammers dead proxies; another model cooldown prolongs a recovered outage; changing credentials cannot repair a shared network path. No worker, cache or persistent record owner is added. Measurement/specification: 50 concurrent-path polls behind a failed revalidation produce one probe; simulated recovery after 2s bypasses a 5.7s circuit deadline with one successful dispatcher invocation and zero model/credential errors. Tests: `test_egress_recovery.py`, `test_subscription_routes.py`, and the browser network recovery journey.
 
-Transport evidence: streaming sync pools keep the 10-second TCP/TLS connect budget (override retained) and use an independent 60-second upload budget, matching async writes. Problem: ConnectionError wraps post-connect write failures too. Decision: only positive connect evidence is endpoint-unreachable; upload/read/pool/TLS/unknown failures retain their phase as RequestTransportError and surface without key/model penalties or fallback. Envelopes carry failureStage, transportReason, transportCause and available requestBytes/timeoutSeconds, never payload or credentials; read timeouts keep bounded transport retries. Alternatives rejected: increasing connect time delays real dead-host failover; treating every ConnectionError as connect invents outages. Specs: tests/llm/test_transport_failure_phases.py and dispatch stream tests.
+Transport evidence: streaming sync pools keep the 10-second TCP/TLS connect budget (override retained) and use an independent 60-second upload budget, matching async writes. Problem: ConnectionError wraps post-connect write failures too. Decision: only positive connect evidence is endpoint-unreachable; upload/read/pool/TLS/unknown failures retain their phase as RequestTransportError. An upload write stall is a PRE-DELIVERY failure — the body framing never completed, so no provider can have dispatched the request — and is therefore resent unchanged by the same bounded transport retry loop as a response-read timeout; urllib3/httpcore discard the timed-out connection, so the retry runs on a fresh socket. A stalled multi-megabyte body on a stale pooled keep-alive is exactly this class (a small body would have entered the retried response-read path instead). Pool/TLS/ambiguous-connection failures still surface without key/model penalties or fallback, and upload-retry exhaustion does too, so no model or credential is charged for a network path. Envelopes carry failureStage, transportReason, transportCause and available requestBytes/timeoutSeconds, never payload or credentials. Alternatives rejected: raising the 60-second liveness bound (a dead path would stall indefinitely and a slow path still ends at the next bound); rotating slots instead of resending the same slot (each attempt re-uploads the whole body, and a single-slot request has no sibling to rotate to); increasing connect time delays real dead-host failover; treating every ConnectionError as connect invents outages. Specs: tests/llm/test_transport_failure_phases.py and dispatch stream tests.
 
 Proxy setup timeouts — Problem: urllib3 marks the proxy TCP connection established before its CONNECT tunnel completes; a timeout reading that tunnel response can therefore escape as a response-read timeout and exhaust same-slot retries instead of trying another eligible network route. Decision: the model-pool connection wrapper translates raw/urllib3 read timeouts raised strictly inside `connect()` to urllib3's connect-timeout type. Explicit setup evidence outranks raw socket write wording; typed post-connect write timeouts remain upload failures. The existing subscription route planner then owns safe failover before any model request is sent. Actual post-connect response reads and uploads retain their separate error types and policies; no timeout, retry count, model selection, or whole-agent replay is added. Alternative rejected: classifying all ReadTimeout errors as connect failures can replay a request already accepted upstream. Verification: `tests/llm/test_proxy_connect_timeout.py` exercises the real requests adapter with synthetic pre/post-proxy-TCP setup failures, no network traffic, and unchanged response-read handling.
 
@@ -1066,7 +1237,7 @@ A typed shared-project TPM/RPM/concurrency or app/model RPM 429 is external cont
 
 Contention gate release on success — Problem: a gate cleared only after two consecutive successes and only once every probe slot it had handed out had passed, while each queued request slept to its pre-assigned slot. In the merged 2026-11-11 14:10–18:28 application logs the execution host's `example-corp` `kunlunbedrock.claude-opus-5.5-m17` gate held 20 durable tasks for 13,129 s of admission wait (silent same-thread gaps before a send while it was armed; the same gaps total 146 s over 855 sends while it was not), and 7,869 s of that (548 waits; median 6 s, max 180 s) came after another request on the gate had already succeeded. Decision: a success opens every gate of its slot whose last rejection precedes the instant the succeeding request was cleared to send (`note_shared_success(slot, admitted_at=…)`; `_admit_or_defer_shared_contention` returns that instant and settlement passes it on). The gate retires and its `AbortSignal` (`lib/agent_core/abort_signal.py`) wakes every queued sync and asyncio waiter at once, including those holding later probe slots; waits stay abortable and metered. A success of a request sent at or before the latest rejection changes nothing: it proves capacity only before that rejection. The next 429 re-arms the gate, no sooner than `RateLimitError.retry_after_s` when the provider named a hold. The two-success count, the drained-reservation check and `recovery_successes` in dispatch status are gone. Each admission that met an armed gate logs `[Dispatch] shared-contention admission wait <s> on <gate> (gate opened|probe due)` at INFO, and each opening logs the time since the gate's last rejection. Alternatives rejected: opening on any success (streams admitted before a 429 keep settling a median 24 s, p90 80 s, after they leave, so an episode yields a stale success every few seconds and each would release the queue into a window the provider had just rejected; of the 7,869 s, at most 1,779 s followed a success whose request left after the gate's last logged rejection); keeping the two-success count (a count with no provider meaning; one success sent after the rejection already proves capacity); checking for an opening in the waits' 0.5-second abort slices (up to half a second on every release, and two wake-ups a second for every waiter); counting the first streamed output as the success (it would arrive most of those 24 s earlier, but output is not a typed provider acceptance and a stream can still fail after it). `retry_after_s` stays the hold the body names; a refused response's `Retry-After` and rate-limit headers reach provider pacing instead (next paragraph). Specs: `tests/llm_dispatch/test_shared_contention_backoff.py::TestReleaseOnSuccess`.
 
-Provider pacing — Problem: nothing paced a send before the gateway refused it. On 2026-11-13 04:54–05:51 conversation rounds on AppId …5409 sent 10–17 kimi-k3.1-pro requests a minute; about ten were accepted, then each later request and every gate probe sent before the window freed was refused, and a success released the whole queue at once (six Watchdog quota episodes, holds up to 35.8 s). Decision: after the shared-contention gate and before transport, every sync, async and non-stream attempt waits for its turn in the provider pacing of its slot's quota lane (`LLMDispatcher.pacing_lane`, `_api_contention._join_paced_send`; owner: [NETWORK.md](../NETWORK.md) "Provider pacing"). The wait is abortable, metered as queue wait and logged once at INFO (`[Dispatch] paced send waited <s> for the provider window on <lane>`); immediate-only callers yield with `request_not_dispatched` and the lane's delay. The transport call runs bound to the attempt's ticket (`_paced_call`/`_paced_acall`) so the managed transports stamp the real write. `DispatchFailurePolicy._rate_limit` reports every refusal with the response's header signals; a `quota_watch.minute_limit` body of `rpm` kind teaches the lane's request limit. Every later attempt of the request, on any lane, keeps the order of its first ticket (`DispatchRetryState.pacing_order`). Any provider answer settles the ticket (`_settle_stream_result`, the non-stream success path). Selection reads the pacer (owner directive 2026-11-13 ~08:45: cost is no constraint): `_earliest_shared_contention_pool_locked` ranks eligible slots by when a request could be sent, the larger of the gate's probe delay and the lane's `admission_delay`, so automatic work takes the configured key whose window has room; `_select` keeps a warm conversation's key until a gate has rejected for a provider window or the key's pacing queue is a full window deep. Model rotation and key leaving above are unchanged; a paced lane simply stops producing the refusals they react to. Process-local like the gate. Alternatives rejected: learning a requests-per-minute setting per key (ages as gateway allocations change); moving a warm conversation whenever another key is freer (each move pays a cold prefill of the whole prompt). Specs: `tests/proxy/test_provider_pacing.py`, `tests/llm_dispatch/test_provider_pacing_admission.py`, `tests/llm_dispatch/test_provider_pacing_loopback.py`.
+Provider pacing — Problem: nothing paced a send before the gateway refused it. On 2026-11-13 04:54–05:51 conversation rounds on AppId …5409 sent 10–17 kimi-k3.1-pro requests a minute; about ten were accepted, then each later request and every gate probe sent before the window freed was refused, and a success released the whole queue at once (six Watchdog quota episodes, holds up to 35.8 s). Decision: after the shared-contention gate and before transport, every sync, async and non-stream attempt waits for its turn in the provider pacing of its slot's quota lane (`LLMDispatcher.pacing_lane`, `_api_contention._join_paced_send`; owner: [NETWORK.md](../NETWORK.md) "Provider pacing"). The wait is abortable, metered as queue wait and logged once at INFO (`[Dispatch] paced send waited <s> for the provider window on <lane>`); immediate-only callers yield with `request_not_dispatched` and the lane's delay. The transport call runs bound to the attempt's ticket (`_paced_call`/`_paced_acall`) so the managed transports stamp the real write. `DispatchFailurePolicy._rate_limit` reports every refusal with the response's header signals; a `quota_watch.minute_limit` body of `rpm` kind teaches the lane's request limit. Every later attempt of the request, on any lane, keeps the order of its first ticket (`DispatchRetryState.pacing_order`). Any provider answer settles the ticket (`_settle_stream_result`, the non-stream success path). Selection reads the pacer (owner directive 2026-11-13 ~08:45: cost is no constraint): `_earliest_shared_contention_pool_locked` ranks eligible slots by when a request could be sent, the larger of the gate's probe delay and the lane's `admission_delay`, so automatic work takes the configured key whose window has room; `_select` keeps a warm conversation's key until a gate has rejected for a provider window or the key's pacing queue is a full window deep. Model rotation and key leaving above are unchanged; a paced lane simply stops producing the refusals they react to. Process-local like the gate. Subscription resets never arm the pacer (`_note_paced_send_refused` drops retry/reset signals for that class): the account/slot cooldown owns that wait, so a stale multi-hour `Retry-After` cannot silently hold every later attempt after a top-up. Every pacing or family-gate slice reports a wait tick, keeping the task liveness clock and the quota-reset HUD live through a provider-named multi-hour hold instead of letting the stuck-task reaper kill a legitimate wait. A hold the provider itself named (a pacing `Retry-After`/reset, or a family gate's `held_until`) also publishes the task's `_providerWait` marker (`tasks_pkg.provider_wait`): the marker carries the reset clock and the optional top-up hint, the wait blocks on the gate/lane signal rather than polling, and `explained_wait` keeps the reaper off while `until` is live. Once the provider deadline passes, ordinary silence judging resumes, so a worker that never resumes is still reaped. Specs: `tests/llm_dispatch/test_provider_quota_wait.py`. Alternatives rejected: learning a requests-per-minute setting per key (ages as gateway allocations change); moving a warm conversation whenever another key is freer (each move pays a cold prefill of the whole prompt). Specs: `tests/proxy/test_provider_pacing.py`, `tests/llm_dispatch/test_provider_pacing_admission.py`, `tests/llm_dispatch/test_provider_pacing_loopback.py`.
 
 Leaving a saturated key — Problem: the warm-key pacing above never ended when the request had no other eligible pair. A Watchdog round on claude-opus-5.5's single key retried about 4,800 times over 22 hours (2026-11-10/11), all `App:**4861…每分钟请求次数超过限制`, without reaching its model fallback or the round boundary where its steers enter. Decision: outside the saved-conversation exception below, once a slot's minute-limit gate has rejected for a full provider window (`LLMDispatcher.shared_contention_rejecting_past_window`, the same `quota_watch.WINDOW_S` the picker uses), `DispatchFailurePolicy._rate_limit` durably excludes that (key, model) pair for the request (`DispatchRetryState.note_credential_model_limit`). Another key then serves it; with no eligible pair left, dispatch raises `DispatchRateLimitedNoRoute`, a `RateLimitError` with reason `rate_limited_no_route`, so the caller's model fallback takes over or the attempt settles with that reason. The slot stays healthy and other requests keep their own windows. No count or timeout is added. Alternatives rejected: leaving on the first rejection (re-bills the warm prefix for a limit that usually clears within its minute) and waiting indefinitely (the AppId may stay saturated by other workloads). Spec: `tests/llm_dispatch/test_credential_model_limit_failover.py`.
 
@@ -1231,3 +1402,18 @@ Template-supply probe demand — Problem: independent curated recipe cells queue
 ## One owner for non-stream dispatch
 
 Problem: `smart_chat` caught routed failures and sent a new request with a legacy default credential, producing repeated HTTP 401 after slot exhaustion and bypassing owner, pin, billing and budget authority. Decision: this convenience API delegates to `dispatch_chat` and propagates its original failure. The dispatcher still owns configured model retries/fallback. Alternatives rejected: checking that a default key is nonempty still bypasses routing authority; catching only selected errors leaves a second request loop. Timer verification passes its explicit owner and live cancellation callback through this boundary; proactive polls, scheduled prompts and daily-report analysis also pass their caller-owned identity. Tests: dispatch owner propagation, nonstream budgets and timer readiness. <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->
+
+## Provider tool payload
+
+`decoded_result_schema` stays on the task catalog for local decoding and program
+descriptors, but it is removed before any provider request by
+`lib/tools/contracts.py:provider_tool_definitions`; the native catalog path
+already enforced the same boundary. `tool_schema_tokens` counts that provider
+payload, so schema budgets measure what the model actually receives.
+
+Retired tuning arguments are no longer advertised: `execute.execution`,
+`search_memories.top_k`, `search_skills.limit`, artifact `limit`,
+`edit_file.atomic` and `timer_create.poll_interval`. Admission still accepts
+them through `RETIRED_ARGUMENTS`, so a replayed call or an older client keeps
+working; the handler's own default supplies the value. Truly unknown arguments
+still fail closed.

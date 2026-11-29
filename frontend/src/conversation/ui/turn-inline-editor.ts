@@ -324,15 +324,25 @@ function rebuildAttachmentStrip(record: TurnInlineEditorRecord): void {
   const document = strip.ownerDocument;
   const processingLabel = localized(record.options, 'upload.processing', 'Processing…');
   const removeLabel = localized(record.options, 'common.remove', 'Remove');
+  const previewLabel = localized(record.options, 'markdown.previewImage', 'Enlarge image');
   for (const entry of record.images) {
     const chip = document.createElement('span');
     chip.className = 'turn-inline-editor-chip';
     chip.dataset.processing = String(entry.processing);
     if (entry.preview) {
+      /* The chip is a preview target like a submitted bubble thumbnail: the
+       * surface's delegated image-preview handler resolves [data-preview-src],
+       * and a native button gives Enter/Space the same click path. */
+      const open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'turn-inline-editor-chip-open';
+      open.dataset.previewSrc = entry.preview;
+      open.setAttribute('aria-label', previewLabel);
       const img = document.createElement('img');
       img.src = entry.preview;
       img.alt = '';
-      chip.appendChild(img);
+      open.appendChild(img);
+      chip.appendChild(open);
     }
     if (entry.processing) {
       const status = document.createElement('span');
@@ -346,7 +356,12 @@ function rebuildAttachmentStrip(record: TurnInlineEditorRecord): void {
     remove.setAttribute('aria-label', removeLabel);
     remove.textContent = '×';
     remove.disabled = record.busy;
-    remove.addEventListener('click', () => removeImageEntry(record, entry));
+    /* Removing is its own action: never let the same click also open the
+     * full-size preview the chip now carries. */
+    remove.addEventListener('click', (event) => {
+      event.stopPropagation();
+      removeImageEntry(record, entry);
+    });
     chip.appendChild(remove);
     strip.appendChild(chip);
   }

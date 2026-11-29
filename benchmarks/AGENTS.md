@@ -6,6 +6,25 @@ This directory contains retained, executable measurement contracts. Local run
 outputs and candidate result payloads are reconstructible artifacts and remain
 untracked according to `.gitignore`.
 
+`tofudb_sync_verify.py` compares the old single-get and current batch verifier
+on two copies of one disposable synthetic authority, alternating their calls.
+It reports per-group raw samples, p50/p95, row throughput and operation counts;
+the old get lacks the candidate's physical-clock check, and neither arm measures
+an import or cutover window. Verify `tests/meta/test_tofudb_sync_verify_measure.py`;
+method and observations are in `docs/STORAGE_TOFUDB.md`.
+
+`tofudb_key_paths.py` measures the four interactive storage key paths in one
+reproducible command on a disposable authority: Turn write/point/list,
+conversation open/list/`turn.sync.snapshot`, one swarm round plus its roster
+page, and the facts namespace's put/get/list. It reports p50/p95/p99, ops/s,
+exact response bytes and the authority's on-disk bytes after the history seed
+and after the run; `--scale` fixes the corpus and there are no thresholds,
+retries or tuning knobs. Use `--durability normal` to isolate CPU/transaction
+work from the volume's sync latency, and `--engine sqlite` for the same corpus
+on the sidecar. Verify `tests/tofudb/test_tofudb_key_paths.py`; baseline and
+the `turn.list` single-encoding decision live in
+`docs/STORAGE_PERFORMANCE_CHARTER.md`, "Interactive key paths, 2026-11-25".
+
 `agent_round_overhead.py` drives one real storage-free `tofu_agent` session
 (`--rounds` distinct `read_files` rounds, then a text answer) against a loopback
 provider that answers instantly and stamps request arrival and response flush.
@@ -139,7 +158,7 @@ tree so before/after share one engine binary and fixture; `--authority-parent`
 places the authority on a slow volume. Conversation-scope reads are stubbed.
 It is a component diagnostic for the `inputs.swarm_messages` round-prep step.
 
-`tofudb_context_progression.py` measures real append/read/checkpoint advancement
+`tofudb_key_paths.py` is listed above; `tofudb_context_progression.py` measures real append/read/checkpoint advancement
 with an independent public-header digest and exact suffix oracle. Keep initial
 certification, later checkpoint writes and appends separate; round zero's appends
 belong to setup. Freeze CLI/library identities and compare fresh alternating

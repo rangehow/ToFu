@@ -367,6 +367,16 @@ fn query_result_cache_snapshot_tracks_acknowledged_turns_and_exact_window_identi
             ..identity
         })
         .is_none());
+    // Every driver may publish a commit while it runs, and each in-flight
+    // publication legitimately holds a staged pin until a reader promotes its
+    // acknowledged root. Stop the drivers, then promote through the shared
+    // build path and prove no snapshot handle survives the runtime's work.
+    runtime.close().unwrap();
+    drop(
+        view.try_build()
+            .expect("published query view is available")
+            .unwrap(),
+    );
     assert_eq!(
         runtime
             .database

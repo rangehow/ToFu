@@ -204,6 +204,7 @@ def set_key_override(provider_id: str, key_name: str, enabled: bool) -> dict:
                 entry['exhausted_at'] = None
                 entry['probe_due'] = False
                 entry['exhausted_models'] = {}
+                entry.pop('quota_recovery', None)
                 entry['consecutive_429'] = 0
 
     _commit_decision(_mutate, day_scoped=False)

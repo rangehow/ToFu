@@ -96,26 +96,6 @@ def test_request_budget_binding_precedes_spawn_and_uses_existing_rollback(monkey
     assert discarded == [('task-ownership', 'conv-ownership')]
 
 
-def test_deferred_translation_attempt_binds_its_request_account_at_worker_entry(
-        monkeypatch, task_start_fixture):
-    """Its verdict rewrites the input Turn after registration; the worker binds after it."""
-    from concurrent.futures import Future
-    runtime, config, task, discarded = task_start_fixture
-    config['_deferredInputTranslation'] = True
-    pending = Future()
-    monkeypatch.setattr('lib.chat.turn_builder.start_deferred_input_translation',
-                        lambda *args, **kwargs: pending)
-    monkeypatch.setattr(runtime, '_prepare_unbound_task_dispatch', lambda *a: (config, None, False))
-    monkeypatch.setattr('lib.project_dispatch.request_budget.bind_source_account',
-                        lambda *a, **kw: pytest.fail('bound before the input verdict settled'))
-    spawned = []
-    monkeypatch.setattr('lib.tasks_pkg.spawn.spawn_task', lambda task, **kw: spawned.append(task))
-    assert runtime.start_conversation_attempt_executor(
-        'conv-ownership', config, on_task_registered=lambda task_id: None) == ('task-ownership', None)
-    assert spawned == [task] and task['_deferredInputTranslation'] is pending
-    assert discarded == []
-
-
 def test_prebind_preparation_exception_discards_registry_carrier(
     monkeypatch,
     task_start_fixture,

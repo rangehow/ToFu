@@ -714,3 +714,13 @@ def test_concurrent_mcp_searches_are_both_counted():
 
     assert task['_mcpSearchCount'] == 2
     assert task['_mcpSearchMissCount'] == 2
+
+
+def test_run_command_description_leads_with_file_tool_boundary():
+    from lib.tools.project import PROJECT_TOOL_RUN_COMMAND
+
+    description = PROJECT_TOOL_RUN_COMMAND['function']['description']
+    assert description.startswith('Run system commands:')
+    assert description.index(
+        'Do not use it to read, search, or edit repository files'
+    ) < description.index('NO timeout')

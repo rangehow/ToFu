@@ -192,3 +192,25 @@ def test_legacy_metadata_absence_does_not_supply_account_evidence():
     assert SubscriptionAccounts.issued_default(authority, 'codex') is None
     assert SubscriptionAccounts(repository).inventory(owner, 'codex') == {
         'provider': 'codex', 'revision': 0, 'default_account_id': None, 'accounts': []}
+
+
+def test_plan_key_only_inventory_does_not_supply_codex_account_evidence():
+    """A plan-key subscription row is not Codex scoped-supply evidence.
+
+    The unified inventory also holds plan-key accounts; their presence must
+    not turn a legacy Codex OAuth login into a missing-account refusal.
+    """
+    from lib.model_routing.domain import empty_document, normalize_document
+    from lib.model_routing.repository import StoredAuthority
+
+    owner = OwnerBoundary.create(7)
+    plan_row = {
+        'provider': 'opencode_go', 'account_id': 'oa_' + 'ab' * 16,
+        'subject_fingerprint': 'cd' * 32, 'secret_reference': '',
+        'alias': '', 'is_default': True, 'expires_at': 0,
+        'method': 'api_key', 'credential_id': 'credential-a',
+    }
+    document = normalize_document(
+        {**empty_document(), 'subscription_accounts': [plan_row]})
+    authority = StoredAuthority(owner, 1, document, 0.0, normalized=True)
+    assert SubscriptionAccounts.issued_default(authority, 'codex') is None

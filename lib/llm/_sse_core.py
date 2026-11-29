@@ -86,6 +86,7 @@ from lib.llm.llm_errors import (
 from lib.llm.request_repair import (
     apply_learned_request_facts,
     mark_status_line_refusal,
+    merge_required_request_headers,
 )
 from lib.log import get_logger
 from lib.model_info import (
@@ -443,9 +444,10 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
     # reusing an already-trimmed wire body would silently lose the immutable
     # executable catalog on the next attempt.
     body = dict(body)
-    # Restrict-only route/conversation evidence, applied to this copy before
-    # any protocol translation reads the canonical fields.
-    apply_learned_request_facts(body)
+    # Route/conversation evidence, applied to this copy before any protocol
+    # translation reads the canonical fields. The returned required headers
+    # ride the final header map even though private body fields are stripped.
+    _required_headers = apply_learned_request_facts(body)
     _route_output_limit_key = str(
         body.get('_route_output_limit_key') or '')
     _raw_archive_context = body.get('_raw_archive_context')
@@ -493,6 +495,9 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
     _native_compaction_mode = ''
 
     from lib.llm.tool_wire import project_tool_wire
+    # The admission evidence was built from this pre-projection list. Keep it
+    # so an unchanged final projection can still reuse the sealed count.
+    _original_tools = body.get('tools')
     projection = project_tool_wire(body, api_protocol=api_protocol, base_url=base_url,
         oauth=oauth, log_prefix=log_prefix, responses_profile=_responses_feature_profile,
         inference_profile=_route_inference_profile, activity_sink=_request_activity_sink)
@@ -575,7 +580,7 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
     # detach_input deep-copies the count-bearing containers; keep both sides
     # so the request-local schema-evidence identity check can still match when
     # no projection replaces the tools array downstream.
-    _pre_detach_tools = body.get('tools')
+    _pre_detach_tools = _original_tools
     detach_input(body)
     # Its encode also proves the detached input is valid JSON before counting.
     _semantic_id = semantic_request_id(body)
@@ -610,7 +615,10 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
         body, _resp_reverse = openai_body_to_responses(
             body, profile=_profile, stream=True)
         wire_translator = ResponsesSSETranslator(
-            model=body.get('model', ''), reasoning_replay=_reasoning_replay)
+            model=body.get('model', ''), reasoning_replay=_reasoning_replay,
+            allowed_custom_names={tool['name'] for tool in body.get('tools') or ()
+                                  if isinstance(tool, dict) and tool.get('type') == 'custom'
+                                  and isinstance(tool.get('name'), str)})
         # Truncated (64-char) tool names echo back from the model — the
         # per-request reverse map restores them before tool dispatch.
         wire_translator.tool_name_reverse = _resp_reverse
@@ -669,14 +677,16 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
             body, model=body.get('model') or '', provider_id=_admission_provider,
             text_count_view=_text_count_view,
             logical_model=_admission_logical_model, admitted=_admitted_units)
-    # The request-local schema-evidence identity check compares tool lists
-    # by identity, so capture the list that this projection is about to seal.
+    # The request-local schema-evidence check accepts identity or exact
+    # structural equality; keep the pre-projection list so an unchanged final
+    # projection can reuse the sealed count.
     _pre_seal_tools = body.get('tools')
     # When the tools array is provably untouched since detach (same list,
     # same elements), its content still equals the caller's pre-detach
     # source the evidence was built from; validate against those originals.
     if (_detached_tools_snapshot is not None
             and _pre_seal_tools is _detached_tools
+            and _pre_seal_tools == _pre_detach_tools
             and len(_pre_seal_tools) == len(_detached_tools_snapshot)
             and all(current is snapshot for current, snapshot in
                     zip(_pre_seal_tools, _detached_tools_snapshot))):
@@ -751,6 +761,7 @@ def prepare_request(body, *, attempt=0, log_prefix='', api_key=None,
     merge_cache_affinity_headers(
         hdrs, _route_inference_profile, protocol=api_protocol, oauth=oauth,
         key=_cache_affinity_key)
+    merge_required_request_headers(hdrs, _required_headers)
     if oauth != 'codex':
         # Gateway trace correlation. chatgpt.com has no consumer for it, and
         # first-party Codex requests never carry it; plan.trace_id still
@@ -1496,8 +1507,8 @@ class SSEAccumulator:
                 if not self.produced_output():
                     raise
                 # The provider already generated for this attempt, so this is
-                # not an up-front request rejection: a restrict-only retry
-                # would discard delivered output and learn a false fact.
+                # not an up-front request rejection: a repair/restart would
+                # discard delivered output and learn a false fact.
                 raise BadRequestError(str(error)) from error
         _detected_limit = _parse_token_limit_from_error(err_text, _model_id)
         if _detected_limit:
@@ -2288,8 +2299,10 @@ class SSEAccumulator:
             msg['content'] = content
         finalize_native_items = getattr(
             self.wire_translator, 'finalized_response_items', None)
-        if callable(finalize_native_items) and _responses_items:
-            msg['_responses_items'] = finalize_native_items(msg)
+        if callable(finalize_native_items):
+            finalized_items = finalize_native_items(msg)
+            if finalized_items:
+                msg['_responses_items'] = finalized_items
         # Log cache info. Stamp the canonical cache keys onto the raw usage
         # dict FIRST so every downstream raw-dict consumer (api_rounds, the
         # SSE usage payload, persisted metadata, the frontend popover) sees

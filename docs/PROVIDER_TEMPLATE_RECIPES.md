@@ -478,14 +478,50 @@ Offerings, because a flat plan has no per-token price and the tier would enrol
 plan models in unpinned background pools. Plan keys and endpoints are not
 interchangeable with the same vendor's pay-as-you-go keys and base URLs.
 
+Problem: an authored subscription roster becomes stale while the provider's
+authenticated `/models` listing is fresh at Connect time. Decision:
+`subscription-plans.ts` probes the plan endpoint with the pasted key before
+staging; `lib/provider/subscription_catalog.py` writes the secret-free
+normalized listing as a same-key JSON drop-in under
+`<config_path>/provider_templates/`. The existing hot-reloaded four-layer
+catalog makes that last-good snapshot the static cold-start list until the next
+successful probe. The probe response, not the snapshot, stages the current
+account, and the snapshot never carries the key or claims official Model
+facts. A missing or malformed snapshot falls back to the authored template.
+Alternatives rejected: editing tracked package data at runtime, deriving
+wire IDs from another provider's catalog, and adding a TTL or opt-in flag.
+Specification: `tests/providers/test_subscription_catalog_baseline.py` and
+`tests/providers/test_subscription_settings_cards.py`.
+
+Every subscription template is a multi-account product. Each pasted plan key
+becomes one routing credential and one account of the same template; the
+account card lists aliases, default selection, provider meters and
+Remove/Replace-key actions, and routing rotates across ready keys. A second key
+never creates a second Provider, roster or disconnect identity
+(`lib/oauth/plan_accounts.py`, `contracts/oauth_accounts_v1.schema.json`).
+
 | Template | OpenAI-compatible endpoint | Source |
 |---|---|---|
 | `kimi_code` | `https://api.kimi.com/coding/v1` | [Kimi Code models](https://www.kimi.com/code/docs/en/kimi-code/models.html) |
 | `bailian_coding_plan` | `https://coding.dashscope.aliyuncs.com/v1` | [Bailian Coding Plan](https://help.aliyun.com/zh/model-studio/coding-plan) |
+| `bailian_token_plan` | `https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1` | [Bailian Token Plan](https://docs.bailian.console.aliyun.com/zh/model-studio/token-plan-personal-overview) |
 | `tencent_coding_plan` | `https://api.lkeap.cloud.tencent.com/coding/v3` | [Tencent Cloud Coding Plan](https://cloud.tencent.com.cn/document/product/1823/130092) |
 | `ark_coding_plan` | `https://ark.cn-beijing.volces.com/api/coding/v3` | [Ark Coding Plan](https://ark.volcengine.com/region:cn-beijing/docs/coding-plan-personal-plan-overview) |
 | `minimax_mplan` | `https://api.minimax.cn/v1` | [MiniMax M Plan](https://platform.minimax.cn/docs/m-plan/faq) |
 | `opencode_go` | `https://opencode.ai/inference/go/openai/v1` | [OpenCode Go](https://opencode.ai/docs/console/go/) |
+| `opendesign` | `https://amr-link.open-design.ai/v1` | [OpenDesign pricing](https://open-design.ai/pricing/) |
+| `command_code` | `https://api.commandcode.ai/provider/v1` | [Command Code models](https://commandcode.ai/docs/reference/cli/models) |
+
+`bailian_token_plan` is a separate Alibaba product from `bailian_coding_plan`
+and from pay-as-you-go Qwen: each has its own key, endpoint and quota. Token
+Plan personal and team subscriptions share the north-China-2 (Beijing) plan
+endpoint; the card seeds the text/vision models both tiers document, while the
+authenticated `/models` probe at Connect time narrows it to the account and
+adds the tier-specific models (`qwen4-max-preview` on personal, `qwen3.6-plus`
+on team). The `auto` router, image, speech and realtime models are not chat
+model identities and stay out of the roster. Plan terms allow only AI coding
+tools and OpenClaw-type agents, not workflow/automation platforms, API test
+tools or custom application backends.
 
 `opencode_go` uses OpenCode's Chat Completions face. The Go page states that
 every API serves every paid Go text model and translates the request to the
@@ -497,10 +533,37 @@ declares `cache_affinity_opencode_session`; the shared lineage key is sent as
 plan to answer at all. Cell probes mint a fresh one-request session instead of
 borrowing a live conversation's key. The roster omits free-tier models because
 OpenCode documents those as available only inside OpenCode, while other
-harnesses receive HTTP 403. All 27 roster models, including Qwen4-Max,
+harnesses receive HTTP 403. That omission is enforced at the catalogue
+boundary too: `/models` returns 37 rows, and `lib/model_info/catalog_supply.py`
+admits only the 27 paid chat-face rows, so an authenticated probe cannot
+re-introduce the four free-tier, three decision and three embedding entries
+(`docs/MODEL_REGISTRATION.md`, "Chat supply in a provider catalogue"). All 27
+roster models, including Qwen4-Max,
 Muse Spark 1.2, MiniMax M3.1 Flash, Hy3 and Hy4 Preview, have official Model
 facts and admit as `ready`.
 
+`opendesign` is OpenDesign Cloud's OpenAI-compatible link endpoint. The key is
+created at `https://open-design.ai/cloud/api-keys` and is distinct from a BYOK
+provider key; API calls and the OpenDesign app share the workspace's Coding
+Plan credits. The cold-start roster is the Coding Plan models every paid
+workspace lists (Go and above). Top Models are absent because a Go workspace
+cannot use them; the authenticated listing settles membership. DeepSeek V4.1
+Flash Eco is the slower serving tier of V4.1 Flash and rides the same recipe's
+`request_ids`. The wallet percentage is a console control-plane read, so the
+plan key cannot produce a provider quota and the card states
+`account_credential_required`.
+
+`command_code` is Command Code's Provider API, which serves OpenAI Chat
+Completions, OpenAI Responses and Anthropic Messages. The same key
+authenticates the CLI and the API. Its public `/provider/v1/models` listing
+carries each model's `supported_endpoints`; discovery projects those into the
+`api_faces` vocabulary so a decision-only `/v1/systemone` row is never chat
+supply. Because that listing answers without authentication, Connect additionally
+proves key possession against `/alpha/whoami?limits=1` before staging a
+credential. The cold-start roster seeds only the public listing's models whose
+exact identity already has maintained Model facts; the authenticated listing
+supplies the rest. GOAT and above meter API calls against included plan
+credits; the Go plan's allowance never pays an API request.
 
 `kimi_code` maps Kimi's plan wire names onto the maintained Moonshot
 identities (`k3.1-pro` → `kimi-k3.1-pro`, `k3-256k` and `k3` → `kimi-k3`,
@@ -511,7 +574,10 @@ sourced facts are registered ([MODEL_REGISTRATION.md](MODEL_REGISTRATION.md)).
 On 2026-11-06 the maintained catalogue lacked `deepseek-v4.1-flash`,
 `deepseek-v4.1-flash-economy`, `doubao-seed-2.0-mini`, `doubao-seed-2.1-lite`,
 `doubao-seed-2.1-pro`, `doubao-seed-evolving`, `kimi-k2.5`, `kimi-k2.8-preview`,
-`kimi-k3.1-pro-highspeed`, `qwen3.5-plus` and `qwen3.6-plus`. On 2026-11-24 the
+`kimi-k3.1-pro-highspeed`, `qwen3.5-plus` and `qwen3.6-plus`. The Token Plan
+seed's `qwen3.6-flash` and `qwen3.7-max`, and the probe-only
+`qwen4-max-preview` and `qwen3.6-plus`, are likewise not maintained yet. On
+2026-11-24 the
 OpenCode Go roster's `qwen4-max`, `muse-spark-1.2`, `MiniMax-M3.1-Flash`,
 `hy3` and `hy4-preview` were registered from official creator/provider
 documentation, so every model in `opencode_go` now admits as `ready`. Terms per

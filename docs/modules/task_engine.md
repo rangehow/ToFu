@@ -4,6 +4,16 @@
 Live file-change stamps in `commit_round/_derive.py` are best-effort presentation; settlement rebuilds from the authoritative journal. Unexpected registry misses and stamp failures emit WARNING with a short task identifier and bounded state/exception-type metadata, never file entries or exception text. A miss probes state afterward (not an atomic witness); terminal/aborted late callbacks stay DEBUG. Problem: DEBUG-only failures hid missing live cards. Decision: use the existing incident/coalescing pipeline without new per-task log state; warning on every late callback was rejected as routine lifecycle noise. Specs: `tests/tasks_pkg/test_commit_round_derive.py`.
 
 ## Boundary
+A refused Swarm child projects the canonical content-filter settlement's detail
+into its failed `SubAgentResult`, while keeping completed child evidence and
+letting the parent integrate unaffected work. The settlement remains the only
+error authority; neither a new child nor its effects are replayed. **Problem:**
+content-filter evidence lives outside `task.error`, so the parent previously
+received an empty failure reason. **Decision:** project it only for the matching
+truncated verdict; a real task error retains precedence. **Alternative rejected:**
+reading a stale filter stamp for an unrelated terminal error. Coverage:
+`tests/swarm/test_swarm_invocation.py`.
+
 A text-only round may carry `None` tool schemas: discovery treats this as an empty tool set and retracts unavailable private-input directories before prompt admission. Keep the original schema carrier for provider compilation and token evidence; normalizing every consumer would change those contracts to repair discovery. Input is an API-ready message list plus task configuration. Output is a stream of typed task events and cumulative executor state. For conversation work, the task is bound to a durable `(turnId, attemptId, userId)` before execution. Fatal and BaseException exits hand the loop-retained messages back before terminal capture; ordinary terminal errors use the shared terminal stamp before DONE/persistence, preserving tool evidence and measured elapsed time without replay or reconstructing earlier compaction.
 
 Queue-wait metrics are non-authoritative: ordinary observer exceptions are logged without preventing callable execution or Future/accounting settlement. Letting the observer escape was rejected because it strands a running Future; `tests/agent_core/test_agent_worker_executor.py` fault-injects this boundary. Queued cancellation in the demand Agent executor removes the job under the scheduler lock, then invokes Future callbacks outside that lock. Removed Futures complete the executor cancellation handshake so `wait()` and `as_completed()` observe a terminal result without waiting for a worker that will never consume the job. Direct Future cancellation and shutdown retain the same rule; running and quarantined workers keep their existing lifecycle.
@@ -225,6 +235,75 @@ Problem: the root reaper logged total task age as "no progress", overstating
 silence after productive rounds. Decision: log the frozen verdict used to reap
 the task. Recomputing elapsed age or silence after terminal mutation loses that
 evidence. Verify `tests/tasks_pkg/test_stuck_task_reaper.py`.
+
+## Provider waits are a first-class task state
+
+Problem: a turn parked on an upstream quota hold was indistinguishable from a
+wedged turn. On 2026-11-26 round 179 of task `e56ffb99` received `OpenCode Go
+usage limit reached (5-hour, resets in 3h 21m)`; the dispatcher rebound to a
+sibling credential and waited for the provider's window. The wait lives in the
+dispatcher's pre-send admission (`_await_gate_openings` / `_wait_for_paced_send`),
+which correctly blocks on the provider's own signal but emits neither an event
+nor a heartbeat. Both reaper clocks went stale and `reap_stuck_running_tasks`
+force-failed the turn at 1821 s with `worker_lost`, discarding the remaining
+3 h 21 m of the provider wait (turn trace: `retryWaitMs=1952149`).
+
+Decision: the live task publishes a bounded `_providerWait` marker while it
+blocks on a provider gate or a scheduled recovery check. The projection uses
+`until` only for a provider-named hold; without one it reports `nextCheckAt`,
+not a guessed reset time. The marker carries provider/model and wait cause;
+any top-up hint is optional, not a condition for continuing.
+`explained_wait` owns it as a new reason (`'provider'`), so the reaper stamps
+the wait instead of reaping it, exactly like storage or writer-admission waits.
+The wait site (`tasks_pkg.provider_wait`) clears the marker when admission
+reopens, Stop wins or the timer expires. A worker that does not make progress
+after its exemption ends is judged by the existing dual-clock reaper; this
+change does not alter true-wedge settlement or grant another worker takeover.
+The task blocks on the gate's wake signal and the exact deadline, with the
+existing abort/heartbeat check for callers that supply a cancellation
+predicate. No model request, token or extra process is spent in a sleep.
+`list_running_tasks().waitingFor` projects the marker in the owning process;
+the existing phase-event path carries `waitingQuotaReset` or
+`waitingQuotaRecovery` to the conversation even when its API observer is a
+separate process. The provider gate and its probe cost/authority are described
+in [LLM I/O](llm_io.md#waitable-quota-in-an-admitted-python-invocation).
+
+The waiter is not a durable execution record: an API-only restart can leave
+it running in the resident execution host. Losing that host uses the ordinary
+checkpoint and restart-resume policy, which can admit a fresh Attempt on the
+same Turn, not re-enter the exited Attempt. A newer queued user Turn, explicit
+Stop or stand-down guard still wins; uncertain tool effects require their
+existing reconciliation proof. Billing-stop evidence can survive the process
+change, but the task-local marker, unknown probe outcome and process-local
+subscription/headerless holds do not. A wait does not by itself prove that a
+checkpoint is recoverable or that the native runtime shares this Python path.
+
+Binding the wait to its invocation: `execute_invocation` enters
+`tasks_pkg.task_scope`, so every dispatch wait slice publishes on the task it
+runs inside (`provider_wait.current_provider_wait_scope`) even when the caller
+passes no publisher. This identity is context-local, including on a shared
+async loop; a thread-local fallback would let a standalone request borrow a
+previous waiter's probe admission. Direct stream callers (research/paper engines, fallback
+rescue) and `dispatch_chat` (compaction and other non-stream task work) now
+cover the same ground as the main chat stream. A cooling-slot wait also reads
+`LLMDispatcher.provider_hold`, the earliest provider-named reset among capable
+cooling slots, so a request that never received the 429 still waits on the
+account window instead of being reaped. Each slice beats the ordinary dispatch
+clock (`provider_wait.note_dispatch_wait`) and blocks on the existing sleep or
+gate opening: zero model calls, tokens or extra processes, and a phase frame
+only once per continuing hold. A dispatch loop that wedges stops beating, so
+the reaper still sees a true stall. `dispatch_chat` previously had no liveness
+beat at all during slot cooling; it now publishes the same hold and beats the
+same clock.
+
+Alternatives rejected: raising the silence threshold hides real wedges and is a
+new knob; a heartbeat-only fix leaves the user unable to tell a 3-hour quota
+wait from a hang; failing the turn forces the user to return and rerun it,
+which is exactly the behavior this decision removes. Verify
+`tests/tasks_pkg/test_stuck_task_reaper.py` (marker, expiry, true wedge),
+`tests/llm_dispatch/test_provider_quota_wait.py` (streaming wait site) and
+`tests/llm_dispatch/test_provider_wait_task_scope.py` (invocation binding,
+non-stream and pre-cooled-slot coverage, cost and resume).
 
 ## Terminal projection ownership
 
@@ -489,6 +568,13 @@ this case but keeps eight lists that drift apart; hosting the vocabulary in
 Verify `tests/tools/test_tool_settle_all_lanes.py` and
 `tests/turn_lifecycle/test_projection_incremental_equivalence.py`.
 
+
+The finalizer's typed rejection-classification helper remains part of the same
+synchronous settlement owner: it receives the live task, runs after the
+unfinished-round sweep, and only stamps its existing error envelope. A prior
+error or Stop keeps precedence, and classification exceptions remain non-fatal.
+Deferring this work or classifying a copied task would obscure ordering and
+error ownership; the helper neither publishes events nor acquires authority.
 
 Internal event-delivery failures are typed local failures, not provider failures. Primary, reactive, configured-fallback and pool-rescue calls propagate them without another model/key attempt; the fatal handler bypasses turn auto-retry. The error envelope classifies `EventDeliveryError` as `server_busy` (revocation or owner cancellation as `aborted`), reports `task-event-delivery` as its source, and retains the explicit first cause in technical detail without classifying provider-looking words in that cause. A later terminal publication or result persistence failure is logged but cannot replace the original fatal envelope. **Decision:** retain the original cause and use the existing settlement/recovery owner. **Alternative rejected:** retrying a provider or masking the first failure with a terminal-lane error cannot repair local durability. `status: rejected` means the tool did not execute; the public `rejection` descriptor carries its stable kind, tool, reason, and known retryability. `_rejected` and result-level `rejected` are compatibility aliases. The descriptor survives the round, tool events, cold Turn projection, and activity timeline. If it is the last terminal tool act, finalization emits a typed task error: `hallucinated` maps to `tool_not_available`; all other refusal kinds map to `tool_call_rejected` with original detail. Abort/interruption wins. Activity keeps status `skipped`, summary `blocked`/`unavailable`, and kind as `reasonCode`. In the transcript the tool row owns the rejection inline (badge + the full, unclipped reason, kind code appended when absent), so the conversation view model drops the timeline's `blocked`/`unavailable` row whenever the matching round carries the descriptor; a trimmed or absent round keeps the timeline row as the last visible record. Genuine failures follow the same rule: an error round owns its full tool content inline (no first-line/300-character clipping, line breaks rendered, no line clamp), so the view model drops the timeline's `failed` row — a log-policy-bounded excerpt — whenever the matching round renders the error lane; `execute_tools` gateway rows are exempt because they replay as child-validation rows, and a trimmed or absent round keeps the timeline row as the last visible record.
 

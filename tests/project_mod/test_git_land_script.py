@@ -17,11 +17,12 @@ import pytest
 pytestmark = pytest.mark.unit
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts' / 'git_land.py'
+LANDING = ROOT / 'lib' / 'project_mod' / 'branch_landing.py'
 LINES = ''.join(f'line {number}\n' for number in range(1, 21))
 
 
 def _load():
-    spec = importlib.util.spec_from_file_location('git_land_under_test', SCRIPT)
+    spec = importlib.util.spec_from_file_location('git_land_under_test', LANDING)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module  # dataclasses resolve annotations through it
     spec.loader.exec_module(module)
@@ -322,6 +323,19 @@ def test_already_merged_branch_is_only_cleaned_up(shared, feature):
     assert not feature.exists() and git(shared, 'branch', '--list', 'feature') == ''
 
 
+def test_a_patch_equivalent_branch_is_already_merged(shared, feature):
+    replace_line(feature / 'notes.txt', 2, 'line 2 changed identically')
+    commit_all(feature, 'feature work')
+    replace_line(shared / 'notes.txt', 2, 'line 2 changed identically')
+    git(shared, 'commit', '-qam', 'same change on trunk')
+    head = rev(shared)
+
+    result = land.land('feature', cwd=shared)
+
+    assert result['status'] == 'already-merged' and rev(shared) == head
+    assert not feature.exists() and git(shared, 'branch', '--list', 'feature') == ''
+
+
 def test_check_reports_without_changing_anything(shared, feature):
     replace_line(feature / 'notes.txt', 2, 'line 2 from the branch')
     commit_all(feature, 'feature work')
@@ -438,8 +452,8 @@ def test_branch_moving_mid_landing_replans_onto_the_new_tip(shared, feature, mon
     original = land._plan
     moved = []
 
-    def plan_then_commit_elsewhere(*args):
-        steps = original(*args)
+    def plan_then_commit_elsewhere(*args, **kwargs):
+        steps = original(*args, **kwargs)
         if not moved:
             (shared / 'other.txt').write_text('committed meanwhile\n')
             git(shared, 'add', 'other.txt')
@@ -469,8 +483,8 @@ def test_source_advancing_during_landing_keeps_its_checkout(
     original = land._plan
     advanced = []
 
-    def plan_then_continue_source(*args):
-        steps = original(*args)
+    def plan_then_continue_source(*args, **kwargs):
+        steps = original(*args, **kwargs)
         if not advanced:
             (source / 'later.txt').write_text('source continued during verification\n')
             advanced.append(commit_all(source, 'later source commit'))
@@ -499,8 +513,8 @@ def test_edit_after_planning_is_replanned_not_overwritten(shared, feature, monke
     original = land._plan
     edited = []
 
-    def plan_then_edit(*args):
-        steps = original(*args)
+    def plan_then_edit(*args, **kwargs):
+        steps = original(*args, **kwargs)
         if not edited:
             replace_line(shared / 'notes.txt', 19, 'line 19 written after planning')
             edited.append(True)
@@ -540,15 +554,19 @@ def test_command_line_reports_and_exits_by_outcome(shared, feature):
         return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=shared, env=env,
                               text=True, capture_output=True, timeout=120)
 
-    refused = run('feature')
-    assert refused.returncode == 1 and refused.stdout.startswith('Refused:')
-    assert 'Nothing was changed' in refused.stdout and 'notes.txt' in refused.stdout
+    from lib.project_mod import merge_queue
+
+    queued = run('feature')
+    assert queued.returncode == 0 and queued.stdout.startswith('Queued feature ')
+    assert 'notes.txt' in queued.stdout
+    assert [row['state'] for row in merge_queue.queue_summary(shared)] == ['queued']
 
     (shared / 'notes.txt').write_text(LINES)
     landed = run('feature')
     assert landed.returncode == 0, landed.stdout + landed.stderr
     assert landed.stdout.startswith('Landed feature on main: merge ')
     assert 'deleted branch feature' in landed.stdout
+    assert merge_queue.queue_summary(shared) == []
 
 
 def test_a_landing_holds_a_restart_protected_step_and_check_mode_does_not(monkeypatch, tmp_path):
@@ -558,7 +576,7 @@ def test_a_landing_holds_a_restart_protected_step_and_check_mode_does_not(monkey
     monkeypatch.setattr(protected_steps, 'protected_steps_root', lambda: str(tmp_path / 'steps'))
     seen = []
 
-    def observed_land(branch, *, into=None, keep=False, check=False):
+    def observed_land(branch, *, into=None, keep=False, check=False, **kwargs):
         seen.append((check, [step['kind'] for step in protected_steps.active_protected_steps()]))
         return {'status': 'landable' if check else 'already-merged', 'branch': branch, 'into': 'main',
                 'paths': 0, 'preIntegration': 'abc'}

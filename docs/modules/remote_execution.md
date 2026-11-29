@@ -343,6 +343,17 @@ unconditional fallback. Specs: `tests/desktop/test_desktop_egress.py`
 (reason codes), `tests/oauth/test_oauth_codex_device_flow.py` (propagation),
 `tests/frontend/test_settings_oauth_lifecycle_browser.py` (panel behavior).
 
+**Settings status surface.** `egress_status(host)` is page-load-safe: it reads
+the cached verdict and never probes inline. A missing verdict fires one
+single-flight background probe, and so does a cached failure — a transient
+outage is therefore revalidated by the next status read instead of staying
+unavailable until unrelated subscription traffic happens. The probe cadence is
+still owned by the shared `RouteManager` circuits, so this adds no retry loop or
+interval. Server-route diagnostics are keyed by the route manager's origin
+(`scheme://host:effective-port`), not the bare host, so a working proxy route
+is named as a proxy rather than defaulting to direct. Specs:
+`tests/desktop/test_oauth_egress_status.py`.
+
 The authenticated owner is captured at each HTTP/task boundary and propagated
 through dispatch, preflight, OAuth callback/device workers, token refresh, and
 provider probes. No transport layer guesses a personal owner: an ownerless
@@ -431,14 +442,30 @@ Alternatives considered:
   a node joining several servers covers the multi-server need without a
   trust relationship between servers.
 
+The desktop control panel places **Copy diagnostics** above the live cards:
+server errors and long joined-server lists can push a footer off-screen on
+high-DPI displays. The Windows app uses its native Unicode clipboard backend
+so copied text remains available after the panel closes. Source installs
+without that backend and other platforms use Tk. Localized feedback beside
+the button distinguishes report-generation failures from clipboard failures;
+the same button always remains available to retry.
+
 Distribution: the Settings desktop card offers only the full desktop app, for the
 visitor's OS and architecture; an empty `downloads` list keeps the release
 link. Remote node builds no longer exist. Stable registry/install-directory,
 bundle IDs and protocol/config keys preserve upgrades.
 `lib/desktop_dist/store.py` serves only exact manifest keys; mirrors/builders
-publish atomically and keep a last-known-good on refresh failure. Publication
+publish atomically and keep a last-known-good on refresh failure. A
+server-built artifact is recorded with `source='built'` and the commit it came
+from (`git_sha`), so it outranks the same platform's older mirrored release;
+the mirror never replaces a built file. VERSION alone cannot distinguish a
+rebuilt installer from an earlier one with the same number, so `tofu.spec`
+freezes `BUILD_REVISION` into the bundle
+(`lib/runtime/build_identity.py`) and the
+copyable desktop diagnostics print `build revision:`. Publication
 requires the changelog, complete platform/component assets and size floors;
-each native build runs a frozen-runtime smoke before packaging. The two macOS
+each native build runs a frozen-runtime smoke before packaging and the smoke
+line names the same revision. The two macOS
 DMGs also require Developer ID signing, notarization, stapling and native
 verification of the final image and its mounted app before promotion (see the
 [desktop release runbook](../../desktop/README.md#macos-release-trust)). The full-app
@@ -883,16 +910,25 @@ reasoning, prompt, interaction mode, tool exposure, workspace roots and owner
 preference mappings, replayed as one `continuation_policy` override so the wake
 runs as the agent that registered it; a wait recorded without a model identity
 keeps the conversation's own selection), the awaited capability
-(`desktopEnabled`, a validated `project_remote` binding) and `schedulerEnabled`.
+(`convDesktopEnabled`, the conversation's persisted device selection, or a
+validated `project_remote` binding) and `schedulerEnabled`.
 Identity, grant and attended fields and a caller's tool-schema list are never
 captured; the notice is not owner text and grants no authority, and device tools
 keep their approvals. A conversation in Plan mode defers the wake (`busy`): it
 stays pending for the device's next connection instead of running outside the
 read-only plan (`docs/modules/scheduling_ops.md`).
 
-Only a conversation whose turn the task owns can wait. The tool is offered where
-device tools are, and to Coordinators and Routers through the coordinator
-ceiling (it executes nothing on a device). Headless requests, child invocations
+Only a conversation whose turn the task owns can wait. The tool follows the
+CONVERSATION's own device capability, not the Turn's resolved `desktopEnabled`:
+a stored `desktopEnabled` selection, a validated `project_remote` binding, or
+the Coordinator/Router ceiling (it executes nothing on a device). An owner's
+attended Turn forces `desktopEnabled` True server-side while scheduled and
+continuation Turns keep the stored value, so gating on the Turn value made
+`await_device` appear and disappear as Turn types alternated and re-billed the
+conversation's cached tools prefix; `convDesktopEnabled` (the persisted
+selection) keeps every Turn of one conversation on the same surface. A
+conversation whose selection is off therefore cannot register a wait at all;
+it can still run device tools when an attended Turn sees a device online. Headless requests, child invocations
 and conversation-less tasks are refused like other deferred lanes
 ([task engine](task_engine.md#background-command-delivery-owner)); project
 Workers are denied (`workerDeniedTools`) because the ordinary turn command

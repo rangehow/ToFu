@@ -4,8 +4,10 @@ Every test builds a small repository under tmp_path with its own
 ``scripts/test_select.py`` (the selector the verification loads from the
 merged tree) and real pytest tests, then verifies a worktree branch merged in
 the private merge checkout (``verify``), or lands it through
-``scripts/git_land.py``, which runs no tests (owner decision 2026-11-08).
-Nothing touches the checkout running the suite.
+``scripts/git_land.py``. A fast-forward publishes the lane's verified tree
+without a second ladder; a non-fast-forward landing verifies the merged result
+and queues a reproduced regression (owner decision 2026-11-28). Nothing
+touches the checkout running the suite.
 """
 from __future__ import annotations
 
@@ -28,6 +30,7 @@ _AUDIT_SYNTHETIC_REPO_PATHS = {
 }
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts' / 'git_land.py'
+LANDING = ROOT / 'lib' / 'project_mod' / 'branch_landing.py'
 
 SELECTOR = '''\
 import ast, os, sys
@@ -62,7 +65,7 @@ def build_pytest_command(existing, jobs):
 
 
 def _load():
-    spec = importlib.util.spec_from_file_location('git_land_verification_under_test', SCRIPT)
+    spec = importlib.util.spec_from_file_location('git_land_verification_under_test', LANDING)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -489,6 +492,248 @@ def test_pending_recording_names_the_missing_native_engine_in_its_summary(shared
         'fingerprint': _ENGINE_FINGERPRINT, 'cases': ['tests/test_native.py::test_native']}
 
 
+@pytest.mark.parametrize('case', [
+    # The node id itself used to resemble the recorder's native-gap helper.
+    'def test__native_engine_gap():\n    pytest.skip("display unavailable")\n',
+    '@pytest.mark.skip(reason="SQL transaction fault point; native commit ACK has separate coverage")\n'
+    'def test_skip():\n    pass\n',
+    '@pytest.mark.xfail(strict=True, reason="known search quality limitation")\n'
+    'def test_expected_failure():\n    assert False\n',
+    '@pytest.mark.skip(reason="native engine is available; exercising the inverse lane")\n'
+    'def test_inverse_lane():\n    pass\n',
+    # The xfail reason must not be confused with an actual native prerequisite skip.
+    '@pytest.mark.xfail(strict=True, reason="Set TOFUDB_BIN to a source-matched native engine")\n'
+    'def test_expected_native_wording():\n    assert False\n',
+    '@pytest.mark.xfail(strict=False, reason="Set TOFUDB_BIN to a source-matched native engine")\n'
+    'def test_unexpected_pass():\n    pass\n',
+    'def test_library():\n    pytest.skip("matching embedded library unavailable")\n',
+    'def test_ambiguous_private_prerequisites():\n'
+    '    pytest.skip("private source-matched native engine required")\n',
+    'def test_ambiguous_engine_and_library():\n'
+    '    pytest.skip("explicit source-matched native engine required")\n',
+    'def test_invalid_configuration():\n'
+    '    pytest.skip("TOFUDB_DIFFERENTIAL_BIN is not executable: /bad")\n',
+])
+def test_record_does_not_attribute_other_skips_or_xfails_to_a_missing_engine(
+        shared, tmp_path, monkeypatch, case):
+    from lib.project_mod.landing_verification import record_tests
+
+    write(shared, 'tests/test_native.py', 'import pytest\n\n' + case)
+    commit(shared, 'test: a non-engine skip')
+    _engines(monkeypatch, tmp_path / 'stale' / 'tofu-db')
+    result = record_tests(shared)
+
+    assert (result['recorded'], result['tests'], result['failed']) == (1, 2, 0), result
+    assert result['native_engine_unavailable'] is None, result
+    assert result['error'] == ('some selected files lack complete non-skipped evidence: '
+                               'tests/test_native.py'), result
+
+
+@pytest.mark.parametrize('reason', [
+    'Set TOFUDB_BIN to a source-matched native engine',
+    'inherited native storage engine cannot serve this checkout: select one built from it',
+    'explicit native test engine unavailable',
+    'native engine unavailable',
+    'no tofu-db binary available (set TOFUDB_DIFFERENTIAL_BIN or install cargo)',
+    'Native TofuDB CLI required',
+    'native binary not supplied; no native build is allowed here',
+])
+def test_record_names_only_skips_with_a_native_engine_prerequisite_reason(
+        shared, tmp_path, monkeypatch, reason):
+    from lib.project_mod import landing_verification
+
+    write(shared, 'tests/test_native.py',
+          'import pytest\n\ndef test_missing_engine():\n    pytest.skip(' + repr(reason) + ')\n'
+          '\ndef test_other_skip():\n    pytest.skip("display unavailable")\n'
+          '\n@pytest.mark.xfail(strict=True, reason="known limitation")\n'
+          'def test_xfail():\n    assert False\n')
+    commit(shared, 'test: distinguish native prerequisites from other skips')
+    _engines(monkeypatch, tmp_path / 'stale' / 'tofu-db')
+    observed = []
+    original_run = landing_verification._run
+
+    def capture_run(*args, **kwargs):
+        run = original_run(*args, **kwargs)
+        observed.extend(run.observations)
+        return run
+
+    monkeypatch.setattr(landing_verification, '_run', capture_run)
+    result = landing_verification.record_tests(shared)
+
+    assert (result['recorded'], result['tests'], result['failed']) == (1, 2, 0), result
+    assert result['native_engine_unavailable'] == {
+        'fingerprint': _ENGINE_FINGERPRINT,
+        'cases': ['tests/test_native.py::test_missing_engine'],
+    }, result
+    assert 'tests/test_native.py (1 case)' in result['error'], result
+    assert 'some selected files lack complete non-skipped evidence: tests/test_native.py' in result['error']
+    receipt = next(line for line in observed if line.get('test') == 'tests/test_native.py')
+    assert receipt['skipped'] == [f'tests/test_native.py::{name}' for name in
+                                  ('test_missing_engine', 'test_other_skip', 'test_xfail')]
+    assert receipt['skip_reasons'] == {
+        'tests/test_native.py::test_missing_engine': [reason],
+        'tests/test_native.py::test_other_skip': ['display unavailable'],
+    }
+
+
+@pytest.mark.parametrize('reason,is_native', [
+    ('Set TOFUDB_BIN to a source-matched native engine', True),
+    ('display unavailable', False),
+])
+def test_record_distinguishes_collection_level_prerequisite_skips(
+        shared, tmp_path, monkeypatch, reason, is_native):
+    from lib.project_mod.landing_verification import record_tests
+
+    write(shared, 'tests/test_native.py',
+          'import pytest\npytest.skip(' + repr(reason) + ', allow_module_level=True)\n')
+    commit(shared, 'test: collection-time skip')
+    _engines(monkeypatch, tmp_path / 'stale' / 'tofu-db')
+    result = record_tests(shared)
+
+    assert (result['recorded'], result['tests'], result['failed']) == (1, 2, 0), result
+    if is_native:
+        assert result['native_engine_unavailable'] == {
+            'fingerprint': _ENGINE_FINGERPRINT, 'cases': ['tests/test_native.py']}
+    else:
+        assert result['native_engine_unavailable'] is None
+    assert result['error'], result
+
+
+def test_record_names_a_native_collection_skip_even_when_no_case_executes(shared, tmp_path, monkeypatch):
+    from lib.project_mod.landing_verification import record_tests
+
+    write(shared, 'tests/test_native.py', 'import pytest\n'
+          'pytest.skip("Set TOFUDB_BIN to a source-matched native engine", allow_module_level=True)\n')
+    commit(shared, 'test: native collection skip without executed cases')
+    _engines(monkeypatch, tmp_path / 'stale' / 'tofu-db')
+    result = record_tests(shared, ['tests/test_native.py'])
+
+    assert (result['recorded'], result['tests'], result['failed']) == (0, 1, 0), result
+    assert result['native_engine_unavailable'] == {
+        'fingerprint': _ENGINE_FINGERPRINT, 'cases': ['tests/test_native.py']}
+    assert 'no selected test cases executed' in result['error']
+    assert 'tests/test_native.py (collection skipped)' in result['error']
+    assert '(1 case)' not in result['error'], result
+
+
+def test_pending_record_reports_collection_skip_without_inventing_case_count(shared, tmp_path, monkeypatch):
+    from lib.project_mod.landing_verification import record_pending
+
+    write(shared, 'tests/test_native.py', 'import pytest\n'
+          'pytest.skip("Set TOFUDB_BIN to a source-matched native engine", allow_module_level=True)\n')
+    commit(shared, 'test: collection skip in pending recording')
+    _engines(monkeypatch, tmp_path / 'stale' / 'tofu-db')
+    result = record_pending(shared)
+
+    assert (result['recorded'], result['tests'], result['failed']) == (1, 2, 0), result
+    assert result['error'].startswith(f'native engine unavailable for {_ENGINE_FINGERPRINT}: '
+                                      '1 collection skip in 1 file; '), result
+    assert '1 case' not in result['error'], result
+
+
+def test_a_skip_reason_cannot_claim_a_missing_engine_when_one_was_admitted(shared, tmp_path, monkeypatch):
+    from lib.project_mod.landing_verification import record_tests
+
+    write(shared, 'tests/test_native.py', 'import pytest\n'
+          'def test_skip():\n    pytest.skip("native engine unavailable")\n')
+    commit(shared, 'test: native skip but matching candidate available')
+    matching = tmp_path / 'matching' / 'tofu-db'
+    _engines(monkeypatch, matching, matching=matching)
+    monkeypatch.setenv('TOFUDB_BIN', str(matching))
+    result = record_tests(shared)
+
+    assert (result['recorded'], result['tests'], result['failed']) == (1, 2, 0), result
+    assert result['native_engine_unavailable'] is None, result
+    assert result['error'].endswith('tests/test_native.py'), result
+
+
+def test_record_keeps_skip_reasons_and_xfail_distinct_across_pytest_workers(shared, tmp_path, monkeypatch):
+    from lib.project_mod.landing_verification import record_tests
+
+    write(shared, 'scripts/test_select.py', SELECTOR.replace(
+        "*existing, '-q']", "*existing, '-q', '-p', 'xdist.plugin', '-n', '2']"))
+    write(shared, 'tests/test_native.py', 'import pytest\n'
+          'def test_native():\n    pytest.skip("Set TOFUDB_BIN to a source-matched native engine")\n'
+          '\ndef test_other():\n    pytest.skip("display unavailable")\n'
+          '\n@pytest.mark.xfail(strict=True, reason="known limitation")\n'
+          'def test_xfail():\n    assert False\n')
+    commit(shared, 'test: skip reporting from pytest workers')
+    _engines(monkeypatch, tmp_path / 'stale' / 'tofu-db')
+    result = record_tests(shared)
+
+    assert (result['recorded'], result['tests'], result['failed']) == (1, 2, 0), result
+    assert result['native_engine_unavailable'] == {
+        'fingerprint': _ENGINE_FINGERPRINT, 'cases': ['tests/test_native.py::test_native']}, result
+    assert 'some selected files lack complete non-skipped evidence: tests/test_native.py' in result['error']
+
+
+@pytest.mark.parametrize('body,expected_case', [
+    ('def test_failure():\n    assert False\n', 'tests/test_native.py::test_failure'),
+    ('raise RuntimeError("synthetic collection failure")\n', 'tests/test_native.py'),
+    ('@pytest.mark.xfail(strict=True, reason="must still fail if it unexpectedly passes")\n'
+     'def test_xpass():\n    pass\n', 'tests/test_native.py::test_xpass'),
+])
+def test_record_never_converts_test_or_collection_failures_to_success(
+        shared, tmp_path, monkeypatch, body, expected_case):
+    from lib.project_mod.landing_verification import record_tests
+
+    write(shared, 'tests/test_native.py', 'import pytest\n\n' + body)
+    commit(shared, 'test: runner failure')
+    _engines(monkeypatch, tmp_path / 'stale' / 'tofu-db')
+    result = record_tests(shared)
+
+    assert result['failed'] == 1, result
+    assert expected_case in result['failed_cases'], result
+    assert result['native_engine_unavailable'] is None, result
+
+
+def test_record_preserves_collection_error_alongside_a_failure_when_monitoring_is_unavailable(
+        shared, tmp_path, monkeypatch):
+    from lib.project_mod import impact_selection, landing_verification
+
+    write(shared, 'tests/test_calc.py', 'def test_failure():\n    assert False\n')
+    write(shared, 'tests/test_native.py', 'raise RuntimeError("synthetic collection error")\n')
+    commit(shared, 'test: mixed failures without dependency monitoring')
+    _engines(monkeypatch, tmp_path / 'stale' / 'tofu-db')
+    source = impact_selection.plugin_source
+
+    def unavailable_monitoring(paths=None):
+        return source(paths).replace('_STATE_OK = bool(', '_STATE_OK = False and bool(', 1)
+
+    monkeypatch.setattr(impact_selection, 'plugin_source', unavailable_monitoring)
+    result = landing_verification.record_tests(shared)
+
+    assert result['recorded'] == 0, result
+    assert result['failed'] == 2, result
+    assert set(result['failed_cases']) == {'tests/test_calc.py::test_failure', 'tests/test_native.py'}, result
+    assert result['error'], result
+    assert result['native_engine_unavailable'] is None, result
+
+
+def test_a_new_collection_error_is_not_hidden_by_a_preexisting_failure_without_monitoring(
+        shared, tmp_path, monkeypatch):
+    from lib.project_mod import impact_selection
+
+    write(shared, 'tests/test_calc.py',
+          'from pkg.calc import scale\n\ndef test_failure():\n    assert scale(2) == 0\n')
+    commit(shared, 'test: preexisting failure')
+    lane = _branch(shared, tmp_path, 'collection-error')
+    write(lane, 'pkg/calc.py', 'def scale(x):\n    return x * 3\n')
+    write(lane, 'tests/test_native.py', 'raise RuntimeError("new collection error")\n')
+    commit(lane, 'test: add a collection error')
+    source = impact_selection.plugin_source
+
+    def unavailable_monitoring(paths=None):
+        return source(paths).replace('_STATE_OK = bool(', '_STATE_OK = False and bool(', 1)
+
+    monkeypatch.setattr(impact_selection, 'plugin_source', unavailable_monitoring)
+    verdict = verify(shared, 'collection-error')
+
+    assert verdict.status == 'regressed', verdict
+    assert verdict.regressions == ('tests/test_native.py',), verdict
+    assert verdict.preexisting == ('tests/test_calc.py::test_failure',), verdict
+
+
 def test_the_launchers_engine_choice_is_not_an_evidence_key_input(monkeypatch):
     """Each run resolves its engine from the checkout's source identity, so the path a
     launcher named must not split the records into one partition per launcher."""
@@ -631,7 +876,8 @@ def test_selection_without_execution_plans_the_affected_tests(shared, feature, m
     assert ran == []
 
 
-def test_the_command_line_previews_and_lands_without_running_tests(shared, feature, tmp_path):
+def test_the_command_line_previews_and_lands_a_fast_forward_without_running_tests(
+        shared, feature, tmp_path):
     marker = tmp_path / 'test-ran'
     write(feature, 'tests/test_calc.py',
           'from pathlib import Path\nfrom pkg.calc import scale\n\n'
@@ -652,6 +898,33 @@ def test_the_command_line_previews_and_lands_without_running_tests(shared, featu
     assert landed.stdout.startswith('Landed feature on trunk: merge ')
     assert 'Integration check' not in landed.stdout
     assert not marker.exists()
+
+
+def test_the_command_line_queues_a_regressed_merged_result(shared, feature):
+    """A non-fast-forward merged tree is verified before publication."""
+    write(feature, 'pkg/report.py',
+          'from pkg.calc import scale\n\ndef report(x):\n    return str(scale(x))\n')
+    write(feature, 'tests/test_report.py',
+          'from pkg.report import report\n\ndef test_report():\n    assert report(2) == "4"\n')
+    commit(feature, 'feat(report): render the scaled value')
+    write(shared, 'pkg/calc.py', 'def scale(x):\n    return x * 3\n')
+    write(shared, 'tests/test_calc.py',
+          'from pkg.calc import scale\n\ndef test_scale():\n    assert scale(2) == 6\n')
+    commit(shared, 'fix(calc): triple')
+    before = git(shared, 'rev-parse', 'HEAD').strip()
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+
+    result = subprocess.run([sys.executable, str(SCRIPT), 'feature', '--into', str(shared)],
+                            cwd=shared, env=env, text=True, capture_output=True, timeout=180)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.startswith('Queued feature ')
+    assert 'regressed tests' in result.stdout
+    assert git(shared, 'rev-parse', 'HEAD').strip() == before
+    from lib.project_mod import merge_queue
+    record = merge_queue.branch_state(shared, 'feature')
+    assert record is not None and record.state == 'queued'
+    assert 'regressed tests' in record.reason
 
 
 def test_recording_pending_batches_converges_instead_of_restarting(shared, tmp_path):

@@ -47,6 +47,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import tempfile
 
 import pytest
 from tests._runtime_sections import orchestration_legacy_test_root as _legacy_test_root
@@ -195,19 +196,17 @@ function check(name, cond) { out.push((cond ? 'PASS ' : 'FAIL ') + name); }
 
 
 def _run_harness(push_js_path: str) -> subprocess.CompletedProcess:
-    harness = os.path.join(HERE, '_push_half_open_harness.js')
-    with open(harness, 'w') as f:
-        f.write(_HARNESS)
-    try:
+    # Unique scratch dir: pytest-xdist runs this file's two node harnesses in
+    # parallel, and a fixed path let one worker remove the harness while the
+    # other's node was still loading it (MODULE_NOT_FOUND flake).
+    with tempfile.TemporaryDirectory(prefix='tofu-push-half-open-') as scratch:
+        harness = os.path.join(scratch, 'harness.js')
+        with open(harness, 'w') as f:
+            f.write(_HARNESS)
         return subprocess.run(
             ['node', harness, push_js_path],
             capture_output=True, text=True, timeout=60,
         )
-    finally:
-        try:
-            os.remove(harness)
-        except OSError:
-            pass
 
 
 @pytest.mark.skipif(not _node_available(), reason='node not installed')

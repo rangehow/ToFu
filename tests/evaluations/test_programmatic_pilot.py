@@ -139,7 +139,7 @@ def test_public_runtime_executes_pilot_client_io_and_program(monkeypatch, tmp_pa
         provider_calls.append(body)
         if len(provider_calls) == 1:
             if arm == 'programmatic':
-                name, arguments = 'execute_program', {'code':
+                name, arguments = 'execute', {'input':
                     'const data = await tools.invoke("custom__read_dataset", '
                     '{dataset:"status"}); return {state:data.state};'}
             else:
@@ -194,7 +194,7 @@ def test_public_runtime_reuses_an_ordinary_read_without_another_leaf_call(monkey
         bodies.append(body)
         if len(bodies) < 3:
             name, args = ('custom__read_dataset',{'dataset':'rows'}) if len(bodies)==1 else (
-                'execute_program',{'code':'const rows=tools.result("custom__read_dataset",{dataset:"rows"}); return {total:rows.reduce((s,r)=>s+r.amount,0)};'})
+                'execute',{'input':'const rows=tools.result("custom__read_dataset",{dataset:"rows"}); return {total:rows.reduce((s,r)=>s+r.amount,0)};'})
             call = {'id':f'reuse-{len(bodies)}','type':'function',
                     'function':{'name':name,'arguments':canonical(args)}}
             kwargs['on_tool_call_ready'](call)
@@ -238,7 +238,7 @@ class _NativePilotAPI:
         self.status = 'running'
         names = ['custom__list_datasets', 'custom__read_dataset']
         if arm == 'programmatic':
-            names.append('execute_program')
+            names.append('execute')
         if foreign:
             names.append('run_command')
         self.pages = [{
@@ -328,7 +328,7 @@ def test_native_pilot_wide_catalog_requires_exact_admitted_cardinality(tmp_path,
     monkeypatch.setattr(runner, 'config', config)
     monkeypatch.setattr(runner, 'tool_schemas', lambda workload=None: catalog)
     api = _NativePilotAPI()
-    api.pages[0]['events'][0].update(toolNames=['execute_program'], executableToolCount=reported_count)
+    api.pages[0]['events'][0].update(toolNames=['execute'], executableToolCount=reported_count)
     runtime = HTTPRuntime(api, {'creator_id':'deepseek','model_id':'deepseek-v4-flash'})
     record = asyncio.run(runner.run_task(runtime, workloads()[-1], 'programmatic', 0,
                                        tmp_path, 'medium', 10, None))
@@ -338,7 +338,7 @@ def test_native_pilot_wide_catalog_requires_exact_admitted_cardinality(tmp_path,
     assert runtime.in_flight == 0
 
 
-@pytest.mark.parametrize('fault', [None, 'direct', 'batch', 'expanded_catalog', 'missing_fingerprint'])
+@pytest.mark.parametrize('fault', [None, 'direct', 'legacy_gateway', 'expanded_catalog', 'missing_fingerprint'])
 def test_native_code_api_pilot_verifies_gateway_wire_and_full_child_authority(tmp_path, monkeypatch, fault):
     import asyncio
     from evaluations.programmatic_pilot.native_api import HTTPRuntime
@@ -354,10 +354,10 @@ def test_native_code_api_pilot_verifies_gateway_wire_and_full_child_authority(tm
     monkeypatch.setattr(runner, 'config', code_api_config)
     api = _NativePilotAPI()
     wire = api.pages[0]['events'][0]
-    wire['toolNames'] = ['execute_program']
+    wire['toolNames'] = ['execute']
     if fault == 'direct':
         wire['toolNames'] += ['custom__list_datasets', 'custom__read_dataset']
-    elif fault == 'batch':
+    elif fault == 'legacy_gateway':
         wire['toolNames'] = ['execute_tools']
     elif fault == 'expanded_catalog':
         wire['executableToolCount'] = 3

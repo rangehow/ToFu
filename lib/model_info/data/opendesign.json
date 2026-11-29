@@ -1,0 +1,24 @@
+{
+  "brand": "opendesign",
+  "recipe_version": "tofu.provider-offering-recipe/v1",
+  "key": "opendesign",
+  "category": "subscription",
+  "name": "Open Design",
+  "base_url": "https://amr-link.open-design.ai/v1",
+  "catalog_mode": "curated",
+  "catalog_source": {"url": "https://open-design.ai/pricing/", "checked_at": "2026-11-26"},
+  "subscription": {"key_console_url": "https://open-design.ai/cloud/api-keys"},
+  "_plan_note": "OpenDesign Cloud (open-design.ai) sells Go / Go Plus / Go Pro / Go Max workspaces whose Coding Plan models are also callable from external agents through an OpenDesign API key. The OpenAI-compatible link endpoint is https://amr-link.open-design.ai/v1 (the daemon's prod VELA_LINK_URL); the key is created at https://open-design.ai/cloud/api-keys and sent as a Bearer token. API and app usage share the workspace's Coding Plan credits: Go has 5-hour and 7-day windows, Plus and above have only the 7-day window. Top Models (Plus+) are intentionally absent from this cold-start roster because a Go workspace cannot use them; the authenticated listing settles membership. DeepSeek V4.1 Flash Eco is a slower serving tier of V4.1 Flash, so it rides the same recipe's request_ids. Usage is not readable with this plan key: /v1/usage answers 404 on the link host, and the wallet percentage lives at https://amr-api.open-design.ai/api/v1/wallet/balance behind the console control key, not the plan API key.",
+  "offering_recipes": [
+    {"model_id": "deepseek-v4.1-flash", "request_ids": ["deepseek-v4.1-flash", "deepseek-v4.1-flash-eco"], "capabilities": ["text", "vision", "thinking"], "context_window": 1000000},
+    {"model_id": "MiniMax-M3.1-Flash", "request_ids": ["minimax-m3.1-flash"]},
+    {"model_id": "mimo-v2.6-flash", "request_ids": ["mimo-v2.6-flash"]},
+    {"model_id": "mimo-v2.6-pro", "request_ids": ["mimo-v2.6-pro"]},
+    {"model_id": "hy4-preview", "request_ids": ["hy4-preview"]},
+    {"model_id": "deepseek-v4-flash", "request_ids": ["deepseek-v4-flash"]},
+    {"model_id": "deepseek-v4-flash-vision-exp", "request_ids": ["deepseek-v4-flash-vision-exp"]},
+    {"model_id": "deepseek-v4-pro", "request_ids": ["deepseek-v4-pro"]},
+    {"model_id": "glm-5.3-flash", "request_ids": ["glm-5.3-flash"]},
+    {"model_id": "kimi-k2.7-code", "request_ids": ["kimi-k2.7-code"]}
+  ]
+}

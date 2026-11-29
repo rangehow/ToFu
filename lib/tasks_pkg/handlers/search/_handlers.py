@@ -26,8 +26,9 @@ from lib.tasks_pkg.handlers.search._display import (
 )
 
 from lib.tasks_pkg.handlers.search._presentation import (
-    failed_search_observation, fetch_failure_text, format_search_observations,
-    join_fetch_results, oversized_query_refusal, search_observation,
+    failed_search_observation, fetch_failure_text, fetch_result_with_images,
+    format_search_observations, join_fetch_results, oversized_query_refusal,
+    retain_fetch_sources, search_observation,
 )
 
 logger = get_logger(__name__)
@@ -108,6 +109,92 @@ def _batch_progress_reporter(task, rn, round_entry, total, label_of):
     return _on_item
 
 
+def _search_batch_progress_reporter(task, rn, round_entry, total):
+    """Report one original query occurrence using the declared event fields.
+
+    The returned ``report(index, query, ok, diagnostic=None, refusal='')``
+    takes a zero-based ORIGINAL index, not the filtered runnable index. The
+    caller reports pre-admission refusals explicitly. ``ok`` is the executor
+    outcome; diagnostic reason refines it to the search-domain outcome. Only
+    allowlisted reason codes, never raw provider/exception text, enter detail.
+    The lock covers counting AND publication, so concurrent callers cannot
+    publish a decreasing batchDone. Other search execution owners may reuse it.
+    """
+    failure_reasons = {
+        'network_error', 'partial_network_error', 'deadline',
+        'no_usable_evidence', 'unrelated_serp', 'query_too_long',
+        'empty_query', 'invalid_query', 'cancelled', 'search_failed',
+    }
+    lock = threading.Lock()
+    done = 0
+
+    def report(index, query, ok, diagnostic=None, refusal=''):
+        nonlocal done
+        reason = refusal
+        if refusal:
+            ok = False
+        elif not ok:
+            reason = 'cancelled' if task.get('aborted') else 'search_failed'
+        elif isinstance(diagnostic, dict):
+            reason = diagnostic.get('reason') or ''
+            if reason == 'no_matches' and diagnostic.get('engine_errors'):
+                reason = 'partial_network_error'
+            if reason and reason != 'no_matches':
+                ok = False
+        if not isinstance(reason, str):
+            reason = 'search_failed'
+            ok = False
+        if reason and reason != 'no_matches' and reason not in failure_reasons:
+            reason = 'search_failed'
+        with lock:
+            done += 1
+            detail = f'{done}/{total} · [item {index + 1}] {query}'
+            if reason:
+                detail += f' ({reason})'
+            try:
+                event = build_event(
+                    EventType.TOOL_PROGRESS, roundNum=rn,
+                    toolCallId=(round_entry or {}).get('toolCallId', ''),
+                    toolName=(round_entry or {}).get('toolName') or '',
+                    detail=detail, batchItem=query, batchDone=done,
+                    batchTotal=total, batchOk=bool(ok))
+                start = (round_entry or {}).get('tStart')
+                if start is not None:
+                    event['tStart'] = start
+                append_event(task, event)
+            except Exception as error:
+                logger.warning('[Search] batch progress emit failed at idx=%d (non-fatal): %s',
+                               index, error)
+
+    return report
+
+
+def _prepare_web_search_batch(queries, freshness, batch_vertical):
+    """Keep every admitted input position, including explicit refusals."""
+    specs = []
+    for index, spec in enumerate(queries):
+        if isinstance(spec, dict):
+            query = spec.get('query')
+            item_freshness = spec.get('freshness', '') or freshness
+            vertical = spec.get('vertical') or batch_vertical
+        else:
+            query = spec
+            item_freshness = freshness
+            vertical = batch_vertical
+        original_query = query if isinstance(query, str) else ''
+        if not isinstance(query, str):
+            query, code = '', 'invalid_query'
+        else:
+            query = query.strip()
+            code = '' if query else 'empty_query'
+        refusal = ('Error: web_search requires a non-empty query string.' if code else
+                   oversized_query_refusal(query))
+        if refusal and not code:
+            code = 'query_too_long'
+        specs.append((index, query, item_freshness, vertical, code, refusal, original_query))
+    return specs
+
+
 # ══════════════════════════════════════════════════════════
 #  web_search — single + batch
 # ══════════════════════════════════════════════════════════
@@ -126,6 +213,7 @@ def _handle_web_search(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, 
     freshness = fn_args.get('freshness', '')
     vertical_param = fn_args.get('vertical', 'auto')
     user_question = task.get('lastUserQuery', '')
+    ui_language = str(cfg.get('uiLang') or '')
 
     # ── Fast-path: refuse empty or over-long queries before hitting the
     # orchestrator (5 engines + retry + browser fallback ≈ 4s of wasted work).
@@ -152,8 +240,11 @@ def _handle_web_search(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, 
                 task, binding, repair=True,
                 emit=lambda event: append_event(task, {'type': 'tool_progress',
                     'roundNum': rn, 'toolCallId': tc_id, **event})):
+        search_kwargs = {'vertical': vertical_param}
+        if ui_language:
+            search_kwargs['ui_language'] = ui_language
         results, search_diag, engine_breakdown, vertical_result = search_core._web_search_one(
-            query, user_question, freshness, vertical=vertical_param)
+            query, user_question, freshness, **search_kwargs)
     display_results = _format_search_display_for_results(results)
 
     if not display_results:
@@ -207,31 +298,25 @@ def _handle_web_search_batch(task, tc, fn_name, tc_id, fn_args, queries, rn, rou
     user_question = task.get('lastUserQuery', '')
     freshness = fn_args.get('freshness', '')
     batch_vertical = fn_args.get('vertical', 'auto')
-    MAX_BATCH = 5
+    ui_language = str(cfg.get('uiLang') or '')
 
-    query_specs = []  # list of (query_str, freshness_str, vertical_str)
-    for spec in queries[:MAX_BATCH]:
-        if isinstance(spec, dict):
-            q = spec.get('query', '')
-            f = spec.get('freshness', '') or freshness
-            v = spec.get('vertical') or batch_vertical
-            if isinstance(q, str) and q.strip():
-                query_specs.append((q.strip(), f, v))
-        elif isinstance(spec, str) and spec.strip():
-            query_specs.append((spec.strip(), freshness, batch_vertical))
-    if not query_specs:
+    query_specs = _prepare_web_search_batch(queries, freshness, batch_vertical)
+    query_list = [q for _, q, _, _, _, _, _ in query_specs]
+    n = len(query_specs)
+    report = _search_batch_progress_reporter(task, rn, round_entry, n)
+    for index, _query, _f, _v, code, refusal, label in query_specs:
+        if refusal:
+            report(index, label, False, refusal=code)
+    if not any(query for query in query_list):
         tool_content = 'Error: "queries" must contain at least one {query} entry.'
         _finalize_tool_round(task, rn, round_entry, [{'type': 'error', 'content': tool_content}])
         return tc_id, tool_content, False
 
     search_core, format_search_for_tool_response = _load_search_backend()
-    query_list = [q for q, _, _ in query_specs]
-    n = len(query_list)
-    refusals = [oversized_query_refusal(q) for q in query_list]
-    runnable = [spec for spec, refusal in zip(query_specs, refusals) if not refusal]
+    runnable = [spec for spec in query_specs if not spec[5]]
 
     def _worker(spec):
-        q, f, v = spec
+        _index, q, f, v, _code, _refusal, _label = spec
         from lib.search.search_bridge import bind_search_browser
         from lib.site_doctor.ownership import search_knowledge_scope
         with bind_search_browser(
@@ -240,21 +325,27 @@ def _handle_web_search_batch(task, tc, fn_name, tc_id, fn_args, queries, rn, rou
                     task, binding, repair=True,
                     emit=lambda event: append_event(task, {'type': 'tool_progress',
                         'roundNum': rn, 'toolCallId': tc_id, **event})):
+            search_kwargs = {'vertical': v}
+            if ui_language:
+                search_kwargs['ui_language'] = ui_language
             results, search_diag, engine_breakdown, vertical_result = search_core._web_search_one(
-                q, user_question, f, vertical=v)
+                q, user_question, f, **search_kwargs)
         return (q, results, search_diag, engine_breakdown, vertical_result)
+
+    def _on_item(_idx, spec, result, ok):
+        index, _query, _f, _v, _code, _refusal, label = spec
+        diagnostic = result[2] if result is not None else None
+        report(index, label, ok, diagnostic)
 
     ran = iter(run_batch_concurrent(runnable, _worker, max_workers=5, tag='Search',
                                     abort=lambda: bool(task.get('aborted')),
-                                    on_item=_batch_progress_reporter(
-                                        task, rn, round_entry, len(runnable),
-                                        lambda _idx, spec: spec[0])))
+                                    on_item=_on_item))
 
     all_display_results = []
     all_search_diags = []
     search_observations = []
     all_verticals = []
-    for q, refusal in zip(query_list, refusals):
+    for _index, q, _f, _v, _code, refusal, _label in query_specs:
         if refusal:
             search_observations.append(failed_search_observation(q, refusal))
             continue
@@ -410,33 +501,28 @@ def _handle_fetch_url(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
     # A bare "Failed to fetch" tells the model nothing, so it retries sibling
     # hosts of the same dead origin — the exact loop this reason text kills.
     error_msg = item.get('error_msg')
+    browser_status_unknown = bool(item.get('browser_status_unknown'))
+    unknown_note = (' [HTTP status unknown: the browser did not report the final '
+                    'document status; content is unverified.]'
+                    if browser_status_unknown else '')
     round_entry['_cacheableResult'] = bool(page_content)
-    if item.get('source_truncated'):
+    if item.get('source_truncated') or browser_status_unknown:
         from lib.tools.result_projection import TOOL_RESULT_PRODUCER_METADATA_KEY
-        round_entry[TOOL_RESULT_PRODUCER_METADATA_KEY] = {'truncated': True}
+        metadata = dict(round_entry.get(TOOL_RESULT_PRODUCER_METADATA_KEY) or {})
+        if item.get('source_truncated'):
+            metadata['truncated'] = True
+        if browser_status_unknown:
+            metadata['browserHttpStatusUnknown'] = True
+        round_entry[TOOL_RESULT_PRODUCER_METADATA_KEY] = metadata
 
     # Reader-routed fetches (学城 docs) may carry MCP ImageContent captured
     # before content filtering. Re-attach it to the tool result so the
     # dispatcher's multimodal protocol can project the images to the model.
     item_images = tuple(item.get('image_contents') or ())
 
-    def _with_images(text):
-        if not item_images:
-            return text
-        from lib.mcp.result_content import MCPToolResult
-        return MCPToolResult(text, image_contents=item_images)
-
-    def _retain_fetched_source(text):
-        original = item.get('fetched_source')
-        if not original or item_images:
-            return _with_images(text)
-        from lib.tools.result_value import (CapturedToolResult, ResultPart,
-                                            TrustedResultText)
-        return TrustedResultText(
-            text, source_omitted=True, canonical=CapturedToolResult(
-                (ResultPart('text', f'Content from {target_url} '
-                            f'({len(original):,} chars):\n\n{original}'),),
-                source_coverage='partial' if item.get('source_truncated') else 'complete'))
+    def _retain_fetched_source(text, *, force=False):
+        captured = retain_fetch_sources(text, [(target_url, item, text)], force=force)
+        return fetch_result_with_images(captured, item_images)
 
     extract_q = str(fn_args.get('extract') or '').strip()
     if page_content and extract_q:
@@ -453,21 +539,11 @@ def _handle_fetch_url(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
                 owner_user_id=require_user_id(task.get('_userId'), context='fetch extract owner'))
             round_entry['extractMode'] = True
             tool_content = (
-                f"Extract from {target_url} — {extract_q}\n\n{answer}")
+                f"Extract from {target_url} — {extract_q}\n\n{answer}{unknown_note}")
             # The answer is a preview, never the sole retained observation.
             # Keep the fetched source in canonical evidence for artifact
             # continuation (the model need not pay for it inline).
-            from lib.tools.result_value import (CapturedToolResult, ResultPart,
-                                                TrustedResultText)
-            source_for_retention = item.get('fetched_source') or page_content
-            if not item_images:
-                raw = CapturedToolResult(
-                    (ResultPart('text', f'Content from {target_url} '
-                                f'({len(source_for_retention):,} chars):\n\n'
-                                f'{source_for_retention}'),),
-                    source_coverage='partial' if item.get('source_truncated') else 'complete')
-                return tc_id, TrustedResultText(tool_content, canonical=raw, source_omitted=True), True
-            return tc_id, _retain_fetched_source(tool_content), True
+            return tc_id, _retain_fetched_source(tool_content, force=True), True
         except Exception as _exc:
             # Fail-soft: the page was already paid for — never lose it.
             logger.warning('[Fetch] extract mode failed, returning raw '
@@ -475,10 +551,10 @@ def _handle_fetch_url(task, tc, fn_name, tc_id, fn_args, rn, round_entry, cfg, p
             tool_content = (
                 f"(extract mode unavailable: {_exc} — raw content follows)\n\n"
                 f"Content from {target_url} ({filtered_chars:,} chars):\n\n"
-                f"{page_content}")
+                f"{page_content}{unknown_note}")
             return tc_id, _retain_fetched_source(tool_content), True
 
-    tool_content = (f"Content from {target_url} ({filtered_chars:,} chars):\n\n{page_content}"
+    tool_content = (f"Content from {target_url} ({filtered_chars:,} chars):\n\n{page_content}{unknown_note}"
                     if page_content
                     else f"Failed to fetch {target_url}."
                          + (f' ({error_msg})' if error_msg else ''))
@@ -676,7 +752,9 @@ def _handle_fetch_url_batch(task, tc, fn_name, tc_id, fn_args, urls_specs, rn, r
     all_display_results = []
     all_parts = []
     all_image_contents = []
+    source_entries = []
     source_truncated = False
+    browser_unknown = False
 
     for idx, item in enumerate(ordered):
         target_url = url_list[idx]
@@ -691,12 +769,17 @@ def _handle_fetch_url_batch(task, tc, fn_name, tc_id, fn_args, urls_specs, rn, r
         dr = _format_fetch_display(item, _short_url)
         all_display_results.append(dr)
         source_truncated |= bool(item.get('source_truncated'))
+        browser_unknown |= bool(item.get('browser_status_unknown'))
 
         # Build text content for LLM
         page_content = item['page_content']
         filtered_chars = item['filtered_chars']
         if page_content:
-            part = f"Content from {target_url} ({filtered_chars:,} chars):\n\n{page_content}"
+            note = (' [HTTP status unknown: the browser did not report the final '
+                    'document status; content is unverified.]'
+                    if item.get('browser_status_unknown') else '')
+            part = (f"Content from {target_url} ({filtered_chars:,} chars):\n\n"
+                    f"{page_content}{note}")
         else:
             part = fetch_failure_text(item, task=task, round_entry=round_entry)
 
@@ -704,22 +787,23 @@ def _handle_fetch_url_batch(task, tc, fn_name, tc_id, fn_args, urls_specs, rn, r
         if part_images:
             all_image_contents.extend(part_images)
         all_parts.append(part)
+        source_entries.append((target_url, item, part))
 
     # Finalize the round
     round_entry['_cacheableResult'] = bool(all_display_results) and all(
         bool(row.get('fetched')) for row in all_display_results)
-    if source_truncated:
+    if source_truncated or browser_unknown:
         from lib.tools.result_projection import TOOL_RESULT_PRODUCER_METADATA_KEY
-        round_entry[TOOL_RESULT_PRODUCER_METADATA_KEY] = {'truncated': True}
-    tool_content = join_fetch_results(all_parts)
+        metadata = {'truncated': True} if source_truncated else {}
+        if browser_unknown:
+            metadata['browserHttpStatusUnknown'] = True
+        round_entry[TOOL_RESULT_PRODUCER_METADATA_KEY] = metadata
+    tool_content = retain_fetch_sources(join_fetch_results(all_parts), source_entries)
     from lib.tools.result_value import tool_result_failure_verdict
     _finalize_tool_round(task, rn, round_entry, all_display_results,
                         query_override=f'📄 {n} URLs',
                         status=tool_result_failure_verdict(tool_content) or 'done')
-    if all_image_contents:
-        from lib.mcp.result_content import MCPToolResult
-        tool_content = MCPToolResult(
-            tool_content, image_contents=tuple(all_image_contents))
+    tool_content = fetch_result_with_images(tool_content, all_image_contents)
     handler_elapsed = _time.time() - handler_t0
     fetched_ok = sum(1 for dr in all_display_results if dr.get('fetched'))
     logger.info('[Fetch] fetch_url BATCH: %d URLs (%d OK) in %.1fs  content_chars=%d',

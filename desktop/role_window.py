@@ -38,6 +38,8 @@ seams the tray menus already call, so window and tray can never disagree
 about what a click does.
 """
 
+import sys
+
 from lib.log import get_logger
 
 logger = get_logger(__name__)
@@ -245,6 +247,49 @@ _TIER_DESC_KEYS = {
 }
 
 
+def _write_diagnostics_clipboard(root, text: str) -> None:
+    """Set the Windows clipboard directly; keep Tk's clipboard elsewhere."""
+    if sys.platform == 'win32':
+        try:
+            import pyperclip  # optional in source installs
+        except ImportError:
+            pass
+        else:
+            # Native Unicode data remains available after the panel closes;
+            # pyperclip handles brief contention for OpenClipboard itself.
+            pyperclip.copy(text)
+            return
+    root.clipboard_clear()
+    root.clipboard_append(text)
+
+
+def _place_diagnostics_action(ttk, theme, frame, root, build_report, lang, log, px):
+    """Put the action above the live cards, with feedback beside the button."""
+    row = ttk.Frame(frame, style='Tofu.TFrame')
+    row.grid(row=1, column=0, sticky='we', pady=(12, 0))
+    status = ttk.Label(row, style='Tofu.Sub.TLabel', wraplength=px(380), justify='left')
+    status.grid(row=0, column=1, sticky='w', padx=(8, 0))
+
+    def copy_diagnostics():
+        try:
+            text = build_report()
+        except Exception as e:
+            log('Diagnostics report failed: %s' % e)
+            status.config(text=theme.t('desktop.role.copyDiagReportFailed', lang))
+            return
+        try:
+            _write_diagnostics_clipboard(root, text)
+        except Exception as e:
+            log('Clipboard set failed: %s' % e)
+            status.config(text=theme.t('desktop.role.copyDiagClipboardFailed', lang))
+            return
+        status.config(text=theme.t('desktop.role.copyDiagDone', lang))
+
+    ttk.Button(row, text=theme.t('desktop.role.copyDiag', lang),
+               style='Tofu.TButton', command=copy_diagnostics).grid(
+        row=0, column=0, sticky='w')
+
+
 def show_role_window(state_fn, actions, log=_noop_log) -> None:
     """Show the role window; host-backed mode returns immediately.
 
@@ -253,7 +298,8 @@ def show_role_window(state_fn, actions, log=_noop_log) -> None:
             dict on every refresh (the window never caches facts).
         actions: mutation callbacks: 'open'(), 'open_log'(), 'toggle_cc'(),
             'toggle_perm'(key), 'join'(), 'leave'(attachment_id) and
-            'toggle_autostart'(). Every action is followed by a refresh.
+            'toggle_autostart'(). Mutations are followed by a refresh.
+            Optional 'copy_diag'() builds the diagnostic report as text.
         log: launcher-style diagnostic sink.
 
     Widgets are built once and updated in place by ``_refresh`` (an action
@@ -295,6 +341,10 @@ def show_role_window(state_fn, actions, log=_noop_log) -> None:
         root = tk.Toplevel(parent)
     else:
         root = tk.Tk()
+    # Windows: the monitor's real DPI, not whatever scale the shared tk
+    # interpreter captured at startup. Must precede apply_theme/fonts and
+    # every px()/image decision below.
+    theme.apply_dpi_scale(root, log)
     _OPEN['root'] = root
     palette = theme.apply_theme(root)
     root.title('Tofu')
@@ -325,6 +375,12 @@ def show_role_window(state_fn, actions, log=_noop_log) -> None:
     ttk.Label(header, text=theme.t('desktop.role.serverSub', lang), wraplength=px(540),
               justify='left', style='Tofu.Sub.TLabel').grid(
         row=1, column=1, sticky='nw', pady=(2, 0))
+
+    # Live details and joined servers can extend below the visible area at
+    # high DPI. Keep the diagnostics action reachable above those rows.
+    build_report = actions.get('copy_diag')
+    if build_report is not None:
+        _place_diagnostics_action(ttk, theme, frame, root, build_report, lang, log, px)
 
     show_state = {'on': bool(state.get('show_at_startup', True))}
 
@@ -383,7 +439,7 @@ def show_role_window(state_fn, actions, log=_noop_log) -> None:
 
     # ── Server card: live status, address, primary action ──
     card = theme.card_frame(frame, palette)
-    card.grid(row=1, column=0, sticky='we', pady=(20, 12))
+    card.grid(row=2, column=0, sticky='we', pady=(20, 12))
     card.columnconfigure(1, weight=1)
     ttk.Label(card, text=theme.t('desktop.role.serverCardLabel', lang),
               style='CardHead.TLabel').grid(row=0, column=0, columnspan=3,
@@ -411,7 +467,7 @@ def show_role_window(state_fn, actions, log=_noop_log) -> None:
 
     # ── Computer-control card ──
     cc = theme.card_frame(frame, palette)
-    cc.grid(row=2, column=0, sticky='we')
+    cc.grid(row=3, column=0, sticky='we')
     cc.columnconfigure(0, weight=1)
     ttk.Label(cc, text=theme.t('desktop.role.ccTitle', lang),
               style='CardTitle.TLabel').grid(row=0, column=0, sticky='w',
@@ -484,7 +540,7 @@ def show_role_window(state_fn, actions, log=_noop_log) -> None:
 
     # ── Joined servers: one row per attachment + the join action ──
     servers = theme.card_frame(frame, palette)
-    servers.grid(row=3, column=0, sticky='we', pady=(12, 0))
+    servers.grid(row=4, column=0, sticky='we', pady=(12, 0))
     servers.columnconfigure(0, weight=1)
     ttk.Label(servers, text=theme.t('desktop.role.serversTitle', lang),
               style='CardTitle.TLabel').grid(row=0, column=0, sticky='w',
@@ -529,7 +585,7 @@ def show_role_window(state_fn, actions, log=_noop_log) -> None:
 
     # ── Bottom bar: startup gate + the dismiss action ──
     bottom = ttk.Frame(frame, style='Tofu.TFrame')
-    bottom.grid(row=4, column=0, sticky='we', pady=(18, 0))
+    bottom.grid(row=5, column=0, sticky='we', pady=(18, 0))
 
     def _toggle_show():
         show_state['on'] = not show_state['on']
@@ -544,40 +600,9 @@ def show_role_window(state_fn, actions, log=_noop_log) -> None:
                                               lang), style='Bg.TLabel')
     show_lbl.grid(row=0, column=1, sticky='w')
     _clickable((show_lbl,), show_switch)
-    next_col = 2
-    # One click copies the dead-link evidence pack (routes, candidates, link
-    # verdicts, log tail) for a machine the owner cannot open a shell on. The
-    # action only BUILDS the text; the clipboard write stays on the tk thread.
-    if actions.get('copy_diag'):
-        diag_btn = ttk.Button(bottom,
-                              text=theme.t('desktop.role.copyDiag', lang),
-                              style='Tofu.TButton')
-
-        def _copy_diag():
-            try:
-                text = actions['copy_diag']()
-            except Exception as e:
-                log('Diagnostics report failed: %s' % e)
-                return
-            try:
-                root.clipboard_clear()
-                root.clipboard_append(text)
-            except tk.TclError as e:
-                log('Clipboard set failed: %s' % e)
-                return
-            diag_btn.config(text=theme.t('desktop.role.copyDiagDone', lang))
-            try:
-                root.after(2000, lambda: diag_btn.config(
-                    text=theme.t('desktop.role.copyDiag', lang)))
-            except tk.TclError:
-                pass
-
-        diag_btn.config(command=_copy_diag)
-        diag_btn.grid(row=0, column=next_col, sticky='e', padx=(0, 8))
-        next_col += 1
     ttk.Button(bottom, text=theme.t('desktop.role.minimize', lang),
                style='Tofu.TButton',
-               command=_close).grid(row=0, column=next_col, sticky='e')
+               command=_close).grid(row=0, column=2, sticky='e')
     bottom.columnconfigure(1, weight=1)
 
     def _refresh():

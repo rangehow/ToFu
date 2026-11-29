@@ -237,6 +237,7 @@ FRONTEND_ESM_TESTS = \
 	tests/frontend/test_frontend_translate_guard.py \
 	tests/frontend/test_frontend_vite_asset_base.py \
 	tests/frontend/test_frontend_vite_domains.py \
+	tests/frontend/test_frontend_vite_manifest_portability.py \
 	tests/agent_core/test_agent_mode_selector.py \
 	tests/meta/test_vite_migration_residuals.py \
 	tests/i18n/test_i18n_pack_emission.py \
@@ -315,7 +316,7 @@ healthcheck: ## Run project health diagnostics
 
 # ── CI Pipeline ────────────────────────────────────────────────
 
-ci: lint architecture-check contracts-check monorepo-check typing-check test-unit test-api suite-health healthcheck ## Full CI pipeline
+ci: lint architecture-check contracts-check monorepo-check typing-check rust-gate test-unit test-api suite-health healthcheck ## Full CI pipeline
 	@echo ""
 	@echo "  ✅ CI pipeline passed"
 	@echo ""

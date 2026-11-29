@@ -51,7 +51,11 @@ def test_late_round_recovery_preserves_body_model_and_completed_tool_history(mon
     assert result['finish_reason'] == 'stop'
     assert result['assistant_msg']['content'] == 'continued'
     assert len(calls) == 3
-    assert all(request is body and tag == 'R129' for request, tag in calls)
+    first_request = calls[0][0]
+    assert first_request is not body  # invocation-local dispatch hooks never mutate the caller
+    assert all(request is first_request and tag == 'R129' for request, tag in calls)
+    assert {key: value for key, value in first_request.items()
+            if not key.startswith('_on_model_request_')} == body
     assert body['messages'][-1]['content'] == 'already committed'
     assert not task.get('error')
     assert not gate.calls

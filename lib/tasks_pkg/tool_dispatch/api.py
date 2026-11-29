@@ -73,10 +73,10 @@ def publish_prepared_response_siblings(task, parsed_calls, round_num, *, gateway
     """Publish one response's direct occurrences for qualified gateway reuse,
     and the provider order of ``gateway_calls``, the gateway occurrences the
     runtime will dispatch, for their ordered children."""
-    from lib.tools.gateway import EXECUTE_TOOLS_NAME, EXECUTE_PROGRAM_NAME, SEARCH_TOOLS_NAME
+    from lib.tools.gateway import GATEWAY_TOOL_NAMES
     from lib.tasks_pkg.tool_dispatch._flags import _publish_execute_gateway_direct_siblings
     from lib.tasks_pkg.tool_dispatch._ordering import publish_gateway_sibling_order
-    gateways={EXECUTE_TOOLS_NAME,EXECUTE_PROGRAM_NAME,SEARCH_TOOLS_NAME}
+    gateways=GATEWAY_TOOL_NAMES
     direct=[(name,call_id,arguments) for _,name,call_id,arguments,_,_,error in parsed_calls
             if name not in gateways and not error]
     _publish_execute_gateway_direct_siblings(task,round_num,direct)

@@ -86,13 +86,21 @@ incomplete history is not proof of novelty. A reserved pending wire must have
 been observed in complete history, and ambiguity cancels a reservation.
 Problem: catalog presence and successful probes are supply evidence, not
 consent; the borrowed Codex login can switch outside application locks.
-Decision: the personal owner may explicitly establish a complete baseline
-from a fresh, unconditional first-party catalog response authenticated by a
-bearer whose own account matches the dispatched account header. The baseline
-records current supply and retained denials, never grants it. A repeated
-opt-in does not reset a complete baseline. Opt-out ends new automatic grants
-and cancels pending reservations across the owner's accounts; previously issued
-grants remain revocable separately. This does not reconstruct pre-baseline history.
+Decision: connecting the subscription or explicitly opening its Settings page
+is an owner-initiated grant action: its fresh, unconditional first-party
+catalog response, authenticated by a bearer whose own account matches the
+dispatched account header, establishes a complete baseline when no history
+exists. Idle polls, ETags (`304`), desktop relays, static tables and cached
+listings are not owner actions and cannot establish or advance the baseline.
+The baseline records current supply and retained denials; it does not itself
+grant anything. After the shared admission boundary marks an exact visible
+wire ready, first-discovered supply receives an account-scoped wire grant so
+new subscription models are usable without per-model manual activation. The
+explicit model-routing `codex_registration_enabled` command remains available:
+enabling is idempotent and opting out ends new automatic grants and cancels
+pending reservations across the owner's accounts while keeping issued grants
+revocable separately. Retained history always wins over a new baseline, and
+pre-baseline history is not reconstructed.
 
 During refresh, only a current direct `200` catalog with unambiguous slugs and
 an exact bearer account can advance that account's opted-in history. ETags
@@ -111,11 +119,31 @@ may use the automatic grant; explicit manual wire denials are not bypassed.
 Recreating a previously baselined credential after logout clears its pending
 reservations and does not seed legacy grants: the retained history cannot
 identify which former grants were manual, so those must be explicitly restored.
-Alternatives rejected: inferring owner consent from a good catalog, using a
-cached account as proof, or fencing shared credentials with application locks.
-Specifications: `tests/oauth/test_codex_registration_flow.py`,
+Alternatives rejected: inferring consent from an idle catalog poll or cache,
+adding a polling interval or per-model activation setting, widening legacy
+unscoped grants, or fencing shared credentials with application locks.
+Specifications: `tests/oauth/test_codex_subscription_discovery.py`,
+`tests/oauth/test_codex_registration_flow.py`,
 `tests/model_routing/test_codex_account_grants_contract.py`, and
 `tests/model_routing/test_codex_grant_history.py`.
+
+Problem: an installation that has already discovered a newer subscription
+roster could later cold-start from an old authored static table. Decision:
+owner-initiated, authenticated provider listings publish a versioned last-good
+snapshot in the reconstructible config tree; coding-plan Connect writes the
+same secret-free roster as a same-key user-tier template drop-in. Cold-start
+reads the last-good snapshot before the authored static roster, but the
+snapshot is supply evidence only: exact Model facts still come from maintained
+first-party catalogs or sourced research, and every route/grant change passes
+`prepare_registration_document` plus the owner-scoped revision CAS. Explicit
+offering switches, revocations, prior grants and profile overrides remain
+unchanged; unknown or incomplete identities remain non-callable drafts. ETags,
+relays, caches and failed fetches preserve the last-good snapshot without
+issuing new grants. Alternatives rejected: rewriting committed model facts from
+subscription listings, storing tokens in snapshots, persisting registration
+state outside admission, or adding a freshness interval/feature flag.
+Specifications: `tests/providers/test_subscription_catalog_baseline.py` and
+`tests/model_routing/test_subscription_registration_research.py`.
 
 ## Entity meanings
 
@@ -1773,10 +1801,62 @@ registration CAS (correct for one owner, but every other affected installation
 would keep compacting at 128,000). Specification:
 `tests/model_routing/test_generated_model_context_repair.py`.
 
-`display_name` is the MODEL's name. Recipes may author it, and the sync adopts
-it for a row whose stored name merely echoes its `model_id` (that value is
-what migration wrote when nothing was declared); any other stored name is an
-owner edit and wins. It is deliberately separate from
+### Model display names
+
+Problem: the Model list mixed naming conventions inside one provider card —
+`DeepSeek V4 Flash` beside `deepseek-flash` and `deepseek-v3.2`, `Gemini 4
+Argon` beside `gemini-4-carbon` and `gemini-4-hydrogen`. A Model whose template
+declared no name was published with its wire id as the display name, so the
+picker showed separators, lowercase and dotted versions in the same list as
+human names, and nothing rejected it.
+
+Decision: a display name is a presentation fact of one Model, written for
+people; the wire id remains exactly the provider's spelling and is shown
+separately. `lib/model_routing/display_names.py` is the executable rule:
+
+- Words are separated by single spaces — never `-`, `_` or `/` — and each
+  word is capitalized (`MiniMax M2.5 Highspeed`, not `MiniMax-M2.5-highspeed`).
+- A version reads `V4`, `V4.1`, `2.5`: an uppercase `V` marker, dotted parts,
+  no padding. A dashed tail folds into one version (`claude-fable-5-1` →
+  `Claude Fable 5.1`); a lone `1017`/`001` stays a checkpoint or generation
+  token.
+- A display name is never the wire id, nor a mere respelling of it (case and
+  separators only) published as-is.
+- Names are unique per Creator. Two Creators may supply the same model name;
+  one Creator may not list two Models under one name. A dated or `preview`
+  suffix that distinguishes two Models is part of the name, never dropped.
+
+Name source, strongest first, is recorded in the audit:
+
+1. **provider** — a name authored in the provider template recipe
+   (`display_name`/`name`). Reviewed provider text; only separators and casing
+   are normalized.
+2. **pricing** — the maintained price card's `name` for this wire, accepted
+   only when it spells the same words as the wire id. It may respell
+   `qwen3.5-plus` as `Qwen 3.5 Plus`; it may not rename `deepseek-flash` to the
+   rolling target it currently routes to, and may not drop a `preview`/dated
+   suffix that distinguishes two Models.
+3. **wire** — mechanical normalization of the wire id.
+
+No source invents a marketing name: the brand table carries casing only, every
+entry evidenced by a spelling already in the price card or provider
+documentation. When neither a provider name nor a same-words price name
+exists, the mechanical form is published and the audit marks the row
+`wire`. An entry whose provenance cannot be established keeps its stored value
+and is marked unknown rather than guessed.
+
+The sync adopts the resolved name only for a catalog-derived stored value — the
+wire id, a respelling of it, or this wire's price-card name. Any other stored
+name is an owner edit and wins. `wire_identity_conflicts` reports one
+provider-scoped wire bound to two Models; that is a registration/identity
+decision, never repaired by renaming. Specifications:
+`tests/model_routing/test_model_display_names.py`.
+
+`display_name` is the MODEL's name. Recipes may author it; when none is
+authored, migration and the sync derive it mechanically (see "Model display
+names"). The sync replaces a catalog-derived stored name — the wire id, a
+respelling of it, or this wire's price-card name — and any other stored name is
+an owner edit and wins. It is deliberately separate from
 `MODEL_PRICING[wire_id].name`: a pricing row is keyed on the ids routed on the
 wire and exists so cost and display fall back sensibly, while a registry row
 names one Model. The two V4 Flash generations are the worked example —
@@ -2145,6 +2225,78 @@ reachability, not account-scoped authorization; automatic Codex grants belong
 in authenticated, account-scoped registration, not the generic probe path.
 Other providers retain positive recommendation behavior and revocation-history
 protection.
+
+### Chat supply in a provider catalogue
+
+A provider's OpenAI-compatible `/models` listing is a catalogue, not a chat
+roster. One listing can mix chat completions, embeddings, decision endpoints,
+and free-tier rows the vendor serves only inside its own client. `discovery`
+preserves the provider's declarations (`type`, the `api` face map and, for
+OpenCode Go, `go.monthly_usage`); `lib/model_info/catalog_supply.py` admits a
+row as chat supply only when the provider declares a chat face and, when plan
+usage is declared, a paid plan. Unknown face names fail open, so ordinary
+relays and local engines are unaffected.
+
+Discovery (probe/custom-provider creation) and the background catalog sync
+apply that filter. The automatic sync also withdraws a pending
+`csync-offering-` row it created earlier when the provider's current listing
+no longer declares it as chat supply; confirmed identities, curated Offerings
+and owner-created rows are never touched. An explicit
+`POST /providers/{id}/listed-models/import` imports only chat-usable rows. A
+provider-declared display name replaces a Model's raw-id placeholder (never an
+owner-chosen name). Problem: OpenCode Go's public catalogue listed 37 rows
+(27 paid chat models plus four free-tier, three decision and three embedding
+faces), so Tofu offered uncallable models and its 27/37 counts disagreed.
+Alternatives rejected: trusting every catalogue row, and pruning confirmed or
+owner rows to force agreement. Specifications:
+`tests/model_routing/test_catalog_supply.py`,
+`tests/providers/test_provider_catalog_sync.py` and
+`tests/model_routing/test_model_routing_discovered_provider.py`.
+
+### Subscription plans take members from their own listing
+
+Owner decision 2026-11-25. Problem: subscription logins published their
+members from a static roster. Codex and the OAuth logins already prefer a
+probe (remote catalogue, then last good, then a static table), but a plan-key
+subscription compiled its authored template at connect time
+(`lib/oauth/plan_accounts.py`), so a plan that shipped a model showed it late
+or never, and a plan that retired one kept routing an id no listing served.
+Decision: a plan-key subscription's members are the authored recipes the
+plan's own `GET /models` listing reports, and nothing else. The template still
+owns the capability facts (wire ids, context window, reasoning profile) for
+those ids; it never adds a member. A listed row no recipe authors joins only
+when that row *declares* chat supply — a non-chat-excluded `type`, a declared
+chat `api` face, or a non-empty paid-plan allowance
+(`lib/model_info/catalog_supply.declares_chat_supply`). An undeclared row, an
+embedding, decision, media or free-tier row is not chat supply, so a silent
+listing can never manufacture routable models. Candidates still pass the
+shared admission boundary: an unregistered identity stays provider-scoped
+(`pending_identity`) and a known identity without maintained facts is a
+non-callable draft. Probe availability, never a heuristic, picks the source:
+a successful listing is the member set and is recorded as that subscription's
+cold-start baseline; an unreachable endpoint falls back to that recorded
+listing, then to the authored roster, reported as `catalog_source`
+`probe` | `last_good` | `template`. Authored rows the listing no longer
+reports are withdrawn structurally, the same shape as the catalogue sync's
+own `csync-offering-` withdrawal: only rows the template authored are
+candidates, sync-owned pending rows keep their own withdrawal rule, and an
+Offering no recipe authors is owner supply. Reconciliation runs when a plan
+key is added (a fresh connect, or a key added to a cold-start template
+install) or replaced, on the Settings status read and on the existing
+catalogue-sync sweep; that sweep also refuses to add an undeclared plan row,
+and the user-tier template `record_probe_catalog` writes stores only declared
+chat rows, so a plan that declares nothing keeps its authored roster.
+Alternatives rejected: letting the listing add every eligible row (OpenCode
+Go lists 37 rows, 10 of them free-tier, decision, embedding or otherwise
+deliberately excluded), treating inferred capabilities as a declaration
+(`wan3.0-video` arrives as `text`), and replacing the whole access to drop
+the extras (that discards owner disables and grants for the models the plan
+still serves). A listing is member evidence, not key proof: some plan
+endpoints answer `/models` without authenticating, so key validity keeps its
+own existing check. Specifications: `tests/providers/test_plan_probe_supply.py`,
+`tests/model_routing/test_catalog_supply.py`,
+`tests/providers/test_subscription_catalog_baseline.py` and
+`tests/providers/test_provider_catalog_sync.py`.
 
 ### Oversized listings
 

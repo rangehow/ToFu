@@ -179,9 +179,6 @@ def test_run_task_resumes_on_the_accepted_model(
     monkeypatch.setattr(run_mod, 'run_root_agent_loop', run_loop)
     monkeypatch.setattr(run_mod, 'finalize_after_loop', lambda *a, **kw: None)
     monkeypatch.setattr(run_mod, 'finalize_task_lane', lambda *a, **kw: None)
-    import lib.tasks_pkg.input_translation as input_translation
-    monkeypatch.setattr(input_translation, 'apply_input_translation',
-                        lambda *a, **k: None)
     monkeypatch.setattr(run_mod, 'check_autopilot_kick', lambda task: False)
 
     task = _task(

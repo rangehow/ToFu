@@ -574,15 +574,40 @@ def _waiting_phase_fields(status, status_kind, *, label, secs, idle_secs):
                 f'No new model progress for {idle_secs}s '
                 f'({secs}s total) — {label} is still connected…',
                 {'model': label, 'elapsed': secs, 'idle': idle_secs})
-    if str(getattr(status, 'cooldown_cause', '') or '') == 'quota':
-        # Subscription/billing quota hold — the slot is parked for a
-        #   KNOWN reset (often hours/days). A bare "waiting for the
-        #   model" would mislabel it as an imminent-recovery stall.
-        return (Phase.WAITING_MODEL, 'stream.phase.waitingQuotaReset',
-                f'{label} subscription quota exhausted — retrying '
-                f'automatically while waiting for the usage window to reset '
-                f'(already {secs}s)…',
-                {'model': label, 'elapsed': secs})
+    _cooldown_cause = str(getattr(status, 'cooldown_cause', '') or '')
+    _hold_until = float(getattr(status, 'cooldown_until', 0.0) or 0.0)
+    if _cooldown_cause == 'quota' or (
+            _cooldown_cause and _hold_until > time.time()):
+        # Provider-named quota/usage window — the slot is parked for a
+        #   KNOWN reset (often hours). The frame names the reset clock and
+        #   whether the user can shorten the wait; the task keeps waiting and
+        #   continues automatically either way.
+        until = _hold_until
+        if until > time.time():
+            from lib.tasks_pkg.provider_wait import format_reset_clock
+            clock = format_reset_clock(until)
+            needs_action = bool(getattr(status, 'requires_user_action', False))
+            if needs_action:
+                detail = (
+                    f'{label} reached its upstream usage limit — waiting for '
+                    f'the quota window to reset at {clock} ({secs}s so far). '
+                    f'To resume sooner, recharge or upgrade; the task keeps '
+                    f'waiting either way and continues at the reset.'
+                )
+            else:
+                detail = (
+                    f'{label} reached its upstream usage limit — waiting for '
+                    f'the quota window to reset at {clock} ({secs}s so far). '
+                    f'The task continues automatically; no action is needed.'
+                )
+            return (Phase.WAITING_MODEL,
+                    'stream.phase.waitingQuotaResetAction' if needs_action
+                    else 'stream.phase.waitingQuotaReset',
+                    detail,
+                    {'model': label, 'elapsed': secs, 'until': clock})
+        from lib.tasks_pkg.provider_wait import wait_phase_fields
+        detail, key, args = wait_phase_fields({'model': label, 'providerNamed': False})
+        return Phase.WAITING_MODEL, key, detail, args
     if status_kind == 'waiting_headers':
         # No HTTP response yet: the provider has not answered the request.
         # Once headers arrive the model is connected but still silent, which
@@ -624,6 +649,31 @@ class _TransportWaitBeats:
             model=model,
             **({'toolCallId': tool_call_id} if tool_call and tool_call_id else {}),
         ))
+
+
+def _retire_attempt(task, text_deltas, tool_callback, base_content, base_thinking, log_prefix,
+                    reason=''):
+    """Discard a failed physical response without touching earlier rounds.
+
+    FloorRetry does not enter here: its first response remains the candidate
+    until the replacement is adopted.
+    """
+    text_deltas.discard_held_content()
+    # Tool-only responses can carry early work even without any prose.
+    callback_owner = getattr(tool_callback, '__self__', None)
+    retire_tools = getattr(callback_owner, 'on_provider_attempt_restart', None)
+    if callable(retire_tools):
+        retire_tools(reason=reason)
+
+    with task['content_lock']:
+        content, thinking = task['content'], task['thinking']
+        if (content, thinking) == (base_content, base_thinking):
+            return
+        task['content'], task['thinking'] = base_content, base_thinking
+    logger.info('%s conv=%s attempt-restart (%s): truncated discarded '
+                'partial attempt text content %d→%d, thinking %d→%d chars',
+                log_prefix, task.get('convId', ''), reason,
+                len(content), len(base_content), len(thinking), len(base_thinking))
 
 
 def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
@@ -691,6 +741,18 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
     _model_request_span = f'model:{_attempt_token}:{_model_request_ordinal}'
     _tag_digits = ''.join(character for character in str(tag) if character.isdigit())
     _activity_round_num = int(_tag_digits) if _tag_digits else None
+    # A fresh owner message/Retry is fresh evidence that a subscription quota
+    # may have been topped up since the last 429. Probe once at the turn's
+    # first round; background wakes and internal rounds keep their hold.
+    _probe_quota_reset = False
+    if _activity_round_num == 1 and task.get('_attended'):
+        try:
+            from lib.tasks_pkg.llm_fallback._refusal import turn_input_is_automatic
+            _probe_quota_reset = not turn_input_is_automatic(
+                body.get('messages') if isinstance(body, dict) else None)
+        except Exception as _probe_err:
+            logger.debug('[Task %s] quota-probe attribution failed: %s',
+                         task_log_tag(task.get('id')), _probe_err)
     from lib.tasks_pkg.round_evidence import round_evidence_turn
     _activity_turn = round_evidence_turn(task, _activity_round_num)
     _model_request_started_ms = int(time.monotonic() * 1000)
@@ -909,34 +971,8 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
         _on_request_diagnostic)
 
     def _on_attempt_restart(reason=''):
-        """A transport/dispatch-level retry discarded an in-flight attempt:
-        truncate the task's text accumulators back to this round's base so the
-        re-streamed attempt doesn't stack on the abandoned one's partial tail.
-        No-op when nothing was streamed this attempt (pure cooldown waits).
-        Deliberately NOT passed to the FloorRetry resend call — during resends
-        the first attempt's text is still the fallback content and must
-        survive unless a resend is adopted."""
-        _text_deltas.discard_held_content()
-        # Tool callbacks own execution-bearing state too. A discarded provider
-        # response must retire its early rows and quarantine its prefetch
-        # futures even when it emitted no prose (tool-only responses are common).
-        callback_owner = getattr(on_tool_call_ready, '__self__', None)
-        retire_tool_attempt = getattr(
-            callback_owner, 'on_provider_attempt_restart', None)
-        if callable(retire_tool_attempt):
-            retire_tool_attempt(reason=reason)
-
-        with task['content_lock']:
-            _c, _t = task['content'], task['thinking']
-            if _c == _round_base_content and _t == _round_base_thinking:
-                return
-            task['content'] = _round_base_content
-            task['thinking'] = _round_base_thinking
-        logger.info('%s conv=%s attempt-restart (%s): truncated discarded '
-                    'partial attempt text content %d→%d, thinking %d→%d chars',
-                    pfx, task.get('convId', ''), reason,
-                    len(_c), len(_round_base_content),
-                    len(_t), len(_round_base_thinking))
+        _retire_attempt(task, _text_deltas, on_tool_call_ready,
+                        _round_base_content, _round_base_thinking, pfx, reason)
 
     def _on_retry(attempt, reason='', status_code=0, *, attempt_model='',
                   provider_id='', strict_model=True):
@@ -1009,6 +1045,9 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
         _wait_beats.emit(status, _status_kind, _waiting_phase_fields(
             status, _status_kind, label=_label, secs=_secs, idle_secs=_idle_secs),
             model=_attempt_model or model)
+
+    from lib.tasks_pkg.provider_wait import provider_wait_publisher
+    _begin_provider_wait = provider_wait_publisher(task, model=model)
 
     # ── Consume unusable-stream force-rotate signal ──
     # If the previous round returned an empty/truncated stream,
@@ -1179,6 +1218,8 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
                 on_attempt_restart=_text_deltas.wrap_boundary(
                     _on_attempt_restart),
                 on_waiting=_text_deltas.wrap_boundary(_on_waiting),
+                probe_quota_reset=_probe_quota_reset,
+                provider_wait_scope=_begin_provider_wait,
             ))
         msg, finish_reason, usage = stream_result
         # Final flush shares the request failure/span-cleanup path.
@@ -1209,6 +1250,7 @@ def stream_llm_response(task, body, tag='', on_tool_call_ready=None,
             abort_check=_abort_check,
             on_retry=_on_retry, avoid_pairs=_avoid_pairs,
             on_waiting=_on_waiting,
+            provider_wait_scope=_begin_provider_wait,
             round_base_content=_round_base_content,
             round_base_thinking=_round_base_thinking,
             stream_result=stream_result,

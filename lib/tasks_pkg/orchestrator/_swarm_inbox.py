@@ -106,6 +106,12 @@ def drain_and_inject_inbox(
             _steer_items = take_steers(
                 task, _drain_inbox(_swarm_key, modes=['user-steer']))
             if _steer_items:
+                # The send command enqueued the owner's authored text without
+                # waiting on the translator. Translate at this model boundary,
+                # where the running Turn's worker (not the browser request)
+                # pays the latency and the model still reads English.
+                from lib.tasks_pkg.input_translation import translate_steer_items
+                translate_steer_items(task, _steer_items)
                 # A real human steer redirects the turn: the breaker's
                 # consecutive-identical chain measured an UNATTENDED loop and
                 # no longer applies (dsh repeat-guard semantics).

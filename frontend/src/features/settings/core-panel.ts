@@ -11,16 +11,18 @@
 
 import { featureRegistry } from '../../feature-registry';
 import {activateIndependentSettingsTab} from './tab-activation';
-import {syncAntigravitySettingsTab} from './antigravity-card';
+import {syncAntigravityAccountTab} from './antigravity-card';
+import {syncAntigravityPromptTab} from './antigravity-prompt-card';
 import {syncSubscriptionTab} from './subscription-navigation';
 import {isMessagingPlatform, openMessagingPlatform} from './messaging-platforms';
 import {notifyMcpSettingsVisibility} from './mcp-settings-reads';
 import { loadModelRoutingAuthority, refreshCommittedModelRouting, persistModelRoutingNow } from './model-routing-authority';
 import type { ModelRoutingAuthorityPorts, ModelRoutingModelRow } from './model-routing-authority';
-import {beginSettingsReadSession, currentSettingsReadSession} from './panel-read-session';
+import {beginSettingsReadSession, currentSettingsReadSession, type SettingsReadSession} from './panel-read-session';
 import {loadServerConfig, type CoreServerConfig} from './server-config-reader';
 import {renderSettingsDesktopCard, renderSettingsClientInfo} from './client-downloads';
 import { _i18nLang, t } from '../../i18n';
+import { resolveProviderIdentity, providerIdentityLabel } from '../../core/provider-identity';
 
 interface ProjectedModelEntry {
   model: ModelRoutingModelRow & {
@@ -40,6 +42,7 @@ interface ProjectedModelEntry {
 }
 
 type CorePanelGlobals = Window & ModelRoutingAuthorityPorts & {
+  Api?: {oauth?: {status(options: {signal?: AbortSignal; query?: Record<string, unknown>}): Promise<unknown>}};
   config?: Record<string, unknown>;
   _featureFlags?: {
     trading_enabled?: boolean;
@@ -105,6 +108,13 @@ function getAllModels(): ProjectedModelEntry[] {
   if (!routing) return result;
   const providers = new Map((routing.providers || []).map((row) => [row.provider_id, row] as const));
   const accesses = new Map((routing.provider_accesses || []).map((row) => [row.provider_access_id, row] as const));
+  const baseUrls = new Map<string, string[]>();
+  for (const connection of routing.connections || []) {
+    if (!connection.provider_access_id || !connection.base_url) continue;
+    const urls = baseUrls.get(connection.provider_access_id) || [];
+    urls.push(connection.base_url);
+    baseUrls.set(connection.provider_access_id, urls);
+  }
   const models = new Map((routing.models || []).map((row) => [
     (row.creator_id || '') + '\0' + (row.model_id || ''), row,
   ] as const));
@@ -129,11 +139,16 @@ function getAllModels(): ProjectedModelEntry[] {
       offering_id: offering.offering_id,
       pending_identity: false,
     });
+    const identity = resolveProviderIdentity({
+      providerId: provider.provider_id, name: provider.name,
+      displayName: access.display_name, brand: provider.brand,
+      baseUrls: baseUrls.get(access.provider_access_id) || [],
+    });
     const projectedProvider = {
       id: provider.provider_id,
       provider_id: provider.provider_id,
-      name: access.display_name || provider.name || provider.provider_id,
-      brand: provider.brand || '',
+      name: providerIdentityLabel(identity, t),
+      brand: identity.brand,
       enabled: (access.enabled as boolean | undefined) !== false,
     };
     result.push({
@@ -178,7 +193,8 @@ function switchSettingsTab(tabId: string): void {
     panel.classList.toggle('active', panel.id === 'settingsTab_' + tabId);
   });
   notifyMcpSettingsVisibility();
-  syncAntigravitySettingsTab(tabId);
+  syncAntigravityAccountTab(tabId);
+  syncAntigravityPromptTab(tabId);
   syncSubscriptionTab(tabId);
   activateIndependentSettingsTab(tabId);
   if (tabId === 'speech' && typeof bridge._refreshSttStatus === 'function') {
@@ -192,6 +208,20 @@ function switchSettingsTab(tabId: string): void {
    * that a repaint would drop. */
   if (tabId === 'models' && typeof bridge._renderModelCatalogTab === 'function') {
     bridge._renderModelCatalogTab();
+  }
+}
+
+async function refreshSubscriptionCatalogs(session: SettingsReadSession): Promise<void> {
+  const bridge = globals();
+  try {
+    // One explicit owner-initiated status read settles every connected
+    // subscription's /models supply before the authority is read.
+    await bridge.Api?.oauth?.status({
+      signal: session.scope.signal,
+      query: {provider: 'codex'},
+    });
+  } catch (error) {
+    bridge.debugLog?.('[Settings] Subscription catalog refresh failed: ' + String(error), 'warning');
   }
 }
 
@@ -297,7 +327,8 @@ function openSettings(): void {
   // Load the owner model-routing authority independently from miscellaneous
   // server settings.  The two reads may run together, but only v2 is allowed
   // to populate the provider/model editor.
-  const modelRoutingLoad = loadModelRoutingAuthority();
+  const modelRoutingLoad = refreshSubscriptionCatalogs(session).then(
+    () => loadModelRoutingAuthority());
   void loadServerConfig(session).then(async (cfg) => {
     await modelRoutingLoad;
     if (!session.isCurrent()) return;

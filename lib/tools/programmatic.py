@@ -129,7 +129,7 @@ def local_programmatic_tool_names(tools: Any) -> set[str]:
             continue
         name = function.get('name')
         if isinstance(name, str) and name.strip() and name not in {
-                'execute_tools', 'execute_program', 'search_tools'}:
+                'execute', 'execute_tools', 'execute_program', 'search_tools'}:
             names.add(name)
     return names
 
@@ -153,7 +153,7 @@ def programmatic_tier(model: str = '', *, provider_id: str = '',
 def local_ptc_guidance(tier: str, eligible: list[str] | tuple | set) -> str:
     """Return byte-stable routing text for the local backend.
 
-    The text is spliced into the provider-bound ``execute_tools`` schema, which
+    The text is spliced into the provider-bound ``execute`` schema, which
     is part of the cached request prefix.  It therefore depends only on the
     stable tier. ``eligible`` is accepted for hosted-PTC activation diagnostics
     and caller compatibility, but names are deliberately not interpolated:
@@ -167,10 +167,11 @@ def local_ptc_guidance(tier: str, eligible: list[str] | tuple | set) -> str:
             'JavaScript may call any task-executable tool. '
             f'{_LOCAL_CHILD_AUTHORITY_NOTE} A program reduces data; '
             'tools.observe returns uncertainty to the model. Direct calls suit '
-            'per-result judgment; batch independent calls with execution=parallel.')
+            'per-result judgment; batch independent calls into one calls array, '
+            'which the pipeline runs in parallel.')
     return (
         f'{_LOCAL_CHILD_AUTHORITY_NOTE} Batch independent calls into one calls '
-        'array with execution=parallel.')
+        'array; the pipeline runs them in parallel.')
 
 
 def eligible_programmatic_tool_names() -> set[str]:

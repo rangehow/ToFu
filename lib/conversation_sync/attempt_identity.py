@@ -11,11 +11,16 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+try:
+    import tofu_conversation_sync as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 
 _NON_AUTHORITY_TASK_FLAGS = ("_inline_messages", "_vu_subtask")
 
 
-def is_conversation_attempt(context: Mapping[str, Any] | None) -> bool:
+def _python_is_conversation_attempt(context: Mapping[str, Any] | None) -> bool:
     """Return whether *context* owns a complete turn/attempt identity.
 
     Inline and virtual-user carrier tasks are transport holders, not turn
@@ -33,7 +38,7 @@ def is_conversation_attempt(context: Mapping[str, Any] | None) -> bool:
     )
 
 
-def persisted_result_is_conversation_attempt(
+def _python_persisted_result_is_conversation_attempt(
     metadata: Mapping[str, Any] | None,
 ) -> bool:
     """Recognize persisted executor rows without a redundant mode marker."""
@@ -49,3 +54,35 @@ __all__ = [
     "is_conversation_attempt",
     "persisted_result_is_conversation_attempt",
 ]
+
+def _native_text(value: Any) -> str | None:
+    return None if not value else str(value)
+
+
+def is_conversation_attempt(context: Mapping[str, Any] | None) -> bool:
+    """Return whether *context* owns a complete turn/attempt identity."""
+    if not isinstance(context, Mapping):
+        return False
+    if _native is not None:
+        return _native.is_conversation_attempt(
+            _native_text(context.get('_turnId')),
+            _native_text(context.get('_attemptId')),
+            bool(context.get('_inline_messages')),
+            bool(context.get('_vu_subtask')),
+        )
+    return _python_is_conversation_attempt(context)
+
+
+def persisted_result_is_conversation_attempt(
+    metadata: Mapping[str, Any] | None,
+) -> bool:
+    """Recognize persisted executor rows without a redundant mode marker."""
+    if not isinstance(metadata, Mapping):
+        return False
+    if _native is not None:
+        return _native.persisted_result_is_conversation_attempt(
+            _native_text(metadata.get('turnId')),
+            _native_text(metadata.get('attemptId')),
+        )
+    return _python_persisted_result_is_conversation_attempt(metadata)
+

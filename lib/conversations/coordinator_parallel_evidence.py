@@ -34,6 +34,7 @@ def _records(documents):
 
 
 def _candidates(store, scope, head, latest_id, principal):
+    from .coordinator_progress import board_task_keys
     repository = store.repo
     page = store.query('list', collection='indexes', prefix='assignments:order:',
                        after_key='', reverse=True, limit=SPEC['limits']['pageRows'])
@@ -52,7 +53,7 @@ def _candidates(store, scope, head, latest_id, principal):
     documents = store.get_many(('assignments', entry['value']['id']) for entry in page)
     records = _records(documents)
     candidates = []
-    keys = set(head.get('taskKeys', ()))
+    keys = set(board_task_keys(head))
     for entry in page:
         ident = entry['value']['id']
         row = records['assignments', ident]
@@ -73,15 +74,21 @@ def _candidates(store, scope, head, latest_id, principal):
 
 
 def _hydrate(store, scope, head, principal, documents, records, candidates):
+    from .coordinator_progress import board_task_keys
     from lib.project_dispatch.service import ProjectDispatchService
     from .coordinator_work_evidence import _phase
     repository = store.repo
-    keys = set(head.get('taskKeys', ()))
+    keys = set(board_task_keys(head))
     points = store.get_many(point for row, budget, source in candidates for point in (
         ('requestBudgets', budget), ('coordinatorSettlements', source)))
     records.update(_records(points))
     documents.update(points)
     service = ProjectDispatchService(repository)
+    try:
+        evidence = service.settlement_evidence([row for row, _, _ in candidates])
+    except Exception:
+        logger.debug('Older-request evidence batch unavailable', exc_info=True)
+        evidence = None
     groups, witnesses = {}, []
     for row, budget_id, source in candidates:
         budget = records['requestBudgets', budget_id]
@@ -96,7 +103,8 @@ def _hydrate(store, scope, head, principal, documents, records, candidates):
         try:
             admission = repository._admission(row)
             repository.validate_own(admission, value=value)
-            view = service._view(row, settlement_only=True, diagnostic_receipts=True)
+            view = service._view(row, settlement_only=True, diagnostic_receipts=True,
+                                 evidence=evidence)
             phase = _phase(view)
             repository.validate_own(admission, value=value)
         except Exception:
@@ -114,7 +122,7 @@ def _hydrate(store, scope, head, principal, documents, records, candidates):
     return groups, witnesses
 
 
-def read_additional(repository, scope, head, latest_id, principal):
+def read_additional(repository, scope, head, latest_id, principal, *, witness=None):
     from lib.project_dispatch.segmented import SegmentedDispatch
     store = SegmentedDispatch(repository)
     try:
@@ -124,14 +132,27 @@ def read_additional(repository, scope, head, latest_id, principal):
         from lib.project_dispatch.service import ProjectDispatchService
         groups, witnesses = _hydrate(store, scope, head, principal, documents, records, candidates)
         service = ProjectDispatchService(repository)
-        for row, value, view in witnesses:
+        def still_valid(row, value, view):
             repository.validate_own(repository._admission(row), value=value)
-            if service._view(row, settlement_only=True, diagnostic_receipts=True) != view:
+            return service._view(row, settlement_only=True, diagnostic_receipts=True) == view
+
+        if witness is None:
+            if any(not still_valid(row, value, view) for row, value, view in witnesses):
                 return []
-        # Include absent settlement documents: a concurrent needs_user settlement
-        # can leave every Worker running and must still retire the positive set.
-        if store.get_many(documents) != documents:
-            return []
+            if store.get_many(documents) != documents:
+                return []
+        else:
+            # Only emitted rows depend on these documents. Unrelated candidates
+            # and missing budgets must not invalidate an otherwise valid subset.
+            selected = set()
+            for row, value, view in witnesses:
+                delegation = row['request']['delegation']
+                selected.update({('assignments', row['id']),
+                                 ('requestBudgets', delegation['policy']['requestBudgetId']),
+                                 ('coordinatorSettlements', delegation['attemptId'])})
+                witness.checks.append(lambda row=row, value=value, view=view: still_valid(row, value, view))
+            # Absent settlement documents are significant witnesses too.
+            witness.observe(repository, {identity: documents[identity] for identity in selected})
         return list(groups.values())
     except Exception:
         logger.debug('Older-request subset unavailable', exc_info=True)

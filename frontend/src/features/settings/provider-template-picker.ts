@@ -92,18 +92,26 @@ export function createProviderTemplatePicker(ports: Ports) {
     const note = node('p', t('providerCatalog.notice'), 'stg-provider-catalog-note');
     note.id = 'stgTemplateNotice';
     dialog.setAttribute('aria-describedby', note.id);
+    const searchField = node('div', '', 'stg-provider-catalog-search');
     const search = doc.createElement('input');
     search.type = 'search';
     search.placeholder = t('providerCatalog.search');
     search.setAttribute('aria-label', t('providerCatalog.search'));
+    const searchIcon = doc.createElement('span');
+    searchIcon.className = 'stg-provider-catalog-search-icon';
+    searchIcon.setAttribute('aria-hidden', 'true');
+    searchIcon.innerHTML = '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7" cy="7" r="4.25"/><path d="m10.25 10.25 3 3"/></svg>';
+    searchField.append(searchIcon, search);
     const filters = node('div', '', 'stg-provider-catalog-filters');
     filters.setAttribute('role', 'group');
     filters.setAttribute('aria-label', t('providerCatalog.categories'));
-    const status = node('p', '');
+    const status = node('p', '', 'stg-provider-catalog-status');
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
+    const toolbar = node('div', '', 'stg-provider-catalog-toolbar');
+    toolbar.append(filters, status);
     const results = node('div', '', 'stg-provider-catalog-results');
-    dialog.append(header, note, search, filters, status, results);
+    dialog.append(header, note, searchField, toolbar, results);
     overlay.append(dialog);
     doc.body.append(overlay);
     trigger.setAttribute('aria-expanded', 'true');
@@ -158,7 +166,7 @@ export function createProviderTemplatePicker(ports: Ports) {
     search.focus();
 
     function showDiscovery(row: ProviderTemplate) {
-      search.hidden = filters.hidden = true;
+      searchField.hidden = filters.hidden = true;
       results.replaceChildren();
       status.textContent = row.name;
       const form = doc.createElement('form');
@@ -171,7 +179,7 @@ export function createProviderTemplatePicker(ports: Ports) {
       const submit = button(t('providerCatalog.discoverAdd'), () => undefined);
       submit.type = 'submit';
       const back = button(t('providerCatalog.back'), () => {
-        key.value = ''; search.hidden = filters.hidden = false; render(); search.focus();
+        key.value = ''; searchField.hidden = filters.hidden = false; render(); search.focus();
       });
       form.append(node('p', t('providerCatalog.discoveryNotice')),
         node('p', row.base_url || ''), label, submit, back);
@@ -203,7 +211,8 @@ export function createProviderTemplatePicker(ports: Ports) {
       for (const filter of Array.from(filters.querySelectorAll<HTMLButtonElement>('button'))) {
         const key = filter.dataset.category as Category | 'all';
         const count = matches.filter(row => key === 'all' || templateCategory(row) === key).length;
-        filter.textContent = `${t('providerCatalog.' + key)} (${count})`;
+        filter.textContent = t('providerCatalog.' + key);
+        filter.classList.toggle('is-empty', rows.length > 0 && key !== 'all' && count === 0);
         filter.setAttribute('aria-pressed', String(category === key));
       }
       results.replaceChildren();
@@ -214,7 +223,8 @@ export function createProviderTemplatePicker(ports: Ports) {
         const group = visible.filter(row => templateCategory(row) === key);
         if (!group.length) continue;
         const section = node('section', '', 'stg-provider-catalog-group');
-        section.append(node('h3', `${t('providerCatalog.' + key)} (${group.length})`));
+        // The active filter chip already names the only visible group.
+        if (category === 'all') section.append(node('h3', `${t('providerCatalog.' + key)} (${group.length})`));
         const grid = node('div', '', 'stg-provider-catalog-grid');
         for (const row of group) {
           // Compact tile: brand mark + name only. Seed metadata still powers

@@ -4,7 +4,7 @@ import { ApiError } from '../../api/transport';
 import { createDevicesClient } from './client';
 import { createDevicesStore, type PushPorts } from './live';
 import {
-  projectFleet, summarizeFleet, tierChipState, type DevicePermissions, type FleetSources, type Tiers, type WireNode, type WireBrowserClient,
+  capabilityAvailability, projectFleet, summarizeFleet, tierChipState, type DevicePermissions, type FleetSources, type Tiers, type WireNode, type WireBrowserClient,
 } from './model';
 
 const tiers = (on: Array<keyof Tiers>): Tiers => ({
@@ -105,6 +105,31 @@ describe('tierChipState', () => {
   it('falls back to what the device declared without claiming the Home allows it', () => {
     expect(tierChipState(base, 'write')).toBe('unknown-home');
     expect(tierChipState(base, 'gui')).toBe('device-off');
+  });
+});
+
+describe('capabilityAvailability', () => {
+  const base = projectFleet(sources()).rows.find(row => row.nodeId === 'n1')!;
+  it('names the side that blocks each capability', () => {
+    const row = { ...base, permissions: permissions('n1', tiers(['read', 'write', 'gui']), tiers(['read', 'write'])) };
+    expect(capabilityAvailability(row)).toEqual({
+      on: ['read', 'write'],
+      off: [
+        { tier: 'exec', reason: 'home' },
+        { tier: 'gui', reason: 'device' },
+        { tier: 'egress', reason: 'home' },
+        { tier: 'codex_login', reason: 'home' },
+      ],
+    });
+  });
+  it('separates a device switch that is off from a capability the device never declared', () => {
+    const partial = node({ tiers: { read: true, write: true, exec: true, egress: true } });
+    const declared = projectFleet(sources({ nodes: { state: 'ok', value: [partial] } }))
+      .rows.find(row => row.nodeId === 'n1')!;
+    const row = { ...declared, permissions: permissions('n1', tiers(['read', 'write', 'gui', 'egress']), tiers(['read', 'write'])) };
+    const { off } = capabilityAvailability(row);
+    expect(off).toContainEqual({ tier: 'gui', reason: 'unsupported' });
+    expect(off).toContainEqual({ tier: 'egress', reason: 'device' });
   });
 });
 

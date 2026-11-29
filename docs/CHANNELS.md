@@ -312,7 +312,16 @@ provider message ID
 and client UUID for echo suppression and recall. Messages are sent as markdown
 (大象 quote replies through `reply_message`; GitHub has no quote replies, so
 `reply_to` is refused there). Each running adapter registers one executor per
-(owner, channel) and executes only its own channel's items. A send that
+(owner, channel) and executes only its own channel's items. A queued enqueue
+wakes that executor in the same process immediately. When a Turn settles in an
+API host or execution shard while the adapters live in the resident
+scheduled-jobs owner, ``outbox.kick`` sends one ``channel_outbox_wake`` over
+the private execution control
+([`contracts/command_control_v1.json`](../contracts/command_control_v1.json))
+so the resident owner wakes its process-local executors at settlement. A
+missing wake only leaves the durable item for the existing supervisor
+reconciliation tick; it never changes reply policy, approvals or user state,
+and introduces no polling interval, batch window or cooldown. A send that
 settles `failed` or `unknown` also becomes one Router Watchdog fault signal per
 item and state ([ROUTER.md](ROUTER.md) R7); the outbox's own handling is
 unchanged. Router-generated receipts, content, progress, replies and terminal
@@ -1098,7 +1107,8 @@ conversation saw neither the content nor what kind of message arrived.
   The outcome is recorded on the event (`media`), so the replay of an unrouted
   event reuses it. A failed download or store is an outcome shown in the turn
   (`failed` with its reason), never a silent drop; a lost bridge raises and
-  replays (C1).
+  replays (C1). An adapter may mark a failure retryable: that item is tried
+  again when an unrouted event is replayed, while other failures are reused.
 - **Download.** Only through the session's own bridge (`download`: no new
   process, login or token mint), only for URLs under the Web SDK's own file
   hosts (`x-dx.fileUrlPrefixes`, `http.common.ts` `DX_FILE_URL.online`), with
@@ -1562,6 +1572,51 @@ using them get restricted or banned.
     A durable claim token fences submission and results, and a deferral clears
     the token and requeues the part in one CAS. Text-only items
     retain their existing retry behavior.
+  - **Account state and bridge hosting are different facts** (`outbox.bridge_state`,
+    `outbox.require_bridge`; C14 "the status says the real reason").
+    `status.state` is durable, written by the hosted session: `connected` means
+    its platform connection came up, not that a bridge is hosted now, and a
+    crashed host leaves it stale. The owner-wide bridge is live executor
+    registration: `running` when this process or the resident scheduled-jobs
+    owner holds the channel's executor, `not_hosted` when a scheduled-jobs
+    host answers that it holds none, and `unknown` when no hosting process
+    could be asked. A reader process never publishes its own empty registry
+    as the owner's state: on 2026-11-26 the Router process read `connected`
+    beside `not_hosted` while the resident `wechat-outbox` session was sending
+    successfully. `channel_send` refuses a bot-channel send before enqueue
+    unless the bridge is `running`: `channel_bridge_not_hosted` (or
+    `channel_bridge_unverified`) names 设置 → 消息平台 → the channel and asks
+    the owner to reconnect, so no work is recorded that no process can carry.
+    The Router's status view reports `bridge`, `bridge_scope`, `can_send` and
+    `send_refusal`; `connected` alone is never `can_send`. An overlay adapter
+    whose bridge state is only its own process's view publishes
+    `bridge_scope: process`, so it is not read as the owner's.
+  - **A refusal keeps the provider's own words.** The item's `error` is the
+    typed code; `errorDetail` holds the sender's own text (for example iLink's
+    `sendmessage returned -2: prepare failed`). `invalid_input` therefore
+    always means the provider refused this message, never that no bridge
+    could carry it; a Watchdog outbox signal carries the same text.
+  - **微信 refusals are read from the provider's answer and the account's own
+    facts, not guessed from one code.** iLink's protocol reference publishes
+    no error table; the reason is the provider's own answer. iLink uses `-2`
+    for more than one refusal, so only `-2` with `errmsg=prepare failed` is
+    `context_expired`:
+    the chat's stored `context_token` is stale because the chat has not
+    written for a long time (iLink does not document the lifetime; observed
+    after about 20 hours without an inbound message). The login session is
+    still valid (`status.state` stays
+    `connected`; `-14` or HTTP 401/403 is `auth_failed` and does mean a new QR
+    login). Recovery for `context_expired` is the peer's next message to the
+    bot, which stores a fresh token (`BotSession.deliver` → `remember_reply`),
+    then a new send; a QR re-login does not help. Other `-2` reasons stay
+    `invalid_input` with their provider text. A refusal of only one item while
+    a minimal text send succeeds after a fresh inbound is a content or type
+    limit; an attachment that fails before `sendmessage` is
+    `attachment_rejected`/`not_connected`, not a chat-context refusal. A
+    refused bridge or network path is refused before enqueue or reported
+    `not_connected`/`unknown`; a provider `-2` with `errmsg` proves the request
+    reached iLink. `getupdates` working with the same headers rules out a
+    version/header refusal.
   - The shared outbox view separates personal 微信 send evidence from queue
     state. A queued item has no positive acceptance evidence. A `sent` item
     reports `deliveryEvidence: acceptance_unverified`: recorded as sent,
@@ -1592,15 +1647,25 @@ using them get restricted or banned.
     read-only lookup, not iLink acceptance, handset receipt, or deployment.
   - Incoming FILE items with a supported encrypted CDN reference and declared
     length retain the original through C9; incomplete references are visibly
-    unavailable. AES-ECB padding and length checks detect malformed transfers
-    but do not authenticate the original bytes. A quote of a file shows only
-    metadata, not an extra download.
-    Quoted text remains separate from the sender's instruction (C13).
+    unavailable. Incoming IMAGE items (type 2) are C9 media too: the pinned
+    protocol's `image_item.aeskey` is a bare 32-hex key and takes precedence
+    over `media.aes_key`, so the adapter converts it to the base64 form the
+    downloader accepts; `mid_size` is the original ciphertext length; an image
+    with neither key is plaintext bytes, as the protocol specifies. Images
+    download through the session's media port and become Turn attachments.
+    A malformed payload, invalid key, unsupported encryption type, untrusted
+    or missing CDN reference, failed transfer, size mismatch or failed
+    decryption is a visible `failed` media with its reason and a retry mark,
+    never an `[image]` placeholder that hides the loss; a later replay of the
+    unrouted event retries it. AES-ECB padding and length checks detect
+    malformed transfers but do not authenticate the original bytes. A quote of
+    a file or image shows only metadata, not an extra download. Quoted text
+    remains separate from the sender's instruction (C13).
   - Native outbound quotes are unsupported on personal 微信. The tool returns
     `reply_to_unsupported`; omit `reply_to` for a separate plain reply. Automatic
     receipts and final answers to bot command chats remain unquoted. Tencent's
     [pinned iLink protocol](https://github.com/Tencent/openclaw-weixin/blob/c6643f6f0ac03574eb126f2d69569ea4267cc3c6/docs/protocol.md)
-    documents FILE and inbound references; its
+    documents FILE, IMAGE and inbound references; its
     [collaborator's clarification](https://github.com/Tencent/openclaw-weixin/issues/24#issuecomment-4618839018)
     explicitly rules out native bot quote sends. Do not serialize a speculative
     outbound `ref_msg` or substitute a filename for a successful file send.
@@ -1640,6 +1705,17 @@ using them get restricted or banned.
   tick holds; a session that tick registers afterwards is asked as it
   registers), and the background-service stop joins them. The Router Watchdog
   reads each bot channel's bridge state.
+  A poller that ends withdraws its own outbox executor before it signals
+  stopped, rather than advertising a dead bridge until the next scheduler
+  tick. An old session can remove only its own callback, never a replacement's.
+  The supervisor still joins the old session before starting another; a
+  network-route exhaustion is not a credential refusal. *Problem:* the
+  previous callback survived a failed poll until the next reconcile, so
+  `bridge=running` could coexist with a dead session and `status=error`.
+  *Decision:* retire the session's exact executor on exit or stop. Alternatives
+  rejected: treating the durable status as proof of process liveness; blindly
+  removing whichever callback is currently registered; reconnecting or
+  replaying a message on the failing request path.
 - **Stopping ends every wait of the run thread.** `BotSession.request_stop`
   signals the session and closes the transport on a thread of its own, waiting
   for nothing (a WebSocket `close()` waits for the platform's closing
@@ -1679,9 +1755,9 @@ using them get restricted or banned.
   restricted or banned.
 - DingTalk Stream, Telegram and Slack Socket Mode for now: not requested.
   Each can follow the same `bots/` port.
-- Downloading images and files: each platform encrypts media its own way,
-  and some URLs expire within minutes. The owner's instructions arrive as
-  text or voice transcripts.
+- Downloading images and files from QQ and 企业微信: each platform encrypts
+  media its own way, and some URLs expire within minutes. The owner's
+  instructions arrive as text or voice transcripts.
 - A configured owner ID instead of pairing: IDs are per-bot pseudonyms.
 - Own timeouts, retry counts or poll intervals (constraint 5): the
   platforms' documented heartbeat, long-poll hold and reply windows suffice.
@@ -1696,8 +1772,8 @@ using them get restricted or banned.
 - 微信 ClawBot is still rolling out, so it may be missing from 插件. It
   replies only in a private chat that has written to it, and Tencent may
   limit its scale or frequency.
-- None of the three delivers images or files to Tofu, only a description of
-  them.
+- 微信 delivers inbound images and FILE items to Tofu through C9; QQ and
+  企业微信 deliver only a description of their attachments.
 
 **Owner setup** (after a restart):
 - 企业微信:

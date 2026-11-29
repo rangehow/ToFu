@@ -6,7 +6,7 @@ import { buildProjectContinuityEndpoints } from './project-continuity';
 import type { CoordinatorProgressHistoryGroup, CoordinatorProgressHistoryPage, LeadDeliverablePage } from '../project-coordination.generated';
 
 import type { CoordinatorConversationPage, CoordinatorReportState, CoordinatorReportReadRequest, CoordinationBinding, CoordinatorProgressState, ProjectMessagePage } from '../project-coordination.generated';
-import type { RouterInstruction, RouterInstructionPage, RouterOwnerDelegationState, RouterProjectsPage,
+import type { RouterInstruction, RouterInstructionPage, RouterProjectsPage,
   RouterState, RouterWatchdogState } from '../router.generated';
 
 import type { ProjectDispatchRequest, ProjectDispatchRetry, ProjectDispatchRevoke,
@@ -114,12 +114,15 @@ export function createProjectEndpoints(ports: EndpointPorts) {
         { query: { path, ...query }, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
     // One page of a lead's deliverables, newest first, optionally one task's (a task key, or 'other');
     // every page summarises the items per task (docs/PROJECT_COORDINATION.md, Lead deliverables).
+    // No client deadline: the first projection of a lead's deliverables walks its lane (8-18 s on a loaded
+    // host, docs/PROJECT_COORDINATION.md "Lead deliverables"); aborting it at the coordination read deadline
+    // showed "unreadable" for a read that was still making progress and discarded the server's warm-up. The
+    // caller's own lifetime signal still cancels a read whose panel was left.
     leadDeliverables: (conversationId: string, path: string, query: { cursor?: string; task?: string } = {},
       signal?: AbortSignal) =>
       get<LeadDeliverablePage>('/api/v4/project/coordination/deliverables',
         { query: { conversationId, ...(path ? { path } : {}), ...(query.cursor ? { cursor: query.cursor } : {}),
-          ...(query.task ? { task: query.task } : {}) }, signal,
-          timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
+          ...(query.task ? { task: query.task } : {}) }, signal, onError: 'throw' }),
     markCoordinatorReportRead: (body: CoordinatorReportReadRequest) =>
       post<CoordinatorReportState>('/api/v4/project/coordination/reports/read', body, { onError: 'throw' }),
     coordinationMessages: (path: string, conversationId: string, beforeId = '') =>
@@ -174,14 +177,6 @@ export function createProjectEndpoints(ports: EndpointPorts) {
     routerProjects: (cursor?: string, signal?: AbortSignal) =>
       get<RouterProjectsPage>('/api/v4/router/projects',
         { query: cursor ? { cursor } : {}, signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
-    // The owner's delegation to the main coordinator (docs/ROUTER.md R9): only the
-    // owner's own browser session grants it; any owner request revokes it.
-    routerOwnerDelegation: (signal?: AbortSignal) =>
-      get<RouterOwnerDelegationState>('/api/v4/router/owner-delegation',
-        { signal, timeout: COORDINATION_READ_TIMEOUT_MS, onError: 'throw' }),
-    setRouterOwnerDelegation: (granted: boolean) =>
-      post<RouterOwnerDelegationState>('/api/v4/router/owner-delegation', { granted },
-        { headers: { 'Idempotency-Key': ports.newIdempotencyKey() }, onError: 'throw' }),
     // The office facts snapshot (docs/PROJECT_COORDINATION.md "Office team facts"): its
     // streamId and seq order the office.fact push frames that follow it. No client deadline: a
     // cold baseline answers when the server's single-flight first pass ends (13-20 s on

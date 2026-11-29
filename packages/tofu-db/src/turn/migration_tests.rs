@@ -169,6 +169,47 @@ fn turn_snapshot_preserves_identity_indexes_and_header_advancement() {
 }
 
 #[test]
+fn turn_restore_accepts_the_live_presentation_identity_bound_without_truncating() {
+    let (_, mut database) = prepared();
+    create_conversation(&mut database, "conversation");
+    let bound = crate::generated_tofudb_ir::MAX_TURN_PRESENTATION_ID_CHARACTERS;
+    assert_eq!(bound, 512);
+    // The production identity observed in the 7.66 GiB source snapshot.
+    let production = format!(
+        "steer-requeue:injection:user-steer:router-watchdog-review:{}:output",
+        "0123456789abcdef".repeat(4)
+    );
+    assert_eq!(production.chars().count(), 129);
+    let accepted = [
+        ("turn-bound-128", "p".repeat(128)),
+        ("turn-bound-129", production),
+        ("turn-bound-512", "p".repeat(512)),
+    ];
+    for (ordinal, entry) in accepted.into_iter().enumerate() {
+        let (turn_id, presentation_id) = entry;
+        let ordinal = ordinal as u64;
+        let mut document = snapshot(turn_id, "conversation", "main", ordinal, 9_000 + ordinal);
+        document["presentation_id"] = json!(presentation_id);
+        assert_eq!(
+            import(&mut database, document.clone()).unwrap()["inserted"],
+            true
+        );
+        assert_eq!(point(&mut database, "conversation", turn_id), document);
+    }
+    let mut too_long = snapshot("turn-bound-513", "conversation", "main", 3, 9_100);
+    too_long["presentation_id"] = json!("p".repeat(513));
+    assert_eq!(
+        import(&mut database, too_long).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        point(&mut database, "conversation", "turn-bound-513"),
+        Value::Null
+    );
+    assert_eq!(catalog(&mut database).len(), 3);
+}
+
+#[test]
 fn turn_snapshot_rejects_divergence_cross_owner_and_missing_conversation() {
     let (_, mut database) = prepared();
     create_conversation(&mut database, "conversation");

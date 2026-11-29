@@ -9,14 +9,17 @@
 import hljsC from 'highlight.js/lib/languages/c';
 import hljsCpp from 'highlight.js/lib/languages/cpp';
 import hljsCsharp from 'highlight.js/lib/languages/csharp';
+import hljsCss from 'highlight.js/lib/languages/css';
 import hljsGo from 'highlight.js/lib/languages/go';
 import hljsGraphql from 'highlight.js/lib/languages/graphql';
+import hljsIni from 'highlight.js/lib/languages/ini';
 import hljsJava from 'highlight.js/lib/languages/java';
 import hljsKotlin from 'highlight.js/lib/languages/kotlin';
 import hljsLatex from 'highlight.js/lib/languages/latex';
 import hljsLess from 'highlight.js/lib/languages/less';
 import hljsLua from 'highlight.js/lib/languages/lua';
 import hljsMakefile from 'highlight.js/lib/languages/makefile';
+import hljsMarkdown from 'highlight.js/lib/languages/markdown';
 import hljsObjectivec from 'highlight.js/lib/languages/objectivec';
 import hljsPerl from 'highlight.js/lib/languages/perl';
 import hljsPhp from 'highlight.js/lib/languages/php';
@@ -35,14 +38,17 @@ export const lazyHljsGrammars = {
   c: hljsC,
   cpp: hljsCpp,
   csharp: hljsCsharp,
+  css: hljsCss,
   go: hljsGo,
   graphql: hljsGraphql,
+  ini: hljsIni,
   java: hljsJava,
   kotlin: hljsKotlin,
   latex: hljsLatex,
   less: hljsLess,
   lua: hljsLua,
   makefile: hljsMakefile,
+  markdown: hljsMarkdown,
   objectivec: hljsObjectivec,
   perl: hljsPerl,
   php: hljsPhp,

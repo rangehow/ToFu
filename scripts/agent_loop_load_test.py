@@ -360,11 +360,16 @@ def fake_model_main(args) -> int:
 
 # ── accounting ────────────────────────────────────────────────────────────────
 
-def histogram_delta(before: list[dict], after: list[dict]) -> dict[tuple[str, str, str], dict]:
-    """Interval delta of ``storage_rpc_snapshot`` series keyed by (kind, operation, outcome)."""
+def histogram_delta(before: list[dict], after: list[dict]) -> dict[tuple[str, str, str, str], dict]:
+    """Interval delta of ``storage_rpc_snapshot`` series keyed by (kind, operation, outcome, code).
+
+    ``code`` is present on every error series; keeping it in the key prevents
+    two typed failures of one operation from collapsing into one row.
+    """
     def key(series):
         labels = series['labels']
-        return labels.get('kind', ''), labels.get('operation', ''), labels.get('outcome', '')
+        return (labels.get('kind', ''), labels.get('operation', ''),
+                labels.get('outcome', ''), labels.get('code', ''))
     old = {key(series): series for series in before}
     out = {}
     for series in after:
@@ -397,8 +402,10 @@ def histogram_quantile(buckets: list[float], cumulative: list[int], count: int, 
 def operation_table(delta: dict, elapsed: float) -> dict[str, dict]:
     """Per-operation rate, mean and p50/p99 in ms from a histogram delta."""
     table = {}
-    for (kind, operation, outcome), series in sorted(delta.items()):
+    for (kind, operation, outcome, code), series in sorted(delta.items()):
         name = f'{kind}:{operation}' + ('' if outcome == 'success' else f':{outcome}')
+        if code:
+            name += f':{code}'
         last = series['buckets'][-1] * 1000
 
         def ms(q):

@@ -22,6 +22,7 @@ from .conv_affinity import (
     sticky_routing_enabled,
 )
 from .measured_speed import measured_speed_evidence
+from ._quota_recovery import QuotaRecovery
 from .quota_watch import WINDOW_S
 from .slot import Slot
 from .slot_pool import SlotPool
@@ -92,6 +93,11 @@ class _SharedContentionAdmission:
     admitted: bool
     openings: tuple[AbortSignal, ...] = ()
     gates: tuple[tuple[str, str, str], ...] = ()
+    # Provider-named hold still in force (``Retry-After``/reset), in seconds.
+    # ``delay_s`` stays the short admission slice; this is the deadline the
+    # waiter can block on in one abortable wait (a gate may still open early
+    # through ``openings``). 0 when the delay is this process's own backoff.
+    wait_s: float = 0.0
 
 
 class _KeyAdmission:
@@ -203,6 +209,7 @@ class LLMDispatcher:
         self._initialized = False
         self._lock = threading.Lock()
         self._billing_probes: dict[tuple[str, str], Slot] = {}
+        self.quota_recovery = QuotaRecovery()
         # One configured-pool build at a time. Builders read the routing
         # authority (storage, secrets) without holding ``_lock``; the
         # generation tells a finished build whether a reload arrived meanwhile.
@@ -793,7 +800,7 @@ class LLMDispatcher:
     def pick_and_reserve(self, capability='text', prefer_model=None,
                          exclude_models=None, exclude_keys=None,
                          exclude_pairs=None, strict_model=False,
-                         prefer_fast=False, rotate_models=None) -> Slot | None:
+                         prefer_fast=False, rotate_models=None, quota=None) -> Slot | None:
         """Atomically pick the best slot AND increment its inflight counter.
 
         This prevents the thundering-herd problem where N concurrent threads
@@ -816,7 +823,7 @@ class LLMDispatcher:
                           exclude_keys, exclude_pairs=exclude_pairs,
                           reserve=True, strict_model=strict_model,
                           prefer_fast=prefer_fast,
-                          rotate_models=rotate_models)
+                          rotate_models=rotate_models, quota=quota)
 
     # Capabilities that are NOT chat-compatible — after pricing-only tags are
     # ignored, a slot is treated as non-chat when its remaining capabilities
@@ -847,7 +854,7 @@ class LLMDispatcher:
     def _pick(self, capability, prefer_model, exclude_models,
               exclude_keys, *, exclude_pairs=None, reserve=False,
               strict_model=False, prefer_fast=False,
-              rotate_models=None) -> Slot | None:
+              rotate_models=None, quota=None) -> Slot | None:
         """Select one slot and record the selection latency for every thread.
 
         ``route_selection`` is otherwise timed only inside an admitted
@@ -862,7 +869,7 @@ class LLMDispatcher:
                 capability, prefer_model, exclude_models, exclude_keys,
                 exclude_pairs=exclude_pairs, reserve=reserve,
                 strict_model=strict_model, pinned_provider=pinned_provider,
-                prefer_fast=prefer_fast, rotate_models=rotate_models)
+                prefer_fast=prefer_fast, rotate_models=rotate_models, quota=quota)
             return chosen
         finally:
             _observe_route_selection(
@@ -871,7 +878,7 @@ class LLMDispatcher:
     def _pick_in_scope(self, capability, prefer_model, exclude_models,
                        exclude_keys, *, exclude_pairs, reserve, strict_model,
                        pinned_provider, prefer_fast=False,
-                       rotate_models=None) -> Slot | None:
+                       rotate_models=None, quota=None) -> Slot | None:
         """Internal pick logic — optionally atomic with record_request.
 
         Args:
@@ -931,14 +938,61 @@ class LLMDispatcher:
         with _KeyAdmission(credentials=self._credential_index,
                            probes=probes) as key_health:
             with self._lock:
-                return self._select_locked(
-                    self._selection_scope(pinned_provider), selectable,
+                scope = self._selection_scope(pinned_provider)
+                chosen = self._select_locked(
+                    scope, lambda slot, required: (
+                        selectable(slot, required) and not self._quota_blocks(slot)),
                     key_health, capability=capability,
                     prefer_model=prefer_model, reserve=reserve,
                     strict_model=strict_model,
                     pinned_provider=pinned_provider,
                     speed_index=speed_index, rotate_models=rotate_models,
                     avoided_appids=avoided_appids)
+                if chosen is not None or quota is None:
+                    return chosen
+                # Only a reserving owner invocation can take a quota probe.
+                # Compare the same hard eligibility, pin and strict model as
+                # ordinary picks; never mint a replacement route here.
+                return self.quota_recovery.reserve(quota, self._quota_slots(
+                    scope, selectable, capability, prefer_model, strict_model))
+
+    def _quota_blocks(self, slot):
+        recovery = getattr(self, 'quota_recovery', None)
+        return recovery is not None and recovery.blocks(slot)
+
+    def _quota_slots(self, scope, selectable, capability, prefer_model, strict_model):
+        matcher = self._prefer_matcher(prefer_model) if strict_model and prefer_model else None
+        return (slot for slot in scope if selectable(slot, capability)
+                and (matcher is None or matcher(slot)))
+
+    def quota_wait(self, quota, capability, *, prefer_model, strict_model,
+                   exclude_models, exclude_keys, exclude_pairs):
+        """Read a recoverable hold among the same authorized routes as a pick."""
+        from dataclasses import replace
+        from .provider_pin import get_pinned_provider
+
+        self.initialize()
+
+        def selectable(slot, required):
+            return (required in slot.capabilities and slot.is_available
+                    and slot.model not in (exclude_models or ())
+                    and slot.key_name not in (exclude_keys or ())
+                    and (slot.key_name, slot.model) not in (exclude_pairs or ())
+                    and (required in self._NON_CHAT_CAPS or self._is_chat_compatible(slot)))
+
+        with _KeyAdmission(credentials=self._credential_index) as key_health, self._lock:
+            scope = self._selection_scope(get_pinned_provider())
+            slots = tuple(self._quota_slots(scope, selectable, capability, prefer_model, strict_model))
+            wait = self.quota_recovery.waiting(quota, slots)
+            if wait is None:
+                return None
+            # A named reset bounds that route, not the whole request. An
+            # ordinary sibling can be cooling and become eligible sooner.
+            now = time.time()
+            first_ready = min((max(0.0, slot.cooldown_until - now) for slot in slots
+                               if not self._quota_blocks(slot) and key_health.admits(slot)),
+                              default=wait.seconds)
+            return replace(wait, repick_in=first_ready) if first_ready < wait.seconds else wait
 
     def _select_locked(self, scope, selectable, key_health, *, capability,
                        prefer_model, reserve, strict_model,
@@ -1250,7 +1304,8 @@ class LLMDispatcher:
                     continue
                 if exclude_models and slot.model in exclude_models:
                     continue
-                if not slot.is_available or not key_health.admits(slot):
+                if (not slot.is_available or self._quota_blocks(slot)
+                        or not key_health.admits(slot)):
                     continue
                 candidates.append(slot)
 
@@ -1292,7 +1347,7 @@ class LLMDispatcher:
                 self._lock:
             candidates = [s for s in self._selection_scope(pinned_provider)
                           if capability in s.capabilities and s.is_available
-                          and key_health.admits(s)]
+                          and not self._quota_blocks(s) and key_health.admits(s)]
             candidates.sort(key=lambda s: s.score())
             return candidates[:n]
 
@@ -1365,7 +1420,7 @@ class LLMDispatcher:
                 self._lock:
             candidates = [s for s in self._selection_scope(pinned_provider)
                           if s.model == model and s.is_available
-                          and key_health.admits(s)]
+                          and not self._quota_blocks(s) and key_health.admits(s)]
             if not candidates:
                 return '', '', None
 
@@ -1431,6 +1486,7 @@ class LLMDispatcher:
                     and (s.key_name, s.model) not in ex_pairs
                     and self._is_chat_compatible(s)
                     and (matcher is None or matcher(s))
+                    and not self._quota_blocks(s)
                     and key_health.admits(s)
                     for s in self._selection_scope(pinned_provider))
 
@@ -1459,6 +1515,49 @@ class LLMDispatcher:
                      if capability in s.capabilities and self._is_chat_compatible(s)
                      and matcher(s) and s.cooldown_until > now]
         return {'admissible': False, 'holds': holds}
+
+    def probe_quota_holds(self, *, owner_user_id: int | None = None) -> int:
+        """Re-open subscription-quota holds for one fresh owner request.
+
+        A provider reset time is a prediction, not a reservation: the owner
+        may top the account up earlier, and the next human message or Retry
+        is fresh evidence that the window may have changed. Clearing the
+        process-local quota cooldown makes that request probe once; a still
+        exhausted window simply parks again. Background wakes and internal
+        rounds never call this.
+        """
+        self.initialize()
+        now = time.time()
+        cleared = []
+        with self._lock:
+            for slot in self._selection_scope(None):
+                if slot.cooldown_reason != 'quota' or slot.cooldown_until <= now:
+                    continue
+                if (owner_user_id is not None
+                        and slot.routing_owner_user_id not in (0, owner_user_id)):
+                    continue
+                with slot._lock:
+                    slot.cooldown_until = 0.0
+                    slot.provider_retry_at = 0.0
+                    slot.cooldown_reason = ''
+                cleared.append(slot)
+        if not cleared:
+            return 0
+        from ._credential_outage import _bound_account_id
+        from lib.model_routing.health import HealthTarget, owner_health_registry
+        for slot in cleared:
+            account_id = _bound_account_id(slot)
+            if not account_id or not slot.routing_owner_user_id:
+                continue
+            owner_health_registry(
+                slot.routing_owner_user_id, slot.routing_tenant_id
+            ).clear_failure(
+                HealthTarget('subscription_account', account_id, slot.oauth),
+                reason_prefix='subscription_quota_exhausted:')
+        logger.info(
+            '[Dispatch] fresh owner request re-opened %d subscription-quota '
+            'hold(s) for one probe', len(cleared))
+        return len(cleared)
 
     def responses_state_binding(self, origin_deployments, *,
                                 prefer_model=None) -> frozenset:
@@ -1741,12 +1840,17 @@ class LLMDispatcher:
             keys = tuple(gate for gate, _ in gates)
             delay_s = max(0.0, max(
                 state.next_probe_at for _, state in gates) - now)
+            held = [state.held_until for _, state in gates
+                    if state.held_until is not None
+                    and state.held_until > now]
+            wait_s = (max(held) - now) if held else 0.0
             if delay_s > self._CONTENTION_MAX_WAIT_SLICE_S:
                 return _SharedContentionAdmission(
                     delay_s=self._CONTENTION_MAX_WAIT_SLICE_S,
                     admitted=False,
                     openings=openings,
                     gates=keys,
+                    wait_s=wait_s,
                 )
             probe_at = now + delay_s
             for gate, state in gates:
@@ -1762,6 +1866,7 @@ class LLMDispatcher:
                 admitted=True,
                 openings=openings,
                 gates=keys,
+                wait_s=wait_s,
             )
 
     def reserve_shared_contention_probe_now(
@@ -1918,6 +2023,58 @@ class LLMDispatcher:
                 return cause
         return next(iter(causes), '') if causes else ''
 
+    def provider_hold(self, capability: str = 'text', *, exclude_models=None,
+                      exclude_keys=None, exclude_pairs=None,
+                      prefer_model=None) -> dict | None:
+        """Earliest provider-named reset among capable cooling slots.
+
+        Read-only: returns the slot whose cooldown end is the hold the provider
+        itself named (``provider_retry_at == cooldown_until``), using the same
+        capability/selection/exclusion filters as the picker. A request that
+        never received the 429 but waits behind another request's parked slot
+        gets the same waitable state; a short local steering cooldown returns
+        ``None`` so only provider evidence explains a long silence.
+        """
+        self.initialize()
+        ex_models = exclude_models or set()
+        ex_keys = exclude_keys or set()
+        ex_pairs = exclude_pairs or set()
+        matcher = self._prefer_matcher(prefer_model) if prefer_model else None
+        from lib.llm_dispatch.provider_pin import get_pinned_provider
+        pinned_provider = get_pinned_provider()
+        now = time.time()
+        best = None
+        with self._lock:
+            for slot in self._selection_scope(pinned_provider):
+                if capability not in slot.capabilities:
+                    continue
+                if slot.model in ex_models or slot.key_name in ex_keys:
+                    continue
+                if (slot.key_name, slot.model) in ex_pairs:
+                    continue
+                if matcher is not None and not matcher(slot):
+                    continue
+                if not self._is_chat_compatible(slot):
+                    continue
+                if slot.cooldown_until <= now:
+                    continue
+                if not (slot.provider_retry_at > now
+                        and abs(slot.provider_retry_at - slot.cooldown_until) < 0.001):
+                    continue
+                if best is None or slot.cooldown_until < best.cooldown_until:
+                    best = slot
+        if best is None:
+            return None
+        return {
+            'until': best.cooldown_until,
+            'providerNamed': True,
+            'reason': best.cooldown_reason or 'quota',
+            'model': best.model,
+            'provider': (best.routing_provider_id or best.provider_id),
+            'action': '',
+            'action_hint': '',
+        }
+
     def sticky_cooldown_remaining_s(self, conv_id: str, prefer_model=None,
                                     *, exclude_keys=None, exclude_pairs=None):
         """Seconds until ``conv_id``'s warm sticky key becomes pickable again.
@@ -1981,7 +2138,7 @@ class LLMDispatcher:
         # nudge: a key the provider already refused must never become a
         # "warm" hold, or the strict loop parks on it (2026-11-09 R247).
         with _KeyAdmission(credentials=self._credential_index) as key_health:
-            if not key_health.admits(s):
+            if self._quota_blocks(s) or not key_health.admits(s):
                 return None
         return (best_remaining, sticky_affinity)
 
@@ -2014,6 +2171,7 @@ class LLMDispatcher:
         self.initialize()
         return [
             {
+                'owner_user_id': int(s.routing_owner_user_id or 0),
                 'key': s.key_name,
                 'model': s.model,
                 'capabilities': sorted(s.capabilities),

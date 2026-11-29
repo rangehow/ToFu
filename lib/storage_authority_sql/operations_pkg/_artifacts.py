@@ -97,6 +97,95 @@ def _tool_result_content_digest(content: str, encoded: bytes, media_type: str) -
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _tool_result_artifact_usage(session: Session, predicate: str,
+                                params: tuple[Any, ...]) -> tuple[int, int]:
+    row = session.fetch_one(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(size_bytes),0) AS bytes "
+        "FROM tool_result_artifacts " + predicate, params)
+    return int(row["n"]), int(row["bytes"])
+
+
+def _evict_earliest_expiring(session: Session, predicate: str,
+                             params: tuple[Any, ...], *,
+                             rows_needed: int, bytes_needed: int) -> bool:
+    """Delete the rows a TTL sweep would remove first, until the deficit clears.
+
+    Eviction follows the declared lifecycle (``contracts/tool_result_query_v1.json``
+    ``lifecycle``): this table is reconstructible retained evidence whose
+    missing rows read as ``unavailable`` and are never re-executed, so capacity
+    pressure reclaims the earliest-expiring rows instead of refusing the new
+    observation. Ordering by ``expires_at_ms`` keeps a re-put (which extends
+    that column) as the longest-lived row. The candidate scan is bounded by the
+    declared ``globalRows`` ceiling, which already bounds the table.
+    """
+    candidates = session.fetch_all(
+        "SELECT user_id, content_sha256, size_bytes FROM tool_result_artifacts "
+        + predicate + " ORDER BY expires_at_ms ASC, content_sha256 ASC LIMIT ?",
+        tuple(params) + (LIMITS["globalRows"],),
+    )
+    freed_rows = 0
+    freed_bytes = 0
+    victims: list[tuple[Any, ...]] = []
+    for row in candidates:
+        if freed_rows >= rows_needed and freed_bytes >= bytes_needed:
+            break
+        victims.append((row["user_id"], row["content_sha256"]))
+        freed_rows += 1
+        freed_bytes += int(row["size_bytes"] or 0)
+    for owner, digest in victims:
+        session.execute(
+            "DELETE FROM tool_result_artifacts WHERE user_id = ? "
+            "AND content_sha256 = ?", (owner, digest))
+    return bool(victims)
+
+
+def _admit_tool_result(session: Session, *, user_id: int, incoming_bytes: int,
+                       now_ms: int) -> None:
+    """Make room for one new artifact by reclaiming; never refuse a valid one.
+
+    The byte/row targets are declared by ``contracts/tool_result_query_v1.json``
+    and may be tightened at launch. They are retention targets: admission first
+    drains rows past their TTL, then evicts the earliest-expiring retained rows
+    of every scope that is over target. A single artifact that is larger than
+    the whole target is still admitted once every reclaimable row is gone: the
+    per-artifact ``artifactBytes`` bound is the only size refusal, and a
+    reconstructible-evidence target must not turn a valid observation into a
+    failed user write. The newest row then carries the transient overshoot until
+    the next admission reclaims the earliest-expiring rows.
+    """
+    from lib.tool_results.tool_result_query_contract import retention_limits
+    owner_bytes, global_bytes = retention_limits()
+    scopes = [
+        ("WHERE user_id=?", (user_id,), owner_bytes, LIMITS["ownerRows"]),
+        ("", (), global_bytes, LIMITS["globalRows"]),
+    ]
+    while True:
+        deficits = []
+        for predicate, params, byte_cap, row_cap in scopes:
+            rows, used = _tool_result_artifact_usage(session, predicate, params)
+            rows_needed = max(0, rows - row_cap + 1)
+            bytes_needed = max(0, used + incoming_bytes - byte_cap)
+            if rows_needed or bytes_needed:
+                deficits.append(
+                    (predicate, params, rows_needed, bytes_needed))
+        if not deficits:
+            return
+        expired = _tool_result_artifact_prune(
+            session, {"now_ms": now_ms, "limit": LIMITS["globalRows"]})
+        if expired["deleted"]:
+            continue
+        progressed = False
+        for predicate, params, rows_needed, bytes_needed in deficits:
+            progressed |= _evict_earliest_expiring(
+                session, predicate, params,
+                rows_needed=rows_needed, bytes_needed=bytes_needed)
+        if not progressed:
+            # Everything reclaimable in the over-target scope is gone. A
+            # contract-sized artifact is durable user evidence; admit it and
+            # let the next admission reclaim this row if the target matters.
+            return
+
+
 def _tool_result_artifact_put(session: Session,
                               payload: Mapping[str, Any]) -> Any:
     user_id = _integer(payload, "user_id", minimum=1)
@@ -132,12 +221,9 @@ def _tool_result_artifact_put(session: Session,
     if existing and existing['media_type'] != media_type:
         raise StorageError('database_protocol_error', 'Artifact media type conflict')
     if not existing:
-        from lib.tool_results.tool_result_query_contract import retention_limits
-        owner_bytes, global_bytes = retention_limits()
-        for predicate, params, byte_cap, row_cap in [('WHERE user_id=?', (user_id,), owner_bytes, LIMITS['ownerRows']), ('', (), global_bytes, LIMITS['globalRows'])]:
-            usage = session.fetch_one('SELECT COUNT(*) AS n, COALESCE(SUM(size_bytes),0) AS bytes FROM tool_result_artifacts ' + predicate, params)
-            if int(usage['n']) >= row_cap or int(usage['bytes']) + len(encoded) > byte_cap:
-                raise StorageError('storage_payload_too_large', 'Tool result persistence quota exceeded')
+        _admit_tool_result(
+            session, user_id=user_id, incoming_bytes=len(encoded),
+            now_ms=created)
     session.execute(
         "INSERT INTO tool_result_artifacts("
         "user_id, content_sha256, content, media_type, size_bytes, "

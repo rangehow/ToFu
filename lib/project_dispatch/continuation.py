@@ -158,6 +158,11 @@ def _cause_observed(repository, coordinator_id, summaries, *, predecessor_id=Non
     if predecessor and predecessor.get('status') == 'failed':
         return _durably_observed(repository, coordinator_id, predecessor, phases)
     if observation is None:
+        # The hint is process-local; a completed predecessor's own durable
+        # settlement observations survive a recovery pass in another process.
+        if predecessor and predecessor.get('status') == 'completed':
+            return _durably_observed(repository, coordinator_id, predecessor, phases,
+                                     include_predecessor=True)
         return False
     reported = observation['reported']
     return all(reported.get(summary['assignment_id'])
@@ -165,7 +170,7 @@ def _cause_observed(repository, coordinator_id, summaries, *, predecessor_id=Non
                for summary, phase in phases if phase in _CAUSE_PHASES)
 
 
-def _durably_observed(repository, coordinator_id, predecessor, phases):
+def _durably_observed(repository, coordinator_id, predecessor, phases, *, include_predecessor=False):
     if predecessor.get('conversationId') != coordinator_id:
         return False
     before = repository.read_turn(coordinator_id, predecessor['turnId'], projection=False) or {}
@@ -174,11 +179,14 @@ def _durably_observed(repository, coordinator_id, predecessor, phases):
         return False
     later = repository.turn_list(coordinator_id, user_id=repository.owner,
                                  lane_id=lane, after_ordinal=ordinal, light=True).get('turns', [])
+    turns = ([before] if include_predecessor else []) + later
     causes = [row for row, phase in phases if phase in _CAUSE_PHASES]
-    for turn in reversed(later):
+    for turn in reversed(turns):
         observed = (turn.get('settlement') or {}).get('coordinatorWorkerObservations')
+        is_predecessor = include_predecessor and turn is before
         if (turn.get('status') != 'completed' or turn.get('laneId') != lane
-                or type(turn.get('ordinal')) is not int or turn['ordinal'] <= ordinal
+                or type(turn.get('ordinal')) is not int
+                or (turn['ordinal'] < ordinal if is_predecessor else turn['ordinal'] <= ordinal)
                 or not turn.get('currentAttemptId') or not observed):
             continue
         for row in causes:
@@ -194,7 +202,10 @@ def _durably_observed(repository, coordinator_id, predecessor, phases):
                     or witness.get('resultRevision') != model_context_revision(result)):
                 break
         else:
-            return bool(causes)
+            # A completed predecessor that observed only pending Workers has no
+            # actionable cause left; its delivering/running frontier wakes on the
+            # next settlement, not on an empty recovery pass.
+            return True if (include_predecessor and not causes) else bool(causes)
     return False
 
 
@@ -350,20 +361,20 @@ def pre_park_witness(repository, value, source_attempt):
     The existing finish refusal consumes this diagnostic. File evidence uses
     live publication validation, which can settle ended model intents; acquiring
     these observations is not guaranteed nonmutating.
+
+    Only the readiness buckets are reported. A settled request or a pending
+    owner decision leaves them empty; neither can change the finish verdict, so
+    neither is rendered as a label a reader could mistake for a cause.
     """
     from .repository import DispatchGrantRevoked, WITHDRAWN_DEPENDENCY_REASONS
-    witness = {'ready': [], 'blocked': [], 'unknown': [],
-               'unregistered_intentions': 'unknown', 'request_disposition': 'unknown'}
+    witness = {'ready': [], 'blocked': [], 'unknown': []}
     rows = _group(value, source_attempt)
     if any(row['sourceAttemptId'] == source_attempt for row in value.get('coordinatorSettlements', [])):
-        witness['request_disposition'] = 'settled'
         return witness
     if not rows:
         return witness
     if _decision(repository, value, rows[0]['request']['delegation']) is not None:
-        witness['request_disposition'] = 'owner_decision'
         return witness
-    witness['request_disposition'] = 'open'
     for row in rows:
         if row['request'].get('profile', {}).get('mode') == 'coordinator' or row['execution'] is not None:
             continue
@@ -436,6 +447,22 @@ def _summary_status(repository, row, attempt):
     # Only an interrupted Worker can be held; its Turn metadata names the cause.
     return execution_status(attempt, repository.turn_get(
         row['request']['recipientId'], attempt['turnId'], user_id=repository.owner, include_projection=False))
+
+
+# An admitted dispatch owns its board outcome before its Attempt physically enters.
+ACTIVE_ASSIGNMENT_STATUSES = frozenset({'queued', 'pending', 'running'})
+
+
+def assignment_execution_status(repository, row):
+    """Live execution status of one stored assignment, from its bound Attempt/Turn.
+
+    A stored ``execution`` is only an immutable association; its status is derived
+    here, the same owner Worker summaries use. A Coordinator wake is not a Worker
+    and has no active-dispatch status.
+    """
+    if row['request'].get('profile', {}).get('mode') == 'coordinator':
+        return None
+    return _summary_status(repository, row, _attempt(repository, row))
 
 
 def worker_summaries(repository, rows):
@@ -1194,6 +1221,198 @@ def request_decision(repository, task, arguments):
                           'If the human has not replied by due_at, you will be resumed to apply the recommendation.')}
 
 
+def _worker_output(repository, row, attempt):
+    """Whether a terminally failed attempt durably produced something to review.
+
+    The Worker's answer text is its result (the projection a lead reviews); a
+    publication names one too, though only a completed attempt can have one.
+    An unreadable or mismatched Turn is not proof of no output, so such a row
+    keeps blocking. A checkout's captured files stay preserved evidence, not a
+    result its lead could accept, so they are not read here.
+    """
+    if row.get('publication') is not None:
+        return True
+    conversation = row['request']['recipientId']
+    turn = repository.read_turn(conversation, attempt['turnId'])
+    if (not isinstance(turn, dict) or turn.get('turnId') != attempt['turnId']
+            or turn.get('conversationId') != conversation or turn.get('actor') != 'assistant'):
+        return True
+    projection = turn.get('projection') or {}
+    content = projection.get('content')
+    return (isinstance(content, str) and bool(content.strip())) or bool(projection.get('_bgCommandInjects'))
+
+
+def _finish_scope(value, source_attempt):
+    """This request's rows the finish gate decides on, and only those.
+
+    ``_group`` is the request's raw selector (recovery and the readiness witness
+    also read it): it carries no authority verdict. Two kinds of row can never
+    keep a request open, whatever their attempt says: a Coordinator wake (it is
+    the request itself) and a withdrawn grant (its owner cancelled the Worker;
+    ``grant.revoked`` is permanent and the cancelled attempt is settled work).
+    Deciding that here, once, is what keeps a cancelled attempt from being
+    resurrected as a finish blocker or as an ``unfinished_workers`` entry.
+    """
+    return [row for row in _group(value, source_attempt)
+            if row['request'].get('profile', {}).get('mode') != 'coordinator'
+            and not row['grant']['revoked']]
+
+
+def _reworked_into_accept(value, row):
+    """Whether a rework's successor chain ends in a result its lead accepted.
+
+    ``request.reworkOf`` is the only structured successor link. A review can
+    only accept a completed result, and a ``rework`` decision never becomes an
+    accept: its own row would block its request forever even though the lead
+    already replaced that result. An accepted successor is that replacement's
+    outcome, so the reworked row is settled. A successor outside this request's
+    snapshot (another request) is not evidence here, so the row keeps blocking.
+    """
+    successors = {}
+    for candidate in value['assignments']:
+        predecessor = (candidate['request'].get('reworkOf') or {}).get('assignmentId')
+        if predecessor:
+            successors.setdefault(predecessor, []).append(candidate)
+    pending, seen = [row['id']], set()
+    while pending:
+        identity = pending.pop()
+        if identity in seen:
+            continue
+        seen.add(identity)
+        for candidate in successors.get(identity, ()):
+            if (candidate.get('review') or {}).get('decision') == 'accept':
+                return True
+            pending.append(candidate['id'])
+    return False
+
+
+def _worker_disposition(repository, value, row, attempt):
+    """What the finish gate must do about one started Worker, in readable terms.
+
+    Two dispositions are settled and block nothing: ``failed_no_output`` (the
+    attempt ended with no result, so no review can ever be recorded) and
+    ``reworked_into_accept`` (a rework whose successor chain the lead accepted).
+    Every other name is a refusal reason; an accepted completed result is the
+    one disposition that proceeds to the exact-result/delivery checks.
+    """
+    status = (attempt or {}).get('status')
+    if attempt is None:
+        return 'not_started'
+    if status == 'completed':
+        review = row.get('review') or {}
+        if not review:
+            return 'completed_unreviewed'
+        decision = review.get('decision')
+        if decision == 'accept':
+            return 'completed_accepted'
+        if decision == 'rework' and _reworked_into_accept(value, row):
+            return 'reworked_into_accept'
+        return 'review_not_accepted'
+    if status == 'failed':
+        return 'failed_with_output' if _worker_output(repository, row, attempt) else 'failed_no_output'
+    if status == 'truncated':
+        return 'truncated_unreviewed'
+    if status == 'superseded':
+        return 'superseded_unreviewed'
+    if status == 'interrupted':
+        return 'interrupted'
+    if status in ('pending', 'running'):
+        return 'in_flight'
+    # An unknown or missing status must not claim liveness. The row still blocks.
+    return 'unknown_status'
+
+
+def _unfinished_worker(row, attempt, disposition):
+    """The started Worker evidence the finish gate refused on or settled.
+
+    ``pre_park_witness`` reports only registered, unlaunched assignments (it
+    skips every row with an execution); the finish gate decides on a started
+    Worker's attempt status and review instead. Name that exact row, its owning
+    request and its readable disposition here, so a refusal whose readiness
+    buckets are empty still says what is missing and who can act on it.
+    """
+    status = (attempt or {}).get('status')
+    if not status:
+        status = 'unknown' if attempt is not None else 'not_started'
+    return {'assignmentId': row['id'],
+            'requestAttemptId': row['request']['delegation']['attemptId'],
+            'status': status, 'review': (row.get('review') or {}).get('decision'),
+            'disposition': disposition}
+
+
+def _worker_blocks_finish(repository, row, attempt, disposition):
+    """Read-only replay of the per-row finish checks, for the refusal count only.
+
+    It never decides the gate: ``finish_request.check`` runs the same checks in
+    the same order and raises on its own evidence. This mirror exists only so a
+    refusal can report how many rows block instead of naming just the first.
+    Delivery uses the diagnostic read (no authority revalidation): ``delivered``
+    versus not is the same predicate without that write. Evidence that cannot
+    be read counts as blocking, because the finish cannot proceed without it.
+    """
+    if disposition in ('failed_no_output', 'reworked_into_accept'):
+        return False
+    if disposition != 'completed_accepted':
+        return True
+    try:
+        turn = repository.turn_get(row['request']['recipientId'], attempt['turnId'],
+                                   user_id=repository.owner)
+        if (not turn or turn.get('turnId') != attempt['turnId']
+                or turn.get('conversationId') != row['request']['recipientId']
+                or turn.get('actor') != 'assistant'
+                or model_context_revision(turn) != row['review']['resultRevision']):
+            return True
+        from .accounting import unsettled_tool_effect
+        if any(unsettled_tool_effect(item, CONTRACT['terminalToolPhases'])
+               for item in row.get('toolAttempts', [])):
+            return True
+        from .publication import delivery_view
+        delivery = delivery_view(row, attempt, repository.get_workspace, diagnostic=True)
+        return delivery is None or delivery['status'] != 'delivered'
+    except Exception:
+        return True
+
+
+def _finish_refusal_order(repository, checked, row, disposition):
+    """The one-row refusal, placed in the whole set the gate decides on.
+
+    ``checked`` already holds every scoped row's exact attempt and disposition;
+    the count re-reads only the accepted rows' result/effect/delivery evidence.
+    The refusing row always counts, so this can never announce zero blockers.
+    """
+    blocking = max(1, sum(_worker_blocks_finish(repository, item, current, item_disposition)
+                          for item, current, item_disposition in checked))
+    return (f'{blocking} of {len(checked)} rows block; this is the first '
+            f'({row["id"]}, {disposition}).')
+
+
+def _closing_origin(repository, task, origin):
+    """The request this finish closes: this Turn's own, else the conversation's latest delegated one.
+
+    A Turn with no request carrier of its own (a project-message notice, a
+    relay wake) makes ``original_delegation`` fall back to the Turn's own
+    attempt, which no assignment can carry. After all its work was cancelled
+    the finish would then report a missing request instead of closing the
+    request it served. Resolve the most recent request this Coordinator
+    conversation delegated instead; the settlement's own witnessed cohort
+    snapshot and CAS still decide it. A conversation that never delegated keeps
+    the Turn's own origin, so the gate still refuses a finish with nothing to
+    close. This reads the project once to find the candidate; ``_settle`` then
+    revalidates that request's cohort and fences the receipt.
+    """
+    if repository.request_rows(origin['attemptId'])['rows']:
+        return origin
+    coordinator = task.get('convId')
+    rows = [row for row in repository.list()
+            if row['request'].get('coordinatorId') == coordinator
+            and (row['request'].get('delegation') or {}).get('attemptId')]
+    if not rows:
+        return origin
+    delegation = rows[-1]['request']['delegation']
+    return {**origin, 'turnId': delegation['turnId'],
+            'attemptId': delegation['attemptId'], 'taskId': delegation['taskId']}
+
+
 def finish_request(repository, task, arguments):
     _validate_schema(arguments, 'finishProjectRequest')
     from .delegation import source_for_task, policy_for_task
@@ -1206,6 +1425,7 @@ def finish_request(repository, task, arguments):
             or (report.get('projection') or {}).get('origin', {}).get('initiator') != 'brain'
             or report.get('kind') not in kinds or report.get('createdAt', 0) < attempt.get('createdAt', 0)):
         raise ProjectDispatchError('Finish requires a durable report for the human in this request')
+    origin = _closing_origin(repository, task, origin)
     def check(value):
         source_for_task(repository, task, delegated=True)
         rows = _group(value, origin['attemptId'])
@@ -1213,30 +1433,57 @@ def finish_request(repository, task, arguments):
             raise ProjectDispatchError('Finish requires an existing delegated request')
         if arguments['outcome'] != 'complete':
             return
-        for row in rows:
-            if row['request'].get('profile', {}).get('mode') == 'coordinator' or row['grant']['revoked']:
-                continue
+        checked = []
+        for row in _finish_scope(value, origin['attemptId']):
             current = _attempt(repository, row)
-            if not current or current.get('status') != 'completed' or not row['review'] or row['review']['decision'] != 'accept':
+            checked.append((row, current, _worker_disposition(repository, value, row, current)))
+        settled_failures = [_unfinished_worker(row, current, disposition)
+                            for row, current, disposition in checked if disposition == 'failed_no_output']
+        for row, current, disposition in checked:
+            if disposition in ('failed_no_output', 'reworked_into_accept'):
+                continue
+            if disposition != 'completed_accepted':
                 witness = pre_park_witness(repository, value, origin['attemptId'])
+                witness['unfinished_workers'] = [_unfinished_worker(row, current, disposition)]
+                witness['settled_failures'] = settled_failures
                 raise ProjectDispatchError(
                     'Unfinished/unreviewed workers cannot complete the request. '
+                    'A failed attempt that produced no result settles by itself; any other '
+                    'unfinished Worker needs its lead to review, deliver or cancel it. '
                     'Snapshot only: not permission to launch or a durable wake; '
-                    'board-only linkage remains unknown. Registered work diagnostic: '
-                    + json.dumps(witness))
+                    'board-only linkage remains unknown. '
+                    + _finish_refusal_order(repository, checked, row, disposition)
+                    + ' Registered work diagnostic: ' + json.dumps(witness))
             turn = repository.turn_get(row['request']['recipientId'], current['turnId'], user_id=repository.owner)
             if (not turn or turn.get('turnId') != current['turnId']
                     or turn.get('conversationId') != row['request']['recipientId']
                     or turn.get('actor') != 'assistant' or model_context_revision(turn) != row['review']['resultRevision']):
-                raise ProjectDispatchError('Worker review no longer matches its exact result')
+                raise ProjectDispatchError(
+                    'Worker review no longer matches its exact result. '
+                    + _finish_refusal_order(repository, checked, row, disposition))
             from .accounting import unsettled_tool_effect
             if any(unsettled_tool_effect(item, CONTRACT['terminalToolPhases'])
                    for item in row.get('toolAttempts', [])):
-                raise ProjectDispatchError('Worker tool effects are not settled')
+                raise ProjectDispatchError(
+                    'Worker tool effects are not settled. '
+                    + _finish_refusal_order(repository, checked, row, disposition))
             from .publication import delivery_view
             delivery = delivery_view(row, current, repository.get_workspace)
             if delivery is None or delivery['status'] != 'delivered':
-                raise ProjectDispatchError('Worker canonical delivery is not confirmed')
-    return _settle(repository, origin['attemptId'], {'sourceAttemptId': origin['attemptId'],
+                raise ProjectDispatchError(
+                    'Worker canonical delivery is not confirmed. '
+                    + _finish_refusal_order(repository, checked, row, disposition))
+    settled = _settle(repository, origin['attemptId'], {'sourceAttemptId': origin['attemptId'],
         'reportTurnId': report['turnId'], 'turnId': task['_turnId'], 'attemptId': task['_attemptId'],
         'taskId': task['id'], 'reason': arguments['outcome']}, check=check)
+    if arguments['outcome'] != 'complete':
+        return settled
+    # A request closed with no live work says so: every assignment was cancelled,
+    # so nothing needed review or delivery. A normal completion keeps the plain
+    # receipt (its stored evidence and its result are the same value).
+    workers = [row for row in repository.request_rows(settled['sourceAttemptId'])['rows']
+               if row['request'].get('profile', {}).get('mode') != 'coordinator']
+    live = [row for row in workers if not row['grant']['revoked']]
+    if live:
+        return settled
+    return {**settled, 'live_workers': 0, 'cancelled_workers': len(workers)}

@@ -33,7 +33,7 @@ next board replacement, the previous committed delta must be indexed so its
 recovery copy is not lost.
 
 Typed blockers: a pending task states what it waits for as one typed
-``blocker`` (``progressBlocker``: a running assignment, a pinned dependency, an
+``blocker`` (``progressBlocker``: an active dispatch, a pinned dependency, an
 exact external resource with the check that proves it present, the owner's
 question, or a next action a Worker can start now). A free-text note never
 substitutes for it. A write may not introduce or change a pending row it cannot
@@ -73,6 +73,7 @@ POLICY = CONTRACT['taskProgress']
 _PLAN_STATUSES = frozenset({'pending', 'in_progress', 'completed'})
 _REASON_STATUSES = frozenset({'pending', 'cancelled'})
 _BLOCKER_STATUSES = frozenset({'pending', 'in_progress'})
+_OPEN_TASK_STATUSES = _BLOCKER_STATUSES  # a task the board still shows as work
 # The payload every variant of a blocker kind must carry, read from the
 # contract so the refusal messages and the schema cannot drift apart. A kind
 # with several variants (an external resource the owner can act on, or one
@@ -93,8 +94,9 @@ BLOCKER_PAYLOADS = {
     for branch in CONTRACT['$defs']['progressBlocker']['oneOf']
 }
 _BLOCKER_PAYLOAD_HINTS = {
-    'active_dispatch': 'name the id of a Worker assignment this board\'s Coordinator dispatched and that is running now',
-    'blocked_by_dependency': 'name the assignment this task waits on and the revision that must settle',
+    'active_dispatch': 'name the id of a Worker assignment this board\'s Coordinator dispatched and that is active now (starting, queued or running)',
+    'blocked_by_dependency': ('name the assignment this task waits on and its current grant revision that must settle; '
+                              'that assignment must still be running'),
     'needs_external_resource': ('name the exact external resource, the check that proves it is present, and '
                                 'either ownerAction (the one concrete thing the owner does elsewhere to obtain '
                                 'it) or unavailable with the limit that stays unverified'),
@@ -105,6 +107,9 @@ _PENDING_HELP = (
     'say what it waits for with exactly one typed blocker: ' + '; '.join(
         kind + ' (' + hint + ')' for kind, hint in _BLOCKER_PAYLOAD_HINTS.items())
     + '. A free-text note (reason) is supplemental prose and never states the wait by itself')
+# A dependency wait ends when the named assignment enters one of these settled
+# phases; the board's own evidence read uses the work-evidence spellings.
+_DEAD_DEPENDENCY_PHASES = frozenset({'awaiting_review', 'awaiting_delivery', 'delivered', 'held', 'ended'})
 # An action made only of these words names no action: nothing a Worker can start now.
 _NON_ACTION_WORDS = frozenset(
     'a an and as before continue follow handle it keep later monitor more need needs on ongoing proceed '
@@ -168,7 +173,9 @@ def check_blockers(tasks, previous, assignment_problem, *, require_pending=True)
     flags it idle instead of refusing the board that still shows it. Every row
     this write introduces or changes must validate a blocker it carries; a
     pending row's ``active_dispatch`` must name an assignment ``assignment_problem``
-    finds running (it returns why it is not, or None).
+    finds running (it returns why it is not, or None). A ``blocked_by_dependency``
+    row passes the same check with its pinned grant revision, so a fictional,
+    foreign, re-granted or already settled assignment cannot be a wait.
 
     ``require_pending`` asks a new or changed pending row for a blocker. The
     checklist projection cannot name one (todo_write has no blocker field), so a
@@ -194,6 +201,12 @@ def check_blockers(tasks, previous, assignment_problem, *, require_pending=True)
             if why:
                 raise ValueError(f"task {task['title']!r}: active_dispatch assignment "
                                  f"{blocker['assignmentId']!r} {why}")
+        elif blocker['kind'] == 'blocked_by_dependency':
+            why = assignment_problem(blocker['assignmentId'], revision=blocker['revision'])
+            if why:
+                raise ValueError(f"task {task['title']!r}: blocked_by_dependency assignment "
+                                 f"{blocker['assignmentId']!r} {why}; its wait is over — advance "
+                                 'the task or name what still blocks it')
 
 
 def _generic_action(action):
@@ -212,14 +225,17 @@ def task_is_limit(task):
     return blocker.get('kind') == 'needs_external_resource' and blocker.get('unavailable') is True
 
 
-def task_is_idle(task, running_assignment_ids=()):
+def task_is_idle(task, running_assignment_ids=(), dependency_phases=None):
     """Whether a pending row is parked: nothing acts on it and nothing concrete would start.
 
-    It names no running assignment, no dependency and no next action a Worker
-    could start now (an absent or generic one). A typed external resource or
-    owner question is a specific, checkable wait and is never idle; an
-    unavailable resource is a terminal limit, also never idle. Only the
-    projection reads this; rows and statuses are never changed for it.
+    It names no active dispatch, no live dependency and no next action a Worker
+    could start now (an absent or generic one). A dependency whose assignment
+    already settled is not a live wait: ``dependency_phases`` is the evidence
+    read's ``assignmentId -> phase`` map, and a missing entry (unread evidence)
+    never flags a row. A typed external resource or owner question is a
+    specific, checkable wait and is never idle; an unavailable resource is a
+    terminal limit, also never idle. Only the projection reads this; rows and
+    statuses are never changed for it.
     """
     if task.get('status') != 'pending':
         return False
@@ -229,15 +245,58 @@ def task_is_idle(task, running_assignment_ids=()):
     kind = blocker.get('kind')
     if kind == 'active_dispatch':
         return blocker.get('assignmentId') not in running_assignment_ids
+    if kind == 'blocked_by_dependency':
+        return (dependency_phases or {}).get(blocker.get('assignmentId')) in _DEAD_DEPENDENCY_PHASES
     if kind == 'next_action':
         return _generic_action(blocker.get('action') or '')
     return False
 
 
-def idle_task_keys(head, running_assignment_ids=()):
+def idle_task_keys(head, running_assignment_ids=(), dependency_phases=None):
     """Keys of the pending rows ``task_is_idle`` flags, in board order."""
     return [key for task, key in zip(head['board']['tasks'], board_task_keys(head))
-            if task_is_idle(task, running_assignment_ids)]
+            if task_is_idle(task, running_assignment_ids, dependency_phases)]
+
+
+def _reconcile_work_phases(work, projected):
+    """Do not publish conflicting positive phases for one assignment in one read."""
+    if projected is None:
+        return False
+    groups = [work] + list(work.get('additionalRequests') or [])
+    work_rows = [row for group in groups for row in group.get('rows') or ()]
+    phases = {row['assignmentId']: row['phase'] for row in work_rows}
+    rows, _, _ = projected
+    conflicts = {row['assignmentId'] for row in rows
+                 if row.get('assignmentId') in phases and row['status'] in _OPEN_TASK_STATUSES
+                 and row['phase'] != 'unknown' and phases[row['assignmentId']] != 'unknown'
+                 and row['phase'] != phases[row['assignmentId']]}
+    for row in work_rows:
+        if row['assignmentId'] in conflicts:
+            row['phase'] = 'unknown'
+    for row in rows:
+        if row.get('assignmentId') in conflicts and row['status'] in _OPEN_TASK_STATUSES:
+            row['phase'] = 'unknown'
+            row.pop('conversationId', None)
+            row.pop('lastEvidenceAt', None)
+    return bool(conflicts)
+
+
+def _idle_evidence_inputs(head, work, projected):
+    """Absence from a partial evidence page is never proof that a Worker ended."""
+    groups = [work] + list(work.get('additionalRequests') or [])
+    rows = [row for group in groups for row in group.get('rows') or ()]
+    if projected is not None:
+        rows.extend(row for row in projected[0] if row.get('assignmentId'))
+    phases = {}
+    for row in rows:
+        phases.setdefault(row['assignmentId'], set()).add(row['phase'])
+    blockers = {(task.get('blocker') or {}).get('assignmentId') for task in head['board']['tasks']
+                if (task.get('blocker') or {}).get('kind') == 'active_dispatch'}
+    running = {identity for identity in blockers if identity not in phases
+               or not phases[identity].issubset(_DEAD_DEPENDENCY_PHASES)}
+    settled = {identity: next(iter(values)) for identity, values in phases.items()
+               if values and values.issubset(_DEAD_DEPENDENCY_PHASES)}
+    return running, settled
 
 
 def validate_board_call(arguments):
@@ -255,6 +314,8 @@ def validate_board_call(arguments):
         raise ValueError('read does not accept summary or expected_revision')
     if 'tasks' in arguments and 'summary' not in arguments:
         raise ValueError('summary is required for a complete replacement; use changes for a partial update')
+    if 'remove_titles' in arguments and 'tasks' not in arguments:
+        raise ValueError('remove_titles is only for a complete replacement using tasks')
     if arguments.get('changes') == [] and 'summary' not in arguments:
         raise ValueError('send at least one change or supply a summary')
 
@@ -390,9 +451,41 @@ class ProgressWriteUnconfirmed(StorageError):
         super().__init__(code, 'The task board write could not be confirmed; ' + self.recovery)
 
 
+class ProgressPostCommitError(ValueError):
+    """The board outcome is known, but the tool could not finish its follow-up."""
+
+    execution_started = True
+    recovery = ('Read the current board with update_task_progress(read={}) before another update; '
+                'reconcile the checklist and any incomplete follow-up with that board.')
+
+    def __init__(self, revision, *, committed, scope=None):
+        self.code = 'task_board_post_commit_failure' if committed else 'task_board_projection_failure'
+        self.details = {'committed': committed}
+        self.progress_view = ({'coordinatorProgress': _board_hint(scope, {'revision': revision})}
+                              if committed and scope else None)
+        outcome = ('The task board update was committed' if committed else
+                   'The task board was unchanged by this call')
+        super().__init__(outcome + ', but completing its checklist or follow-up failed. ' + self.recovery)
+
+
+def _fatal_progress_error(error):
+    # Cancellation and fatal process failures keep their normal lifecycle.
+    from concurrent.futures import CancelledError
+    from lib.llm.llm_errors import AbortedError
+    return isinstance(error, (AbortedError, CancelledError, MemoryError, RecursionError))
+
+
+def _raise_board_completion_failure(error, revision, *, committed, scope=None):
+    if _fatal_progress_error(error):
+        raise error
+    logger.error('[Coordinator] task board revision %s follow-up failed (committed=%s)',
+                 revision, committed, exc_info=True)
+    raise ProgressPostCommitError(revision, committed=committed, scope=scope) from error
+
+
 class CoordinatorTaskProgress:
     def __init__(self, owner, project, *, client=None, bindings=None, notify=None, clock=time.time,
-                 arm=None, dispatch=None):
+                 arm=None, dispatch=None, starting_assignments=frozenset()):
         self.owner = require_user_id(owner, context='Coordinator task board')
         if not isinstance(project, str) or not project.strip() or len(project) > 4096:
             raise ValueError('Project path is required')
@@ -404,6 +497,7 @@ class CoordinatorTaskProgress:
         self.client = client
         self.bindings = bindings if bindings is not None else ProjectCoordinationRepository(self.owner, client=client)
         self.dispatch = dispatch if dispatch is not None else self._read_assignment
+        self.starting_assignments = frozenset(starting_assignments)
         self.notify = notify if notify is not None else self._notify
         self.clock = clock
         self.arm = arm if arm is not None else self._arm
@@ -471,27 +565,49 @@ class CoordinatorTaskProgress:
         validate_board_call(request)
         if 'read' in request:
             raise ValueError('a passive board read is not a publication')
-        return self._publish(scope, lambda previous: self._board_request(scope, previous, request),
-                             translation_target, expected_revision=request.get('expected_revision'))
+        from lib.conversations.coordinator_board_rebase import guard_board_build
+        options = {'request': request, 'replacement': 'tasks' in request}
+        if hasattr(self, '_model_observed_board'):
+            options['observed'] = self._model_observed_board
+        build = guard_board_build(lambda previous: self._board_request(scope, previous, request), **options)
+        return self._publish(scope, build, translation_target, expected_revision=request.get('expected_revision'))
 
     def _board_request(self, scope, previous, request):
         """The board this write publishes, refusing a pending wait it cannot verify."""
         board = board_from_update(previous, request)
         check_blockers(board['tasks'], (previous or {}).get('tasks', ()),
-                       lambda assignment_id: self._assignment_problem(scope, assignment_id))
+                       lambda assignment_id, revision=None: self._assignment_problem(
+                           scope, assignment_id, revision=revision))
         return board
 
     def _read_assignment(self, assignment_id):
-        from lib.project_dispatch.repository import ProjectDispatchRepository
-        return ProjectDispatchRepository(self.owner, self.project, client=self.client).read_point(assignment_id)
+        from lib.project_dispatch.continuation import assignment_execution_status
+        from lib.project_dispatch.repository import DispatchContention, ProjectDispatchError, ProjectDispatchRepository
+        repository = ProjectDispatchRepository(self.owner, self.project, client=self.client)
+        row = repository.read_point(assignment_id)
+        try:
+            status = assignment_execution_status(repository, row)
+        except DispatchContention:
+            raise
+        except ProjectDispatchError as error:
+            raise StorageError('database_integrity', str(error)) from error
+        return {**row, 'execution': {**(row.get('execution') or {}), 'status': status}}
 
-    def _assignment_problem(self, scope, assignment_id):
+    def _assignment_problem(self, scope, assignment_id, *, revision=None):
         """Why ``assignment_id`` cannot be what this board waits on, or None when it is running.
 
         Only this board's own Coordinator, project and binding revision count, so
         an id from another lead's work never reads as an active dispatch here.
+        ``revision`` pins a dependency to its grant revision; the stored grant is
+        the authority for it. A starting birth has no stored grant, so only an
+        ``active_dispatch`` may name it; a dependency pin waits until it lands.
         """
+        from lib.project_dispatch.continuation import ACTIVE_ASSIGNMENT_STATUSES
         from lib.project_dispatch.repository import DispatchContention, ProjectDispatchError
+        if assignment_id in self.starting_assignments:
+            if revision is None:
+                return None
+            return 'is still starting and has no stored grant revision to pin; name it after it lands'
         try:
             assignment = self.dispatch(assignment_id)
         except DispatchContention as error:
@@ -509,8 +625,11 @@ class CoordinatorTaskProgress:
             return 'belongs to another Coordinator, project or binding revision'
         if grant.get('revoked'):
             return 'is revoked'
+        if revision is not None and grant.get('revision') != revision:
+            return ('is at revision ' + str(grant.get('revision')) + ', not the pinned revision '
+                    + str(revision))
         status = (assignment.get('execution') or {}).get('status')
-        if status != 'running':
+        if status not in ACTIVE_ASSIGNMENT_STATUSES:
             return 'is not running (status ' + str(status or 'not started') + ')'
         return None
 
@@ -527,14 +646,62 @@ class CoordinatorTaskProgress:
         return {**board, 'tasks': [task for task, _ in selected],
                 'taskKeys': [key for _, key in selected]}
 
-    def publish_plan(self, scope, todos, explanation, *, translation_target=None):
+    def publish_plan(self, scope, todos, explanation, *, translation_target=None, expected_revision=None):
         """``publish`` the board a checklist write leaves (``board_from_plan``).
 
         Without a board, an empty checklist writes nothing and returns no board.
         """
+        from lib.conversations.coordinator_board_rebase import guard_board_build
         validate_progress(scope, 'reportScope')
-        return self._publish(scope, lambda previous: self._plan_request(scope, previous, todos, explanation),
-                             translation_target)
+        build = guard_board_build(lambda previous: self._plan_request(scope, previous, todos, explanation),
+                                  replacement=True)
+        return self._publish(scope, build, translation_target, expected_revision=expected_revision)
+
+    def ensure_task(self, scope, title, *, translation_target=None):
+        """The key of the open row named ``title``, publishing one in-progress row when absent.
+
+        A delegation registers the outcome it starts: exactly one open row with
+        the delegation's own title is reused (never duplicated), otherwise one
+        in-progress row is appended. Only this head changes, through the same
+        CAS, identity and history owner as every other board write; another
+        task's status is never touched. Returns ``{'key': None, ...}`` when the
+        board is absent, another binding owns it, the title is ambiguous, or
+        the title cannot be a board task (one non-empty line).
+        """
+        validate_progress(scope, 'reportScope')
+        current, _, head = self.current()
+        if current != scope:
+            raise PermissionError('Coordinator binding changed')
+        if head is None:
+            return {'key': None, 'board': None, 'changed': False}
+
+        def open_matches(board, keys):
+            return [(task, key) for task, key in zip(board['tasks'], keys)
+                    if task['title'] == title and task['status'] in _OPEN_TASK_STATUSES]
+
+        matches = open_matches(head['board'], board_task_keys(head))
+        if len(matches) == 1:
+            return {'key': matches[0][1], 'board': deepcopy(head['board']), 'changed': False}
+        if len(matches) > 1:
+            return {'key': None, 'board': deepcopy(head['board']), 'changed': False}
+
+        def build(previous):
+            if previous is None:
+                return None
+            if any(task['title'] == title and task['status'] in _OPEN_TASK_STATUSES
+                   for task in previous['tasks']):
+                return None
+            return {'summary': previous['summary'],
+                    'tasks': [*previous['tasks'], {'title': title, 'status': 'in_progress'}]}
+
+        published = self._publish(scope, build, translation_target)
+        board = published['board']
+        if board is None:
+            return {'key': None, 'board': None, 'changed': False}
+        keys = published.get('taskKeys') or board_task_keys({'board': board})
+        matches = open_matches(board, keys)
+        return {'key': matches[-1][1] if len(matches) == 1 else None,
+                'board': board, 'changed': published['changed']}
 
     def _plan_request(self, scope, previous, todos, explanation):
         """The board a checklist leaves; its pending items claim no wait and are flagged idle.
@@ -545,7 +712,8 @@ class CoordinatorTaskProgress:
         board = board_from_plan(previous, todos, explanation)
         if board is not None:
             check_blockers(board['tasks'], (previous or {}).get('tasks', ()),
-                           lambda assignment_id: self._assignment_problem(scope, assignment_id),
+                           lambda assignment_id, revision=None: self._assignment_problem(
+                               scope, assignment_id, revision=revision),
                            require_pending=False)
         return board
 
@@ -562,8 +730,20 @@ class CoordinatorTaskProgress:
             return transcript[0]
 
         for _ in range(POLICY['casAttempts']):
-            # A board racing a binding replacement must never reach the new team.
-            if self._scope()[0] != scope:
+            # Never send an old binding's board to its replacement. If an
+            # earlier submission lost its acknowledgement, however, binding
+            # movement cannot prove that submission had no effect.
+            try:
+                current_scope = self._scope()[0]
+            except Exception as error:
+                if _fatal_progress_error(error):
+                    raise
+                if submission is not None:
+                    raise ProgressWriteUnconfirmed(last_error.code) from error
+                raise
+            if current_scope != scope:
+                if submission is not None:
+                    raise ProgressWriteUnconfirmed(last_error.code) from last_error
                 raise PermissionError('Coordinator binding changed')
             try:
                 if submission is None:
@@ -578,11 +758,21 @@ class CoordinatorTaskProgress:
                 self.client(write=True).command('record.put', *submission)
             except StorageError as exc:
                 if exc.code != 'database_conflict' and not exc.retryable:
+                    # Once submitted, even a non-retryable transport/storage
+                    # error does not establish whether the command committed.
+                    if submission is not None:
+                        raise ProgressWriteUnconfirmed(exc.code) from exc
                     raise
                 last_error = exc
                 if exc.code == 'database_conflict':
                     submission = None  # Only a confirmed CAS conflict can rebase.
                 continue
+            except Exception as exc:
+                if _fatal_progress_error(exc):
+                    raise
+                if submission is not None:
+                    raise ProgressWriteUnconfirmed('database_unavailable') from exc
+                raise
             return self._published(scope, submission[0]['value'])
         if submission is not None:
             raise ProgressWriteUnconfirmed(last_error.code) from last_error
@@ -599,8 +789,8 @@ class CoordinatorTaskProgress:
         previous = current['board'] if current else None
         revision = previous['revision'] if previous else 0
         if expected_revision is not None and revision != expected_revision:
-            raise ValueError(f'task board revision is {revision}, not {expected_revision}; '
-                             'read the current board before retrying')
+            from lib.conversations.coordinator_board_rebase import TaskBoardChanged
+            raise TaskBoardChanged()
         request = build(previous)
         if request is None:
             return None, None
@@ -748,17 +938,32 @@ class CoordinatorTaskProgress:
             return True
         raise StorageError('database_conflict', 'Task board changed concurrently; translation not attached')
 
-    def read(self, *, principal=None):
+    def read(self, *, principal=None, cancelled=None):
         from lib.identity import PrincipalContext
+        from lib.project_dispatch.service import HistoryBuildCancelled
+        from .coordinator_evidence_witness import EvidenceWitness, verify_witnesses
+        from .coordinator_progress_evidence import read_progress_evidence
         from .coordinator_work_evidence import read_evidence, unknown_evidence
+        cancelled = cancelled or (lambda: False)
+
+        def check_cancelled():
+            if cancelled():
+                raise HistoryBuildCancelled('Coordinator board read requester disconnected')
+
+        check_cancelled()
         evidence_allowed = (isinstance(principal, PrincipalContext) and principal.kind == 'user'
                             and principal.owner_user_id == self.owner and principal.has_scope('chat'))
+        witness = EvidenceWitness() if evidence_allowed else None
+        additional_witness = EvidenceWitness() if evidence_allowed else None
+        progress_witness = EvidenceWitness(sources=(witness, additional_witness)) if evidence_allowed else None
         scope, binding = self._scope()
+        check_cancelled()
         result = {'projectPath': self.project, 'conversationId': binding['conversationId'],
                   'bindingRevision': binding['revision'], 'board': None,
                   'workEvidence': unknown_evidence()}
         if scope is not None:
             row = self._head()
+            check_cancelled()
             if row and row['value']['scope'] == scope:
                 result['board'] = deepcopy(row['value']['board'])
                 if 'translation' in row['value']:
@@ -769,17 +974,68 @@ class CoordinatorTaskProgress:
                 if evidence_allowed:
                     result['workEvidence'] = read_evidence(
                         self.owner, self.project, scope, row['value'], client=self.client,
-                        bindings=self.bindings, principal=principal)
-                    current_scope, _ = self._scope()
-                    current_head = self._head()
-                    if (current_scope != scope or current_head is None
-                            or current_head['version'] != row['version']):
-                        result['workEvidence'] = unknown_evidence()
-                    elif result['workEvidence']['requestId'] is not None:
-                        # Unknown evidence never reads as "nothing runs": omit the flag instead.
-                        running = {item['assignmentId'] for item in result['workEvidence']['rows']
-                                   if item['phase'] == 'active'}
-                        result['idleTaskKeys'] = idle_task_keys(row['value'], running)
+                        bindings=self.bindings, principal=principal, witness=witness,
+                        additional_witness=additional_witness, cancelled=cancelled)
+                check_cancelled()
+                projected = None
+                try:
+                    projected = read_progress_evidence(
+                        self.owner, self.project, scope, row['value'], client=self.client,
+                        bindings=self.bindings, work_evidence=result['workEvidence'],
+                        hydrate=evidence_allowed,
+                        tenant_id=principal.tenant_id if evidence_allowed else None,
+                        witness=progress_witness, cancelled=cancelled)
+                except HistoryBuildCancelled:
+                    raise
+                except Exception:
+                    logger.debug('Task-board progress evidence unavailable', exc_info=True)
+                check_cancelled()
+                # Fence both sets of evidence after their last storage read.
+                # Moving the original fence here adds no extra binding/head read.
+                check_cancelled()
+                current_scope, _ = self._scope()
+                current_head = self._head()
+                stable = (current_scope == scope and current_head is not None
+                          and current_head['version'] == row['version'])
+                if not stable:
+                    result['workEvidence'] = unknown_evidence()
+                else:
+                    if witness is not None:
+                        check_cancelled()
+                        work = result['workEvidence']
+                        additional = work.get('additionalRequests') or []
+                        older_rows = [item for group in additional for item in group.get('rows') or ()]
+                        latest_valid, older_valid, progress_valid = verify_witnesses(
+                            witness, additional_witness, progress_witness)
+                        latest_valid = latest_valid and witness.covers({'rows': work['rows']})
+                        older_valid = older_valid and additional_witness.covers({'rows': older_rows})
+                        invalid = None
+                        if not latest_valid:
+                            result['workEvidence'] = unknown_evidence()
+                        elif not older_valid:
+                            invalid = {item['assignmentId'] for item in older_rows}
+                            work.pop('additionalRequests', None)
+                        if projected is not None and (not latest_valid or not older_valid or not progress_valid):
+                            rows, _, _ = projected
+                            for item in rows:
+                                if item.get('assignmentId') and (not progress_valid or invalid is None
+                                                                  or item['assignmentId'] in invalid):
+                                    if item['status'] in _OPEN_TASK_STATUSES:
+                                        item['phase'] = 'unknown'
+                                    item.pop('conversationId', None)
+                                    item.pop('lastEvidenceAt', None)
+                    conflict = (_reconcile_work_phases(result['workEvidence'], projected)
+                                if evidence_allowed and latest_valid and older_valid and progress_valid else False)
+                    if (evidence_allowed and latest_valid and older_valid and progress_valid and not conflict
+                            and result['workEvidence']['requestId'] is not None):
+                        # Unknown or unobserved evidence never means "nothing runs".
+                        running, phases = _idle_evidence_inputs(row['value'], result['workEvidence'], projected)
+                        result['idleTaskKeys'] = idle_task_keys(row['value'], running, phases)
+                    if projected is not None:
+                        rows, stalled, unverified = projected
+                        result['progressEvidence'] = rows
+                        result['stalledTaskKeys'] = stalled
+                        result['unverifiedTaskKeys'] = unverified
         return validate_progress(result, 'progressState')
 
     def _hint(self):
@@ -860,47 +1116,221 @@ def _translate(task, scope, publish):
     return published
 
 
-def publish_task_board(task, scope, request):
-    """update_task_progress: publish the board, then hold its plan as the task's checklist."""
-    from lib.tools.todo import adopt_todo_projection, todo_lock
+def _starting_assignment_ids(task, scope):
+    """Process-local starting births of this exact Coordinator binding, never another task's."""
+    from lib.tasks_pkg.coordinator_policy import coordinator_scope
+    from . import coordinator_births
+    try:
+        live = coordinator_scope(task)
+    except Exception:
+        return frozenset()
+    if (not live or live['user_id'] != scope['owner']
+            or normalize_project_path(live['project_path']) != scope['projectPath']
+            or live['conversation_id'] != scope['coordinatorId']
+            or live['binding_revision'] != scope['bindingRevision']):
+        return frozenset()
+    return frozenset(row['assignment_id'] for row in coordinator_births.rows(task, exclude=())
+                     if row['status'] == 'starting')
+
+
+class _BoardToolProgress(CoordinatorTaskProgress):
+    """Preserve the acknowledged CAS outcome if its post-commit bookkeeping fails."""
+
+    def _published(self, scope, head):
+        try:
+            return super()._published(scope, head)
+        except Exception as error:
+            _raise_board_completion_failure(error, head['board']['revision'], committed=True, scope=scope)
+
+
+def publish_task_board(task, scope, request, *, runtime_context=None):
+    """Publish the model's intent, then adopt the committed board as its checklist."""
+    from lib.conversations.coordinator_board_rebase import (
+        check_replacement_removals, remember_board_snapshot, visible_board_snapshot)
+    from lib.tools.todo import adopt_todo_projection, todo_lock, todo_state_from_task
+    starting = _starting_assignment_ids(task, scope)
     with todo_lock(task):
-        published = _translate(task, scope, lambda target: CoordinatorTaskProgress(
-            scope['owner'], scope['projectPath']).publish(scope, request, translation_target=target))
-        plan = plan_from_board(published['board'])
-        state = adopt_todo_projection(task, plan['todos'], plan['explanation'],
-                                      binding_revision=scope['bindingRevision'],
-                                      revision=published['board']['revision'])
+        # Validate the existing projection before the durable effect.
+        todo_state_from_task(task)
+        snapshot = visible_board_snapshot(task, scope, runtime_context)
+        request = dict(request)
+        validate_board_call(request)
+        if 'tasks' in request:
+            # A replacement can remove unseen tasks. It is safe only on the
+            # complete board the model observed, or when creating a board.
+            check_replacement_removals(snapshot, request)
+            request['expected_revision'] = snapshot['revision'] if snapshot else 0
+        published = None
+
+        def publish(target):
+            nonlocal published
+            progress = _BoardToolProgress(scope['owner'], scope['projectPath'], starting_assignments=starting)
+            if snapshot is not None and 'changes' in request:
+                progress._model_observed_board = snapshot['board']
+            published = progress.publish(scope, request, translation_target=target)
+            return published
+
+        try:
+            published = _translate(task, scope, publish)
+            plan = plan_from_board(published['board'])
+            state = adopt_todo_projection(task, plan['todos'], plan['explanation'],
+                                          binding_revision=scope['bindingRevision'],
+                                          revision=published['board']['revision'])
+            if 'tasks' in request:
+                remember_board_snapshot(task, scope, published['board'], runtime_context)
+            elif snapshot is not None:
+                # The model knows its own patch, but not any unrelated changes
+                # that happened concurrently. Preserve only its observed view.
+                known = board_from_update(snapshot['board'], request)
+                board = published['board']
+                if known['summary'] == board['summary'] and known['tasks'] == board['tasks']:
+                    known = board
+                else:
+                    known['revision'] = snapshot['revision']
+                    known['updatedAt'] = (snapshot['board'] or {}).get('updatedAt', 0)
+                remember_board_snapshot(task, scope, known, runtime_context)
+        except Exception as error:
+            if published is None:
+                # Pre-CAS refusal or an uncertain ACK, not a known commit.
+                raise
+            _raise_board_completion_failure(error, published['board']['revision'],
+                                            committed=published['changed'], scope=scope)
     return published, state
 
 
-def plan_publication(task):
-    """``publish`` for ``apply_todo_write_to_task`` when the checklist is a task board, else None.
+def delegation_board_task(task, scope, title, *, client=None, bindings=None):
+    """The board outcome a new delegation covers, registering its in-progress row when absent.
 
-    It writes each accepted checklist as the board; a write the board refuses
-    raises ValueError naming the cause, so the checklist and board stay one.
+    Called only where a delegation is actually born, never from its read-only
+    preflight. Returns the board task key, or None when the board cannot
+    register it: no board, a replaced binding, an ambiguous title, a title no
+    board task can hold (a board task is one non-empty line), or a storage
+    failure. None is unknown coverage, never a guessed title match. The write
+    reuses the board's CAS, identity and history owners and keeps the task's
+    checklist plan in step, exactly as an ``update_task_progress`` write does.
     """
+    from lib.tools.todo import adopt_todo_projection, todo_lock
+    starting = _starting_assignment_ids(task, scope)
+    progress = CoordinatorTaskProgress(scope['owner'], scope['projectPath'], client=client, bindings=bindings,
+                                       starting_assignments=starting)
+    try:
+        with todo_lock(task):
+            published = _translate(task, scope, lambda target: progress.ensure_task(
+                scope, title, translation_target=target))
+            if published['board'] is not None and published['changed']:
+                plan = plan_from_board(published['board'])
+                adopt_todo_projection(task, plan['todos'], plan['explanation'],
+                                      binding_revision=scope['bindingRevision'],
+                                      revision=published['board']['revision'])
+            return published['key']
+    except ProgressWriteUnconfirmed:
+        # The CAS may have committed; read the identity back instead of
+        # claiming unknown and leaving the new row unowned by any request.
+        key = _open_task_key(progress, scope, title)
+        logger.warning('[Coordinator] delegation board row %r unconfirmed; read back %s', title, key)
+        return key
+    except (PermissionError, ValueError, StorageError) as error:
+        logger.warning('[Coordinator] delegation board row %r not registered (%s); '
+                       'board coverage is unknown', title, error)
+        return None
+
+
+def _open_task_key(progress, scope, title):
+    """The unique open row key named ``title`` on the current board, or None."""
+    try:
+        current, _, head = progress.current()
+    except Exception:
+        return None
+    if current != scope or head is None:
+        return None
+    matches = [key for task, key in zip(head['board']['tasks'], board_task_keys(head))
+               if task['title'] == title and task['status'] in _OPEN_TASK_STATUSES]
+    return matches[0] if len(matches) == 1 else None
+
+
+def assign_delegation_task(task, scope, title, assignment_id, *, client=None, bindings=None, dispatch=None):
+    """Bind the delegation's row to its Worker through the typed ``active_dispatch`` blocker.
+
+    Best effort after the grant exists. A failure leaves the row linked by the
+    assignment's ``boardTaskKeys`` (still visible while the request is read) but
+    without the durable task-history link, so the delegation itself is never
+    failed for it. A row that already carries a blocker is left as written.
+    """
+    from lib.tools.todo import adopt_todo_projection, todo_lock
+    starting = _starting_assignment_ids(task, scope)
+    progress = CoordinatorTaskProgress(scope['owner'], scope['projectPath'], client=client, bindings=bindings,
+                                       starting_assignments=starting, dispatch=dispatch)
+    try:
+        current, _, head = progress.current()
+        if current != scope or head is None:
+            return False
+        matches = [row for row in head['board']['tasks']
+                   if row['title'] == title and row['status'] in _OPEN_TASK_STATUSES]
+        if len(matches) != 1 or matches[0].get('blocker'):
+            return False
+        with todo_lock(task):
+            published = _translate(task, scope, lambda target: progress.publish(scope, {
+                'changes': [{'title': title, 'blocker': {'kind': 'active_dispatch',
+                                                        'assignmentId': assignment_id}}]},
+                translation_target=target))
+            if published['changed']:
+                plan = plan_from_board(published['board'])
+                adopt_todo_projection(task, plan['todos'], plan['explanation'],
+                                      binding_revision=scope['bindingRevision'],
+                                      revision=published['board']['revision'])
+            return True
+    except (PermissionError, ValueError, StorageError) as error:
+        logger.warning('[Coordinator] delegation row %r not bound to %s (%s); '
+                       'the assignment keeps its board key', title, assignment_id, error)
+        return False
+
+
+def plan_publication(task, *, round_entry=None):
+    """Publish a Coordinator checklist without replacing an unseen board."""
     scope = coordinator_board_scope(task)
     if scope is None:
         return None
 
     def publish(state):
+        from lib.conversations.coordinator_board_rebase import (
+            check_checklist_removals, remember_board_snapshot, visible_board_snapshot)
         from lib.tools.todo import board_todo_state, todo_state_from_task
+        starting = _starting_assignment_ids(task, scope)
+        snapshot = visible_board_snapshot(task, scope, round_entry)
+        check_checklist_removals(snapshot, state['todos'])
+        expected = snapshot['revision'] if snapshot else 0
+        published = None
+
+        def write(target):
+            nonlocal published
+            published = _BoardToolProgress(
+                scope['owner'], scope['projectPath'], starting_assignments=starting).publish_plan(
+                    scope, state['todos'], state['explanation'], translation_target=target,
+                    expected_revision=expected)
+            return published
+
         try:
-            published = _translate(task, scope, lambda target: CoordinatorTaskProgress(
-                scope['owner'], scope['projectPath']).publish_plan(
-                    scope, state['todos'], state['explanation'], translation_target=target))
-        except PermissionError as error:
-            raise ValueError(f'{error}; start a new authorized turn') from error
-        except StorageError as error:
-            raise ValueError(f'could not confirm the task board update ({error}); read it before retrying') from error
-        except ValueError as error:
-            raise ValueError(f'this checklist is the task board shown to the user, and {error}') from error
-        if published['board'] is None:
-            return {}
-        board = published['board']
-        plan = plan_from_board(board)
-        projected = board_todo_state(todo_state_from_task(task), plan['todos'], plan['explanation'],
-                                     binding_revision=scope['bindingRevision'], revision=board['revision'])
-        return {'note': 'The user sees it as the task board above this chat.',
-                'coordinatorProgress': _board_hint(scope, board), 'projectedState': projected}
+            published = _translate(task, scope, write)
+            if published['board'] is None:
+                return {}
+            board = published['board']
+            plan = plan_from_board(board)
+            projected = board_todo_state(todo_state_from_task(task), plan['todos'], plan['explanation'],
+                                         binding_revision=scope['bindingRevision'], revision=board['revision'])
+            remember_board_snapshot(task, scope, board, round_entry)
+            return {'note': 'The user sees it as the task board above this chat.',
+                    'coordinatorProgress': _board_hint(scope, board), 'projectedState': projected}
+        except (ProgressWriteUnconfirmed, ProgressPostCommitError):
+            raise
+        except Exception as error:
+            if published is not None and published['board'] is not None:
+                _raise_board_completion_failure(error, published['board']['revision'],
+                                                committed=published['changed'], scope=scope)
+            if isinstance(error, PermissionError):
+                raise ValueError(f'{error}; start a new authorized turn') from error
+            if isinstance(error, StorageError):
+                raise ValueError(f'could not confirm the task board update ({error}); read it before retrying') from error
+            if isinstance(error, ValueError):
+                raise ValueError(f'this checklist is the task board shown to the user, and {error}') from error
+            raise
     return publish

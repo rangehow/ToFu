@@ -79,6 +79,10 @@ def validate_swarm(swarm: object) -> None:
         or swarm.get("agentCoreNamespace") != "swarm_agent_cores"
         or swarm.get("agentStateNamespace") != "swarm_agent_states"
         or swarm.get("agentCountNamespace") != "swarm_agent_counts"
+        or swarm.get("runLifecycleNamespace") != "swarm_run_lifecycle_receipts"
+        or swarm.get("runLifecycleReceiptNamespace")
+        != "swarm_run_lifecycle_receipt_documents"
+        or swarm.get("runLifecycleKeyIndexNamespace") != "swarm_run_lifecycle_by_swarm_key"
         or swarm.get("maximumSessionsPerOwner") != 512
         or swarm.get("maximumAgentsPerSession") != 1000
         or swarm.get("maximumSessionDocumentBytes") != 8 * 1024 * 1024

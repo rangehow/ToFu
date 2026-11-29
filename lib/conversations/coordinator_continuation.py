@@ -212,25 +212,29 @@ def _outcome_ownership(tasks, active, dropped, routed):
 
 
 def _task_links(repository, rows):
-    """``(active, dispatched, active_ids, assignment_ids)`` of this binding's Workers.
+    """``(active, dispatched, active_ids, assignment_ids, phases, revisions)`` of this binding's Workers.
 
     ``active`` keeps the existing running/queued ownership meaning. ``dispatched``
     is the computed fact the brief reports: an assignment existed for the row,
     whatever its phase now is. ``active_ids`` and ``assignment_ids`` let the
-    brief verify a typed ``active_dispatch`` without trusting the row's prose.
+    brief verify a typed ``active_dispatch`` without trusting the row's prose;
+    ``phases`` and ``revisions`` verify a ``blocked_by_dependency`` against the
+    live assignment it pins instead of its claim.
     """
-    from lib.project_dispatch.continuation import worker_phase, worker_summaries
+    from lib.project_dispatch.continuation import ACTIVE_ASSIGNMENT_STATUSES, worker_phase, worker_summaries
 
-    active, dispatched, active_ids, assignment_ids = {}, {}, set(), set()
+    active, dispatched, active_ids, assignment_ids, phases, revisions = {}, {}, set(), set(), {}, {}
     for row, summary in zip(rows, worker_summaries(repository, rows)):
         assignment_ids.add(row['id'])
-        if summary['status'] in ('queued', 'pending', 'running'):
+        phases[row['id']] = worker_phase(summary)
+        revisions[row['id']] = row['grant'].get('revision')
+        if summary['status'] in ACTIVE_ASSIGNMENT_STATUSES:
             active_ids.add(row['id'])
         for key in row['request'].get('boardTaskKeys') or ():
-            dispatched.setdefault(key, []).append((row['id'], worker_phase(summary)))
-            if summary['status'] in ('queued', 'pending', 'running'):
+            dispatched.setdefault(key, []).append((row['id'], phases[row['id']]))
+            if summary['status'] in ACTIVE_ASSIGNMENT_STATUSES:
                 active.setdefault(key, []).append(row['id'])
-    return active, dispatched, active_ids, assignment_ids
+    return active, dispatched, active_ids, assignment_ids, phases, revisions
 
 
 def _lead_live_sources(owner, tenant, client):
@@ -283,11 +287,15 @@ def _source_identity(source):
     if not all(isinstance(value, str) and value for value in (conversation, turn)):
         return None
     fields = [name for name in ('steerId', 'guidanceId', 'instructionId') if name in source]
+    excerpt = source.get('excerpt')
+    if excerpt is not None and (not isinstance(excerpt, str) or not excerpt):
+        return None
     if not fields:
-        return conversation, turn, None, None
+        return (conversation, turn, 'excerpt', excerpt) if excerpt else (conversation, turn, None, None)
     if len(fields) != 1 or not isinstance(source[fields[0]], str) or not source[fields[0]]:
         return None
-    return conversation, turn, fields[0], source[fields[0]]
+    value = source[fields[0]] + (':' + excerpt if excerpt else '')
+    return conversation, turn, fields[0], value
 
 
 def _routed_request_sources(repository, router_id, tenant):
@@ -358,7 +366,7 @@ def _ownership(repository, assignment, tasks, binding_rows):
             requests.append(row)
         else:
             rows.append(row)
-    active, dispatched, active_ids, assignment_ids = _task_links(repository, rows)
+    active, dispatched, active_ids, assignment_ids, phases, revisions = _task_links(repository, rows)
     history = CoordinatorTaskHistory(repository.owner, repository.project, client=repository.client,
                                      clock=repository.clock, bindings=repository.binding_repository)
     page = history.read(group='dropped')
@@ -399,6 +407,8 @@ def _ownership(repository, assignment, tasks, binding_rows):
     ownership['dispatched'] = dispatched
     ownership['activeIds'] = active_ids
     ownership['assignmentIds'] = assignment_ids
+    ownership['phases'] = phases
+    ownership['revisions'] = revisions
     return ownership
 
 
@@ -532,16 +542,25 @@ def _generic_action(action):
     return not words or all(word in _NON_ACTION_WORDS for word in words)
 
 
-def _row_is_idle(task, links, active_ids):
+def _row_is_idle(task, links, active_ids, assignment_ids=None, phases=None, revisions=None):
     """Nothing acts on this row now and no typed claim names a real wait.
 
     A queued or starting dispatch already owns its work, so it is not idle.
     Unlike the board's display flag, an in-progress row with no active work is
-    idle too: that is the stale in-progress row the lead must move.
+    idle too: that is the stale in-progress row the lead must move. A dependency
+    the dispatch record proves missing, re-granted or no longer running is idle:
+    the assignment it named cannot settle its wait any more.
     """
     blocker = task.get('blocker') if isinstance(task.get('blocker'), dict) else {}
     kind = blocker.get('kind')
-    if kind in ('blocked_by_dependency', 'needs_external_resource', 'needs_owner_decision'):
+    if kind == 'blocked_by_dependency':
+        if phases is None or assignment_ids is None:
+            return False  # Unread dispatch facts never read as a dead dependency.
+        value = blocker.get('assignmentId')
+        return (value not in assignment_ids
+                or (revisions is not None and revisions.get(value) != blocker.get('revision'))
+                or phases.get(value) != 'running')
+    if kind in ('needs_external_resource', 'needs_owner_decision'):
         return False
     if kind == 'next_action' and not _generic_action(str(blocker.get('action') or '')):
         return False
@@ -567,12 +586,34 @@ def _continuation_wake_times(repository, binding_rows):
     return times
 
 
-def _board_task_line(task, dispatched, assignment_ids, active_ids, wake_times):
+def _dead_dependency_note(blocker, assignment_ids, phases, revisions):
+    """Why a ``blocked_by_dependency`` claim's assignment cannot end its wait, or None.
+
+    Only dispatch facts decide this: the assignment must be in this binding, at
+    the pinned grant revision, and still running. Prose on the row is never read.
+    """
+    assignment_id = blocker.get('assignmentId')
+    if assignment_id not in assignment_ids:
+        return 'dependency assignment ' + str(assignment_id) + ' is not in this Coordinator binding'
+    if revisions.get(assignment_id) != blocker.get('revision'):
+        return ('dependency assignment ' + str(assignment_id) + ' is at revision '
+                + str(revisions.get(assignment_id)) + ', not the pinned revision '
+                + str(blocker.get('revision')))
+    phase = phases.get(assignment_id)
+    if phase == 'running':
+        return None
+    return ('dependency assignment ' + str(assignment_id) + ' is '
+            + _PHASE_LINES.get(phase, str(phase or 'unknown')))
+
+
+def _board_task_line(task, dispatched, assignment_ids, active_ids, wake_times, phases=None, revisions=None):
     """One open row: its typed blocker or idle instruction, and computed dispatch facts.
 
     ``dispatched`` maps a board key to its ``(assignment id, phase)`` links; a
-    typed ``active_dispatch`` naming a known assignment also counts. The row's
-    free-text ``reason`` and ``progress`` prose is never copied.
+    typed ``active_dispatch`` naming a known assignment also counts. A typed
+    dependency is rendered as a wait only while its assignment is running at the
+    pinned revision; otherwise the line states the dispatch fact and flags it
+    idle. The row's free-text ``reason`` and ``progress`` prose is never copied.
     """
     limit = _task_is_limit(task)
     line = '- [' + task['status'] + (', limit' if limit else '') + '] ' + task['title']
@@ -582,6 +623,9 @@ def _board_task_line(task, dispatched, assignment_ids, active_ids, wake_times):
     links = dispatched.get(task.get('key')) if known and task.get('key') else None
     blocker = task.get('blocker') if isinstance(task.get('blocker'), dict) else {}
     wait = _blocker_wait(blocker)
+    dead_dependency = (_dead_dependency_note(blocker, assignment_ids or (), phases, revisions or {})
+                       if (known and phases is not None
+                           and blocker.get('kind') == 'blocked_by_dependency') else None)
     assigned = None if not known else (
         bool(links) or (blocker.get('kind') == 'active_dispatch'
                         and blocker.get('assignmentId') in (assignment_ids or ())))
@@ -589,12 +633,14 @@ def _board_task_line(task, dispatched, assignment_ids, active_ids, wake_times):
     if limit:
         notes.append('Limit: ' + str(blocker.get('resource')) + ' cannot be obtained now; stays unverified: '
                      + str(blocker.get('limit')))
+    elif dead_dependency:
+        notes.append(dead_dependency + '; its wait ended')
     elif wait:
         notes.append('Waiting for: ' + wait)
     else:
         notes.extend('assignment ' + assignment_id + (' (' + phase + ')' if phase else '')
                      for assignment_id, phase in links or ())
-    if known and _row_is_idle(task, links, active_ids or ()):
+    if known and _row_is_idle(task, links, active_ids or (), assignment_ids, phases, revisions):
         notes.append('idle: dispatch or cancel')
     if notes:
         line += ': ' + '; '.join(notes)
@@ -635,10 +681,13 @@ def continuation_context(repository, assignment) -> str:
         dispatched = ownership.get('dispatched') if ownership is not None else None
         active_ids = ownership.get('activeIds') if ownership is not None else None
         assignment_ids = ownership.get('assignmentIds') if ownership is not None else None
+        phases = ownership.get('phases') if ownership is not None else None
+        revisions = ownership.get('revisions') if ownership is not None else None
         lines.append(_BOARD_HEADING)
         limit = False
         for task in tasks:
-            lines.append(_board_task_line(task, dispatched, assignment_ids, active_ids, wake_times))
+            lines.append(_board_task_line(task, dispatched, assignment_ids, active_ids, wake_times,
+                                          phases, revisions))
             limit = limit or _task_is_limit(task)
         if limit:
             lines.append(_LIMIT_NOTE)
@@ -747,7 +796,7 @@ def _undispatched_wake_reply(turn):
     if not isinstance(attribution, dict) or attribution.get('roundNum') != 1:
         return False
     if (error.get('origin') == 'local' and error.get('providerReached') is False
-            and error.get('failureStage') == 'prompt_admission'):
+            and error.get('failureStage') in {'prompt_admission', 'context_compaction'}):
         return error.get('reason') in _SUMMARY_REFUSALS
     raw = error.get('raw')
     if error.get('source') != 'orchestrator' or not isinstance(raw, str) or error.get('providerReached') is True:

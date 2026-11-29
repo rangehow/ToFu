@@ -11,7 +11,7 @@ import { composeRuntime } from './compose_frontend_runtime.mjs';
 import { checkLazyRuntimeBindings } from './check_lazy_runtime_bindings.mjs';
 import { checkFiles as checkFrontendTdz, defaultRuntimePaths } from './check_frontend_tdz.mjs';
 import { composeStyles } from './compose_frontend_styles.mjs';
-import { createViteArtifactValidator, safeViteAsset } from './vite_asset_manifest.mjs';
+import { createViteArtifactValidator, portableViteManifest, safeViteAsset } from './vite_asset_manifest.mjs';
 import { publishViteGeneration } from './vite_asset_publication.mjs';
 import { syncFrontendVendorAssets } from './frontend_vendor_assets.mjs';
 
@@ -23,7 +23,9 @@ import {
   readI18nCatalog,
 } from './gen_i18n_contract.mjs';
 import {
+  planDanglingRetainedDeletions,
   planRetentionDeletions,
+  referencedAssets,
   retentionPolicyFromEnvironment,
 } from './vite_asset_retention.mjs';
 
@@ -113,8 +115,11 @@ async function readViteAuthoringDigest() {
  * classic zlib the 623 ceiling was calibrated on (committed graph: 625.9 KiB
  * under node 22.6, 622.4 under classic zlib; pruned graph 626.0). The ceiling
  * follows the measuring toolchain so the ratchet keeps catching real growth
- * instead of failing every build. Ratchet it back down when a structural
- * saving lands. */
+ * instead of failing every build. 628 (owner decision 2026-11-27): the css,
+ * markdown and ini grammars moved to the shared lazy highlight.js chunk, so
+ * the measured startup graph fell from 631.2 to 627.4 KiB. The ceiling
+ * ratchets down to lock that structural saving in; the restart policy below
+ * keeps an overage from blocking a restart. */
 const BUILD_MAIN_MAX_KIB = Math.max(1,
   // Owner decision 2026-11-24: 623 -> 630. The published v0.19.3 graph
   // (622.4 KiB under classic zlib) predates the current measuring toolchain:
@@ -122,7 +127,24 @@ const BUILD_MAIN_MAX_KIB = Math.max(1,
   // (625.9 KiB; node 22.6 and 22.23 emit identical hashes), so the old
   // ceiling rejected every faithful rebuild. See
   // docs/FRONTEND_ARCHITECTURE.md, "First-paint ceiling".
-  Number.parseInt(process.env.TOFU_BUILD_MAIN_MAX_KIB || '', 10) || 630);
+  Number.parseInt(process.env.TOFU_BUILD_MAIN_MAX_KIB || '', 10) || 628);
+
+/* Owner decision 2026-11-27: a restart must never be refused because the
+ * startup graph crossed this ceiling. Automatic artifact preparation
+ * (`serverctl.py prepare-frontend`, used by the in-app restart and the
+ * post-landing refresh) builds with TOFU_FRONTEND_BUDGET_POLICY=report: the
+ * complete, validated, canary-passing graph is published and the overage is
+ * reported as TOFU_BUNDLE_BUDGET_VIOLATION, while an explicit
+ * `npm run build:frontend` keeps the default `enforce` and exits nonzero.
+ * The measurement stays the ratchet signal; it is not a boot prerequisite. */
+const BUDGET_POLICY = (() => {
+  const value = (process.env.TOFU_FRONTEND_BUDGET_POLICY || 'enforce').trim().toLowerCase();
+  if (value !== 'enforce' && value !== 'report') {
+    throw new Error(`unknown TOFU_FRONTEND_BUDGET_POLICY ${JSON.stringify(value)}; `
+      + "expected 'enforce' or 'report'");
+  }
+  return value;
+})();
 
 async function runBundleBudget(manifest, artifactDir) {
   const { gzipSync } = await import('node:zlib');
@@ -152,13 +174,23 @@ async function runBundleBudget(manifest, artifactDir) {
     process.stdout.write(`bundle budget: ${entry} = ${kib.toFixed(1)} KiB gzip `
       + `(ceiling ${BUILD_MAIN_MAX_KIB} KiB)\n`);
     if (kib > BUILD_MAIN_MAX_KIB) {
-      failures.push(`${entry} is ${(kib - BUILD_MAIN_MAX_KIB).toFixed(1)} KiB over the build ceiling`);
+      failures.push({
+        entry,
+        measuredKiB: Number(kib.toFixed(1)),
+        ceilingKiB: BUILD_MAIN_MAX_KIB,
+        overKiB: Number((kib - BUILD_MAIN_MAX_KIB).toFixed(1)),
+      });
     }
   }
-  if (failures.length) {
-    throw new Error('frontend bundle budget rejected the published graph: '
-      + failures.join('; '));
-  }
+  if (!failures.length) return;
+  const detail = 'frontend bundle budget rejected the published graph: '
+    + failures.map(row => `${row.entry} is ${row.overKiB} KiB over the build ceiling`)
+      .join('; ');
+  if (BUDGET_POLICY === 'enforce') throw new Error(detail);
+  process.stdout.write(`TOFU_BUNDLE_BUDGET_VIOLATION `
+    + `${JSON.stringify({ detail, violations: failures })}\n`);
+  process.stderr.write('bundle budget violation published under automatic artifact '
+    + `preparation: ${detail}\n`);
 }
 
 /** An explicit Playwright Node, or this process's binary when it really is
@@ -250,7 +282,8 @@ async function main() {
     if (authoringDigestAfterBuild !== authoringDigest) {
       throw new Error('frontend authoring inputs changed during the frontend build; retry the build');
     }
-    const nextManifest = await readJson(join(temporaryDir, 'manifest.json'));
+    const nextManifest = portableViteManifest(
+      await readJson(join(temporaryDir, 'manifest.json')));
     // Keep source and deployable locale chunks in one atomic generation. The
     // server validates this digest before serving any Vite entry, so editing a
     // locale without rebuilding fails closed instead of silently serving the
@@ -259,7 +292,8 @@ async function main() {
     nextManifest[mainEntry][authoringDigestField] = authoringDigest;
     const nextAssets = await publishViteGeneration({
       manifest: nextManifest, artifactDir: temporaryDir, liveDir,
-      previousManifest, validator: artifactValidator,
+      previousManifest: previousManifest && portableViteManifest(previousManifest),
+      validator: artifactValidator,
       checkBudget: runBundleBudget, checkBoot: runBundleCanary,
     });
 
@@ -297,13 +331,42 @@ async function main() {
       Date.now(),
       retentionPolicyFromEnvironment(),
     );
+    const deleted = new Set(deletions);
+    const pinned = new Set(
+      [...nextAssets, ...previousAssets].map((path) => path.slice('assets/'.length)),
+    );
+    const kept = new Set(pinned);
+    for (const candidate of retentionCandidates) {
+      if (!deleted.has(candidate.name)) kept.add(candidate.name);
+    }
+    // A retained older chunk whose sibling import was pruned can never load.
+    // Read the surviving older chunks' references and drop whole broken
+    // chains instead of leaving a cached page a dangling import to follow.
+    const references = new Map();
+    for (const name of kept) {
+      if (pinned.has(name) || !/\.(?:js|css)$/i.test(name)) continue;
+      let source;
+      try {
+        source = await readFile(join(assetsDir, ...name.split('/')), 'utf8');
+      } catch (error) {
+        if (error && error.code === 'ENOENT') continue;
+        throw error;
+      }
+      references.set(name, [...referencedAssets(source)]);
+    }
+    const dangling = planDanglingRetainedDeletions({ keep: kept, pinned, references });
+    for (const name of dangling) {
+      deletions.push(name);
+      deleted.add(name);
+    }
     for (const name of deletions) {
       await rm(join(assetsDir, ...name.split('/')), { force: true });
     }
     await artifactValidator.validateCandidate(await readJson(join(liveDir, 'manifest.json')), liveDir);
     process.stdout.write(
       `Published ${nextAssets.size} Vite assets; retained ${previousAssets.size} from the previous graph; `
-      + `kept ${retentionCandidates.length - deletions.length} older-generation files, pruned ${deletions.length}.\n`,
+      + `kept ${retentionCandidates.length - deletions.length} older-generation files, `
+      + `pruned ${deletions.length} (${dangling.length} with dangling imports).\n`,
     );
   } finally {
     delete process.env.TOFU_VITE_OUT_DIR;

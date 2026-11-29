@@ -1,0 +1,2710 @@
+{
+ "key": "sk-sp-…YPLr (len 116)",
+ "results": [
+  {
+   "label": "tp /compatible-mode/v1/usage",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/usage",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:42 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "cd4e8708-c3bf-910a-b0c0-18c08b8418ce",
+    "req-cost-time": "57",
+    "req-arrive-time": "1795673502651",
+    "resp-start-time": "1795673502709",
+    "x-envoy-upstream-service-time": "57",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"cd4e8708-c3bf-910a-b0c0-18c08b8418ce\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/quota",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/quota",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:42 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "2b3859a7-24a1-9298-ba78-d5171dd0b96d",
+    "req-cost-time": "54",
+    "req-arrive-time": "1795673502805",
+    "resp-start-time": "1795673502859",
+    "x-envoy-upstream-service-time": "54",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"2b3859a7-24a1-9298-ba78-d5171dd0b96d\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/billing",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/billing",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:43 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "53414398-c2af-9691-88bd-a91102f6eff4",
+    "req-cost-time": "53",
+    "req-arrive-time": "1795673503187",
+    "resp-start-time": "1795673503241",
+    "x-envoy-upstream-service-time": "53",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"53414398-c2af-9691-88bd-a91102f6eff4\"}",
+   "elapsed": 0.38
+  },
+  {
+   "label": "tp /compatible-mode/v1/billing/subscription",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/billing/subscription",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:42 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "3905a2e6-3ec1-9f57-a72c-76886ae54e38",
+    "req-cost-time": "53",
+    "req-arrive-time": "1795673503339",
+    "resp-start-time": "1795673503393",
+    "x-envoy-upstream-service-time": "53",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"3905a2e6-3ec1-9f57-a72c-76886ae54e38\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/subscription",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/subscription",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:43 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "5c178e36-c03f-9c67-9c0d-8a935cbecf1e",
+    "req-cost-time": "53",
+    "req-arrive-time": "1795673503494",
+    "resp-start-time": "1795673503547",
+    "x-envoy-upstream-service-time": "53",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"5c178e36-c03f-9c67-9c0d-8a935cbecf1e\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/plan",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/plan",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:43 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "f5666bc3-0b8f-941d-a467-8a2056746d17",
+    "req-cost-time": "54",
+    "req-arrive-time": "1795673503647",
+    "resp-start-time": "1795673503702",
+    "x-envoy-upstream-service-time": "54",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"f5666bc3-0b8f-941d-a467-8a2056746d17\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/plan/usage",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/plan/usage",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:43 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "524ca5ba-4b9d-9dd6-b18e-973fac66354d",
+    "req-cost-time": "56",
+    "req-arrive-time": "1795673504026",
+    "resp-start-time": "1795673504083",
+    "x-envoy-upstream-service-time": "56",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"524ca5ba-4b9d-9dd6-b18e-973fac66354d\"}",
+   "elapsed": 0.38
+  },
+  {
+   "label": "tp /compatible-mode/v1/stats",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/stats",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:44 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "b8c1cb3e-a7cf-972c-92f3-273dfd4d5167",
+    "req-cost-time": "52",
+    "req-arrive-time": "1795673504181",
+    "resp-start-time": "1795673504234",
+    "x-envoy-upstream-service-time": "52",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"b8c1cb3e-a7cf-972c-92f3-273dfd4d5167\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/me",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/me",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:44 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "3692d29f-6bcb-9c7b-8186-be18b63b5a0e",
+    "req-cost-time": "53",
+    "req-arrive-time": "1795673504334",
+    "resp-start-time": "1795673504387",
+    "x-envoy-upstream-service-time": "53",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"3692d29f-6bcb-9c7b-8186-be18b63b5a0e\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/account",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/account",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:44 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "93b85761-f1c5-958b-aaea-0049f6d6c5cd",
+    "req-cost-time": "54",
+    "req-arrive-time": "1795673504486",
+    "resp-start-time": "1795673504540",
+    "x-envoy-upstream-service-time": "54",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"93b85761-f1c5-958b-aaea-0049f6d6c5cd\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/dashboard/billing/subscription",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/dashboard/billing/subscription",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:44 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "dbf2fe25-b7fd-94a6-9eb2-6fb0b13858b7",
+    "req-cost-time": "54",
+    "req-arrive-time": "1795673504640",
+    "resp-start-time": "1795673504695",
+    "x-envoy-upstream-service-time": "54",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"dbf2fe25-b7fd-94a6-9eb2-6fb0b13858b7\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/dashboard/billing/usage",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/dashboard/billing/usage",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:44 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "193455db-d6dc-9b60-8fa2-273a2dc7b958",
+    "req-cost-time": "57",
+    "req-arrive-time": "1795673504792",
+    "resp-start-time": "1795673504849",
+    "x-envoy-upstream-service-time": "56",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"193455db-d6dc-9b60-8fa2-273a2dc7b958\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/credits",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/credits",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:44 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "d832191e-a86a-9070-8d77-c78c9a774223",
+    "req-cost-time": "54",
+    "req-arrive-time": "1795673505052",
+    "resp-start-time": "1795673505106",
+    "x-envoy-upstream-service-time": "54",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"d832191e-a86a-9070-8d77-c78c9a774223\"}",
+   "elapsed": 0.26
+  },
+  {
+   "label": "tp /compatible-mode/v1/token-plan",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/token-plan",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:44 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "c85644cc-656d-9a3b-9217-1af3901effb3",
+    "req-cost-time": "52",
+    "req-arrive-time": "1795673505207",
+    "resp-start-time": "1795673505259",
+    "x-envoy-upstream-service-time": "52",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"c85644cc-656d-9a3b-9217-1af3901effb3\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/token-plan/usage",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/token-plan/usage",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:44 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "42c43ad3-c18e-9889-9d3b-27660f4880f5",
+    "req-cost-time": "56",
+    "req-arrive-time": "1795673505356",
+    "resp-start-time": "1795673505412",
+    "x-envoy-upstream-service-time": "55",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"42c43ad3-c18e-9889-9d3b-27660f4880f5\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/rate-limit",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/rate-limit",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:45 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "92ce0a91-d568-94db-aa4b-568a546c067a",
+    "req-cost-time": "53",
+    "req-arrive-time": "1795673505510",
+    "resp-start-time": "1795673505564",
+    "x-envoy-upstream-service-time": "53",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"92ce0a91-d568-94db-aa4b-568a546c067a\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/limits",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/limits",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:45 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "3e8b5cf8-c66b-9f2b-a3f3-567985c3ff73",
+    "req-cost-time": "55",
+    "req-arrive-time": "1795673505882",
+    "resp-start-time": "1795673505937",
+    "x-envoy-upstream-service-time": "55",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"3e8b5cf8-c66b-9f2b-a3f3-567985c3ff73\"}",
+   "elapsed": 0.37
+  },
+  {
+   "label": "tp /compatible-mode/v1/usage/summary",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/usage/summary",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:45 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "97a5d29d-8169-9b81-87e6-5e4371571b50",
+    "req-cost-time": "52",
+    "req-arrive-time": "1795673506038",
+    "resp-start-time": "1795673506091",
+    "x-envoy-upstream-service-time": "52",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"97a5d29d-8169-9b81-87e6-5e4371571b50\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/organization/member-seat-stats",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/organization/member-seat-stats",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:45 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "067d8c86-79ca-9d21-9449-154f651961a3",
+    "req-cost-time": "55",
+    "req-arrive-time": "1795673506189",
+    "resp-start-time": "1795673506244",
+    "x-envoy-upstream-service-time": "55",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"067d8c86-79ca-9d21-9449-154f651961a3\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /v1/usage",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/v1/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:46 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "3fce2abb-d542-993a-8889-332c5c892bd5",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /v1/quota",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/v1/quota",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:45 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "001b19d9-067a-9552-ad13-857ac5928b32",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /v1/models",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/v1/models",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:46 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "b5cc4d2b-6aae-9917-b4ad-11ebc9959d8c",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /v1/me",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/v1/me",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:46 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "b3535d68-1930-9f74-a6fa-3c22538a2c91",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /api/v1/usage",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:46 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "25ee43e2-0018-9105-a8d7-1a971b65956b",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.11
+  },
+  {
+   "label": "tp /api/v1/quota",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/quota",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:46 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "0a058526-e6d0-9778-932c-f1c6a08581ac",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /api/v1/token-plan/usage",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/token-plan/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:46 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "6d615ef2-57b9-9ad8-9fd7-051bc29e9055",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /api/v1/plan/usage",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/plan/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:46 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "91f1feed-eddf-96e6-bc8c-7b72b179084e",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /api/v1/dashboard/billing/subscription",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/dashboard/billing/subscription",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:46 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "8df740b4-334e-993a-8966-274aeccbb939",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /api/v1/models",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/api/v1/models",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:47 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "cea876f8-d087-9d2e-897d-1cbddebe69a9",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /usage",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:46 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "5dfb48ce-08d8-9b00-af82-6abb38e34926",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /quota",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/quota",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:47 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "4ce8a317-9182-9d5c-a90d-000d8295efd9",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /stats",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/stats",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:47 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "5195540a-239f-90e1-9856-b0e01d035946",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /me",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/me",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:47 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "26096366-6e0d-903d-9f2b-b1aad5669425",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /account",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/account",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:47 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "69dab0de-062b-99b6-844e-e2078605d682",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /billing",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/billing",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:47 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "bf47657e-23f8-98a5-a0d2-b9c96b7a8418",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /subscription",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/subscription",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:47 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "3af4a10b-fe39-9fff-8d82-9574617eda52",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /plan",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/plan",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:47 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "b4837aa8-02e9-99de-a41e-45ab5af8dd6c",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /plan/usage",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/plan/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:48 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "6c207257-50cc-9912-990e-92e666f0d190",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /token-plan",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/token-plan",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:48 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "327d7330-b90c-958f-a261-2ab8c9b5e9f0",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /tokenplan",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/tokenplan",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:48 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "82a92d9e-7b57-996b-aa87-6e65a2811c47",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.32
+  },
+  {
+   "label": "tp /tokenplan/usage",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/tokenplan/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:48 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "aaf6419f-da79-9c5b-90d2-5841664fddba",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /tokenplan/subscription/stats",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/tokenplan/subscription/stats",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:48 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "a431be4b-f031-9927-8337-a78d622edc21",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /tokenplan/subscription/seat-detail",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/tokenplan/subscription/seat-detail",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:48 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "c1c46aa5-e6e0-9d8b-a64c-91dadcf58c08",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /tokenplan/account",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/tokenplan/account",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:48 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "b2bfdb15-23e2-9e44-b9e3-0e2e00487d7c",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /tokenplan/organization/member-seat-stats",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/tokenplan/organization/member-seat-stats",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:48 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "32686911-25ff-90b8-bfcd-b6a9d41562c3",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /tokenplan/subscription/shared-packages",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/tokenplan/subscription/shared-packages",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:49 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "3f0edce6-a150-9008-8bc4-caa8924fc64f",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.32
+  },
+  {
+   "label": "tp /modelstudio/billing/overview",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/modelstudio/billing/overview",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:49 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "bb0bbf91-9f85-96dd-b0d0-f5b6330d2225",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.12
+  },
+  {
+   "label": "tp /modelstudio/billing/trend",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/modelstudio/billing/trend",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:49 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "f4783bb0-744a-93f2-b8cd-2cb8bff3e78b",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "tp /modelstudio/models",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/modelstudio/models",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:49 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "0acea4da-8b3a-92f8-82a3-90145a4dd023",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.28
+  },
+  {
+   "label": "tp /modelstudio/apikeys",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/modelstudio/apikeys",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:49 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "863d4f63-fa71-96e7-b344-6eea2cdd1dea",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.28
+  },
+  {
+   "label": "tp /tokenplan/organization",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/tokenplan/organization",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:50 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "061e682a-6cd9-9493-ab3c-f5727e82b588",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.32
+  },
+  {
+   "label": "tp /compatible-mode/v1/usage?model",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/usage?model=qwen3.6-flash",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:50 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "1292f7c5-fe93-90c2-b230-c09d761ed911",
+    "req-cost-time": "53",
+    "req-arrive-time": "1795673510588",
+    "resp-start-time": "1795673510642",
+    "x-envoy-upstream-service-time": "53",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"1292f7c5-fe93-90c2-b230-c09d761ed911\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/quota?model",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/quota?model=qwen3.6-flash",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:50 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "d13b825f-6796-9bb7-b678-a2f1ee911cf8",
+    "req-cost-time": "52",
+    "req-arrive-time": "1795673510739",
+    "resp-start-time": "1795673510791",
+    "x-envoy-upstream-service-time": "51",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"d13b825f-6796-9bb7-b678-a2f1ee911cf8\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/plan?model",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/plan?model=qwen3.6-flash",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:50 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "4d3f0ae5-6d2a-9397-9214-10472783ffc9",
+    "req-cost-time": "58",
+    "req-arrive-time": "1795673510898",
+    "resp-start-time": "1795673510956",
+    "x-envoy-upstream-service-time": "58",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"4d3f0ae5-6d2a-9397-9214-10472783ffc9\"}",
+   "elapsed": 0.16
+  },
+  {
+   "label": "tp /compatible-mode/v1/me?model",
+   "method": "GET",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/me?model=qwen3.6-flash",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:50 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "fb9a1996-bff5-98a1-8a88-564b6ee15964",
+    "req-cost-time": "55",
+    "req-arrive-time": "1795673511056",
+    "resp-start-time": "1795673511112",
+    "x-envoy-upstream-service-time": "55",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"fb9a1996-bff5-98a1-8a88-564b6ee15964\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/usage POST",
+   "method": "POST",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/usage",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:50 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "fdfe123f-694d-9a8b-a2fa-a85c801be798",
+    "req-cost-time": "52",
+    "req-arrive-time": "1795673511211",
+    "resp-start-time": "1795673511264",
+    "x-envoy-upstream-service-time": "52",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"fdfe123f-694d-9a8b-a2fa-a85c801be798\"}",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/quota POST",
+   "method": "POST",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/quota",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:51 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "f0f3b67c-7ed4-9701-b4e1-4b1393d60a07",
+    "req-cost-time": "61",
+    "req-arrive-time": "1795673511587",
+    "resp-start-time": "1795673511648",
+    "x-envoy-upstream-service-time": "61",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidParameter\",\"message\":\"Required parameter \\\"model\\\" missing from request.\",\"request_id\":\"f0f3b67c-7ed4-9701-b4e1-4b1393d60a07\"}",
+   "elapsed": 0.38
+  },
+  {
+   "label": "tp /compatible-mode/v1/usage HEAD",
+   "method": "HEAD",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/usage",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:51 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "3d73ce2d-e52d-9bc5-868f-e6bc773267ca",
+    "req-cost-time": "54",
+    "req-arrive-time": "1795673511745",
+    "resp-start-time": "1795673511799",
+    "x-envoy-upstream-service-time": "54",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/quota HEAD",
+   "method": "HEAD",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/quota",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:51 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "32534184-b389-96a8-9820-1d7e01480915",
+    "req-cost-time": "52",
+    "req-arrive-time": "1795673511898",
+    "resp-start-time": "1795673511950",
+    "x-envoy-upstream-service-time": "52",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "",
+   "elapsed": 0.15
+  },
+  {
+   "label": "tp /compatible-mode/v1/usage POST json",
+   "method": "POST",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/usage",
+   "auth": "bearer",
+   "status": 429,
+   "reason": "Too Many Requests",
+   "headers": {
+    "retry-after": "2454488",
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:51 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "1100762d-eb93-9584-bf0b-5a0ead753105",
+    "req-cost-time": "59",
+    "req-arrive-time": "1795673512051",
+    "resp-start-time": "1795673512110",
+    "x-envoy-upstream-service-time": "59",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"Throttling.AllocationQuota\",\"message\":\"Your token-plan 1-month quota has been exhausted. The quota will reset at 12-24 16:00:00 UTC.\",\"request_id\":\"1100762d-eb93-9584-bf0b-5a0ead753105\"}",
+   "elapsed": 0.16
+  },
+  {
+   "label": "tp /compatible-mode/v1/quota POST json",
+   "method": "POST",
+   "url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/quota",
+   "auth": "bearer",
+   "status": 429,
+   "reason": "Too Many Requests",
+   "headers": {
+    "retry-after": "2454488",
+    "content-type": "application/json",
+    "date": "Thu, 26 Nov 2026 06:11:52 GMT",
+    "server": "istio-envoy",
+    "x-request-id": "ccc119a0-fa63-9285-91bf-2414c5264822",
+    "req-cost-time": "62",
+    "req-arrive-time": "1795673512209",
+    "resp-start-time": "1795673512272",
+    "x-envoy-upstream-service-time": "62",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"Throttling.AllocationQuota\",\"message\":\"Your token-plan 1-month quota has been exhausted. The quota will reset at 12-24 16:00:00 UTC.\",\"request_id\":\"ccc119a0-fa63-9285-91bf-2414c5264822\"}",
+   "elapsed": 0.16
+  },
+  {
+   "label": "ds /api/v1/usage",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/api/v1/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:52 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "ds /api/v1/quota",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/api/v1/quota",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:52 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "ds /api/v1/token-plan/usage",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/api/v1/token-plan/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:52 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.09
+  },
+  {
+   "label": "ds /api/v1/plan/usage",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/api/v1/plan/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:52 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "ds /api/v1/subscription/stats",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/api/v1/subscription/stats",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:52 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.09
+  },
+  {
+   "label": "ds /api/v1/billing",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/api/v1/billing",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:52 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.09
+  },
+  {
+   "label": "ds /api/v1/dashboard/billing/subscription",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/api/v1/dashboard/billing/subscription",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:52 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.09
+  },
+  {
+   "label": "ds /api/v1/me",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/api/v1/me",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:52 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.09
+  },
+  {
+   "label": "ds /api/v1/account",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/api/v1/account",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:52 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.09
+  },
+  {
+   "label": "ds /api/v1/models",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/api/v1/models",
+   "auth": "bearer",
+   "status": 401,
+   "reason": "Unauthorized",
+   "headers": {
+    "x-request-id": "a0810f64-c51a-9f1a-9d53-74d178050e32",
+    "content-type": "application/json",
+    "x-envoy-upstream-service-time": "4",
+    "date": "Thu, 26 Nov 2026 06:11:52 GMT",
+    "server": "istio-envoy",
+    "req-cost-time": "4",
+    "req-arrive-time": "1795673513227",
+    "resp-start-time": "1795673513232",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidApiKey\",\"message\":\"Invalid API-key provided.\",\"request_id\":\"a0810f64-c51a-9f1a-9d53-74d178050e32\"}",
+   "elapsed": 0.1
+  },
+  {
+   "label": "ds /compatible-mode/v1/usage",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/compatible-mode/v1/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:52 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.09
+  },
+  {
+   "label": "ds /compatible-mode/v1/models",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/compatible-mode/v1/models",
+   "auth": "bearer",
+   "status": 401,
+   "reason": "Unauthorized",
+   "headers": {
+    "vary": "Origin,Access-Control-Request-Method,Access-Control-Request-Headers, Accept-Encoding",
+    "x-request-id": "fe2ef937-96b4-9eee-a8f9-1e2a45f2c406",
+    "content-type": "application/json",
+    "req-cost-time": "9",
+    "req-arrive-time": "1795673513428",
+    "resp-start-time": "1795673513437",
+    "x-envoy-upstream-service-time": "9",
+    "content-encoding": "gzip",
+    "date": "Thu, 26 Nov 2026 06:11:53 GMT",
+    "server": "istio-envoy",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"error\":{\"message\":\"Incorrect API key provided. For details, see: https://help.aliyun.com/zh/model-studio/error-code#apikey-error\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"invalid_api_key\"},\"request_id\":\"fe2ef937-96b4-9eee-a8f9-1e2a45f2c406\"}",
+   "elapsed": 0.11
+  },
+  {
+   "label": "ds /usage",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:53 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.09
+  },
+  {
+   "label": "ds /quota",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/quota",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:53 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.09
+  },
+  {
+   "label": "ds /v1/usage",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/v1/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:53 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.09
+  },
+  {
+   "label": "ds /v1/quota",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/v1/quota",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:53 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "ds /api/v1/usage?model",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/api/v1/usage?model=qwen3.6-flash",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:53 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.09
+  },
+  {
+   "label": "ds /api/v1/quota?model",
+   "method": "GET",
+   "url": "https://dashscope.aliyuncs.com/api/v1/quota?model=qwen3.6-flash",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:53 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.1
+  },
+  {
+   "label": "dsi /api/v1/usage",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/api/v1/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:54 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.54
+  },
+  {
+   "label": "dsi /api/v1/quota",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/api/v1/quota",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:54 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.49
+  },
+  {
+   "label": "dsi /api/v1/token-plan/usage",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/api/v1/token-plan/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:55 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.47
+  },
+  {
+   "label": "dsi /api/v1/plan/usage",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/api/v1/plan/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:55 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.48
+  },
+  {
+   "label": "dsi /api/v1/subscription/stats",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/api/v1/subscription/stats",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:56 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.47
+  },
+  {
+   "label": "dsi /api/v1/billing",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/api/v1/billing",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:56 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.49
+  },
+  {
+   "label": "dsi /api/v1/dashboard/billing/subscription",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/api/v1/dashboard/billing/subscription",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:56 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.34
+  },
+  {
+   "label": "dsi /api/v1/me",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/api/v1/me",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:57 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.49
+  },
+  {
+   "label": "dsi /api/v1/account",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/api/v1/account",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:58 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.81
+  },
+  {
+   "label": "dsi /api/v1/models",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/api/v1/models",
+   "auth": "bearer",
+   "status": 401,
+   "reason": "Unauthorized",
+   "headers": {
+    "x-request-id": "861df8da-6b11-9480-88c0-44bac1acbd4e",
+    "content-type": "application/json",
+    "x-envoy-upstream-service-time": "5",
+    "date": "Thu, 26 Nov 2026 06:11:58 GMT",
+    "server": "istio-envoy",
+    "req-cost-time": "5",
+    "req-arrive-time": "1795673519001",
+    "resp-start-time": "1795673519007",
+    "content-encoding": "gzip",
+    "vary": "Accept-Encoding",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"code\":\"InvalidApiKey\",\"message\":\"Invalid API-key provided.\",\"request_id\":\"861df8da-6b11-9480-88c0-44bac1acbd4e\"}",
+   "elapsed": 0.47
+  },
+  {
+   "label": "dsi /compatible-mode/v1/usage",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:59 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.44
+  },
+  {
+   "label": "dsi /compatible-mode/v1/models",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models",
+   "auth": "bearer",
+   "status": 401,
+   "reason": "Unauthorized",
+   "headers": {
+    "vary": "Origin,Access-Control-Request-Method,Access-Control-Request-Headers, Accept-Encoding",
+    "x-request-id": "dcbbb713-4119-915f-8bf6-a3ce9f944620",
+    "content-type": "application/json",
+    "req-cost-time": "9",
+    "req-arrive-time": "1795673519927",
+    "resp-start-time": "1795673519936",
+    "x-envoy-upstream-service-time": "8",
+    "set-cookie": "<redacted>",
+    "content-encoding": "gzip",
+    "date": "Thu, 26 Nov 2026 06:11:59 GMT",
+    "server": "istio-envoy",
+    "transfer-encoding": "chunked"
+   },
+   "body": "{\"error\":{\"message\":\"Incorrect API key provided. For details, see: https://www.alibabacloud.com/help/en/model-studio/error-code#apikey-error\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"invalid_api_key\"},\"request_id\":\"dcbbb713-4119-915f-8bf6-a3ce9f944620\"}",
+   "elapsed": 0.5
+  },
+  {
+   "label": "dsi /usage",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:11:59 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.46
+  },
+  {
+   "label": "dsi /quota",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/quota",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:12:00 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.5
+  },
+  {
+   "label": "dsi /v1/usage",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/v1/usage",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:12:01 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.48
+  },
+  {
+   "label": "dsi /v1/quota",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/v1/quota",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:12:01 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.46
+  },
+  {
+   "label": "dsi /api/v1/usage?model",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/api/v1/usage?model=qwen3.6-flash",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:12:02 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.49
+  },
+  {
+   "label": "dsi /api/v1/quota?model",
+   "method": "GET",
+   "url": "https://dashscope-intl.aliyuncs.com/api/v1/quota?model=qwen3.6-flash",
+   "auth": "bearer",
+   "status": 404,
+   "reason": "Not Found",
+   "headers": {
+    "set-cookie": "<redacted>",
+    "vary": "Accept-Encoding",
+    "date": "Thu, 26 Nov 2026 06:12:02 GMT",
+    "server": "istio-envoy",
+    "content-length": "0"
+   },
+   "body": "",
+   "elapsed": 0.47
+  },
+  {
+   "label": "ms /tokenplan/subscription/stats bearer",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/tokenplan/subscription/stats",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:02 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-8310-5E44-8BAD-6392DC7D6E3B",
+    "x-acs-trace-id": "d536c356033e1e5cdf7f56c5da4e7125"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-8310-5E44-8BAD-6392DC7D6E3B</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-8310-5E44-8BAD-6392DC7D6E3B]]></Recommend></Error>",
+   "elapsed": 0.07
+  },
+  {
+   "label": "ms /tokenplan/subscription/seat-detail bearer",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/tokenplan/subscription/seat-detail",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:03 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-8353-5517-B4AE-5418E2CFDFE3",
+    "x-acs-trace-id": "6f353d211ed2f61fef0e34aafe53670b"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-8353-5517-B4AE-5418E2CFDFE3</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-8353-5517-B4AE-5418E2CFDFE3]]></Recommend></Error>",
+   "elapsed": 0.07
+  },
+  {
+   "label": "ms /tokenplan/account bearer",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/tokenplan/account",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:03 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-8397-5452-9AC1-CD34F2B4C7D6",
+    "x-acs-trace-id": "a713566fc24c441f9fe13e1d99bdd068"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-8397-5452-9AC1-CD34F2B4C7D6</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-8397-5452-9AC1-CD34F2B4C7D6]]></Recommend></Error>",
+   "elapsed": 0.06
+  },
+  {
+   "label": "ms /tokenplan/organization/member-seat-stats bearer",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/tokenplan/organization/member-seat-stats",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:03 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-83D3-51AD-9390-5276F2AF0DC7",
+    "x-acs-trace-id": "812b5b41d8bab01c10b7486203653593"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-83D3-51AD-9390-5276F2AF0DC7</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-83D3-51AD-9390-5276F2AF0DC7]]></Recommend></Error>",
+   "elapsed": 0.06
+  },
+  {
+   "label": "ms /tokenplan/subscription/shared-packages bearer",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/tokenplan/subscription/shared-packages",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:03 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-8416-5C9F-ABC4-50E3C98E966A",
+    "x-acs-trace-id": "8f7b5e666cc31f861e0fd5ee5d66f8b8"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-8416-5C9F-ABC4-50E3C98E966A</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-8416-5C9F-ABC4-50E3C98E966A]]></Recommend></Error>",
+   "elapsed": 0.07
+  },
+  {
+   "label": "ms /tokenplan/organization bearer",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/tokenplan/organization",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:03 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-845B-5B4F-9C28-262186E6A6F5",
+    "x-acs-trace-id": "21380febd42c19e816ebb80c07b6fb85"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-845B-5B4F-9C28-262186E6A6F5</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-845B-5B4F-9C28-262186E6A6F5]]></Recommend></Error>",
+   "elapsed": 0.07
+  },
+  {
+   "label": "ms /modelstudio/billing/overview bearer",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/modelstudio/billing/overview",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:03 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-84A0-5472-B3E1-34B6861735CE",
+    "x-acs-trace-id": "c84b4fcc33afcce0c480ad6365a0e3a8"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-84A0-5472-B3E1-34B6861735CE</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-84A0-5472-B3E1-34B6861735CE]]></Recommend></Error>",
+   "elapsed": 0.07
+  },
+  {
+   "label": "ms /modelstudio/billing/trend bearer",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/modelstudio/billing/trend",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:03 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-84E5-5449-B863-C47615E035DF",
+    "x-acs-trace-id": "f56ace056457e31123cb12dd15cf0502"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-84E5-5449-B863-C47615E035DF</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-84E5-5449-B863-C47615E035DF]]></Recommend></Error>",
+   "elapsed": 0.07
+  },
+  {
+   "label": "ms /modelstudio/models bearer",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/modelstudio/models",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:03 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-8526-5DB8-A41F-86EB0C06BC62",
+    "x-acs-trace-id": "3891d8989244cc18e5677de1613646ed"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-8526-5DB8-A41F-86EB0C06BC62</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-8526-5DB8-A41F-86EB0C06BC62]]></Recommend></Error>",
+   "elapsed": 0.06
+  },
+  {
+   "label": "ms /modelstudio/apikeys bearer",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/modelstudio/apikeys",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:03 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-8569-5178-AC28-2A0B1FCB17F8",
+    "x-acs-trace-id": "264d926ff0f12ca42ef3a3f7ecf094b2"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-8569-5178-AC28-2A0B1FCB17F8</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-8569-5178-AC28-2A0B1FCB17F8]]></Recommend></Error>",
+   "elapsed": 0.07
+  },
+  {
+   "label": "ms /tokenplan/subscription/stats x-api-key",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/tokenplan/subscription/stats",
+   "auth": "x-api-key",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:03 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-85AC-5FD5-B809-19DD8A8E306F",
+    "x-acs-trace-id": "3129180c856517dd64c005e4552154c5"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-85AC-5FD5-B809-19DD8A8E306F</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-85AC-5FD5-B809-19DD8A8E306F]]></Recommend></Error>",
+   "elapsed": 0.06
+  },
+  {
+   "label": "ms /tokenplan/subscription/stats acs",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/tokenplan/subscription/stats",
+   "auth": "access-key-id",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:03 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-85EA-5B85-B95A-8C72642BB9CA",
+    "x-acs-trace-id": "629ffccb16a91252f88211af6eae0d4d"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-85EA-5B85-B95A-8C72642BB9CA</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-85EA-5B85-B95A-8C72642BB9CA]]></Recommend></Error>",
+   "elapsed": 0.06
+  },
+  {
+   "label": "ms /tokenplan/subscription/stats none",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/tokenplan/subscription/stats",
+   "auth": "none",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:03 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-862C-520E-8233-39476BA2F4B7",
+    "x-acs-trace-id": "1adcb446a3727f0b30535a99d1fd99ac"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-862C-520E-8233-39476BA2F4B7</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-862C-520E-8233-39476BA2F4B7]]></Recommend></Error>",
+   "elapsed": 0.07
+  },
+  {
+   "label": "ms /tokenplan/account x-api-key",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/tokenplan/account",
+   "auth": "x-api-key",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:03 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-8671-5DD1-B3C1-D7AC4F7965C1",
+    "x-acs-trace-id": "69a3644e18607a50c83634b3fa4b86c9"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-8671-5DD1-B3C1-D7AC4F7965C1</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-8671-5DD1-B3C1-D7AC4F7965C1]]></Recommend></Error>",
+   "elapsed": 0.07
+  },
+  {
+   "label": "ms /tokenplan/account acs",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/tokenplan/account",
+   "auth": "access-key-id",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:03 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-86B3-5460-B1EB-14F56832E8FD",
+    "x-acs-trace-id": "55fb3c9f3cbf34392b9134834aba6040"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-86B3-5460-B1EB-14F56832E8FD</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-86B3-5460-B1EB-14F56832E8FD]]></Recommend></Error>",
+   "elapsed": 0.06
+  },
+  {
+   "label": "ms /tokenplan/account none",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/tokenplan/account",
+   "auth": "none",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:03 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-86FA-527B-951B-FC1C58E5EC7B",
+    "x-acs-trace-id": "f5f81e5e6310f8ea2877f2e965eb4d44"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-86FA-527B-951B-FC1C58E5EC7B</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-86FA-527B-951B-FC1C58E5EC7B]]></Recommend></Error>",
+   "elapsed": 0.07
+  },
+  {
+   "label": "ms /modelstudio/billing/overview x-api-key",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/modelstudio/billing/overview",
+   "auth": "x-api-key",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:04 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-8738-5288-861A-1356A58C269A",
+    "x-acs-trace-id": "22869067fa90ba50cf619944f05adec3"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-8738-5288-861A-1356A58C269A</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-8738-5288-861A-1356A58C269A]]></Recommend></Error>",
+   "elapsed": 0.06
+  },
+  {
+   "label": "ms /modelstudio/billing/overview acs",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/modelstudio/billing/overview",
+   "auth": "access-key-id",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:04 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-877A-5AA1-AEBE-B7501866D06B",
+    "x-acs-trace-id": "83ec5f8ec8fb50d8c39563441782fe7e"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-877A-5AA1-AEBE-B7501866D06B</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-877A-5AA1-AEBE-B7501866D06B]]></Recommend></Error>",
+   "elapsed": 0.06
+  },
+  {
+   "label": "ms /modelstudio/billing/overview none",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/modelstudio/billing/overview",
+   "auth": "none",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:04 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "392",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-87BD-51D7-94F9-285CA10672CB",
+    "x-acs-trace-id": "5c10e8b4faf279ef4710265091f12cea"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-87BD-51D7-94F9-285CA10672CB</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingDate</Code><Message>Date is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingDate&product=ModelStudio&requestId=01A2167B-87BD-51D7-94F9-285CA10672CB]]></Recommend></Error>",
+   "elapsed": 0.07
+  },
+  {
+   "label": "ms stats +Date",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/tokenplan/subscription/stats",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:04 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "413",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-87FE-53C2-A4FE-4FE3A4C5A9A3",
+    "x-acs-trace-id": "9db0916e4915e41ce8ac5583b7c0b773"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-87FE-53C2-A4FE-4FE3A4C5A9A3</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingAccessKeyId</Code><Message>AccessKeyId is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingAccessKeyId&product=ModelStudio&requestId=01A2167B-87FE-53C2-A4FE-4FE3A4C5A9A3]]></Recommend></Error>",
+   "elapsed": 0.06
+  },
+  {
+   "label": "ms stats +Date+query",
+   "method": "GET",
+   "url": "https://modelstudio.cn-beijing.aliyuncs.com/tokenplan/subscription/stats?StartTime=2026-11-01&EndTime=2026-12-01",
+   "auth": "bearer",
+   "status": 400,
+   "reason": "Bad Request",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:04 GMT",
+    "Content-Type": "text/xml;charset=utf-8",
+    "Content-Length": "413",
+    "Connection": "keep-alive",
+    "Keep-Alive": "timeout=25",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "*",
+    "x-acs-request-id": "01A2167B-8842-5A9D-B3C8-29786688C619",
+    "x-acs-trace-id": "aae0d8f63366ec05aad13ea811d56ae3"
+   },
+   "body": "<?xml version='1.0' encoding='UTF-8'?><Error><RequestId>01A2167B-8842-5A9D-B3C8-29786688C619</RequestId><HostId>modelstudio.cn-beijing.aliyuncs.com</HostId><Code>MissingAccessKeyId</Code><Message>AccessKeyId is mandatory for this action.</Message><Recommend><![CDATA[https://api.aliyun.com/troubleshoot?q=MissingAccessKeyId&product=ModelStudio&requestId=01A2167B-8842-5A9D-B3C8-29786688C619]]></Recommend></Error>",
+   "elapsed": 0.07
+  },
+  {
+   "label": "console GetSubscriptionStats bearer",
+   "method": "GET",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=GetSubscriptionStats",
+   "auth": "bearer",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:04 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=31536000",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0a3d448d17956735243701413e55e0",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0a3d448d17956735243701413e55e0\",\"successResponse\":false}",
+   "elapsed": 0.08
+  },
+  {
+   "label": "console GetTokenPlanAccountDetail bearer",
+   "method": "GET",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=GetTokenPlanAccountDetail",
+   "auth": "bearer",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:04 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=31536000",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0abb781717956735244538534e9980",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0abb781717956735244538534e9980\",\"successResponse\":false}",
+   "elapsed": 0.08
+  },
+  {
+   "label": "console GetBillingOverview bearer",
+   "method": "GET",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=GetBillingOverview",
+   "auth": "bearer",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:04 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=31536000",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0bc13a9517956735245315913e077e",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0bc13a9517956735245315913e077e\",\"successResponse\":false}",
+   "elapsed": 0.08
+  },
+  {
+   "label": "console GetBillingTrend bearer",
+   "method": "GET",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=GetBillingTrend",
+   "auth": "bearer",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:04 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=31536000",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0bc1409817956735246223133ebb3a",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0bc1409817956735246223133ebb3a\",\"successResponse\":false}",
+   "elapsed": 0.08
+  },
+  {
+   "label": "console GetTokenPlanUsage bearer",
+   "method": "GET",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=GetTokenPlanUsage",
+   "auth": "bearer",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:04 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=31536000",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0bc1e96017956735247008224ea7ea",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0bc1e96017956735247008224ea7ea\",\"successResponse\":false}",
+   "elapsed": 0.08
+  },
+  {
+   "label": "console QueryTokenPlanUsage bearer",
+   "method": "GET",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=QueryTokenPlanUsage",
+   "auth": "bearer",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:04 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=31536000",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0abb781a17956735247826438e353e",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0abb781a17956735247826438e353e\",\"successResponse\":false}",
+   "elapsed": 0.08
+  },
+  {
+   "label": "console GetUsage bearer",
+   "method": "GET",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=GetUsage",
+   "auth": "bearer",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:04 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=31536000",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0bc1409e17956735248662030e639f",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0bc1409e17956735248662030e639f\",\"successResponse\":false}",
+   "elapsed": 0.08
+  },
+  {
+   "label": "console GetAccount bearer",
+   "method": "GET",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=GetAccount",
+   "auth": "bearer",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:04 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=31536000",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0abb781417956735249448386ee83f",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0abb781417956735249448386ee83f\",\"successResponse\":false}",
+   "elapsed": 0.08
+  },
+  {
+   "label": "console GetSeatDetail bearer",
+   "method": "GET",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=GetSeatDetail",
+   "auth": "bearer",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:05 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=31536000",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0bc1ec3c17956735250285141eb2ad",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0bc1ec3c17956735250285141eb2ad\",\"successResponse\":false}",
+   "elapsed": 0.08
+  },
+  {
+   "label": "console DescribeTokenPlanUsage bearer",
+   "method": "GET",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=DescribeTokenPlanUsage",
+   "auth": "bearer",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:05 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=31536000",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0abb781517956735251066555e301c",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0abb781517956735251066555e301c\",\"successResponse\":false}",
+   "elapsed": 0.08
+  },
+  {
+   "label": "console GetTokenPlanSubscription bearer",
+   "method": "GET",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=GetTokenPlanSubscription",
+   "auth": "bearer",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:05 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=31536000",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0bc1409e17956735251895113e639b",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0bc1409e17956735251895113e639b\",\"successResponse\":false}",
+   "elapsed": 0.08
+  },
+  {
+   "label": "console ListTokenPlanSubscriptions bearer",
+   "method": "GET",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=ListTokenPlanSubscriptions",
+   "auth": "bearer",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:05 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=31536000",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0bc1ec4217956735252747402e98fb",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0bc1ec4217956735252747402e98fb\",\"successResponse\":false}",
+   "elapsed": 0.08
+  },
+  {
+   "label": "console GetSubscriptionStats x-api-key",
+   "method": "GET",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=GetSubscriptionStats",
+   "auth": "x-api-key",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:05 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=31536000",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0bc1ef0117956735253531862e4da5",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0bc1ef0117956735253531862e4da5\",\"successResponse\":false}",
+   "elapsed": 0.08
+  },
+  {
+   "label": "console GetSubscriptionStats POST",
+   "method": "POST",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=GetSubscriptionStats",
+   "auth": "bearer",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:05 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=0",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0a3d449a17956735254771642ec2f2",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0a3d449a17956735254771642ec2f2\",\"successResponse\":false}",
+   "elapsed": 0.12
+  },
+  {
+   "label": "console GetTokenPlanAccountDetail x-api-key",
+   "method": "GET",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=GetTokenPlanAccountDetail",
+   "auth": "x-api-key",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:05 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=31536000",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0bc1eeeb17956735255543548e2ac7",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0bc1eeeb17956735255543548e2ac7\",\"successResponse\":false}",
+   "elapsed": 0.08
+  },
+  {
+   "label": "console GetTokenPlanAccountDetail POST",
+   "method": "POST",
+   "url": "https://bailian.console.aliyun.com/data/api.json?action=GetTokenPlanAccountDetail",
+   "auth": "bearer",
+   "status": 200,
+   "reason": "",
+   "headers": {
+    "Date": "Thu, 26 Nov 2026 06:12:05 GMT",
+    "Content-Type": "application/json;charset=UTF-8",
+    "Transfer-Encoding": "chunked",
+    "Connection": "keep-alive",
+    "Server": "Tengine",
+    "Vary": "Accept-Encoding",
+    "X-Content-Type-Options": "nosniff",
+    "X-XSS-Protection": "1; mode=block",
+    "Cache-Control": "no-cache, no-store, max-age=0, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "Strict-Transport-Security": "max-age=31536000 ; includeSubDomains, max-age=0",
+    "Content-Encoding": "gzip",
+    "EagleEye-TraceId": "0abb782517956735256716484e684b",
+    "Timing-Allow-Origin": "*"
+   },
+   "body": "{\"code\":\"ConsoleNeedLogin\",\"message\":\"请登录\",\"requestId\":\"0abb782517956735256716484e684b\",\"successResponse\":false}",
+   "elapsed": 0.12
+  }
+ ]
+}

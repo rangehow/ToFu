@@ -1379,3 +1379,72 @@ def test_a_forward_the_lead_cannot_take_is_bounced_to_the_global_router(claimed,
     assert pair['turn']['conversationId'] in notice['content']
     assert kwargs['inject_mode'] == 'steer' and kwargs['user_id'] == owner
     assert kwargs['command_id'].startswith('router-forward-undelivered:')
+
+def test_a_released_entry_claim_settles_from_durable_evidence_in_another_process(
+        claimed, process_witness, monkeypatch):
+    """A surrendered entry claim is durable proof that its invocation ended.
+
+    Incident 2026-11-28 01:25: a transient storage timeout failed the
+    preparation settlement once. The runner released the entered Attempt's
+    process-bound claim after its handler and heartbeat joined, and every later
+    claim in another process refused with "Entered conversation requires
+    physical-exit recovery evidence" while the idle entry process stayed alive.
+    The claim token the Attempt entered under is immutable in its witness; a
+    newer claim proves that holder surrendered it (a process-bound claim is
+    never replaced while its holder is proved alive). Recovery settles from
+    the Turn and the exit receipt, never from a process-local carrier.
+    """
+    import time
+    from lib import turn_lifecycle as turns
+    from lib.conversation_sync.worker_execution import (
+        execute_claimed_attempt, settle_claimed_failure,
+    )
+    from lib.durable_worker import (
+        StorageWorkerJobStore, WorkerExecutionContext, WorkerJobClaim,
+        WorkerJobSuspension,
+    )
+    from lib.storage.generated_worker_job_contract import WORKER_EXECUTION_EXIT_KEY
+    context, pair, factory, owner = claimed
+    process, witness = process_witness
+    enter(claimed, witness)  # the entry process stays alive for the whole test
+    # The terminal settlement drains into the ordinary automatic resume of a
+    # recovered interruption. This test owns the settlement, not that successor.
+    resumed, resumes = _watch_recovered_resume(monkeypatch)
+
+    store = StorageWorkerJobStore(client_factory=factory)
+    now_ms = time.time_ns() // 1_000_000
+    assert store.defer(context.claim, now_ms=now_ms, outcome=WorkerJobSuspension(
+        available_at_ms=now_ms, replay_cursor=context.replay_cursor),
+        observed_cancel_sequence=0)['ok'] is True
+    # The entry invocation has ended; an unrelated process takes the job next.
+    document = factory(write=True).command('worker_job.claim_next', {
+        'worker_id': 'released-entry-second-claim',
+        'task_kinds': ['conversation-attempt'],
+        'now_ms': now_ms + 1, 'lease_ms': 300_000}, uuid.uuid4().hex)
+    second = WorkerExecutionContext(WorkerJobClaim.from_document(
+        document, expected_worker_id='released-entry-second-claim'))
+    assert second.claim.task_id == context.claim.task_id
+    assert second.claim.fencing_token > context.claim.fencing_token
+    assert process.poll() is None
+
+    outcome = settle_claimed_failure(second, second.claim.payload, RuntimeError('handler failed'))
+    assert (outcome.status, outcome.error.get('code')) == (
+        'failed', 'worker_effect_outcome_unknown')
+    # The settlement drain hands the recovered interruption to the ordinary
+    # automatic resume, which continues the Turn in place under a new Attempt.
+    assert resumed.wait(30)
+    assert resumes == [(owner, pair['turn']['conversationId'],
+                        pair['turn']['turnId'], pair['attempt']['attemptId'])]
+    attempt = turns.get_attempt(pair['attempt']['attemptId'], user_id=owner)
+    assert attempt['status'] == 'interrupted'
+    turn = turns.get_turn(pair['turn']['conversationId'], pair['turn']['turnId'], user_id=owner)
+    assert turn['settlement'].get('cause') == 'server_restart', turn['settlement']
+    result = factory().query('task_results.replay_get', {
+        'key': context.claim.task_id, 'user_id': owner, 'include_metadata': True})
+    receipt = result['metadata'][WORKER_EXECUTION_EXIT_KEY]
+    assert (receipt['proof'], receipt['settlement']) == ('joined', 'unknown')
+    # A later claim repeats the same settlement without running the Attempt.
+    monkeypatch.setattr('lib.conversation_sync.task_start.start_conversation_attempt_executor',
+                        lambda *a, **kw: pytest.fail('a released entry was executed again'))
+    assert execute_claimed_attempt(second, second.claim.payload).status == 'failed'
+    assert process.poll() is None

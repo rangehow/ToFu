@@ -225,6 +225,12 @@ sent.
   `not_connected`, `rate_limited` with `retryAfterMs`); `failed` (definitely
   not sent, never retried automatically); `unknown` (`answer_lost`,
   `platform_unavailable`, `adapter_failed`).
+- A failed intent whose chat reply context expired is `context_expired`
+  (iLink `sendmessage` `-2` with `errmsg=prepare failed`): the provider
+  proved it did not send it, and only a fresh inbound message from the peer
+  renews the context. It is never retried automatically and is not
+  `auth_failed`: the bot login still works, so a QR re-login is the wrong
+  recovery.
 - A deferred intent stays queued and is not attempted again before
   `retryAfterMs` (or the health's `resumeAtMs`); it is not an attempt. The
   outbox keeps the item `queued` with that time (`notBeforeMs`), holding its
@@ -459,9 +465,12 @@ in-process shim?
   The binding costs nothing measurable against platform round trips.
 - Deployment: adapters run in the execution host (`scheduled_jobs`,
   `lib/server/server_background_services.py`), started and reconciled by the
-  scheduler tick, while account commands arrive in the API host; Node exists
-  only where the 大象 skill provides it (`PinnedHelperSource`); the export
-  ships no `channel.*` entries.
+  scheduler tick. A queued channel item enqueued in the API host or an execution
+  shard wakes that host immediately with the `channel_outbox_wake` owner control
+  (`contracts/command_control_v1.json`); the maintenance tick remains lifecycle
+  reconciliation, not the reply's first forwarding opportunity. Account commands
+  arrive in the API host; Node exists only where the 大象 skill provides it
+  (`PinnedHelperSource`); the export ships no `channel.*` entries.
 - Lifecycle owners: the 大象 bridge and the MCP stdio clients already follow
   `docs/DEFENSIVE_PATTERNS.md` (spawn helpers from the loaded source, dispose
   to quiescence, observe worker exit separately from completion).

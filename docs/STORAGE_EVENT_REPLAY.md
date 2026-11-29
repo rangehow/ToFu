@@ -226,8 +226,8 @@ Measurement: `.eval-runs/write-amp-20261113/results/ATTRIBUTION.md`.
   so it equals the inline frame of an unnamed event; a row newer than the
   reader is refused or skipped like any other task-event read.
 - Only frames whose row outlives conversation replay are named: the structural
-  retention class (30 days) against the replay window (7 days,
-  `replayRetentionMs`). `tool_compacted` rows (streaming class, 6 hours) and
+  retention class (1 day, aligned with the `replayRetentionMs` replay
+  window). `tool_compacted` rows (streaming class, 6 hours) and
   frames without a carried row stay inline.
 - The size bound and the shared second encoding are deleted. The full live
   frame is no longer encoded for storage at all.

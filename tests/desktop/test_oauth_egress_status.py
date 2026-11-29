@@ -56,10 +56,12 @@ class TestEgressStatus(unittest.TestCase):
                 self._saved_network_fail)
 
     def _status(self, host='api.anthropic.com', verdict=None, agents=(),
-                user_id='1'):
+                user_id='1', warm=None):
         if verdict:
             egress._probe_cache.set(host, verdict)
-        with mock.patch('lib.desktop.online_agents', return_value=list(agents)):
+        with mock.patch('lib.desktop.online_agents', return_value=list(agents)), \
+             mock.patch.object(egress, '_spawn_background_probe',
+                               warm if warm is not None else mock.MagicMock()):
             return egress.egress_status(host, user_id=user_id)
 
     def test_direct_when_cached_ok(self):
@@ -73,9 +75,9 @@ class TestEgressStatus(unittest.TestCase):
     def test_preferred_proxy_metadata_is_credential_free_and_named(self):
         from lib.network_routes import Route, manager as route_manager
         route_status = {
-            'preferred': {'api.anthropic.com': 'pool:hk'},
+            'preferred': {'https://api.anthropic.com:443': 'pool:hk'},
             'routes': {
-                'api.anthropic.com': {
+                'https://api.anthropic.com:443': {
                     'direct': {'healthy': False},
                     'pool:hk': {'healthy': True},
                 },
@@ -117,21 +119,32 @@ class TestEgressStatus(unittest.TestCase):
     def test_unknown_without_cache_never_probes_inline(self):
         # 页面加载路径：无缓存 → unknown，且绝不 inline 发起探测
         #（后台 warm-up 是独立线程，归另一条测试管）。
-        with mock.patch.object(egress, '_probe_host') as probe, \
-             mock.patch.object(egress, '_spawn_background_probe',
-                               return_value=None):
+        with mock.patch.object(egress, '_probe_host') as probe:
             st = self._status(verdict=None)
         self.assertEqual(st['state'], 'unknown')
         probe.assert_not_called()
 
     def test_unknown_triggers_background_probe(self):
-        fired = []
-        with mock.patch.object(egress, '_probe_host') as probe, \
-             mock.patch.object(egress, '_spawn_background_probe',
-                               side_effect=lambda h: fired.append(h)):
-            st = self._status(verdict=None)
+        warm = mock.MagicMock()
+        st = self._status(verdict=None, warm=warm)
         self.assertEqual(st['state'], 'unknown')
-        self.assertEqual(fired, ['api.anthropic.com'])
+        self.assertEqual([call.args[0] for call in warm.call_args_list],
+                         ['api.anthropic.com'])
+
+    def test_failed_verdict_warms_the_shared_probe_for_recovery(self):
+        # 失败判定不是终态：下一次状态读取前用同一条 single-flight 后台探测
+        # 重新验证，实际探测节奏仍由 RouteManager 的电路决定。
+        warm = mock.MagicMock()
+        st = self._status(verdict='network_fail', agents=[], warm=warm)
+        self.assertEqual(st['state'], 'unavailable')
+        self.assertEqual([call.args[0] for call in warm.call_args_list],
+                         ['api.anthropic.com'])
+
+    def test_ok_verdict_needs_no_recovery_probe(self):
+        warm = mock.MagicMock()
+        st = self._status(verdict='ok', warm=warm)
+        self.assertEqual(st['state'], 'direct')
+        warm.assert_not_called()
 
     def test_tenant_scoping(self):
         st = self._status(verdict='geo_blocked',

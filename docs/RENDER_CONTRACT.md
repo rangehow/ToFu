@@ -1093,9 +1093,59 @@ clear DOM selection. No reader-state cache or sampling policy is introduced.
 
 ## Tool-group render ownership and indexing
 
-**Problem:** retained tool UI combined batch chrome, rich-row routing, inspector anchors, narration and bounded panel tails. Every timeline batch scanned full context groups to recover its first matching occurrence; identity-only title memoization also hid same-array edits in legacy full-turn rendering. **Decision:** `conversation/ui/tool-groups/` has eight typed owners, at most 48 lines each. A synchronous render session indexes context groups once by object and call identity and derives title suffixes from those existing batches. First-match ordering includes repeated provider call IDs; it does not silently prefer an object match over an earlier matching ID. Narration keeps translated prose before its batch, and inspector references retain producing task/turn identity. Settled panels keep the existing 100-round threshold and 50-round initial tail; live panels retain all active rows. Sessions always see current inputs and expire with the render. Standalone modern rows keep the existing weak index for immutable canonical sibling arrays; a legacy append invalidates its length stamp. No timer, listener, request or durable projection is added. Sibling cluster keys use `(toolName, query)` tuples, avoiding ambiguous string concatenation. For 1,000 singleton batches, indexed membership reads 6,000 call identities instead of 500,500 former context-group probes. **Alternatives rejected:** a second grouping policy would drift across attempts; a page-global mutable context would retain stale titles; removing immutable projection memoization would make modern per-row rendering quadratic again. `tests/tool-group-presentation.test.cjs` covers repeated identities, title-cache lifetimes, tuple collisions, counts/tails, narration and inspector authority. Tool-row intent now uses the shared 13px UI scale and primary text, with a neutral token-based hover surface; the text clears 4.5:1 in each theme. The former mixed 618-line stylesheet has 12 semantic owners (one strict row owner and 11 exact frozen copies); changed row rules are removed rather than overridden. Code and evidence keep their own monospace typography. The browser gate exercises Enter/Space disclosure, nested inspector controls, focus and selected text during append in all themes at 390px and 1180px.
+**Problem:** retained tool UI combined batch chrome, rich-row routing, inspector anchors, narration and bounded panel tails. Every timeline batch scanned full context groups to recover its first matching occurrence; identity-only title memoization also hid same-array edits in legacy full-turn rendering. **Decision:** `conversation/ui/tool-groups/` has eight typed owners, at most 48 lines each. A synchronous render session indexes context groups once by object and call identity and derives title suffixes from those existing batches. First-match ordering includes repeated provider call IDs; it does not silently prefer an object match over an earlier matching ID. Narration keeps translated prose before its batch, and inspector references retain producing task/turn identity. Grouped fallback panels render the complete eligible projection in order; routine settled panels still begin collapsed and off-screen slots defer layout and paint. Sessions always see current inputs and expire with the render. Standalone modern rows keep the existing weak index for immutable canonical sibling arrays; a legacy append invalidates its length stamp. No timer, listener, request or durable projection is added. Sibling cluster keys use `(toolName, query)` tuples, avoiding ambiguous string concatenation. For 1,000 singleton batches, indexed membership reads 6,000 call identities instead of 500,500 former context-group probes. **Alternatives rejected:** a second grouping policy would drift across attempts; a page-global mutable context would retain stale titles; removing immutable projection memoization would make modern per-row rendering quadratic again. `tests/tool-group-presentation.test.cjs` covers repeated identities, title-cache lifetimes, tuple collisions, counts, narration and inspector authority. Tool-row intent now uses the shared 13px UI scale and primary text, with a neutral token-based hover surface; the text clears 4.5:1 in each theme. The former mixed 618-line stylesheet has 12 semantic owners (one strict row owner and 11 exact frozen copies); changed row rules are removed rather than overridden. Code and evidence keep their own monospace typography. The browser gate exercises Enter/Space disclosure, nested inspector controls, focus and selected text during append in all themes at 390px and 1180px.
 
 **Inspector and composer reading:** Problem: 860px drawer allocation squeezed medium desktop chat, theme-wide textarea rules reached editors, and refresh collapsed evidence. Decision: Inspector uses `min(860px,50vw)` with a fullscreen overlay at ≤900px; the composer fits the remaining pane, uses 16px/1.7 and a static token focus ring. Inspector evidence is 14px/1.7 with 12px captions and native UI disclosure buttons; manual/silent refresh restores open identity and header focus, while explicit navigation can reset position. Alternatives rejected: perpetual rainbow focus motion competes with text; smaller type conceals the width problem; positional restoration opens unrelated evidence. Six real-browser theme/390px/1180px cases measure actual paint contrast, wrapping, pane containment, lazy CSS delivery, Enter/Space, refresh focus and reduced motion; wire failure/retry and reading journeys retain coverage.
+## Shared tool-panel disclosure visibility
+
+Problem: a settled tool panel can be shared by chat and Paper QA, report or
+recommendations, but the fold's body-hiding and chevron rules applied only
+inside the chat surface. Paper therefore painted and allowed focus into a body
+whose button reported `aria-expanded="false"`. Decision:
+`23-reading-process.css` applies the existing collapsed selectors to the
+conversation surface, Paper tool zones and final report container; `display:none`
+removes the folded body and its descendants from layout and keyboard focus.
+The existing delegated control remains the only owner of the collapse class
+and ARIA state. A second JavaScript visibility state or separate per-Paper
+selectors for each presentation were rejected: either could drift from the
+shared control. `tests/visual/test_visual_paper_tool_panel_disclosure.py`
+exercises the actual panel and Paper presenters with ordered source CSS in
+network-disabled Chromium, across themes, widths, keyboard, repaint and print.
+
+**Paper repaint continuity.** Problem: a Paper delta rebuilt the grouped
+panel and discarded the reader's fold and focused control. Decision: QA reuses
+message nodes only for the same paper and message identity; report reuses a
+single tool-zone node for the same stream, paper and view, including the
+streaming-to-final transition. Both apply the existing rich-card reconciler to
+current safe presenter HTML. Report invalidation compares the rendered tool
+projection rather than counts, so same-count progress and results still paint;
+a `delta_reset` removes the discarded draft. An unavailable focused descendant
+falls back synchronously to its retained panel button, or the owning view
+container, only if focus has not already moved elsewhere. A new paper, message
+or stream cannot inherit an old disclosure. A grouped batch is retained only if
+its projected group key is unique on both sides and a uniquely addressed round
+object survives. Each direct round slot independently requires the same object,
+unchanged unique round address and compatible presenter key: one surviving
+sibling never authorizes state reuse for a replacement. Missing, duplicated or
+rehydrated member identities remount without discarding provably surviving
+siblings; nested `data-prn` in a tool card is not a round slot. A synthetic
+`S<roundNum>` is a display address, not a durable parent identity: it can only
+retain a singleton group when both slots have that address and refer to the
+same unique surviving round object within the same message/stream. Aggregated,
+replaced, removed/reinserted or owner-switched synthetic groups remount rather
+than borrowing state. This conservative rule can lose a nested fold on a reconstructed
+snapshot; it never invents identity from position. A final report retains its
+tools even without a Markdown renderer. Stop remains read-only and non-persistent,
+but a later authoritative partial snapshot repaints the stopped view, including
+same-length replacements; the existing replay cursor rejects older snapshots.
+Alternatives rejected: positional or label-based carryover can leak a choice to
+another message; saving another disclosure state or replacing the shared panel
+owner would create a competing authority. Offline Chromium exercises real Paper
+push/projection paths, AX state, focus, repeated identities, 101-round
+endpoints and lifecycle transitions in `tests/visual/test_visual_paper_panel_repaint.py`;
+`tests/frontend/test_frontend_paper_repaint_identity.py` specifies per-member
+identity, plain-text fallback, stop/poll and reset focus in synthetic jsdom.
+
 ## Identity and ordering
 
 - `turnId` is the only durable rendered identity.
@@ -1213,7 +1263,9 @@ first reports the Turn's own activity (`projectLiveActivity` in
 active read “Running {tool}: {intent}” (or the active tool list) with an
 elapsed clock from the earliest backend `tStart`; this also decorates a
 `tool_exec` frame, which is sent once per batch and goes stale as parallel calls
-finish. Otherwise the frame that cleared the phase names the stream: the
+finish. Only in-flight calls qualify: a terminal `tEnd` or a spawn launch
+receipt outranks any still-active swarm presentation flag. Otherwise the frame
+that cleared the phase names the stream: the
 reducer records, beside `livePhase`, which projection accumulator that frame's
 patch appended to (`TurnState.liveContentGrowth`: `thinking` → `reasoning`,
 `content` → `answer`, neither → `none`; a coalesced frame growing both is
@@ -1267,6 +1319,20 @@ whenever any block streams leaves a long reply with no live surface in view; a
 client stopwatch restarts on every reload, unlike the backend `tStart`.
 Specs: `presentation/view-model/live-turns.test.ts` and
 `ui/renderers/text-blocks.test.ts`.
+
+**Problem (owner report 2026-11-24):** `spawn_agents` returned an
+`async_launched` receipt in under a second, but its detached swarm kept the
+launch round `_swarmActive` for minutes. Every reasoning delta cleared the
+phase, so `projectLiveActivity` repeatedly re-reported “Running spawn_agents:
+Spawning 2 agents…” with a clock anchored to the long-finished call's
+`tStart`, hiding the main Turn's actual work. **Decision:** a tool call with a
+terminal `tEnd` or a `swarmLaunchReceipt` is never projected as active;
+launch-tool completion is not child completion, and the swarm panel owns the
+session's still-running workers. **Alternatives rejected:** clearing
+`_swarmActive` when the launch returns (it is the panel's session evidence and
+would hide live workers); a per-worker backend heartbeat (duplicates facts
+already in the projection); bounding the clock (hides the wrong call instead
+of removing it). Specs: `presentation/view-model/live-turns.test.ts`.
 
 **Problem (owner report 2026-11-05):** while reasoning streamed, the row read
 “Waiting for an execution status update…”. Streaming was inferred from block
@@ -1350,6 +1416,30 @@ that disclosure. Producers use supported conditional blocks and native
 `setAttribute` coercion rather than unregistered global calls or bare early
 returns. Specs: `tool-search-interactions.test.ts` and the isolated app visual
 journey `test_visual_browser_stall_evidence.py`.
+
+### Web-search source diagnostics
+
+**Problem:** zero-result copy inferred a global network outage or that every
+other source had no matches, while successful results hid simultaneous source
+failures. Both inferences exceed the `searchDiag` / per-query `searchDiags`
+receipt. **Decision:** the search presenter displays each reported source's
+candidate, empty, failed, unavailable and coverage-warning observations even
+when another source returned results. Only `engine_error_facts` supplies HTTP
+status or timeout; legacy raw error prose and unknown fact kinds do not supply a
+cause. `recovery_pending`, `recovery_cancelled`, `circuit_open` and ordinary
+cancellation remain distinct as-of-search observations, not a current health
+claim or an estimated recovery time. Missing details remain unknown; empty and
+unusable results do not establish that a subject is absent. Per-query rows,
+localized compact status and source details stay screen-readable independently
+of the result disclosure, which retains its existing keyboard and inspector-link
+behavior. Source/query labels are escaped and credential-shaped labels withheld;
+arbitrary exception text, reason details and unavailable values are never
+shown. Existing source and result limits remain in force. **Alternatives
+rejected:** translating the old aggregate network claim or displaying raw
+exception messages would keep the unsupported inference or leak credentials.
+Specs: `tool-search-diagnostics.test.ts`,
+`tests/frontend/test_frontend_search_receipt_view.py`, and
+`tests/visual/test_visual_web_search_diagnostics.py`.
 
 Checklist and Timer receipts are composed by `conversation/ui/checklist-card/`
 and `conversation/ui/timer-card/`. Problem: the retained rich section still
@@ -1552,6 +1642,19 @@ The demand-loaded slide editor now has one TypeScript session authority under `f
   is a sibling row that names its source; provenance never draws a rail.
   User disclosure state survives semantic repaint, and collapsing never
   removes data from Turn authority.
+  The classic grouped fallback used by Paper and chat renders every eligible
+  projected round in order, not just a settled tail: opening the existing
+  panel and scrolling reaches the earlier rounds without a Turn lookup. Routine
+  panels still start collapsed, and the existing per-slot `content-visibility`
+  skips off-screen layout and paint. This does not invent missing results or
+  change projection, permission, or tool-result policies.
+
+  Problem: the settled fallback kept only a tail, while its show-all handler
+  could recover earlier rounds only from a chat Turn; Paper has no such Turn.
+  Decision: retain the complete grouped projection and its existing collapse and
+  off-screen rendering behavior. Alternatives rejected: a Paper-specific
+  reconstruction of Turn state (a second authority) and a fixed partial tail
+  with a notice that cannot recover its omitted rounds.
 - Sibling programs of one model round read as one batch
   (`presentation/program-batch-presentation.ts`). Two or more program cards
   of a round (synthetic parents or unowned native gateways; an owned gateway

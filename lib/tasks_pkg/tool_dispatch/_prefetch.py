@@ -21,6 +21,112 @@ from lib.tasks_pkg.tool_dispatch._flags import (
 _CONTENT_DIGEST_MEMO = ('prefetch-identity', 'content-sha256')
 
 
+def _speculative_owner_safe(task):
+    """Prove the task's owner before any prefetch I/O or worker submission."""
+    try:
+        from lib.tasks_pkg.manager import task_user_id
+        task_user_id(task)
+        return True
+    except Exception:
+        return False
+
+
+def _speculative_approval_safe(task, name, call_id, args):
+    """Whether existing approval policy permits IO before the formal worker.
+
+    A live exact receipt is sufficient. Every confirmation tool without one
+    waits for the formal worker, including Auto mode: its automatic receipt is
+    minted at that gate, not assumed by speculation. The formal approval gate
+    remains the only authority.
+    """
+    try:
+        from lib.tasks_pkg.tool_dispatch._flags import _task_confirmation_tools
+        environment = task.get('_tool_env')
+        if environment is not None:
+            # Materialize the task-local partition. A failed read is not
+            # evidence that a confirmation name is absent, and a custom
+            # write classification must never become speculative IO.
+            env_writes = set(getattr(environment, 'write_names', ()) or ())
+            env_confirmations = set(
+                getattr(environment, 'confirmation_names', ()) or ())
+            if name in env_writes:
+                return False
+        else:
+            env_confirmations = set()
+        if name not in _task_confirmation_tools(task) and name not in env_confirmations:
+            return True
+        from lib.tasks_pkg.invocation import is_child_invocation
+        if is_child_invocation(task):
+            # A child has no human-interaction port; its formal gate refuses,
+            # so it must never spend a provider call speculatively.
+            return False
+        from lib.tasks_pkg.tool_dispatch._approval import approval_receipt_authority
+        return approval_receipt_authority(task, name, call_id, args) is not None
+    except Exception:
+        # An unreadable policy is not permission; let the worker decide.
+        return False
+
+
+def _speculative_user_action_safe(task, name, args):
+    """A prior typed user-action requirement keeps this call unsent."""
+    try:
+        from lib.tasks_pkg.user_action_guard import blocking_requirement
+        return blocking_requirement(task, name, args) is None
+    except Exception:
+        return False
+
+
+def speculative_admission_safe(task, name, call_id, args):
+    """Only proven read-only/idempotent calls can run before their effect fence.
+
+    Finite task/tree authorizations remain with the ordinary executor; a
+    speculative call must not spend or bypass them before its occurrence is
+    formally admitted. An absent or contradictory effect declaration is the
+    existing reconcile policy, not proof of a read-only operation. Owner,
+    approval and typed user-action decisions are checked here, before the
+    worker is submitted; the worker's existing dispatch admission runs before
+    its handler or provider.
+    """
+    if task.get('aborted') or (task.get('abort_event') and task['abort_event'].is_set()):
+        return False
+    if not _speculative_owner_safe(task):
+        return False
+    if not _speculative_user_action_safe(task, name, args):
+        return False
+    if not _speculative_approval_safe(task, name, call_id, args):
+        return False
+    from lib.tools.effect_recovery import effect_recovery_policy
+    documents = task.get('_toolContractDocumentsByName')
+    # Legacy standalone callers predate the request-owned contract map; the
+    # streaming set itself is the fixed read-only allow-list.
+    if documents is not None:
+        policy = effect_recovery_policy(documents, name)
+        document = documents.get(name) if isinstance(documents, dict) else None
+        # The streaming set is a fixed read-only capability list. Its live
+        # search declaration may be `idempotent`; only reconcile-class or
+        # write-like declarations must wait for the common handler's effect
+        # fence. A present map with no declaration is not evidence.
+        if (policy not in ('read_only', 'idempotent')
+                or not isinstance(document, dict)
+                or document.get('permission') != 'read'
+                or document.get('idempotency') not in ('read_only', 'idempotent')):
+            return False
+    if task.get('_preparedToolEffects') is not None:
+        return False
+    if task.get('_executionLimitReason'):
+        return False
+    budget = task.get('_executionBudget')
+    for limits in ((task.get('config') or {}).get('executionLimits'),
+                   getattr(budget, 'limits', None)):
+        if isinstance(limits, dict) and any(
+                limits.get(key) is not None
+                for key in ('max_tokens', 'max_tool_calls', 'deadline')):
+            return False
+    # A project Worker's existing `_execute_one` admission is the single live
+    # authority check; it runs there before the domain handler and provider.
+    return True
+
+
 def _content(value):
     """An injective stand-in for ``value``: settled rows by memoized digest.
 
@@ -54,12 +160,24 @@ def _identity(task, name, call_id, args, row, project_path):
         'worldVersion': task.get('_worldVersion') or task.get('worldVersion'),
         'callId': call_id, 'arguments': args, 'caller': row.get('caller'),
         'roundNum': row.get('roundNum'), 'llmRound': row.get('llmRound'),
-        'projectPath': project_path, 'config': _config_content(task.get('config')),
+        'projectPath': project_path or None, 'config': _config_content(task.get('config')),
         'userQuestion': task.get('lastUserQuery'),
         'toolEnvironment': id(task.get('_tool_env')),
         'contract': _content(
             documents.get(name) if isinstance(documents, dict) else documents),
     })
+
+
+@dataclass(frozen=True)
+class PrefetchedCacheEntry:
+    """Already formatted read evidence, usable only by its announced call."""
+    entry: tuple
+
+
+@dataclass(frozen=True)
+class PrefetchedExecutionError:
+    """An entered speculative call failed; adoption must not repeat its IO."""
+    error: Exception
 
 
 @dataclass(frozen=True)
@@ -155,6 +273,19 @@ def remap_prefetch(task, name, old_call_id, call_id, args, row, project_path):
                 task, name, old_call_id, args, row, project_path):
             cache[key] = replace(receipt, call_id=call_id,
                 identity=_identity(task, name, call_id, args, row, project_path))
+
+
+def consume_prefetched_cache_entry(task, name, call_id, args, row, project_path):
+    """Consume a formatted handoff, leaving domain-source handoffs untouched."""
+    if not isinstance(row, dict):
+        return None
+    with _tool_receipt_lock(task):
+        cache = task.get('_tool_result_cache')
+        receipt = cache.get(_cache_key(name, id(row))) if isinstance(cache, dict) else None
+        if not isinstance(receipt, PrefetchedToolResult) or not isinstance(
+                receipt.payload, (PrefetchedCacheEntry, PrefetchedExecutionError)):
+            return None
+        return consume_prefetch(task, name, call_id, args, row, project_path)
 
 
 def consume_prefetch(task, name, call_id, args, row, project_path):

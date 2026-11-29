@@ -109,3 +109,31 @@ def test_owner_type_change_or_stop_refuses_before_worker_entry():
             owner['_userId']=7;owner['abort_event'].set()
             with pytest.raises(asyncio.CancelledError):await projection.prepare({}, {}, {})
     asyncio.run(run())
+
+
+def test_native_projection_narrows_only_custom_response_wire_capability(monkeypatch):
+    from copy import deepcopy
+    from lib.llm.route_features import route_feature
+    owner = task()
+    execute = tool('execute')
+    execute['function']['x-tofu-freeform'] = True
+    request = SimpleNamespace(task=owner, tool_list=[execute], messages=[])
+    metadata = {'owner_user_id': 7, 'protocol': 'openai_responses', 'base_url': 'http://127.0.0.1:9',
+                'logical_model': 'm', 'inference_profile': {'features': {
+                    'responses_custom_tool': 'supported', 'responses_reasoning_replay': 'supported'}}}
+    before = deepcopy(metadata)
+    seen = []
+    monkeypatch.setattr('lib.tasks_pkg.orchestrator._tool_request_metadata.attach_tool_request_metadata',
+                        lambda *args, **kwargs: None)
+    def project(body, **kwargs):
+        profile = kwargs['inference_profile']
+        seen.append((route_feature(profile, 'responses_custom_tool', protocol='responses'),
+                     route_feature(profile, 'responses_reasoning_replay', protocol='responses')))
+    monkeypatch.setattr('lib.llm.tool_wire.project_tool_wire', project)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        projection = NativeToolProjection(request, executor)
+        visible = projection.project(metadata, {}, {'execute': {}}, [], 0)
+    assert seen == [(False, True)]
+    assert 'x-tofu-freeform' not in visible[0]['function']
+    assert execute['function']['x-tofu-freeform'] is True
+    assert metadata == before

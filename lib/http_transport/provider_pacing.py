@@ -210,6 +210,20 @@ class PacingTicket:
         """Leave the queue without sending (an abort or deferral)."""
         self._pacer._cancel(self)
 
+    def wait_cause(self) -> str:
+        """Why this lane is holding sends: ``quota`` for a provider reset,
+        ``rate_limit`` for a learned request window."""
+        return self._pacer._wait_cause(self)
+
+    def provider_hold_remaining(self) -> float:
+        """Seconds left in the provider-named hold (``Retry-After``/reset).
+
+        0 when this ticket waits on a learned request window or is already
+        granted; the caller then keeps its ordinary retry cadence and claims
+        no provider deadline it does not have.
+        """
+        return self._pacer._provider_hold_remaining(self)
+
     def rejected(self, signals: RateSignals | None = None, *,
                  request_limit: bool = False) -> None:
         """The provider refused this send.
@@ -314,6 +328,22 @@ class ProviderPacer:
                 self, lane, order=next(self._orders) if order is None else order)
             insort(state.waiting, ticket, key=lambda queued: queued.order)
             return ticket
+
+    def _wait_cause(self, ticket) -> str:
+        """Whether *ticket* waits on a provider-named reset or a request window."""
+        with self._lock:
+            state = self._lanes.get(ticket.lane)
+            if state is not None and state.hold_until > self._clock():
+                return 'quota'
+            return 'rate_limit'
+
+    def _provider_hold_remaining(self, ticket) -> float:
+        """Seconds until the lane's provider-named hold ends (0 when none)."""
+        with self._lock:
+            state = self._lanes.get(ticket.lane)
+            if state is None:
+                return 0.0
+            return max(0.0, state.hold_until - self._clock())
 
     def admission_delay(self, lane) -> float:
         """Seconds until a request joining ``lane`` now would be granted.

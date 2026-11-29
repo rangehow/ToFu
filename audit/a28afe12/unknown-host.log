@@ -1,0 +1,9 @@
+candidate=a28afe127bfae8582b83ea88fa9c50225495ffeb
+probe=bridge_unknown_probe.py
+guard_sha256=40758e5b67c33c4482a417cc9ca65b3c1c3bb5cab46ebc3818abd0f93584d17a
+isolation=env-i+scratch+pre-import-Python-guard; OS namespace not used
+network=no real traffic; guard canary only emulates loopback connect, DNS and external-file attempts
+python=/mnt/rangehow/miniconda3/bin/python3.12
+HOST process=2808036 synthetic_registered_bridge=running
+GUARD canary=PASS config=synthetic lib=/tmp/tofu-1000-tmp/b029ddb2884d/channel-a28-retry.uxrwgUND/isolated/candidate/lib/__init__.py
+python_exit=0

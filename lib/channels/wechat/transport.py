@@ -77,10 +77,12 @@ def normalize(message: Mapping[str, Any]) -> Inbound | None:
     context = str(message.get('context_token') or '')
     items = message.get('item_list') or []
     reference, quoted = _quote(items)
-    media = tuple(file for item in items if (file := files.normalize_file(item)) is not None)
+    media = tuple(found for item in items if (found := files.normalize_media(item)) is not None)
+    # IMAGE and FILE items are media with their own turn lines; the placeholder
+    # remains only inside a quoted copy (protocol.message_text).
     return Inbound(kind='gid' if group else 'uid', peer=group or sender, sender=sender, sender_name=sender,
                    message_id=str(message_id), text=protocol.message_text([item for item in items
-                                               if not isinstance(item, Mapping) or item.get('type') != 4]),
+                                               if not isinstance(item, Mapping) or item.get('type') not in (2, 4)]),
                    media=media,
                    sent_at_s=int(created) // 1000 if isinstance(created, int) else None,
                    reply={'contextToken': context} if context else {},
@@ -181,15 +183,15 @@ class WeChatTransport:
                                           'base_info': protocol.base_info()})
         except admission.RefusedBeforeWire as error:
             return error.receipt
+        detail = str(answer.get('errmsg') or answer.get('message') or '').strip()
         if status in (401, 403):
-            return failure('auth_failed', '微信 refused the bot token')
+            return failure('auth_failed', f'HTTP {status}' + (f': {detail}' if detail else ''))
         if status != 200:
-            return failure('unknown', f'HTTP {status}')
-        code = answer.get('ret') or answer.get('errcode') or 0
-        if code == WECHAT['sessionExpiredCode']:
-            return failure('auth_failed', '微信 ended the bot session')
-        if code:
-            return failure('invalid_input', f'iLink sendmessage returned {code}')
+            return failure('unknown', f'HTTP {status}' + (f': {detail}' if detail else ''))
+        refusal = protocol.send_refusal(answer.get('ret') or answer.get('errcode') or 0, detail)
+        if refusal is not None:
+            code, text = refusal
+            return failure(code, text)
         if item['type'] == 4 and answer.get('ret') != 0 and not answer.get('message_id'):
             return failure('unknown', '微信 did not explicitly acknowledge the file message')
         # SendMessageResp.message_id: the server ID a quote of this message names (ref_msg.svr_id).

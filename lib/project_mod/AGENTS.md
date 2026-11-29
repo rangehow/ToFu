@@ -232,8 +232,9 @@ notices ("Integration radar" in `docs/modules/conversations_project_brain.md`).
 Keep the ordinary write path free of Git processes and whole-tree walks: Git runs
 only for a candidate overlap, a first touch or a landing. It never waits, locks or
 refuses. `landing_verification.py` verifies merged trees for the CI candidate
-check and linear-checkpoint gate attribution; `git_land` runs no tests (owner
-decision 2026-11-08). Only the test files the merge can affect run (recorded
+check, linear-checkpoint gate attribution and a non-fast-forward lane landing
+(owner decision 2026-11-28); a fast-forward landing uses the lane's verified
+tree. Only the test files the merge can affect run (recorded
 runs decide), a record at the current tip answers its outcome without
 rerunning, and only a reproduced regression counts as `regressed`. `impact_recorder.py` (pytest plugin, `sys.monitoring` plus an audit
 hook) and `impact_selection.py` own the observations and selection policy;
@@ -244,13 +245,25 @@ recording semantics only — selection/orchestration edits must not invalidate
 evidence. Conftest dependencies are unit-level, but a helper reached from
 import-time setup is still an input to every test in scope. No records means the static selector answers, and an unrecorded or
 partially executed file is never trusted. `lanes.py` owns a branch plus a
-recycled local checkout per unit of work, its saved uncommitted state
-(`refs/tofu/lanes/<branch>`, written during settlement by
-`commit_round/_commit.py`) and its placement (`PURPOSE_LANES` in
-`serverctl_pkg/local_placement.py`). Contracts: "Landing verification" and
-"Lanes" in `docs/modules/project_integration.md`. Verify
+recycled local checkout per unit of work, its checkpointed state and its
+placement (`PURPOSE_LANES` in `serverctl_pkg/local_placement.py`). Every task
+settlement commits the captured working tree onto the lane branch
+(`commit_checkpoint`) and merges the shared branch forward
+(`sync_lane_with_trunk`); a conflict leaves the checkpoint and becomes
+next-round advice. The WIP ref (`refs/tofu/lanes/<branch>`) remains the
+fallback when a branch cannot move. `cleanup_merged_lanes` retires merged lanes
+after a landing and before a new lane: a bound lane waits for release or
+`--force`, unmerged commits keep their checkout, and unmerged working-tree
+bytes stay restorable at the WIP ref (visible as a saved-only `lane.py list`
+row). `branch_landing.py` owns the landing command (`scripts/git_land.py` is its
+thin wrapper); `merge_queue.py` owns durable landing intents, condition-based
+retry, repair-Turn dispatch and the per-repository driver. A non-fast-forward
+landing verifies the merged result; a fast-forward uses the lane's verified
+tree. Contracts: "Landing verification", "Merge queue" and "Lanes" in
+`docs/modules/project_integration.md`. Verify
 `test_integration_radar.py`, `test_landing_verification.py`,
-`test_impact_selection.py`, `test_lane_cli.py` and both `test_git_land_*` suites.
+`test_impact_selection.py`, `test_lane_cli.py`, `test_lane_cleanup.py`,
+`test_lane_sync.py`, `test_merge_queue.py` and both `test_git_land_*` suites.
 
 `task_spares.py` owns the prepared checkouts task workspaces take instead of
 checking out a whole tree, the recycling of retired task checkouts into them,
@@ -287,6 +300,23 @@ an add/add conflict, checked before the three-way apply. Both are computed from
 the branch), never from the registered baseline alone ("A Worker that merged
 the branch delivers from the merge base" in `docs/modules/project_integration.md`;
 verify `test_delivery_merged_branch.py`).
+`stale_residue.py` owns the one decision that uncommitted bytes are disposable residue: a blob
+already committed at that path in a revision the branch reaches, or the exact blob a delivery
+that can never publish recorded as its own (`delivery.disposable_checkpoints`). Never extend it
+to a size, age, count or identifier nobody proved. `disposable_checkpoints_or_persisted` is the
+evidence read: the live store, or the same `integration.status` rows read-only from the proven
+active SQLite authority when a standalone process holds no Sidecar client
+(`lib/storage_authority_sql/offline_integration.py`); it returns evidence only, never widens the
+proof, and fails closed on a backend or authority it cannot prove. When neither source answers,
+`stale_residue.EvidenceUnavailable` makes the landing record a fingerprint-free wait (`retry=None`)
+that re-plans on the next pass; never turn an unreadable evidence source into a conflict hold or
+a disposal. `checkout_landing.plan(residue=...)`
+replaces only refused paths it proves and reports the proof on the step;
+`scripts/drop_stale_residue.py` is the explicit, audited disposal for named paths; both write
+`checkout_residue_disposed` to the audit log. Verify `test_stale_residue.py`,
+`test_stale_residue_persisted.py`, `test_drop_stale_residue.py` and the residue cases in
+`test_delivery_integrity.py`; decision "Stale residue never blocks a landing" in
+`docs/modules/project_integration.md`.
 After that merge, `insertion_conflicts.py` (shared with `scripts/git_land.py`) stages both sides
 of every hunk in which both landings only inserted lines at one place, the branch's first; an
 append-only file (`JOURNAL.md`, or the `tofu-append-only` Git attribute) merges by bytes when
@@ -331,9 +361,21 @@ Every staging of a managed repository (`integration_control._alternate_index_tre
 `lanes.capture_working_tree`, `linear_git_checkpoint`) withholds the untracked paths the
 recorded policy never versions (`unversioned_paths`, a private `core.excludesFile` from
 `excludes_file`), unread, and `checkout_reconstructible` keeps a checkout that holds them.
-Never add a size or count cutoff to staging or record those paths in the manifest. Decision
-"Staging withholds what the content policy never versions" in
-`docs/modules/project_integration.md`; verify `test_managed_repository_staging.py`.
+A repository without a manifest withholds its untracked `.tofu*` artifact trees, which the
+publication fence always refuses; a publication-bound task checkpoint also refuses
+`.env`/`.env.*`, while a local linear checkpoint leaves them to the semantic gate. Harness
+metadata is not that kind of work: `checkout_reconstructible` retires withheld `.tofu*`
+with the checkout because the FileHistory undo store is rebuildable local state, while any
+other withheld path (a credential, policy-skipped data) still keeps the checkout as its
+only copy. `checkpoint_harness_path` (`lib/git_checkpoint_policy.py`) is the one classifier
+for that distinction; the duplicate `managed_repository.is_artifact_path` was retired.
+Untracked `.env`/`.env.*` the credential rule excludes never enter `withheld`, so they are
+not preserved either: reclaiming the checkout deletes them, the safer default over leaving
+a credential on disk. A credential the Worker committed stays staged for the publication
+fence to refuse. Never add a size or count cutoff to staging or record those paths in the
+manifest. Decision "Staging withholds what the content policy never versions" in
+`docs/modules/project_integration.md`; verify `test_managed_repository_staging.py` and
+`test_workspace_completion.py`.
 
 `managed_repository_discovery.py` owns the pruned, resumable walk for folders whose root
 holds no project manifest (`PROJECT_MANIFESTS`), or whose owner chose to share nested

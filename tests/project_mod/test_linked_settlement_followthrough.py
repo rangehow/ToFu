@@ -24,13 +24,20 @@ pytestmark = pytest.mark.unit
 def linked_settlement(settlement, monkeypatch):
     r = settlement
     r.c.client = r.c.repo.client = Store()
-    progress = CoordinatorTaskProgress(7, '/project', client=r.c.client,
+
+    def dispatch(assignment_id):
+        from lib.project_dispatch.continuation import assignment_execution_status
+        row = r.c.repo.read_point(assignment_id)
+        status = assignment_execution_status(r.c.repo, row)
+        return {**row, 'execution': {**(row.get('execution') or {}), 'status': status}}
+
+    progress = CoordinatorTaskProgress(7, '/project', client=r.c.client, dispatch=dispatch,
         bindings=r.c.binding, notify=lambda: None, arm=lambda *a: None, clock=r.c.repo.clock)
     scope = {'owner': 7, 'projectPath': '/project', 'coordinatorId': 'coordinator', 'bindingRevision': 1}
     progress.publish(scope, {'summary': 'Ordinary dummy outcomes', 'tasks': [
         {'title': 'Prepare dummy input', 'status': 'in_progress'},
         {'title': 'Consume dummy input', 'status': 'pending',
-         'blocker': {'kind': 'blocked_by_dependency', 'assignmentId': 'assignment-dummy', 'revision': 1},
+         'blocker': {'kind': 'next_action', 'action': 'Consume the dummy input once it is delivered'},
          'reason': 'Await exact delivered input'},
         {'title': 'Consume dummy input (legacy)', 'status': 'pending',
          'blocker': {'kind': 'next_action', 'action': 'Consume the dummy input'}}]})
@@ -45,13 +52,18 @@ def linked_settlement(settlement, monkeypatch):
 @pytest.mark.parametrize('successor', ['human', 'background'])
 def test_linked_delivery_then_queued_successor_wakes_original_request_once(linked_settlement, monkeypatch, successor):
     r = linked_settlement
-    board_before = deepcopy(r.progress.read())
     prior_args = {**r.args, 'title': 'Prepare dummy input', 'idempotency_key': 'prepare',
                   'board_task_keys': r.board_keys[:1]}
     first = r.call('delegate_project_work', **prior_args)
     assert first['dispatch'] == 'accepted', first
     prior = r.c.repo.read(first['assignment_id'])
     assert prior['request']['boardTaskKeys'] == r.board_keys[:1]
+    r.progress.publish({'owner': 7, 'projectPath': '/project', 'coordinatorId': 'coordinator',
+                        'bindingRevision': 1}, {'changes': [
+        {'title': 'Consume dummy input', 'blocker': {
+            'kind': 'blocked_by_dependency', 'assignmentId': prior['id'],
+            'revision': prior['grant']['revision']}}]})
+    board_before = deepcopy(r.progress.read())
     end(r, prior, delivered=False)
     work_id = prior['execution']['taskId']
     checkpoint = 'dummy-exact-checkpoint'
@@ -79,11 +91,11 @@ def test_linked_delivery_then_queued_successor_wakes_original_request_once(linke
     assert dependency_status() == 'waiting_review'
     assert dependent['execution'] is None and dependent['modelAttempts'] == []
     assert len(r.calls) == 1
-    # A same-title legacy delegation has no coverage evidence to adopt or guess.
+    # A same-title delegation names that open outcome: the key is registered, not guessed.
     legacy = r.call('delegate_project_work', **{**r.args, 'title': 'Consume dummy input',
                                               'idempotency_key': 'legacy'})
     assert legacy['dispatch'] == 'accepted'
-    assert 'boardTaskKeys' not in r.c.repo.read(legacy['assignment_id'])['request']
+    assert r.c.repo.read(legacy['assignment_id'])['request']['boardTaskKeys'] == r.board_keys[1:2]
 
     r.service.publication_lock = lambda project: nullcontext()
     r.service.publication_wake = lambda: None
@@ -155,7 +167,9 @@ def test_linked_delivery_then_queued_successor_wakes_original_request_once(linke
     assert r.c.repo.read(dependent['id'])['execution'] == born['execution']
     linked = [row for row in r.c.repo.list()
               if r.board_keys[1] in row['request'].get('boardTaskKeys', [])]
-    assert [row['id'] for row in linked] == [dependent['id']]
+    assert [row['id'] for row in linked] == [dependent['id'], legacy['assignment_id']]
     assert all(r.board_keys[2] not in row['request'].get('boardTaskKeys', []) for row in r.c.repo.list())
     assert len(r.created) == 3 and len(r.calls) == 4 and r.scheduled == []
-    assert r.progress.read() == board_before, 'settlement and title similarity cannot change the board'
+    after = r.progress.read()
+    assert (after['board'], after['taskKeys']) == (board_before['board'], board_before['taskKeys']), \
+        'settlement and title similarity cannot change the board'

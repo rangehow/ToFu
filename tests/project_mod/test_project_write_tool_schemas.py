@@ -19,7 +19,12 @@ from lib.tools.gateway import (
     sanitize_wire_tools,
     tool_schema_tokens,
 )
-from lib.tools.project import PROJECT_TOOL_EDIT_FILE, PROJECT_TOOL_WRITE_FILE
+from lib.tools.project import (
+    PROJECT_TOOL_EDIT_FILE,
+    PROJECT_TOOL_FIND,
+    PROJECT_TOOL_SEARCH_FILES,
+    PROJECT_TOOL_WRITE_FILE,
+)
 
 
 pytestmark = pytest.mark.unit
@@ -135,3 +140,25 @@ def test_edit_schema_rejects_empty_edits_and_preserves_requested_batch_size():
         'description': 'No anchor', 'edits': [{**edit, 'anchor': ''}]})
     assert sanitize_wire_tools([PROJECT_TOOL_EDIT_FILE]) == [
         PROJECT_TOOL_EDIT_FILE]
+
+
+def test_search_find_descriptions_state_the_pattern_or_searches_choice():
+    for tool in (PROJECT_TOOL_SEARCH_FILES, PROJECT_TOOL_FIND):
+        description = tool['function']['description']
+        assert 'Provide `pattern` for one search or `searches` for a batch.' in description
+    assert '``' not in PROJECT_TOOL_FIND['function']['description']
+
+
+def test_search_find_admission_requires_pattern_or_searches():
+    for tool in (PROJECT_TOOL_SEARCH_FILES, PROJECT_TOOL_FIND):
+        name = tool['function']['name']
+        assert name in ARGUMENT_ALTERNATIVES
+        documents = compile_execution_contract_documents([tool])
+        validate_tool_arguments_from_documents(documents, name, {'pattern': 'x'})
+        validate_tool_arguments_from_documents(
+            documents, name, {'searches': [{'pattern': 'x'}]})
+        validate_tool_arguments_from_documents(
+            documents, name, {'pattern': 'x', 'searches': [{'pattern': 'y'}]})
+        with pytest.raises(ToolContractError) as missing:
+            validate_tool_arguments_from_documents(documents, name, {})
+        assert missing.value.code == 'missing_required_arguments'

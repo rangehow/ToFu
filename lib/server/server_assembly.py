@@ -68,6 +68,11 @@ def inject_runtime(*, boot, server_log, deployment_configuration,
                    tofu_do_mlock, project_root, boot_started_at,
                    start_log_aggregate_runtime_after_recovery):
     """Bind server-owned globals so the moved steps keep their old behaviour."""
+    if not callable(start_log_aggregate_runtime_after_recovery):
+        raise TypeError(
+            'inject_runtime requires a callable '
+            'start_log_aggregate_runtime_after_recovery, got %r'
+            % (start_log_aggregate_runtime_after_recovery,))
     global _boot, _server_log, _DEPLOYMENT_CONFIGURATION
     global _tofu_do_mlock, _PROJECT_ROOT, _BOOT_STARTED_AT
     global _start_log_aggregate_runtime_after_recovery

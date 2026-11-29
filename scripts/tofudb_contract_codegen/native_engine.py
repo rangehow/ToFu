@@ -25,6 +25,8 @@ def render_engine(document, tables) -> list[str]:
         "",
         *[f"pub const {name}: usize = {document['commandReceipts'][key]};"
           for name, key in RECEIPT_NAMES.items()],
+        "pub const COMMAND_RECEIPT_RETENTION_INDEX_NAMESPACE: &str = "
+        f"{json.dumps(document['commandReceipts']['retentionIndexNamespace'])};",
         f"pub const SCHEMA_IR_VERSION: u32 = {document['schemaIrVersion']};",
         f"pub const TRANSACTION_IR_VERSION: u32 = {document['transactionIrVersion']};",
         "pub const EVENT_FORMAT_VERSION: u32 = "

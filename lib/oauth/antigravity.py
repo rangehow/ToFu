@@ -12,7 +12,7 @@ from pathlib import Path
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, NamedTuple, NotRequired, TypedDict
 
 import anyio
 from anyio.streams.buffered import BufferedByteReceiveStream
@@ -57,6 +57,8 @@ class AntigravityResult(TypedDict):
     state: Literal['unsupported', 'missing_cli', 'login_required', 'ready', 'unavailable']
     text: NotRequired[str]
     browser_login_available: NotRequired[bool]
+    # The authenticated session's own model catalog. Present only on 'ready'.
+    models: NotRequired[list[dict[str, str]]]
 
 
 def _child_environment(*, login: bool) -> dict[str, str]:
@@ -174,7 +176,7 @@ def _offers_personal_login(initialized: dict) -> bool:
     )
 
 
-async def _open_verified_session(acp: _ACP, cwd: str, *, login: bool) -> str:
+async def _open_verified_session(acp: _ACP, cwd: str, *, login: bool) -> tuple[str, list[dict[str, str]]]:
     with anyio.fail_after(_ACP_CONNECT_TIMEOUT):
         initialized, _ = await acp.request('initialize', {
             'protocolVersion': _ACP_VERSION, 'clientCapabilities': {},
@@ -199,16 +201,37 @@ async def _open_verified_session(acp: _ACP, cwd: str, *, login: bool) -> str:
         raise
 
 
-async def _new_session(acp: _ACP, cwd: str) -> str:
+def _session_models(session: dict) -> list[dict[str, str]]:
+    """The signed-in account's ACP model catalog, never a local inference."""
+    models = session.get('models')
+    available = models.get('availableModels') if isinstance(models, dict) else None
+    rows = []
+    for model in available if isinstance(available, list) else ():
+        if not isinstance(model, dict):
+            continue
+        model_id, name = model.get('modelId'), model.get('name')
+        if isinstance(model_id, str) and model_id:
+            rows.append({'id': model_id,
+                         'name': name if isinstance(name, str) and name else model_id})
+    return rows
+
+
+async def _new_session(acp: _ACP, cwd: str) -> tuple[str, list[dict[str, str]]]:
     with anyio.fail_after(_ACP_CONNECT_TIMEOUT):
         session, _ = await acp.request('session/new', {'cwd': cwd, 'mcpServers': []})
     session_id = session.get('sessionId')
     if not isinstance(session_id, str) or not session_id:
         raise AntigravityError('Antigravity did not create an ACP session.')
-    return session_id
+    return session_id, _session_models(session)
 
 
-async def _run_session(agy: Path, prompt: str | None, *, login: bool = False) -> str | None:
+class _SessionOutcome(NamedTuple):
+    text: str | None
+    models: list[dict[str, str]]
+
+
+async def _run_session(agy: Path, prompt: str | None, *, login: bool = False,
+                       logout: bool = False) -> _SessionOutcome:
     with TemporaryDirectory(prefix='tofu-antigravity-') as cwd:
         try:
             # Shield only process creation so cancellation cannot lose the PID.
@@ -221,15 +244,18 @@ async def _run_session(agy: Path, prompt: str | None, *, login: bool = False) ->
             raise AntigravityError('Could not start agy. Check the configured Antigravity CLI installation.') from None
         try:
             acp = _ACP(process)
+            if logout:
+                await _logout(acp)
+                return _SessionOutcome(None, [])
             if login:
-                session_id = await _open_verified_session(acp, cwd, login=True)
+                session_id, models = await _open_verified_session(acp, cwd, login=True)
             else:
                 with anyio.fail_after(_ACP_CONNECT_TIMEOUT):
-                    session_id = await _open_verified_session(acp, cwd, login=False)
+                    session_id, models = await _open_verified_session(acp, cwd, login=False)
             if prompt is None:
                 # Opening is the auth check. No model prompt is sent.
-                return None
-            return await _complete_turn(acp, session_id, prompt)
+                return _SessionOutcome(None, models)
+            return _SessionOutcome(await _complete_turn(acp, session_id, prompt), models)
         except TimeoutError:
             raise AntigravityError('Antigravity did not open an ACP session before the handshake deadline.') from None
         except (anyio.EndOfStream, anyio.IncompleteRead, anyio.ClosedResourceError,
@@ -239,6 +265,21 @@ async def _run_session(agy: Path, prompt: str | None, *, login: bool = False) ->
             raise AntigravityError('Antigravity sent an invalid or oversized ACP frame.') from None
         finally:
             await _retire(process)
+
+
+async def _logout(acp: _ACP) -> None:
+    """End the CLI-owned Google session through the ACP logout capability."""
+    with anyio.fail_after(_ACP_CONNECT_TIMEOUT):
+        initialized, _ = await acp.request('initialize', {
+            'protocolVersion': _ACP_VERSION, 'clientCapabilities': {},
+            'clientInfo': {'name': 'tofu', 'title': 'Tofu', 'version': __version__},
+        })
+    capabilities = initialized.get('agentCapabilities')
+    auth = capabilities.get('auth') if isinstance(capabilities, dict) else None
+    if not isinstance(auth, dict) or 'logout' not in auth:
+        raise AntigravityError('This Antigravity CLI does not support ACP logout.')
+    with anyio.fail_after(_ACP_CONNECT_TIMEOUT):
+        await acp.request('logout', {})
 
 
 async def _complete_turn(acp: _ACP, session_id: str, prompt: str) -> str:
@@ -256,9 +297,9 @@ async def prompt_antigravity(agy: Path, prompt: str) -> str:
     """Send one text prompt using an operator-configured executable."""
     if not prompt.strip():
         raise AntigravityError('Provide a non-empty prompt for Antigravity.')
-    text = await _run_session(agy, prompt)
-    assert text is not None
-    return text
+    outcome = await _run_session(agy, prompt)
+    assert outcome.text is not None
+    return outcome.text
 
 
 def antigravity_owner_supported(principal: PrincipalContext) -> bool:
@@ -277,18 +318,19 @@ def _find_cli() -> Path | None:
 
 
 async def antigravity_for_owner(principal: PrincipalContext,
-                                *, prompt: str | None = None, login: bool = False) -> AntigravityResult:
-    """Run one owner-scoped status, sign-in, or explicit prompt operation."""
+                                *, prompt: str | None = None, login: bool = False,
+                                logout: bool = False) -> AntigravityResult:
+    """Run one owner-scoped status, sign-in, sign-out, or explicit prompt operation."""
     if not antigravity_owner_supported(principal):
         return {'state': 'unsupported'}
     agy = _find_cli()
     if agy is None:
         return {'state': 'missing_cli'}
-    deadline = (_SETTINGS_LOGIN_DEADLINE_SECONDS if login else
+    deadline = (_SETTINGS_LOGIN_DEADLINE_SECONDS if login or logout else
                 _SETTINGS_PROMPT_DEADLINE_SECONDS if prompt is not None else None)
     try:
         with anyio.fail_after(deadline):
-            text = await _run_session(agy, prompt, login=login)
+            outcome = await _run_session(agy, prompt, login=login, logout=logout)
     except _AuthenticationRequired as exc:
         content: AntigravityResult = {'state': 'login_required'}
         if exc.browser_login_available:
@@ -296,4 +338,11 @@ async def antigravity_for_owner(principal: PrincipalContext,
         return content
     except (AntigravityError, TimeoutError):
         return {'state': 'unavailable'}
-    return {'state': 'ready'} if text is None else {'state': 'ready', 'text': text}
+    if logout:
+        return {'state': 'login_required'}
+    content: AntigravityResult = {'state': 'ready'}
+    if outcome.models:
+        content['models'] = outcome.models
+    if outcome.text is not None:
+        content['text'] = outcome.text
+    return content

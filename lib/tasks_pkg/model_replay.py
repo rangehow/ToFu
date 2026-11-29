@@ -13,12 +13,12 @@ import json
 
 from lib.log import get_logger
 from lib.agent_core.model_context_revision import model_context_revision
+from lib.conversation_sync.model_context_limits import MAX_TURN_WITNESSES
 from lib.storage.model_continuation import ModelContinuationStore, settled_witness
 from lib.tasks_pkg.inbox_delivery import UNVERIFIED_INBOX_DELIVERY
 
 logger = get_logger(__name__)
 VERSION = 1
-MAX_TURN_WITNESSES = 4096
 _POLICY_FIELDS = (
     'model', 'provider_id', 'providerId', 'preset', 'thinkingDepth',
 
@@ -445,8 +445,8 @@ def restore_prefix(rows, config, *, conversation_id, user_id, validated_context=
     config.pop('_goalWorkerState', None)
     config.pop('_modelReplayBase', None)
     config.pop('_modelReplayHistoryProof', None)
-    config.pop('_modelReplayProofPin', None)
     config.pop('_modelReplayProofEligible', None)
+    config.pop('_modelReplayProofPin', None)
     config.pop('_modelReplayToolLatch', None)
     config.pop('_modelReplayProtectedCount', None)
     config.pop('_modelReplayPolicyFields', None)
@@ -701,15 +701,13 @@ def _proof_pin(context):
 
 
 def rebind_history_proof(task, settled_input):
-    """Re-pin the replay proof to the input revision this attempt's verdict settled.
+    """Re-pin the replay proof to the input revision this worker settled.
 
-    The command pins the proof before the worker records the deferred input
-    translation that its model view then carries, so once the verdict lands
-    that proof names a history that never existed: publication refuses
-    (``authority_changed``) or stores a checkpoint the next restore rejects
-    (``history_changed``). A fresh proof is adopted only when the re-read
-    history equals the pinned one except for that input, which must hold the
-    settled revision and the text the model view carries. Never raises.
+    The context was built while the input still held its authored text; the
+    worker then records the translated (or failed) verdict before any model
+    request reads it. A fresh proof is adopted only when the re-read history
+    equals the pinned one except for that input, which must hold the settled
+    revision and the text the model view carries. Never raises.
     """
     config = task.get('config')
     pin = config.pop('_modelReplayProofPin', None) if isinstance(config, dict) else None

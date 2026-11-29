@@ -77,7 +77,11 @@ def test_primary_ci_uses_frozen_uv_and_blocks_slow_failures():
     for required_gate in (
         "make architecture-check",
         "make contracts-check",
+        "make rust-gate",
         "make suite-health",
         "make healthcheck",
     ):
         assert required_gate in workflow
+    makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+    ci_line = next(line for line in makefile.splitlines() if line.startswith("ci:"))
+    assert "rust-gate" in ci_line

@@ -214,6 +214,11 @@ def send_routed_request(wire_send, request, *, policy, **kwargs):
         response.tofu_route = route
         return response
     _check_cancelled()
+    try:
+        from lib.http_transport import local_proxy
+        local_proxy.note_route_exhaustion(request.url)
+    except Exception:
+        pass  # diagnosis must never replace the caller's typed failure
     raise NetworkRoutesExhausted('No configured network route connected') from None
 
 

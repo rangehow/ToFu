@@ -516,7 +516,8 @@ def enforce_dispatch_prompt_limit(
             'Automatic context compaction failed locally before provider '
             f'dispatch ({local_failure}); the prompt remains '
             f'{after_summary["totalTokens"]:,} tokens. No main-provider '
-            'request was sent.'
+            'request was sent.',
+            reason=local_failure,
         )
 
     # A generation-level economic guard must not silently destroy durable
@@ -537,7 +538,8 @@ def enforce_dispatch_prompt_limit(
         'did not reduce required context below the local admission ceiling '
         f'({after_summary["totalTokens"]:,} > {hard_ceiling:,} tokens; '
         f'messages {after_summary["messageTokens"]:,}, tools '
-        f'{after_summary["toolSchemaTokens"]:,}). No main-provider request was sent.'
+        f'{after_summary["toolSchemaTokens"]:,}). No main-provider request was sent.',
+        reason='insufficient_reduction',
     )
 
 

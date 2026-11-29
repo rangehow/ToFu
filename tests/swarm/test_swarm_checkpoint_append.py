@@ -257,3 +257,52 @@ def test_authority_without_appends_keeps_exact_full_saves(authority, runtime, mo
         assert operations == [SAVE, APPEND, SAVE, APPEND, SAVE]
     final = deepcopy(live[:-1])
     assert durable_messages(agent.spec.id) == final
+
+
+@pytest.mark.parametrize('kind', ['policy', 'malformed'])
+def test_provider_rejection_retains_the_acknowledged_checkpoint(
+        authority, runtime, monkeypatch, kind):
+    """A refused provider request never loses the three accepted tool rounds."""
+    from lib.llm.llm_errors import BadRequestError, ProviderInputPolicyError, _classify_http_error
+    from lib.tasks_pkg.llm_fallback import _retry
+    from tests.support.provider_refusal import PLAIN_INPUT_POLICY_BODY as POLICY_BODY
+    from tests.swarm.test_swarm_invocation import scripted_provider
+
+    body = POLICY_BODY if kind == 'policy' else 'invalid request: missing messages field'
+    expected = ProviderInputPolicyError if kind == 'policy' else BadRequestError
+    with pytest.raises(expected) as caught:
+        _classify_http_error(400, body, 'fixture-model', '[synthetic]')
+    rejection = caught.value
+    monkeypatch.setattr(_retry, '_get_fallback_model', lambda task: 'fixture-fallback')
+    scripted_provider(monkeypatch, runtime, [
+        reply('First', [tool_call('one')]),
+        reply('Second', [tool_call('two')]),
+        reply('Third', [tool_call('three')]),
+        rejection,
+    ])
+    agent = durable_agent(runtime)
+    result = agent.run()
+    assert result.status == 'failed' and body in result.error_message
+    assert len(runtime.calls) == 4 and len(runtime.tool_calls) == 3
+    assert {call['model'] for call in runtime.calls} == {'fixture-model'}
+    row = persistence.load_session(SWARM_KEY)['agents'][0]
+    assert row['status'] == 'failed' and body in row['result']['error_message']
+    child = runtime.children[-1]
+    if kind == 'policy':
+        from lib.turn_verdict import CONTENT_FILTER_SETTLEMENT_KEY
+        assert child[CONTENT_FILTER_SETTLEMENT_KEY]['error']['context'] == 'provider-input-policy'
+    else:
+        assert child['error']['kind'] == 'bad_request'
+    assert [message['tool_call_id'] for message in row['messages']
+            if message.get('role') == 'tool'] == ['one', 'two', 'three']
+    writes = transcript_writes(authority.writes)
+    checkpoint_ids = [payload['checkpoint_id'] for _, payload in writes]
+    assert all(checkpoint_ids) and len(set(checkpoint_ids)) == len(checkpoint_ids)
+    for index, (operation, payload) in enumerate(writes[1:], 1):
+        if operation == APPEND:
+            assert payload['base_checkpoint_id'] == checkpoint_ids[index - 1]
+    assert writes[-1][1]['status'] == 'failed'
+    restored = durable_agent(runtime)
+    restored.restore_checkpoint(row['messages'], row['rounds_used'], row['result'])
+    assert _without_event_ids(restored.messages) == _without_event_ids(row['messages'])
+    assert len(runtime.calls) == 4  # Restoring evidence never starts a model request.

@@ -122,6 +122,73 @@ class DatabasePanelRouteTest(unittest.TestCase):
                                                 json={'backend': 'tofudb'}))
         self.assertEqual(response.status_code, 409)
 
+    def test_migration_cancel_maps_typed_refusal(self):
+        from lib.database_panel import switch
+
+        with patch('lib.database_panel.probe.deployment_mode',
+                   return_value='personal'), \
+                patch.object(switch, 'cancel_migration',
+                             return_value={'cancelled': True,
+                                           'state': 'cancelling'}):
+            response = _run(self._client().post('/api/v1/database/migration/cancel'))
+        self.assertEqual(response.status_code, 200)
+        body = _run(response.get_json())
+        self.assertTrue(body['ok'])
+        self.assertTrue(body['cancelled'])
+
+        with patch('lib.database_panel.probe.deployment_mode',
+                   return_value='personal'), \
+                patch.object(switch, 'cancel_migration',
+                             side_effect=switch.SwitchError(
+                                 'no_migration', 'no database migration is available')):
+            response = _run(self._client().post('/api/v1/database/migration/cancel'))
+        self.assertEqual(response.status_code, 409)
+
+    def test_switch_refusal_keeps_typed_code_and_reason_on_both_wires(self):
+        """The canonical /api/v4 wire must carry the specific refusal code,
+        not the generic status-table ``bad_request``; the legacy wire keeps
+        the operator-facing reason as a readable string."""
+        from lib.api_v4 import attach_v4_envelope, copy_blueprint_to_v4
+        from lib.database_panel import switch
+        from quart import Quart
+        from routes.api_v1.auth import (
+            attach_rate_headers, bearer_auth_before_request,
+        )
+        from routes.api_v1.database_panel import api_v1_database_panel_bp
+
+        app = Quart(__name__)
+        app.config['TESTING'] = True
+        app.before_request(bearer_auth_before_request)
+        app.after_request(attach_rate_headers)
+        app.register_blueprint(api_v1_database_panel_bp)
+        app.register_blueprint(attach_v4_envelope(copy_blueprint_to_v4(
+            api_v1_database_panel_bp, name='api_v1_database_panel_bp_v4_switch')))
+        reason = ('Storage engine 0e96a9e1f86d does not match this application '
+                  '(745881327ed8). Restart to deploy the certified engine for this source.')
+
+        with patch('lib.database_panel.probe.deployment_mode',
+                   return_value='personal'), \
+                patch.object(switch, 'request_switch',
+                             side_effect=switch.SwitchError(
+                                 'engine_unavailable', reason)):
+            async def exercise():
+                client = app.test_client()
+                legacy = await client.post('/api/v1/database/backend',
+                                           json={'backend': 'tofudb'})
+                problem = await client.post('/api/v4/database/backend',
+                                            json={'backend': 'tofudb'})
+                return (legacy, await legacy.get_json()), (problem, await problem.get_json())
+            (legacy, legacy_body), (problem, problem_body) = _run(exercise())
+
+        self.assertEqual(legacy.status_code, 400)
+        self.assertEqual(legacy_body['error'], reason)
+        self.assertEqual(legacy_body['error_code'], 'engine_unavailable')
+        self.assertEqual(problem.status_code, 400)
+        self.assertTrue(problem.content_type.startswith('application/problem+json'))
+        self.assertEqual(problem_body['code'], 'engine_unavailable')
+        self.assertIn('Restart to deploy the certified engine', problem_body['detail'])
+        self.assertNotIn('not installed', problem_body['detail'])
+
     def test_preferences_reject_relative_backup_directory(self):
         with patch('lib.database_panel.probe.deployment_mode',
                    return_value='personal'):

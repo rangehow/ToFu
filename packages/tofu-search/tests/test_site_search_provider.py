@@ -53,7 +53,9 @@ def test_site_results_join_the_normal_pipeline_and_deduplicate_urls():
         fetch_pages=False, filter_pages=False, rerank=False, deepen=False)
     assert len(rows) == 1
     assert rows[0]['url'] == 'https://catalog.example/model/a'
-    assert rows[0]['snippet'] == 'a longer description'
+    # Equal SERP evidence keeps one complete received listing; taking the
+    # longer title and snippet independently would splice provider evidence.
+    assert (rows[0]['title'], rows[0]['snippet']) == ('Model A', 'short')
     assert rows[0]['metadata']['site_source'] == 'catalog'
     assert provider.calls == [('catalog', 'model', 10, '')]
 

@@ -18,11 +18,14 @@ differently:
 A ``skip_domains`` list without ``skip_domains_schema`` (schema 1) predates
 that split: it was the fetcher's skip list, and every writer seeded it with
 the fetcher's nine built-in hosts, so those entries were defaults rather than
-bans. Reading schema 1 drops exactly those nine; the next write stores
-schema 2, after which every entry is honoured as written.
+bans. Reading schema 1 drops exactly those nine; the next explicit write of
+this list stores schema 2, after which every entry is honoured as written. A
+save of an unrelated ``search`` member (for example ``gateway``) is not such a
+write: it preserves the saved list and its schema, so an old list's seeded
+defaults never become bans merely because another setting changed.
 
-Entry points: :func:`saved_skip_domains`, :func:`store_skip_domains`,
-:func:`saved_fetch_skip_domains`.
+Entry points: :func:`saved_skip_domains`, :func:`strict_saved_skip_domains`,
+:func:`store_skip_domains`, :func:`saved_fetch_skip_domains`.
 Dependencies: standard library only — ``lib/__init__`` reads both lists at
 import time.
 """
@@ -54,6 +57,50 @@ def saved_skip_domains(search_section) -> set:
     return entries
 
 
+class SavedDomainListError(ValueError):
+    """A saved search list cannot be interpreted under the current contract."""
+
+
+def strict_saved_skip_domains(settings) -> set:
+    """Read operator bans only when the saved shape is unambiguous.
+
+    ``saved_skip_domains`` intentionally maps malformed lists to an empty set
+    for display and non-security consumers. Security boundaries (the browser
+    queue and page preview) must not treat that as permission, so this function
+    applies the saved-data contract instead:
+
+    * an absent ``search`` section, absent ``skip_domains`` and explicit ``[]``
+      are legal empty policies;
+    * a list without ``skip_domains_schema`` is the documented schema-1 form and
+      drops exactly the historical seeded hosts;
+    * an unsupported/unknown schema, a present schema with no list, a non-list,
+      or a non-string entry raises ``SavedDomainListError``. A schema field is
+      checked even when the list is absent so corruption is never read as an
+      empty rule set.
+
+    ``settings`` is the top-level saved document. Values are never included in
+    the exception message.
+    """
+    if not isinstance(settings, dict):
+        raise SavedDomainListError('settings store must be an object')
+    if 'search' not in settings or settings['search'] is None:
+        return set()
+    search = settings['search']
+    if not isinstance(search, dict):
+        raise SavedDomainListError('search settings must be an object')
+    if SKIP_DOMAINS_SCHEMA_KEY in search:
+        schema = search[SKIP_DOMAINS_SCHEMA_KEY]
+        if (isinstance(schema, bool) or not isinstance(schema, int)
+                or schema != SKIP_DOMAINS_SCHEMA):
+            raise SavedDomainListError('unsupported search.skip_domains_schema')
+    if 'skip_domains' not in search:
+        return set()
+    entries = search['skip_domains']
+    if not isinstance(entries, list) or any(not isinstance(entry, str) for entry in entries):
+        raise SavedDomainListError('search.skip_domains must be a list of strings')
+    return saved_skip_domains(search)
+
+
 def store_skip_domains(search_section: dict, entries) -> list:
     """Store operator bans in ``search_section`` under the current schema."""
     stored = sorted(set(entries))
@@ -68,6 +115,7 @@ def saved_fetch_skip_domains(search_section) -> set:
 
 
 __all__ = [
-    'SKIP_DOMAINS_SCHEMA', 'SKIP_DOMAINS_SCHEMA_KEY',
+    'SKIP_DOMAINS_SCHEMA', 'SKIP_DOMAINS_SCHEMA_KEY', 'SavedDomainListError',
     'saved_fetch_skip_domains', 'saved_skip_domains', 'store_skip_domains',
+    'strict_saved_skip_domains',
 ]

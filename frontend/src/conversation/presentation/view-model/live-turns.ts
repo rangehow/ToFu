@@ -204,6 +204,19 @@ function toolStartedAt(block: ToolActionBlock): number | undefined {
   return Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
+/** Launch-tool completion is not child completion: spawn_agents returns an
+ * async_launched receipt immediately, but the detached swarm keeps the round
+ * _swarmActive until every worker settles. Terminal evidence outranks that
+ * presentation flag, so a returned call is never named or clocked as active. */
+function toolCallReturned(block: ToolActionBlock): boolean {
+  const round = block.round as UnknownRecord | undefined;
+  const source = block.source as UnknownRecord | undefined;
+  const endedAt = Number(round?.tEnd ?? source?.tEnd);
+  if (Number.isFinite(endedAt) && endedAt > 0) return true;
+  return Boolean(round && (round._swarm || round.toolName === 'spawn_agents')
+    && Object.keys(swarmLaunchReceipt(round as Record<string, unknown>)).length > 0);
+}
+
 /** Client-derived phase for the content channel the phase-clearing frame grew. */
 function streamedContentPhase(
   growth: LiveContentGrowth | undefined,
@@ -246,7 +259,8 @@ export function projectLiveActivity(
   if (bare || liveStatus.phase === 'tool_exec') {
     const active = blocks.filter((block): block is ToolActionBlock => (
       (block.kind === 'tool' || block.kind === 'program')
-      && toolBlockActivityState(block) === 'active'));
+      && toolBlockActivityState(block) === 'active'
+      && !toolCallReturned(block)));
     const identities = active.map(toolSummaryIdentity);
     const names = [...new Set(identities.map(identity => identity.name).filter(Boolean))];
     if (names.length) {

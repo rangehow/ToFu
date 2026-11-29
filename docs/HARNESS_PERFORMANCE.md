@@ -614,8 +614,21 @@ those re-derived after fork (`boot_identity.BOOT_ID/PID`,
 `turn_lifecycle._ATTEMPT_DISPATCH_OWNER_ID`). The audit found a third:
 `conversation_sync.service` copied `BOOT_ID` at import, which the post-fork
 reset never reached; it now reads the live value. Inherited descriptors are
-the instance's append-mode log files, which every process opens the same way.
+the instance's append-mode log files, which every process opens the same way,
+plus the interpreter build's stateless `/dev/urandom` (no offset or lock).
 The fork server also refuses to fork whenever more than one thread exists.
+
+A stopped shard ends the process, not just its application. The headless host
+publishes `state=stopped` and then exits through the API host's
+`exit_after_completed_lifespan` owner; it never returns through interpreter
+finalization, which joins non-daemon demand-executor carriers and can keep a
+stopped host's pid and lease alive. Recorded 2026-11-26: one shard wrote
+`stopped` and stayed alive for nine hours, so its entered Attempt could never
+prove physical exit and retried `settlement_unconfirmed` forever. The next
+primary also reaps a previous primary's shard: a `stopped` record is killed
+directly (finalization ignores the SIGTERM handler), while a still-draining
+record is asked to stop on a daemon thread. Recovery then proves
+`process_dead` and settles the Attempt as unknown, exactly as after a crash.
 
 `tests/chaos/test_chaos_faults.py::test_execution_shard_killed_mid_tool` kills
 the shard running a tool while the primary is busy with another Turn. It

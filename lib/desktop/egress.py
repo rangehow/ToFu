@@ -748,12 +748,16 @@ def egress_status(host: str, *, user_id: str = '') -> dict:
     NEVER probes inline — reads the stable or short-lived failure cache only.
     """
     host = (host or '').lower()
-    from lib.network_routes import manager as route_manager
+    from lib.network_routes import manager as route_manager, origin_key
     route_status = route_manager.status()
-    preferred_route_id = route_status.get('preferred', {}).get(host, '')
+    # RouteManager keys health by origin (scheme/host/effective port); a bare
+    # host name never matches, which hid every server-route diagnostic and
+    # labelled a working proxy route as "direct".
+    origin = origin_key(f'https://{host}') or host
+    preferred_route_id = route_status.get('preferred', {}).get(origin, '')
     route_rows = {
         route_id: dict(row)
-        for route_id, row in route_status.get('routes', {}).get(host, {}).items()
+        for route_id, row in route_status.get('routes', {}).get(origin, {}).items()
     }
     preferred_route_label = ''
     preferred_route_mode = ''
@@ -789,6 +793,11 @@ def egress_status(host: str, *, user_id: str = '') -> dict:
     if verdict == 'ok':
         return {'state': 'direct', 'verdict': verdict, 'agents': [],
                 **diagnostics}
+    # A cached failure is not terminal. Warm the same single-flight probe so
+    # the next status read observes recovery; the shared RouteManager's own
+    # circuit schedule decides whether a probe may run, so this adds no
+    # cadence of its own.
+    _spawn_background_probe(host)
     from lib.desktop import online_agents
     try:
         owner_scope = _required_owner_scope(user_id)

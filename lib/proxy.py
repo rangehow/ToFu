@@ -696,6 +696,14 @@ def network_route_specs(url: str, *, scope: str | None = None,
     if effective and effective not in seen:
         routes.append(Route(f'env:g{epoch}', 'environment proxy', 'proxy',
                             priority=len(routes), proxy_url=effective))
+    try:
+        from lib.http_transport import local_proxy
+        extra = local_proxy.fallback_route(url, priority=len(routes))
+    except Exception as error:
+        logger.debug('[Proxy] machine egress route unavailable: %s', error)
+        extra = None
+    if extra is not None and extra.proxy_url not in seen:
+        routes.append(extra)
     return routes
 
 

@@ -1,0 +1,2 @@
+seccomp verified: all socket() families denied; only unnamed AF_UNIX socketpair allowed
+All checks passed!

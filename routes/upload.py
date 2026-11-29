@@ -191,11 +191,13 @@ def _encode_image_source(source: BinaryIO) -> tuple[str, int]:
 # that exceed its `client_max_body_size` with HTTP 413, regardless of how
 # few upstream *tokens* the images actually cost. Claude's vision tokenizer
 # internally downsamples to ~1568 px long side anyway, so sending 4K photos
-# is pure wire-size waste. Re-encode oversized uploads ONCE on disk.
+# is pure wire-size waste. Downscale images that exceed the long-side cap.
 #
-# The real-world 413 offender (conv=mofu0tfayzvuv1, 2026-04-29) was a
-# 1024×510 screenshot at 442 KB PNG — would easily drop to ~100 KB after
-# this step with no visible quality loss.
+# Quality is the first constraint. Bytes are re-encoded only when a downscale
+# actually happens; an image already within the cap keeps its exact source
+# bytes. Before that rule, every upload above 1600 px got a fresh lossy JPEG
+# generation even though its dimensions never changed, and opaque PNG
+# screenshots were converted to JPEG — their text edges visibly softened.
 #
 # See §10.1: these constants are tuned conservatively to preserve quality.
 MAX_UPLOAD_LONG_SIDE_PX = 2048
@@ -203,27 +205,30 @@ MAX_UPLOAD_LONG_SIDE_PX = 2048
 Claude internally resizes to ~1568 px, so 2048 leaves a small quality buffer."""
 
 JPEG_REENCODE_QUALITY = 90
-"""JPEG quality when re-encoding non-alpha images. q=90 preserves text-on-
-screenshot fidelity while still shrinking 4-5× vs raw PNG."""
+"""JPEG quality for a downscaled opaque image whose source quantization
+tables are unavailable (e.g. WebP). q=90 preserves text-on-screenshot
+fidelity while still shrinking 4-5× vs raw PNG."""
 
 SHRINK_SKIP_LONG_SIDE_PX = 1600
-"""If the image is already ≤ this long side AND ≤ SHRINK_SKIP_MAX_BYTES,
-skip re-encoding entirely (preserves original perfect quality)."""
+"""Legacy immediate-skip boundary: ≤ this long side AND ≤
+SHRINK_SKIP_MAX_BYTES is returned without any pixel work. The effective
+no-re-encode rule is the MAX_UPLOAD_LONG_SIDE_PX cap above."""
 
 SHRINK_SKIP_MAX_BYTES = 400 * 1024
-"""Skip re-encoding if already under this byte size (and within dims)."""
+"""Byte half of the legacy immediate-skip boundary."""
 
 
 def get_upload_policy() -> dict:
     """Public view of the upload-shrink constants.
 
     The frontend's ``compressImage()`` mirrors this exact policy so both
-    sides agree on when to re-encode and at what quality. Returned fields:
+    sides agree on the downscale boundary and quality. Returned fields:
 
-    * ``max_long_side_px`` — hard cap on long side; larger images are
-      LANCZOS-downscaled before re-encode.
-    * ``jpeg_quality`` — JPEG quality (1-100) used when re-encoding opaque
-      images.
+    * ``max_long_side_px`` — hard cap on long side; only larger images are
+      LANCZOS-downscaled and encoded. At or below it, source bytes pass
+      through untouched.
+    * ``jpeg_quality`` — JPEG quality (1-100) used when encoding an opaque
+      image after a downscale whose source quantization tables are unknown.
     * ``skip_long_side_px`` / ``skip_max_bytes`` — if an image is already
       smaller than BOTH, it passes through untouched (lossless preservation).
     """
@@ -235,12 +240,31 @@ def get_upload_policy() -> dict:
     }
 
 
+def _jpeg_subsampling(img) -> int | None:
+    """Pillow ``subsampling`` code matching the source JPEG's luma sampling."""
+    layer = getattr(img, 'layer', None)
+    if not layer:
+        return None
+    _component, h_sampling, v_sampling, _qtables = layer[0]
+    return {
+        (1, 1): 0,  # 4:4:4
+        (2, 1): 1,  # 4:2:2
+        (2, 2): 2,  # 4:2:0
+    }.get((h_sampling, v_sampling))
+
+
 def _shrink_upload_image(img_bytes: bytes | BinaryIO, detected_fmt: str) -> tuple[bytes | BinaryIO, str, dict]:
-    """Downscale + re-encode an uploaded image if it exceeds wire-size targets.
+    """Downscale an uploaded image when it exceeds the long-side cap.
 
     Never modifies GIFs (they may be animated) or BMPs (edge case, rare).
-    Preserves PNG format when the source has an alpha channel; otherwise
-    re-encodes photographic/opaque content as JPEG q=90 for better wire size.
+    Images already within ``MAX_UPLOAD_LONG_SIDE_PX`` are returned as their
+    exact source bytes: decoding and re-encoding them would spend a lossy
+    generation without changing their dimensions.
+
+    A required downscale is encoded exactly once. PNG sources stay PNG
+    (lossless), so screenshot text is not converted to JPEG. JPEG sources
+    reuse their own quantization tables and chroma sampling, so a
+    high-quality source is not re-quantized at a lower quality.
 
     Returns:
         (new_bytes, new_ext, info_dict). If unchanged, returns the original
@@ -264,29 +288,48 @@ def _shrink_upload_image(img_bytes: bytes | BinaryIO, detected_fmt: str) -> tupl
         return img_bytes, ext, info
 
     try:
+        # Only the header is read here; pixels are decoded on the downscale
+        # path below. A corrupt payload still lands in the passthrough branch
+        # exactly as it did before (the source bytes are saved unchanged).
         img = Image.open(_image_decode_source(img_bytes))
-        img.load()  # force full decode so we catch corrupt files here
+        w, h = img.size
     except Exception as e:
         logger.warning('[UploadShrink] PIL open failed (%s) — keeping original', e)
         info['reason'] = f'pil_error:{e}'
         ext = '.' + ('jpg' if detected_fmt == 'jpeg' else detected_fmt)
         return img_bytes, ext, info
 
-    w, h = img.size
     long_side = max(w, h)
+    ext = '.' + ('jpg' if detected_fmt == 'jpeg' else detected_fmt)
+    # Legacy immediate-skip pair: no pixel work at all.
+    if long_side <= SHRINK_SKIP_LONG_SIDE_PX and source_bytes <= SHRINK_SKIP_MAX_BYTES:
+        info['reason'] = (f'already_small dims={w}x{h} bytes={source_bytes}')
+        return img_bytes, ext, info
+
+    # No downscale required → keep the exact source bytes. This is the rule
+    # that stops the old 1601..2048 px band from taking a second lossy pass.
+    if long_side <= MAX_UPLOAD_LONG_SIDE_PX:
+        info['reason'] = (f'within_max_dimension dims={w}x{h} bytes={source_bytes}')
+        return img_bytes, ext, info
+
+    # ── Downscale path: the only path that decodes pixels and encodes bytes. ──
+    try:
+        img.load()
+    except Exception as e:
+        logger.warning('[UploadShrink] PIL load failed (%s) — keeping original', e)
+        info['reason'] = f'pil_error:{e}'
+        return img_bytes, ext, info
+
     has_alpha = (img.mode in ('RGBA', 'LA')) or (
         img.mode == 'P' and 'transparency' in img.info
     )
 
-    # Screenshots are frequently saved as RGBA but with a fully-opaque alpha
-    # channel (e.g. macOS screen-capture). The alpha is useless, and keeping
-    # PNG-with-alpha means we lose the ~3× JPEG wire-size win.  Detect a
-    # degenerate alpha channel and treat the image as opaque.
-    if has_alpha:
+    # Non-PNG sources with a fully-opaque alpha channel (e.g. macOS captures)
+    # may drop it; PNG screenshots stay lossless regardless of alpha.
+    if detected_fmt != 'png' and has_alpha:
         try:
             probe = img if img.mode in ('RGBA', 'LA') else img.convert('RGBA')
-            alpha_channel = probe.split()[-1]
-            alpha_min, alpha_max = alpha_channel.getextrema()
+            alpha_min, alpha_max = probe.split()[-1].getextrema()
             if alpha_min == 255 and alpha_max == 255:
                 has_alpha = False
                 # Strip the redundant alpha so the JPEG branch below works
@@ -294,63 +337,60 @@ def _shrink_upload_image(img_bytes: bytes | BinaryIO, detected_fmt: str) -> tupl
         except Exception as e:
             logger.debug('[UploadShrink] alpha probe failed (%s) — keeping alpha path', e)
 
-    # Skip if already small enough
-    if long_side <= SHRINK_SKIP_LONG_SIDE_PX and source_bytes <= SHRINK_SKIP_MAX_BYTES:
-        info['reason'] = (f'already_small dims={w}x{h} bytes={source_bytes}')
-        ext = '.' + ('jpg' if detected_fmt == 'jpeg' else detected_fmt)
+    # Resizing a palette image resamples indices, not colors; expand first.
+    if img.mode == 'P':
+        img = img.convert('RGBA' if has_alpha else 'RGB')
+
+    # Only a three-component JPEG can reuse its source tables; other modes
+    # (e.g. CMYK) take the ordinary re-encode path.
+    reuse_jpeg_tables = detected_fmt == 'jpeg' and img.mode == 'RGB'
+    source_qtables = img.quantization if reuse_jpeg_tables else None
+    source_subsampling = _jpeg_subsampling(img) if reuse_jpeg_tables else None
+
+    scale = MAX_UPLOAD_LONG_SIDE_PX / long_side
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    try:
+        img = img.resize((new_w, new_h), Image.LANCZOS)
+    except Exception as e:
+        logger.warning('[UploadShrink] resize failed (%s) — keeping original', e)
+        info['reason'] = f'resize_error:{e}'
         return img_bytes, ext, info
 
-    # Downscale if over the long-side limit
-    new_w, new_h = w, h
-    if long_side > MAX_UPLOAD_LONG_SIDE_PX:
-        scale = MAX_UPLOAD_LONG_SIDE_PX / long_side
-        new_w = max(1, int(round(w * scale)))
-        new_h = max(1, int(round(h * scale)))
-        try:
-            img = img.resize((new_w, new_h), Image.LANCZOS)
-        except Exception as e:
-            logger.warning('[UploadShrink] resize failed (%s) — keeping original', e)
-            info['reason'] = f'resize_error:{e}'
-            ext = '.' + ('jpg' if detected_fmt == 'jpeg' else detected_fmt)
-            return img_bytes, ext, info
-
-    # Re-encode
+    # Encode once.
     buf = io.BytesIO()
     try:
-        if has_alpha:
-            # Preserve alpha → stay PNG. optimize=True strips metadata + picks
-            # best filters; typically cuts screenshot PNGs by 30-50%.
-            if img.mode == 'P':
-                img = img.convert('RGBA')
+        if detected_fmt == 'png' or has_alpha:
+            # Lossless in → lossless out. optimize=True strips metadata and
+            # picks the best filters without touching pixel values.
             img.save(buf, format='PNG', optimize=True)
             new_ext = '.png'
             new_fmt = 'png'
         else:
-            # No alpha → JPEG q=90 gives best shrink ratio at invisible quality loss
             if img.mode != 'RGB':
                 img = img.convert('RGB')
-            img.save(buf, format='JPEG', quality=JPEG_REENCODE_QUALITY,
-                     optimize=True, progressive=True)
+            save_args = {'optimize': True, 'progressive': True}
+            if source_qtables:
+                # Keep the source's quantization tables and chroma sampling so
+                # a q95/4:4:4 JPEG is not silently re-quantized as q90/4:2:0.
+                save_args['qtables'] = source_qtables
+                if source_subsampling is not None:
+                    save_args['subsampling'] = source_subsampling
+            else:
+                save_args['quality'] = JPEG_REENCODE_QUALITY
+            img.save(buf, format='JPEG', **save_args)
             new_ext = '.jpg'
             new_fmt = 'jpeg'
     except Exception as e:
         logger.warning('[UploadShrink] re-encode failed (%s) — keeping original', e)
         info['reason'] = f'encode_error:{e}'
-        ext = '.' + ('jpg' if detected_fmt == 'jpeg' else detected_fmt)
         return img_bytes, ext, info
 
     new_bytes = buf.getvalue()
 
-    # Sanity check: if re-encode somehow got LARGER (rare — tiny already-JPEGs
-    # with high-entropy noise), keep original.
-    if len(new_bytes) >= source_bytes and (new_w, new_h) == (w, h):
-        info['reason'] = f'reencode_bigger {len(new_bytes)}>={source_bytes}'
-        ext = '.' + ('jpg' if detected_fmt == 'jpeg' else detected_fmt)
-        return img_bytes, ext, info
-
     info.update({
         'shrunk': True,
-        'reason': 'resized' if (new_w, new_h) != (w, h) else 'reencoded',
+        'reason': 'resized',
         'from_dims': f'{w}x{h}',
         'to_dims': f'{new_w}x{new_h}',
         'from_fmt': detected_fmt,

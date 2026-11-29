@@ -1,0 +1,176 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Subscription usage local record API",
+  "$defs": {
+    "OAuthUsageBucket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requests", "tokens", "costUsd", "pricedRequests", "firstUsedAtMs", "lastUsedAtMs"],
+      "properties": {
+        "requests": {"type": "integer", "minimum": 0},
+        "tokens": {"type": "integer", "minimum": 0},
+        "costUsd": {"type": "number", "minimum": 0},
+        "pricedRequests": {"type": "integer", "minimum": 0},
+        "firstUsedAtMs": {"type": ["integer", "null"]},
+        "lastUsedAtMs": {"type": ["integer", "null"]}
+      }
+    },
+    "OAuthUsageDay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requests", "tokens", "costUsd"],
+      "properties": {
+        "requests": {"type": "integer", "minimum": 0},
+        "tokens": {"type": "integer", "minimum": 0},
+        "costUsd": {"type": "number", "minimum": 0}
+      }
+    },
+    "OAuthLoginUsage": {
+      "description": "One subscription login or coding plan: the same local-record bucket plus a UTC day breakdown.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requests", "tokens", "costUsd", "pricedRequests", "firstUsedAtMs", "lastUsedAtMs", "days"],
+      "properties": {
+        "requests": {"type": "integer", "minimum": 0},
+        "tokens": {"type": "integer", "minimum": 0},
+        "costUsd": {"type": "number", "minimum": 0},
+        "pricedRequests": {"type": "integer", "minimum": 0},
+        "firstUsedAtMs": {"type": ["integer", "null"]},
+        "lastUsedAtMs": {"type": ["integer", "null"]},
+        "days": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthUsageDay"}}
+      }
+    },
+    "OAuthPlanQuotaWindow": {
+      "description": "One provider-reported subscription meter: used share of the limit plus its reset instant.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "used_percent", "remaining_percent"],
+      "properties": {
+        "name": {"type": "string"},
+        "used_percent": {"type": "number", "minimum": 0, "maximum": 100},
+        "remaining_percent": {"type": "number", "minimum": 0, "maximum": 100},
+        "resets_at": {"type": ["integer", "null"]},
+        "status": {"type": "string"}
+      }
+    },
+    "OAuthPlanAccountQuota": {
+      "description": "One plan account's own provider meters.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "status"],
+      "properties": {
+        "source": {"const": "provider_api"},
+        "status": {"enum": ["ok", "unavailable"]},
+        "reason": {"type": "string"},
+        "captured_at": {"type": "integer"},
+        "windows": {"type": "array", "items": {"$ref": "#/$defs/OAuthPlanQuotaWindow"}}
+      }
+    },
+    "OAuthSubscriptionPriceTier": {
+      "description": "One vendor-published monthly price for a plan tier, in the vendor's currency plus its USD equivalent when the shared display rate is available.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "amount", "currency", "period", "unit", "sourceUrl", "checkedAt"],
+      "properties": {
+        "name": {"type": "string"},
+        "amount": {"type": "number", "minimum": 0},
+        "currency": {"enum": ["USD", "CNY"]},
+        "period": {"const": "month"},
+        "unit": {"enum": ["plan", "member"]},
+        "amountUsd": {"type": "number", "minimum": 0},
+        "sourceUrl": {"type": "string"},
+        "checkedAt": {"type": "string"},
+        "note": {"type": "string"}
+      }
+    },
+    "OAuthSubscriptionPricing": {
+      "description": "A subscription's price state. Known requires one unambiguous published tier or the owner's stored choice; ambiguous lists tiers without choosing one; unknown names what is missing.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "tiers", "accountCount"],
+      "properties": {
+        "status": {"enum": ["known", "ambiguous", "unknown"]},
+        "tiers": {"type": "array", "items": {"$ref": "#/$defs/OAuthSubscriptionPriceTier"}},
+        "selected": {"$ref": "#/$defs/OAuthSubscriptionPriceTier"},
+        "selectedTier": {"type": "string", "maxLength": 128},
+        "selectionSource": {"enum": ["owner", "provider", "published"]},
+        "selectionBasis": {"type": "string"},
+        "detectionNote": {"type": "string"},
+        "missing": {"enum": ["not_published", "tier_unknown", "tier_cleared", "tier_selection_invalid", "exchange_rate_unavailable", "account_not_connected"]},
+        "accountCount": {"type": "integer", "minimum": 0},
+        "monthlyPriceUsd": {"type": "number", "minimum": 0}
+      }
+    },
+    "OAuthSubscriptionPricingProjection": {
+      "description": "Price state per subscription plus the one display exchange rate used for every CNY conversion.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["exchangeRate", "providers", "revision"],
+      "properties": {
+        "exchangeRate": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["usdToCny", "source", "updatedAt"],
+          "properties": {
+            "usdToCny": {"type": ["number", "null"]},
+            "source": {"type": "string"},
+            "updatedAt": {"type": "integer", "minimum": 0}
+          }
+        },
+        "providers": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthSubscriptionPricing"}},
+        "revision": {"type": "integer", "minimum": 0}
+      }
+    },
+    "OAuthPlanQuota": {
+      "description": "A coding plan's own usage reading; unavailable is explicit and never replaced by an estimate. Per-account meters sit beside the provider summary. `reason` names why a reading is missing: `not_connected` (no account), `unauthorized`/`entitlement` (the provider refused this key), `account_credential_required` (the vendor exposes quota only to an account-level credential such as an Aliyun AccessKey or the console session), `usage_not_integrated` (no reader for that vendor yet), `network_failed`, `credential_unavailable`, `shape_drift`, or `http_<status>`.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "status"],
+      "properties": {
+        "source": {"const": "provider_api"},
+        "status": {"enum": ["ok", "unavailable"]},
+        "reason": {"type": "string"},
+        "captured_at": {"type": "integer"},
+        "windows": {"type": "array", "items": {"$ref": "#/$defs/OAuthPlanQuotaWindow"}},
+        "accounts": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthPlanAccountQuota"}},
+        "default_account_id": {"type": "string"}
+      }
+    },
+    "OAuthUsageSummary": {
+      "description": "Tofu's local request record per subscription login; dollar figures are public-price equivalents, never provider billing. Provider meters are read by their own route so a vendor network call never delays this projection.",
+      "type": "object",
+      "required": ["source"],
+      "properties": {
+        "source": {"const": "local_record"},
+        "status": {"const": "unavailable"},
+        "providers": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthLoginUsage"}},
+        "plans": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthLoginUsage"}},
+        "window": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["fromMs", "toMs"],
+          "properties": {"fromMs": {"type": "integer"}, "toMs": {"type": "integer"}}
+        },
+        "subscriptionPricing": {"$ref": "#/$defs/OAuthSubscriptionPricingProjection"},
+        "conversationsScanned": {"type": "integer", "minimum": 0},
+        "truncated": {"type": "boolean"}
+      }
+    },
+    "OAuthPlanQuotas": {
+      "description": "Provider-reported plan meters read on their own request: a vendor network read may be slow or fail, so it never blocks the local record. ``status: unavailable`` names a whole-read failure; an individual plan's missing reading stays inside ``planQuotas`` with its own reason.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "planQuotas"],
+      "properties": {
+        "status": {"enum": ["ok", "unavailable"]},
+        "reason": {"type": "string"},
+        "readAt": {"type": "integer"},
+        "planQuotas": {"type": "object", "additionalProperties": {"$ref": "#/$defs/OAuthPlanQuota"}}
+      }
+    }
+  },
+  "x-paths": {
+    "usage": {"path": "/api/v4/oauth/usage", "response": "OAuthUsageSummary"},
+    "quotas": {"path": "/api/v4/oauth/usage/quotas", "response": "OAuthPlanQuotas"}
+  }
+}

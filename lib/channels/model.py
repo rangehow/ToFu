@@ -212,6 +212,8 @@ class ChannelMedia:
     ``source`` and ``token`` locate the provider original for the adapter's
     download port only. A media URL or file token is a credential-bearing
     locator, so neither is ever recorded, rendered or shown in a ``repr``.
+    ``cipher_bytes`` is the provider's declared ciphertext length for an
+    encrypted transfer; ``retryable`` marks a failure a replay may overcome.
     ``attachment`` is the owner-scoped attachment ref once the original is
     stored (``lib.media_attachments``); voice also carries its transcript.
     """
@@ -220,11 +222,17 @@ class ChannelMedia:
     name: str
     mime_type: str = ''
     size_bytes: int = 0
+    # Ciphertext bytes the provider declared for an encrypted transfer (微信
+    # image ``mid_size``); 0 when it declared none. Never the stored size.
+    cipher_bytes: int = 0
     duration_s: int = 0
     source: str = field(default='', repr=False, compare=False)
     token: str = field(default='', repr=False, compare=False)
     status: str = 'pending'
     detail: str = ''
+    # A failed item the adapter judged retryable is attempted again when an
+    # unrouted event is replayed; other failures are reused, not re-downloaded.
+    retryable: bool = False
     attachment: dict[str, Any] | None = None
     transcript: str = ''
     transcript_status: str = ''
@@ -238,7 +246,9 @@ class ChannelMedia:
         return {
             'kind': self.kind, 'name': self.name, 'mimeType': self.mime_type,
             'sizeBytes': int(self.size_bytes), 'durationS': int(self.duration_s),
-            'status': self.status, 'detail': self.detail, 'attachment': self.attachment,
+            'cipherBytes': int(self.cipher_bytes),
+            'status': self.status, 'detail': self.detail, 'retryable': bool(self.retryable),
+            'attachment': self.attachment,
             'transcript': self.transcript, 'transcriptStatus': self.transcript_status,
             'transcriptDetail': self.transcript_detail,
         }
@@ -248,7 +258,9 @@ class ChannelMedia:
         return cls(
             kind=value['kind'], name=value.get('name', ''), mime_type=value.get('mimeType', ''),
             size_bytes=int(value.get('sizeBytes') or 0), duration_s=int(value.get('durationS') or 0),
+            cipher_bytes=int(value.get('cipherBytes') or 0),
             status=value.get('status') or 'pending', detail=value.get('detail', ''),
+            retryable=bool(value.get('retryable')),
             attachment=value.get('attachment'), transcript=value.get('transcript', ''),
             transcript_status=value.get('transcriptStatus', ''),
             transcript_detail=value.get('transcriptDetail', ''))
@@ -501,6 +513,7 @@ class OutboxItem:
                        'turnId': self.origin.get('turnId', '')},
             'createdAtMs': self.created_at_ms, 'updatedAtMs': self.updated_at_ms,
             'externalId': self.external_id, 'error': self.error,
+            'errorDetail': self.extra.get('errorDetail'),
             'attachments': [
                 {'index': index, 'name': record['name'], 'type': record['type'], 'size': int(record['size']),
                  'sha256': record['sha256'], 'kind': record['kind'], 'renditionOf': record.get('renditionOf'),

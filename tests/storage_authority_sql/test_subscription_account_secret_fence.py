@@ -10,6 +10,29 @@ __all__ = ['sql_backend']
 pytestmark = pytest.mark.unit
 
 
+def test_plan_key_account_links_the_credential_without_a_token_generation(sql_backend):
+    account = {'provider': 'opencode_go', 'account_id': 'oa_' + 'b' * 32,
+               'subject_fingerprint': 'c' * 64, 'secret_reference': '',
+               'alias': '', 'is_default': True, 'expires_at': 0,
+               'method': 'api_key', 'credential_id': 'cred-a'}
+    document = {'contract_version': 'tofu.model-routing/v2', 'revision': 1,
+                'credentials': [{'credential_id': 'cred-a'}],
+                'subscription_accounts': [account]}
+    payload = {**OWNER, 'expected_revision': 0, 'document': document, 'updated_at': 2.0}
+    assert command(sql_backend, 'model_routing.commit', payload)['revision'] == 1
+
+    missing = {**document, 'revision': 2, 'credentials': []}
+    payload.update(expected_revision=1, document=missing)
+    with pytest.raises(StorageError, match='Plan-key subscription credential unavailable'):
+        command(sql_backend, 'model_routing.commit', payload)
+
+    leaked = {**document, 'revision': 2,
+              'subscription_accounts': [{**account, 'secret_reference': 'oauth_' + 'd' * 32}]}
+    payload.update(document=leaked)
+    with pytest.raises(StorageError, match='must not carry a secret reference'):
+        command(sql_backend, 'model_routing.commit', payload)
+
+
 def test_private_account_reference_is_required_and_retained(sql_backend):
     ref = 'oauth_' + 'a' * 32
     document = {'contract_version': 'tofu.model-routing/v2', 'revision': 1,

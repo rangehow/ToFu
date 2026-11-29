@@ -47,6 +47,12 @@ logger = get_logger(__name__)
 _DECISION_READS = ContextVar('project_dispatch_decision_reads', default=None)
 
 
+def _library_reader(function, module, name):
+    """Whether ``function`` is the library's own reader, not an injected port."""
+    return (getattr(function, '__module__', None) == module
+            and getattr(function, '__name__', None) == name)
+
+
 @contextmanager
 def one_decision():
     if _DECISION_READS.get() is not None:
@@ -130,8 +136,8 @@ class NonhumanRequest(SyntheticSource):
     code = 'nonhuman_request'
     execution_started = False
     recovery = ('Nothing was started, and repeating the call fails the same way. Worker actions need '
-                'the owner\u2019s own message or the owner\u2019s delegation to every lead ("Act for me" '
-                'in the main coordinator\u2019s header, docs/ROUTER.md R9): an owner message sent into this '
+                'the owner\u2019s own message or the owner\u2019s standing delegation to every lead '
+                '(docs/ROUTER.md R9): an owner message sent into this '
                 'conversation while this turn runs authorizes it; otherwise their next message does, and '
                 'an open request continues on its own. Here, read Workers, report_to_user or ask_human '
                 'instead.')
@@ -475,9 +481,15 @@ class ProjectDispatchRepository:
         if conversations is None:
             from lib.conversations.repository import ConversationRepository
             conversations = ConversationRepository(client)
+        default_turn_get = turn_get is None
         if turn_get is None:
             from lib.turn_lifecycle import get_turn
             turn_get = get_turn
+        if attempt_get is None:
+            from lib.turn_lifecycle import get_attempt
+            default_attempt_get = _library_reader(get_attempt, 'lib.turn_lifecycle', 'get_attempt')
+        else:
+            default_attempt_get = False
         if binding_repository is None:
             from lib.conversations.project_coordination import ProjectCoordinationRepository
             binding_repository = ProjectCoordinationRepository(
@@ -485,11 +497,18 @@ class ProjectDispatchRepository:
         self.client = client
         self.conversations = conversations
         self.turn_get = turn_get
+        # Batch reads use lib.turn_lifecycle's own readers only. A test or caller
+        # that injected one getter keeps its row-by-row semantics.
+        self.batched_turn_reads = (default_turn_get and _library_reader(
+            turn_get, 'lib.turn_lifecycle', 'get_turn'))
+        self.batched_attempt_reads = default_attempt_get
 
         self.attempt_get = attempt_get
         self.model_lease_open = None
 
         self.workspace_get = workspace_get
+        self.batched_workspace_reads = (workspace_get is None and _library_reader(
+            type(self).get_workspace, 'lib.project_dispatch.repository', 'get_workspace'))
         self.turn_lister = turn_lister
         self.dependency_graph_limit = LIMITS['assignmentsPerProject']
         self.binding_repository = binding_repository
@@ -1305,6 +1324,42 @@ class ProjectDispatchRepository:
     def read_point(self, assignment_id):
         """The assignment row alone: no policy rows or prerequisites, for status views."""
         return copy.deepcopy(self._find(self._load(self._point_selection(assignment_id))[0], assignment_id))
+
+    def read_points(self, assignment_ids):
+        """Point rows for many assignments in one exchange, with their exact versions.
+
+        Returns ``{id: (record, version) or None}``. Each document is validated
+        as a point read; the caller still fences every admitted version with its
+        witness. Legacy storage has no batch document port.
+        """
+        ids = list(dict.fromkeys(assignment_ids))
+        if not ids:
+            return {}
+        if self.storage_version != 2:
+            raise ProjectDispatchError('Versioned assignment point batches require segmented storage')
+        from .segmented import SegmentedDispatch
+        store = SegmentedDispatch(self)
+        head = store.head()
+        if head is None or head['value']['state']['phase'] != 'ready':
+            raise StorageError('database_unavailable', 'Dispatch evidence is not ready')
+        documents = store.get_many(('assignments', ident) for ident in ids)
+        result = {}
+        for ident in ids:
+            document = documents[('assignments', ident)]
+            if isinstance(document, StorageError):
+                raise document
+            if document is None:
+                result[ident] = None
+                continue
+            envelope = document.get('value') or {}
+            record = envelope.get('record')
+            if (not isinstance(record, dict) or record.get('id') != ident
+                    or type(envelope.get('sequence')) is not int or envelope['sequence'] < 1
+                    or type(document.get('version')) is not int or document['version'] < 1):
+                raise StorageError('database_integrity', 'Dispatch assignment point read changed identity')
+            _validate_stored_row(record, 'assignment', ident, decoded=True)
+            result[ident] = (record, document['version'])
+        return result
 
     def assignment_version(self, assignment_id):
         """The stored version of one assignment's evidence, or None before it is segmented.

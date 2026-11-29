@@ -96,6 +96,12 @@
       "createReportEventProjection",
       "reportSegmentsForRender"
      ]
+    },
+    {
+     "source": "frontend/src/conversation/ui/rich-card-reconciliation.ts",
+     "bindings": [
+      "reconcileRichCardHtml"
+     ]
     }
    ],
    "registryImports": [],
@@ -910,6 +916,13 @@
      ]
     },
     {
+     "source": "frontend/src/core/provider-identity.ts",
+     "bindings": [
+      "providerIdentityLabel",
+      "resolveProviderIdentity"
+     ]
+    },
+    {
      "source": "frontend/src/features/settings/mcp-commands.ts",
      "bindings": [
       "createMcpCommands"
@@ -956,6 +969,12 @@
      "source": "frontend/src/features/settings/subscription-plans.ts",
      "bindings": [
       "subscriptionPlans"
+     ]
+    },
+    {
+     "source": "frontend/src/features/settings/subscription-usage.ts",
+     "bindings": [
+      "subscriptionUsage"
      ]
     },
     {

@@ -34,6 +34,28 @@ def _scope(task: dict) -> dict:
     return scope
 
 
+def _summary_assignment_view(view):
+    """Default assignment read: final answer and receipt, no background payload.
+
+    ``execution.result._bgCommandInjects`` carries the Worker's background
+    command output. It is evidence only when that output is the subject; the
+    final answer, acceptance checks, review, publication and delivery stay.
+    """
+    if not isinstance(view, dict):
+        return view
+    result = dict(view)
+    execution = result.get('execution')
+    if isinstance(execution, dict):
+        execution = dict(execution)
+        worker_result = execution.get('result')
+        if isinstance(worker_result, dict):
+            worker_result = dict(worker_result)
+            worker_result.pop('_bgCommandInjects', None)
+            execution['result'] = worker_result
+        result['execution'] = execution
+    return result
+
+
 def worker_identity(scope: dict, key: str) -> tuple[str, str]:
     """``(conversation ID, creation digest)`` of the conversation created for ``key``."""
     digest = hashlib.sha256(json.dumps(
@@ -313,15 +335,25 @@ def _execute_coordinator_tool(task: dict, name: str, arguments: dict, *, runtime
                 'owner': scope['user_id'], 'projectPath': scope['project_path'],
                 'coordinatorId': scope['conversation_id'], 'bindingRevision': scope['binding_revision'],
             }
-            if 'read' in arguments:
-                validate_board_call(arguments)
+            # Legacy callers may still send a revision. The model-facing tool
+            # never trusts it as a board observation or a replacement fence.
+            request = {key: value for key, value in arguments.items() if key != 'expected_revision'}
+            if 'read' in request:
+                from lib.conversations.coordinator_board_rebase import remember_board_snapshot
+                validate_board_call(request)
                 result = CoordinatorTaskProgress(scope['user_id'], scope['project_path']).read_for_coordinator(
-                    progress_scope, title=arguments['read'].get('title'))
+                    progress_scope, title=request['read'].get('title'))
+                if 'title' not in request['read']:
+                    # A partial read cannot establish a complete-board replacement baseline.
+                    board = {key: result[key] for key in ('revision', 'updatedAt', 'summary', 'tasks')} \
+                        if result['revision'] else None
+                    remember_board_snapshot(task, progress_scope, board, runtime_context)
+                result.pop('revision')
             else:
-                published, plan = publish_task_board(task, progress_scope, arguments)
+                published, plan = publish_task_board(task, progress_scope, request, runtime_context=runtime_context)
                 board = published['board']
-                result = {'revision': board['revision'], 'changed': published['changed'],
-                          'task_count': len(board['tasks']), 'plan': render_todo_snapshot(plan),
+                result = {'changed': published['changed'], 'task_count': len(board['tasks']),
+                          'plan': render_todo_snapshot(plan),
                           'next_step': 'Shown to the human above this chat and kept as your checklist.'}
                 progress = progress_view(progress_scope, board, plan)
         elif name in {'dispatch_project_assignment', 'get_project_assignment'}:
@@ -351,6 +383,8 @@ def _execute_coordinator_tool(task: dict, name: str, arguments: dict, *, runtime
                     owned_admission()
                     return service.view_for_coordinator(assignment_id, scope=scope)
                 result = reread_on_contention(task, view, label='coordinator assignment view', effect_free=True)
+                if (arguments.get('view') or 'summary') != 'full':
+                    result = _summary_assignment_view(result)
         elif name == 'list_project_leads':
             from lib.router.projects import project_leads
             result = project_leads(scope['user_id'], scope['conversation_id'], arguments)
@@ -377,7 +411,12 @@ def _execute_coordinator_tool(task: dict, name: str, arguments: dict, *, runtime
     except coordinator_births.BirthFailed as failure:
         return failed_result(failure.payload)
     except (PermissionError, ValueError, KeyError, StorageError) as error:
-        return failed_result(refusal_payload(name, error))
+        failure = failed_result(refusal_payload(name, error))
+        if name == 'update_task_progress' and getattr(error, 'progress_view', None):
+            # The committed head must still refresh the board even when its
+            # checklist projection failed after the durable write.
+            failure.progress_view = error.progress_view
+        return failure
 
 
 def start_streamed_call(task: dict, name: str, arguments: dict) -> None:

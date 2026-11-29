@@ -64,6 +64,11 @@ BASE_URL = f'http://{MANAGER_HOST}:{MANAGER_PORT}'
 _MANAGER_LAUNCH_TIMEOUT_FLOOR = 25.0
 _FRONTEND_REPAIR_TIMEOUT_SECONDS = FRONTEND_BUILD_SECONDS
 _FRONTEND_BUILD_LOCK_TIMEOUT_SECONDS = FRONTEND_LOCK_WAIT_SECONDS
+# Owner decision 2026-11-27: automatic artifact preparation reports the
+# first-paint ceiling instead of letting it refuse a restart. Explicit
+# `npm run build:frontend` keeps the build script's default `enforce` mode.
+_FRONTEND_BUDGET_POLICY_ENV = 'TOFU_FRONTEND_BUDGET_POLICY'
+_FRONTEND_BUDGET_VIOLATION_PREFIX = 'TOFU_BUNDLE_BUDGET_VIOLATION '
 STARTUP_STUCK_SECONDS = 300.0
 
 _CGROUP_V2_USAGE = '/sys/fs/cgroup/memory.current'
@@ -237,6 +242,22 @@ def _read_first_run_token() -> tuple[str, Path]:
     return token, path
 
 
+def _origin_is_loopback(base_url: str) -> bool:
+    """Whether this origin's host is a loopback peer (open-mode grant)."""
+    import ipaddress
+    host = (urllib.parse.urlsplit(base_url).hostname or '').strip()
+    if host in ('localhost', '<local>'):
+        return True
+    try:
+        address = ipaddress.ip_address(host.split('%', 1)[0])
+    except ValueError:
+        return False
+    if address.is_loopback:
+        return True
+    mapped = getattr(address, 'ipv4_mapped', None)
+    return bool(mapped and mapped.is_loopback)
+
+
 def cmd_login_url(args: argparse.Namespace) -> int:
     """Print a copyable browser URL only after an explicit operator request."""
     try:
@@ -246,17 +267,29 @@ def cmd_login_url(args: argparse.Namespace) -> int:
         print(f'Could not resolve login URL: {exc}', file=sys.stderr)
         return 1
 
-    if mode == 'open':
+    if mode == 'open' and _origin_is_loopback(base_url):
         print('Auth mode is open; no login token is required.')
         print(f'Open: {base_url}')
         return 0
+
+    open_remote = mode == 'open'
+    if open_remote:
+        # Open mode synthesizes the admin context only for loopback peers
+        # (routes/api_v1/auth.py). Saying "no token is required" here sent
+        # remote users to a 401 page, so name the actual boundary.
+        print(f'Auth mode is open, but {base_url} is not a loopback origin; '
+              'open-mode remote peers are refused by default.', file=sys.stderr)
 
     try:
         token, path = _read_first_run_token()
     except FileNotFoundError:
         print('No recoverable first-run token exists.', file=sys.stderr)
-        print('Use an existing API key, or create a new key from an already '
-              'authenticated Settings session.', file=sys.stderr)
+        if open_remote:
+            print('Open a loopback or forwarded URL, switch to private mode, '
+                  'or opt in with TOFU_OPEN_MODE_ALLOW_REMOTE=1.', file=sys.stderr)
+        else:
+            print('Use an existing API key, or create a new key from an already '
+                  'authenticated Settings session.', file=sys.stderr)
         return 1
     except (OSError, PermissionError, RuntimeError, ValueError) as exc:
         print(f'Could not read first-run token: {exc}', file=sys.stderr)
@@ -518,6 +551,10 @@ def prepare_source_frontend_artifact(
         )
         rebuild_started = time.monotonic()
         build_environment = dict(os.environ)
+        # A restart and the post-landing refresh must never be blocked by the
+        # startup-size ceiling: publish the complete validated graph and
+        # report the overage. Only an explicit build keeps enforcement.
+        build_environment[_FRONTEND_BUDGET_POLICY_ENV] = 'report'
         if not build_environment.get('TOFU_PYTHON') and not build_environment.get('PYTHON'):
             # Detached managers may have no Python on PATH. The Node canary
             # uses these existing overrides; otherwise retain this interpreter.
@@ -538,6 +575,29 @@ def prepare_source_frontend_artifact(
     return ''
 
 
+def _relay_frontend_budget_violation(output: str) -> None:
+    """Surface an over-budget graph that automatic preparation published anyway.
+
+    ``build_frontend.mjs`` prints one machine-readable line per violation. The
+    restart must not refuse over it (owner decision 2026-11-27), but the overage
+    has to stay visible in the restart log instead of disappearing with the
+    captured build output.
+    """
+    for line in output.splitlines():
+        if not line.startswith(_FRONTEND_BUDGET_VIOLATION_PREFIX):
+            continue
+        detail = line[len(_FRONTEND_BUDGET_VIOLATION_PREFIX):]
+        try:
+            payload = json.loads(detail)
+        except ValueError:
+            payload = None
+        if isinstance(payload, dict) and payload.get('detail'):
+            detail = str(payload['detail'])
+        print(f'[{time.strftime("%H:%M:%S")}] Frontend bundle budget violation '
+              f'(automatic preparation still publishes it): {detail}',
+              file=sys.stderr, flush=True)
+
+
 def _rebuild_frontend_until_sources_settle(
         command: list[str], build_environment: dict[str, str],
         capture_output: bool, initial_error_message: str) -> str:
@@ -553,7 +613,7 @@ def _rebuild_frontend_until_sources_settle(
     attempt_sources = _frontend_source_fingerprint()
     while True:
         try:
-            _run(
+            output = _run(
                 command, cwd=Path(PROJECT),
                 timeout=_FRONTEND_REPAIR_TIMEOUT_SECONDS,
                 environment=build_environment,
@@ -569,6 +629,7 @@ def _rebuild_frontend_until_sources_settle(
         except OSError as exc:
             return f'frontend artifact rebuild could not start: {exc}'
         else:
+            _relay_frontend_budget_violation(output)
             try:
                 _validate_frontend_artifact()
                 return ''
@@ -1420,6 +1481,67 @@ def _wait_ready(timeout: float, *, progress: _StartupProgress | None = None) -> 
         time.sleep(min(0.5, remaining))
 
 
+_ACCESS_LOG_UI_REQUEST = re.compile(
+    r'\[(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4})\].*?'
+    r'"GET /(?:\?[^"]*)? (?:HTTP/)?[0-9.]+" \d{3} \S+ "[^"]*" "([^"]*)"\s*$')
+
+
+def _last_browser_ui_request(access_log: Path) -> float | None:
+    """Epoch of the last browser load of the HTML shell, or None.
+
+    Reads the access log instead of adding a request counter: the manager
+    already owns this file, and the question is historical ("did any browser
+    load this worker?"), not live traffic. Probes, curl and headless test
+    clients do not prove a human-facing client is reachable.
+    """
+    try:
+        with open(access_log, 'rb') as handle:
+            handle.seek(0, os.SEEK_END)
+            end = handle.tell()
+            start = max(0, end - 2 * 1024 * 1024)
+            handle.seek(start)
+            data = handle.read()
+    except OSError:
+        return None
+    text = data.decode('utf-8', 'replace')
+    if start:
+        text = text.split('\n', 1)[-1]
+    for line in reversed(text.splitlines()):
+        match = _ACCESS_LOG_UI_REQUEST.search(line)
+        if not match:
+            continue
+        user_agent = match.group(2)
+        if 'Mozilla/' not in user_agent or 'HeadlessChrome' in user_agent:
+            continue
+        try:
+            return datetime.strptime(
+                match.group(1), '%d/%b/%Y:%H:%M:%S %z').timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def _client_ui_load_state(status: dict | None, *, access_log: Path | None = None) -> dict:
+    """Flag a worker no browser has loaded since it started.
+
+    A client-side forward can accept TCP and never forward a byte (VS Code
+    Remote-SSH after a VPN reconnect is the observed case). The server sees no
+    request at all, so health stays green while the user's page hangs. A
+    browser load older than this worker's start is the server-visible
+    signature; the port is local to the client and cannot be repaired here.
+    """
+    try:
+        started = float((status or {}).get('processStartedAt') or 0)
+    except (TypeError, ValueError):
+        started = 0.0
+    last = _last_browser_ui_request(
+        access_log or (Path(PROJECT) / 'logs' / 'access.log'))
+    return {
+        'clientUiLastRequestAt': last,
+        'clientUiLoadStale': bool(started and last is not None and last < started),
+    }
+
+
 def _print_status(status: dict, *, manager_online: bool = True) -> None:
     print(f"Manager : {'running' if manager_online else 'not running'}"
           + (f" (PID {status.get('managerPid')})" if status.get('managerPid') else ''))
@@ -1440,6 +1562,15 @@ def _print_status(status: dict, *, manager_online: bool = True) -> None:
     print(f"Port    : {status.get('port', os.environ.get('PORT', '15000'))}")
     if status.get('launchSource'):
         print(f"Source  : {status['launchSource']}")
+    if status.get('clientUiLoadStale'):
+        last = status.get('clientUiLastRequestAt')
+        when = (time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(last)))
+                if last else 'never')
+        print(f'Clients : no browser UI load since this worker started (last {when})')
+        print('          If localhost times out on the client while this host answers '
+              '/api/health,')
+        print('          the client-side port forward is stale: reload/reconnect the editor '
+              'window or re-add the port.')
     if status.get('workerFailureCount') is not None:
         recent = status.get('recentFailureCount')
         window = status.get('failureWindowSeconds')
@@ -1907,6 +2038,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         _service_url(status) if ready else
         ((port_drift or {}).get('url')
          if (port_drift or {}).get('ready') else None))
+    status = {**status, **_client_ui_load_state(status)}
     if args.json:
         print(json.dumps({**status, 'commandOk': True, 'managerOnline': online,
                           'ready': ready, 'startupStuck': startup_stuck,

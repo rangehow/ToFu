@@ -260,3 +260,85 @@ fn large_plain_receipt_restores_reopens_and_replays_complete_owner_scoped_bytes(
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn receipt_batch_restore_and_verification_preserve_exact_bytes_and_identity() {
+    use sha2::{Digest, Sha256};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut db = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let first = request("batch-command-a", b"{\"value\":1}", false);
+    let second = request("batch-command-b", b"{\"value\":2}", true);
+    let restored = run(
+        &mut db,
+        "migration.command.receipt.restore_batch",
+        json!({"rows": [first.clone(), second.clone()]}),
+    )
+    .unwrap();
+    assert_eq!(restored["inserted"], json!([true, true]));
+    assert_eq!(
+        run(
+            &mut db,
+            "migration.command.receipt.restore_batch",
+            json!({"rows": [first.clone(), second.clone()]}),
+        )
+        .unwrap()["inserted"],
+        json!([false, false])
+    );
+    let verify_row = |payload: &Value| {
+        let encoded = unhex(payload["response_hex"].as_str().unwrap(), usize::MAX).unwrap();
+        json!({
+            "tenant_id": payload["tenant_id"], "owner_user_id": payload["owner_user_id"],
+            "command_key": payload["command_key"], "operation": payload["operation"],
+            "request_digest": payload["request_digest"], "response_bytes": encoded.len(),
+            "response_sha256": format!("{:x}", Sha256::digest(&encoded)),
+            "committed_at_ms": payload["committed_at_ms"],
+        })
+    };
+    let verify = |db: &mut AuthorityDatabase, rows: Vec<Value>| {
+        run(
+            db,
+            "migration.command.receipt.verify_batch",
+            json!({"rows": rows}),
+        )
+    };
+    let expected = |payload: &Value, matches| {
+        json!({"tenant_id": payload["tenant_id"], "owner_user_id": payload["owner_user_id"],
+               "command_key": payload["command_key"], "matches": matches})
+    };
+    let good = vec![verify_row(&first), verify_row(&second)];
+    assert_eq!(
+        verify(&mut db, good.clone()).unwrap(),
+        json!({"rows": [expected(&first, true), expected(&second, true)]})
+    );
+    let mut mismatch = good.clone();
+    mismatch[0]["response_sha256"] = json!(format!("{:x}", Sha256::digest(b"other")));
+    mismatch[1]["committed_at_ms"] = json!(1);
+    assert_eq!(
+        verify(&mut db, mismatch).unwrap(),
+        json!({"rows": [expected(&first, false), expected(&second, false)]})
+    );
+    let mut missing = verify_row(&first);
+    missing["command_key"] = json!("0".repeat(64));
+    assert_eq!(
+        verify(&mut db, vec![missing]).unwrap(),
+        json!({"rows": [{"tenant_id": 7, "owner_user_id": 11,
+                         "command_key": "0".repeat(64), "matches": false}]})
+    );
+    let mut foreign = good.clone();
+    foreign[1]["owner_user_id"] = json!(12);
+    assert_eq!(
+        verify(&mut db, foreign).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    let mut malformed = good;
+    malformed[1]["response_sha256"] = json!("zz");
+    assert_eq!(
+        verify(&mut db, malformed).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        verify(&mut db, vec![]).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}

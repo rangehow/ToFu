@@ -1,5 +1,5 @@
 {
-  "$comment": "Hand-authored input of scripts/gen_test_classification.py. One entry per row of the 'Behaviours that are easy to lose' table in docs/RUST_REWRITE_EVIDENCE.md, matched by exact Area and Behaviour text. 'tests' names tracked test files (a path ending in '/' names a directory of them) and, where identifiable, the test functions ('name' or 'Class::name'; JS: the test title) that pin the row. A row without a pinning test keeps 'tests': [] and an explicit 'gap'; a partial pin also carries a 'gap'. The generator validates every path and function.",
+  "$comment": "Hand-authored input of scripts/gen_test_classification.py. One entry per row of the 'Behaviours that are easy to lose' table in docs/RUST_REWRITE_EVIDENCE.md, matched by exact Area and Behaviour text. 'tests' names tracked test files (a path ending in '/' names a directory of them) and, where identifiable, the test functions ('name' or 'Class::name'; JS: the test title) that pin the row. A row without a pinning test keeps 'tests': [] and an explicit 'gap'; a partial pin also carries a 'gap'. The generator validates every path and function. A reference may carry 'external' when its owner is an export-excluded private keeper: an absent external path is reported under parityExternal instead of failing generation; when the path is present it is validated normally.",
   "cases": [
     {
       "area": "Resources",
@@ -398,7 +398,7 @@
         {"path": "tests/compute_patrol/test_probe.py", "functions": [
           "test_the_probe_can_never_prompt_end_to_end_through_main",
           "test_an_mlp_auth_refusal_is_a_rejected_ticket"
-        ]}
+        ], "external": "tests/compute_patrol/ is an export-excluded private keeper (tests/meta/test_gitignore_covers_export_excludes.py, _KEEPER_PREFIXES); the probe test exists only in the private tree, so its absence here is policy, not drift"}
       ]
     },
     {

@@ -358,6 +358,9 @@ contexts on one async browser; no task-count slot or serial execution queue
 limits them. `submit_task(kind, payload)` returns an owned call with `result`,
 `cancel_and_join` and completion callbacks. A timeout caller cancels and joins
 actual page/context and blocking-helper cleanup before returning.
+`ensure_ready(wait_call=...)` optionally lends the caller that same readiness
+probe call; the callable receives `(call, deadline)` and must preserve the
+ordinary timeout/cancellation semantics. Omit it and readiness stays unchanged.
 
 Hosts register async callbacks with `register_async_task_kind`. Existing
 `register_task_kind` synchronous callbacks keep their sync browser API in a
@@ -400,6 +403,9 @@ from tofu_search import (
 class MyBrowser(BrowserProvider):
     def is_connected(self): return True
     def fetch_url(self, url, *, max_chars=None, timeout=15): ...
+    # Optional: preserve the final document status for the fetch pipeline.
+    def fetch_url_outcome(self, url, *, max_chars=None, timeout=15): ...
+    def fetch_html_outcome(self, url, *, timeout=20): ...
     def search(self, query, *, max_results=8): ...
 
 class MyAuth(AuthSourceProvider):
@@ -415,6 +421,12 @@ register_browser_provider(MyBrowser())       # last-resort fetch/search fallback
 register_site_search_provider(MySites())     # authenticated site adapters
 register_auth_source_provider(MyAuth())      # cookies for login-walled domains
 ```
+
+`fetch_url_outcome`/`fetch_html_outcome` are optional structured extensions:
+they return `kind`, `http_status`, `retry_after`, `content`, `url` and `reason`.
+Only `ok` (a proven 2xx) is successful; `unknown` content is preserved as
+unverified evidence, and `http_error` content never becomes page text. A
+legacy text-only `fetch_url` remains supported and is treated as `unknown`.
 
 When no provider is registered, the browser fallback and authenticated fetch
 paths are inert no-ops — the anonymous HTTP + Playwright pipeline runs as normal.
@@ -564,8 +576,12 @@ derives from the BeautifulSoup tree after trafilatura's article pass (the
 `html.parser` tree, visibility boundary, main region, fallback text,
 table/code/button supplements, ranked page links, rendering signals and the
 budget). When the extension is installed those names are the native
-functions; otherwise the Python implementations run. Both produce identical
-results: each module keeps its Python body in `PYTHON_KERNELS`, and
+functions; otherwise the Python implementations run. The extension reproduces
+CPython 3.12.13+ `html.parser`/`urllib.parse` behaviour, so
+`tofu_search._native_kernels` admits it only on CPython 3.12.13-3.12.x; on any
+other interpreter the Python implementation runs even if the abi3 wheel is
+installed. On the admitted interpreter both produce identical results: each
+module keeps its Python body in `PYTHON_KERNELS`, and
 `tests/test_native_parity.py` and `tests/test_native_layers_parity.py`
 compare them bit for bit, including CPython's own Unicode, `re` and HTML
 entity tables (exported into the crate by `rust/scripts/gen_unicode_tables.py`
@@ -580,9 +596,11 @@ dependencies, extras, `tofu-search-mcp`) plus the extension, built locally:
 
 ```bash
 uv tool install maturin
-python rust/scripts/build_wheel.py --out dist   # abi3 wheel, CPython >= 3.10
+python rust/scripts/build_wheel.py --out dist   # abi3 wheel, installs on CPython >= 3.10
 ```
 
+The native path is selected only on CPython 3.12.13-3.12.x, where the parser
+behaviour matches; the pure Python path remains the fallback everywhere else.
 The pure wheel (`uv build`, setuptools) is unchanged. Network, browser,
 trafilatura, PDF, engines, MCP and orchestration code remains Python.
 
@@ -606,7 +624,7 @@ resolved source/binary path and SHA-256 as pytest properties (retain JUnit XML
 when collecting artifact evidence). A Python pass plus native skip is only a
 Python baseline, not native qualification or proof of a full extraction port.
 
-The next native prerequisite is an off-pod, source-pinned wheel for the exact
+The next native prerequisite is a locally built, source-pinned wheel for the exact
 checkout being qualified, with the source revision/clean input manifest, locked
 Rust dependencies, generated tables, toolchain/platform/ABI, Python dependency
 versions and wheel/extension SHA-256 retained together. Package version alone
@@ -784,7 +802,8 @@ engine/proxy, content extraction and MCP delivery suites.
 `SearchConfig` accepts three optional provider ports. Standalone defaults remain
 unchanged. `requests_transport(adapter, wire_send, prepared_request,
 explicit_proxy=..., **send_options)` runs after preparation and per-hop SSRF
-validation; it must preserve response ownership and explicit proxy intent.
+and `skip_domains` validation; it must preserve response ownership and explicit
+proxy intent.
 `httpx_client_factory(**client_options)` supplies an owned HTTPX client (including
 HTTP/2); `automatic` distinguishes shared routing from an explicit request proxy.
 `browser_proxy_resolver(url)` returns a Requests proxy mapping for the initial

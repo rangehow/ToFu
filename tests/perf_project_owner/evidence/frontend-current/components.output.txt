@@ -1,0 +1,71 @@
+seccomp verified: all socket() families denied; only unnamed AF_UNIX socketpair allowed
+
+[1m[30m[46m RUN [49m[39m[22m [36mv5.0.5 [39m[90m/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-7a7b31b7-6a34-50c0-a832-23158bb9b-d55c496c4d[39m
+
+[90mstdout[2m | tests/perf_project_owner/frontend.owner.test.ts[2m > [22m[2mempty directory makes no project request; binding paints a usable row before optional reads
+[22m[39mSYNTHETIC presence initial: 1 binding + 1 progress + 1 report for two surfaces; empty directory 0 reads
+
+[90mstdout[2m | tests/perf_project_owner/frontend.owner.test.ts[2m > [22m[2mfences out-of-order A after switching to B, even when the synthetic transport ignores abort
+[22m[39mSYNTHETIC switch A→B: 3 requests per distinct project; A aborted and released last
+
+[33m[39m[32m·[39m[90mstdout[2m | tests/perf_project_owner/frontend.owner.test.ts[2m > [22m[2mstarts fresh shared reads on each push frame and ignores every older result
+[22m[39mSYNTHETIC 3 frames: 4 generations × 3 shared reads; older ignored
+
+[90mstdout[2m | tests/perf_project_owner/frontend.owner.test.ts[2m > [22m[2mexposes failed binding promptly, does not spin on list refresh, and retries on explicit click
+[22m[39mSYNTHETIC failed binding: 1 initial read, 0 list-refresh retries, 1 explicit retry
+
+[90mstdout[2m | tests/perf_project_owner/frontend.owner.test.ts[2m > [22m[2mcoalesces repeated Create clicks, surfaces failure, and retries only on a new click
+[22m[39mSYNTHETIC create: 3 pending clicks → 1 mutation; failure + explicit retry → 2 total
+
+[90mstdout[2m | tests/perf_project_owner/frontend.owner.test.ts[2m > [22m[2mdialog starts binding, board and assignment reads concurrently; failure stays distinct from empty
+[22m[39mSYNTHETIC dialog initial: 1 binding + 1 board + 1 assignment read concurrently
+
+[33m[39m[32m·[39m[33m[39m[32m·[39m[33m[39m[32m·[39m[33m[39m[32m·[39m[33m[39m[32m·[39m[33m[39m[32m·[39m[33m[39m[32m·[39m[90mstdout[2m | tests/perf_project_owner/fault_surface.test.ts[2m > [22m[2mreal surface and transport with a synthetic, in-process fetch boundary[2m > [22m[2mcorrelates visible loading and clickability with every outstanding read
+[22m[39mmocked fetch: loading/pending 3 -> 2 -> 1 -> 0; binding enables navigation before optional reads
+
+[90mstderr[2m | tests/perf_project_owner/fault_surface.test.ts[2m > [22m[2mreal surface and transport with a synthetic, in-process fetch boundary[2m > [22m[2mshows http500, then recovers once on online
+[22m[39m[ProjectCoordination] Binding read failed: code=generic status=500 requestId=dd28f2-4
+
+[33m[39m[32m·[39m[90mstdout[2m | tests/perf_project_owner/fault_surface.test.ts[2m > [22m[2mreal surface and transport with a synthetic, in-process fetch boundary[2m > [22m[2mshows http500, then recovers once on online
+[22m[39mmocked http500: pending 0 after error; online caused exactly one three-read recovery
+
+[90mstderr[2m | tests/perf_project_owner/fault_surface.test.ts[2m > [22m[2mreal surface and transport with a synthetic, in-process fetch boundary[2m > [22m[2mshows disconnect, then recovers once on online
+[22m[39m[ProjectCoordination] Binding read failed: code=network status=0 requestId=dd28f2-10
+
+[33m[39m[32m·[39m[90mstdout[2m | tests/perf_project_owner/fault_surface.test.ts[2m > [22m[2mreal surface and transport with a synthetic, in-process fetch boundary[2m > [22m[2mshows disconnect, then recovers once on online
+[22m[39mmocked disconnect: pending 0 after error; online caused exactly one three-read recovery
+
+[90mstderr[2m | tests/perf_project_owner/fault_surface.test.ts[2m > [22m[2mreal surface and transport with a synthetic, in-process fetch boundary[2m > [22m[2mexpires the real coordination deadline and cancels the in-process pending fetch
+[22m[39m[ProjectCoordination] Binding read failed: code=timeout status=0 requestId=dd28f2-16
+
+[90mstdout[2m | tests/perf_project_owner/fault_surface.test.ts[2m > [22m[2mreal surface and transport with a synthetic, in-process fetch boundary[2m > [22m[2mexpires the real coordination deadline and cancels the in-process pending fetch
+[22m[39mmocked pending fetch: production 12s deadline fired, abort observed, online retry succeeded
+
+[33m[39m[32m·[39m[33m[39m[32m·[39m[90mstdout[2m | tests/perf_project_owner/fault_surface.test.ts[2m > [22m[2mreal surface and transport with a synthetic, in-process fetch boundary[2m > [22m[2mjoins repeated invalidations to one follow-up and cancels demand on destroy
+[22m[39mmocked fetch: three duplicate refreshes joined into one later triplet; teardown aborted it
+
+[90mstdout[2m | tests/perf_project_owner/fault_surface.test.ts[2m > [22m[2mreal surface and transport with a synthetic, in-process fetch boundary[2m > [22m[2mfences a stale success after project switching, even if fetch ignores abort
+[22m[39mmocked abort-ignoring stale success: beta remained owner of the visible row
+
+[90mstdout[2m | tests/perf_project_owner/fault_surface.test.ts[2m > [22m[2mreal surface and transport with a synthetic, in-process fetch boundary[2m > [22m[2mfences a stale failure after project switching, even if fetch ignores abort
+[22m[39mmocked abort-ignoring stale failure: beta remained owner of the visible row
+
+[90mstderr[2m | tests/perf_project_owner/fault_surface.test.ts[2m > [22m[2mreal project management workspace with synthetic fetch[2m > [22m[2mkeeps its task loading state only while board/assignment reads remain pending
+[22m[39m[Api] synthetic failure
+Request ID: dd28f2-40 [rid=dd28f2-40]
+
+[33m[39m[32m·[39m[33m[39m[32m·[39m[33m[39m[32m·[39m[90mstdout[2m | tests/perf_project_owner/fault_surface.test.ts[2m > [22m[2mreal project management workspace with synthetic fetch[2m > [22m[2mkeeps its task loading state only while board/assignment reads remain pending
+[22m[39mmocked workspace: task loading while 2 reads pending; 500 board settled to explicit unavailable
+
+[90mstdout[2m | tests/perf_project_owner/fault_surface.test.ts[2m > [22m[2mreal project management workspace with synthetic fetch[2m > [22m[2mshows a failed binding before either already-started work read settles
+[22m[39mmocked workspace: binding 500 surfaced while 2 work requests were still pending
+
+[33m[39m[32m·[39m[33m[39m[32m·[39m[33m[39m[32m·[39m[33m[39m[32m·[39m[33m[39m[32m·[39m[33m[39m[32m·[39m[33m[39m[32m·[39m[33m[39m[32m·[39m[33m[39m[32m·[39m
+
+[2m Test Files [22m [1m[32m4 passed[39m[22m[90m (4)[39m
+[2m      Tests [22m [1m[32m24 passed[39m[22m[90m (24)[39m
+[2m   Start at [22m 20:32:01
+[2m   Duration [22m 9.51s[2m (environment 65%, transform 19%, tests 12%, import 3%)[22m
+
+[2m    Isolate [22m [33m4 workers spawned[39m[2m · ~1.61s startup each (spawn + environment, per file)[22m
+[2m            [22m [2mat least ~4.83s faster with [22m[33misolate: false[39m[2m — reuses workers across files instead of one per file[22m

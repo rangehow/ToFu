@@ -5,12 +5,15 @@
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::io;
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::entity::EntityKey;
-use crate::generated_tofudb_ir::MIGRATION_SESSION_MAX_PAGE_ROWS;
-use crate::receipt::ReceiptSnapshot;
+use crate::generated_tofudb_ir::{
+    MIGRATION_SESSION_MAX_PAGE_BYTES, MIGRATION_SESSION_MAX_PAGE_ROWS,
+};
+use crate::receipt::{decode_receipt_response, validate_receipt_identity, ReceiptSnapshot};
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -75,6 +78,46 @@ struct Scan {
     cursor: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Verify {
+    tenant_id: u64,
+    owner_user_id: u64,
+    command_key: String,
+    operation: String,
+    request_digest: String,
+    response_bytes: u64,
+    response_sha256: String,
+    committed_at_ms: u64,
+}
+
+fn validate_sha256(value: &str) -> io::Result<()> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(invalid("invalid receipt response digest"));
+    }
+    Ok(())
+}
+
+fn snapshot(input: Snapshot) -> io::Result<([u8; 32], ReceiptSnapshot)> {
+    validate_receipt_identity(&input.operation, input.committed_at_ms)?;
+    let encoded_response = unhex(&input.response_hex, usize::MAX)?;
+    serde_json::from_slice::<Value>(&decode_receipt_response(&encoded_response)?)
+        .map_err(|_| invalid("receipt snapshot response is not JSON"))?;
+    Ok((
+        digest(&input.command_key)?,
+        ReceiptSnapshot {
+            operation: input.operation,
+            request_digest: digest(&input.request_digest)?,
+            encoded_response,
+            committed_at_ms: input.committed_at_ms,
+        },
+    ))
+}
+
 fn scope(tx: &AuthorityTransaction, tenant: u64, owner: u64) -> io::Result<()> {
     if tenant != tx.tenant_id() || owner != tx.owner_user_id() {
         return Err(io::Error::new(
@@ -116,6 +159,86 @@ pub(crate) fn execute(
                 database.commit(tx)?;
             }
             Ok(json!({"inserted": inserted}))
+        }
+        "migration.command.receipt.restore_batch" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Batch {
+                rows: Vec<Snapshot>,
+            }
+            let batch: Batch = serde_json::from_value(payload)
+                .map_err(|_| invalid("invalid receipt batch restore request"))?;
+            if batch.rows.is_empty() || batch.rows.len() > MIGRATION_SESSION_MAX_PAGE_ROWS {
+                return Err(invalid("receipt batch exceeds its row bound"));
+            }
+            let mut prepared = Vec::with_capacity(batch.rows.len());
+            let mut total = 0usize;
+            for input in batch.rows {
+                scope(&tx, input.tenant_id, input.owner_user_id)?;
+                let (key, item) = snapshot(input)?;
+                total = total
+                    .checked_add(item.encoded_response.len())
+                    .filter(|total| *total <= MIGRATION_SESSION_MAX_PAGE_BYTES)
+                    .ok_or_else(|| invalid("receipt batch exceeds its byte budget"))?;
+                prepared.push((key, item));
+            }
+            // The live authority allows one command receipt per transaction,
+            // so this lane amortizes the operator round trip while preserving
+            // that commit boundary exactly: every row is validated before the
+            // first write, then each receipt commits in its own transaction.
+            let (tenant, owner) = (tx.tenant_id(), tx.owner_user_id());
+            drop(tx);
+            let mut inserted = Vec::with_capacity(prepared.len());
+            for (key, item) in prepared {
+                let mut one = database.begin(tenant, owner)?;
+                let one_inserted = database.receipt_restore_snapshot(&mut one, key, item)?;
+                if one_inserted {
+                    database.commit(one)?;
+                }
+                inserted.push(one_inserted);
+            }
+            Ok(json!({"inserted": inserted}))
+        }
+        "migration.command.receipt.verify_batch" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Batch {
+                rows: Vec<Verify>,
+            }
+            let batch: Batch = serde_json::from_value(payload)
+                .map_err(|_| invalid("invalid receipt verification request"))?;
+            if batch.rows.is_empty() || batch.rows.len() > MIGRATION_SESSION_MAX_PAGE_ROWS {
+                return Err(invalid("receipt verification row bound exceeded"));
+            }
+            // Admit every scope and identity before reading any row.
+            for row in &batch.rows {
+                scope(&tx, row.tenant_id, row.owner_user_id)?;
+                validate_sha256(&row.response_sha256)?;
+                digest(&row.command_key)?;
+                digest(&row.request_digest)?;
+            }
+            let mut rows = Vec::with_capacity(batch.rows.len());
+            for row in batch.rows {
+                let key = digest(&row.command_key)?;
+                let request_digest = digest(&row.request_digest)?;
+                let matches = database
+                    .receipt_snapshot(&mut tx, &key)?
+                    .is_some_and(|actual| {
+                        actual.operation == row.operation
+                            && actual.request_digest == request_digest
+                            && actual.encoded_response.len() as u64 == row.response_bytes
+                            && format!("{:x}", Sha256::digest(&actual.encoded_response))
+                                == row.response_sha256
+                            && actual.committed_at_ms == row.committed_at_ms
+                    });
+                rows.push(json!({
+                    "tenant_id": row.tenant_id,
+                    "owner_user_id": row.owner_user_id,
+                    "command_key": row.command_key,
+                    "matches": matches,
+                }));
+            }
+            Ok(json!({"rows": rows}))
         }
         "migration.command.receipt.get" => {
             let input: Identity = serde_json::from_value(payload)

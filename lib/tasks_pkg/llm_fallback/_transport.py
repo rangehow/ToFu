@@ -22,6 +22,10 @@ def _stream_with_message_receipts(task, body, **kwargs):
 
 def stream_attempt(task, body, **kwargs):
     """Stream with credential recovery, physical-input receipts and typing."""
+    # Capture before credential preparation or provider dispatch can fail;
+    # a previous round's base must never roll back already accepted text.
+    from lib.tasks_pkg.round_retry import capture_round_attempt_base
+    capture_round_attempt_base(task)
     return ensure_provider_stream_result(
         _credential_recovery.stream_with_credential_recovery(
             _stream_with_message_receipts, task, body, **kwargs

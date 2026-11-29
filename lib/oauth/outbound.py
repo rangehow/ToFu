@@ -718,7 +718,7 @@ def _codex_tier_models(plan_type: str) -> list:
 _MANAGED_SPECS = {
     'codex': {
         'id': 'oauth_codex',
-        'name': 'ChatGPT (Codex subscription)',
+        'name': 'Codex subscription',
         'base_url': 'https://chatgpt.com/backend-api/codex',
         # The Codex backend speaks ONLY the Responses API — a fact of the
         # backend, not a user setting (: the wire gate in
@@ -777,11 +777,21 @@ _MANAGED_SPECS = {
 _OAUTH_SENTINEL_KEY = 'oauth-managed'
 
 
-def _managed_oauth_entry(provider: str, plan_type: str = None, *, observed_models=None) -> dict:
+def _managed_oauth_entry(provider: str, plan_type: str = None, *,
+                         observed_models=None, boundary=None) -> dict:
     """Build the authoritative server-owned provider projection."""
     spec = _MANAGED_SPECS.get(provider)
     if not spec:
         return {}
+    from lib.provider.subscription_catalog import load_last_good
+    if boundary:
+        path = None
+        if provider == 'codex':
+            from lib.oauth.codex_catalog import _cache_path
+            path = _cache_path() + '.static.json'
+        baseline = copy.deepcopy(load_last_good(boundary, provider, path=path))
+    else:
+        baseline = []
 
     if provider == 'codex':
         if plan_type is None:
@@ -791,6 +801,9 @@ def _managed_oauth_entry(provider: str, plan_type: str = None, *, observed_model
         from lib.oauth.codex_catalog import cached_codex_provider_models
         models = cached_codex_provider_models() if observed_models is None else observed_models
         catalog_source = 'remote_cache' if models else 'static_fallback'
+        if not models:
+            models = copy.deepcopy(baseline)
+            catalog_source = 'remote_cache' if models else 'static_fallback'
         if not models:
             models = [{
                 'model_id': mid,
@@ -804,10 +817,11 @@ def _managed_oauth_entry(provider: str, plan_type: str = None, *, observed_model
         from lib.provider.provider_template_recipes import load_provider_templates
         template = next((row for row in load_provider_templates()
                          if row['key'] == spec['roster_template']), None)
-        models = copy.deepcopy(template['offering_recipes']) if template else []
+        models = copy.deepcopy(baseline) or (
+            copy.deepcopy(template['offering_recipes']) if template else [])
         catalog_source = 'template'
     else:
-        models = spec['models']
+        models = copy.deepcopy(baseline) or copy.deepcopy(spec['models'])
         catalog_source = 'static'
 
     return {
@@ -870,18 +884,197 @@ _UPSERT_TRANSIENT_KINDS = frozenset({
 _UPSERT_MAX_ATTEMPTS = 3
 
 
+def _default_grant_new_codex_supply(previous, candidate, evidence):
+    """Grant novel, ready subscription wires to the observed bearer account.
+
+    A first owner-initiated catalog response establishes default-on supply.
+    Existing grants, disabled offerings, prior observations and explicit
+    revocations are owner policy and are never resurrected. Incomplete or
+    ambiguous identities stay outside the executable credential graph; the
+    shared registration admission has already marked their state.
+    """
+    from lib.model_routing.registration import model_registration_ready
+
+    fingerprint = evidence.account_fingerprint
+    if (not isinstance(fingerprint, str) or len(fingerprint) != 64
+            or any(char not in '0123456789abcdef' for char in fingerprint)):
+        return
+    accesses = {row['provider_access_id'] for row in candidate['provider_accesses']
+                if row['provider_id'] == 'oauth_codex'}
+    histories = previous.get('codex_seen_history', ())
+    seen_models = {(row['creator_id'], row['model_id'])
+                   for history in histories for row in history['models']}
+    seen_wires = {wire for history in histories
+                  for wire in history['wire_model_ids']}
+    denied_models = {(row['creator_id'], row['model_id'])
+                     for row in previous.get('revocation_history', ())
+                     if row['model_revoked']}
+    denied_wires = {wire for row in previous.get('revocation_history', ())
+                    for wire in row['excluded_wire_model_ids']}
+    disabled_models = set()
+    previously_granted = set()
+    for offering in previous['offerings']:
+        if offering['provider_access_id'] not in accesses:
+            continue
+        ref = offering.get('model')
+        if ref and not offering['enabled']:
+            disabled_models.add((ref['creator_id'], ref['model_id']))
+    for credential in previous['credentials']:
+        if credential['provider_access_id'] not in accesses:
+            continue
+        auth = credential['authorization']
+        for grant in auth['models']:
+            previously_granted.add((grant['creator_id'], grant['model_id']))
+        for grants in auth.get('codex_account_grants', {}).values():
+            for grant in grants:
+                previously_granted.add((grant['creator_id'], grant['model_id']))
+    ready_models = {(row['creator_id'], row['model_id'])
+                    for row in candidate['models']
+                    if model_registration_ready(row)}
+    offerings = {row['offering_id']: row for row in candidate['offerings']
+                 if row['provider_access_id'] in accesses}
+    connections = {row['connection_id']: row for row in candidate['connections']
+                   if row['enabled']}
+    credentials_by_access = {access: [] for access in accesses}
+    for credential in candidate['credentials']:
+        if credential['provider_access_id'] in credentials_by_access:
+            credentials_by_access[credential['provider_access_id']].append(credential)
+
+    def exact_deployment_count(key, wire):
+        count = 0
+        for deployment in candidate['deployments']:
+            if deployment['wire_model_id'] != wire:
+                continue
+            ref = (offerings.get(deployment['offering_id']) or {}).get('model') or {}
+            if (ref.get('creator_id'), ref.get('model_id')) == key:
+                count += 1
+        return count
+
+    for deployment in candidate['deployments']:
+        if deployment.get('registration_issues'):
+            continue
+        offering = offerings.get(deployment['offering_id'])
+        ref = (offering or {}).get('model') or {}
+        key = (ref.get('creator_id'), ref.get('model_id'))
+        wire = deployment['wire_model_id']
+        if (not offering or not offering['enabled'] or offering.get('stale')
+                or offering.get('identity_state') != 'confirmed'
+                or not offering.get('capabilities')
+                or key not in ready_models or wire != key[1]
+                or key in disabled_models | seen_models | denied_models | previously_granted
+                or wire not in evidence.visible_wires or wire not in evidence.wires
+                or wire in seen_wires | denied_wires
+                or deployment['connection_id'] not in connections
+                or exact_deployment_count(key, wire) != 1):
+            continue
+        for credential in credentials_by_access[offering['provider_access_id']]:
+            if not credential['enabled'] or credential['kind'] != 'oauth':
+                continue
+            auth = credential['authorization']
+            if deployment['connection_id'] not in auth['connection_ids']:
+                continue
+            if any((grant['creator_id'], grant['model_id']) == key
+                   for grant in auth['models']):
+                continue
+            scoped = auth.get('codex_account_grants', {}).get(fingerprint, ())
+            if any((grant['creator_id'], grant['model_id'],
+                    grant['wire_model_id']) == (*key, wire) for grant in scoped):
+                continue
+            auth.setdefault('codex_account_grants', {}).setdefault(
+                fingerprint, []).append({
+                    'creator_id': key[0], 'model_id': key[1],
+                    'wire_model_id': wire,
+                })
+
+
+def _default_grant_new_subscription_supply(previous, candidate, plan_document, entry):
+    """Default-enable newly admitted non-Codex supply under owner CAS.
+
+    Codex keeps account-scoped grants; other OAuth subscriptions use the
+    ordinary credential model grant. Explicit disables, revoked models and
+    previously granted models retain owner policy. Incomplete Models remain
+    outside the executable grant graph through the shared admission compiler.
+    """
+    from lib.model_routing.registration import (
+        model_registration_ready, prepare_registration_document)
+
+    if not entry.get('oauth') or entry.get('oauth') == 'codex':
+        return
+    admitted = prepare_registration_document(copy.deepcopy(candidate), previous=previous)
+    ready_models = {(row['creator_id'], row['model_id'])
+                    for row in admitted['models']
+                    if model_registration_ready(row)}
+    accesses = {row['provider_access_id'] for row in candidate['provider_accesses']
+                if row['provider_id'] == entry['id']}
+    denied_models = {(row['creator_id'], row['model_id'])
+                     for row in previous.get('revocation_history', ())
+                     if row['model_revoked']}
+    disabled_models = set()
+    previously_granted = set()
+    for offering in previous['offerings']:
+        if offering['provider_access_id'] not in accesses:
+            continue
+        ref = offering.get('model') or {}
+        if ref and not offering['enabled']:
+            disabled_models.add((ref['creator_id'], ref['model_id']))
+    for credential in previous['credentials']:
+        if credential['provider_access_id'] not in accesses:
+            continue
+        for grant in credential['authorization']['models']:
+            previously_granted.add((grant['creator_id'], grant['model_id']))
+    eligible_offerings = {row['offering_id']: row for row in admitted['offerings']
+                          if row['provider_access_id'] in accesses
+                          and row.get('enabled') and not row.get('stale')
+                          and row.get('identity_state') == 'confirmed'
+                          and row.get('model')}
+    complete_deployments = {row['offering_id'] for row in admitted['deployments']
+                            if not row.get('registration_issues')}
+    candidate_credentials = {row['credential_id']: row
+                            for row in candidate['credentials']
+                            if row['provider_access_id'] in accesses}
+    for incoming in plan_document['credentials']:
+        credential = candidate_credentials.get(incoming['credential_id'])
+        if not credential or not credential['enabled']:
+            continue
+        auth = credential['authorization']
+        held = {(row['creator_id'], row['model_id'])
+                for row in auth['models']}
+        for grant in incoming['authorization']['models']:
+            key = (grant['creator_id'], grant['model_id'])
+            if (key in held or key not in ready_models
+                    or key in disabled_models | denied_models | previously_granted):
+                continue
+            if not any(offering['offering_id'] in complete_deployments
+                       and (offering['model']['creator_id'],
+                            offering['model']['model_id']) == key
+                       for offering in eligible_offerings.values()):
+                continue
+            auth['models'].append(copy.deepcopy(grant))
+            held.add(key)
+
+
 def _admit_codex_registration(candidate, current, boundary):
     from lib.model_routing.registration import prepare_registration_document
+    from lib.oauth.codex_baseline import baseline_codex_history
     from lib.oauth.codex_catalog import staged_codex_registration_evidence
     from lib.oauth.codex_history_runtime import apply_codex_history, has_complete_codex_history
 
     evidence = staged_codex_registration_evidence()
     if (evidence is None or evidence.boundary != boundary
-            or evidence.observed_revision != current.revision
-            or not has_complete_codex_history(current.document, evidence.account_fingerprint)):
+            or evidence.observed_revision != current.revision):
         return candidate
     admitted = prepare_registration_document(candidate, previous=current.document)
-    apply_codex_history(current.document, admitted, evidence)
+    # A first account-bound /models response is the owner's subscription
+    # connect signal. Any retained history, including complete=False from an
+    # explicit opt-out, wins over establishing another baseline.
+    if not current.document.get('codex_seen_history'):
+        baseline_codex_history(
+            admitted, account_fingerprint=evidence.account_fingerprint,
+            catalog_rows=[{'slug': wire} for wire in sorted(evidence.wires)],
+            preserve_complete=True)
+    if has_complete_codex_history(admitted, evidence.account_fingerprint):
+        apply_codex_history(current.document, admitted, evidence)
+        _default_grant_new_codex_supply(current.document, admitted, evidence)
     return admitted
 
 
@@ -945,8 +1138,11 @@ def _upsert_oauth_provider(
             if current is None:
                 current = repo.get(boundary)
             if (scoped_fingerprint is None and entry.get('id') == 'oauth_codex'
-                    and 'subscription_accounts' in current.document):
+                    and any(row.get('provider') == 'codex' for row in
+                            current.document.get('subscription_accounts', ()))):
                 # Legacy catalog evidence cannot author scoped account grants.
+                # Plan-key account rows are a different subscription and do
+                # not make Codex supply scoped.
                 return False
             if (entry.get('id') == 'oauth_codex'
                     and entry.get('catalog_source') == 'static_fallback'
@@ -1072,6 +1268,8 @@ def _upsert_oauth_provider(
             candidate['revision'] = current.revision
             if entry.get('id') == 'oauth_codex' and entry.get('catalog_source') == 'remote_cache':
                 candidate = _admit_codex_registration(candidate, current, boundary)
+            _default_grant_new_subscription_supply(
+                current.document, candidate, plan.document, entry)
             if scoped_fingerprint is not None:
                 from lib.oauth.scoped_catalog import restrict_to_observed_account
                 restrict_to_observed_account(candidate, plan.document, scoped_fingerprint)
@@ -1125,7 +1323,8 @@ def provision_oauth_provider(
 
     ``current`` reuses an authority revision read earlier in the same pass.
     """
-    entry = _managed_oauth_entry(provider, plan_type)
+    boundary = _oauth_owner_boundary(owner_user_id, tenant_id)
+    entry = _managed_oauth_entry(provider, plan_type, boundary=boundary)
     if not entry:
         return False
     changed = _upsert_oauth_provider(
@@ -1327,7 +1526,9 @@ def deprovision_oauth_provider(
     repo = repository or ModelRoutingRepository()
     if current is None:
         current = repo.get(boundary)
-    if provider == 'codex' and 'subscription_accounts' in current.document:
+    if provider == 'codex' and any(
+            row.get('provider') == 'codex'
+            for row in current.document.get('subscription_accounts', ())):
         return False
     candidate = copy.deepcopy(current.document)
     secret_references = remove_provider_resources_in_place(candidate, spec['id'])

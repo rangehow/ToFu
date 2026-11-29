@@ -131,7 +131,7 @@ def _schema_evidence_matches_final_tools(
     if (not isinstance(final_tools, list)
             or len(source_tools) != len(final_tools)):
         return False
-    return all(final is source
+    return all(final is source or final == source
                for source, final in zip(source_tools, final_tools))
 
 
@@ -141,7 +141,7 @@ def reusable_tool_schema_metrics(
     *,
     model: str,
 ) -> tuple[int | None, str | None]:
-    """Return trusted count/fingerprint after one ordered identity check."""
+    """Return trusted count/fingerprint after one identity-or-equality check."""
     if not _schema_evidence_matches_final_tools(evidence, final_tools):
         return None, None
     token_count = (

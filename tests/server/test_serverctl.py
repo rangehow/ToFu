@@ -594,7 +594,7 @@ def test_frontend_repair_canary_interpreter_survives_missing_python_path(
             [interpreter, '-c', 'print("canary interpreter available")'],
             env=environment, capture_output=True, text=True, timeout=10)
         assert result.stdout.strip() == 'canary interpreter available'
-        return result
+        return result.stdout
 
     monkeypatch.setattr(native_engine, '_run', build)
     assert serverctl.prepare_source_frontend_artifact('manager recovery') == ''
@@ -785,6 +785,39 @@ def test_frontend_repair_without_capture_keeps_the_cli_contract(
 
     assert 'npm run build:frontend' in error
     assert observed['kwargs']['progress'], 'the CLI keeps streaming build progress'
+
+
+def test_frontend_repair_reports_the_budget_policy_and_surfaces_a_violation(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(serverctl, '_ensure_canary_browser', lambda _: '')
+    validations = iter([RuntimeError('stale i18n'), RuntimeError('stale i18n'), None])
+
+    def validate():
+        error = next(validations)
+        if error:
+            raise error
+
+    monkeypatch.setattr(serverctl, '_lifecycle_owns_frontend', lambda: True)
+    monkeypatch.setattr(serverctl, 'PROJECT', str(tmp_path))
+    monkeypatch.setattr(serverctl, '_validate_frontend_artifact', validate)
+    monkeypatch.setattr(
+        serverctl, '_source_frontend_build_command',
+        lambda: ['/env/bin/node', '/project/scripts/build_frontend.mjs'])
+    observed = {}
+
+    def fake_run(_command, **kwargs):
+        observed['environment'] = kwargs['environment']
+        return ('bundle budget: frontend/src/main.ts = 631.2 KiB gzip (ceiling 630 KiB)\n'
+                'TOFU_BUNDLE_BUDGET_VIOLATION '
+                '{"detail": "frontend/src/main.ts is 1.2 KiB over the build ceiling"}\n')
+
+    monkeypatch.setattr(native_engine, '_run', fake_run)
+
+    assert serverctl.prepare_source_frontend_artifact(
+        'in-app restart', capture_output=True) == ''
+
+    assert observed['environment']['TOFU_FRONTEND_BUDGET_POLICY'] == 'report'
+    assert '1.2 KiB over the build ceiling' in capsys.readouterr().err
 
 
 def _patch_request_repair_state(monkeypatch):
@@ -1847,6 +1880,63 @@ def test_inspect_conversation_line_limit_is_validated_by_cli():
     assert exc.value.code == 2
 
 
+def _access_line(moment: str, request: str, user_agent: str) -> str:
+    return (
+        f'2026-11-25 11:37:20 [INFO] hypercorn.access [MainThread]: '
+        f'127.0.0.1:1 - - [{moment}] "{request}" 200 1 "-" "{user_agent}"'
+    )
+
+
+def test_last_browser_ui_request_ignores_probes_and_headless(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    moment = '25/Nov/2026:12:00:00 +0800'
+    log = tmp_path / 'access.log'
+    log.write_text('\n'.join([
+        _access_line('25/Nov/2026:11:37:20 +0800', 'GET / HTTP/1.1',
+                     'Mozilla/5.0 (Windows NT 10.0) Chrome/158.0.0.0'),
+        _access_line('25/Nov/2026:11:52:26 +0800', 'GET /api/ready HTTP/1.1',
+                     'Python-urllib/3.12'),
+        _access_line('25/Nov/2026:11:55:00 +0800', 'GET / HTTP/1.1',
+                     'Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/151.0'),
+        _access_line('25/Nov/2026:11:59:00 +0800', 'GET / HTTP/1.1', 'curl/8.5.0'),
+        _access_line(moment, 'GET /?token=x HTTP/1.1',
+                     'Mozilla/5.0 (Windows NT 10.0) Chrome/158.0.0.0'),
+    ]) + '\n', encoding='utf-8')
+
+    expected = datetime(
+        2026, 11, 25, 12, 0, 0, tzinfo=timezone(timedelta(hours=8))).timestamp()
+    assert serverctl._last_browser_ui_request(log) == pytest.approx(expected)
+
+
+def test_client_ui_load_state_flags_a_worker_no_browser_loaded(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    zone = timezone(timedelta(hours=8))
+    log = tmp_path / 'access.log'
+    log.write_text(
+        _access_line('25/Nov/2026:11:37:20 +0800', 'GET / HTTP/1.1',
+                     'Mozilla/5.0 (Windows NT 10.0) Chrome/158.0.0.0') + '\n',
+        encoding='utf-8',
+    )
+    last = datetime(2026, 11, 25, 11, 37, 20, tzinfo=zone).timestamp()
+
+    stale = serverctl._client_ui_load_state(
+        {'processStartedAt': datetime(
+            2026, 11, 25, 11, 52, 24, tzinfo=zone).timestamp()},
+        access_log=log)
+    assert stale == {
+        'clientUiLastRequestAt': pytest.approx(last),
+        'clientUiLoadStale': True,
+    }
+
+    current = serverctl._client_ui_load_state(
+        {'processStartedAt': datetime(
+            2026, 11, 25, 11, 0, 0, tzinfo=zone).timestamp()},
+        access_log=log)
+    assert current['clientUiLoadStale'] is False
+
+
 def test_login_base_url_normalizes_wildcard_and_docker_port(
         tmp_path, monkeypatch):
     monkeypatch.setattr(serverctl, 'PROJECT', str(tmp_path))
@@ -1877,6 +1967,36 @@ def test_login_url_open_mode_never_reads_token(monkeypatch, capsys):
     assert 'no login token is required' in captured.out
     assert 'Open: http://localhost:15000' in captured.out
     assert captured.err == ''
+
+
+def test_login_url_open_mode_remote_names_loopback_boundary(
+        monkeypatch, capsys):
+    monkeypatch.setattr(serverctl, '_resolved_auth_mode', lambda: 'open')
+    monkeypatch.setattr(
+        serverctl, '_read_first_run_token',
+        lambda: (_ for _ in ()).throw(FileNotFoundError()))
+    args = SimpleNamespace(base_url='http://192.0.2.10:15000')
+
+    assert serverctl.cmd_login_url(args) == 1
+    captured = capsys.readouterr()
+    assert 'not a loopback origin' in captured.err
+    assert 'TOFU_OPEN_MODE_ALLOW_REMOTE=1' in captured.err
+    assert captured.out == ''
+
+
+def test_login_url_open_mode_remote_presents_a_token_when_available(
+        tmp_path, monkeypatch, capsys):
+    token_path = tmp_path / '.first_run_token'
+    monkeypatch.setattr(serverctl, '_resolved_auth_mode', lambda: 'open')
+    monkeypatch.setattr(
+        serverctl, '_read_first_run_token', lambda: ('tofu_admin_remote', token_path))
+    args = SimpleNamespace(base_url='http://192.0.2.10:15000')
+
+    assert serverctl.cmd_login_url(args) == 0
+    captured = capsys.readouterr()
+    assert 'Open once: http://192.0.2.10:15000/?token=tofu_admin_remote' \
+        in captured.out
+    assert 'not a loopback origin' in captured.err
 
 
 def test_login_url_private_mode_is_explicit_and_copyable(

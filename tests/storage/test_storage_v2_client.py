@@ -120,17 +120,21 @@ def _client() -> StorageV2Client:
     ('swarm.session.delete_exact', {}),
     ('swarm.session.lifecycle.get', {}),
 ])
-def test_native_adapter_refuses_sql_exact_swarm_lifecycle_before_transport(operation, selector):
+def test_native_adapter_routes_exact_swarm_lifecycle_through_transport(operation, selector):
     payload = {'swarm_key': 'shared', **selector}
+    result = {'routed': operation}
+    _FakeSession.responses = [_FakeResponse(0, json.dumps(result).encode())]
     port = _client()
-    with pytest.raises(StorageError, match='Native exact swarm lifecycle is unsupported') as exc:
-        if operation == 'swarm.session.lifecycle.get':
-            port.query(operation, payload, deadline=5.0)
-        else:
-            port.command(operation, payload, command_id='swarm', deadline=5.0)
-    assert exc.value.code == 'database_protocol_error'
-    assert not exc.value.retryable
-    assert _FakeSession.constructed == _FakeSession.calls == 0
+    if operation == 'swarm.session.lifecycle.get':
+        assert port.query(operation, payload, deadline=5.0) == result
+        command_id = None
+    else:
+        assert port.command(operation, payload, command_id='swarm', deadline=5.0) == result
+        command_id = 'swarm'
+    assert _FakeSession.seen == [
+        {'operation': operation, 'payload': {**payload, 'user_id': 7}, 'command_id': command_id},
+    ]
+    assert _FakeSession.constructed == _FakeSession.calls == 1
 
 
 @pytest.mark.parametrize('continuation', [{}, {'after_agent_id': 'a', 'snapshot_cut': 'a' * 64}])

@@ -652,17 +652,12 @@ def test_a_lane_that_turns_busy_before_the_notice_is_not_steered(stall):
     assert result['outcome'] == 'not_stalled' and result['disposition'] == 'busy'
 
 
-def test_resume_needs_the_owners_full_delegation_and_a_current_lead(stall):
-    from lib.lifecycle_approval import DelegationRefused
+def test_resume_needs_a_current_lead_under_the_standing_delegation(stall):
     _lead_turn(stall, stall.lead, 'lead-done', 'completed')
-    with pytest.raises(DelegationRefused) as refused:
-        _resume(stall, recover=lambda: pytest.fail('nothing runs without the grant'))
-    assert refused.value.code == 'owner_delegation_not_granted' and stall.woken == []
-    stall.grant()
     for target in (stall.worker, 'plain-chat', stall.watchdog['conversationId']):
         stall.lead = target
         with pytest.raises(PermissionError, match='current leads'):
             _resume(stall, key='not-a-lead-' + target)
     assert stall.woken == []
     outcomes = [(fields['outcome'], fields['evidence'].get('code')) for _, fields in stall.audits]
-    assert outcomes == [('refused', 'owner_delegation_not_granted')] + [('refused', 'not_a_lead')] * 3
+    assert outcomes == [('refused', 'not_a_lead')] * 3

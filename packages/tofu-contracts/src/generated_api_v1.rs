@@ -3925,6 +3925,21 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "database_migration",
     },
     Operation {
+        method: "POST",
+        path: Some("/api/v4/database/migration/cancel"),
+        rule: "/api/v4/database/migration/cancel",
+        operation_id: Some("api_v1_database_panel_v4_database_migration_cancel_6_post"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        documented: true,
+        owner: "routes/api_v1/database_panel.py",
+        handler: "database_migration_cancel",
+    },
+    Operation {
         method: "GET",
         path: Some("/api/v4/database/paths"),
         rule: "/api/v4/database/paths",
@@ -6143,6 +6158,36 @@ pub static OPERATIONS: &[Operation] = &[
         documented: true,
         owner: "routes/api_v1/oauth.py",
         handler: "oauth_antigravity_login",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/oauth/antigravity/logout"),
+        rule: "/api/v4/oauth/antigravity/logout",
+        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_logout_9_post"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        documented: true,
+        owner: "routes/api_v1/oauth.py",
+        handler: "oauth_antigravity_logout",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/oauth/antigravity/verify"),
+        rule: "/api/v4/oauth/antigravity/verify",
+        operation_id: Some("api_v1_oauth_v4_oauth_antigravity_verify_8_post"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        documented: true,
+        owner: "routes/api_v1/oauth.py",
+        handler: "oauth_antigravity_verify",
     },
     Operation {
         method: "GET",
@@ -45425,6 +45470,80 @@ pub type ApiV1OauthV4OauthAntigravityLogin8PostResponseN429 = Problem;
 /// `500` JSON response of `POST /api/v4/oauth/antigravity/login`.
 pub type ApiV1OauthV4OauthAntigravityLogin8PostResponseN500 = Problem;
 
+/// `200` JSON response of `POST /api/v4/oauth/antigravity/logout`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthAntigravityLogout9PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthAntigravityLogout9PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthAntigravityLogout9PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/oauth/antigravity/logout`.
+pub type ApiV1OauthV4OauthAntigravityLogout9PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/oauth/antigravity/logout`.
+pub type ApiV1OauthV4OauthAntigravityLogout9PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/oauth/antigravity/logout`.
+pub type ApiV1OauthV4OauthAntigravityLogout9PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/oauth/antigravity/logout`.
+pub type ApiV1OauthV4OauthAntigravityLogout9PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/oauth/antigravity/logout`.
+pub type ApiV1OauthV4OauthAntigravityLogout9PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/oauth/antigravity/logout`.
+pub type ApiV1OauthV4OauthAntigravityLogout9PostResponseN500 = Problem;
+
+/// `200` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1OauthV4OauthAntigravityVerify8PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1OauthV4OauthAntigravityVerify8PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OauthV4OauthAntigravityVerify8PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/oauth/antigravity/verify`.
+pub type ApiV1OauthV4OauthAntigravityVerify8PostResponseN500 = Problem;
+
 /// `200` JSON response of `GET /api/v4/oauth/egress-agent`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63390,6 +63509,47 @@ pub type ApiV1DatabasePanelV4DatabaseMigration5GetResponseN429 = Problem;
 
 /// `500` JSON response of `GET /api/v4/database/migration`.
 pub type ApiV1DatabasePanelV4DatabaseMigration5GetResponseN500 = Problem;
+
+/// JSON request body of `POST /api/v4/database/migration/cancel`.
+pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostRequest =
+    serde_json::Map<String, serde_json::Value>;
+
+/// `200` JSON response of `POST /api/v4/database/migration/cancel`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `POST /api/v4/database/migration/cancel`.
+pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/database/migration/cancel`.
+pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/database/migration/cancel`.
+pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/database/migration/cancel`.
+pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/database/migration/cancel`.
+pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/database/migration/cancel`.
+pub type ApiV1DatabasePanelV4DatabaseMigrationCancel6PostResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/database/backup`.
 pub type ApiV1DatabasePanelV4DatabaseBackupNow6PostRequest =

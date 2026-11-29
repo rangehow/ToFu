@@ -42,9 +42,12 @@ from lib.tools.resource_policy import tool_search_term_cache_capacity
 logger = get_logger(__name__)
 
 SEARCH_TOOLS_NAME = 'search_tools'
+EXECUTE_NAME = 'execute'
+# Historical call names remain accepted for durable conversation replay.
 EXECUTE_TOOLS_NAME = 'execute_tools'
 EXECUTE_PROGRAM_NAME = 'execute_program'
-GATEWAY_TOOL_NAMES = frozenset({SEARCH_TOOLS_NAME, EXECUTE_TOOLS_NAME, EXECUTE_PROGRAM_NAME})
+EXECUTION_GATEWAY_NAMES = frozenset({EXECUTE_NAME, EXECUTE_TOOLS_NAME, EXECUTE_PROGRAM_NAME})
+GATEWAY_TOOL_NAMES = EXECUTION_GATEWAY_NAMES | {SEARCH_TOOLS_NAME}
 
 # Shared model guidance for both JavaScript entry points. Runtime authority
 # remains with the ordinary task gateway and the guest's declared host imports.
@@ -79,9 +82,9 @@ def search_tools_schema() -> dict[str, Any]:
         'function': {
             'name': SEARCH_TOOLS_NAME,
             'description': (
-                'Find task-available tools absent from this request. This '
-                "only finds tools; call execute_tools with a result's exact "
-                'name and arguments_schema.'),
+                'Find task-available tools absent from this request. This only '
+                'finds tools. To use a result, call `execute` with its exact '
+                '`name` and `arguments` matching the returned `arguments_schema`.'),
             'parameters': {
                 'type': 'object',
                 'properties': {
@@ -225,9 +228,60 @@ def execute_program_schema() -> dict[str, Any]:
     }
 
 
+def execute_schema(*, include_program: bool = True) -> dict[str, Any]:
+    """One execution action; JSON and JavaScript keep distinct admission paths.
+
+    Ordinary function protocols require an object root. ``input`` carries raw
+    source or a JSON batch on those transports; ``calls`` accepts an already
+    decoded batch. A native freeform transport supplies the same input bytes.
+    """
+    action = execute_tools_schema(include_program=False)
+    function = action['function']
+    function['name'] = EXECUTE_NAME
+    # Scheduling is an internal default: the batch pipeline already honors
+    # ordered write targets, and sequential execution is a rare recovery choice
+    # that old calls may still submit. Do not spend model tokens advertising it.
+    function['parameters']['properties'].pop('execution', None)
+    function['parameters']['properties']['input'] = {
+        'type': 'string', 'minLength': 1,
+        'description': ('Raw JSON batch or async JavaScript body. '
+                        'Do not supply input together with calls.' if include_program
+                        else 'Raw JSON batch. JavaScript is disabled.'),
+    }
+    description = (
+        'Run one execution action. Provide exactly one of input or calls. '
+        'input is a raw JSON batch {"calls":[...]}'
+        + (', or an async JavaScript function body' if include_program else '')
+        + '. calls is a non-empty array (max 16) of '
+        '{name, arguments, call_id?} entries. '
+        'Prefer a direct tool for a single action; use calls for independent '
+        'batch work'
+        + (' and JavaScript for data-dependent work' if include_program else '')
+        + '. Sequential calls do not substitute prior results: inspect a '
+        'prerequisite before calling a dependent tool. Use exact names and '
+        'arguments; search_tools discovers hidden schemas. Permissions and '
+        'approvals still apply; do not repeat completed effects.')
+    if include_program:
+        description += (
+            ' In JavaScript, No imports/timers/files/processes/network; external '
+            'effects use tools.*. Host APIs: await tools.invoke(name,args) runs '
+            'NEW calls and stops on failure; await tools.call(name,args) returns '
+            'a receipt: check .status, then await tools.value(receipt); '
+            'tools.callMany(calls,execution) and tools.parallel(calls); '
+            'Promise.all batches sibling calls; tools.result(...), tools.inputs(...), '
+            'tools.keep(...), tools.observe(reason,data) (ends the program), '
+            'tools.parseJSON(text), catalog.search(...). programInput is metadata, '
+            'NOT a global; paste programInput.read. jsonType=type, not coverage. '
+            'Return JSON, never console.log. Limits: 32 KiB source, '
+            '16 calls/reads/queries/keeps, 1 MiB inputs. This is not a shell '
+            'executor.')
+    function['description'] = description
+    return action
+
+
 def _stable_local_execute_tools_schema() -> dict[str, Any]:
-    """Local discovery uses a fixed batch gateway; code has its own action."""
-    return execute_tools_schema(include_program=False)
+    """Local discovery uses the unified batch-capable execution action."""
+    return execute_schema(include_program=False)
 
 
 def gateway_tool_schemas(*, include_search: bool = True,
@@ -245,16 +299,15 @@ def gateway_tool_schemas(*, include_search: bool = True,
     out = []
     if include_search:
         out.append(search_tools_schema())
-    if include_execute:
-        out.append(_stable_local_execute_tools_schema())
-    if include_program_action:
-        out.append(execute_program_schema())
+    if include_execute or include_program_action:
+        out.append(execute_schema(include_program=include_program_action))
     return out
 
 
 def tool_schema_tokens(tools: Any, *, model: str = '') -> int:
-    """Count canonical schema JSON with the repository token authority."""
-    tools = list(tools or ())
+    """Count the provider payload, not harness-only declaration metadata."""
+    from lib.tools.contracts import provider_tool_definitions
+    tools = provider_tool_definitions(list(tools or ()))
     payload = rows_memo(tools, ('tool-schema', 'sorted-json'), lambda: json.dumps(
         tools, ensure_ascii=False, sort_keys=True,
         separators=(',', ':'), default=str))
@@ -1444,6 +1497,7 @@ def sanitize_wire_tools(
     if not isinstance(tools, list):
         return []
     from lib.model_info import is_kimi
+    from lib.tools.wire_schema import canonicalize_tool_definition
 
     # Source validation already establishes the ordinary wire invariant.
     # Kimi has a distinct projected dialect and always needs its final check.
@@ -1452,6 +1506,7 @@ def sanitize_wire_tools(
     repaired_types: list[str] = []
     repaired_schemas: list[str] = []
     out: list[dict[str, Any]] | None = None
+    kept_names: set[str] = set()
     for idx, tool in enumerate(tools):
         keep = tool
         drop = False
@@ -1515,6 +1570,19 @@ def sanitize_wire_tools(
                 elif repair_paths:
                     repaired_schemas.append(
                         f'#{idx}:{name}({",".join(repair_paths[:8])})')
+            if not drop and name in kept_names:
+                # One callable name cannot have two definitions: the second
+                # copy inflates the cached prefix and makes provider tool
+                # selection ambiguous. Keep the first (authority order).
+                drop = True
+                offenders.append(f'#{idx}:{name}:duplicate-name')
+                _report_tool_isolation(
+                    on_tool_isolated,
+                    tool_name=name,
+                    stage='wire_preflight',
+                    reason_code='duplicate_name',
+                    detail='another entry already defines this provider name',
+                )
             if not drop and isinstance(keep.get('function'), dict) \
                     and keep.get('type') != 'function':
                 keep = {**keep, 'type': 'function'}
@@ -1530,6 +1598,12 @@ def sanitize_wire_tools(
                         projected = memo_put(tool, _DECODED_RESULT_PROJECTION_KEY,
                                              settle_or_none(projected) or projected)
                 keep = projected
+            if not drop:
+                # Canonical key order is part of the cached prefix contract:
+                # the same semantics must serialize to the same bytes no
+                # matter which producer built the entry.
+                keep = canonicalize_tool_definition(keep)
+                kept_names.add(name)
         if out is None and (drop or keep is not tool):
             out = list(tools[:idx])
         if out is not None and not drop:
@@ -1764,7 +1838,7 @@ def ptc_local_wire_tools(
     background controls stay available and ordinary task policy owns restoration.
     """
     include_program = str(tier or '').strip().lower() == 'program'
-    execute = execute_program_schema() if include_program else _stable_local_execute_tools_schema()
+    execute = execute_schema(include_program=include_program)
     if (not include_program and str(exposure or '').strip().lower() == 'code_api'
             and isinstance(projection_evidence, dict)):
         projection_evidence['programmaticCodeApi'] = {'reason': 'code_api_requires_program_tier'}
@@ -1773,7 +1847,7 @@ def ptc_local_wire_tools(
     if include_program and str(exposure or '').strip().lower() == 'code_api':
         from lib.tools.code_api import compile_code_api_action
         required = (set(required_direct_names) & {_schema_name(tool) for tool in catalog or []
-                    if isinstance(tool, dict)}) - BACKGROUND_TOOL_NAMES - {EXECUTE_PROGRAM_NAME}
+                    if isinstance(tool, dict)}) - BACKGROUND_TOOL_NAMES - EXECUTION_GATEWAY_NAMES
         if required:
             compiled, proof = None, {'reason': 'code_api_required_direct_tools',
                                      'requiredNames': sorted(required)}
@@ -1792,16 +1866,19 @@ def ptc_local_wire_tools(
             return controls + [compiled]
     gateway_only = str(exposure or '').strip().lower() == 'gateway_only'
     out = []
+    added_execute = False
     for tool in catalog or []:
         if not isinstance(tool, dict):
             continue
         name = _schema_name(tool)
-        if name == EXECUTE_TOOLS_NAME:
-            if include_program:
-                out.append(_stable_local_execute_tools_schema())
-        elif name != EXECUTE_PROGRAM_NAME and (not gateway_only or name in BACKGROUND_TOOL_NAMES):
+        if name in EXECUTION_GATEWAY_NAMES:
+            if not added_execute:
+                out.append(execute)
+                added_execute = True
+        elif not gateway_only or name in BACKGROUND_TOOL_NAMES:
             out.append(tool)
-    out.append(execute)
+    if not added_execute:
+        out.append(execute)
     return out
 
 
@@ -2009,9 +2086,9 @@ def _mcp_tail_name(name: str) -> str:
     return parts[2] if len(parts) == 3 else ''
 
 
-def _ambiguous_suffix_notice(query_text: str, matches: list[str], execution_gateway=EXECUTE_TOOLS_NAME) -> str:
+def _ambiguous_suffix_notice(query_text: str, matches: list[str], execution_gateway=EXECUTE_NAME) -> str:
     shown = ', '.join(matches[:8])
-    if execution_gateway == EXECUTE_PROGRAM_NAME:
+    if execution_gateway in {EXECUTE_NAME, EXECUTE_PROGRAM_NAME}:
         return (f"Short name '{query_text}' matches several tools: {shown}. "
                 + search_execution_notice(execution_gateway)
                 + ' Choose one full name, or search it to see its schema.')
@@ -2031,6 +2108,9 @@ _DISCLOSED_OMITTED_HINT = (
 
 
 def search_execution_notice(execution_gateway):
+    if execution_gateway == EXECUTE_NAME:
+        return ('Call execute with the exact retrieved name and arguments matching '
+                'arguments_schema, using a JSON calls batch.')
     if execution_gateway == EXECUTE_PROGRAM_NAME:
         return ('Use execute_program with code calling await tools.invoke(name, arguments), '
                 'using the exact retrieved name and arguments matching arguments_schema.')
@@ -2038,7 +2118,7 @@ def search_execution_notice(execution_gateway):
 
 
 def _disclosed_omitted_hint(execution_gateway):
-    if execution_gateway == EXECUTE_PROGRAM_NAME:
+    if execution_gateway in {EXECUTE_NAME, EXECUTE_PROGRAM_NAME}:
         return (' Previously disclosed unchanged schemas are omitted; '
                 + search_execution_notice(execution_gateway)
                 + ' Search the exact name to see its schema again.')
@@ -2051,7 +2131,7 @@ def _search_notice(
     total: int,
     already_visible: str = '',
     already_disclosed: str = '',
-    execution_gateway: str = EXECUTE_TOOLS_NAME,
+    execution_gateway: str = EXECUTE_NAME,
 ) -> str:
     if already_visible:
         return (
@@ -2059,7 +2139,7 @@ def _search_notice(
             'model request. Call it directly instead of searching for or '
             f'routing it through {execution_gateway}.')
     if already_disclosed:
-        if execution_gateway == EXECUTE_PROGRAM_NAME:
+        if execution_gateway in {EXECUTE_NAME, EXECUTE_PROGRAM_NAME}:
             return (f"Tool '{already_disclosed}' was previously disclosed and is not directly visible. "
                     + search_execution_notice(execution_gateway)
                     + ' Do not search for this name again.')
@@ -2182,7 +2262,7 @@ def search_executable_catalog(
     contract_documents_by_name: dict[str, Any] | None = None,
     visible_names: set[str] | frozenset[str] | None = None,
     disclosed_names: set[str] | frozenset[str] | None = None,
-    execution_gateway: str = EXECUTE_TOOLS_NAME,
+    execution_gateway: str = EXECUTE_NAME,
 ) -> dict[str, Any]:
     """Rank hidden members of the immutable catalog without issuing authority.
 
@@ -3052,6 +3132,62 @@ def normalize_gateway_call(
     }, None
 
 
+def normalize_unified_execute_payload(payload: Any) -> dict[str, Any]:
+    """Classify a unified action without executing either interpretation.
+
+    A JSON object whose top-level key is ``calls`` or ``execution`` is reserved
+    for the batch grammar. Duplicates, unknown fields, and malformed reserved
+    inputs are rejected rather than retried as JavaScript. An object-root wire
+    carries raw bytes in ``input``; native freeform adapters use the same form.
+    """
+    if isinstance(payload, str):
+        payload = {'input': payload}
+    if not isinstance(payload, dict):
+        raise ValueError('execute input must be an object or raw text')
+    if 'input' in payload:
+        if set(payload) != {'input'} or not isinstance(payload['input'], str) or not payload['input'].strip():
+            raise ValueError('input must be non-empty text and cannot be combined with calls or execution')
+        text = payload['input']
+        stripped = text.lstrip()
+
+        def unique_object(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError('duplicate JSON object key')
+                result[key] = value
+            return result
+
+        if stripped.startswith('{'):
+            try:
+                decoded = json.loads(text, object_pairs_hook=unique_object,
+                                     parse_constant=lambda _value: (_ for _ in ()).throw(ValueError('invalid JSON constant')))
+            except (ValueError, TypeError, RecursionError) as exc:
+                if re.match(r'^\{\s*"', stripped):
+                    raise ValueError('invalid JSON batch') from exc
+            else:
+                if isinstance(decoded, dict) and {'calls', 'execution'} & decoded.keys():
+                    payload = decoded
+                else:
+                    return {'program': text}
+        if 'input' in payload:
+            return {'program': text}
+    if set(payload) - {'calls', 'execution'} or 'calls' not in payload:
+        raise ValueError('JSON batch requires calls and optional execution only')
+    calls = payload['calls']
+    if not isinstance(calls, list) or not calls or len(calls) > 16:
+        raise ValueError('calls must be a non-empty array of at most 16 calls')
+    for call in calls:
+        if (not isinstance(call, dict) or set(call) - {'name', 'arguments', 'call_id'}
+                or not isinstance(call.get('name'), str) or not call['name'].strip()
+                or not isinstance(call.get('arguments'), dict)
+                or ('call_id' in call and not isinstance(call['call_id'], str))):
+            raise ValueError('each call requires an exact name and object arguments')
+    if 'execution' in payload and payload['execution'] not in ('auto', 'parallel', 'sequential'):
+        raise ValueError('execution must be auto, parallel, or sequential')
+    return dict(payload)
+
+
 def normalize_execute_request(
     payload: Any,
     *,
@@ -3061,7 +3197,14 @@ def normalize_execute_request(
     source: str = 'execute_calls',
     contract_documents_by_name: Mapping[str, Any] | None = None,
     program_entry: bool = False,
+    unified_entry: bool = False,
 ) -> dict[str, Any]:
+    if unified_entry:
+        try:
+            payload = normalize_unified_execute_payload(payload)
+        except ValueError as exc:
+            return {'calls': [], 'program': None, 'execution': 'auto',
+                    'warnings': [], 'errors': [{'code': 'invalid_request', 'message': str(exc)}]}
     if program_entry:
         if (not isinstance(payload, dict) or set(payload) != {"code"}
                 or not isinstance(payload["code"], str) or not payload["code"].strip()):
@@ -3138,11 +3281,12 @@ def normalize_execute_request(
 
 
 __all__ = [
-    'EXECUTE_TOOLS_NAME', 'EXECUTE_PROGRAM_NAME', 'GATEWAY_TOOL_NAMES', 'SEARCH_TOOLS_NAME',
+    'EXECUTE_NAME', 'EXECUTE_TOOLS_NAME', 'EXECUTE_PROGRAM_NAME',
+    'EXECUTION_GATEWAY_NAMES', 'GATEWAY_TOOL_NAMES', 'SEARCH_TOOLS_NAME',
     'CODE_CORE_DIRECT_TOOL_NAMES',
     'LOCAL_TOOL_SEARCH_MAX_RESULT_CHARS',
     'catalog_index', 'full_wire_tools',
-    'execute_tools_schema',
+    'execute_schema', 'normalize_unified_execute_payload', 'execute_tools_schema',
     'fit_tool_schema_budget', 'gateway_tool_schemas', 'local_wire_tools',
     'normalize_execute_request',
     'normalize_gateway_call', 'ptc_local_wire_tools', 'resolve_catalog_name',

@@ -1049,6 +1049,11 @@ pub enum TransactionIrStep {
         request: crate::turn::SyncPruneRequest,
         slot: usize,
     },
+    CommandReceiptPrune {
+        committed_before_ms: u64,
+        max_rows: usize,
+        slot: usize,
+    },
     TurnCleanup {
         request: crate::turn::CleanupRequest,
         slot: usize,
@@ -5391,6 +5396,20 @@ impl TransactionIr {
                         return Err(invalid_input("invalid conversation sync prune"));
                     }
                 }
+                TransactionIrStep::CommandReceiptPrune {
+                    committed_before_ms,
+                    max_rows,
+                    slot,
+                } => {
+                    let initialized = initialized_slots.get_or_insert(*slot);
+                    if *initialized {
+                        return Err(invalid_input("Transaction IR initializes a slot twice"));
+                    }
+                    *initialized = true;
+                    if *committed_before_ms == 0 || !(1..=20_000).contains(max_rows) {
+                        return Err(invalid_input("invalid command receipt prune"));
+                    }
+                }
                 TransactionIrStep::TurnCleanup { request, slot } => {
                     let initialized = initialized_slots.get_or_insert(*slot);
                     if *initialized {
@@ -5779,6 +5798,7 @@ impl TransactionIr {
                 | TransactionIrStep::TurnEventRecord { .. }
                             | TransactionIrStep::TurnEventsPrune { .. }
                             | TransactionIrStep::TurnSyncPrune { .. }
+                            | TransactionIrStep::CommandReceiptPrune { .. }
                             | TransactionIrStep::TurnCleanup { .. }
                             | TransactionIrStep::TurnDelete { .. }
                             | TransactionIrStep::TurnSearchBackfillGlobal { .. }
@@ -8356,6 +8376,20 @@ fn prepare_transaction_ir_mode(
                     database,
                     &mut transaction,
                     request,
+                )?));
+            }
+            TransactionIrStep::CommandReceiptPrune {
+                committed_before_ms,
+                max_rows,
+                slot,
+            } => {
+                let _retention =
+                    crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_RETENTION_PRUNE);
+                slots[*slot] = Some(Some(crate::receipt_retention::prune(
+                    database,
+                    &mut transaction,
+                    *committed_before_ms,
+                    *max_rows,
                 )?));
             }
             TransactionIrStep::TurnCleanup { request, slot } => {

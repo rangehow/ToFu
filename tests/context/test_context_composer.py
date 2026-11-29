@@ -13,6 +13,7 @@ from lib.tasks_pkg.context_composer import (
     ComposeRequest,
     ContextBlock,
     append_context_blocks,
+    compose_context,
     context_block,
     render_context,
 )
@@ -360,6 +361,36 @@ def test_round_append_preserves_stable_prefix_and_extends_task_manifest():
     assert messages[:2] == prefix
     assert messages[-1]['_contextComposer'] is True
     assert task['_contextManifest'][-1]['id'] == 'attachment'
+
+
+def test_static_prompt_is_assembled_once_and_not_on_round_append(monkeypatch):
+    """The preset prompt is built once per Turn composition.
+
+    Round refreshes append bounded blocks; they must not rebuild the static
+    system prompt or rewrite the cached prefix. The built bytes are the same
+    block the first composition placed in ``messages``.
+    """
+    calls = []
+    original = providers.system_prompt_base.build_static_prompt
+
+    def counting(**kwargs):
+        calls.append(kwargs)
+        return original(**kwargs)
+
+    monkeypatch.setattr(providers.system_prompt_base, 'build_static_prompt',
+                        counting)
+    messages = [{'role': 'user', 'content': 'request'}]
+    request = ComposeRequest(has_real_tools=True,
+                             tool_names=frozenset({'read_files'}))
+
+    compose_context(messages, request)
+    assert len(calls) == 1
+    frozen = copy.deepcopy(messages)
+
+    append_context_blocks(
+        messages, [_block('attachment', 'same evidence')], request)
+    assert len(calls) == 1, 'a round refresh must not rebuild the preset prompt'
+    assert messages[:len(frozen)] == frozen
 
 
 def test_repeated_round_append_does_not_grow_messages_or_manifest():

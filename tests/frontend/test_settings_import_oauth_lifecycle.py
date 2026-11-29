@@ -133,7 +133,7 @@ async function oauthScenario(){
  const alerts=[],painted=[],catalog=[];global.showAlert=async text=>alerts.push(text);
  const confirmation=deferred();global.showConfirm=()=>confirmation.promise;
  global.t=(key)=>key;global.renderCodexSharedLogin=()=>{};
- global.captureOAuthPanel=built.captureOAuthPanel;
+ global.captureOAuthPanel=built.captureOAuthPanel;global.subscriptionUsage={refresh:()=>{}};
  global.kimiCodeLogin=built.kimiCodeLogin;global.subscriptionPlans=built.subscriptionPlans;
  global.Api={oauth:{status:options=>{writes++;return pending.promise;},
   loginPost:()=>{writes++;return pending.promise;},resetOfferConsume:()=>{writes++;return pending.promise;},

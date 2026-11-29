@@ -1,0 +1,53 @@
+REPRO_COMMAND: sh audit/a28afe12/session/run.sh; status=$?; cat audit/a28afe12/session/run.log; exit "$status"
+CANDIDATE: a28afe127bfae8582b83ea88fa9c50225495ffeb
+ACTUAL_PROCESS_OS_LEVEL_ISOLATION: none (Python guard only)
+Namespace capability checks (these do not run the probe):
+unshare: write failed /proc/self/uid_map: Operation not permitted
+unshare capability: unavailable
+bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted
+bwrap capability: unavailable
+PYTHON_EXECUTABLE: /mnt/rangehow/miniconda3/bin/python3.12
+SCRATCH: /tmp/tofu-1000-tmp/b029ddb2884d/session-probe.7yCVAaL2
+PYTHONPATH_ORDER: scratch/guard : scratch/candidate : shared dependency site-packages
+LAUNCH: timeout 120s env -i HOME=<scratch>/home TMPDIR=<scratch>/tmp XDG_CONFIG_HOME=<scratch>/xdg-config XDG_CACHE_HOME=<scratch>/xdg-cache XDG_DATA_HOME=<scratch>/xdg-data UV_CACHE_DIR=<scratch>/uv-cache TOFU_DATA_DIR=<scratch>/data TOFU_PROJECT_PATH=<scratch>/candidate TOFU_PROCESS_ROLE=all PYTHONPATH=<scratch>/guard:<scratch>/candidate:<shared-site> PYTHONDONTWRITEBYTECODE=1 AUDIT_SCRATCH=<scratch> AUDIT_DEPENDENCIES=<stdlib>:<shared-site> AUDIT_CANARY=<audit>/outside-canary.txt AUDIT_PROBE=<scratch>/probe.py PATH=/usr/bin:/bin LC_ALL=C.UTF-8 <python> -S -c "import sitecustomize; import os, runpy; runpy.run_path(os.environ['AUDIT_PROBE'], run_name='__main__')"
+OS_LEVEL_ISOLATION: none; Python-level guard has native-code limitations
+PYTHON_VERSION: 3.12.2 | packaged by conda-forge | (main, Feb 16 2024, 20:50:58) [GCC 12.3.0]
+LIB_FILE: /tmp/tofu-1000-tmp/b029ddb2884d/session-probe.7yCVAaL2/candidate/lib/__init__.py
+OUTBOX_FILE: /tmp/tofu-1000-tmp/b029ddb2884d/session-probe.7yCVAaL2/candidate/lib/channels/outbox.py
+SESSION_FILE: /tmp/tofu-1000-tmp/b029ddb2884d/session-probe.7yCVAaL2/candidate/lib/channels/bots/session.py
+GUARD_CANARY: external open/stat/list and scratch symlink open/stat denied
+GUARD_NETWORK: IPv4/IPv6 closed-socket connect/bind/connect_ex and DNS denied; network never attempted
+SYNTHETIC_CONFIG_READS: ['features.json', 'server_config.json']
+PASS guard_before_app_import_and_synthetic_config
+PASS real_enqueue_execute_fake_send_blocked_end_refuses
+PASS blocked_report_normal
+PASS blocked_report_terminal
+[Channels] wechat session failed owner=27101
+Traceback (most recent call last):
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/session-probe.7yCVAaL2/candidate/lib/channels/bots/session.py", line 344, in _run
+    self.transport().run(self)
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/session-probe.7yCVAaL2/probe.py", line 206, in run
+    raise RuntimeError('synthetic bridge error')
+RuntimeError: synthetic bridge error
+PASS blocked_report_error
+[Channels] wechat status disconnected not stored owner=27101: OSError
+PASS caught_report_store_exception_normal
+[Channels] wechat status kicked not stored owner=27101: OSError
+PASS caught_report_store_exception_terminal
+[Channels] wechat session failed owner=27101
+Traceback (most recent call last):
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/session-probe.7yCVAaL2/candidate/lib/channels/bots/session.py", line 344, in _run
+    self.transport().run(self)
+  File "/tmp/tofu-1000-tmp/b029ddb2884d/session-probe.7yCVAaL2/probe.py", line 206, in run
+    raise RuntimeError('synthetic bridge error')
+RuntimeError: synthetic bridge error
+[Channels] wechat status error not stored owner=27101: OSError
+PASS caught_report_store_exception_error
+PASS escaping_report_baseexception
+PASS two_replacements_and_owner_channel_callback_identity
+PASS stop_during_blocked_report_preserves_replacement
+PASS stop_after_registration_before_start_preserves_replacement
+GUARD_DENIED_PATH_COUNT: 45 (five deliberate canary probes; extras mean blocked attempts)
+SUMMARY pass=12 fail=0 skip=0
+PYTHON_EXIT_CODE: 0
+SCRATCH_DISPOSAL: trap removes only the mktemp directory above

@@ -34,10 +34,37 @@ route / application service / worker
      OR storage.v1 -> lib/storage_authority_sql/ -> SQLite / PostgreSQL  (SQL authority)
 ```
 
-`TOFU_PERSONAL_STORAGE_BACKEND=tofudb` selects the native authority. Preserve
-that selection and its existing data: a failure is repaired within the selected
-backend, never by silently opening an old SQLite file or creating another store.
-The native direction remains supported; SQL backends remain separate explicit deployment choices.
+**Default selection and upgrades.** `runtime_guards.load_deployment_configuration`
+is the only owner of the personal default and the effective selection (the
+installer, engine gate, storage supervisor, settings panel and CLI all call it):
+
+- `TOFU_PERSONAL_STORAGE_BACKEND=tofudb|sqlite` is an explicit owner override
+  and wins the selection. An explicit `tofudb` still cannot disable the
+  authority guard: when `data/tofudb-authority` is absent while `data/tofu.db`
+  holds data, boot refuses before `tofu-db init` and names the offline import.
+  Import first, then select the native backend; changing only the backend key
+  never starts an empty native store.
+- With no override, an installation whose `data/tofudb-authority` already holds
+  content selects `tofudb`; an installation with no authority data (a fresh
+  install) also selects `tofudb`.
+- With no override and existing `data/tofu.db` content but no native content,
+  the effective backend is `sqlite` with `storage_migration_required`: the old
+  authority stays readable and writable, startup logs the migration remedy, and
+  Settings → Database starts the certified sqlite→tofudb import
+  (`lib/storage_authority_sql/migration/tofudb_migration_import.py`, including
+  the v29 plan) from an offline-settled copy of the verified backup; a bare
+  switch while SQLite holds data and no native authority exists is refused, and
+  an interrupted migration is offered as resume-or-discard after a restart.
+  Startup never creates a native authority over that data and never
+  double-writes.
+- The default selection enters the same engine certification gate as an
+  explicit native selection (`NATIVE_STORAGE_LIFECYCLE.md`, "Engine
+  certification gate"): an uncertified engine is certified before start or
+  refused with an actionable message; it is never deployed by default.
+
+Preserve the selected authority and its existing data: a failure is repaired
+within the selected backend, never by silently opening an old SQLite file or
+creating another store. SQL backends remain supported as explicit choices.
 Drivers, physical paths, schema work and SQL stay inside the selected implementation; there is no in-process fallback or runtime store switching. A missing or unhealthy selected authority revokes readiness.
 Linux lifecycle-managed source deployments retain the selected SQL Sidecar in
 the same manager-owned resident host used for native daemons. API detach only
@@ -325,11 +352,36 @@ long authority/lock paths and read-only refresh preserving drafts/open folds.
   This shared publication avoids a completed native copy appearing absent in
   the panel; backend-specific success returns are insufficient evidence.
 - The panel has no performance benchmark or idle benchmark scheduler. Engine comparison and workload acceptance remain explicit offline harnesses (see `STORAGE_PERFORMANCE_CHARTER.md`), not engine-selection scores in Settings.
-- Backend switching writes `TOFU_PERSONAL_STORAGE_BACKEND` to the project `.env` and takes effect through the existing approval-gated restart — the no-runtime-switching rule above is unchanged. sqlite→tofudb may first run
+- **Switch refusals keep their cause and typed code.** Problem: `resolve_tofudb_binary` collapsed the supervisor's engine resolution/admission refusal (missing binary, source identity or certification mismatch) to `None`, so the switch reported "engine binary is not installed" even when the binary existed; `kind=exc.code` on a string error was dropped by the v4 Problem adapter, leaving only `bad_request`. Decision: the probe raises `EngineUnavailableError('engine_unavailable', <supervisor reason>)`; `request_switch` re-publishes it as a `SwitchError` carrying that same code and remedy text; the route uses `error_code=exc.code`, which is both an additive legacy-body field and the v4 Problem `code`. The settings owner renders failures through `apiFailureMessage` (the typed error owner: Problem detail, legacy string, envelope detail/hint and request IDs survive, no wire object is ever `String()`-ified) and passes a string Toast type, so a failure is red and readable instead of an info Toast showing `[object Object]`; unexpected non-typed failures stay server faults (500), not client refusals. Alternatives rejected: treating the refusal as an absence hides the remedy; inferring the error shape in each feature owner duplicates parsing and loses request IDs.
+- Backend switching writes `TOFU_PERSONAL_STORAGE_BACKEND` to the project `.env` and takes effect through the existing approval-gated restart — the no-runtime-switching rule above is unchanged. The maintenance-window procedure, settle checkpoint, backup, verification and rollback are in [the cutover runbook](runbooks/TOFUDB_CUTOVER.md). sqlite→tofudb may first run
   the certified offline import (`tofudb_migration_import`) against a
-  verified online backup artifact; the import target is a fresh or
-  checkpoint-bound authority, never one holding user content. Each backend
-  keeps its own data; a switch deletes nothing.
+  verified snapshot of the live SQLite authority; the import target is a fresh
+  or checkpoint-bound authority, never one holding user content. Each backend
+  keeps its own data; a switch deletes nothing. Status reports `backendSource`
+  and `migrationRequired`; when the default resolver detects legacy SQLite data
+  (`legacy_sqlite`), the panel presents SQLite as the current authority and
+  this same switch starts the import, so the upgrade is explicit and the old
+  store stays readable throughout.
+- **The panel migration owns a write pause and is cancellable.** Problem: the
+  former online-backup path copied a changing WAL-backed source page by page;
+  live writers made SQLite restart the copy continuously, the panel showed only
+  an opaque `snapshot` phase, and there was no way to abandon it. Decision: the
+  migration job first calls `system.begin_migration`, which sets the SQLite
+  writer gate, lets already-accepted jobs drain, and rejects new writes with a
+  retryable `database_unavailable`; only then does it snapshot and import. The
+  UI locks the database panel, publishes phase/domain/row progress from the
+  importer's atomic progress file, and offers `Abandon migration`. Abandoning
+  releases the gate with `system.end_migration` (also cancelling an in-flight
+  backup), reverts a selection already written to `.env`, and deletes only the
+  migration-owned target authority, checkpoint and progress file. The SQLite
+  source is never modified. The gate remains held after a successful import
+  until the approval-gated restart activates TofuDB, so no post-snapshot write
+  can be lost. Alternatives rejected: keep serving writes during the copy
+  (observed multi-terabyte restart thrash and a non-exact snapshot), stop the
+  whole server before the job (no progress or cancel surface), and release the
+  gate on abort after writing `.env` (would boot a partial selection).
+  `system.begin_migration`/`system.end_migration` are private maintenance
+  operations; no ordinary caller may select a backend or suppress writes.
 - **Both engines have optional Fast Path, off by default.** SQLite uses capability-gated `TOFU_STORAGE_FASTPATH*`; native uses explicit `TOFU_DB_FASTPATH_DIR` ([native lifecycle](TOFUDB_FASTPATH.md)). The panel distinguishes saved next-launch configuration from actual activation and pending restart. Native local commits are Strict; remote shadow snapshots are asynchronous, so local-volume loss can lose the unreplicated tail. Native activation/fencing locks disable and relocation; exit requires offline verified export, not flipping a checkbox.
 - **TofuDB's reconstructible search projection is required and independent of Fast Path.** It has its own placement controls; changing the index never relocates the database authority. Active/pending/default paths and reset semantics follow [Database path settings](contracts/API_CONTRACT.md#database-path-settings). Before initial status resolves, the panel renders a stable loading structure with disabled actions, never a generic engine's fake state; refresh invalidates editable state and preserves only the loading structure, not stale running-state claims. Failed status disables mutations and offers retry. Normal entry performs no disk capability scan or engine artifact verification; runtime reads, placement discovery and mandatory launch admission are independent.
 - Daemon and embedded launchers share `lib/storage_authority_sql/projection_paths.py`. `TOFUDB_SEARCH_PROJECTION_DIR` overrides persisted `tofudb_search_projection_dir`; custom bases receive an authority-path namespace, preventing shared-disk collisions. No authority bytes are moved or deleted.
@@ -1086,7 +1138,13 @@ reimplement the fence, restart and validation rules.
 ### SQLite
 
 - One physical read-write connection serializes all writes; read-only pooled
-  connections cannot upgrade to writers.
+  connections cannot upgrade to writers. A caller's deadline therefore has to
+  cover the authority's own observed service time (queue wait and the
+  in-flight COMMIT included): `lib/storage/deadline_policy` owns that budget,
+  and no writer may substitute a constant for it (2026-10-14
+  `credential.touch`, 2026-11-26 one heartbeat COMMIT outlasting a private
+  250 ms budget). A maintenance write cannot preempt a COMMIT already in
+  flight — one physical writer means one commit boundary.
 - Validated RPC handlers start on demand; no local handler-count permit
   refuses an independent request. Framing/authentication and real worker-start
   failures keep their authority.
@@ -1139,20 +1197,24 @@ reimplement the fence, restart and validation rules.
   herd that was 0.1-0.9 s even with coalesced page runs, and
   `worker_job.complete` still moved with where the crossing landed
   ([Checkpoint page runs](STORAGE_PERFORMANCE_CHARTER.md#checkpoint-page-runs-the-two-regressions-2026-11-17)).
-  Decision (`adapters/sqlite_checkpointer.py`): with the coalescing VFS
-  loaded the writer runs `wal_autocheckpoint=0` and `WalCheckpointer`
-  keeps SQLite's rule on its own connection: after each writer commit,
-  while the WAL holds 4,096 frames or more and some are not backfilled, it
-  runs one `PASSIVE` checkpoint, which takes no write lock, so commits
-  continue while it copies (at coalesced speed, see the shim above). SQLite
+  Decision (`adapters/sqlite_checkpointer.py`): the writer always runs
+  `wal_autocheckpoint=0` and `WalCheckpointer` keeps SQLite's rule on its
+  own connection: after each writer commit, while the WAL holds 4,096
+  frames or more and some are not backfilled, it runs one `PASSIVE`
+  checkpoint, which takes no write lock, so commits continue while it
+  copies (at coalesced speed with the shim, see above). SQLite
   restarts the WAL only at a write transaction that begins with the WAL
   fully backfilled, and a writer committing back to back always begins
   while the checkpointer copies its previous commit, so between batches the
   writer finishes a due checkpoint itself when less than 4,096 frames are
-  left to copy; a larger backlog stays with the checkpointer. The shim's
-  SQL functions `tofu_wal_frames()` and `tofu_wal_backfilled()` read the
-  wal-index for both decisions. Without the shim the inline checkpoint
-  stays. 4,096 remains the existing checkpoint size; nothing new is tuned.
+  left to copy; a larger backlog stays with the checkpointer. With the shim
+  its SQL functions `tofu_wal_frames()` and `tofu_wal_backfilled()` read the
+  wal-index for both decisions. Without the shim the checkpointer still
+  runs: one `PASSIVE` commit pass reports and applies the same 4,096-frame
+  rule, so an unavailable optional C build can never move the copy back
+  inside a writer COMMIT. Only the writer-side remainder and the coalesced
+  page runs require the shim. 4,096 remains the existing checkpoint size;
+  nothing new is tuned.
   Why the WAL must restart: on DolphinFS the first touch of each 32 KiB
   wal-index region a growing WAL needs costs about 1 s on the writer
   (measured: commits that crossed into a new region took 1.08-1.18 s, all
@@ -1440,7 +1502,7 @@ reimplement the fence, restart and validation rules.
   `incremental_vacuum(1)` can be an uninterruptible kernel/filesystem call on
   BeeGFS/NFS/FUSE. Known host-local block, memory, and container-overlay
   authorities may enter the bounded online path.
-- Eligible reclamation checks its wall budget between `incremental_vacuum(1)` units. A freelist of at least 1,048,576 pages that also occupies 25% of the file is classified as bulk compaction: online page moves stop for that process and the response points to the explicit offline deep-clean workflow. Transactional retention operations are registered once with kind `maintenance` and dispatched through the same backend-neutral operation catalog as commands; they run at maintenance writer priority and never accumulate command receipts. Task-event streaming and structural tiers use six-hour and 30-day horizons respectively. By default, each tier deletes at most 16 separately committed pages of 25 rows; a remaining backlog is revisited in 30 seconds, while a drained backlog is probed only every five minutes. The mutually exclusive, age-only partial indexes make both an empty probe and `ORDER BY created_at_ms LIMIT` range-bounded without scanning the other tier. Streaming backlog drains before the longer-lived structural tier, so one maintenance cycle cannot stack both workloads. An established SQLite authority missing the v2 age-leading partial index does **not** use the v1 `(stream_kind, event_type, created_at_ms)` compatibility index while serving. A deleted-row limit cannot bound how long that legacy search holds SQLite's sole writer on a multi-GiB event table. The semantic prune therefore returns `legacy_index_offline_required` before any scan, the maintenance owner disables that tier for the process, and the explicit offline deep-clean/index workflow below owns legacy classification and transition. An authority with neither index similarly returns `missing_index`. All online retention and reclamation work shares a process-lifetime circuit: if any bounded maintenance unit trips the writer watchdog, optional housekeeping stops instead of repeatedly starving user/event writes; restart performs one fresh probe.
+- Eligible reclamation checks its wall budget between `incremental_vacuum(1)` units. A freelist of at least 1,048,576 pages that also occupies 25% of the file is classified as bulk compaction: online page moves stop for that process and the response points to the explicit offline deep-clean workflow. Transactional retention operations are registered once with kind `maintenance` and dispatched through the same backend-neutral operation catalog as commands; they run at maintenance writer priority and never accumulate command receipts. Task-event streaming and structural tiers use six-hour and one-day horizons respectively. A steady tier deletes at most 16 separately committed pages of 25 rows; a tier with a remaining backlog uses its operation ceiling (1,000 streaming rows, 4,096 settled attempt rows, 20,000 sync rows) and is revisited in 30 seconds, while a drained backlog is probed only every five minutes. The mutually exclusive, age-only partial indexes make both an empty probe and `ORDER BY created_at_ms LIMIT` range-bounded without scanning the other tier. Streaming backlog drains before the longer-lived structural tier, so one maintenance cycle cannot stack both workloads. An established SQLite authority missing the v2 age-leading partial index does **not** use the v1 `(stream_kind, event_type, created_at_ms)` compatibility index while serving. A deleted-row limit cannot bound how long that legacy search holds SQLite's sole writer on a multi-GiB event table. The semantic prune therefore returns `legacy_index_offline_required` before any scan, the maintenance owner disables that tier for the process, and the explicit offline deep-clean/index workflow below owns legacy classification and transition. An authority with neither index similarly returns `missing_index`. All online retention and reclamation work shares a process-lifetime circuit: if any bounded maintenance unit trips the writer watchdog, optional housekeeping stops instead of repeatedly starving user/event writes; restart performs one fresh probe.
 - Best-effort log aggregates persist counts separately from their TTL sweep.
   Failed flushes back off exponentially to five minutes; TTL deletion runs in
   the maintenance lane and removes at most 500 indexed rows per transaction,
@@ -1963,6 +2025,27 @@ carriers; a retention period cannot prove exit; retiring the carrier on a
 refusal leaves its failure port without exit evidence, so every re-claim would
 refuse again.
 
+**Problem:** a process-bound claim is released after its handler and heartbeat
+join, and the released job is offered to any process, while the domain's exit
+evidence (a preparation carrier, or a joined carrier) lives only in the
+releasing process. While that process stayed alive and busy, every other
+claimant refused "Entered conversation requires physical-exit recovery
+evidence" and the Turn never settled (2026-11-28 01:25, two entered Attempts;
+the idle entry shard had not retired). **Decision:** the claim token an Attempt
+entered under is immutable in its witness, and a process-bound claim is never
+replaced while its holder is proved alive, so a newer token from a later claim
+while that process lives is durable proof that the holder explicitly
+surrendered its claim after the invocation and heartbeat joined (a newer
+storage epoch is the other fence). Recovery then settles from the durable Turn
+and the exit receipt: cutoff calls are classified exactly as for process death,
+and the interruption resumes from its checkpoint. **Alternatives rejected:**
+requiring the process-local carrier for every claim (a released job is not
+offered back to its evidence owner deterministically); holding the claim until
+the process exits (a long-lived service strands the job, the reason the
+one-lease release exists); inferring death from a newer token (the holder is
+provably alive). Verify
+`test_worker_exit_recovery.py::test_a_released_entry_claim_settles_from_durable_evidence_in_another_process`.
+
 **Problem:** exit-receipt updates copied the saved checkpoint's
 `cache_prefix_hwm` and `last_turn_cache_read` command candidates without their
 cache-settings capability, rejecting settlement and repeatedly reclaiming old
@@ -2288,9 +2371,12 @@ background producers never observe a storage outage.
 ## Retention and size bounds
 
 - Streaming task frames: 6 hours.
-- Structural request-inspector events: 30 days.
+- Structural request-inspector events: 1 day (the conversation-sync replay window).
 - Settled attempt replay events: 1 day in personal mode, 7 days in distributed
   mode; the permanent turn projection is unaffected.
+- Command receipts: 1 day (the conversation-sync replay window), pruned by
+  `command.receipt.prune`; expiry never reads receipt payloads, and the native
+  authority publishes an ordered age locator atomically with each receipt.
 - Per-generation-attempt timing traces are durable user state, not replay
   transport. Schema 46 owns the bounded document in
   `storage_generation_attempts.timing_trace_json`; settlement freezes server
@@ -2310,7 +2396,7 @@ background producers never observe a storage outage.
   proportional to the requested conversation page rather than a global
   `task_results` scan; index growth is exactly one derived entry per
   externally addressable generation attempt. Native Turn authority also keeps one compact deletion directory per Turn: at most 64 Attempts and 64 KiB, with a 16 KiB versioned tombstone containing every retained Attempt identity. Creation and lifecycle changes update it in the same OCC transaction. Turn and branch deletion use the directory to retire all historical Attempt/event and timing/dispatch state without reading blob-capable Attempt payloads; claims remain fenced for seven days. Trash capsules retain and restore only the inert directory/count identity evidence, not Attempt documents or events, so later deletion/purge releases every claim without reviving work.
-- Conversation sync replay rows: 7 days; expired cursors require a snapshot.
+- Conversation sync replay rows: 1 day; expired cursors require a snapshot.
 
 Cold chat replay uses owner-scoped `task_results.replay_get` for status/clocks
 (with terminal content/thinking opt-in), `event.bounds` for count/min/max, and
@@ -2436,12 +2522,30 @@ bounded by the 64 MiB RPC ceiling. Unsupported, truncated, corrupt, trailing,
 or length-mismatched envelopes fail as `database_integrity`; existing plain
 JSON rows remain readable without migration.
 
-`tool_result_artifacts` 存放有界工具证据（正文及 canonical manifest），不是永久用户状态或 transcript authority；网页长文本按 UTF-8 边界分为 4 MiB part，由 manifest 跨 part 签名续读；配额拒绝时显式 `retentionCoverage=unavailable`。
+`tool_result_artifacts` 存放有界工具证据（正文及 canonical manifest），不是永久用户状态或 transcript authority；网页长文本按 UTF-8 边界分为 4 MiB part，由 manifest 跨 part 签名续读。
+容量满了不会拒绝新证据：超过 owner/global 字节或行目标时，先在配额锁内回收过期行，再按声明的 TTL 顺序淘汰最早到期的已保留行，直到新产物可以容纳。单个产物即使大于整个（可能被 launch 收紧的）字节目标，也会在回收完该范围内所有可回收行后照常写入——`artifactBytes` 是唯一的尺寸校验；目标超出部分由最新一行承担，下一次写入再回收最早到期行。淘汰只发生在该表，会话/消息/审批等用户状态不在回收范围。
 应用仅经 repository / `tool_result_artifact.put/read/search/prune` 访问，显式传 `user_id`；
 `contracts/tool_result_query_v1.json` 统一声明 typed manifest、read/search/JSON Pointer、签名游标及资源上限。
 引用暴露 CAS 摘要而非磁盘路径；每次 child 访问重验 owner/expiry，未获取/未保留的范围不得宣称完整零命中。
 source、retention、view coverage 与 executionStatus 独立；图片原始 bytes 继续归既有 attachment authority。
 同内容重写不缩短已有有效期；到期/缺失/超额明确不可用，绝不通过重执行伪造历史证据。
+
+**Retained evidence reclaims; it never refuses user work (decision 2026-11-26).**
+Problem: `tool_result_artifact.put` at `priority=user` was answered
+`storage_payload_too_large` (`Tool result persistence quota exceeded`) while the
+owner pool was full of live rows; after reclaim-to-admit landed, the residual
+refusal was one artifact larger than the launch-tightened byte target. The SQL
+writer's `priority` is a scheduling class, not a durability class, and a
+retention target is not an input-size bound. Decision: `artifactBytes` remains
+the only size validation; admission drains expired rows, evicts the
+earliest-expiring retained rows of every over-target scope, and when nothing
+remains reclaimable it admits the contract-sized artifact anyway. The overshoot
+is one row and the next admission reclaims it. Alternatives rejected: refusing
+a user-priority observation (hardware/probe budget would limit work), raising a
+number (a tuning fix, not a structural one), or silently downgrading the
+observation (loses visible evidence). Verify
+`tests/tools/test_tool_result_artifact_retention.py` and
+`tests/tools/test_tool_result_query_canonical.py`.
 
 最终宿主执行结论或 source coverage 改变时，结果预算入口重新发布对应的
 canonical manifest，继续引用原始证据；原 manifest 保持不可变。发布失败会
@@ -2455,7 +2559,7 @@ SQLite / TofuDB 的固定样本均验证：16,800 字节原文只增加一个 28
 
 **Model-facing semantic alias (decision 2026-09-22).** Problem: the sparse model projection of a spilled result quoted the raw `tool-result:<sha256>` pointer — 76 chars of random hex that tokenizes poorly and carries no meaning, and every `read_tool_artifact`/`search_tool_artifact` call had to re-quote it. Decision: storage keeps the bare digest as its ONLY key (CAS dedup, manifest children, signed cursor binding, and compaction anchors all depend on that shape), while the model-visible envelope projection carries a deterministic alias `tr:<slug>:<digest-prefix>` (semantic slug from the tool display, 8-hex digest prefix, schema stays within the 96-char ceiling). The alias is minted at settle time and persisted through the generic `record.*` store (namespace `tool_result_artifact_alias`, owner + lazy expiry in the value, same TODO(enterprise) caveat as the origin record); read/search handlers and the display relabel resolve it back to the digest BEFORE any storage call, so cursors keep binding the digest and a wrong alias fails loud (`artifact_unavailable`) instead of silently reading neighbouring evidence. Determinism keeps re-spills idempotent and replay/dedup projections stable; a same-slug same-prefix collision with different content lengthens the suffix (8/16/32/64; every claim is a version-guarded `record.put`, foreign or concurrently moved rows are never overwritten), so a wrong-content mapping is structurally impossible rather than merely unlikely. Mint/claim failures degrade to the digest projection, never failing a settle. Alternatives considered: (a) a truncated digest as the storage key was rejected — a collision would silently return the wrong evidence, strictly worse than a typed error, and would rewrite both backends' validators; (b) a monotonic short counter (`tr:7`) was rejected — it needs atomic counter state, is unstable across turns, breaks loop-breaker projection identity, and is no more memorable; (c) a bare semantic slug without hex was rejected — same-tool spills collide and a hallucinated slug cannot be distinguished from a wrong one; (d) re-encoding the digest (base32/base64) was rejected — ~20% shorter but still meaningless to BPE and to the model.
 
-**Alias claim cost (decision 2026-10-28).** Problem: the claim sat on the settle path as get → put → read-after-write get, and the per-result and round-aggregate budgets minted the same alias twice, so one spilled result cost seven alias round trips plus the artifact put before the model could see it (`benchmarks/tool_dispatch_overhead.py`: 9 synchronous non-event storage operations per spilled `search_files`). Decision: a fresh alias is one `record.put` with `expected_version: 0` (both authorities treat an absent row as version 0); on conflict the row is read once and only our own (refresh) or an expired row is replaced at exactly the observed version, otherwise the suffix lengthens; a re-mint in the same task reuses its own claim while that claim keeps at least half its TTL. The same benchmark measures 4 operations per spilled result. Alternatives considered: (a) keeping read-before-write and dropping only the verify still costs two round trips and needs the verify to close the race; (b) minting asynchronously after settle was rejected because the collision check decides the alias text the model sees. Expected CAS conflicts (cross-turn identical re-spills) appear in the SQLite sidecar's writer log at WARNING.
+**Alias claim cost (decision 2026-10-28).** Problem: the claim sat on the settle path as get → put → read-after-write get, and the per-result and round-aggregate budgets minted the same alias twice, so one spilled result cost seven alias round trips plus the artifact put before the model could see it (`benchmarks/tool_dispatch_overhead.py`: 9 synchronous non-event storage operations per spilled `search_files`). Decision: a fresh alias is one `record.put` with `expected_version: 0` (both authorities treat an absent row as version 0); on conflict the row is read once and only our own (refresh) or an expired row is replaced at exactly the observed version, otherwise the suffix lengthens; a re-mint in the same task reuses its own claim while that claim keeps at least half its TTL. The same benchmark measures 4 operations per spilled result. Alternatives considered: (a) keeping read-before-write and dropping only the verify still costs two round trips and needs the verify to close the race; (b) minting asynchronously after settle was rejected because the collision check decides the alias text the model sees. Expected CAS conflicts (cross-turn identical re-spills) are DEBUG `concurrency verdict` lines in the SQLite sidecar's writer log, never failures.
 
 ## Failure contract
 
@@ -2496,6 +2600,77 @@ that did not happen. Verify
 `semantic_executor::tests::an_unclassified_engine_error_is_a_non_retryable_internal_error_naming_its_cause`,
 `failures_a_retry_can_outlive_stay_retryable_database_unavailable` and
 `server::tests::an_unclassified_engine_error_answers_a_non_retryable_internal_error_naming_its_cause`.
+
+**A replayed CAS race is not a writer refusal (decision 2026-11-26).**
+Problem: the SQLite writer logged every failed job at WARNING as `SQLite
+writer job failed`, so a correctly refused `record.put` version CAS, a lane
+fence, or a typed protocol refusal sat in the same stream as genuine
+acquisition timeouts and a wedged lane; the 2026-11-26 incident was
+unreadable for that reason. Decision: the writer classifies by the shared
+typed code — a rebaseable concurrency verdict (`database_conflict`,
+`turn_projection_stale`, `turn_in_progress`, `turn_lane_advanced`,
+`turn_superseded_by_human`, `turn_later_turns_changed`/
+`_unacknowledged`) is logged at DEBUG as a `concurrency verdict` because its
+owner re-reads and replays it; any other StorageError answered below 500 is
+an INFO `refused a domain request`; everything else stays WARNING.
+Classification is never derived from message text (the sole exception is the
+canonical command-id-reuse sentinel, a caller bug rather than a concurrency
+signal), and no code is silenced: every client-side `tofu_storage_rpc_seconds`
+series with `outcome=error` carries the classified `code` label, so a verdict
+kept out of the INFO log stays attributable per operation and code at
+`/metrics` (the resident execution host's `tofu_execution_storage_rpc_seconds`
+mirror includes the same label). The metric is recorded at the one client
+boundary that defines the outcome, so this covers transport timeouts and
+local refusals the writer never sees, not only writer-classified jobs.
+Alternatives rejected: message matching (fragile), logging every refusal at
+WARNING (the defect), keeping a handled concurrency signal in the INFO
+failure stream, a first-occurrence INFO line (stateful, lost on restart, and
+still noisy across operations), or suppressing conflicts (they are the
+caller's CAS retry signal). Verify
+`tests/storage_authority_sql/test_turn_lane_witness.py::test_writer_classifies_domain_verdicts_out_of_the_failure_stream`
+and
+`tests/storage/test_storage_application_contract.py::test_storage_rpc_error_metric_names_the_concurrency_verdict`.
+
+**A model-routing CAS conflict is replayed, not thrown at the caller (decision
+2026-11-26).** Problem: `model_routing.commit` compared the caller's
+`expected_revision` under the owner lock and raised `database_conflict` on a
+race; `ModelRoutingRepository.compare_and_swap` passed that raw storage error
+through, so conflict-aware sweeps that catch `ModelRoutingError`
+(`template_supply`, `plan_accounts`) never re-read, and `mutate` exhausted a
+fixed retry count. A stale revision is the normal signal that another writer
+committed first, not a persistence failure. Decision: the repository translates
+the storage CAS verdict into
+`ModelRoutingError(kind=model_routing_revision_conflict)`; `mutate` re-reads
+the winner's document, replays the same pure mutation and commits its own
+change with no retry allowance to exhaust. `compare_and_swap` keeps the
+optimistic fence for whole-document callers: a genuine user edit still gets a
+typed 409, never a silent overwrite. Alternatives rejected: merging two whole
+documents (silently drops concurrent list edits), retrying the same stale
+document (lost update), or only renaming/silencing the log line (leaves the
+conflict unresolved). Verify
+`tests/model_routing/test_repository_mutate_commit.py` and
+`tests/model_routing/test_template_supply_races.py`.
+
+**Lane liveness is proved by the Attempt's own work (decision 2026-11-26).**
+Problem: `turn.create_pair` and `turn.queue.activate` called an Attempt live
+from `storage_generation_attempts.status IN ('pending','running')` alone,
+while `turn.recover` excluded `conversation-attempt:%` rows outright. A
+settlement that was refused or rolled back therefore left a `running` row
+whose bound Worker job had already reached a terminal state: no claim could
+resume it, every later Turn of the lane (a Coordinator wake included) was
+refused `turn_in_progress`, and nothing could ever settle it. Decision: one
+witness — the Attempt's `storage_worker_jobs` row is not in
+`WORKER_TERMINAL_STATES` (`_turns_core._finished_attempt_sql`) — is the
+single liveness input of both the fence and the sweep. An Attempt with an
+empty `task_id` stays live because it awaits dispatch, a claimed job stays
+live whatever its lease says, and `created_before_ms` still bounds the
+restart sweep's scope, so a sweep never settles work another process may
+still be executing. Alternatives rejected: an Attempt lease column (a second
+liveness authority beside the job's), settling dead rows inside the turn
+fence (settlement is not admission), and shortening the fence to status only
+with a retry (the wedge itself). Verify
+`tests/storage_authority_sql/test_turn_lane_witness.py` and
+`tests/storage/test_storage_authority_sql_contract.py::test_sidecar_turn_pair_enforces_lane_serialization`.
 
 **An engine code the taxonomy folds stays countable (2026-11-18).** Problem:
 the native engine's `invalid_request` (a request it refuses to admit, e.g. a
@@ -2778,6 +2953,10 @@ backend.
 progress, sustaining a timeout storm; one uninterrupted ~37 s scan restored millisecond reads.
 **Decision.** `lib/storage/warmup.py` runs representative replay-safe reads of conversation, record,
 task-results, timer and credential families in a **post-ready**, lifecycle-owned keeper thread.
+Owner-scoped conversation and timer probes carry the same explicit `user_id` the authority
+admits (minimum 1); those operations take no `tenant_id` because their SQL predicates are
+owner-only. Without it the authority rejected three probes per pass and the keeper reported
+three false WARNINGs at every boot and maintenance round.
 `TOFU_STORAGE_KEEP_WARM_INTERVAL_SECONDS` defaults to 300 s; zero disables periodic warming, not
 that initial pass. `TOFU_STORAGE_WARMUP_DEADLINE_SECONDS` (180 s) and
 `TOFU_STORAGE_WARMUP_BOOT_BUDGET_SECONDS` (600 s) retain per-op and initial-pass bounds.

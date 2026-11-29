@@ -6669,7 +6669,7 @@ def test_postgres_kill_reconnects_external_authority(tmp_path, monkeypatch):
     assert not (tmp_path / 'data' / 'pgdata').exists()
 
 
-def test_private_test_backend_selector_is_strict_and_personal_defaults_sqlite(
+def test_private_test_backend_selector_is_strict_and_explicit_sqlite_uses_sql_defaults(
         tmp_path, monkeypatch):
     from lib.storage_authority_sql import config as sidecar_config
 
@@ -6679,10 +6679,10 @@ def test_private_test_backend_selector_is_strict_and_personal_defaults_sqlite(
     monkeypatch.setenv('TOFU_STORAGE_PROJECT_ROOT', str(tmp_path))
     monkeypatch.setenv('TOFU_STORAGE_ALLOW_PROJECT_OVERRIDE', '1')
     monkeypatch.delenv('TOFU_STORAGE_TEST_BACKEND', raising=False)
-    # The repo-root .env can pin TOFU_PERSONAL_STORAGE_BACKEND=tofudb and an
-    # import-time dotenv load leaks it into this process; the personal-default
-    # assertion must not see a deployment-specific value.
-    monkeypatch.delenv('TOFU_PERSONAL_STORAGE_BACKEND', raising=False)
+    # This case owns SQL-authority pool/projection defaults, so it selects the
+    # SQL backend explicitly. The product default (native) is covered by
+    # tests/deploy/test_storage_authority_selection.py.
+    monkeypatch.setenv('TOFU_PERSONAL_STORAGE_BACKEND', 'sqlite')
     monkeypatch.delenv('TOFU_DEPLOYMENT_MODE', raising=False)
     monkeypatch.delenv('TOFU_STORAGE_SQLITE_READ_POOL', raising=False)
     monkeypatch.delenv(

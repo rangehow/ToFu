@@ -124,6 +124,16 @@ production_guard.guard_this_process(os.environ)
 _CLEARED_INHERITED_LIFECYCLE_ENV_NAMES = (
     _clear_inherited_lifecycle_environment(os.environ))
 
+# The suite exercises the SQL authority unless a test deliberately selects
+# native. This is the harness's explicit selection (the same value a user's
+# .env would carry), not a product default: without it every fixture would
+# inherit the production tofu-db default and need a certified engine. It is
+# cleared here rather than added to the lifecycle tuple because the dotenv
+# wrapper re-scrubs that tuple after every load, which must keep loading the
+# deployment's own backend selection from .env.
+os.environ.pop('TOFU_PERSONAL_STORAGE_BACKEND', None)
+os.environ['TOFU_PERSONAL_STORAGE_BACKEND'] = 'sqlite'
+
 # The application's boot loads this checkout's .env after the scrub above, and
 # that file names the running server's PORT; without this the scrub's whole
 # purpose is undone and the guard refuses every child the booted server starts.

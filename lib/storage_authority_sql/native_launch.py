@@ -19,11 +19,45 @@ from lib.storage_authority_sql.projection_paths import (
 )
 
 
+class FreshAuthorityRefused(RuntimeError):
+    """An empty native authority cannot be created without hiding source data."""
+
+
 def _native_fastpath_namespace(authority: Path) -> str:
     """Source-path namespace shared with the native storage contract."""
     import hashlib
 
     return hashlib.sha256(str(authority.resolve()).encode('utf-8')).hexdigest()
+
+
+def _refuse_unimported_sqlite(authority: Path) -> None:
+    """Refuse a native authority that would hide an unimported SQLite store.
+
+    An absent or still-empty native authority proves no import completed. If
+    the sibling SQLite authority holds bytes, the only safe next step is the
+    offline import; ``tofu-db init``/``serve`` must not make the SQLite
+    history invisible. A native authority with content is admitted unchanged.
+    """
+    from runtime_guards import sqlite_authority_bytes, tofudb_authority_has_data
+
+    if tofudb_authority_has_data(authority):
+        return
+    # A relocated authority keeps its content in the fastpath shadow; its
+    # local stores may be empty, but it is not a fresh install.
+    if (os.path.lexists(authority / 'FASTPATH')
+            or os.path.lexists(authority / 'FASTPATH_PENDING')):
+        return
+    sqlite_bytes = sqlite_authority_bytes(authority.parent)
+    if sqlite_bytes is None:
+        return
+    held = ('could not be inspected' if sqlite_bytes < 0
+            else f'holds {sqlite_bytes} bytes')
+    raise FreshAuthorityRefused(
+        'refusing to start an empty native authority: an existing '
+        f'SQLite authority {held}. Import it first '
+        '(docs/runbooks/TOFUDB_CUTOVER.md) and restart, or select '
+        'TOFU_PERSONAL_STORAGE_BACKEND=sqlite. Startup never creates an '
+        'empty native authority beside an existing SQLite installation.')
 
 
 def _bootstrap_fresh_authority(binary: str, authority: Path) -> None:
@@ -39,6 +73,7 @@ def _bootstrap_fresh_authority(binary: str, authority: Path) -> None:
     if authority.exists():
         raise RuntimeError(
             'native authority is absent; complete offline migration first')
+    _refuse_unimported_sqlite(authority)
     namespace = _native_fastpath_namespace(authority)
     shadow = authority.parent / 'tofudb-fastpath-shadow' / namespace
     local_base = os.environ.get('TOFU_DB_FASTPATH_DIR', '').strip()
@@ -99,6 +134,44 @@ def _durability_args() -> list:
     return args
 
 
+def _run_windows_engine(command: list[str]) -> int:
+    """Join the child with the supervisor's original control/log pipes."""
+    import _winapi
+    from contextlib import ExitStack
+    import msvcrt
+
+    from lib.runtime.windows_job import WindowsJob
+
+    # CRT exec cannot carry a Windows byte-range lease into a different
+    # PID. This wrapper keeps it while the job owns the writer's lifetime.
+    _lifetime_job = WindowsJob()
+    current = _winapi.GetCurrentProcess()
+    with ExitStack() as cleanup:
+        streams = {}
+        for name, identifier, flags in (
+            ('stdin', _winapi.STD_INPUT_HANDLE, os.O_RDONLY),
+            ('stdout', _winapi.STD_OUTPUT_HANDLE, os.O_WRONLY),
+            ('stderr', _winapi.STD_ERROR_HANDLE, os.O_WRONLY),
+        ):
+            # Windowed PyInstaller leaves sys.{stdin,stdout,stderr} unset.
+            # An explicit handle list still preserves EOF and readiness when
+            # CREATE_NO_WINDOW starts the engine without a console.
+            inherited = _winapi.GetStdHandle(identifier)
+            if inherited is None:
+                raise OSError(f'Windows storage launch did not inherit {name}')
+            duplicate = _winapi.DuplicateHandle(
+                current, inherited, current, 0, False, _winapi.DUPLICATE_SAME_ACCESS)
+            try:
+                descriptor = msvcrt.open_osfhandle(duplicate, flags | os.O_BINARY)
+            except BaseException:
+                _winapi.CloseHandle(duplicate)
+                raise
+            cleanup.callback(os.close, descriptor)
+            streams[name] = descriptor
+        return subprocess.run(command, creationflags=subprocess.CREATE_NO_WINDOW,
+                              **streams).returncode
+
+
 def main() -> None:
     args = sys.argv[1:]
     if len(args) not in (3, 4):
@@ -114,6 +187,7 @@ def main() -> None:
 
         data_dir = Path(data_root()).resolve()
     authority = data_dir / 'tofudb-authority'
+    _refuse_unimported_sqlite(authority)
     if not authority.is_dir():
         _bootstrap_fresh_authority(binary, authority)
     # A supervisor-provided fourth argument pins the launch snapshot: a save
@@ -189,11 +263,35 @@ def main() -> None:
                 'shadow_dir': str(authority.parent / 'tofudb-fastpath-shadow' / namespace),
             })
         lease.publish_storage_locator(locator)
+        if os.name == 'nt':
+            raise SystemExit(_run_windows_engine(command))
         lease.inherit_across_exec()
         os.execv(binary, command)
     finally:
         lease.release()
 
 
+def _refuse_startup(message: str) -> None:
+    """Publish the refusal on the parent control channel, then fail."""
+    import json
+
+    from lib.storage.startup_control import STARTUP_ERROR_TYPE
+
+    try:
+        sys.stdout.write(json.dumps({
+            'type': STARTUP_ERROR_TYPE,
+            'code': 'database_unavailable',
+            'diagnostic': message[:500],
+            'retryable': False,
+        }, separators=(',', ':')) + '\n')
+        sys.stdout.flush()
+    except OSError:
+        pass
+
+
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except FreshAuthorityRefused as exc:
+        _refuse_startup(str(exc))
+        raise

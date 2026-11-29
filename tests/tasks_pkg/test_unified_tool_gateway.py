@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 
 import pytest
@@ -11,6 +12,7 @@ import lib.tools.gateway as tool_gateway
 from lib.llm._sse_core import prepare_request
 from lib.tasks_pkg.tool_dispatch.api import parse_tool_calls
 from lib.tools.gateway import (
+    EXECUTE_NAME,
     EXECUTE_TOOLS_NAME,
     SEARCH_TOOLS_NAME,
     full_wire_tools,
@@ -95,29 +97,47 @@ def test_gateway_shortens_display_text_and_says_so_in_the_receipt():
 
 def test_gateway_schema_teaches_search_execute_and_javascript_precisely():
     schemas = gateway_tool_schemas()
-    assert _names(schemas) == [SEARCH_TOOLS_NAME, EXECUTE_TOOLS_NAME]
+    assert _names(schemas) == [SEARCH_TOOLS_NAME, EXECUTE_NAME]
     search = schemas[0]['function']
-    execute = schemas[1]['function']
-    assert 'This only finds tools' in search['description']
-    assert 'call execute_tools' in search['description']
+    batch = schemas[1]['function']
+    assert 'only finds tools' in search['description']
+    assert 'call `execute`' in search['description']
+    assert '`arguments` matching the returned `arguments_schema`' in search['description']
     search_properties = search['parameters']['properties']
     assert search_properties['query']['maxLength'] == 512
     assert search_properties['namespace']['maxLength'] == 128
     assert search_properties['cursor']['maxLength'] == 128
-    assert set(execute['parameters']['properties']) == {'calls', 'execution'}
-    assert execute['parameters']['properties']['calls']['maxItems'] == 16
-    assert 'direct tools for single actions' in execute['description']
-    assert 'inspect prior results before dependent calls' in execute['description']
+    properties = batch['parameters']['properties']
+    assert set(properties) == {'calls', 'input'}
+    assert properties['calls']['maxItems'] == 16
+    assert not re.search(r'\b(?:JS|JavaScript)\b', batch['description'])
+    assert 'permissions' in batch['description'].lower()
+    assert 'approvals' in batch['description'].lower()
+    assert batch['parameters']['additionalProperties'] is False
+
+    program = gateway_tool_schemas(include_program_action=True)[1]['function']
+    assert program['name'] == EXECUTE_NAME
+    assert set(program['parameters']['properties']) == {'calls', 'input'}
+    description = program['description']
+    assert re.search(r'\b(?:JS|JavaScript)\b', description)
+    assert 'tools.invoke(name,args)' in description
+    assert 'Promise.all' in description
+    assert 'permissions' in description.lower()
+    assert 'approvals' in description.lower()
+    assert 'No imports/timers/files/processes/network' in description
+
+    # Legacy program calls still have a compiled replay contract.
     from lib.tools.gateway import execute_program_schema
     code = execute_program_schema()['function']
     assert set(code['parameters']['properties']) == {'code'}
     assert code['parameters']['required'] == ['code']
     assert code['parameters']['additionalProperties'] is False
-    assert 'tools.invoke(name,args)' in code['description']
-    assert 'Promise.all' in code['description']
-    assert 'permissions' in code['description'].lower()
-    assert 'approvals' in code['description'].lower()
-    assert 'No imports/timers/files/processes/network' in code['description']
+
+
+@pytest.mark.parametrize('terms', [('direct', 'single'), ('inspect', 'dependent')])
+def test_batch_gateway_preserves_single_and_dependent_call_guidance(terms):
+    description = gateway_tool_schemas()[1]['function']['description'].lower()
+    assert all(term in description for term in terms)
 
 
 @pytest.mark.parametrize('name', ['hidden_tool'])
@@ -150,13 +170,41 @@ def test_named_tool_choice_restores_only_its_live_authorized_schema(name):
 
 def test_search_result_names_the_stable_execution_gateway():
     result = search_executable_catalog([_tool('read_doc')], 'read document')
-    assert result['execute_with'] == EXECUTE_TOOLS_NAME
-    assert result['notice'] == (
+    assert result['execute_with'] == EXECUTE_NAME
+    assert 'Call execute' in result['notice']
+    assert 'arguments_schema' in result['notice']
+    assert 'execute_tools' not in result['notice']
+    empty = search_executable_catalog([], 'read document')
+    assert empty['execute_with'] == EXECUTE_NAME
+    assert empty['notice'] == result['notice']
+    legacy = search_executable_catalog(
+        [_tool('read_doc')], 'read document',
+        execution_gateway=EXECUTE_TOOLS_NAME)
+    assert legacy['execute_with'] == EXECUTE_TOOLS_NAME
+    assert legacy['notice'] == (
         "Call execute_tools with a result's exact name and arguments matching "
         'arguments_schema.')
-    empty = search_executable_catalog([], 'read document')
-    assert empty['execute_with'] == EXECUTE_TOOLS_NAME
-    assert empty['notice'] == result['notice']
+
+
+def test_batch_only_search_notice_does_not_offer_disabled_javascript(monkeypatch):
+    from lib.tasks_pkg.handlers import tool_gateway as handler
+
+    monkeypatch.setattr(handler, '_finalize', lambda *args, **kwargs: None)
+    monkeypatch.setattr(handler, 'audit_search_outcome', lambda *args, **kwargs: None)
+    monkeypatch.setattr(handler, '_with_capability_availability',
+                        lambda result, *args, **kwargs: result)
+    task = {'id': 'batch-search', '_userId': 1, 'model': 'test',
+            '_ptc_local': {'tier': 'batch'},
+            '_executable_tool_catalog': [_tool('read_doc')],
+            '_tool_schema': gateway_tool_schemas()}
+    _, content, aborted = handler.handle_search_tools(
+        task, {}, SEARCH_TOOLS_NAME, 'search-1', {'query': 'read_doc'},
+        1, {'llmRound': 0}, {'tools': {'programmaticCalling': 'on'}}, None, False)
+    result = json.loads(content)
+    assert not aborted and result['status'] == 'ok'
+    assert result['execute_with'] == EXECUTE_NAME
+    assert 'calls' in result['notice']
+    assert not re.search(r'\b(?:JS|JavaScript)\b', result['notice'])
 
 
 def _mcp_namespace_map(catalog):
@@ -916,10 +964,10 @@ def test_model_wire_uses_fixed_gateway_only_when_local_discovery_is_needed():
     policies = {f'tool_{index}': 'searchable' for index in range(12)}
     assert _names(local_wire_tools(
         large, discovery_policy_by_name=policies)) == [
-            SEARCH_TOOLS_NAME, EXECUTE_TOOLS_NAME]
+            SEARCH_TOOLS_NAME, EXECUTE_NAME]
 
     assert _names(gateway_tool_schemas()) == [
-        SEARCH_TOOLS_NAME, EXECUTE_TOOLS_NAME]
+        SEARCH_TOOLS_NAME, EXECUTE_NAME]
     assert gateway_tool_schemas(include_search=False) == []
 
 
@@ -949,7 +997,7 @@ def test_small_latched_projection_keeps_search_for_large_authority_catalog():
         base_url='https://compatible.example/v1')
 
     assert _names(plan.body['tools']) == [
-        'read_doc', SEARCH_TOOLS_NAME, EXECUTE_TOOLS_NAME]
+        'read_doc', SEARCH_TOOLS_NAME, EXECUTE_NAME]
 
 
 def test_provider_boundary_uses_latched_wire_catalog_not_live_authority():
@@ -990,25 +1038,32 @@ def test_local_wire_bytes_ignore_live_authority_changes_after_latch():
 
     assert before.body['tools'] == after.body['tools']
     assert _names(after.body['tools']) == [
-        'tool_0', SEARCH_TOOLS_NAME, EXECUTE_TOOLS_NAME]
+        'tool_0', SEARCH_TOOLS_NAME, EXECUTE_NAME]
 
 
-def test_hidden_execute_gateway_is_admitted_when_model_guesses_it():
+@pytest.mark.parametrize('gateway_name,arguments', [
+    (EXECUTE_NAME, '{"calls":[{"name":"read_doc","arguments":{}}]}'),
+    (EXECUTE_TOOLS_NAME, '{"calls":[{"name":"read_doc","arguments":{}}]}'),  # Historical replay.
+    ('execute_program', '{"code":"return 1;"}'),  # Historical program replay.
+])
+def test_hidden_or_legacy_execute_gateway_is_admitted(gateway_name, arguments):
     """The wrapper costs no schema tokens but a correctly shaped call works."""
     from lib.tasks_pkg.tool_dispatch._labels import _known_tool_names
+    from lib.tasks_pkg.orchestrator._tool_assembly_prep import attach_gateway_contract_documents
 
     task = {
-        'id': 'task-no-execute-wrapper',
+        'id': 'task-no-execute-wrapper', '_userId': 1, '_transientRuntime': True,
         '_executable_tool_catalog': [_tool('read_doc')],
-        '_tool_gateway_names': [EXECUTE_TOOLS_NAME, SEARCH_TOOLS_NAME],
+        '_toolContractDocumentsByName': {},
     }
-    assert EXECUTE_TOOLS_NAME in _known_tool_names(task)
-    # Schema-less recovery still preserves the registered gateway path.
-    assert EXECUTE_TOOLS_NAME in _known_tool_names({'id': 'bare-task'})
+    assert attach_gateway_contract_documents(task, 'local')
+    assert {EXECUTE_NAME, SEARCH_TOOLS_NAME} <= set(task['_tool_gateway_names'])
+    # Schema-less recovery still preserves registered replay paths.
+    assert gateway_name in _known_tool_names({'id': 'bare-task'})
 
     assistant = {'content': '', 'tool_calls': [{
         'id': 'new-wrapper-call', 'type': 'function',
-        'function': {'name': EXECUTE_TOOLS_NAME, 'arguments': '{"calls":[]}'},
+        'function': {'name': gateway_name, 'arguments': arguments},
     }]}
     live = {
         **task, 'convId': 'conv-no-execute-wrapper', 'model': 'test',
@@ -1020,12 +1075,13 @@ def test_hidden_execute_gateway_is_admitted_when_model_guesses_it():
     assert len(parsed) == 1
     assert parsed[0][6] is None
     assert parsed[0][5].get('status') != 'rejected'
+    assert gateway_name in _known_tool_names(task)
 
     from lib.tools.registry import all_specs
     gateway_spec = next(spec for spec in all_specs()
                         if spec.key == 'tool_gateway')
     assert gateway_spec.provides == frozenset({
-        SEARCH_TOOLS_NAME, EXECUTE_TOOLS_NAME, 'execute_program'})
+        SEARCH_TOOLS_NAME, EXECUTE_NAME, EXECUTE_TOOLS_NAME, 'execute_program'})
 
 
 def test_round_assembly_admits_hidden_execute_without_exposing_schema(
@@ -1035,7 +1091,7 @@ def test_round_assembly_admits_hidden_execute_without_exposing_schema(
         prep, '_assemble_tool_list',
         lambda *_args, **_kwargs: ([_tool('read_doc')], True))
     task = {'id': 'task-assembly', 'convId': 'conv-assembly',
-            'messages': []}
+            '_userId': 1, '_transientRuntime': True, 'messages': []}
     mcfg = {
         'project_path': '', 'project_enabled': False,
         'search_mode': 'multi', 'search_enabled': True,
@@ -1046,8 +1102,9 @@ def test_round_assembly_admits_hidden_execute_without_exposing_schema(
     }
     prep.assemble_round_tools({}, task, mcfg)
 
-    assert set(task['_tool_gateway_names']) == {
-        EXECUTE_TOOLS_NAME, SEARCH_TOOLS_NAME, 'execute_program'}
+    assert {EXECUTE_NAME, SEARCH_TOOLS_NAME} <= set(task['_tool_gateway_names'])
+    assert {EXECUTE_NAME, EXECUTE_TOOLS_NAME, 'execute_program'} <= set(
+        task['_toolContractDocumentsByName'])
 
 
 def test_execute_gateway_has_quiet_display(caplog):
@@ -1095,8 +1152,9 @@ def test_guessed_execute_gateway_runs_normalized_children(monkeypatch):
     assert seen[0]['_normalized_arguments'] == {'count': 3}
 
 
+@pytest.mark.parametrize('gateway_name', [EXECUTE_NAME, EXECUTE_TOOLS_NAME])
 def test_execute_gateway_receipts_handle_kimi_recycled_ids_and_stay_bounded(
-        monkeypatch):
+        monkeypatch, gateway_name):
     from lib.tasks_pkg.handlers import tool_gateway as handler
 
     executed = []
@@ -1123,8 +1181,10 @@ def test_execute_gateway_receipts_handle_kimi_recycled_ids_and_stay_bounded(
     }
 
     def invoke(count, llm_round, *, call_id='execute_tools_0'):
-        return handler.handle_execute_tools(
-            task, {}, EXECUTE_TOOLS_NAME, call_id,
+        dispatch = (handler.handle_execute if gateway_name == EXECUTE_NAME
+                    else handler.handle_execute_tools)
+        return dispatch(
+            task, {}, gateway_name, call_id,
             {'calls': [{'name': 'scale', 'arguments': {'count': count}}]},
             llm_round + 1, {'llmRound': llm_round}, {}, None, False)[1]
 
@@ -1181,7 +1241,8 @@ def test_gateway_synthetic_round_allocator_ignores_malformed_rows():
     assert _gateway_round_base(task) == 8_700_005
 
 
-def test_execute_gateway_replay_preserves_error_verdict(monkeypatch):
+@pytest.mark.parametrize('gateway_name', [EXECUTE_NAME, EXECUTE_TOOLS_NAME])
+def test_execute_gateway_replay_preserves_error_verdict(monkeypatch, gateway_name):
     from lib.tasks_pkg.handlers import tool_gateway as handler
 
     verdicts = []
@@ -1196,9 +1257,11 @@ def test_execute_gateway_replay_preserves_error_verdict(monkeypatch):
     args = {'calls': [{
         'name': 'missing_tool', 'arguments': {},
     }]}
+    dispatch = (handler.handle_execute if gateway_name == EXECUTE_NAME
+                else handler.handle_execute_tools)
     for _attempt in range(2):
-        _tc_id, content, _aborted = handler.handle_execute_tools(
-            task, {}, EXECUTE_TOOLS_NAME, 'execute_tools_0', args,
+        _tc_id, content, _aborted = dispatch(
+            task, {}, gateway_name, 'execute_tools_0', args,
             1, {'llmRound': 0}, {}, None, False)
         assert json.loads(content)['status'] == 'error'
 
@@ -1523,13 +1586,14 @@ def test_provider_boundary_injects_execute_only_for_local_search():
         {**base, '_tool_search_mode': 'local'}, api_protocol='openai',
         base_url='https://compatible.example/v1')
     assert _names(local.body['tools']) == [
-        SEARCH_TOOLS_NAME, EXECUTE_TOOLS_NAME]
+        SEARCH_TOOLS_NAME, EXECUTE_NAME]
 
     full = prepare_request(
         {**base, '_tool_search_mode': 'off'}, api_protocol='openai',
         base_url='https://compatible.example/v1')
     assert _names(full.body['tools']) == _names(catalog)
-    assert EXECUTE_TOOLS_NAME not in _names(full.body['tools'])
+    assert not {EXECUTE_NAME, EXECUTE_TOOLS_NAME, 'execute_program'} & set(
+        _names(full.body['tools']))
 
 
 @pytest.mark.parametrize('mode,backend', [
@@ -1558,7 +1622,7 @@ def test_official_routes_get_local_search_and_no_hosted_fields(
         '_tool_search_mode': 'auto',
     }, api_protocol=api_protocol, base_url=base_url)
     assert _names(plan.body['tools']) == [
-        SEARCH_TOOLS_NAME, EXECUTE_TOOLS_NAME]
+        SEARCH_TOOLS_NAME, EXECUTE_NAME]
     wire = json.dumps(plan.body.wire_body())
     for hosted in ('defer_loading', 'tool_search_tool_bm25',
                    '"type": "tool_search"', '"type": "namespace"'):

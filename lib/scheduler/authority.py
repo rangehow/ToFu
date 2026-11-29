@@ -356,7 +356,7 @@ _OWNER_ROW_REMEDY = {
     'worker': 'Ask your Coordinator; only the owner, or the Global Router under the owner\u2019s delegation, '
               'controls it.',
     'coordinator': 'Ask the owner, or the Global Router, which may pause or resume it under the owner\u2019s '
-                   'delegation (\u201cAct for me\u201d).',
+                   'standing delegation.',
     'router': 'Pause or resume it under the owner\u2019s delegation: pass owner_delegation (the reason and the '
               'owner trigger) and an idempotency_key.',
 }

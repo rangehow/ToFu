@@ -54,6 +54,7 @@ Dependencies: turn_lifecycle (answer evidence), storage (record CAS).
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import json
@@ -233,6 +234,28 @@ def _answerable_by_human_turn(value, conversation_id, lane_id, ordinal):
     return (not value.get('answeredAt') and not value.get('blocking')
             and value.get('coordinatorId') == conversation_id and value.get('laneId') == lane_id
             and type(value.get('ordinal')) is int and value['ordinal'] < ordinal)
+
+
+def read_question(owner, guidance_id, *, coordinator_ids, client=None):
+    """One recorded owner question ``guidance_id`` asked by ``coordinator_ids``, or None.
+
+    The lookup is exact per (owner, coordinator, guidance id) record and only
+    those coordinators: a caller attributing an answer never reaches another
+    project's or another owner's question.
+    """
+    owner = require_user_id(owner, context='owner questions')
+    if not isinstance(guidance_id, str) or not guidance_id:
+        return None
+    client = _client(client)
+    for coordinator_id in coordinator_ids:
+        if not isinstance(coordinator_id, str) or not coordinator_id:
+            continue
+        current = client().query('record.get', {
+            'namespace': NAMESPACE, 'key': _key(owner, coordinator_id, guidance_id)})
+        value = current.get('value') if isinstance(current, Mapping) else None
+        if isinstance(value, Mapping) and value.get('guidanceId') == guidance_id:
+            return dict(value)
+    return None
 
 
 def answer_lane_questions(owner, conversation_id, *, lane_id, ordinal, client=None):
@@ -641,4 +664,5 @@ def _project_hint(owner, value):
 
 
 __all__ = ['NAMESPACE', 'LANE_SCANS', 'LaneScan', 'LaneScans', 'QuestionNotConfirmable', 'QuestionNotWithdrawable',
-           'answer_lane_questions', 'confirm_default', 'open_questions', 'record_question', 'withdraw_question']
+           'answer_lane_questions', 'confirm_default', 'open_questions', 'read_question', 'record_question',
+           'withdraw_question']

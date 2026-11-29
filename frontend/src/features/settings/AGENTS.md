@@ -13,6 +13,9 @@
   `client-downloads.ts` owns desktop/mobile release-card projection.
   `model-routing-authority.ts` owns routing reads, draft/CAS state and
   serialized persistence through those existing live bindings.
+  A never-loaded editor (null document) is not a draft: preserveDraft and
+  keepDirtyDraft reads must load and adopt the committed authority on a fresh
+  page, so subscription cards cannot project a saved login as signed out.
   Credential replacements use the same queue and settle each acknowledged key
   before refreshing the complete authority; Save never clears the whole draft.
 - `save-export.ts` coordinates the Settings save. `save-input.ts` captures
@@ -45,18 +48,60 @@
   close; committed routing refreshes preserve current drafts and credentials.
   `codex-shared-login.ts` captures separate commit and presentation callbacks.
   Device observation is per provider; a card retires only its own.
-- `subscription-navigation.ts` owns the brand directory, focus and selection;
-  `oauth-accounts.ts` mounts the revisioned inventory only in ChatGPT detail.
-  The directory reads rendered badges, never provider credentials or endpoints.
-  Entering Antigravity detail asks `antigravity-card.ts` to prepare a missing CLI;
-  overview status reads never install. Accepted installation settles after close,
-  but its notice only paints the original mount.
+- `subscription-usage.ts` owns the local usage record presentation: one
+  `/api/v4/oauth/usage` read per opening paints the subscription-level value
+  ranking, tile summaries and per-login detail blocks (public-price equivalent,
+  14-day chart). Effective unit cost = monthly price (per connected account) ÷
+  last-30-day local tokens; only a known, unambiguous published price ranks,
+  and every missing or ambiguous field stays visible as `Unknown` with what is
+  needed. Provider meters are a second, independent read:
+  `/api/v4/oauth/usage/quotas` runs once per opening in the background, its
+  last successful reading is retained across openings, and every detail open
+  reads that shared projection instead of asking again. While it loads the
+  quota cell says `Reading…`; a failure names the reason and offers a retry
+  without hiding the local record. It reads only projections, never
+  credentials; container observers re-paint retained summaries when the
+  directory or plan presenters rebuild their lists. Start with
+  `subscription-usage.test.ts`, then
+  `tests/frontend/test_settings_subscription_directory_browser.py` and
+  `test_settings_subscription_progressive_browser.py`.
+- `subscription-navigation.ts` owns the unified subscription directory, focus
+  and selection. It merges static OAuth/local detail cards and directory-driven
+  plan cards into one grid, mirrors only rendered name/status, and prepares a
+  plan's account inventory on first open (`preparePlanDetail`). The directory
+  reads rendered badges, never provider credentials or endpoints. Entering
+  Antigravity detail asks `antigravity-card.ts` to install a missing CLI or
+  re-verify the ready account; overview status reads never install or bind.
+  Accepted installation settles after close, but its notice only paints the
+  original mount.
+- `antigravity-card.ts` owns the Subscription Login account card: official
+  CLI status/install, ACP connect and possession verification, ACP logout,
+  the CLI model count and the explicit `cli_usage_only` quota statement. It
+  records only a non-secret `local_cli` account binding; the Google token
+  stays in the CLI keyring. `antigravity-prompt-card.ts` owns the one-off
+  prompt card mounted by the MCP tab; it never signs in, installs, binds or
+  persists an account, and points account work at the subscription card.
+  Start with `tests/frontend/test_settings_antigravity_browser.py` and
+  `tests/oauth/test_subscription_account_lifecycle.py`.
+- `oauth-accounts.ts` mounts the revisioned account inventory for any
+  subscription: Codex uses the existing browser/device flow; every plan key uses
+  Add account → verified key → independent credential. The inventory read is
+  the fast local projection and paints immediately; it consumes
+  `subscription-usage.ts`'s shared provider reading (loading, retained and
+  failed states stay distinct) instead of issuing its own usage request.
+  `oauth-account-view.ts` owns the shared rows, alias/default/remove commands,
+  per-account quota meters and key replacement form. Account rows sit under a disclosure whose summary
+  carries the subscription-level account count, total local tokens and tightest
+  quota reading; the disclosure is open by default so existing account actions
+  stay visible. `subscription-plans.ts` owns the directory read and plan detail
+  cards, mounts accounts lazily, and never stages a second Provider for a second
+  key. Start with
+  `tests/providers/test_subscription_settings_cards.py` and
+  `tests/frontend/test_settings_plan_accounts_browser.py`, then the Codex
+  account API browser test and the Kimi scenarios of
+  `test_settings_import_oauth_lifecycle.py`.
 - `kimi-code-login.ts` owns the Kimi Code card (device sign-in, status,
-  sign-out). `subscription-plans.ts` owns the coding-plan key cards, one per
-  `subscription` provider template: Connect stages through the existing Provider
-  add command, Disconnect through `prepareProviderRemoval`. Start with
-  `tests/providers/test_subscription_settings_cards.py`, then the Kimi scenarios
-  of `test_settings_import_oauth_lifecycle.py`.
+  sign-out).
 - `speech-provider.ts` owns pure STT projection, activation and bundle policy;
   `speech.ts` owns form intent and view lifetime. Save commands enter the
   shared routing queue with explicit draft-persistence policy; no private

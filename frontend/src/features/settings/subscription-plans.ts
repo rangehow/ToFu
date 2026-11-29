@@ -1,59 +1,41 @@
-/** Settings → Subscription sign-in plan-key cards (vendor coding plans).
- * Entry: subscriptionPlans.refresh/close. One card per provider template of
- * category 'subscription' — the template is the only roster and endpoint
- * source. Connect hands the compiled template and the pasted key to the
- * common Provider add command (the same stage the 服务商 template picker
- * uses); disconnect is the ordinary Provider removal. Status projects the
- * committed routing authority; no plan list or credential lives here.
+/** Settings → Subscription detail for plan-key subscriptions.
+ *
+ * The directory is the only source of plan identity, links and connection
+ * state. A plan card owns one generic account inventory: every account is an
+ * independent plan key, and removing the last one disconnects the provider.
  */
 import {featureRegistry} from '../../feature-registry';
 import {t} from '../../i18n';
 import {brandIconHtml} from '../../core/model-brand-icons';
-import {createButton} from '../../ui/button';
-import type {ModelRoutingDocument, ProviderDeleteResponse} from '../../api/api-v1-model-routing.generated';
-import {loadModelRoutingAuthority, runModelRoutingMutation, type ModelRoutingMutationResult} from './model-routing-authority';
-import {prepareProviderRemoval} from './provider-mutations';
+import {request} from '../../api/transport';
+import {createOAuthAccountClient, type directory, type subscription} from '../../api/oauth-accounts.generated';
+import {mountSubscriptionAccounts, unmountSubscriptionAccounts} from './oauth-accounts';
 
-interface PlanTemplate {
-  key: string;
-  name?: string;
-  brand?: string;
-  category?: string;
-  catalog_source?: {url?: string};
-  subscription?: {key_console_url?: string};
-}
-/** The retained Provider view's add command, passed by the OAuth bridge. */
-export interface SubscriptionPlanPorts {
-  stage(bundle: unknown, apiKey: string): Promise<boolean>;
-}
 interface Globals {
-  Api: {
-    providers: {
-      templates(): Promise<unknown>;
-      compileTemplate(key: string): Promise<{provider_bundle?: unknown} | null>;
-    };
-    modelRouting: {deleteProvider(providerId: string, revision: number): Promise<ProviderDeleteResponse | null>};
-  };
-  _stgModelRouting?: ModelRoutingDocument | null;
-  _renderModelRoutingTabs?: () => void;
-  showConfirm(message: string, options?: {danger: boolean}): Promise<boolean>;
-  showAlert(message: string): unknown;
+  _stgModelRouting?: {providers: Array<{provider_id: string}>; provider_accesses: Array<{provider_id: string; provider_access_id: string}>; offerings: Array<{provider_access_id: string; identity_state?: string; model?: {creator_id: string; model_id: string}}>};
 }
 const globals = () => featureRegistry as unknown as Globals;
 
+/** Directory read seam; the browser uses the canonical API path. */
+export interface SubscriptionPlanPorts {
+  directory?(): Promise<directory>;
+}
+
 let generation = 0;
+let specs: subscription[] = [];
 let ports: SubscriptionPlanPorts | null = null;
-// One plan command at a time; a reopened panel starts a new generation.
-let pending = false;
 
 function container(): HTMLElement | null { return document.getElementById('oauthPlanKeyCards'); }
 
-function connectedModels(key: string): number | null {
+/** Identified Models, the same projection as the provider card badge. */
+export function connectedModels(key: string): number | null {
   const routing = globals()._stgModelRouting;
   if (!routing?.providers.some(row => row.provider_id === key)) return null;
   const accesses = new Set(routing.provider_accesses.filter(row => row.provider_id === key)
     .map(row => row.provider_access_id));
-  return routing.offerings.filter(row => accesses.has(row.provider_access_id)).length;
+  return new Set(routing.offerings.filter(row => accesses.has(row.provider_access_id)
+      && row.identity_state === 'confirmed' && !!row.model)
+    .map(row => `${row.model!.creator_id}::${row.model!.model_id}`)).size;
 }
 
 function link(href: string | undefined, label: string): HTMLAnchorElement | null {
@@ -66,150 +48,129 @@ function link(href: string | undefined, label: string): HTMLAnchorElement | null
   return anchor;
 }
 
-function card(template: PlanTemplate): HTMLElement {
-  const models = connectedModels(template.key);
+function badgeText(summary: {total: number; ready: number} | null): string {
+  if (!summary || summary.total <= 0) return t('settings.oauthNotLoggedIn');
+  return summary.ready === summary.total
+    ? t('settings.subscriptionAccountCount', {n: summary.total})
+    : t('settings.subscriptionAccountCountReady', {n: summary.total, ready: summary.ready});
+}
+
+function card(spec: subscription): HTMLElement {
   const root = document.createElement('div');
-  root.className = 'oauth-provider-card';
-  root.dataset.planKey = template.key;
-  root.dataset.subscriptionBrand = template.brand || 'generic';
-  root.id = `oauthPlanDetail-${template.key}`;
+  root.className = 'oauth-provider-card oauth-plan-detail';
+  root.dataset.planKey = spec.provider;
+  root.dataset.subscriptionBrand = spec.brand || 'generic';
+  root.dataset.subscriptionMethod = 'plan_key';
+  root.id = `oauthPlanDetail-${spec.provider}`;
   root.hidden = true;
   const header = document.createElement('div');
   header.className = 'oauth-provider-header';
   const icon = document.createElement('span');
+  icon.className = 'oauth-provider-icon';
   icon.setAttribute('aria-hidden', 'true');
-  icon.innerHTML = brandIconHtml(template.brand || 'generic', 20);
+  icon.innerHTML = brandIconHtml(spec.brand || 'generic', 22);
   const name = document.createElement('h3');
   name.className = 'oauth-provider-name';
   name.tabIndex = -1;
-  name.textContent = template.name || template.key;
+  name.textContent = spec.name || spec.provider;
+  const method = document.createElement('span');
+  method.className = 'oauth-account-method';
+  method.textContent = t('settings.subscriptionAccountMethodKey');
   const badge = document.createElement('span');
-  badge.className = 'oauth-status-badge' + (models === null ? '' : ' authenticated');
-  badge.textContent = models === null ? t('settings.oauthNotLoggedIn')
-    : t('settings.oauthModelsReady', {n: models});
+  badge.className = 'oauth-status-badge' + (spec.connected ? ' authenticated' : '');
+  badge.textContent = badgeText(spec.connected
+    ? {total: spec.account_count, ready: spec.ready_account_count} : null);
   const actions = document.createElement('div');
   actions.className = 'oauth-provider-actions';
-  header.append(icon, name, badge, actions);
+  header.append(icon, name, method, badge, actions);
 
   const links = document.createElement('p');
   links.className = 'oauth-provider-desc';
-  for (const anchor of [link(template.subscription?.key_console_url, t('settings.subscriptionPlanGetKey')),
-    link(template.catalog_source?.url, t('settings.subscriptionPlanTerms'))]) {
+  for (const anchor of [link(spec.key_console_url, t('settings.subscriptionPlanGetKey')),
+    link(spec.terms_url, t('settings.subscriptionPlanTerms'))]) {
     if (anchor) links.append(anchor, document.createTextNode(' '));
   }
   root.append(header, links);
 
-  if (models === null) {
-    const row = document.createElement('div');
-    row.className = 'oauth-plan-key-row';
-    const input = document.createElement('input');
-    input.type = 'password';
-    input.className = 'ui-input';
-    input.autocomplete = 'off';
-    input.placeholder = t('settings.subscriptionPlanKeyPlaceholder');
-    input.setAttribute('aria-label', `${template.name || template.key} — ${t('settings.subscriptionPlanKeyPlaceholder')}`);
-    const button = createButton({label: t('settings.subscriptionPlanConnect'), variant: 'primary', size: 'sm',
-      onClick: () => { void connect(template, input, button); }});
-    row.append(input, button);
-    root.append(row);
-  } else {
-    const button = createButton({label: t('settings.oauthDisconnect'), variant: 'danger', size: 'sm',
-      onClick: () => { void disconnect(template, button); }});
-    actions.append(button);
-  }
+  const accounts = document.createElement('div');
+  accounts.className = 'oauth-plan-accounts';
+  accounts.id = `oauthPlanAccounts-${spec.provider}`;
+  root.append(accounts);
+  root.dataset.accountBadge = '1';
+  // The inventory is mounted on first open, never for every card in the grid.
+  (root as HTMLElement & {prepareAccounts?: () => void}).prepareAccounts = () => {
+    if (accounts.dataset.mounted === '1') return;
+    accounts.dataset.mounted = '1';
+    mountSubscriptionAccounts(accounts, {
+      provider: spec.provider, method: 'api_key', multiAccount: true, manage: true,
+      onInventory(summary) {
+        badge.textContent = badgeText({total: summary.total, ready: summary.ready});
+        badge.className = 'oauth-status-badge'
+          + (summary.ready ? ' authenticated' : summary.total ? ' error' : '');
+        root.dataset.accountCount = String(summary.total);
+      },
+    });
+  };
   return root;
 }
 
-let templates: PlanTemplate[] = [];
-
-function render(): void {
-  const host = container();
-  if (!host) return;
-  host.replaceChildren(...templates.map(card));
+export function preparePlanDetail(card: HTMLElement): void {
+  (card as HTMLElement & {prepareAccounts?: () => void}).prepareAccounts?.();
 }
 
-async function refresh(next: SubscriptionPlanPorts): Promise<void> {
-  ports = next;
+function render(next: subscription[]): void {
+  const host = container();
+  if (!host) return;
+  for (const existing of host.querySelectorAll<HTMLElement>('[data-plan-key]')) {
+    const accounts = existing.querySelector<HTMLElement>('.oauth-plan-accounts');
+    if (accounts) unmountSubscriptionAccounts(existing.dataset.planKey || '', accounts);
+  }
+  specs = next;
+  host.replaceChildren(...next.map(card));
+}
+
+async function refresh(next?: SubscriptionPlanPorts): Promise<void> {
+  if (next) ports = next;
   const epoch = ++generation;
   if (!container()) return;
   const feedback = document.getElementById('oauthPlanFeedback');
-  if (feedback && !templates.length) feedback.textContent = t('settings.loadingConfig');
+  if (feedback && !specs.length) feedback.textContent = t('settings.loadingConfig');
   try {
-    const response = await globals().Api.providers.templates();
-    const rows = (Array.isArray(response) ? response : (response as {items?: unknown})?.items) as PlanTemplate[] | undefined;
-    if (!globals()._stgModelRouting) await loadModelRoutingAuthority(true);
+    const data = ports?.directory
+      ? await ports.directory()
+      : await createOAuthAccountClient({
+          get: path => request(path),
+          post: (path, body) => request(path, {method: 'POST', json: body}),
+        }).directory();
     if (epoch !== generation) return;
-    templates = (rows || []).filter(row => row.category === 'subscription');
-    render();
+    const all = data.subscriptions || [];
+    render(all.filter(row => row.method === 'plan_key'));
+    const summary = document.getElementById('oauthDirectorySummary');
+    if (summary) {
+      const connected = all.filter(row => row.connected).length;
+      const accounts = all.reduce((total, row) => total + row.account_count, 0);
+      summary.textContent = connected
+        ? t('settings.subscriptionDirectorySummary', {connected, accounts}) : '';
+    }
     if (feedback) feedback.textContent = '';
   } catch (error) {
     if (epoch === generation && feedback) feedback.textContent = t('settings.loadingFailed');
-    console.warn('[Settings] subscription plan cards unavailable', error);
-  }
-}
-
-function settled(result: ModelRoutingMutationResult): void {
-  if (result.refreshed) {
-    try { globals()._renderModelRoutingTabs?.(); } catch (error) { console.warn('[Settings] Provider view refresh failed', error); }
-  } else {
-    globals().showAlert(t('settings.providerSavedDraftKept'));
-  }
-}
-
-async function connect(template: PlanTemplate, input: HTMLInputElement, button: HTMLButtonElement): Promise<void> {
-  const apiKey = input.value.trim();
-  if (!apiKey) { globals().showAlert(t('settings.subscriptionPlanKeyMissing')); return; }
-  const stage = ports?.stage;
-  if (pending || !stage) return;
-  const epoch = generation;
-  pending = true;
-  button.disabled = true;
-  let staged = false;
-  try {
-    const compiled = await globals().Api.providers.compileTemplate(template.key);
-    if (!compiled?.provider_bundle) throw new Error(template.key);
-    staged = await stage(compiled.provider_bundle, apiKey);
-  } catch (error) {
-    globals().showAlert(t('settings.subscriptionPlanConnectFailed', {
-      error: error instanceof Error ? error.message : String(error)}));
-  } finally {
-    pending = false;
-    button.disabled = false;
-    if (staged) input.value = '';
-    if (staged && epoch === generation) render();
-  }
-}
-
-async function disconnect(template: PlanTemplate, button: HTMLButtonElement): Promise<void> {
-  if (pending) return;
-  const epoch = generation;
-  pending = true;
-  button.disabled = true;
-  try {
-    if (!globals()._stgModelRouting) await loadModelRoutingAuthority(true);
-    const remove = prepareProviderRemoval({
-      document: () => globals()._stgModelRouting || null, mutate: runModelRoutingMutation,
-      remove: (id, revision) => globals().Api.modelRouting.deleteProvider(id, revision),
-      selectionChanged: () => new Error(t('settings.providerSelectionChanged')),
-    }, template.key);
-    if (!await globals().showConfirm(t('settings.subscriptionPlanDisconnectConfirm',
-      {name: template.name || template.key}), {danger: true})) return;
-    settled(await remove());
-  } catch (error) {
-    globals().showAlert(t('settings.oauthLogoutFailed', {
-      error: error instanceof Error ? error.message : String(error)}));
-  } finally {
-    pending = false;
-    button.disabled = false;
-    if (epoch === generation) render();
+    console.warn('[Settings] subscription directory unavailable', error);
   }
 }
 
 function close(): void {
   generation++;
+  specs = [];
   ports = null;
-  templates = [];
-  container()?.replaceChildren();
+  const host = container();
+  if (host) {
+    for (const existing of host.querySelectorAll<HTMLElement>('[data-plan-key]')) {
+      const accounts = existing.querySelector<HTMLElement>('.oauth-plan-accounts');
+      if (accounts) unmountSubscriptionAccounts(existing.dataset.planKey || '', accounts);
+    }
+  }
+  host?.replaceChildren();
 }
 
 export const subscriptionPlans = {refresh, close};

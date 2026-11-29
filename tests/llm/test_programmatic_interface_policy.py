@@ -1,6 +1,7 @@
 """Task admission, context and final routing agree on the local tool interface."""
 from copy import deepcopy
 import json
+import re
 
 import pytest
 
@@ -10,7 +11,7 @@ from lib.tasks_pkg.context_composer import ComposeRequest
 from lib.tasks_pkg.context_composer._providers import _programmatic_guidance
 from lib.tasks_pkg.orchestrator._tool_assembly_prep import attach_gateway_contract_documents
 from lib.tasks_pkg.orchestrator._tool_request_metadata import attach_tool_request_metadata
-from lib.tools.gateway import tool_schema_fingerprint
+from lib.tools.gateway import search_tools_schema, tool_schema_fingerprint
 
 pytestmark = pytest.mark.unit
 
@@ -31,6 +32,17 @@ def request(task, *, round_num=1):
 
 def names(body):
     return {(t.get('function') or t).get('name') for t in body['tools']}
+
+
+def assert_local_execute(body, *, program):
+    assert 'execute' in names(body)
+    assert not {'execute_tools', 'execute_program'} & names(body)
+    action = next((t.get('function') or t) for t in body['tools']
+                  if (t.get('function') or t).get('name') == 'execute')
+    params = action.get('parameters') or action.get('input_schema')
+    assert set(params['properties']) == {'calls', 'input'}
+    description = action['description']
+    assert bool(re.search(r'\b(?:JS|JavaScript)\b', description)) == program
 
 
 @pytest.fixture(autouse=True)
@@ -56,14 +68,15 @@ def test_interfaces_agree_across_admission_context_and_wire(protocol, mode):
     # The default (absent), the retired auto and on agree: one program action.
     active = mode != 'off'
     assert 'custom__read_rows' in exposed
-    assert ('execute_program' in exposed) == active
-    assert ('execute_program' in task['_tool_gateway_names']) == active
+    assert ('execute' in exposed) == active
+    # The gateway is admitted before wire projection, with legacy documents
+    # retained for replay but not exposed as model-visible action names.
+    assert 'execute' in task['_tool_gateway_names']
+    assert {'execute', 'execute_tools', 'execute_program'} <= set(
+        task['_toolContractDocumentsByName'])
     assert bool(guide) == active
-    for gateway in plan.body['tools']:
-        fn = gateway.get('function') or gateway
-        if fn.get('name') == 'execute_tools':
-            params = fn.get('parameters') or fn.get('input_schema')
-            assert set(params['properties']) == {'calls', 'execution'}
+    if active:
+        assert_local_execute(plan.body, program=True)
     if mode == 'off':
         assert exposed == {'custom__read_rows'}
         assert 'JavaScript' not in json.dumps(plan.body['tools'])
@@ -81,7 +94,10 @@ def test_stale_replay_latch_cannot_enable_programs_or_override_off():
                               '_modelReplayToolLatch': old}}
         body = request(current)
         project_tool_wire(body, api_protocol='openai')
-        assert ('execute_program' in names(body)) == programs
+        assert ('execute' in names(body)) == programs
+        assert not {'execute_tools', 'execute_program'} & names(body)
+        if programs:
+            assert_local_execute(body, program=True)
         assert body['_programmatic_tool_calling'] == requested
         assert current['_toolOrchestrationPromptLatch'][
             'programmaticRequestedMode'] == requested
@@ -96,7 +112,7 @@ def test_unchanged_policy_keeps_the_same_wire_after_failed_program_telemetry():
     project_tool_wire(later, api_protocol='openai')
     assert tool_schema_fingerprint(first['tools']) == tool_schema_fingerprint(later['tools'])
     # Execution refuses programs after the fallback; the cached prefix stays put.
-    assert 'execute_program' in names(later)
+    assert_local_execute(later, program=True)
     assert later['_tool_orchestration_decision_sink']['programmaticTier'] == 'program'
 
 
@@ -116,11 +132,12 @@ def test_selected_route_support_and_fallback_do_not_promote_local_javascript(
         'features': {'responses_programmatic': feature}})
     native = feature == 'supported' and not force_local
     assert body['_resolved_programmatic_backend'] == ('native_openai' if native else 'local')
-    local_program = not native and task_tier == 'program'
-    assert ('execute_program' in names(body)) == local_program
-    if not native:
+    assert not {'execute_tools', 'execute_program'} & names(body)
+    if native:
+        assert 'execute' not in names(body)
+    else:
         assert body['_programmatic_tier'] == task_tier
-        assert ('execute_tools' in names(body)) == (task_tier == 'batch')
+        assert_local_execute(body, program=(task_tier == 'program'))
 
 
 def test_batch_override_also_prevents_hosted_program_execution(monkeypatch):
@@ -130,7 +147,8 @@ def test_batch_override_also_prevents_hosted_program_execution(monkeypatch):
     project_tool_wire(body, api_protocol='responses', inference_profile={
         'features': {'responses_programmatic': 'supported'}})
     assert body['_resolved_programmatic_backend'] == 'local'
-    assert names(body) == {'read_files', 'execute_tools'}
+    assert names(body) == {'read_files', 'execute'}
+    assert_local_execute(body, program=False)
 
 
 def test_auto_code_api_request_preserves_direct_tools_and_json_discovery():
@@ -139,10 +157,18 @@ def test_auto_code_api_request_preserves_direct_tools_and_json_discovery():
     body = request(task)
     body['_required_direct_tool_names'] = ['custom__read_rows']
     project_tool_wire(body, api_protocol='openai')
-    assert names(body) == {'custom__read_rows', 'search_tools', 'execute_tools', 'execute_program'}
+    assert names(body) == {'custom__read_rows', 'search_tools', 'execute'}
+    assert_local_execute(body, program=True)
     search = next(t['function'] for t in body['tools'] if t['function']['name'] == 'search_tools')
-    assert 'execute_tools' in search['description']
+    assert 'execute' in search['description']
+    assert 'execute_tools' not in search['description']
     assert body['_executable_tool_catalog'] == [tool('custom__read_rows')]
     sink = body['_tool_orchestration_decision_sink']
     assert sink['programmaticExposure'] == 'additive'
     assert sink['programmaticCodeApi']['reason'] == 'code_api_required_direct_tools'
+
+
+def test_search_tools_description_names_execute_arguments_not_arguments_schema():
+    description = search_tools_schema()['function']['description']
+    assert '`arguments` matching the returned `arguments_schema`' in description
+    assert "exact name and arguments_schema" not in description

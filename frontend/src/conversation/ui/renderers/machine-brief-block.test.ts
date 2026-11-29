@@ -19,7 +19,7 @@ const ports: ClassicConversationRendererPorts = {
     safe.textContent = text;
     return safe.outerHTML;
   },
-  localizedText: (key, fallback) => (key === 'conversation.machineBrief.label' ? '自动指令' : fallback),
+  localizedText: (key, fallback) => (key === 'conversation.machineBrief.label' ? '系统任务说明' : fallback),
 };
 
 const brief = (markdown: string): TextBlockViewModel => ({
@@ -49,7 +49,7 @@ describe('machine brief presentation', () => {
     renderMachineBriefBlock(node, brief(text), ports, turn('virtual_user', 'brain'));
     const fold = node.querySelector<HTMLDetailsElement>('details.conversation-machine-brief__fold')!;
     expect(fold.open).toBe(false);
-    expect(node.querySelector('.conversation-machine-brief__label')?.textContent).toBe('自动指令');
+    expect(node.querySelector('.conversation-machine-brief__label')?.textContent).toBe('系统任务说明');
     expect(node.querySelector('.conversation-machine-brief__preview')?.textContent).toBe('Continue the request.');
     expect(renders).toBe(0);
     expect(node.querySelector('.md-content')).toBeNull();

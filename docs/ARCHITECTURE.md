@@ -77,8 +77,10 @@ switch stores.
 Personal mode also admits a native `tofudb` backend: the same semantic storage
 client speaks storage.v2 directly to a supervised `tofu-db serve` daemon, with
 no Python sidecar in the hot path — the outbox relay, search projection, and
-maintenance scheduler live inside the daemon. SQLite stays the default;
-`tofudb` is an explicit opt-in via `TOFU_PERSONAL_STORAGE_BACKEND`. See
+maintenance scheduler live inside the daemon. `tofudb` is the default for new
+and existing installations; `TOFU_PERSONAL_STORAGE_BACKEND=sqlite` remains an
+explicit override. An existing SQLite authority stays readable while it reports
+`storage_migration_required`, and the certified import moves it. See
 [STORAGE.md](STORAGE.md).
 
 Personal mode is one `all` process plus its selected SQLite or native authority.

@@ -746,8 +746,13 @@ class StreamingToolAccumulator:
         # The speculative filesystem helper reads this server's filesystem.
         # Remote roots must execute through the addressed project handler so
         # device containment and read-before-write tokens remain authoritative.
+        from lib.tasks_pkg.tool_hooks import speculative_pre_hooks_safe
+        from lib.tasks_pkg.tool_dispatch._prefetch import speculative_admission_safe
         prefetch = (
             contract_allows_prefetch and fn_name in _STREAMABLE_TOOLS and fn_args
+            and speculative_pre_hooks_safe(fn_name, fn_args, self._task)
+            and speculative_admission_safe(
+                self._task, fn_name, tc_id, fn_args)
             and not (fn_name == 'read_files'
                      and fn_args.get('bind_sources') is True)
             and not (fn_name in ('read_files', 'search_files', 'grep_search',
@@ -984,13 +989,20 @@ class StreamingToolAccumulator:
             )
             from lib.write_freshness import project_read_cache_generation
             generation = project_read_cache_generation()
-            from lib.tasks_pkg.tool_dispatch._prefetch import capture_prefetch
+            from lib.tasks_pkg.tool_dispatch._prefetch import (
+                PrefetchedCacheEntry, PrefetchedExecutionError, capture_prefetch,
+            )
             announced = self._announced.get(tc_id)
             receipt = (capture_prefetch(self._task, fn_name, tc_id, fn_args,
                        announced[1], self._project_path) if announced else None)
             from lib import write_freshness
-            with write_freshness.collect_call_observations() as observed:
-                content = self._execute_one(fn_name, fn_args)
+            try:
+                with write_freshness.collect_call_observations() as observed:
+                    content = self._execute_one(fn_name, fn_args)
+            except Exception as error:
+                if fn_name == 'web_search' and receipt is not None:
+                    return receipt.bind(PrefetchedExecutionError(error.with_traceback(None)))
+                raise
             if announced is not None and observed:
                 # A served prefetch never reaches the handler that stamps reads.
                 with self._presentation_lock:
@@ -1000,6 +1012,23 @@ class StreamingToolAccumulator:
             payload = getattr(content, 'prefetched_source_result', None)
             if receipt is not None and not getattr(content, 'cacheable', True) and payload is not None:
                 return receipt.bind(payload)
+            if (fn_name == 'web_search' and receipt is not None
+                    and getattr(content, 'cacheable', True)):
+                # Search outcomes (including empty/partial observations) belong
+                # to this announced occurrence, never an argument-only cache.
+                cached_content, _ = self._prepare_cache_value(content, fn_name)
+                entry = (cached_content, True, 'prefetch',
+                         getattr(content, 'display_results', None),
+                         getattr(content, 'engine_breakdown', None),
+                         getattr(content, 'vertical', None),
+                         getattr(content, 'search_diag', None))
+                projection = getattr(content, 'result_projection_items', None)
+                metadata = getattr(content, 'result_producer_metadata', None)
+                if projection is not None or metadata is not None:
+                    entry += (projection,)
+                if metadata is not None:
+                    entry += (metadata,)
+                return receipt.bind(PrefetchedCacheEntry(entry))
             if fn_name in _PROJECT_CACHEABLE_TOOLS:
                 return _ToolResultCacheReceipt((content,), generation)
             return content
@@ -1047,7 +1076,7 @@ class StreamingToolAccumulator:
                 # attributes the same steps as ordinary dispatch.
                 from lib.tools.execution_timing import timing_phase
                 with timing_phase('project_admission'):
-                    ensure_execution_roots(self._task)
+                    _policy = ensure_execution_roots(self._task)
                     _conv_id = execution_root_key(self._task)
                     fn_args = route_project_tool_args(self._task, fn_name, fn_args)
                 # This pre-exec path bypasses _handle_project_tool (its result
@@ -1060,7 +1089,8 @@ class StreamingToolAccumulator:
                     from lib.tasks_pkg.project_guidance import check_project_guidance
                     with timing_phase('project_admission'):
                         check_project_guidance(self._task, fn_name, fn_args)
-                _base = self._project_path or '.'
+                _base = ((_policy or {}).get('primaryPath')
+                         or self._project_path or '.')
                 _projection_items = [] if fn_name == 'read_files' else None
 
                 _read_observations = []
@@ -1145,10 +1175,12 @@ class StreamingToolAccumulator:
                     _vertical_to_sse_payload,
                 )
                 user_question = self._task.get('lastUserQuery', '')
+                task_config = self._task.get('config') or {}
+                ui_language = str(task_config.get('uiLang') or '')
+                search_context = {'ui_language': ui_language} if ui_language else {}
                 from lib.search.browser_scope import select_search_browser
                 from lib.site_doctor.ownership import search_knowledge_scope
-                configured_client_id = (
-                    (self._task.get('config') or {}).get('browserClientId') or '')
+                configured_client_id = task_config.get('browserClientId') or ''
 
                 # Resolve an unselected browser once, then bind that exact
                 # owner/device inside every worker thread. ContextVars do not
@@ -1168,7 +1200,7 @@ class StreamingToolAccumulator:
                     observed_drift = Event()
                     batch_freshness = fn_args.get('freshness', '')
                     specs = []
-                    for s in queries[:5]:
+                    for s in queries:
                         if isinstance(s, dict):
                             q = s.get('query', '')
                             if isinstance(q, str) and q.strip():
@@ -1183,7 +1215,7 @@ class StreamingToolAccumulator:
                         with selected_binding.activate(), search_knowledge_scope(
                                 self._task, selected_binding) as knowledge:
                             results, search_diag, breakdown, vertical_result = search_core._web_search_one(
-                                q, user_question, f, vertical=v)
+                                q, user_question, f, vertical=v, **search_context)
                             if knowledge is not None and knowledge.observed_drift:
                                 observed_drift.set()
                         return (results, search_diag, breakdown, vertical_result)
@@ -1239,7 +1271,8 @@ class StreamingToolAccumulator:
                 with selected_binding.activate(), search_knowledge_scope(
                         self._task, selected_binding) as knowledge:
                     results, search_diag, engine_breakdown, vertical_result = search_core._web_search_one(
-                        query, user_question, freshness, vertical=vertical_param)
+                        query, user_question, freshness, vertical=vertical_param,
+                        **search_context)
                 formatted_text = format_search_observations([
                     search_observation(query, results, search_diag,
                                        engine_breakdown, vertical_result)],
@@ -1271,7 +1304,7 @@ class StreamingToolAccumulator:
                 from lib.tasks_pkg.handlers.search._core import _fetch_url_one
                 from lib.tasks_pkg.handlers.search._display import _format_fetch_display
                 from lib.tasks_pkg.handlers.search._presentation import (
-                    fetch_failure_text, join_fetch_results,
+                    fetch_failure_text, join_fetch_results, retain_fetch_sources,
                 )
                 from lib.tasks_pkg.tool_display import _short_url
                 user_question = self._task.get('lastUserQuery', '')
@@ -1298,6 +1331,7 @@ class StreamingToolAccumulator:
                     fetched = [False] * len(url_list)
                     source_items = [None] * len(url_list)
                     source_truncated = False
+                    browser_unknown = False
                     def _worker(target_url):
                         if self._task.get('aborted'):
                             return {
@@ -1334,26 +1368,36 @@ class StreamingToolAccumulator:
                                     'saved_path': None, 'is_asset': False,
                                 }
                             source_truncated |= bool(item.get('source_truncated'))
+                            browser_unknown |= bool(item.get('browser_status_unknown'))
                             source_items[idx] = item
                             page_content = item.get('page_content')
                             fetched[idx] = bool(page_content)
                             filtered_chars = item.get('filtered_chars', 0)
                             if page_content:
+                                note = (' [HTTP status unknown: the browser did not '
+                                        'report the final document status; content is unverified.]'
+                                        if item.get('browser_status_unknown') else '')
                                 parts[idx] = (f"Content from {u} "
-                                              f"({filtered_chars:,} chars):\n\n{page_content}")
+                                              f"({filtered_chars:,} chars):\n\n{page_content}{note}")
                             else:
                                 parts[idx] = fetch_failure_text(item, task=self._task)
                             display_results[idx] = _format_fetch_display(item, _short_url)
                             image_groups[idx] = tuple(item.get('image_contents') or ())
-                    formatted = _ContentWithDisplayResults(
+                    text = retain_fetch_sources(
                         join_fetch_results([p for p in parts if p]),
-                        [d for d in display_results if d is not None],
+                        [(url, item, part) for url, item, part in
+                         zip(url_list, source_items, parts)])
+                    formatted = _ContentWithDisplayResults(
+                        text, [d for d in display_results if d is not None],
                         cacheable=all(fetched),
                     )
                     if not all(fetched):
                         formatted.prefetched_source_result = tuple(source_items)
-                    if source_truncated:
-                        formatted.result_producer_metadata = {'truncated': True}
+                    if source_truncated or browser_unknown:
+                        metadata = {'truncated': True} if source_truncated else {}
+                        if browser_unknown:
+                            metadata['browserHttpStatusUnknown'] = True
+                        formatted.result_producer_metadata = metadata
                     all_images = tuple(img for group in image_groups for img in group)
                     if all_images:
                         formatted.image_contents = all_images
@@ -1365,13 +1409,21 @@ class StreamingToolAccumulator:
                 page_content = item.get('page_content')
                 filtered_chars = item.get('filtered_chars', 0)
                 if page_content:
+                    note = (' [HTTP status unknown: the browser did not report the '
+                            'final document status; content is unverified.]'
+                            if item.get('browser_status_unknown') else '')
+                    text = (f"Content from {url} "
+                            f"({filtered_chars:,} chars):\n\n{page_content}{note}")
                     formatted = _ContentWithDisplayResults(
-                        f"Content from {url} "
-                        f"({filtered_chars:,} chars):\n\n{page_content}",
+                        retain_fetch_sources(text, [(url, item, text)]),
                         [_format_fetch_display(item, _short_url)],
                     )
-                    if item.get('source_truncated'):
-                        formatted.result_producer_metadata = {'truncated': True}
+                    if item.get('source_truncated') or item.get('browser_status_unknown'):
+                        metadata = ({'truncated': True}
+                                    if item.get('source_truncated') else {})
+                        if item.get('browser_status_unknown'):
+                            metadata['browserHttpStatusUnknown'] = True
+                        formatted.result_producer_metadata = metadata
                     images = tuple(item.get('image_contents') or ())
                     if images:
                         formatted.image_contents = images

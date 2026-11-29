@@ -8,21 +8,25 @@ selection, refusal and failure semantics.
 
 - `_requests`: configured destination bodies, using the shared
   turn-requirements and wire-tool owners.
-- `_transport`: credential recovery around the stream manager, physical-input
-  receipts and factual stream-outcome logging.
+- `_transport`: credential recovery around the stream manager, fresh
+  attempt-base capture, physical-input receipts and factual outcome logging.
+  `round_retry` owns base capture and retirement; never restore a stale round.
 - `_usage`: one paid-response ledger for ordinary, reactive, configured, pool,
   refused and post-loop synthesis attempts. Scope-denied work records known
   charges without publishing context or serving evidence.
 - `_recovery` / `_state`: same-model context-overflow recovery and its existing
   per-task budget; `_retry`: configured selection and empty-stop classification.
 - `_configured` / `_pool`: admitted recovery attempts; `_errors`: non-rotatable
-  primary errors and failed-fallback settlement.
+  errors at every attempt and failed-fallback settlement. A proven missing
+  model route follows authorized fallback; ambiguous request errors do not.
 - `_refusal`: typed content-filter evidence, partial-output retirement and
   refusal settlement. Every attempt-adoption site classifies a verified
   `content_filter` finish through it BEFORE adopting the answer: primary and
   configured fallback in `_call`/`_configured`, reactive overflow retry in
   `_recovery` (returns the typed error so the configured-fallback policy
   switches models), pool rescue in `_pool` (settles on the answering model).
+  Explicit provider input-policy error frames are distinct from model refusals
+  and use the non-rotatable settlement, including at fallback and pool stages.
   `orchestrator/_finalize._settle_unstamped_content_filter` is only the
   backstop; it is not the classifier. 402/429 stay in the routing/quota lane
   and an empty stop stays in the abnormal-terminal recovery lane.

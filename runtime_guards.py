@@ -39,11 +39,15 @@ __all__ = [
     'install_pymupdf_classic_policy',
     'install_runtime_resource_defaults',
     'load_deployment_configuration',
+    'PERSONAL_STORAGE_DEFAULT_BACKEND',
     'pid_is_alive',
     'proc_stat_fields',
     'probe_system_resources',
     'resolve_deployment_mode',
     'resource_budget_manifest',
+    'sqlite_authority_bytes',
+    'storage_data_directory',
+    'tofudb_authority_has_data',
     'resolve_resource_budget',
     'task_concurrency_hard_ceiling',
     'MAX_TASK_CONCURRENCY',
@@ -829,6 +833,128 @@ def install_process_resource_defaults(
     return {'malloc_arena_max': arenas}
 
 
+# The single personal-authority default. Every selection (application boot,
+# storage sidecar, installer, engine gate, settings panel) resolves here; no
+# other module carries a fallback value.
+PERSONAL_STORAGE_DEFAULT_BACKEND = 'tofudb'
+
+
+def _content_store_has_files(store_dir: Path) -> bool:
+    """Cheap witness: a block shard or payload segment holds at least one file."""
+    try:
+        with os.scandir(store_dir) as entries:
+            for entry in entries:
+                if entry.is_file():
+                    return True
+                if entry.is_dir():
+                    with os.scandir(entry.path) as shard:
+                        for child in shard:
+                            if child.is_file():
+                                return True
+        return False
+    except OSError:
+        return True  # unreadable → treat as real data, never migrate over it
+
+
+def tofudb_authority_has_data(path: Path) -> bool:
+    """True only when a native authority directory holds user content.
+
+    ``tofu-db init`` creates LOCK/CONTROL, a zero-byte ``active.wal`` and
+    empty ``blocks/`` / ``payload-segments/`` directories. Content lands in
+    the WAL first and is packed into blocks later, so the witnesses are: a
+    non-empty active.wal, or any block/segment file. The scan is bounded to
+    the two store levels, never the whole content tree.
+    """
+    try:
+        if not path.is_dir():
+            return False
+        wal = path / 'active.wal'
+        if wal.is_file() and wal.stat().st_size > 0:
+            return True
+    except OSError:
+        return True  # unreadable → treat as real data, never migrate over it
+    return any(_content_store_has_files(path / store)
+               for store in ('blocks', 'payload-segments'))
+
+
+def sqlite_authority_bytes(data_dir: Path) -> int | None:
+    """Bytes held by an installed SQLite authority, or None when it is empty.
+
+    A nonempty ``tofu.db`` or its WAL is an installed authority: the implicit
+    selector serves it as SQLite, and startup must never initialize an empty
+    native authority beside it. ``-1`` means the authority exists but cannot
+    be inspected; absence of evidence is not evidence of absence, so callers
+    treat it as data. A zero-byte database with no WAL is not an authority.
+    """
+    data_dir = Path(data_dir)
+    try:
+        total = 0
+        for name in ('tofu.db', 'tofu.db-wal'):
+            path = data_dir / name
+            if path.is_file():
+                total += path.stat().st_size
+        return total or None
+    except OSError:
+        return -1
+
+
+def _sqlite_authority_has_data(data_dir: Path) -> bool:
+    """True when the canonical SQLite authority or its WAL holds any bytes."""
+    return sqlite_authority_bytes(data_dir) is not None
+
+
+def storage_data_directory(environment: Mapping[str, str] | None = None) -> Path:
+    """The data directory whose authority files select the effective backend.
+
+    A caller-supplied partial environment (fixtures, explicit deploy parsing)
+    inherits only the process data-layout selectors it did not name, so it
+    reads the same authority the process would. Pass ``data_dir`` to
+    ``load_deployment_configuration`` to select an isolated root explicitly.
+    """
+    environment = os.environ if environment is None else environment
+    from runtime_path_policy import resolve_runtime_base
+
+    resolution = dict(environment)
+    for name in ('TOFU_DATA_DIR', 'TOFU_DATA_LAYOUT'):
+        if name not in resolution and name in os.environ:
+            resolution[name] = os.environ[name]
+    return Path(resolve_runtime_base(environment=resolution, report=False)) / 'data'
+
+
+# Backend selection is fixed for a process lifetime (docs/STORAGE.md: no
+# runtime store switching), so the bounded native-content scan is cached. A
+# restart observes a completed migration. Tests may clear it by deleting keys.
+_native_authority_data_cache: dict[str, bool] = {}
+
+
+def _native_authority_has_data(path: Path) -> bool:
+    key = str(path)
+    cached = _native_authority_data_cache.get(key)
+    if cached is not None:
+        return cached
+    result = tofudb_authority_has_data(path)
+    _native_authority_data_cache[key] = result
+    return result
+
+
+def _personal_storage_selection(data_dir: Path) -> tuple[str, str]:
+    """Resolve the implicit personal backend and why it was selected.
+
+    A native authority that already holds content stays selected; a legacy
+    SQLite authority that holds content is served as SQLite (readable, no
+    native writes) until the certified import moves it; an installation with
+    no authority data selects the native default. An explicit
+    ``TOFU_PERSONAL_STORAGE_BACKEND`` is resolved by the caller before this
+    function runs.
+    """
+    data_dir = Path(data_dir)
+    if _native_authority_has_data(data_dir / 'tofudb-authority'):
+        return PERSONAL_STORAGE_DEFAULT_BACKEND, 'default'
+    if _sqlite_authority_has_data(data_dir):
+        return 'sqlite', 'legacy_sqlite'
+    return PERSONAL_STORAGE_DEFAULT_BACKEND, 'default'
+
+
 @dataclass(frozen=True, slots=True)
 class DeploymentConfiguration:
     """Validated process topology; secret values are excluded from repr."""
@@ -839,7 +965,12 @@ class DeploymentConfiguration:
     postgres_dsn_file: Path | None
     redis_url_file: Path | None
     distributed_preview_read_only: bool
-    personal_storage_backend: str = 'sqlite'
+    personal_storage_backend: str
+    # 'explicit' when TOFU_PERSONAL_STORAGE_BACKEND named it; 'default' for
+    # the native default (fresh install or an existing native authority);
+    # 'legacy_sqlite' when existing SQLite data keeps that authority readable
+    # until the certified import runs; 'distributed' for PostgreSQL.
+    storage_backend_source: str = 'default'
     # Transport between the application and the selected native authority:
     # 'daemon' spawns `tofu-db serve`; 'embedded' runs the same engine
     # in-process (docs/STORAGE_TOFUDB.md); 'auto' (default) resolves at
@@ -853,12 +984,15 @@ class DeploymentConfiguration:
 
     @property
     def storage_backend(self) -> str:
-        # Distributed mode is authoritative on PostgreSQL; a personal
-        # deployment stays on SQLite unless it explicitly opts into the native
-        # Tofu-DB backend (storage.v2 direct, no Python sidecar).
         if self.mode == 'distributed':
             return 'postgres'
         return self.personal_storage_backend
+
+    @property
+    def storage_migration_required(self) -> bool:
+        """Existing SQLite data is still serving and has not been imported."""
+        return (self.mode == 'personal'
+                and self.storage_backend_source == 'legacy_sqlite')
 
 
 def _read_secret_file(environment: dict[str, str], name: str) -> tuple[Path, str]:
@@ -922,9 +1056,16 @@ def load_deployment_configuration(
     environment: dict[str, str] | None = None,
     *,
     allow_test_backend_override: bool = False,
+    data_dir: str | os.PathLike[str] | None = None,
 ) -> DeploymentConfiguration:
-    """Parse and validate the public deployment contract without side effects."""
-    env = dict(os.environ if environment is None else environment)
+    """Parse and validate the public deployment contract without side effects.
+
+    ``data_dir`` names the authority directory used to distinguish an existing
+    SQLite installation from a fresh one. Omitted, it resolves through
+    :func:`storage_data_directory`; isolated fixtures pass their own root.
+    """
+    source_environment = os.environ if environment is None else environment
+    env = dict(source_environment)
     mode = resolve_deployment_mode(env)
     role = (env.get('TOFU_PROCESS_ROLE') or 'all').strip().lower()
     if role not in _PROCESS_ROLES:
@@ -960,9 +1101,16 @@ def load_deployment_configuration(
             raise RuntimeError(
                 'distributed-only configuration is set in personal mode: '
                 + ', '.join(unexpected))
-        personal_storage_backend = (
-            env.get('TOFU_PERSONAL_STORAGE_BACKEND', '').strip().lower()
-        ) or 'sqlite'
+        explicit_backend = (
+            env.get('TOFU_PERSONAL_STORAGE_BACKEND', '').strip().lower())
+        if explicit_backend:
+            personal_storage_backend, storage_backend_source = (
+                explicit_backend, 'explicit')
+        else:
+            if data_dir is None:
+                data_dir = storage_data_directory(source_environment)
+            personal_storage_backend, storage_backend_source = (
+                _personal_storage_selection(Path(data_dir)))
         if personal_storage_backend not in {'sqlite', 'tofudb'}:
             raise RuntimeError(
                 'TOFU_PERSONAL_STORAGE_BACKEND must be sqlite or tofudb')
@@ -984,6 +1132,7 @@ def load_deployment_configuration(
             redis_url_file=None,
             distributed_preview_read_only=False,
             personal_storage_backend=personal_storage_backend,
+            storage_backend_source=storage_backend_source,
             tofudb_transport=tofudb_transport,
         )
 
@@ -1010,6 +1159,8 @@ def load_deployment_configuration(
         postgres_dsn_file=dsn_path,
         redis_url_file=redis_path,
         distributed_preview_read_only=True,
+        personal_storage_backend='postgres',
+        storage_backend_source='distributed',
         postgres_dsn=postgres_dsn,
         redis_url=redis_url,
     )

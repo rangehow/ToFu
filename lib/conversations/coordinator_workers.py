@@ -354,9 +354,11 @@ def _admit_delegation_attachments(task, scope, arguments, repository, command, *
         return {**arguments, 'attachments': admit(task, scope['user_id'], arguments['attachments'])}
 
 
-def _checked_delegation_request(task, scope, arguments, repository, command, *, coverage_from=None):
+def _checked_delegation_request(task, scope, arguments, repository, command, *,
+                                coverage_from=None, reserve_board=False):
     request, key, actual, original = _delegation_request(task, scope, arguments, repository,
-                                                       coverage_from=coverage_from)
+                                                       coverage_from=coverage_from,
+                                                       reserve_board=reserve_board)
     if actual != command:
         raise RuntimeError('This delegation changed identity before its Worker was born; delegate again')
     if original is not None and original['grant']['revoked']:
@@ -372,7 +374,7 @@ def _born(task, scope, arguments, repository, service, create, command, *, cover
     """
     with one_decision():
         request, key, original = _checked_delegation_request(task, scope, arguments, repository, command,
-                                                            coverage_from=coverage_from)
+                                                            coverage_from=coverage_from, reserve_board=True)
         if original is None:
             # Refuse before any conversation or grant exists: every worker would fail binding.
             # Preparing a plain folder walks and commits its whole tree (6,931 s for
@@ -393,19 +395,42 @@ def _born(task, scope, arguments, repository, service, create, command, *, cover
         assignment = repository.authorize_from_coordinator(request, task=task, command_id=command, issued=True)
         service = service or ProjectDispatchService(repository)
         outcome = service.dispatch_authorized(repository._admission(assignment))
+        if original is None and request.get('boardTaskKeys'):
+            # The row exists before the grant (it carries the request's key); now
+            # bind it with the typed blocker so the link survives completion in
+            # task history. Best effort: the key alone still links a live row.
+            from lib.project_dispatch.continuation import assignment_execution_status
+            from .coordinator_progress import assign_delegation_task
+
+            def live_assignment(assignment_id):
+                row = repository.read_point(assignment_id)
+                return {**row, 'execution': {**(row.get('execution') or {}),
+                                             'status': assignment_execution_status(repository, row)}}
+
+            assign_delegation_task(task, _progress_scope(repository, scope), arguments['title'],
+                                   assignment['id'], client=repository.client,
+                                   bindings=repository.binding_repository, dispatch=live_assignment)
     execution = outcome.get('execution') or {}
-    return {'assignment_id': assignment['id'], 'conversation_id': request['recipientId'],
-            'task_id': execution.get('taskId'), 'status': execution.get('status', outcome['dispatch']),
-            'dispatch': outcome['dispatch'],
-            'next_step': 'Delegate independent work, then poll the assignment IDs with wait_s for results. Review the actual evidence before reporting delivery.'}
+    result = {'assignment_id': assignment['id'], 'conversation_id': request['recipientId'],
+              'task_id': execution.get('taskId'), 'status': execution.get('status', outcome['dispatch']),
+              'dispatch': outcome['dispatch'],
+              'next_step': 'Delegate independent work, then poll the assignment IDs with wait_s for results. Review the actual evidence before reporting delivery.'}
+    if request.get('boardTaskKeys'):
+        result['board_task_keys'] = list(request['boardTaskKeys'])
+    return result
+
+
+def _progress_scope(repository, scope):
+    """The board's scope for a Coordinator tool scope (the board spells owner/projectPath)."""
+    return {'owner': repository.owner, 'projectPath': repository.project,
+            'coordinatorId': scope['conversation_id'], 'bindingRevision': scope['binding_revision']}
 
 
 def _board_task_keys(repository, scope, keys):
     from .coordinator_progress import CoordinatorTaskProgress, board_task_keys
     progress = CoordinatorTaskProgress(repository.owner, repository.project,
                                        client=repository.client, bindings=repository.binding_repository)
-    expected = {'owner': repository.owner, 'projectPath': repository.project,
-                'coordinatorId': scope['conversation_id'], 'bindingRevision': scope['binding_revision']}
+    expected = _progress_scope(repository, scope)
     current, _, head = progress.current()
     if current != expected:
         raise PermissionError('Coordinator binding changed')
@@ -416,7 +441,7 @@ def _board_task_keys(repository, scope, keys):
     return list(keys)
 
 
-def _delegation_request(task, scope, arguments, repository, *, coverage_from=None):
+def _delegation_request(task, scope, arguments, repository, *, coverage_from=None, reserve_board=False):
     """The Worker request this Coordinator attempt may delegate, refused before any effect."""
     _, source, attempt = source_for_task(repository, task, issued=True, delegated=True)
     key = _delegation_key(origin_attempt(repository, task), arguments['idempotency_key'])
@@ -458,6 +483,12 @@ def _delegation_request(task, scope, arguments, repository, *, coverage_from=Non
                 and prior['grant'].get('bindingRevision') == scope['binding_revision'] else None)
     else:
         keys = None
+        if reserve_board:
+            from .coordinator_progress import delegation_board_task
+            board_key = delegation_board_task(task, _progress_scope(repository, scope), arguments['title'],
+                                              client=repository.client,
+                                              bindings=repository.binding_repository)
+            keys = [board_key] if board_key else None
     if keys is not None:
         request['boardTaskKeys'] = deepcopy(keys)
     if arguments.get('dependencies'):
@@ -743,6 +774,7 @@ def _await_born(task, scope, ids, *, deadline, mode, interruption, repository, s
                 rows[identity] = {
                     'assignment_id': identity, 'task_id': execution.get('taskId'),
                     'attempt_id': execution.get('attemptId'),
+                    'result_revision': execution.get('resultRevision'),
                     'status': 'cancelled' if view['revoked'] else execution.get('status', 'queued'),
                     'review': view.get('review'), 'delivery': view.get('delivery'),
                     'canonical_delivery': view.get('canonicalDelivery', False),
@@ -912,6 +944,15 @@ def _await_born(task, scope, ids, *, deadline, mode, interruption, repository, s
                     'deliveryStatus': (row.get('delivery') or {}).get('status')}
     running = [row['assignment_id'] for row in rows if _phase(row) == 'running']
     delivering = [row['assignment_id'] for row in rows if _phase(row) == 'delivering']
+    # An empty poll still observed these delivering Workers; record that durable
+    # identity so another process's recovery pass can withhold a no-news wake.
+    with reports['lock']:
+        for row in rows:
+            if (row['assignment_id'] in delivering and row.get('attempt_id')
+                    and row.get('result_revision') is not None):
+                durable[row['assignment_id']] = {
+                    'attemptId': row['attempt_id'], 'resultRevision': row['result_revision'],
+                    'deliveryStatus': (row.get('delivery') or {}).get('status')}
     reported = {row['assignment_id'] for row in fresh}
     held = [row['assignment_id'] for row in rows if _phase(row) == 'on_hold']
     unchanged = [row['assignment_id'] for row in rows

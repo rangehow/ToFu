@@ -6,6 +6,7 @@ header and docs/HARNESS_PERFORMANCE.md).
 from __future__ import annotations
 
 import os
+import socket
 import subprocess
 import sys
 import textwrap
@@ -346,6 +347,68 @@ def test_primary_boot_without_orphans_touches_nothing(tmp_path):
     assert list(directory.iterdir()) == [] and directory.stat().st_mtime_ns == before
 
 
+def _orphan_shard(directory, *, manager_pid, manager_start, state):
+    """A real process named like a forked shard, plus the record that owns it."""
+    from serverctl_pkg import execution_shards
+    from serverctl_pkg.resident_service import write_record
+    from server_manager import proc_start_ticks
+    shard = directory / 'orphan'
+    shard.mkdir(parents=True)
+    child = subprocess.Popen(
+        [sys.executable, '-c', 'import time; time.sleep(60)',
+         execution_shards.HOST_MODULE, execution_shards.FORK_SERVER_FLAG, '1'],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    write_record(shard / 'execution-shard.json', {
+        'format': execution_shards.RECORD_FORMAT, 'host': socket.gethostname(),
+        'projectPath': str(REPO), 'serviceId': 'orphan', 'pid': child.pid,
+        'processStartTime': proc_start_ticks(child.pid),
+        'managerPid': manager_pid, 'managerStartTime': manager_start, 'state': state,
+    })
+    return child, shard
+
+
+def _boot_pool(directory):
+    from serverctl_pkg import execution_shards
+    return execution_shards.ShardPool(
+        source=_Source(), plan={'python': sys.executable}, checkout=REPO,
+        python=sys.executable, launch_environment={}, directory=directory)
+
+
+def test_primary_boot_reaps_a_stopped_shard_left_by_a_dead_manager(tmp_path):
+    """Recorded 2026-11-26: a shard whose app stopped kept running in interpreter
+    finalization for nine hours, so recovery could never prove its physical exit
+    and its entered Attempt retried forever. A stopped record is already drained;
+    the next primary must join it instead of treating the live pid as its own."""
+    directory = tmp_path / 'execution-shards'
+    directory.mkdir()
+    child, shard = _orphan_shard(directory, manager_pid=2 ** 30, manager_start=1,
+                                 state='stopped')
+    try:
+        _boot_pool(directory)
+        assert child.wait(timeout=10) is not None
+        assert not shard.exists()
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait()
+
+
+def test_primary_boot_keeps_a_shard_owned_by_a_live_manager(tmp_path):
+    from server_manager import proc_start_ticks
+    directory = tmp_path / 'execution-shards'
+    directory.mkdir()
+    child, shard = _orphan_shard(directory, manager_pid=os.getpid(),
+                                 manager_start=proc_start_ticks(os.getpid()),
+                                 state='ready')
+    try:
+        _boot_pool(directory)
+        assert child.poll() is None
+        assert shard.exists()
+    finally:
+        child.kill()
+        child.wait()
+
+
 
 
 # ── command controls ────────────────────────────────────────────────────────
@@ -664,10 +727,12 @@ def test_real_shard_image_preloads_without_starting_a_thread(tmp_path):
         print('threads', threading.active_count(), [thread.name for thread in threading.enumerate()])
     ''')
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith('TOFU_') and key not in ('PORT', 'PYTHONPATH')}
+                   if not key.startswith(('TOFU_', '_TOFU_'))
+                   and key not in ('PORT', 'PYTHONPATH')}
     environment.update(PYTHONPATH=str(REPO), HOME=str(tmp_path), TOFU_PROCESS_ROLE='execution_shard',
                        TOFU_PROJECT_PATH=str(REPO), TOFU_DATA_DIR=str(tmp_path / 'data'),
-                       TOFU_HEARTBEAT_DIR=str(tmp_path / 'heartbeat'))
+                       TOFU_HEARTBEAT_DIR=str(tmp_path / 'heartbeat'),
+                       TOFU_DISABLE_ENV_REEXEC='1')
     result = subprocess.run([sys.executable, '-c', script], cwd=REPO, env=environment,
                             capture_output=True, text=True, timeout=240)
     assert result.returncode == 0, result.stderr[-2000:]
@@ -744,10 +809,12 @@ def test_fork_audit_of_the_real_shard_image(tmp_path):
     """
     import json
     environment = {key: value for key, value in os.environ.items()
-                   if not key.startswith('TOFU_') and key not in ('PORT', 'PYTHONPATH')}
+                   if not key.startswith(('TOFU_', '_TOFU_'))
+                   and key not in ('PORT', 'PYTHONPATH')}
     environment.update(PYTHONPATH=str(REPO), HOME=str(tmp_path), TOFU_PROCESS_ROLE='execution_shard',
                        TOFU_PROJECT_PATH=str(REPO), TOFU_DATA_DIR=str(tmp_path / 'data'),
-                       TOFU_HEARTBEAT_DIR=str(tmp_path / 'heartbeat'))
+                       TOFU_HEARTBEAT_DIR=str(tmp_path / 'heartbeat'),
+                       TOFU_DISABLE_ENV_REEXEC='1')
     result = subprocess.run(
         [sys.executable, str(REPO / 'tests/server/fork_audit_probe.py'), 'lib.tasks_pkg.orchestrator.api',
          'lib.llm.stream', 'lib.project_mod.run_command', 'lib.tasks_pkg.event_delivery',
@@ -760,4 +827,8 @@ def test_fork_audit_of_the_real_shard_image(tmp_path):
     assert audit['sockets'] == [] and audit['connections'] == []
     for kind, allowed in _FORK_REDERIVED_IDENTITIES.items():
         assert set(audit[kind]) <= allowed, f'{kind} not re-derived after fork: {set(audit[kind]) - allowed}'
-    assert all(path.endswith('.log') for path in audit['descriptors']), audit['descriptors']
+    # /dev/urandom is the interpreter's/OpenSSL's stateless kernel random
+    # source (no shared offset or lock, safe across fork); some environment
+    # builds keep it open where the production uv build does not.
+    assert all(path.endswith('.log') or path == '/dev/urandom'
+               for path in audit['descriptors']), audit['descriptors']

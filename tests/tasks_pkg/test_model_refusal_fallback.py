@@ -55,8 +55,8 @@ def _task(**config):
         'id': 'refusal-task-0001', 'convId': 'conv-refusal', '_userId': 1,
         'config': dict(config), 'events': [], 'events_lock': threading.Lock(),
         'content_lock': threading.Lock(),
-        'content': 'Earlier narration.Partial refused text',
-        'thinking': 'refused thinking',
+        'content': 'Earlier narration.',
+        'thinking': '',
         '_round_base_content': 'Earlier narration.',
         '_round_base_thinking': '',
     }
@@ -86,6 +86,11 @@ def harness(monkeypatch):
             on_model_request_dispatched=body.get('_on_model_request_dispatched')))
         state['streams'].append((body.get('model'), tag))
         outcome = state['script'].pop(0)
+        if (isinstance(outcome, ContentFilterError)
+                or getattr(outcome, 'finish_reason', '') == 'content_filter'):
+            # Simulate streamed provisional output *after* attempt admission.
+            task['content'] += 'Partial refused text'
+            task['thinking'] = 'refused thinking'
         if isinstance(outcome, BaseException):
             raise outcome
         return outcome
@@ -394,6 +399,89 @@ def test_gateway_block_never_switches_models(harness):
     assert stamped['cause'] == 'content_filter'
     assert stamped['error']['context'] == 'gateway-content-filter'
     assert stamped['error']['hintKey'] == 'err.k.content_filter.hintGateway'
+
+
+def test_gateway_block_on_configured_fallback_never_enters_pool(harness):
+    from lib.llm import PermissionError_
+    harness['script'] = [PermissionError_('primary unavailable'),
+                         ContentFilterError('HTTP 450: blocked by policy')]
+    task = _task()
+    result = _call(task)
+    assert len(harness['streams']) == 2
+    assert harness['rescues'] == 0
+    assert result['finish_reason'] == 'content_filter'
+    assert task[CONTENT_FILTER_SETTLEMENT_KEY]['error']['context'] == 'gateway-content-filter'
+    assert '_fallback_model' not in task
+
+
+def test_error_frame_model_refusal_retires_partial_before_configured_fallback(harness):
+    from lib.llm.llm_errors import ModelRefusalError
+    harness['script'] = [ModelRefusalError('claude-opus-5.5'), _result('stop', content='ok')]
+    task = _task()
+    tools = _SpeculativeTools()
+    result = _call(task, on_tool_call_ready=tools.on_tool_call_ready)
+    assert result['assistant_msg']['content'] == 'ok'
+    assert task['content'] == 'Earlier narration.'
+    assert tools.restarts == ['provider attempt failed']
+    assert len(harness['streams']) == 2
+
+
+def test_error_frame_model_refusal_on_fallback_settles_without_pool(harness):
+    from lib.llm import PermissionError_
+    from lib.llm.llm_errors import ModelRefusalError
+    harness['script'] = [PermissionError_('primary unavailable'), ModelRefusalError('kimi-k3')]
+    task = _task()
+    result = _call(task)
+    assert result['finish_reason'] == 'content_filter'
+    assert result['model'] == 'kimi-k3'
+    assert task[CONTENT_FILTER_SETTLEMENT_KEY]['error']['context'] == 'model-refusal'
+    assert harness['rescues'] == 0
+    assert '_fallback_model' not in task
+
+
+def _input_policy_rejection(model='claude-opus-5.5'):
+    from lib.llm.llm_errors import _classify_http_error
+    raw = ('{"error":{"code":"invalid_prompt","type":"invalid_request_error",'
+           '"message":"invalid_prompt: your prompt was flagged as potentially '
+           'violating our usage policy"}}')
+    try:
+        _classify_http_error(400, raw, model, '[test]')
+    except Exception as error:
+        return error
+    raise AssertionError('provider rejection was not classified')
+
+
+@pytest.mark.parametrize('fallback_first', [False, True])
+def test_input_policy_rejection_keeps_completed_work_and_never_rotates_it(harness, fallback_first):
+    from lib.llm import PermissionError_
+    rejection = _input_policy_rejection('kimi-k3' if fallback_first else 'claude-opus-5.5')
+    harness['script'] = ([PermissionError_('primary unavailable'), rejection]
+                         if fallback_first else [rejection])
+    task = _task()
+    messages = [{'role': 'user', 'content': 'Original task'},
+                {'role': 'assistant', 'content': 'Completed a tool call.'},
+                {'role': 'tool', 'tool_call_id': 'done', 'content': 'Saved result'}]
+    before = [dict(message) for message in messages]
+    tools = _SpeculativeTools()
+
+    result = _call(task, messages=messages, on_tool_call_ready=tools.on_tool_call_ready)
+
+    assert len(harness['streams']) == (2 if fallback_first else 1)
+    assert harness['rescues'] == 0
+    assert result['finish_reason'] == 'content_filter'
+    assert result['model'] == ('kimi-k3' if fallback_first else 'claude-opus-5.5')
+    assert messages == before
+    assert task['content'] == 'Earlier narration.'
+    assert tools.restarts == (['provider attempt failed', 'provider content rejection']
+                              if fallback_first else ['provider content rejection'])
+    assert any(event.get('type') == EventType.DELTA_RESET and event.get('discard')
+               for event in harness['reset_events'])
+    stamped = task[CONTENT_FILTER_SETTLEMENT_KEY]
+    assert stamped['error']['context'] == 'provider-input-policy'
+    assert stamped['error']['kind'] == 'content_filter'
+    assert 'potentially violating' in stamped['error']['detail']
+    assert 'earlier' in stamped['error']['hint'].lower()
+    assert '_fallback_model' not in task
 
 
 @pytest.mark.parametrize('error, kind', [

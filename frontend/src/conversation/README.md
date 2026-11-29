@@ -106,6 +106,7 @@ settled tool round + first-result metadata + trusted header slots
 
 tool-catalog/web/fetch round + projected results + trusted header slots
   -> presentation/tool-search-presentation.ts
+  -> presentation/tool-search-diagnostics.ts (safe, source-level search facts)
   -> retained ordered dispatcher (temporary, no search grouping/deduplication/bounds policy)
 
 read/inspect/preview/generate image round + first result + trusted header slots
@@ -328,7 +329,10 @@ real-browser round, activity, note-group and navigation suites.
   the caller's `onImageAttach` port runs the shared compress/upload core and
   the session keeps an optimistic chip list whose payloads `onSubmit` hands
   back for the caller to merge into the turn projection. A still-processing
-  chip blocks save because its projection payload does not exist yet.
+  chip blocks save because its projection payload does not exist yet. Each
+  chip thumbnail is a native button carrying `data-preview-src`, so the
+  surface's shared image lightbox opens it exactly as it opens a read-only
+  bubble image; the `×` remove control is a separate action.
 
 ## Dependency and mutation rules
 

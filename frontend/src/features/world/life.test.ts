@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest';
-import { TAG_LEAD_PILL, TAG_PILL, tagUnit } from './layout';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { SEAT_PITCH, TAG_GAP, TAG_LEAD_PILL, TAG_PILL, tagUnit } from './layout';
 import { packLines, tagBox, tagLabels } from './life';
 
 const span = (left: number, width: number) => ({ left, right: left + width });
+const canvas = vi.spyOn(HTMLCanvasElement.prototype, 'getContext');
+canvas.mockReturnValue({ measureText: (text: string) => ({ width: Array.from(text).length * 5 }) } as unknown as CanvasRenderingContext2D);
+afterAll(() => canvas.mockRestore());
 
 describe('tag labels', () => {
   it('names a Worker by the lead clause of its task title, skipping an all-capitals marker', () => {
@@ -25,12 +28,21 @@ describe('tag size', () => {
     for (const pixel of [0.5, 0.85, 1, 1.6, 2.4]) {
       expect(tagBox('sans-serif', 'Paper B', false, 0, 0, pixel).h).toBeCloseTo(TAG_PILL * tagUnit(pixel), 9);
       expect(tagBox('sans-serif', 'tofu lead', true, 0, 0, pixel).h).toBeCloseTo(TAG_LEAD_PILL * tagUnit(pixel), 9);
-      expect(tagBox('sans-serif', 'Paper B', false, 0, 0, pixel).h / pixel).toBeGreaterThanOrEqual(TAG_PILL * 10 / 8.5 - 1e-9);
+      expect(tagBox('sans-serif', 'Paper B', false, 0, 0, pixel).font).toMatch(/^600 (?:1[1-9]|[2-9]\d)\.\dpx /);
+      expect(tagBox('sans-serif', 'tofu lead', true, 0, 0, pixel).font).toMatch(/^750 (?:1[2-9]|[2-9]\d)\.\dpx /);
     }
   });
 });
 
 describe('desk tag lines', () => {
+  it('keeps long labels inside their two-desk allocation at far zoom', () => {
+    const pixel = 3.5;
+    const tags = [0, SEAT_PITCH, 2 * SEAT_PITCH].map(x => tagBox('sans-serif', '多设备工具路由与节点进程管理', false, x, 0, pixel));
+    expect(tags[0].text.endsWith('…')).toBe(true);
+    expect(tags[0].x + tags[0].w + TAG_GAP * pixel).toBeLessThanOrEqual(tags[2].x);
+    expect(tagBox('sans-serif', '多设备工具路由', false, 0, 0, 5).text).toBe('');
+  });
+
   it('keeps a row of short names on one line', () => {
     expect(packLines([span(0, 50), span(70, 50), span(140, 50), span(210, 50)], 4)).toEqual([0, 0, 0, 0]);
   });

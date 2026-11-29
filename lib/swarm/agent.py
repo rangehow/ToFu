@@ -617,7 +617,9 @@ class SubAgent:
     def run(self) -> SubAgentResult:
         """One canonical invocation; scheduler owns retries and aggregation."""
         from lib.tasks_pkg.child_invocation import create_child_invocation, run_child_invocation
-        from lib.turn_verdict import derive_task_verdict
+        from lib.turn_verdict import (
+            CONTENT_FILTER_CAUSES, CONTENT_FILTER_SETTLEMENT_KEY, derive_task_verdict,
+        )
         start = time.monotonic()
         self.result.status = 'running'
         self._durable_checkpoint = None
@@ -679,8 +681,15 @@ class SubAgent:
                 run_child_invocation(child)
             verdict = derive_task_verdict(child)
             self.result.status = {'completed': 'completed', 'interrupted': 'cancelled'}.get(verdict.status.value, 'failed')
-            if child.get('error'):
-                error = child['error']
+            error = child.get('error')
+            if not error and verdict.status.value == 'truncated' and verdict.cause in CONTENT_FILTER_CAUSES:
+                # Content-filter evidence lives in the canonical settlement,
+                # not task.error. Keep it on the failed child result so the
+                # parent can integrate prior work and see why this branch stopped.
+                settlement = child.get(CONTENT_FILTER_SETTLEMENT_KEY)
+                error = settlement.get('error') if isinstance(settlement, dict) else None
+                error = error or 'The provider declined the request under its content policy.'
+            if error:
                 self.result.error_message = str(error.get('detail') or error.get('message') or error) if isinstance(error, dict) else str(error)
         except Exception as error:
             from lib.agent_core.execution_budget import ModelBudgetExceeded

@@ -315,12 +315,17 @@ def browser_tool_requires_write(fn_name: str, fn_args: dict | None) -> bool:
     return action not in _DEVTOOLS_READ_OR_LIFECYCLE_ACTIONS
 
 
+class BrowserToolCancelled(RuntimeError):
+    """The owning task stopped while a browser authorization lookup waited."""
+
+
 def browser_tool_domain(
     fn_name: str,
     fn_args: dict | None,
     *,
     client_id: str,
     owner_user_id: str,
+    cancellation=None,
 ) -> str:
     """Best-effort current domain for a generic browser tool call."""
     args = dict(fn_args or {})
@@ -340,8 +345,11 @@ def browser_tool_domain(
             timeout=8,
             client_id=client_id,
             owner_user_id=owner_user_id,
+            **({'cancel_event': cancellation} if cancellation is not None else {}),
         )
         if error or not isinstance(result, list):
+            # Only a failed lookup may mask a Stop. A real URL result still
+            # owns the owner/domain policy decision below.
             return ''
         selected = None
         if tab_id is not None:
@@ -362,6 +370,7 @@ def browser_tool_access(
     owner_user_id: str,
     client_id: str = '',
     grant_on_success: bool = False,
+    cancellation=None,
 ) -> str:
     """Enforce or grant domain policy for the browser tool surface.
 
@@ -401,11 +410,15 @@ def browser_tool_access(
             raise BrowserWriteAuthorizationRequired(
                 'unknown-domain', client_id='')
         return ''
+    if grant_on_success and cancellation is not None and cancellation.is_set():
+        raise BrowserToolCancelled(
+            'Browser task cancelled before its write-grant lookup')
     domain = browser_tool_domain(
         fn_name,
         fn_args,
         client_id=resolved_client,
         owner_user_id=owner_user_id,
+        cancellation=cancellation,
     )
     if not domain:
         # Fail closed only for write actions. A read may be the operation that
@@ -430,8 +443,16 @@ def browser_tool_access(
                 owner_user_id, source_url, access='read',
                 client_id=resolved_client, profile=profile)
     if grant_on_success and requires_write:
+        # Refuse authority-creating work after Stop. A grant that was already
+        # committed remains a recorded fact; it is not claimed as withdrawn.
+        if cancellation is not None and cancellation.is_set():
+            raise BrowserToolCancelled(
+                'Browser task cancelled before its write grant')
         require_access(owner_user_id, domain, access='read',
                        client_id=resolved_client, profile=profile)
+        if cancellation is not None and cancellation.is_set():
+            raise BrowserToolCancelled(
+                'Browser task cancelled before its write grant')
         grant_write(
             owner_user_id,
             domain,
@@ -458,5 +479,5 @@ __all__ = [
     'grant_write', 'revoke_write', 'replace_write_grants',
     'summarize_parameters',
     'browser_tool_domain', 'browser_tool_access',
-    'browser_tool_requires_write',
+    'browser_tool_requires_write', 'BrowserToolCancelled',
 ]

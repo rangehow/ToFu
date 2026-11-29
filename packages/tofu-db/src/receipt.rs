@@ -99,6 +99,35 @@ pub fn command_receipt_entity_key(
     )
 }
 
+/// Owner-scoped age locator published atomically with its receipt. The key
+/// orders receipts by commit time; retention never scans hashed receipt keys.
+pub(crate) fn receipt_retention_index_key(
+    tenant_id: u64,
+    owner_user_id: u64,
+    committed_at_ms: u64,
+    command_key: &[u8; 32],
+) -> io::Result<EntityKey> {
+    if committed_at_ms == 0 {
+        return Err(invalid_input("invalid command receipt retention time"));
+    }
+    let mut encoded = [0_u8; 40];
+    encoded[..8].copy_from_slice(&committed_at_ms.to_be_bytes());
+    encoded[8..].copy_from_slice(command_key);
+    EntityKey::new(
+        tenant_id,
+        owner_user_id,
+        crate::generated_tofudb_ir::COMMAND_RECEIPT_RETENTION_INDEX_NAMESPACE,
+        &encoded,
+    )
+}
+
+pub(crate) fn receipt_retention_index_value(committed_at_ms: u64) -> io::Result<[u8; 8]> {
+    if committed_at_ms == 0 {
+        return Err(invalid_input("invalid command receipt retention time"));
+    }
+    Ok(committed_at_ms.to_be_bytes())
+}
+
 pub fn validate_receipt_identity(operation: &str, committed_at_ms: u64) -> io::Result<()> {
     validate_text(
         operation,

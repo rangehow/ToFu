@@ -181,10 +181,9 @@ ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY = (
 #: would otherwise erase the evidence.
 RESUME_MODEL_SWITCH_FROM_CONFIG_KEY = "_resumeModelSwitchFrom"
 #: The accepted human input still owes its send-path auto-translation. The
-#: turn command persists the authored text at once; attempt start translates
-#: it in the background and no model request waits for it
-#: (lib.tasks_pkg.input_translation), so a slow translator holds neither the
-#: browser's command nor the attempt's first model request.
+#: turn command persists the authored text and returns at once; the accepted
+#: attempt's worker translates it before its first model request and binds the
+#: request account to that settled revision (lib.tasks_pkg.input_translation).
 DEFERRED_INPUT_TRANSLATION_CONFIG_KEY = "_deferredInputTranslation"
 ATTEMPT_DISPATCH_MODES = frozenset({"", CONVERSATION_EXECUTOR_DISPATCH_MODE})
 

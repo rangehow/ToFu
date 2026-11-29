@@ -76,15 +76,15 @@ function fakeStore(overrides: Partial<DevicesSnapshot> = {}) {
 const ports = { backToChat: vi.fn(), openDevice: vi.fn(), openWizard: vi.fn(), ensureRelay: vi.fn() };
 
 it.each([
-  { language: 'en', catalog: en, title: 'Devices', home: 'This Home',
-    fleet: 'Services registered with this Home', local: 'local to this Home',
-    body: "Conversations, memory, credentials and approvals live here. This tab is the client interface. The entries below are service registrations with this Home, not separate physical computers. Each status describes that service's own connection.",
-    states: ['online', 'offline', 'never connected', 'waiting for your confirmation', 'identity conflict'] },
-  { language: 'zh', catalog: zh, title: '设备', home: '这个家',
-    fleet: '向这个家注册的服务', local: '在这个家所在的服务器上',
-    body: '对话、记忆、凭证和审批都保存在这里。当前标签页是客户端界面。下面的条目是向这个家注册的服务，不代表不同的实体电脑；每个状态只描述对应服务自己的连接。',
-    states: ['在线', '离线', '从未连接', '等待你确认', '身份冲突'] },
-])('distinguishes the viewer and independent service registrations in $language', async copy => {
+  { language: 'en', catalog: en, title: 'Devices', home: 'Your Tofu',
+    fleet: 'Your devices', role: 'A computer',
+    body: 'Your conversations, memory and approvals are stored here. Every device below works with this same Tofu; this tab is just a window onto it.',
+    states: ['Connected', 'Offline', 'Never connected', 'Waiting for you to confirm', 'Two devices share one identity'] },
+  { language: 'zh', catalog: zh, title: '设备', home: '你的 Tofu',
+    fleet: '你的设备', role: '一台电脑',
+    body: '对话、记忆和审批都保存在这里。下面的设备都连接着同一个 Tofu；这个标签页只是它的一个窗口。',
+    states: ['已连接', '离线', '从未连接', '等待你确认', '两台设备使用了同一个身份'] },
+])('shows one Tofu and the devices that work with it in $language', async copy => {
   const network = vi.fn(async (url: string) => {
     if (!url.includes(`/${copy.language}.generated`)) throw new Error(`Unexpected fetch: ${url}`);
     return { ok: true, json: async () => copy.catalog };
@@ -111,7 +111,7 @@ it.each([
     expect(root.querySelector('.devices-home__title')?.textContent).toBe(copy.home);
     expect(root.querySelector('.devices-home__body')?.textContent).toBe(copy.body);
     expect(root.querySelector('#devicesFleetTitle')?.textContent).toBe(copy.fleet);
-    expect(root.querySelector('[data-device-key="node:conflict"] .devices-row__text')?.textContent).toContain(copy.local);
+    expect(root.querySelector('[data-device-key="node:conflict"] .devices-row__text')?.textContent).toContain(copy.role);
     const rows = [...root.querySelectorAll('.devices-row')];
     expect(rows.map(row => row.getAttribute('data-device-key')))
       .toEqual(['node:a', 'node:b', 'node:never', 'node:pending', 'node:conflict']);
@@ -179,18 +179,48 @@ it('keeps an unavailable browser inventory separate from a known-empty computer 
   } finally { page.dispose(); }
 });
 
-it('lists each device with health, route and two-ended capability chips', () => {
+it('answers location, ready devices and attention before the technical list', () => {
+  const root = document.createElement('div');
+  document.body.append(root);
+  mountDevicesPage(root, fakeStore(), ports);
+  expect(root.querySelectorAll('.devices-overview .devices-summary')).toHaveLength(3);
+  expect(root.querySelector('.devices-home__title')?.textContent).toBe(t('devicesPage.home.label'));
+  expect(root.querySelector('.devices-ready .devices-summary__count')?.textContent)
+    .toBe(t('devicesPage.ready.count', { count: '1' }));
+  expect(root.querySelector('.devices-attention')).not.toBeNull();
+  expect(root.querySelector('details')?.open).toBe(false);
+});
+
+it('shows an installer-generated name as the device role, not a raw id', () => {
+  const fleetSources = sources();
+  const base = fleetSources.nodes.state === 'ok' ? fleetSources.nodes.value[0] : undefined;
+  fleetSources.nodes = { state: 'ok', value: [{
+    ...base!, node_id: 'preseed', name: 'browser-ext-preseed-20261124', online: false, last_seen: null,
+  }] };
+  const root = document.createElement('div');
+  document.body.append(root);
+  mountDevicesPage(root, fakeStore({ sources: fleetSources, fleet: projectFleet(fleetSources) }), ports);
+  const strong = root.querySelector('[data-device-key="node:preseed"] .devices-row__title strong');
+  expect(strong?.textContent).toBe(t('devicesPage.role.computer'));
+  expect(strong?.getAttribute('title')).toBe('browser-ext-preseed-20261124');
+});
+
+it('describes what each device can do and why something is unavailable', () => {
   const root = document.createElement('div');
   document.body.append(root);
   mountDevicesPage(root, fakeStore(), ports);
   const mac = root.querySelector('[data-device-key="node:mac"]')!;
   expect(mac.textContent).toContain('ruan-macbook');
   expect(mac.querySelector('.devices-row__title .ui-badge')).not.toBeNull();
-  const chips = [...mac.querySelectorAll('.devices-chip')].map(chip => chip.className);
-  expect(chips.some(name => name.includes('ui-badge--success'))).toBe(true);
-  expect(chips.some(name => name.includes('devices-chip--off'))).toBe(true);
-  expect(chips.some(name => name.includes('ui-badge--warning'))).toBe(true);
+  const can = mac.querySelector('.devices-abilities__on')?.textContent ?? '';
+  expect(can).toContain(t('devicesPage.tier.read'));
+  expect(can).toContain(t('devicesPage.tier.write'));
+  const unavailable = mac.querySelector('.devices-abilities__off')?.textContent ?? '';
+  expect(unavailable).toContain(t('devicesPage.abilities.reason.home'));
+  expect(unavailable).toContain(t('devicesPage.abilities.reason.device'));
   const pending = root.querySelector('[data-device-key="node:gpu"]')!;
+  expect(pending.querySelector('.devices-abilities__note')?.textContent)
+    .toBe(t('devicesPage.abilities.pending'));
   pending.querySelector<HTMLButtonElement>('[data-focus-key="review:node:gpu"]')!.click();
   expect(ports.openWizard).toHaveBeenCalledWith('gpu', 'review:node:gpu');
   expect(root.querySelectorAll('[data-device-key="self"]')).toHaveLength(1);
@@ -227,6 +257,7 @@ it('says honestly when the Home cannot be reached and keeps the last state', () 
   store.publish({ disconnected: true });
   expect(root.querySelector('.ui-alert--warning')).not.toBeNull();
   expect(root.querySelector('.devices-dot--stale')).not.toBeNull();
+  expect(root.querySelector('.devices-attention__item')?.textContent).toContain(t('devicesPage.attention.homeDown'));
   expect(root.querySelector('[data-device-key="node:mac"]')).not.toBeNull();
 });
 
@@ -422,6 +453,21 @@ it('does not review an unsent grant against a cached or failed reconciliation re
   close();
 });
 
+it('explains how to reach the same Tofu from another device and names the current gap', () => {
+  const store = fakeStore();
+  const close = openDeviceDrawer(store, 'self', { ensureRelay: vi.fn() });
+  try {
+    const drawer = document.querySelector('dialog.devices-drawer-shell')!;
+    expect(drawer.textContent).toContain(t('devicesPage.drawer.elsewhere', { host: 'codelab-main' }));
+    expect(drawer.textContent).toContain(t('devicesPage.drawer.remoteGap'));
+    expect(drawer.textContent).toContain(t('devicesPage.drawer.storage'));
+    expect([...drawer.querySelectorAll('button')]
+      .some(button => button.textContent === t('devicesPage.drawer.copyAddress'))).toBe(true);
+  } finally {
+    close();
+  }
+});
+
 it('keeps a rejected removal visible inside the open drawer and closes only after an acknowledged retry', async () => {
   const store = fakeStore();
   const onClosed = vi.fn();
@@ -456,7 +502,7 @@ it.each(['ACK first', 'GET first', 'newer owner revision'])('handles queued Read
   const grant = store.setCeilingTier('mac', 'exec', true, 1);
   await vi.waitFor(() => expect(client.setCeiling).toHaveBeenCalledTimes(1));
   const onClosed = vi.fn();
-  const closeWizard = openAddDeviceWizard(store, { pageBase: () => 'https://test.invalid' }, 'mac', onClosed);
+  const closeWizard = openAddDeviceWizard(store, { pageBase: () => 'https://test.invalid', openBrowserExtension: () => {} }, 'mac', onClosed);
   wizardButton('confirm').click();
   await vi.waitFor(() => expect(wizardButton('done').disabled).toBe(false));
   wizardButton('done').click();
@@ -487,7 +533,7 @@ it('does not finish the wizard or run follow-up writes if newer permissions supe
   const first = deferred<DevicePermissions>();
   client.setCeiling.mockImplementationOnce(() => first.promise);
   const onClosed = vi.fn();
-  const closeWizard = openAddDeviceWizard(store, { pageBase: () => 'https://test.invalid' }, 'mac', onClosed);
+  const closeWizard = openAddDeviceWizard(store, { pageBase: () => 'https://test.invalid', openBrowserExtension: () => {} }, 'mac', onClosed);
   wizardButton('confirm').click();
   await vi.waitFor(() => expect(wizardButton('done').disabled).toBe(false));
   const name = document.querySelector<HTMLInputElement>('.devices-wizard-shell input[type="text"]')!;
@@ -522,7 +568,7 @@ it.each(['conflict', 'lost response'])('keeps queued Read Only after %s and repl
   await vi.waitFor(() => expect(client.setCeiling).toHaveBeenCalledTimes(1));
   close();
 
-  const closeWizard = openAddDeviceWizard(store, { pageBase: () => 'https://test.invalid' }, 'mac');
+  const closeWizard = openAddDeviceWizard(store, { pageBase: () => 'https://test.invalid', openBrowserExtension: () => {} }, 'mac');
   wizardButton('confirm').click();
   await vi.waitFor(() => expect(wizardButton('done').disabled).toBe(false));
   wizardButton('done').click(); // Default Read Only queues behind the first save.

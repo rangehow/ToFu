@@ -41,7 +41,8 @@ def test_both_install_backends_run_the_functional_pdf_verifier():
         'uv and conda paths must both execute the verifier and surface its '
         'manual recovery command')
     uv_section = installer[installer.index('_try_uv_install()'):]
-    uv_section = uv_section[:uv_section.index('# rg / fd')]
+    uv_section = uv_section[:uv_section.index(
+        '# ripgrep and fd are provisioned')]
     assert 'verify_pdf_stack.py' in uv_section
     conda_section = installer[installer.index('# ── Harmonize the exact PDF trio'):]
     assert 'verify_pdf_stack.py' in conda_section

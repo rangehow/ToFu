@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -17,7 +19,9 @@ import pytest
 
 import lib.storage_authority_sql.migration.tofudb_migration_import as importer
 from lib.storage_authority_sql.schema import SCHEMA_VERSION
-from lib.storage_authority_sql.migration.tofudb_migration_checkpoint import MigrationCheckpoint
+from lib.storage_authority_sql.migration.tofudb_migration_checkpoint import (
+    MigrationBinding, MigrationCheckpoint, MigrationCheckpointError,
+)
 from lib.storage_authority_sql.migration.tofudb_migration_import import (
     MigrationImportError,
     certify_rollback,
@@ -129,6 +133,7 @@ class FakeSession:
         self.command_receipts: dict[tuple[int, str, str], dict] = {}
         self.storage_events: dict[tuple[str, int], dict] = {}
         self.sync_events: dict[tuple[str, int], dict] = {}
+        self.sync_versions: dict[tuple[str, int], int] = {}
         self.sync_heads: dict[str, dict] = {}
     def request(self, operation, payload, *, command_id, deadline_unix_ms):
         del command_id, deadline_unix_ms
@@ -301,7 +306,9 @@ class FakeSession:
             'migration.attempt.event.scan': lambda _: _Response({'rows': [], 'cursor': None}),
             'migration.attempt.scan': lambda _: _Response({'rows': [], 'cursor': None}),
             'migration.command.receipt.restore': self._command_receipt_v2_restore,
+            'migration.command.receipt.restore_batch': self._command_receipt_v2_restore_batch,
             'migration.command.receipt.get': self._command_receipt_v2_get,
+            'migration.command.receipt.verify_batch': self._command_receipt_v2_verify_batch,
             'migration.command.receipt.scan': self._command_receipt_v2_scan,
             'migration.legacy.receipt.restore': self._legacy_receipt_restore,
             'migration.legacy.receipt.get': self._legacy_receipt_get,
@@ -309,9 +316,12 @@ class FakeSession:
             'migration.storage.event.restore': self._storage_event_restore,
             'migration.storage.event.restore_batch': self._storage_event_restore_batch,
             'migration.storage.event.get': self._storage_event_get,
+            'migration.storage.event.verify_batch': self._storage_event_verify_batch,
             'migration.storage.event.scan': self._storage_event_scan,
             'migration.conversation.sync.event.restore': self._sync_event_restore,
+            'migration.conversation.sync.event.restore_batch': self._sync_event_restore_batch,
             'migration.conversation.sync.event.get': self._sync_event_get,
+            'migration.conversation.sync.event.verify_batch': self._sync_event_verify_batch,
             'migration.conversation.sync.event.scan': self._sync_event_scan,
             'migration.conversation.sync.head.restore': self._sync_head_restore,
             'migration.conversation.sync.head.get': self._sync_head_get,
@@ -347,9 +357,29 @@ class FakeSession:
         self.command_receipts_v2.setdefault(key, dict(payload))
         return _Response({'inserted': inserted})
 
+    def _command_receipt_v2_restore_batch(self, payload):
+        return _Response({'inserted': [
+            self._command_receipt_v2_restore(row).payload['inserted']
+            for row in payload['rows']]})
+
     def _command_receipt_v2_get(self, payload):
         key = (payload['tenant_id'], payload['owner_user_id'], payload['command_key'])
         return _Response(self.command_receipts_v2.get(key))
+
+    def _command_receipt_v2_verify_batch(self, payload):
+        rows = []
+        for row in payload['rows']:
+            key = (row['tenant_id'], row['owner_user_id'], row['command_key'])
+            stored = self.command_receipts_v2.get(key)
+            encoded = (bytes.fromhex(stored['response_hex'])
+                       if stored is not None else b'')
+            matches = bool(stored) and all(stored[field] == row[field] for field in (
+                'operation', 'request_digest', 'committed_at_ms')) and (
+                len(encoded) == row['response_bytes']
+                and hashlib.sha256(encoded).hexdigest() == row['response_sha256'])
+            rows.append({key_name: row[key_name] for key_name in (
+                'tenant_id', 'owner_user_id', 'command_key')} | {'matches': matches})
+        return _Response({'rows': rows})
 
     def _command_receipt_v2_scan(self, payload):
         after = (payload.get('cursor') or 'receipts:').removeprefix('receipts:')
@@ -402,6 +432,20 @@ class FakeSession:
             results.append(self._storage_event_restore(row).payload)
         return _Response({'results': results})
 
+    def _storage_event_verify_batch(self, payload):
+        rows = []
+        for row in payload['rows']:
+            stored = self.storage_events.get((row['task_id'], row['sequence']))
+            encoded = (bytes.fromhex(stored['payload_json_hex'])
+                       if stored is not None else b'')
+            matches = bool(stored) and stored['tenant_id'] == row['tenant_id'] and (
+                stored['owner_user_id'] == row['owner_user_id']
+                and len(encoded) == row['payload_bytes']
+                and hashlib.sha256(encoded).hexdigest() == row['payload_sha256'])
+            rows.append({key_name: row[key_name] for key_name in (
+                'tenant_id', 'owner_user_id', 'task_id', 'sequence')} | {'matches': matches})
+        return _Response({'rows': rows})
+
     def _storage_event_get(self, payload):
         stored = self.storage_events.get((payload['task_id'], payload['sequence']))
         if stored is None:
@@ -411,7 +455,7 @@ class FakeSession:
                           ('tenant_id', 'owner_user_id', 'task_id', 'sequence', 'payload_json_hex')})
 
     def _storage_event_scan(self, payload):
-        prefix = 'storage_events:'
+        prefix = 'storage-events:'
         after = (payload.get('cursor') or prefix).removeprefix(prefix)
         rows = sorted(self.storage_events)
         rows = [key for key in rows
@@ -425,21 +469,58 @@ class FakeSession:
         key = (payload['conversation_id'], payload['sync_sequence'])
         inserted = key not in self.sync_events
         self.sync_events.setdefault(key, dict(payload))
+        self.sync_versions.setdefault(key, 1)
         return _Response({'inserted': inserted})
 
+    def _sync_event_restore_batch(self, payload):
+        inserted = []
+        for row in payload.get('rows', ()):
+            key = (row['conversation_id'], row['sync_sequence'])
+            inserted.append(key not in self.sync_events)
+            self.sync_events.setdefault(key, dict(row))
+            self.sync_versions.setdefault(key, 1)
+        return _Response({'inserted': inserted})
+
+    def _sync_event_verify_batch(self, payload):
+        rows = []
+        for row in payload['rows']:
+            stored = self.sync_events.get((row['conversation_id'], row['sync_sequence']))
+            identity = {key: row[key] for key in (
+                'tenant_id', 'owner_user_id', 'conversation_id', 'sync_sequence')}
+            matches = (stored is not None
+                       and self.sync_versions.get((row['conversation_id'], row['sync_sequence'])) == 1
+                       and all(stored[key] == row[key] for key in (
+                           *identity, 'event_json_hex', 'created_at_ms')))
+            rows.append({**identity, 'matches': matches})
+        return _Response({'rows': rows})
+
     def _sync_event_get(self, payload):
-        return _Response(self.sync_events.get(
-            (payload['conversation_id'], payload['sync_sequence'])))
+        # The native get returns the stored exact bytes, not the restore-only
+        # change/clock columns the request carries.
+        stored = self.sync_events.get(
+            (payload['conversation_id'], payload['sync_sequence']))
+        if stored is None:
+            return _Response(None)
+        return _Response({key: stored[key] for key in (
+            'tenant_id', 'owner_user_id', 'conversation_id', 'sync_sequence',
+            'event_json_hex')})
 
     def _sync_event_scan(self, payload):
-        prefix = 'conversation_sync_events:'
-        after = (payload.get('cursor') or prefix).removeprefix(prefix)
-        rows = sorted(self.sync_events)
-        rows = [key for key in rows if (key[0] + ':' + str(key[1])) > after][:128]
-        cursor = prefix + rows[-1][0] + ':' + str(rows[-1][1]) if len(rows) == 128 else None
-        return _Response({'rows': [{'conversation_id': k[0], 'owner_user_id': self.owner_id,
-                                    'sync_sequence': k[1]} for k in rows],
-                          'cursor': cursor})
+        prefix = 'sync-events:'
+
+        def native_key(key):
+            encoded = key[0].encode('utf-8')
+            return len(encoded).to_bytes(2, 'big') + encoded + key[1].to_bytes(8, 'big')
+
+        cursor = payload.get('cursor')
+        after = bytes.fromhex(cursor.removeprefix(prefix)) if cursor else b''
+        rows = sorted((key for key in self.sync_events if native_key(key) > after), key=native_key)
+        rows = rows[:importer.OPERATOR_SESSION['maximumCatalogPageRows']]
+        cursor = (prefix + native_key(rows[-1]).hex()
+                  if len(rows) == importer.OPERATOR_SESSION['maximumCatalogPageRows'] else None)
+        return _Response({'rows': [{'tenant_id': self.tenant_id, 'conversation_id': k[0],
+                                    'owner_user_id': self.owner_id, 'sync_sequence': k[1]}
+                                   for k in rows], 'cursor': cursor})
 
     def _sync_head_restore(self, payload):
         identity = payload['conversation_id']
@@ -448,10 +529,14 @@ class FakeSession:
         return _Response({'inserted': inserted})
 
     def _sync_head_get(self, payload):
-        return _Response(self.sync_heads.get(payload['conversation_id']))
+        stored = self.sync_heads.get(payload['conversation_id'])
+        if stored is None:
+            return _Response(None)
+        return _Response({key: stored[key] for key in (
+            'tenant_id', 'owner_user_id', 'conversation_id', 'sync_sequence')})
 
     def _sync_head_scan(self, payload):
-        prefix = 'conversation_sync_heads:'
+        prefix = 'sync-heads:'
         after = (payload.get('cursor') or prefix).removeprefix(prefix)
         rows = [key for key in sorted(self.sync_heads) if key > after][:128]
         cursor = prefix + rows[-1] if len(rows) == 128 else None
@@ -3003,7 +3088,7 @@ def _seed_source(
             'conversation_id TEXT NOT NULL, user_id INTEGER NOT NULL,'
             'sync_sequence INTEGER NOT NULL, change_type TEXT NOT NULL,'
             'turn_id TEXT, attempt_id TEXT, event_json TEXT NOT NULL,'
-            'created_at INTEGER NOT NULL, attempt_sequence INTEGER NOT NULL,'
+            'created_at INTEGER NOT NULL, attempt_sequence INTEGER,'
             'PRIMARY KEY (conversation_id, user_id, sync_sequence))')
         for row in sync_events:
             connection.execute(
@@ -3012,7 +3097,7 @@ def _seed_source(
                     row['conversation_id'], row['user_id'], row['sync_sequence'],
                     row['change_type'], row.get('turn_id'), row.get('attempt_id'),
                     json.dumps(row.get('event') or {}), row['created_at'],
-                    row.get('attempt_sequence', 0),
+                    row.get('attempt_sequence'),
                 ),
             )
     if sync_heads is not None:
@@ -3542,10 +3627,23 @@ def test_offline_child_import_preserves_identity_and_resumes(tmp_path):
     binary = _resolve_tofudb_binary()
     source = tmp_path / 'source.db'
     wallets, ledger = _sample_billing()
+    sync_events = [
+        {'conversation_id': 'conv-alpha', 'user_id': 11, 'sync_sequence': sequence,
+         'change_type': 'message.append',
+         'event': {'contract': 'tofu.conversation-sync.event/v1',
+                   'type': 'message.append', 'conversationId': 'conv-alpha',
+                   'syncSeq': sequence, 'occurredAt': 1_700_000_000_000 + sequence,
+                   'payload': {'text': f'batch-{sequence}'}},
+         'created_at': 1_700_000_000_000 + sequence}
+        for sequence in (1, 2)
+    ]
     _seed_source(source, users=_sample_users(), conversations=_sample_conversations(),
                  turns=_sample_turns(),
                  credentials=_sample_credentials(), providers=_sample_providers(),
-                 records=_sample_records(), wallets=wallets, ledger=ledger)
+                 records=_sample_records(), wallets=wallets, ledger=ledger,
+                 sync_events=sync_events,
+                 sync_heads=[{'conversation_id': 'conv-alpha', 'user_id': 11,
+                              'sync_sequence': 2, 'updated_at': 1_700_000_000_002}])
     data_dir = tmp_path / 'target'
     authority = _initialize(binary, data_dir)
     checkpoint = tmp_path / 'progress.json'
@@ -3681,7 +3779,133 @@ def test_offline_child_import_preserves_identity_and_resumes(tmp_path):
             {'user_id': 11, 'conv_id': 'conv-alpha', 'derive_messages': True},
             command_id=None, deadline_unix_ms=deadline)
         transcript.raise_for_error()
+        sync_event = session.request(
+            'migration.conversation.sync.event.get',
+            {'tenant_id': 7, 'owner_user_id': 11,
+             'conversation_id': 'conv-alpha', 'sync_sequence': 2},
+            command_id=None, deadline_unix_ms=deadline)
+        sync_event.raise_for_error()
+        assert json.loads(bytes.fromhex(sync_event.json()['event_json_hex'])) == (
+            sync_events[1]['event'])
+        sync_catalog = session.request(
+            'migration.conversation.sync.event.scan',
+            {'tenant_id': 7, 'owner_user_id': 11, 'cursor': None},
+            command_id=None, deadline_unix_ms=deadline)
+        sync_catalog.raise_for_error()
+        assert [(row['conversation_id'], row['sync_sequence'])
+                for row in sync_catalog.json()['rows']] == [
+                    ('conv-alpha', 1), ('conv-alpha', 2)]
         assert binding.target_authority_uuid == authority
+
+
+def test_offline_child_sync_event_clock_conflict_aborts_the_whole_batch(tmp_path):
+    binary = _resolve_tofudb_binary()
+    target = tmp_path / 'target'
+    authority = _initialize(binary, target)
+
+    def row(sequence, clock=1000):
+        event = {'conversationId': 'conv-atomic', 'syncSeq': sequence,
+                 'occurredAt': 1000 + sequence, 'payload': {'text': 'synthetic'}}
+        return {'tenant_id': 7, 'owner_user_id': 11, 'conversation_id': 'conv-atomic',
+                'sync_sequence': sequence, 'change_type': 'message.append',
+                'created_at_ms': clock, 'event_json_hex': json.dumps(event).encode().hex()}
+
+    with OfflineMigrationSession(binary, target, authority, owner_id=11, tenant_id=7) as session:
+        assert importer._command(session, 'migration.conversation.sync.event.restore', row(1)) == {
+            'inserted': True}
+        with pytest.raises(StorageV2Error):
+            importer._command(session, 'migration.conversation.sync.event.restore_batch',
+                              {'rows': [row(2), row(1, clock=1001)]})
+        assert importer._query(session, 'migration.conversation.sync.event.get', {
+            'tenant_id': 7, 'owner_user_id': 11,
+            'conversation_id': 'conv-atomic', 'sync_sequence': 2}) is None
+        importer._verify_conversation_sync_events(session, [row(1)])
+        with pytest.raises(MigrationImportError, match='snapshots differ'):
+            importer._verify_conversation_sync_events(session, [row(1, clock=1001)])
+        deadline = int(time.time() * 1000) + 15_000
+        foreign = {key: row(1)[key] for key in (*importer._SYNC_EVENT_GET_FIELDS, 'created_at_ms')}
+        foreign['owner_user_id'] = 12
+        response = session.request('migration.conversation.sync.event.verify_batch',
+                                   {'rows': [foreign]}, command_id=None,
+                                   deadline_unix_ms=deadline)
+        with pytest.raises(StorageV2Error):
+            response.raise_for_error()
+        expected = {key: row(1)[key] for key in (*importer._SYNC_EVENT_GET_FIELDS, 'created_at_ms')}
+        response = session.request('migration.conversation.sync.event.verify_batch',
+                                   {'rows': [expected] * (
+                                       importer.OPERATOR_SESSION['maximumCatalogPageRows'] + 1)},
+                                   command_id=None, deadline_unix_ms=deadline)
+        with pytest.raises(StorageV2Error):
+            response.raise_for_error()
+
+
+def test_offline_child_sync_event_batch_resumes_after_verified_prefix(tmp_path):
+    binary = _resolve_tofudb_binary()
+    source = tmp_path / 'source.db'
+    sync_events = [
+        {'conversation_id': 'conv-resume', 'user_id': 11, 'sync_sequence': sequence,
+         'change_type': 'message.append',
+         'event': {'contract': 'tofu.conversation-sync.event/v1',
+                   'type': 'message.append', 'conversationId': 'conv-resume',
+                   'syncSeq': sequence, 'occurredAt': 1_700_000_000_000 + sequence,
+                   'payload': {'text': f'row-{sequence}'}},
+         'created_at': 1_700_000_000_000 + sequence}
+        for sequence in range(1, 301)
+    ]
+    _seed_source(
+        source,
+        conversations=[{'id': 'conv-resume', 'user_id': 11, 'title': 'resume',
+                        'created_at_ms': 1_700_000_000_000,
+                        'updated_at_ms': 1_700_000_000_300}],
+        sync_events=sync_events)
+    target = tmp_path / 'target'
+    authority = _initialize(binary, target)
+    checkpoint = tmp_path / 'progress.json'
+
+    def crash(domain, entry):
+        if (domain == 'conversation_sync_events' and entry['rows'] == 64
+                and not entry['complete']):
+            raise _Crash(domain)
+
+    with OfflineMigrationSession(
+            binary, target, authority, owner_id=11, tenant_id=7) as session:
+        with pytest.raises(_Crash):
+            import_sqlite_authority(
+                source, session, checkpoint, authority, batch_rows=16,
+                after_verified_prefix=crash)
+    with OfflineMigrationSession(
+            binary, target, authority, owner_id=11, tenant_id=7) as session:
+        binding = import_sqlite_authority(
+            source, session, checkpoint, authority, batch_rows=16)
+        deadline = int(time.time() * 1000) + 15_000
+        seen = []
+        cursor = None
+        while True:
+            page = session.request(
+                'migration.conversation.sync.event.scan',
+                {'tenant_id': 7, 'owner_user_id': 11, 'cursor': cursor},
+                command_id=None, deadline_unix_ms=deadline)
+            page.raise_for_error()
+            body = page.json()
+            seen.extend((row['conversation_id'], row['sync_sequence'])
+                        for row in body['rows'])
+            cursor = body['cursor']
+            if cursor is None:
+                break
+        assert seen == [('conv-resume', sequence) for sequence in range(1, 301)]
+        last = session.request(
+            'migration.conversation.sync.event.get',
+            {'tenant_id': 7, 'owner_user_id': 11,
+             'conversation_id': 'conv-resume', 'sync_sequence': 300},
+            command_id=None, deadline_unix_ms=deadline)
+        last.raise_for_error()
+        assert json.loads(bytes.fromhex(last.json()['event_json_hex']))['payload'] == {
+            'text': 'row-300'}
+        assert binding.target_authority_uuid == authority
+    verify = subprocess.run([str(binary), 'verify', '--data-dir', str(target)],
+                            capture_output=True, text=True, timeout=120, check=False)
+    assert verify.returncode == 0, verify.stderr
+    assert 'verdict=ok' in verify.stdout
 
 
 def test_native_paged_import_recovers_commit_before_checkpoint_with_bounded_memory(tmp_path, record_property):
@@ -3914,6 +4138,34 @@ def _sample_task_results():
     ]
 
 
+def test_task_result_catalog_accepts_the_native_inclusive_cursor():
+    """The native scan starts at the cursor key, so a resumed page repeats it."""
+    class InclusiveCatalog:
+        def __init__(self, identities):
+            self.identities = sorted(identities)
+            self.requests = 0
+
+        def request(self, operation, payload, *, command_id, deadline_unix_ms):
+            assert operation == 'migration.task.result.scan'
+            self.requests += 1
+            table = payload['table']
+            cursor = payload['cursor']
+            after = bytes.fromhex(cursor.split(':', 1)[1]) if cursor else b''
+            page = [identity for identity in self.identities
+                    if identity.encode() >= after][:128]
+            following = (table + ':' + page[-1].encode().hex()
+                         if len(page) == 128 else None)
+            return _Response({
+                'rows': [{'task_id': identity} for identity in page],
+                'cursor': following,
+            })
+
+    identities = [f'task-{index:04}' for index in range(300)]
+    session = InclusiveCatalog(identities)
+    assert list(importer._task_result_catalog(session, 'headers')) == identities
+    assert session.requests == 3
+
+
 def test_import_replays_task_results_with_derived_indexes(tmp_path):
     source = tmp_path / 'source.db'
     _seed_source(source, records=_sample_task_results())
@@ -4036,6 +4288,36 @@ def _sample_continuation_records():
          'value_json': json.dumps({'turns': [['turn-1', 1]], 'summary': 's'}),
          'version': 4, 'updated_at_ms': 1_700_000_000_200},
     ]
+
+
+def test_continuation_restore_canonicalizes_legacy_key_order():
+    payload = importer._continuation_restore_payload({
+        'key': '1:abc:def',
+        'value_json': '{"policy":"p","effortPolicy":"","turns":[["t",1]]}',
+        'version': 4,
+        'updated_at_ms': 1_700_000_000_200,
+    })
+    assert payload['value_json'] == (
+        '{"effortPolicy":"","policy":"p","turns":[["t",1]]}')
+
+
+def test_verify_continuation_accepts_native_canonical_string():
+    class NativeGet:
+        def request(self, operation, payload, *, command_id, deadline_unix_ms):
+            assert operation == 'migration.continuation.get'
+            return _Response({
+                'record_key': payload['record_key'],
+                'value_json': '{"effortPolicy":"","policy":"p"}',
+                'version': 4,
+                'updated_at_ms': 1_700_000_000_200,
+            })
+
+    importer._verify_continuation({
+        'key': '1:abc:def',
+        'value_json': '{"policy":"p","effortPolicy":""}',
+        'version': 4,
+        'updated_at_ms': 1_700_000_000_200,
+    }, NativeGet())
 
 
 def test_continuation_records_import_through_dedicated_domain(tmp_path):
@@ -4347,6 +4629,62 @@ def test_import_replays_turns_with_exact_snapshots(tmp_path):
         source, session, tmp_path / 'progress.json', authority,
     )
     assert binding_again.source_sha256 == binding.source_sha256
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_import_turns_applies_the_live_presentation_identity_bound(tmp_path, native):
+    production = ('steer-requeue:injection:user-steer:router-watchdog-review:'
+                  + '0123456789abcdef' * 4 + ':output')
+    assert len(production) == 129
+    base = _sample_turns()[0]
+    turns = [
+        {**base, 'turn_id': f'turn-presentation-{length}', 'ordinal': ordinal,
+         'presentation_id': value}
+        for ordinal, (length, value) in enumerate(
+            [(128, 'p' * 128), (129, production), (512, 'p' * 512)])
+    ]
+    source = tmp_path / 'source.db'
+    _seed_source(source, conversations=_sample_conversations(), turns=turns)
+    if native:
+        binary = _resolve_tofudb_binary()
+        target = tmp_path / 'target'
+        authority = _initialize(binary, target)
+        with OfflineMigrationSession(binary, target, authority, owner_id=_OWNER_ID,
+                                     tenant_id=_TENANT_ID) as session:
+            import_sqlite_authority(source, session, tmp_path / 'progress.json', authority)
+            for row in turns:
+                observed = importer._query(session, 'migration.turn.get', {
+                    'id': row['turn_id'], 'conversation_id': row['conversation_id'],
+                })
+                assert observed['presentation_id'] == row['presentation_id']
+            # The engine's own restore validator still refuses one character
+            # past the bound, even when the importer's guard is bypassed.
+            too_long = importer._query(session, 'migration.turn.get', {
+                'id': 'turn-presentation-129', 'conversation_id': 'conv-alpha',
+            })
+            too_long.update(turn_id='turn-presentation-513', ordinal=3,
+                            presentation_id='p' * 513)
+            with pytest.raises(StorageV2Error):
+                importer._command(session, 'migration.turn.restore', too_long)
+            assert importer._query(session, 'migration.turn.get', {
+                'id': 'turn-presentation-513', 'conversation_id': 'conv-alpha',
+            }) is None
+    else:
+        session = FakeSession()
+        import_sqlite_authority(source, session, tmp_path / 'progress.json', str(uuid4()))
+        for row in turns:
+            assert session.turns[row['turn_id']]['presentation_id'] == row['presentation_id']
+        assert len(session.turns) == 3
+
+    rejected_source = tmp_path / 'too-long.db'
+    rejected = {**base, 'turn_id': 'turn-presentation-513', 'ordinal': 0,
+                'presentation_id': 'p' * 513}
+    _seed_source(rejected_source, conversations=_sample_conversations(), turns=[rejected])
+    empty = FakeSession()
+    with pytest.raises(MigrationImportError, match='turn snapshot is invalid'):
+        import_sqlite_authority(rejected_source, empty, tmp_path / 'too-long.json',
+                                str(uuid4()))
+    assert not empty.turns
 
 
 def test_import_turns_resumes_after_verified_prefix_crash(tmp_path):
@@ -6047,7 +6385,7 @@ def test_native_attempt_event_import_preserves_exact_bytes_gaps_and_resume(tmp_p
         event = json.loads(extra['payload_json']); event['seq'] = 1000
         extra['payload_json'] = json.dumps(event)
         importer._command(session, 'migration.attempt.event.restore', importer._attempt_event_document(extra))
-        with pytest.raises(MigrationImportError, match='source does not'):
+        with pytest.raises(MigrationImportError, match='catalogs differ|source does not'):
             import_sqlite_authority(source, session, checkpoint, authority)
 
 
@@ -6935,12 +7273,18 @@ def test_conversation_sync_state_imports_events_and_heads_with_owner_scoping(tmp
         'id': 'conv-sync', 'user_id': _OWNER_ID, 'title': 'sync',
         'created_at_ms': 1_700_000_000_000, 'updated_at_ms': 1_700_000_000_100,
     }
+    def envelope(sequence, role, text):
+        return {'contract': 'tofu.conversation-sync.event/v1', 'type': 'message.append',
+                'conversationId': 'conv-sync', 'syncSeq': sequence,
+                'occurredAt': 1_700_000_000_000 + sequence,
+                'payload': {'role': role, 'text': text}}
+
     sync_events = [
         {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': 1,
-         'change_type': 'message.append', 'event': {'role': 'user', 'text': 'hello'},
+         'change_type': 'message.append', 'event': envelope(1, 'user', 'hello'),
          'created_at': 1_700_000_000_001},
         {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': 2,
-         'change_type': 'message.append', 'event': {'role': 'assistant', 'text': 'world'},
+         'change_type': 'message.append', 'event': envelope(2, 'assistant', 'world'),
          'created_at': 1_700_000_000_002},
     ]
     sync_heads = [
@@ -6954,30 +7298,416 @@ def test_conversation_sync_state_imports_events_and_heads_with_owner_scoping(tmp
 
     # Heads import only after every event has landed; verify both snapshots.
     assert session.sync_events == {
-        ('conv-sync', 1): {
+        ('conv-sync', sequence): {
             'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
-            'conversation_id': 'conv-sync', 'sync_sequence': 1,
-            'change_type': 'message.append',
-            'occurred_at_ms': 1_700_000_000_001, 'committed_at_ms': 1_700_000_000_001,
-            'payload_json': json.dumps({'role': 'user', 'text': 'hello'},
-                                       separators=(',', ':'), sort_keys=True),
-        },
-        ('conv-sync', 2): {
-            'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
-            'conversation_id': 'conv-sync', 'sync_sequence': 2,
-            'change_type': 'message.append',
-            'occurred_at_ms': 1_700_000_000_002, 'committed_at_ms': 1_700_000_000_002,
-            'payload_json': json.dumps({'role': 'assistant', 'text': 'world'},
-                                       separators=(',', ':'), sort_keys=True),
-        },
+            'conversation_id': 'conv-sync', 'sync_sequence': sequence,
+            'change_type': 'message.append', 'created_at_ms': 1_700_000_000_000 + sequence,
+            'event_json_hex': json.dumps(event).encode('utf-8').hex(),
+        }
+        for sequence, event in ((1, envelope(1, 'user', 'hello')),
+                                (2, envelope(2, 'assistant', 'world')))
     }
     assert session.sync_heads == {
         'conv-sync': {
             'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
             'conversation_id': 'conv-sync', 'sync_sequence': 2,
+            'updated_at_ms': 1_700_000_000_002,
         },
     }
     assert binding.target_authority_uuid is not None
+
+
+def test_conversation_sync_events_use_batch_and_fall_back_for_a_large_row(tmp_path):
+    source = tmp_path / 'source.db'
+    conversation = {
+        'id': 'conv-sync', 'user_id': _OWNER_ID, 'title': 'sync',
+        'created_at_ms': 1_700_000_000_000, 'updated_at_ms': 1_700_000_000_100,
+    }
+
+    def envelope(sequence, text):
+        return {'contract': 'tofu.conversation-sync.event/v1', 'type': 'message.append',
+                'conversationId': 'conv-sync', 'syncSeq': sequence,
+                'occurredAt': 1_700_000_000_000 + sequence,
+                'payload': {'text': text}}
+
+    sync_events = [
+        {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': sequence,
+         'change_type': 'message.append', 'event': envelope(sequence, 'small'),
+         'created_at': 1_700_000_000_000 + sequence}
+        for sequence in (1, 2, 3)
+    ] + [
+        {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': 4,
+         'change_type': 'message.append', 'event': envelope(4, 'x' * 40_000),
+         'created_at': 1_700_000_000_004},
+    ]
+    _seed_source(source, conversations=[conversation], sync_events=sync_events)
+
+    class RecordingSession(FakeSession):
+        def __init__(self):
+            super().__init__()
+            self.operations: list[str] = []
+
+        def request(self, operation, payload, *, command_id, deadline_unix_ms):
+            self.operations.append(operation)
+            return super().request(
+                operation, payload, command_id=command_id,
+                deadline_unix_ms=deadline_unix_ms)
+
+    session = RecordingSession()
+    import_sqlite_authority(source, session, tmp_path / 'checkpoint', str(uuid4()))
+    assert session.operations.count(
+        'migration.conversation.sync.event.restore_batch') == 1
+    # The 40 KB event exceeds the frame-derived batch row bound and keeps the
+    # single-row path; nothing is skipped.
+    assert session.operations.count(
+        'migration.conversation.sync.event.restore') == 1
+    assert set(session.sync_events) == {
+        ('conv-sync', sequence) for sequence in (1, 2, 3, 4)}
+    assert json.loads(bytes.fromhex(
+        session.sync_events[('conv-sync', 4)]['event_json_hex'])) == envelope(4, 'x' * 40_000)
+
+
+def test_conversation_sync_events_resume_after_verified_prefix_crash(tmp_path):
+    source = tmp_path / 'source.db'
+    conversation = {
+        'id': 'conv-sync', 'user_id': _OWNER_ID, 'title': 'sync',
+        'created_at_ms': 1_700_000_000_000, 'updated_at_ms': 1_700_000_000_100,
+    }
+
+    def envelope(sequence):
+        return {'contract': 'tofu.conversation-sync.event/v1', 'type': 'message.append',
+                'conversationId': 'conv-sync', 'syncSeq': sequence,
+                'occurredAt': 1_700_000_000_000 + sequence,
+                'payload': {'text': 'row'}}
+
+    sync_events = [
+        {'conversation_id': 'conv-sync', 'user_id': _OWNER_ID, 'sync_sequence': sequence,
+         'change_type': 'message.append', 'event': envelope(sequence),
+         'created_at': 1_700_000_000_000 + sequence}
+        for sequence in range(1, 6)
+    ]
+    _seed_source(source, conversations=[conversation], sync_events=sync_events)
+    session = FakeSession()
+    authority = str(uuid4())
+    checkpoint = tmp_path / 'checkpoint'
+
+    def crash(domain, entry):
+        if (domain == 'conversation_sync_events' and entry['rows'] == 2
+                and not entry['complete']):
+            raise _Crash(domain)
+
+    with pytest.raises(_Crash):
+        import_sqlite_authority(
+            source, session, checkpoint, authority, batch_rows=2,
+            after_verified_prefix=crash)
+    # The batch committed all five rows before the checkpoint advanced only to
+    # two; resume re-verifies that prefix and replays the rest idempotently.
+    assert set(session.sync_events) == {
+        ('conv-sync', sequence) for sequence in range(1, 6)}
+    before = {key: dict(value) for key, value in session.sync_events.items()}
+    binding = import_sqlite_authority(
+        source, session, checkpoint, authority, batch_rows=2)
+    assert binding.target_authority_uuid == authority
+    assert session.sync_events == before
+
+
+@pytest.mark.parametrize('fault', ['missing', 'content', 'clock'])
+def test_sync_event_bad_restore_never_publishes_checkpoint_even_in_skip_mode(
+        tmp_path, monkeypatch, fault):
+    source = tmp_path / 'source.db'
+    conversation = {'id': 'conv-fence', 'user_id': _OWNER_ID, 'title': 'sync',
+                    'created_at_ms': 1_700_000_000_000,
+                    'updated_at_ms': 1_700_000_000_100}
+    events = [
+        {'conversation_id': 'conv-fence', 'user_id': _OWNER_ID, 'sync_sequence': sequence,
+         'change_type': 'message.append',
+         'event': {'conversationId': 'conv-fence', 'syncSeq': sequence,
+                   'occurredAt': 1_700_000_000_000 + sequence, 'payload': {'text': 'row'}},
+         'created_at': 1_700_000_000_000 + sequence}
+        for sequence in (1, 2, 3)
+    ]
+    _seed_source(source, conversations=[conversation], sync_events=events)
+
+    class BadRestore(FakeSession):
+        def _sync_event_restore_batch(self, payload):
+            result = super()._sync_event_restore_batch(payload)
+            if fault == 'missing':
+                del self.sync_events[('conv-fence', 2)]
+            elif fault == 'content':
+                self.sync_events[('conv-fence', 2)]['event_json_hex'] = '7b7d'
+            else:
+                self.sync_events[('conv-fence', 2)]['created_at_ms'] += 1
+            return result
+
+    monkeypatch.setenv('TOFU_MIGRATION_SKIP_ROW_VERIFY', '1')
+    checkpoint = tmp_path / 'checkpoint'
+    with pytest.raises(MigrationImportError, match='snapshots differ'):
+        import_sqlite_authority(source, BadRestore(), checkpoint, str(uuid4()), batch_rows=2)
+    body = json.loads(checkpoint.read_text())['body']
+    assert 'conversation_sync_events' not in body['domains']
+
+
+@pytest.mark.parametrize('fault', ['duplicate', 'reordered', 'scope', 'tenant',
+                                    'missing_cursor', 'bad_cursor'])
+def test_sync_event_catalog_refuses_bad_order_scope_and_cursor(fault):
+    page_size = importer.OPERATOR_SESSION['maximumCatalogPageRows']
+    rows = [{'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
+             'conversation_id': '合成', 'sync_sequence': sequence}
+            for sequence in range(1, page_size + 1)]
+    encoded = '合成'.encode()
+    cursor = 'sync-events:' + (len(encoded).to_bytes(2, 'big') + encoded
+                              + page_size.to_bytes(8, 'big')).hex()
+    if fault == 'duplicate':
+        rows[50] = dict(rows[49])
+    elif fault == 'reordered':
+        rows[49], rows[50] = rows[50], rows[49]
+    elif fault == 'scope':
+        rows[50]['owner_user_id'] += 1
+    elif fault == 'tenant':
+        rows[50]['tenant_id'] += 1
+    elif fault == 'missing_cursor':
+        cursor = None
+    else:
+        cursor = 'sync-events:00'
+    with pytest.raises(MigrationImportError):
+        importer._sync_event_catalog_page_checker(FakeSession())({'rows': rows, 'cursor': cursor})
+
+
+def test_sync_event_completed_resume_rechecks_source_clock(tmp_path):
+    source = tmp_path / 'source.db'
+    _seed_source(
+        source,
+        conversations=[{'id': 'conv-clock', 'user_id': _OWNER_ID, 'title': 'sync',
+                        'created_at_ms': 1_700_000_000_000,
+                        'updated_at_ms': 1_700_000_000_100}],
+        sync_events=[{'conversation_id': 'conv-clock', 'user_id': _OWNER_ID,
+                      'sync_sequence': 1, 'change_type': 'message.append',
+                      'event': {'conversationId': 'conv-clock', 'syncSeq': 1,
+                                'occurredAt': 1_700_000_000_001, 'payload': {}},
+                      'created_at': 1_700_000_000_001}])
+    session, checkpoint, authority = FakeSession(), tmp_path / 'checkpoint', str(uuid4())
+    import_sqlite_authority(source, session, checkpoint, authority)
+    session.sync_events[('conv-clock', 1)]['created_at_ms'] += 1
+    with pytest.raises(MigrationImportError, match='snapshots differ'):
+        import_sqlite_authority(source, session, checkpoint, authority)
+
+
+@pytest.mark.parametrize('code', ['database_protocol_error', 'database_integrity_error',
+                                  'database_conflict', 'deadline_elapsed'])
+def test_sync_verify_does_not_retry_permanent_operator_errors(monkeypatch, code):
+    class Failure:
+        calls = 0
+
+        def request(self, operation, payload, *, command_id, deadline_unix_ms):
+            self.calls += 1
+            return _Response(None, status=9, code=code, message='synthetic refusal')
+
+    session = Failure()
+    sleeps = []
+    monkeypatch.setattr(importer.time, 'sleep', sleeps.append)
+    with pytest.raises(StorageV2Error) as exc:
+        importer._query(session, 'migration.conversation.sync.event.verify_batch', {'rows': []})
+    assert exc.value.code == code
+    assert session.calls == 1
+    assert sleeps == []
+
+
+def test_sync_verify_retries_only_transient_unavailable(monkeypatch):
+    class Transient:
+        calls = 0
+
+        def request(self, operation, payload, *, command_id, deadline_unix_ms):
+            self.calls += 1
+            if self.calls < 3:
+                return _Response(None, status=9, code='database_unavailable', message='synthetic')
+            return _Response({'rows': []})
+
+    session = Transient()
+    sleeps = []
+    monkeypatch.setattr(importer.time, 'sleep', sleeps.append)
+    assert importer._query(session, 'migration.conversation.sync.event.verify_batch',
+                           {'rows': []}) == {'rows': []}
+    assert session.calls == 3
+    assert sleeps == [1.0, 2.0]
+
+
+def test_sync_verify_persistent_unavailable_fails_and_commands_are_not_retried(monkeypatch):
+    class Unavailable:
+        calls = 0
+
+        def request(self, operation, payload, *, command_id, deadline_unix_ms):
+            self.calls += 1
+            return _Response(None, status=9, code='database_unavailable', message='synthetic')
+
+    session = Unavailable()
+    sleeps = []
+    monkeypatch.setattr(importer.time, 'sleep', sleeps.append)
+    with pytest.raises(StorageV2Error):
+        importer._query(session, 'migration.conversation.sync.event.verify_batch', {'rows': []})
+    assert session.calls == 3 and sleeps == [1.0, 2.0]
+    session.calls = 0
+    sleeps.clear()
+    with pytest.raises(StorageV2Error):
+        importer._command(session, 'migration.conversation.sync.event.restore', {})
+    assert session.calls == 1 and sleeps == []
+
+
+@pytest.mark.parametrize('fault', ['body', 'clock', 'version', 'scope'])
+def test_old_plan_checkpoint_resumes_only_after_full_prefix_reverification(tmp_path, fault):
+    source = tmp_path / 'source.db'
+    _seed_source(
+        source,
+        conversations=[{'id': 'conv-legacy', 'user_id': _OWNER_ID, 'title': 'sync',
+                        'created_at_ms': 1_700_000_000_000,
+                        'updated_at_ms': 1_700_000_000_100}],
+        sync_events=[{'conversation_id': 'conv-legacy', 'user_id': _OWNER_ID,
+                      'sync_sequence': sequence, 'change_type': 'message.append',
+                      'event': {'conversationId': 'conv-legacy', 'syncSeq': sequence,
+                                'occurredAt': 1_700_000_000_000 + sequence, 'payload': {}},
+                      'created_at': 1_700_000_000_000 + sequence}
+                     for sequence in (1, 2, 3)])
+    session, checkpoint, authority = FakeSession(), tmp_path / 'checkpoint', str(uuid4())
+
+    def crash(domain, entry):
+        if domain == 'conversation_sync_events' and entry['rows'] == 2 and not entry['complete']:
+            raise _Crash(domain)
+
+    with pytest.raises(_Crash):
+        import_sqlite_authority(source, session, checkpoint, authority, batch_rows=2,
+                                after_verified_prefix=crash)
+    body = json.loads(checkpoint.read_text())['body']
+    assert body['binding']['planSha256'] == (
+        'c9fb9b3fd28d9c84938f524cab6fb0e48f71f5317f82808fdc5662eaacd59662')
+    assert body['domains']['conversation_sync_events']['rows'] == 2
+
+    # A genuine mapping/verification semantic change must refuse this binding.
+    changed_plan = copy.deepcopy(importer.PLAN)
+    changed_domain = next(row for row in changed_plan['domains']
+                          if row['name'] == 'conversation_sync_events')
+    if fault in ('body', 'version'):
+        changed_domain['tables'][0]['columns'].append('synthetic_mapping_change')
+    else:
+        changed_domain['verification'] += ';changed-contract'
+    changed_sha = hashlib.sha256(json.dumps(
+        changed_plan, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii')
+    ).hexdigest()
+    old = body['binding']
+    binding = MigrationBinding(source_sha256=old['sourceSha256'],
+                               source_schema_version=old['sourceSchemaVersion'],
+                               target_authority_uuid=old['targetAuthorityUuid'],
+                               plan_sha256=old['planSha256'])
+    with pytest.raises(MigrationCheckpointError, match='binding differs'):
+        MigrationCheckpoint(checkpoint, replace(binding, plan_sha256=changed_sha))
+
+    key = ('conv-legacy', 1)
+    original = dict(session.sync_events[key])
+    if fault == 'version':
+        session.sync_versions[key] = 2
+    else:
+        field, value = {'body': ('event_json_hex', '7b7d'),
+                        'clock': ('created_at_ms', original['created_at_ms'] + 1),
+                        'scope': ('owner_user_id', _OWNER_ID + 1)}[fault]
+        session.sync_events[key][field] = value
+    with pytest.raises(MigrationImportError, match='snapshots differ'):
+        import_sqlite_authority(source, session, checkpoint, authority, batch_rows=2)
+    session.sync_events[key] = original
+    session.sync_versions[key] = 1
+    import_sqlite_authority(source, session, checkpoint, authority, batch_rows=2)
+    assert json.loads(checkpoint.read_text())['body']['domains']['conversation_sync_events']['complete']
+
+
+@pytest.mark.parametrize('fault', ['missing', 'duplicate', 'reordered', 'scope',
+                                    'content', 'clock', 'malformed', 'extra'])
+def test_sync_event_batch_verification_refuses_bad_item_results(fault):
+    documents = [
+        {'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
+         'conversation_id': 'conversation', 'sync_sequence': sequence,
+         'created_at_ms': 1000 + sequence, 'event_json_hex': '7b7d'}
+        for sequence in (1, 2, 3)
+    ]
+
+    class BrokenReply:
+        def request(self, operation, payload, *, command_id, deadline_unix_ms):
+            assert operation == 'migration.conversation.sync.event.verify_batch'
+            assert command_id is None
+            replies = [{key: row[key] for key in importer._SYNC_EVENT_GET_FIELDS[:4]}
+                       | {'matches': True} for row in payload['rows']]
+            if fault == 'missing':
+                replies.pop()
+            elif fault == 'duplicate':
+                replies[1] = dict(replies[0])
+            elif fault == 'reordered':
+                replies.reverse()
+            elif fault == 'scope':
+                replies[1]['owner_user_id'] += 1
+            elif fault in ('content', 'clock'):
+                replies[1]['matches'] = False
+            elif fault == 'malformed':
+                replies[1]['matches'] = 1
+            else:
+                replies.append(dict(replies[-1]))
+            return _Response({'rows': replies})
+
+    with pytest.raises(MigrationImportError):
+        importer._verify_conversation_sync_events(BrokenReply(), documents)
+
+
+def test_sync_event_verifier_preserves_the_previous_mapping_plan_binding():
+    assert importer.PLAN_SHA256 == 'c9fb9b3fd28d9c84938f524cab6fb0e48f71f5317f82808fdc5662eaacd59662'
+    domain = next(row for row in importer.PLAN['domains']
+                  if row['name'] == 'conversation_sync_events')
+    assert 'migration.conversation.sync.event.verify_batch' not in domain['operations']
+    assert 'exact-event-contract-and-timestamps' in domain['verification']
+
+
+def test_conversation_sync_event_document_uses_the_native_restore_shape():
+    class _Session:
+        tenant_id = _TENANT_ID
+        owner_id = _OWNER_ID
+
+    event = {'conversationId': 'conversation', 'syncSeq': 3,
+             'contract': 'tofu.conversation-sync.event/v1'}
+    document = importer._conversation_sync_event_document(None, _Session(), {
+        'conversation_id': 'conversation', 'user_id': _OWNER_ID, 'sync_sequence': 3,
+        'change_type': 'turn.upsert', 'turn_id': 'turn', 'attempt_id': '',
+        'attempt_sequence': None, 'event_json': json.dumps(event),
+        'created_at': 1700000000000,
+    })
+    # deny_unknown_fields on the native Restore: exactly these keys, and the
+    # canonical envelope bytes the SQL authority returns.
+    assert document == {
+        'tenant_id': _TENANT_ID, 'owner_user_id': _OWNER_ID,
+        'conversation_id': 'conversation', 'sync_sequence': 3,
+        'change_type': 'turn.upsert', 'created_at_ms': 1700000000000,
+        'event_json_hex': json.dumps(event).encode('utf-8').hex(), 'turn_id': 'turn',
+    }
+
+
+def test_attempt_event_reference_document_rebuilds_the_reader_envelope():
+    attempt_event = {'seq': 1, 'conversationId': 'conversation', 'turnId': 'turn',
+                     'attemptId': 'attempt', 'payload': {'projectionPatch': {}}}
+
+    class _Source:
+        def point(self, table, columns, key_columns, key):
+            assert (table, tuple(columns), tuple(key_columns), tuple(key)) == (
+                'storage_attempt_events', ('payload_json',),
+                ('attempt_id', 'sequence'), ('attempt', 1))
+            return {'payload_json': json.dumps(attempt_event)}
+
+    class _Session:
+        tenant_id = _TENANT_ID
+        owner_id = _OWNER_ID
+
+    document = importer._conversation_sync_event_document(_Source(), _Session(), {
+        'conversation_id': 'conversation', 'user_id': _OWNER_ID, 'sync_sequence': 7,
+        'change_type': 'attempt.event', 'turn_id': 'turn', 'attempt_id': 'attempt',
+        'attempt_sequence': 1, 'event_json': '{}', 'created_at': 1700000000000,
+    })
+    envelope = json.loads(bytes.fromhex(document['event_json_hex']))
+    assert envelope['conversationId'] == 'conversation' and envelope['syncSeq'] == 7
+    assert envelope['type'] == 'attempt.event' and envelope['payload'] == {
+        'event': attempt_event}
+    assert document['attempt_sequence'] == 1
 
 
 def test_conversation_sync_event_owner_outside_operator_scope_fails_closed(tmp_path):
@@ -7106,6 +7836,43 @@ def test_import_storage_events_round_trip_and_resume(tmp_path):
     assert len(session.storage_events) == 5
 
 
+def test_import_storage_events_decodes_compressed_task_payload(tmp_path):
+    """The SQL authority's private zlib envelope restores as decoded JSON."""
+    from lib.storage_authority_sql.task_event_codec import (
+        COMPRESSED_TASK_EVENT_MAGIC,
+        encode_task_event_payload,
+    )
+
+    source = tmp_path / 'source.db'
+    _seed_source(source)
+    connection = sqlite3.connect(source)
+    connection.execute(
+        'CREATE TABLE storage_events ('
+        'task_id TEXT NOT NULL, sequence INTEGER NOT NULL, event_json BLOB NOT NULL,'
+        'created_at_ms INTEGER NOT NULL, stream_kind TEXT, event_type TEXT, event_kind TEXT,'
+        'owner_user_id INTEGER, project_key TEXT, project_sequence INTEGER,'
+        'PRIMARY KEY (task_id, sequence))')
+    payload = json.dumps({
+        'seq': 0, 'messages': ['large task-event evidence ' * 4096],
+    }).encode('utf-8')
+    encoded = encode_task_event_payload(payload)
+    assert encoded.startswith(COMPRESSED_TASK_EVENT_MAGIC)
+    assert len(encoded) < len(payload)
+    connection.execute(
+        'INSERT INTO storage_events VALUES (?,?,?,?,?,?,?,?,?,?)',
+        ('task-compressed', 0, sqlite3.Binary(encoded), 1000, 'task', 'log', '',
+         1, '', 0))
+    connection.commit()
+    connection.close()
+
+    session = FakeSession()
+    import_sqlite_authority(
+        source, session, tmp_path / 'progress.json', str(uuid4()))
+
+    assert (session.storage_events[('task-compressed', 0)]['payload_json_hex']
+            == payload.hex())
+
+
 def test_import_worker_wake_observation_preserves_nonzero_and_legacy_default(tmp_path):
     source = tmp_path/'wake-source.db'
     _seed_source(source,worker_jobs=_sample_worker_jobs())
@@ -7189,3 +7956,43 @@ def test_native_orchestration_import_rebuilds_and_closes_pending_election(tmp_pa
         assert value['status'] == 'error' and value['finished_at'] == 200
         with pytest.raises(StorageV2Error):
             request(session, 'migration.orchestration.run.restore', snapshot)
+
+
+def test_storage_event_catalog_count_rejects_extra_rows_without_point_reads(tmp_path):
+    """Batch verification plus count equality still proves catalog equality."""
+    source = tmp_path / 'source.db'
+    _seed_source(source)
+    connection = sqlite3.connect(source)
+    connection.execute(
+        'CREATE TABLE storage_events ('
+        'task_id TEXT NOT NULL, sequence INTEGER NOT NULL, event_json BLOB NOT NULL,'
+        'created_at_ms INTEGER NOT NULL, stream_kind TEXT, event_type TEXT, event_kind TEXT,'
+        'owner_user_id INTEGER, project_key TEXT, project_sequence INTEGER,'
+        'PRIMARY KEY (task_id, sequence))')
+    for index in range(4):
+        connection.execute(
+            'INSERT INTO storage_events VALUES (?,?,?,?,?,?,?,?,?,?)',
+            (f'task-{index % 2}', index, sqlite3.Binary(json.dumps({'seq': index}).encode()),
+             1000 + index, 'task', 'log', '', 1, '', 0))
+    connection.commit()
+    connection.close()
+    session = FakeSession()
+    checkpoint = tmp_path / 'progress.json'
+    authority = str(uuid4())
+    import_sqlite_authority(source, session, checkpoint, authority, batch_rows=2)
+    assert len(session.storage_events) == 4
+
+    extra = dict(session.storage_events[('task-0', 0)])
+    extra.update({'task_id': 'ghost', 'sequence': 9})
+    session.storage_events[('ghost', 9)] = extra
+    with pytest.raises(MigrationImportError, match='catalogs differ'):
+        import_sqlite_authority(source, session, checkpoint, authority, batch_rows=2)
+
+    # A missing source row cannot be hidden by an equal-count extra target row.
+    del session.storage_events[('ghost', 9)]
+    del session.storage_events[('task-0', 0)]
+    missing = dict(extra)
+    missing.update({'task_id': 'ghost', 'sequence': 8})
+    session.storage_events[('ghost', 8)] = missing
+    with pytest.raises(MigrationImportError, match='snapshots differ|catalogs differ'):
+        import_sqlite_authority(source, session, checkpoint, authority, batch_rows=2)

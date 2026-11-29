@@ -10,6 +10,17 @@ from tofu_search.search.dedup import canonical_url_key
 from tofu_search.search.quality import annotate_relevance, matches_site_constraints
 from tofu_search.search.rerank import RRF_RANK_OFFSET
 
+# Existing relevance classes, ordered by the evidence classifier. This is not
+# a truth score: translated or synonymous listings can remain unverified.
+_SERP_EVIDENCE_ORDER = ('unverified', 'weak_match', 'lexical_match')
+
+
+def _stronger_serp(incoming, current):
+    """Compare each received listing alone, independently of any page body."""
+    def status(row):
+        return row['relevance_evidence']['sources']['serp']['status']
+    return _SERP_EVIDENCE_ORDER.index(status(incoming)) > _SERP_EVIDENCE_ORDER.index(status(current))
+
 
 class CandidateAccumulator:
     def __init__(self, query, constraint_scopes, *, fetch_pages, max_chars):
@@ -50,7 +61,10 @@ class CandidateAccumulator:
             if url_is_blocked(r.get('url') or '', get_config().skip_domains):
                 self.blocklist_rejected += 1
                 continue
-            admitted_batch.append(r)
+            # The raw engine breakdown must not alias the representative:
+            # a later duplicate can replace its listing while an in-flight
+            # fetch still owns that same representative identity.
+            admitted_batch.append({key: r[key] for key in ('url', 'title', 'source') if key in r})
             annotate_relevance(r, self.query)
             key = canonical_url_key(r['url'])
             if key not in self.by_url:
@@ -75,10 +89,19 @@ class CandidateAccumulator:
                     sources.append(source)
                     kept['rrf_score'] = float(kept.get('rrf_score') or 0.0) + 1.0 / (RRF_RANK_OFFSET + rank)
                 kept['engine_count'] = max(len(sources), int(kept.get('engine_count') or 1), int(r.get('engine_count') or 1))
-                if len(r.get('snippet') or '') > len(kept.get('snippet') or ''):
-                    kept['snippet'] = r.get('snippet') or ''
-                if len(r.get('title') or '') > len(kept.get('title') or ''):
-                    kept['title'] = r.get('title') or ''
+                # A title and snippet are one provider observation, not fields
+                # that can be spliced by length. Only replace it when the new
+                # *SERP* has stronger existing lexical evidence. Ties keep the
+                # first observation: lack of lexical overlap cannot decide a
+                # translation or synonym is worse. Fetched bodies do not vote.
+                if _stronger_serp(r, kept):
+                    for field in ('title', 'snippet'):
+                        if field in r:
+                            kept[field] = r[field]
+                        else:
+                            kept.pop(field, None)
+                    kept['source'] = r.get('source') or source
+                    kept['source_rank'] = rank
                 if r.get('full_content') and not kept.get('full_content'):
                     kept['full_content'] = r['full_content']
                 annotate_relevance(kept, self.query)

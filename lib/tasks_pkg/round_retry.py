@@ -39,3 +39,27 @@ def reset_round_to_base(task, round_num):
     append_event(task, build_event(
         EventType.DELTA_RESET, roundNum=round_num, discard=True,
         contentEpoch=content_epoch))
+
+
+def capture_round_attempt_base(task):
+    """Snapshot accepted text before a provider attempt can fail or stream."""
+    lock = task.get('content_lock')
+    if lock is None:
+        return
+    with lock:
+        task['_round_base_content'] = task.get('content', '')
+        task['_round_base_thinking'] = task.get('thinking', '')
+
+
+def retire_round_attempt(task, round_num, on_tool_call_ready, *, reason):
+    """Retire speculative tool work and text without touching accepted rounds."""
+    retire = getattr(getattr(on_tool_call_ready, '__self__', None),
+                     'on_provider_attempt_restart', None)
+    if callable(retire):
+        retire(reason=reason)
+    # A failure before stream entry has no attempt-local base to restore; do
+    # not erase earlier content or require a stream-owned lock in that case.
+    if (task.get('content_lock') is None or
+            ('_round_base_content' not in task and '_round_base_thinking' not in task)):
+        return
+    reset_round_to_base(task, round_num)

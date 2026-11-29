@@ -19,6 +19,19 @@ def _task(tmp_path):
     return task, root
 
 
+def test_dispatch_only_coordinator_does_not_receive_repository_rule_files(tmp_path):
+    task, root = _task(tmp_path)
+    task['_coordinatorDispatchScope'] = {
+        'project_path': str(root), 'binding_revision': 1,
+        'conversation_id': 'coordinator-x', 'user_id': 7}
+    original = [{'role': 'user', 'content': 'plan the work'}]
+    messages = [dict(original[0])]
+    refresh_project_guidance(task, messages, model='')
+    # The role block and project_rules pointer remain; the coding rule files do not.
+    assert messages == original
+    assert '_projectGuidance' not in task
+
+
 def test_first_command_after_root_context_does_not_fail(tmp_path):
     task, root = _task(tmp_path)
     with execution_root_scope(task['id'], task['_workspaceRootPolicy']):

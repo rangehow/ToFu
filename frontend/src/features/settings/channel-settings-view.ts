@@ -392,6 +392,15 @@ function outboxStateChip(item: OutboxItemView, copy: Pick<OutboxCopy, 'state'>):
   return chip(copy.state(item.state), OUTBOX_TONE[item.state]);
 }
 
+function failureText(item: OutboxItemView): string {
+  if (!item.error) return '';
+  // The stale 微信 reply context needs the owner's next inbound message, not a re-login (C12).
+  const reason = item.error === 'context_expired'
+    ? t('settings.channels.outbox.contextExpired')
+    : item.error;
+  return item.errorDetail ? `${reason} — ${item.errorDetail}` : reason;
+}
+
 /** One channel's outbox: each item's state, thread, text and attachments, with its owner decisions. */
 export function outboxCard(items: OutboxItemView[], copy: OutboxCopy, view: CommandView,
                            decide: OutboxDecisions): HTMLElement {
@@ -430,7 +439,7 @@ export function outboxCard(items: OutboxItemView[], copy: OutboxCopy, view: Comm
     if (actions.childElementCount) head.appendChild(actions);
     row.append(head, element('div', 'channel-outbox-text', item.text));
     if (copy.attachments && item.attachments.length) row.appendChild(attachmentList(item, copy, copy.attachments));
-    if (item.error) row.appendChild(element('div', 'channel-outbox-error', item.error));
+    if (item.error) row.appendChild(element('div', 'channel-outbox-error', failureText(item)));
     list.appendChild(row);
   }
   section.appendChild(list);
@@ -454,7 +463,7 @@ function auditItem(item: OutboxItemView, copy: AuditCopy): HTMLElement {
   if (item.decision) {
     row.appendChild(element('div', 'channel-audit-fact', copy.decision(item.decision, timeText(item.decision.atMs))));
   }
-  if (item.error) row.appendChild(element('div', 'channel-outbox-error', item.error));
+  if (item.error) row.appendChild(element('div', 'channel-outbox-error', failureText(item)));
   return row;
 }
 

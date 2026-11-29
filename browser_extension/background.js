@@ -14,6 +14,7 @@
 
 importScripts(
   'worker/server-url.js',
+  'worker/main-document.js',
   'worker/result-outbox.js',
   'worker/command-execution.js',
   'worker/poll-transport.js',
@@ -1370,6 +1371,10 @@ async function _screenshotViewport(tabId, format, quality) {
 async function cmdGetInteractiveElements(params) {
   const tabId = params.tabId;
   if (tabId == null) throw new Error('No tabId specified');
+  if ((params.frameId != null && Number(params.frameId) !== 0) ||
+      params.expectedDocumentId != null) {
+    throw new Error('Interactive elements document targeting supports the main frame only');
+  }
 
   let tab;
   try {
@@ -1405,16 +1410,25 @@ async function cmdGetInteractiveElements(params) {
     results = await enumerate();
   }
 
-  if (results && results[0] && results[0].result) {
-    const r = results[0].result;
-    r.title = tab.title || '';
-    r.url = tab.url || '';
-    return r;
+  // The tab snapshot preceded load/SPA waits and may now describe a different
+  // document. Chrome identifies the document that executed this exact result;
+  // URL and title must come from that same injected function, never tabs.get.
+  const injection = results && results.length === 1 && results[0];
+  const r = injection && injection.result;
+  if (!injection || injection.frameId !== 0 ||
+      typeof injection.documentId !== 'string' || !injection.documentId.trim() ||
+      !r || !Array.isArray(r.elements) || typeof r.url !== 'string' || !r.url ||
+      typeof r.title !== 'string') {
+    throw new Error('Cannot verify interactive elements document identity');
   }
-  return { elements: [], title: tab.title || '', url: tab.url || '' };
+  r.documentIdentity = {tabId: Number(tabId), frameId: injection.frameId,
+    documentId: injection.documentId};
+  return r;
 }
 
 function _getInteractiveElements(maxElements, viewportOnly) {
+  // Sample source metadata in this document, synchronously with enumeration.
+  const source = {url: location.href, title: document.title || ''};
   // ★ SOTA Element Indexing System (Set-of-Marks style)
   // Each element gets a stable numeric index. LLM only needs to say click(3) instead of a long CSS selector.
   const selectors = [
@@ -1682,7 +1696,7 @@ function _getInteractiveElements(maxElements, viewportOnly) {
   const canvasDetected = canvases.length > 0 && elements.length < 10;
 
   // ★ Return selectorMap for server-side caching
-  const result = { elements, total: allEls.length + pointerAdded + customAdded, selectorMap };
+  const result = { ...source, elements, total: allEls.length + pointerAdded + customAdded, selectorMap };
   if (pointerAdded) result.pointerSweep = { scanned, added: pointerAdded };
   if (customAdded) result.customControlSweep = { scanned: customScanned, added: customAdded };
 
@@ -3542,9 +3556,9 @@ async function cmdFetchUrl(params, temporaryTabs = _createTemporaryTabScope(),
     // Wait for the tab to fully load
     await waitForTabLoad(tab.id, timeoutMs);
     await _waitForCapturedPageSettle(tab.id, captureId, timeoutMs);
-    const network = await _stopNetworkCaptureInternal(
-      captureId, { remember: false });
-    captureId = null;
+    // Keep CDP alive through extraction: its frame/loader and Chrome's document
+    // identity must bracket the DOM read, or the HTTP status is unknown.
+    const beforeDocument = await _fetchDocumentIdentity(captureId, tab.id);
 
     // Re-fetch tab info for final URL (after redirects)
     tab = await chrome.tabs.get(tab.id);
@@ -3566,15 +3580,29 @@ async function cmdFetchUrl(params, temporaryTabs = _createTemporaryTabScope(),
       args: [null, maxChars],
     });
 
+    const afterDocument = await _fetchDocumentIdentity(captureId, tab.id);
+    const observedUrl = _documentUrlKey(tab.url);
+    tab = await chrome.tabs.get(tab.id);
+    if (!observedUrl || observedUrl !== _documentUrlKey(tab.url)) {
+      throw new Error('Page changed during content extraction');
+    }
+    const mainDocument = _fetchMainDocumentReceipt(
+      captureId, beforeDocument, afterDocument, results && results[0], tab);
+    const network = await _stopNetworkCaptureInternal(
+      captureId, { remember: false });
+    captureId = null;
+
     if (results && results[0] && results[0].result) {
       const r = results[0].result;
       r.title = tab.title || '';
       r.url = tab.url || '';
+      r.mainDocument = mainDocument;
       if (network) r.network = network;
       return r;
     }
 
-    return { text: '', title: tab.title || '', url: tab.url || '', error: 'No content extracted' };
+    return { text: '', title: tab.title || '', url: tab.url || '', mainDocument,
+      error: 'No content extracted' };
   } finally {
     // Close first: a wedged CDP stop must never hold a search tab open.
     await temporaryTabs.close().catch(() => {});
@@ -5634,6 +5662,7 @@ function _onNetworkDebuggerEvent(source, method, params) {
   const capture = _networkCaptureForTab(source && source.tabId);
   if (!capture || !capture.cdpAttached || capture.stopping) return;
   capture.lastActivityAt = Date.now();
+  if (!source.sessionId) _observeDocumentNetworkEvent(capture, method, params);
   if (method === 'Network.requestWillBeSent') {
     if (!capture.requestMethods.has(String(params.requestId)) &&
         capture.requestMethods.size >= NETWORK_CAPTURE_MAX_TRACKED_REQUESTS) {
@@ -5835,6 +5864,7 @@ async function _startNetworkCapture(params, { allowInertBlank = false } = {}) {
     target: { tabId: Number(params.tabId) },
     patterns: Array.isArray(params.urlPatterns) ? params.urlPatterns : [],
     responses: [], responseByRequest: new Map(), requestMethods: new Map(),
+    documentRequests: new Map(),
     webSocketUrls: new Map(),
     pendingBodies: new Set(), totalBodyChars: 0, droppedEntries: 0,
     droppedBodies: 0, webSocketFrameCount: 0,

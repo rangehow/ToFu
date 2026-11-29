@@ -133,6 +133,7 @@ class Dispatch:
     def __init__(self, *phases):
         self.phases, self.admitted, self.legacy = list(phases or ['ready']), 0, None
         self.documents, self.order, self.calls, self.during_get = {}, [], [], None
+        self.exchanges = []
 
     def admit(self, ident, recipient, coordinator, **profile):
         self.admitted += 1
@@ -168,6 +169,10 @@ class Dispatch:
             during()
         return deepcopy(self.documents.get(payload['id']))
 
+    def query_many(self, requests, deadline=None):
+        self.exchanges.append(list(requests))
+        return [self.query(operation, payload) for operation, payload in requests]
+
 
 def read_origins(dispatch, memo=None):
     return project_catalog_origins(7, '/project/', repository_factory=dispatch.repository,
@@ -188,6 +193,18 @@ def test_catalog_origins_read_each_admission_once_and_keep_the_original_coordina
     dispatch.calls.clear()
     assert read_origins(dispatch, memo) == {'legacy-worker': 'coordinator-root', 'new-worker': 'later-coordinator'}
     assert dispatch.calls == ['head', 'indexes', 'assignments']
+
+
+def test_catalog_origins_reads_a_page_in_one_pipelined_exchange():
+    """A cold office load reads six projects at once; one round trip per
+    admission exhausted the browser's coordination deadline (2026-11-26)."""
+    dispatch = Dispatch()
+    for n in range(3):
+        dispatch.admit(f'a{n}', f'worker-{n}', 'coordinator-root')
+    assert read_origins(dispatch) == {
+        'worker-0': 'coordinator-root', 'worker-1': 'coordinator-root', 'worker-2': 'coordinator-root'}
+    assert len(dispatch.exchanges) == 1
+    assert len(dispatch.exchanges[0]) == 3
 
 
 def test_catalog_origins_page_the_order_index_by_its_storage_limit():

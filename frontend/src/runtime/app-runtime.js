@@ -159,7 +159,6 @@ import { createPreferenceActionsController } from '../features/memory/preference
 import { createProjectCoordinationSurface } from '../features/project-coordination-surface';
 import { createGlobalRouterEntry } from '../features/global-router';
 import { createRouterWatchdogEntry } from '../features/router-watchdog';
-import { createRouterOwnerDelegation } from '../features/router-owner-delegation';
 import { createSameTaskReadJoin } from '../features/project-coordination-read-join';
 import { createCoordinatorConversationGroups } from '../features/coordinator-conversation-group';
 
@@ -3200,6 +3199,12 @@ const _CLOSE_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" 
    leading separators/whitespace. */
 function _stripEmoji(s) {
   if (!s) return '';
+  if (typeof s !== 'string') {
+    if (!s || typeof s !== 'object') return String(s);
+    const message = typeof s.message === 'string' ? s.message
+      : (typeof s.detail === 'string' ? s.detail : '');
+    return message ? _stripEmoji(message) : '';
+  }
   return String(s)
     .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2190}-\u{21FF}\u{2B00}-\u{2BFF}\u{FE0F}\u{2122}\u{2139}\u{2705}\u{2714}\u{2716}\u{274C}\u{2757}\u{26A0}]/gu, '')
     .replace(/^[\s\-–—:·•]+/, '')
@@ -3239,6 +3244,15 @@ const _CONV_SRC_SVG = '<svg viewBox="0 0 24 24" width="12" height="12" fill="non
 function showToast(iconOrMsg, titleOrType, detail, durationMs, opts) {
   const c = document.getElementById('toastContainer');
   if (!c) return;
+
+  /* Typed owners may pass a UI-kit options object as the second argument.
+     It is a variant selector, never a full-form title: keep the message and
+     honor the variant instead of stringifying the object into the toast. */
+  if (titleOrType && typeof titleOrType === 'object') {
+    const variant = titleOrType.variant;
+    titleOrType = typeof variant === 'string' && variant in _toastTypes
+      ? variant : 'info';
+  }
 
   /* ── Detect which API form ── */
   const isSimple = !titleOrType || (typeof titleOrType === 'string' && titleOrType in _toastTypes);
@@ -3466,6 +3480,12 @@ const _push = (() => {
   }
   let _pingTimer = null;
   let _pingTimeoutTimer = null;    // per-ping watchdog emits before the next tick
+  // A socket that never opens is as dead as a silent open one: a client-side
+  // forwarder can accept TCP while its tunnel carries no bytes, leaving the
+  // browser's WebSocket in CONNECTING forever with no open/error/close event.
+  // The deadline reuses the liveness ceiling already defined for inbound
+  // silence, so an unopened transport cannot pin the badge to "reconnecting".
+  let _connectTimer = null;
   let _lastPingSentAt = 0;         // outstanding proof-of-life watchdog timestamp
   let _pendingRttSentAt = 0;       // latest socket-local RTT correlation, even after data
   let _lastInboundAt = 0;          // last time ANY frame arrived (proof-of-life ledger)
@@ -3670,6 +3690,7 @@ const _push = (() => {
     if (_connectedAt && Date.now() - _connectedAt >= MIN_UPTIME_MS) {
       _reconnectAttempt = 0;
     }
+    if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
     _downReason = _policyRefused ? 'refused'
       : latencyState === 'timeout' ? 'timeout'
         : _connected ? 'dropped' : 'handshake';
@@ -3693,6 +3714,21 @@ const _push = (() => {
     catch (e) { console.debug('[Push] force-close after ping timeout failed:', e); }
     // A dead transport may never complete its closing handshake, or report
     // normal closure after our explicit close. Neither cancels recovery.
+    if (!_ws) _scheduleReconnect();
+  }
+
+  // A forwarder that accepts the TCP connection but carries no bytes never
+  // fires onopen/onerror/onclose, so no ping watchdog ever starts. Retire the
+  // unopened socket at the same liveness ceiling and request a replacement;
+  // the badge then reports reason=handshake instead of a permanent spinner.
+  function _fireConnectTimeout(socket) {
+    _connectTimer = null;
+    if (!socket || _ws !== socket || socket.readyState === WebSocket.OPEN) return;
+    console.warn('[Push] handshake timed out (%dms) — retrying the push channel',
+      PING_TIMEOUT_MAX_MS);
+    if (!_retireSocket(socket)) return;
+    try { socket.close(); }
+    catch (e) { console.debug('[Push] force-close after handshake timeout failed:', e); }
     if (!_ws) _scheduleReconnect();
   }
 
@@ -3850,10 +3886,17 @@ const _push = (() => {
       return;
     }
 
+    // A WebSocket stuck in CONNECTING receives none of onopen/onerror/onclose
+    // when a local forwarder accepts TCP but forwards nothing. Bound the
+    // handshake with the module's existing liveness ceiling so it is retired
+    // and retried instead of leaving the channel down with no timer at all.
+    _connectTimer = setTimeout(() => _fireConnectTimeout(socket), PING_TIMEOUT_MAX_MS);
+
     socket.onopen = () => {
       // A late event from a superseded socket must not mutate or send through
       // the current generation.
       if (_ws !== socket) return;
+      if (_connectTimer) { clearTimeout(_connectTimer); _connectTimer = null; }
       _connected = true;
       _connectedAt = Date.now();
       _downReason = null;
@@ -11692,12 +11735,14 @@ async function uploadImageToServer(imgObj) {
   }
 }
 /**
- * Client-side image pre-shrink. Mirrors the backend's _shrink_upload_image()
- * policy (routes/upload.py) exactly — thresholds come from /api/server-config
- * via runtimeScope._uploadShrinkPolicy. The client-side pass only exists to cap
- * the UPLOAD wire (phone photos over mobile data) and avoid hitting Flask's
- * MAX_CONTENT_LENGTH; the server always runs the same logic again and owns
- * the final on-disk bytes.
+ * Client-side image pre-shrink. Downscales only when the image exceeds the
+ * long-side cap (MAX_UPLOAD_LONG_SIDE_PX in routes/upload.py, delivered via
+ * /api/server-config as runtimeScope._uploadShrinkPolicy). An image already
+ * within the cap is sent as its exact source bytes: a canvas re-encode at the
+ * same dimensions would add a lossy generation (and PNG screenshots would be
+ * flattened) without changing anything the server needs. The server applies
+ * the same boundary, so an image downscaled here is not encoded again on
+ * arrival.
  *
  * @param {File}   file
  * @param {number} userMaxWidth  Optional user override from Settings.
@@ -11711,8 +11756,6 @@ function compressImage(file, userMaxWidth) {
   const policy = (typeof window !== 'undefined' && runtimeScope._uploadShrinkPolicy) || {};
   const SRV_MAX_PX    = policy.max_long_side_px  || 2048;   // MAX_UPLOAD_LONG_SIDE_PX
   const SRV_QUALITY   = (policy.jpeg_quality     || 90) / 100;
-  const SKIP_PX       = policy.skip_long_side_px || 1600;   // SHRINK_SKIP_LONG_SIDE_PX
-  const SKIP_BYTES    = policy.skip_max_bytes    || (400 * 1024);
 
   // User override can only TIGHTEN the cap (smaller = stricter). A 0/negative
   // value means "trust the server policy" — the new default.
@@ -11738,41 +11781,29 @@ function compressImage(file, userMaxWidth) {
         const { width: origW, height: origH } = img;
         const longSide = Math.max(origW, origH);
 
-        // Skip rule — mirrors backend: small enough in BOTH dims AND bytes → pass through
-        // untouched (lossless, identical to what the server would keep).
-        if (longSide <= SKIP_PX && originalBytes <= SKIP_BYTES && longSide <= effectiveMaxPx) {
+        // No downscale needed → send the exact bytes we read. The backend
+        // keeps them unchanged for the same reason (same long-side boundary),
+        // so the file never takes an unnecessary lossy generation.
+        if (longSide <= effectiveMaxPx) {
           passthrough();
           return;
         }
 
-        // Resize if over the long-side cap; otherwise keep original dims but still re-encode
-        // only when we have to (i.e., we failed the skip rule above, which means size cap
-        // was exceeded or dims exceed user override).
-        let w = origW, h = origH;
-        if (longSide > effectiveMaxPx) {
-          const scale = effectiveMaxPx / longSide;
-          w = Math.max(1, Math.round(origW * scale));
-          h = Math.max(1, Math.round(origH * scale));
-        }
+        const scale = effectiveMaxPx / longSide;
+        const w = Math.max(1, Math.round(origW * scale));
+        const h = Math.max(1, Math.round(origH * scale));
         const canvas = document.createElement("canvas");
         canvas.width = w;
         canvas.height = h;
         canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+        // PNG stays PNG (lossless); other formats take one JPEG generation.
         const t = file.type === "image/png" ? "image/png" : "image/jpeg";
         const d = canvas.toDataURL(t, SRV_QUALITY);
-
-        // Sanity: if re-encode grew the payload (rare — tiny high-entropy JPEGs),
-        // keep the original. Same guard as the backend.
-        const newBytes = Math.round((d.length * 3) / 4);
-        if (newBytes >= originalBytes && w === origW && h === origH) {
-          passthrough();
-          return;
-        }
         resolve({
           base64: d.split(",")[1],
           mediaType: t,
           preview: d,
-          sizeKB: Math.round(newBytes / 1024),
+          sizeKB: Math.round(Math.round((d.length * 3) / 4) / 1024),
         });
       };
       img.onerror = () => {
@@ -14822,6 +14853,16 @@ const _conversationSurfaceController = createConversationSurfaceController({
       degraded: 'sync.transportDegraded',
       offline: 'sync.transportOffline',
     };
+    if (state === 'recovering') {
+      const failure = getActiveConv()?._conversationSyncFailure;
+      if (failure) {
+        // Keep the banner on one readable line: the typed envelope lives in
+        // the toast/log, the first line carries the human reason.
+        return t('sync.transportLoadFailed', {
+          reason: String(failure).split('\n')[0],
+        });
+      }
+    }
     return t(keys[state] || 'sync.transportRecovering');
   },
   onIntent(intent) {
@@ -15131,20 +15172,21 @@ function _conversationReadState(conversationOrId) {
 /* Ports of the one ask_human answer control (rich-response/guidance-answer.ts) for one question's Turn:
  * the classic card answers in the open conversation; a card outside it (the studio person panel) first
  * opens that conversation so the quoted chat reply leaves through the same composer and send pipeline. */
-function _guidanceAnswerPorts(conversationId, turnId, replyInChat) {
+function _guidanceAnswerPorts(conversationId, turnId, replyInChat, options = {}) {
   return createAuthenticatedChoiceInteractionPorts({
     conversationId, turnId,
     commandId: createTurnCommandId,
     text: (key, fallback) => { const value = typeof t === 'function' ? t(key) : ''; return value && value !== key ? value : fallback; },
     replyInChat,
     displayTranslation: (request) => _guidanceDisplayTranslation(request),
+    deferDisplayTranslation: Boolean(options.deferDisplayTranslation),
   });
 }
-runtimeScope.guidanceAnswerPorts = (conversationId, turnId) => _guidanceAnswerPorts(
+runtimeScope.guidanceAnswerPorts = (conversationId, turnId, options) => _guidanceAnswerPorts(
   conversationId, turnId, async (request) => {
     if (getActiveConv()?.id !== request.conversationId) await loadConversation(request.conversationId);
     return replyToGuidanceInChat(request);
-  });
+  }, options);
 
 /* A question card reads in the conversation's language: when the conversation translates, the question
  * and its options are shown translated (EN->CN, the same browser translation the retained question
@@ -15161,6 +15203,13 @@ async function _guidanceDisplayTranslation({ conversationId, guidanceId, questio
   const known = project(humanGuidancePresentation.read(conversationId, guidanceId));
   if (known) return known;
   const parts = [question, ...options.flatMap((option, index) => [option, descriptions[index] || ''])];
+  // A question already written in the target language is its own display copy; translating it would
+  // spend a model call and hold the card's first paint for a result identical to the original.
+  try {
+    if (await _isAlreadyInTarget(parts.filter(Boolean).join(' '), 'Chinese')) return null;
+  } catch {
+    // Detection is an optimization; a failed probe falls through to the translator.
+  }
   const translated = String(await _callTranslateAPI(parts.join(_GUIDANCE_TRANSLATION_SEPARATOR), 'Chinese', 'English') || '')
     .split(/\n?‖‖‖\n?/);
   if (!translated[0]) return null;
@@ -15358,6 +15407,9 @@ runtimeScope.requestAuthoritativeConversationRender = function (
       }
     },
     applySnapshotMetadata(conv, snapshot) {
+      // A successful snapshot is the one fact that clears a prior open
+      // failure; health alone cannot prove the projection was replaced.
+      conv._conversationSyncFailure = '';
       void runtimeScope.Artifacts?.hydrateConversation?.(
         conv,
         typeof snapshot?.hasArtifacts === 'boolean'
@@ -15545,9 +15597,19 @@ function newChat() {
   topbarEl.textContent = _newChatLabel;
   renderConversationList();
   runtimeScope.DebugPresentationState?.clear();
+  /* The same first-class install CTA as the static shell markup. The devices store hides it once a browser
+     client is connected, including after this welcome screen is rebuilt by a new chat. */
+  const _welcomeBrowserInstallHtml = () =>
+    `<div class="welcome-browser-install" id="welcomeBrowserInstall">` +
+      `<div class="welcome-browser-install__copy">` +
+        `<strong data-i18n="welcome.installBrowserTitle">${escapeHtml(t('welcome.installBrowserTitle'))}</strong>` +
+        `<span data-i18n="welcome.installBrowserBody">${escapeHtml(t('welcome.installBrowserBody'))}</span>` +
+      `</div>` +
+      `<button type="button" class="ui-btn ui-btn--primary welcome-browser-install__action" data-i18n="welcome.installBrowserAction" data-tofu-action="openBrowserExtensionModal()">${escapeHtml(t('welcome.installBrowserAction'))}</button>` +
+    `</div>`;
   /* Welcome screen: show folder indicator when new chat will be assigned to a folder */
   document.getElementById("chatInner").innerHTML =
-    `<div class="welcome" id="welcome"><div class="welcome-icon"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2><div class="feature-pills">${_welcomePillsHtml()}</div></div>`;
+    `<div class="welcome" id="welcome"><div class="welcome-icon"><img ${brandLogoImgAttrs(64)}></div><h2 class="tofu-brand"><span class="tofu-brand-t">T</span><span class="tofu-brand-o1">o</span><span class="tofu-brand-f">f</span><span class="tofu-brand-u">u</span><small>豆腐</small></h2><div class="feature-pills">${_welcomePillsHtml()}</div>${_welcomeBrowserInstallHtml()}</div>`;
   paintNewChatFolderBadges(document, _newChatFolder || null);
   buildTurnNav(null);
   renderPendingQueueUI(null);
@@ -15685,6 +15747,7 @@ function loadConversation(id) {
       try {
         // One snapshot hydrates turns, attempts, revision, and settings.
         await hydrateConversationRuntime(c.id);
+        c._conversationSyncFailure = '';
         if (activeConvId === id) {
           runtimeScope.requestAuthoritativeConversationRender(c.id);
           if (typeof restoreConversationSettingsToComposer === 'function') restoreConversationSettingsToComposer(c, modelRestoreEligible);
@@ -15693,6 +15756,9 @@ function loadConversation(id) {
         _resumePendingTranslations(id);
       } catch (error) {
         c._turnSnapshotRequired = true;
+        // The Surface's recovery banner reads the same typed failure so the
+        // owner sees the server's own reason, not a generic spinner.
+        c._conversationSyncFailure = _conversationLoadFailureText(error);
         console.error('[loadConversation] authoritative hydration failed:',
                       error?.message || error);
         if (activeConvId === id) {
@@ -22027,9 +22093,9 @@ let backgroundConversationActivity = new Map();
     if (!root || !api) return null;
     // Every surface reads through one join: identical reads in one task share a request.
     function sharedRead(endpoint, args, signal) {
-      return joinRead([endpoint].concat(args), signal, function (shared) {
+      return joinRead([projectReadEpoch, endpoint].concat(args), signal, function (shared) {
         return api[endpoint].apply(api, args.concat([shared]));
-      });
+      }, projectReadRecovery);
     }
     return {
           path: root, currentConversationId: conv?.id || '', currentPath: resolvePath,
@@ -22044,9 +22110,9 @@ let backgroundConversationActivity = new Map();
               coordinatorId: item._coordinatorSource || null }; });
           },
           subscribe: function (refresh) {
-            pushSubscribe('project', '*', refresh);
-            var stopReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(refresh) : null;
-            return function () { pushUnsubscribe('project', '*', refresh); stopReconnect?.(); };
+            wireProjectReadOwner();
+            projectReadListeners.add(refresh);
+            return function () { projectReadListeners.delete(refresh); };
           },
           binding: function (path, signal) { return sharedRead('coordination', [path], signal); },
 
@@ -22181,6 +22247,36 @@ let backgroundConversationActivity = new Map();
   var list = document.getElementById('convList');
   if (!host || !list) return;
   var joinRead = createSameTaskReadJoin();
+  var projectReadEpoch = 0;
+  var projectReadRecovery = false;
+  var projectReadListeners = new Set();
+  var projectReadOwnerWired = false;
+  var projectReadPushHandler = null;
+  var stopProjectReadPush = null, stopProjectReadReconnect = null;
+  function wireProjectReadOwner() {
+    if (projectReadOwnerWired) return;
+    projectReadOwnerWired = true;
+    projectReadPushHandler = function (frame) {
+      // A frame is newer than every read it precedes; do not let a read from
+      // before the frame satisfy one started after it.
+      projectReadEpoch++; projectReadRecovery = false; joinRead.beginEpoch();
+      for (var listener of Array.from(projectReadListeners)) listener('frame');
+    };
+    var subscribed = pushSubscribe('project', '*', projectReadPushHandler);
+    stopProjectReadPush = typeof subscribed === 'function' ? subscribed : function () {
+      if (typeof pushUnsubscribe === 'function' && projectReadPushHandler) {
+        pushUnsubscribe('project', '*', projectReadPushHandler);
+      }
+      projectReadPushHandler = null;
+    };
+    stopProjectReadReconnect = typeof pushOnReconnect === 'function' ? pushOnReconnect(function () {
+      // One connection generation for both surfaces: stale joined reads are
+      // retired here, before either surface's synchronous reconnect refresh.
+      projectReadEpoch++; projectReadRecovery = true;
+      joinRead.beginEpoch();
+      for (var listener of Array.from(projectReadListeners)) listener('reconnect');
+    }) : null;
+  }
   var sidebar = document.createElement('div');
   sidebar.id = 'projectCoordinatorEntry';
   var column = document.createElement('div');
@@ -22260,11 +22356,6 @@ let backgroundConversationActivity = new Map();
     notifyError: notifyRouterError,
     changed: routerIdentityChanged,
   }, { header: watchdogHeaderHost });
-  // "Act for me": the owner's grant of their operations to the main coordinator (docs/ROUTER.md R9).
-  var routerOwnerDelegation = createRouterOwnerDelegation({
-    read: function (signal) { return Api.project.routerOwnerDelegation(signal); },
-    set: function (granted) { return Api.project.setRouterOwnerDelegation(granted); },
-  });
   var globalRouter = createGlobalRouterEntry({
     read: function (signal) { return Api.project.globalRouter(signal); },
     ensure: function () { return Api.project.ensureGlobalRouter(); },
@@ -22282,7 +22373,7 @@ let backgroundConversationActivity = new Map();
       cancel: function (id) { return Api.project.cancelRouterInstruction(id); },
     },
   }, { sidebar: routerEntryHost, header: routerHeaderHost,
-    controls: [routerOwnerDelegation.settings, routerWatchdog.settings] });
+    controls: [routerWatchdog.settings] });
   // Other surfaces (the studio's compute-stall dialog) ensure the Watchdog through its
   // owner, so the header and composer steering adopt the binding they open.
   runtimeScope.ensureRouterWatchdogConversation = function () { return routerWatchdog.ensure(); };
@@ -22394,6 +22485,8 @@ let backgroundConversationActivity = new Map();
   window.addEventListener('pagehide', function (event) {
     if (!event.persisted) {
       delete runtimeScope.recoverProjectCoordination;
+      stopProjectReadReconnect?.(); stopProjectReadPush?.();
+      projectReadListeners.clear();
       surface.destroy(); sidebarSurface.destroy(); globalRouter.destroy(); routerWatchdog.destroy();
       coordinatorConversationGroups.destroy();
     }

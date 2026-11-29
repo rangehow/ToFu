@@ -1,16 +1,15 @@
 import { DOMPurify, marked } from './markdown-vendors';
 // highlight.js ships as core + per-language grammars. The eager set below is
-// the high-frequency chat subset; every remaining `common` grammar registers
-// on demand via ensureHljsLanguage() so the main chunk stops paying for
-// grammars a session may never render.
+// reserved for grammars a conversation is likely to paint immediately; every
+// other `common` grammar (including css, markdown and ini) registers on demand
+// via ensureHljsLanguage(), so the main chunk does not pay for grammars a
+// session may never render. Lazy grammars still highlight: the code-block
+// projection re-highlights mounted blocks once the shared chunk arrives.
 import hljs from 'highlight.js/lib/core';
 import hljsBash from 'highlight.js/lib/languages/bash';
-import hljsCss from 'highlight.js/lib/languages/css';
 import hljsDiff from 'highlight.js/lib/languages/diff';
-import hljsIni from 'highlight.js/lib/languages/ini';
 import hljsJavascript from 'highlight.js/lib/languages/javascript';
 import hljsJson from 'highlight.js/lib/languages/json';
-import hljsMarkdown from 'highlight.js/lib/languages/markdown';
 import hljsPlaintext from 'highlight.js/lib/languages/plaintext';
 import hljsPython from 'highlight.js/lib/languages/python';
 import hljsShell from 'highlight.js/lib/languages/shell';
@@ -29,18 +28,16 @@ hljs.registerLanguage('bash', hljsBash);
 hljs.registerLanguage('shell', hljsShell);
 hljs.registerLanguage('json', hljsJson);
 hljs.registerLanguage('yaml', hljsYaml);
-hljs.registerLanguage('markdown', hljsMarkdown);
 hljs.registerLanguage('xml', hljsXml);
-hljs.registerLanguage('css', hljsCss);
 hljs.registerLanguage('sql', hljsSql);
 hljs.registerLanguage('diff', hljsDiff);
-hljs.registerLanguage('ini', hljsIni);
 hljs.registerLanguage('plaintext', hljsPlaintext);
 
 const lazyHljsLanguageNames = new Set([
-  'c', 'cpp', 'csharp', 'go', 'graphql', 'java', 'kotlin', 'latex', 'less',
-  'lua', 'makefile', 'objectivec', 'perl', 'php', 'php-template', 'python-repl',
-  'r', 'ruby', 'rust', 'scala', 'scss', 'swift', 'vbnet', 'wasm',
+  'c', 'cpp', 'csharp', 'css', 'go', 'graphql', 'ini', 'java', 'kotlin',
+  'latex', 'less', 'lua', 'makefile', 'markdown', 'objectivec', 'perl', 'php',
+  'php-template', 'python-repl', 'r', 'ruby', 'rust', 'scala', 'scss', 'swift',
+  'vbnet', 'wasm',
 ]);
 
 let lazyHljsChunkPromise: Promise<typeof import('./hljs-lazy-langs')> | undefined;

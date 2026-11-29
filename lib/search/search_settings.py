@@ -8,8 +8,8 @@ hosts (``example.com``, including subdomains) or host+path prefixes
 (``example.com/private``); a ``*`` path segment matches one segment. Matching
 is owned by :mod:`lib.search.url_blocklist`; the saved schema, and the
 Daily Optimizer's separate fetch-quality skips, by
-:mod:`lib.search.saved_domain_lists`. Its writers share this module so "what
-counts as the same entry" has one answer:
+:mod:`lib.search.saved_domain_lists`. Operator rules retain the same spelling
+and scope whether entered through the tool or Settings:
 
   * **The ``update_search_settings`` agent tool** blocks/unblocks a domain
     through :func:`apply_updates` — validated, persisted, hot-reloaded and
@@ -29,6 +29,7 @@ from lib.config_dir import config_path as _config_path
 from lib.json_store import JsonStoreReadError, update_json_atomic
 from lib.log import audit_log, get_logger
 from lib.search.saved_domain_lists import saved_skip_domains, store_skip_domains
+from lib.search.url_blocklist import same_blocklist_entry, valid_blocklist_entry
 
 logger = get_logger(__name__)
 
@@ -39,11 +40,10 @@ ADJUSTABLE_KEYS = ('block_domain', 'unblock_domain')
 
 
 def normalise_domain(domain: str) -> str:
-    """Canonical blocklist-entry normaliser (scheme/www stripped, lowercased).
+    """Legacy fetch-quality domain normaliser (scheme/www/port stripped).
 
-    Shared by the optimizer's block_search_domain action and the
-    update_search_settings tool so "what counts as the same entry" has one
-    answer across every writer of ``skip_domains``.
+    The optimizer uses this for its separate fetch-quality skips. Operator
+    bans must NOT use it: stripping www or a port changes their scope.
 
     An entry is either a bare host (``example.com`` — port stripped, since
     host rules are port-independent) or a host plus URL path
@@ -78,7 +78,7 @@ def apply_updates(changes: dict) -> dict:
 
     Args:
         changes: ``block_domain`` / ``unblock_domain`` → one host or a list of
-          hosts, normalised via :func:`normalise_domain`. Any other key is
+          entries, preserving the operator's spelling and scope. Any other key is
           rejected: search limits are fixed defaults, not settings.
 
     Returns:
@@ -106,8 +106,8 @@ def _apply_updates_locked(changes: dict) -> dict:
             continue
         items = raw if isinstance(raw, list) else [raw]
         for item in items:
-            dom = normalise_domain(str(item or ''))
-            if dom and '.' in dom:
+            dom = str(item or '').strip()
+            if valid_blocklist_entry(dom):
                 bucket.append(dom)
             else:
                 result['errors'][alias] = f'invalid domain: {item!r}'
@@ -134,7 +134,9 @@ def _apply_updates_locked(changes: dict) -> dict:
             data['search'] = search_cfg
         current = saved_skip_domains(search_cfg)
         current |= set(domains_to_block)
-        current -= set(domains_to_unblock)
+        current = {entry for entry in current
+                   if not any(same_blocklist_entry(entry, requested)
+                              for requested in domains_to_unblock)}
         store_skip_domains(search_cfg, current)
         if domains_to_block:
             result['applied']['block_domain'] = sorted(set(domains_to_block))

@@ -1230,7 +1230,10 @@ mod tests {
     #[test]
     fn session_likeness_needs_entropy_and_cookie_octets() {
         assert!(session_like("fresh-session-value-1111"));
-        assert!(!session_like("your-username"));
+        // The Python oracle computes 76.2 bits here, above the 64-bit floor.
+        assert!(session_like("your-username"));
+        // 8 lowercase characters are only 37.6 bits.
+        assert!(!session_like("username"));
         assert!(!session_like("https://example.com/abcdefghijklmnop"));
         assert!(!session_like("has space in it 1234567890abcdef"));
         assert_eq!(

@@ -14,7 +14,14 @@ EVENT_READ_GUARD_MAX_TYPES = 64
 TASK_STREAM_KIND = 'task'
 PROJECT_BRAIN_STREAM_KIND = 'project_brain'
 TASK_EVENT_STREAMING_RETENTION_MS = 6 * 60 * 60 * 1000
-TASK_EVENT_STRUCTURAL_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
+# Structural evidence (full messages_snapshot request/state frames,
+# tool_wire_projection, round_usage, round_start/end, flow_iteration) only has
+# to outlive the conversation-sync replay window it explains. The former
+# 30-day window retained full-context snapshots (~1.6 GiB/day here) long after
+# replay ended; align it exactly with CONVERSATION_SYNC_POLICY.replayRetentionMs
+# (now 1 day) so attempt transport can be pruned once its sync references age
+# out instead of being pinned for a week.
+TASK_EVENT_STRUCTURAL_RETENTION_MS = 1 * 24 * 60 * 60 * 1000
 
 STREAM_KINDS = frozenset({
     TASK_STREAM_KIND,

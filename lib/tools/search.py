@@ -49,7 +49,7 @@ def _render_vertical_section(domains: list[dict]) -> str:
     if not domains:
         return ''
     lines = [
-        "**Explicit vertical**: set ``vertical='<domain>'`` to force one "
+        "**Explicit vertical**: set `vertical='<domain>'` to force one "
         "source."
     ]
     for d in domains:
@@ -58,7 +58,7 @@ def _render_vertical_section(domains: list[dict]) -> str:
             purpose = (
                 purpose[:_VERTICAL_PURPOSE_MAX_CHARS - 1].rstrip() + '…'
             )
-        line = f"- ``{d['domain']}``"
+        line = f"- `{d['domain']}`"
         if purpose:
             line += f" — {purpose}"
         # A partially-available domain must say so, or the model will ask it for
@@ -291,10 +291,12 @@ def build_update_search_settings_tool() -> dict:
         "function": {
             "name": "update_search_settings",
             "description": (
-                "SERVER-WIDE source blocklist: URLs no tool may reach (web_search "
-                "listings, fetch_url, browser navigation, URLs in run_command). No "
+                "SERVER-WIDE source blocklist for web_search listings, fetch_url and "
+                "browser navigation. run_command scans literal URLs only, not a "
+                "network sandbox. No "
                 "arguments: PURE READ of the current list. block_domain/"
-                "unblock_domain add or remove one normalized host; changes persist, "
+                "unblock_domain add or remove one source rule (host, optional port "
+                "and path); www, ports and path scope are preserved. Changes persist, "
                 "hot-reload and affect every conversation. Block only when the user "
                 "asks. Search limits are fixed "
                 "defaults, not settings. Returns applied and rejected values and the "
@@ -305,11 +307,11 @@ def build_update_search_settings_tool() -> dict:
                 "properties": {
                     "block_domain": {
                         "type": "string",
-                        "description": "Host every tool must refuse, e.g. example.com."
+                        "description": "Source rule to refuse, e.g. www.example.com:8443/private."
                     },
                     "unblock_domain": {
                         "type": "string",
-                        "description": "Blocked host to allow again."
+                        "description": "The blocked source rule to remove (same host, port and path scope)."
                     }
                 }
             }

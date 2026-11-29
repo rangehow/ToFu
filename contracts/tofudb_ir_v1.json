@@ -11,7 +11,7 @@
     "slotAdmission": "sparse-usize-identifiers-without-slot-count-quota",
     "literalAdmission": "checked-size-without-aggregate-byte-quota",
     "maximumLegacyDocumentBytes": 8388608,
-    "maximumExecutableOperations": 389
+    "maximumExecutableOperations": 392
   },
   "physicalBounds": {
     "maximumEntityKeyBytes": 3072,
@@ -104,7 +104,9 @@
       ],
       "commandReceiptOperations": [
         "migration.command.receipt.restore",
+        "migration.command.receipt.restore_batch",
         "migration.command.receipt.get",
+        "migration.command.receipt.verify_batch",
         "migration.command.receipt.scan",
         "migration.legacy.receipt.restore",
         "migration.legacy.receipt.get",
@@ -338,6 +340,12 @@
         "migration.swarm.agent.scan"
       ],
       "swarmAgentSnapshot": "exact-core-and-state-with-rounds-delivered-and-updated-timestamp;insert-or-match;atomic-agent-count-and-session-resumable-derivation;independent-identity-catalog",
+      "swarmRunLifecycleOperations": [
+        "migration.swarm.lifecycle.restore",
+        "migration.swarm.lifecycle.get",
+        "migration.swarm.lifecycle.scan"
+      ],
+      "swarmRunLifecycleSnapshot": "exact-receipt-with-swarm-key-and-owner;insert-or-match-on-run-identity-digest;tenant-global-run-claim-and-per-key-presence-marker;independent-run-catalog",
       "integrationWorkspaceOperations": [
         "migration.integration.workspace.restore",
         "migration.integration.workspace.get",
@@ -412,12 +420,15 @@
         "migration.storage.event.restore",
         "migration.storage.event.restore_batch",
         "migration.storage.event.get",
+        "migration.storage.event.verify_batch",
         "migration.storage.event.scan"
       ],
       "storageEventSnapshot": "caller-explicit-application-sequence-and-payload-bytes;insert-or-match;atomic-sparse-index-and-physical-stream;no-sequence-recomputation;independent-task-catalog",
       "conversationSyncEventOperations": [
         "migration.conversation.sync.event.restore",
+        "migration.conversation.sync.event.restore_batch",
         "migration.conversation.sync.event.get",
+        "migration.conversation.sync.event.verify_batch",
         "migration.conversation.sync.event.scan"
       ],
       "conversationSyncEventSnapshot": "caller-explicit-sync-sequence-and-envelope-payload;insert-or-match;exact-event-contract-and-timestamps;retention-indexes-preserved;head-restored-separately",
@@ -431,6 +442,7 @@
         "migration.attempt.event.restore",
         "migration.attempt.event.restore_batch",
         "migration.attempt.event.get",
+        "migration.attempt.event.verify_batch",
         "migration.attempt.event.scan",
         "migration.attempt.event.chunk"
       ],
@@ -1569,6 +1581,9 @@
       "agentCoreNamespace": "swarm_agent_cores",
       "agentStateNamespace": "swarm_agent_states",
       "agentCountNamespace": "swarm_agent_counts",
+      "runLifecycleNamespace": "swarm_run_lifecycle_receipts",
+      "runLifecycleReceiptNamespace": "swarm_run_lifecycle_receipt_documents",
+      "runLifecycleKeyIndexNamespace": "swarm_run_lifecycle_by_swarm_key",
       "maximumSessionsPerOwner": 512,
       "maximumAgentsPerSession": 1000,
       "maximumSessionDocumentBytes": 8388608,
@@ -3215,6 +3230,7 @@
       "ownerKey": "user_id",
       "physicalFamily": "entity+blob",
       "physicalNamespace": "conversation_turns",
+      "maximumPresentationIdCharacters": 512,
       "humanGuidanceAnswer": {
         "operation": "turn.projection.update",
         "payloadField": "human_guidance_answer",
@@ -3916,6 +3932,12 @@
       "name": "browser.site_observation.record",
       "kind": "command",
       "table": "browser_site_observations",
+      "receiptRequired": false
+    },
+    {
+      "name": "command.receipt.prune",
+      "kind": "command",
+      "table": "command_receipts",
       "receiptRequired": false
     },
     {
@@ -5519,7 +5541,19 @@
       "receiptRequired": true
     },
     {
+      "name": "swarm.session.delete_exact",
+      "kind": "command",
+      "table": "swarm_sessions",
+      "receiptRequired": true
+    },
+    {
       "name": "swarm.session.get",
+      "kind": "query",
+      "table": "swarm_sessions",
+      "receiptRequired": false
+    },
+    {
+      "name": "swarm.session.lifecycle.get",
       "kind": "query",
       "table": "swarm_sessions",
       "receiptRequired": false
@@ -6114,9 +6148,10 @@
   "commandReceipts": {
     "compressionThresholdBytes": 65536,
     "maximumInlineBytes": 7168,
+    "retentionIndexNamespace": "command_receipts_by_committed",
     "encoding": "legacy-json-or-zlib-v1;compress-above-threshold-when-u32-length-representable;retain-smaller-representation",
     "publication": "receipt-and-domain-effects-atomic;native-overflow-uses-owner-scoped-immutable-blobs",
-    "retention": "existing-command-receipt-retention;no-payload-dependent-expiry",
+    "retention": "ordered-committed-at-age-index;command.receipt.prune;no-payload-dependent-expiry",
     "compatibility": "reads-all-prior-receipts;older-readers-refuse-receipts-above-64KiB;binary-downgrade-requires-compatible-reader",
     "payloadAdmission": "complete-receipt-without-private-stored-or-decoded-byte-quota"
   },

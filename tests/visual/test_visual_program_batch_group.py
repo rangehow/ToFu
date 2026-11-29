@@ -182,6 +182,9 @@ def test_sibling_programs_fold_under_one_counted_head(frontend_visual_page, tmp_
               return {
                 id: node.dataset.blockId,
                 batch: node.dataset.programBatch ?? null,
+                folded: node.dataset.programBatchFolded ?? null,
+                display: getComputedStyle(node).display,
+                hasSurface: Boolean(node.closest('.conversation-surface')),
                 shown: shown(node),
                 open: card ? card.open : node.querySelector('details')?.open ?? null,
                 meta: head?.querySelector('.ptc-meta')?.textContent ?? '',
@@ -234,7 +237,8 @@ def test_sibling_programs_fold_under_one_counted_head(frontend_visual_page, tmp_
     settled = blocks(first, 'settled')
     batched = {id_ for id_, block in settled.items() if block['batch']}
     assert batched == PROGRAMS | CHILDREN
-    assert not any(settled[id_]['shown'] for id_ in batched)
+    assert not any(settled[id_]['shown'] for id_ in batched), {
+        id_: settled[id_] for id_ in batched if settled[id_]['shown']}
     assert settled['answer']['shown']
     # The lone program of the next round keeps today's card: no head, its handoff opens.
     assert settled['program:solo']['batch'] is None

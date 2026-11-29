@@ -45,6 +45,54 @@ export function retentionPolicyFromEnvironment(env = process.env) {
   });
 }
 
+// Content-hashed Vite chunks import their siblings as quoted relative URLs
+// (``from"./chunk.js"``, ``import("./chunk.js")``, CSS ``url(./font.woff2)``).
+// Assets live flat under ``assets/`` so the specifier name IS the file name.
+const ASSET_REFERENCE = new RegExp(
+  '["\'(]\\./([A-Za-z0-9_@.-]+(?:\\.(?:js|mjs|css|json|wasm|woff2?|ttf|otf|eot'
+  + '|svg|png|jpe?g|webp|avif|gif|mp4|webm)))(?:[?#][^"\')]*)?["\')]',
+  'gi',
+);
+
+/** Names of published sibling assets referenced by one built file's bytes. */
+export function referencedAssets(source) {
+  const names = new Set();
+  if (typeof source !== 'string' || source.length === 0) return names;
+  for (const match of source.matchAll(ASSET_REFERENCE)) {
+    if (match[1] && !match[1].includes('..')) names.add(match[1]);
+  }
+  return names;
+}
+
+/* Drop retained older-generation files whose sibling references are gone.
+ *
+ * The age/byte window can outlive a chunk's dependency: pruning is per file,
+ * so an older entry can survive while the chunk it imports is deleted. Such a
+ * file can never load (a cached page importing it fails at boot or at the
+ * feature's lazy import), so keeping it only hides the breakage. Pinned
+ * (current and previous manifest) files are complete by contract and are
+ * never dropped here; this only cascades through older retained files.
+ */
+export function planDanglingRetainedDeletions({ keep, pinned, references }) {
+  const kept = new Set(keep);
+  const pinnedNames = new Set(pinned);
+  const dropped = new Set();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const name of [...kept]) {
+      if (pinnedNames.has(name)) continue;
+      const referenced = references.get(name) || [];
+      if (referenced.some((reference) => !kept.has(reference))) {
+        kept.delete(name);
+        dropped.add(name);
+        changed = true;
+      }
+    }
+  }
+  return [...dropped].sort();
+}
+
 /* candidates: files outside the pinned set as { name, size, mtimeMs }.
  * Returns the deterministic list of names to delete: newest-first survivors
  * within the age window while cumulative bytes fit the budget; everything

@@ -148,6 +148,27 @@ class TestSummarizeErrorBody:
 @pytest.mark.unit
 class TestClassifyDisplayIntegration:
 
+    def test_structured_invalid_prompt_policy_rejection_is_not_a_generic_bad_request(self):
+        from lib.llm.llm_errors import ContentFilterError
+        raw = ('API HTTP 400: {"error":{"code":"invalid_prompt",'
+               '"type":"invalid_request_error","message":"invalid_prompt: Invalid prompt: '
+               'your prompt was flagged as potentially violating our usage policy. '
+               'Please try again with a different prompt."}}')
+        with pytest.raises(ContentFilterError) as raised:
+            _classify_http_error(400, raw, 'fixture-model', '[test]')
+        assert raised.value.status_code == 400
+        assert raised.value.model == 'fixture-model'
+        assert 'potentially violating' in str(raised.value)
+
+    @pytest.mark.parametrize('raw', [
+        '{"error":{"code":"invalid_prompt","message":"configuration missing"}}',
+        '{"error":{"code":"other","message":"flagged as potentially violating our usage policy"}}',
+        '{"error":{"message":"invalid_prompt: flagged as potentially violating our usage policy"}}',
+    ])
+    def test_ambiguous_invalid_prompt_remains_a_request_error(self, raw):
+        with pytest.raises(BadRequestError):
+            _classify_http_error(400, raw, 'fixture-model', '[test]')
+
     def test_vendor_transient_400_escalates_as_gateway_retry(self):
         """The 2026-07-26 yuju opus-5 shape: HTTP 400 with "请稍后再尝试" is
         an UPSTREAM-VENDOR transient, not a client error — it must escalate

@@ -141,6 +141,18 @@ def oauth_status():
     owner_user_id = request_principal().require_owner(
         context='OAuth status')
     owner_scope = str(owner_user_id)
+    provider = request.args.get('provider', '')
+    if provider == 'codex':
+        # Settings makes one explicit owner-initiated status read on open.
+        # Settle every connected subscription's catalog before status.
+        from lib.model_routing import OwnerBoundary
+        from lib.provider.subscription_catalog import refresh_subscription_catalogs
+        from lib.oauth.plan_accounts import refresh_plan_supplies
+        refresh_subscription_catalogs(OwnerBoundary.create(owner_user_id))
+        # Plan-key subscriptions settle their members from their own listing
+        # here too, so opening Settings never shows a roster the plan no
+        # longer serves.
+        refresh_plan_supplies(OwnerBoundary.create(owner_user_id))
     try:
         from lib.oauth.manager import get_all_oauth_status, get_oauth_status
         from lib.oauth.token_store import token_snapshot
@@ -148,7 +160,6 @@ def oauth_status():
         # and the reset offer of this response.
         with token_snapshot():
             reconciled = _reconcile_oauth_throttled(owner_user_id)
-            provider = request.args.get('provider', '')
             if provider:
                 from lib.oauth.outbound import OAUTH_PROVIDERS
                 if provider not in OAUTH_PROVIDERS:
@@ -404,6 +415,25 @@ def oauth_egress_agent_set():
 _ANTIGRAVITY_PROMPT_MAX_CHARS = 16384  # Subscription Login text prompt contract.
 
 
+def _antigravity_account_service():
+    """The subscription-account lifecycle over this request's owner boundary."""
+    import os
+    import platform
+
+    from lib.model_routing.repository import ModelRoutingRepository, OwnerBoundary
+    from lib.oauth.accounts import SubscriptionAccounts
+
+    principal = request_principal()
+    boundary = OwnerBoundary.create(
+        principal.require_owner(context='Antigravity subscription account'),
+        principal.tenant_id)
+    # One verified profile per Tofu host user: the official CLI's keyring
+    # owns the Google credential, so the account identity is this host profile.
+    uid = getattr(os, 'getuid', lambda: 0)()
+    subject = f'antigravity-cli:{platform.node() or "host"}:{uid}'
+    return SubscriptionAccounts(ModelRoutingRepository()), boundary, subject
+
+
 @api_v1_oauth_bp.route('/api/v1/oauth/antigravity', methods=['GET'])
 @require_scope('admin')
 @api_meta(summary='Check the local Antigravity CLI session', tags=['capabilities'], scope='admin',
@@ -437,6 +467,67 @@ async def oauth_antigravity_prompt():
     if not prompt.strip():
         return api_bad_request('prompt is required', field='prompt')
     return api_ok(await antigravity_for_owner(request_principal(), prompt=prompt))
+
+
+@api_v1_oauth_bp.route('/api/v1/oauth/antigravity/verify', methods=['POST'])
+@require_scope('admin')
+@api_meta(
+    summary='Verify and record the Antigravity subscription account',
+    tags=['subscriptions'], scope='admin', request_body=False,
+    description=('Same-origin personal-owner UI only. Opens one authenticated ACP '
+                 'session as possession proof, records the host profile binding, and '
+                 'reports the CLI model catalog. The Google credential never enters Tofu.'),
+)
+async def oauth_antigravity_verify():
+    from lib.oauth.antigravity import antigravity_for_owner
+
+    try:
+        human_ui_provenance()
+    except PermissionError:
+        return api_forbidden('Verify Antigravity from the signed-in Tofu browser.')
+    if await request.get_data():
+        return api_bad_request('This operation takes no request body.')
+    result = await antigravity_for_owner(request_principal())
+    service, boundary, subject = _antigravity_account_service()
+    if result['state'] == 'ready':
+        import time
+
+        verified_at = int(time.time())
+        account_id = service.bind_local_cli(
+            boundary, 'antigravity', verified_subject=subject,
+            verified_at=verified_at)
+        result['account'] = {'account_id': account_id, 'verified_at': verified_at}
+        # The official product exposes quota only in the interactive
+        # `agy /usage` panel; there is no supported read API to call.
+        result['quota'] = {'source': 'provider_api', 'status': 'unavailable',
+                           'reason': 'cli_usage_only'}
+    elif result['state'] in {'login_required', 'missing_cli'}:
+        service.clear_local_cli(boundary, 'antigravity')
+    return api_ok(result)
+
+
+@api_v1_oauth_bp.route('/api/v1/oauth/antigravity/logout', methods=['POST'])
+@require_scope('admin')
+@api_meta(
+    summary='Sign out of the local Antigravity account',
+    tags=['subscriptions'], scope='admin', request_body=False,
+    description=('Same-origin personal-owner UI only. Uses the ACP logout capability '
+                 'to purge the official CLI credential, then forgets the Tofu binding.'),
+)
+async def oauth_antigravity_logout():
+    from lib.oauth.antigravity import antigravity_for_owner
+
+    try:
+        human_ui_provenance()
+    except PermissionError:
+        return api_forbidden('Sign out of Antigravity from the signed-in Tofu browser.')
+    if await request.get_data():
+        return api_bad_request('This operation takes no request body.')
+    result = await antigravity_for_owner(request_principal(), logout=True)
+    if result['state'] == 'login_required':
+        service, boundary, _ = _antigravity_account_service()
+        service.clear_local_cli(boundary, 'antigravity')
+    return api_ok(result)
 
 
 @api_v1_oauth_bp.route('/api/v1/oauth/antigravity/login', methods=['POST'])

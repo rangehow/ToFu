@@ -12,8 +12,10 @@ answered kind ``unavailable``. ``RustMCPBridge`` presents the bridge surface Tur
 categories exactly like the execution-shard relay (``lib/mcp/bridge_relay``).
 
 This is the parity seam of the Rust rewrite (docs/RUST_REWRITE_EVIDENCE.md,
-Phase 5 "MCP (rmcp)"): nothing in the product selects it yet; tests drive both
-implementations through it. Entry points: ``RustMCPHost``, ``RustMCPBridge``,
+Phase 5 "MCP (rmcp)"). ``lib.mcp.client._state.local_bridge`` selects it when
+``TOFU_MCP_HOST_BIN`` names an exact executable; otherwise a packaged
+``tofu-mcp-host`` on ``PATH`` is selected, and with neither the retained
+Python bridge is unchanged. Entry points: ``RustMCPHost``, ``RustMCPBridge``,
 ``host_binary``. Dependencies: ``lib.mcp.bridge_relay`` (result/error codec).
 """
 from __future__ import annotations
@@ -21,6 +23,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import shutil
 import subprocess
 import threading
 from concurrent.futures import Future
@@ -39,9 +42,16 @@ class RustHostError(RuntimeError):
 
 
 def host_binary() -> str | None:
-    """The configured ``tofu-mcp-host`` executable, or None."""
+    """The selected ``tofu-mcp-host`` executable, or None.
+
+    ``TOFU_MCP_HOST_BIN`` names an exact binary. Otherwise a packaged
+    ``tofu-mcp-host`` on ``PATH`` is the default; a source checkout with
+    neither keeps the Python bridge.
+    """
     path = os.environ.get(BINARY_ENV, '')
-    return path if path and os.access(path, os.X_OK) else None
+    if path and os.access(path, os.X_OK):
+        return path
+    return shutil.which('tofu-mcp-host')
 
 
 def _network_route_candidates(params: dict) -> list[dict]:
@@ -278,6 +288,12 @@ class RustMCPBridge:
     def __init__(self, host: RustMCPHost, owner_user_id: int | None = None):
         self._host = host
         self._owner = owner_user_id
+        # The owner registry (lib.mcp.client._state) owns retirement; these
+        # names mirror MCPBridge so local_bridge/shutdown can treat both
+        # implementations uniformly.
+        self._owner_user_id = owner_user_id
+        self._retired = False
+        self._registry_in_use = False
 
     def _params(self, **params) -> dict[str, Any]:
         return {'owner_user_id': self._owner, **params}
@@ -390,6 +406,35 @@ class RustMCPBridge:
 
     def list_servers(self) -> list[dict[str, Any]]:
         return self._host.call('list_servers', self._params())
+
+    def connect_all(self) -> dict[str, list[str]]:
+        answer = self._host.call('connect_all', self._params()) or {}
+        return {name: list(tools) for name, tools in answer.items()}
+
+    def get_breaker_state(self, name: str):
+        state = self._host.call('breaker_state', self._params(name=name))
+        return None if state is None else state
+
+    def get_cred_health(self, name: str):
+        state = self._host.call('credentials.get_cred_health', self._params(name=name))
+        return None if state is None else state
+
+    def _retry_failed_first_connect(self, name: str, srv_cfg: dict) -> None:
+        self._host.call(
+            'retry_failed_first_connect',
+            self._params(name=name, config=srv_cfg),
+        )
+
+    def _disconnect_one(self, name: str, *, forget: bool = False) -> bool:
+        return bool(
+            self._host.call(
+                'disconnect_server',
+                self._params(name=name, forget=forget),
+            )
+        )
+
+    def close(self) -> None:
+        self._host.close()
 
     def disconnect_all(self) -> None:
         self._host.call('disconnect_all', self._params())

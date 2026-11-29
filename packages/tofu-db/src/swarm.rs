@@ -6,6 +6,7 @@
 //! swarm-key claim prevents cross-owner aliasing; every data read is owner local.
 
 pub(crate) mod migration;
+mod lifecycle;
 
 use std::collections::BTreeSet;
 use std::io;
@@ -269,6 +270,7 @@ impl Request {
         !matches!(
             self.operation.as_str(),
             "swarm.session.get"
+                | "swarm.session.lifecycle.get"
                 | "swarm.agents.page"
                 | "swarm.agent.state.get"
                 | "swarm.resumable.list"
@@ -543,14 +545,60 @@ pub(crate) fn execute(
 ) -> io::Result<Option<Vec<u8>>> {
     request.validate()?;
     match request.operation.as_str() {
-        "swarm.session.save" => session_save(database, tx, request),
-        "swarm.session.terminate" => session_terminate(database, tx, request),
+        "swarm.session.save" => {
+            match request.payload.get("save_mode").and_then(Value::as_str) {
+                None => {
+                    let swarm_key = required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
+                    if lifecycle::key_has_lifecycle(database, tx, swarm_key)? {
+                        return Err(conflict("swarm key requires exact save mode"));
+                    }
+                    session_save(database, tx, request)
+                }
+                Some("admit") => lifecycle::admit(database, tx, request),
+                Some("continue_rebind") => lifecycle::rebind_continue(database, tx, request),
+                Some(_) => lifecycle::session_save_exact(database, tx, request),
+            }
+        }
+        "swarm.session.terminate" => {
+            if request.payload.contains_key("run_id") {
+                lifecycle::session_terminate_exact(database, tx, request)
+            } else {
+                let swarm_key = required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
+                if lifecycle::key_has_lifecycle(database, tx, swarm_key)? {
+                    return Err(conflict("swarm termination requires its exact current run"));
+                }
+                session_terminate(database, tx, request)
+            }
+        }
         "swarm.session.quarantine_ownerless" => session_quarantine(database, tx, request),
-        "swarm.session.delete" => session_delete(database, tx, request),
-        "swarm.agent.save" => agent_save(database, tx, request),
-        "swarm.agent.append" => agent_append(database, tx, request),
-        "swarm.agent.checkpoint.mark" => agent_checkpoint_mark(database, tx, request),
-        "swarm.agents.mark_delivered" => mark_delivered(database, tx, request, false),
+        "swarm.session.delete" => {
+            let swarm_key = required_text(&request.payload, "swarm_key", MAX_SWARM_KEY_CHARACTERS)?;
+            if lifecycle::key_has_lifecycle(database, tx, swarm_key)?
+                || lifecycle::has_disposed_mailbox(database, tx, swarm_key)?
+            {
+                return Err(conflict("swarm key requires exact-run teardown"));
+            }
+            // A session that still names a run requires exact-run teardown; the
+            // legacy key-only delete may not reclaim it (SQL _swarm_session_delete).
+            if read_session_document(database, tx, swarm_key)?
+                .is_some_and(|document| !document.task_id.is_empty())
+            {
+                return Err(conflict("swarm key requires exact-run teardown"));
+            }
+            session_delete(database, tx, request)
+        }
+        "swarm.session.delete_exact" => lifecycle::delete_exact(database, tx, request),
+        "swarm.session.lifecycle.get" => lifecycle::lifecycle_get(database, tx, request),
+        "swarm.agent.save" => lifecycle::agent_save_fenced(database, tx, request),
+        "swarm.agent.append" => lifecycle::agent_append_fenced(database, tx, request),
+        "swarm.agent.checkpoint.mark" => lifecycle::agent_checkpoint_mark_fenced(database, tx, request),
+        "swarm.agents.mark_delivered" => {
+            if request.payload.contains_key("task_id") {
+                lifecycle::mark_delivered_exact(database, tx, request)
+            } else {
+                mark_delivered(database, tx, request, false)
+            }
+        }
         "swarm.agents.acknowledge_results" => mark_delivered(database, tx, request, true),
         "swarm.session.get" => session_get(database, tx, request),
         "swarm.agents.page" => agents_page(database, tx, request),
@@ -589,6 +637,31 @@ fn session_save(
     let old_state = read_session_state(database, tx, swarm_key)?;
     if old_document.is_some() != old_state.is_some() {
         return Err(invalid_data("swarm session document/state split"));
+    }
+    // SQL legacy-save fences (save_mode absent): a run id already consumed by a
+    // lifecycle receipt or another session cannot be relaunched, and an accepted
+    // header cannot be replaced by a different run, identity, parent or roster
+    // without exact teardown.
+    if !task_id.is_empty()
+        && (lifecycle::lifecycle_row(database, tx, &task_id, None)?.is_some()
+            || lifecycle::other_session_has_task(database, tx, &task_id, swarm_key)?)
+    {
+        return Err(conflict("swarm launch identity already consumed"));
+    }
+    if let Some(old) = &old_document {
+        if !old.task_id.is_empty() {
+            if old.task_id != task_id {
+                return Err(conflict("existing swarm session requires exact teardown"));
+            }
+            if conv_id != old.conv_id
+                || lifecycle::canonical_bytes(&config)? != lifecycle::canonical_bytes(&old.config)?
+                || lifecycle::canonical_bytes(&specs)? != lifecycle::canonical_bytes(&old.specs)?
+            {
+                return Err(conflict(
+                    "legacy swarm save cannot replace accepted identity, parent or roster",
+                ));
+            }
+        }
     }
     let state = if let Some(old) = &old_state {
         SessionState {
@@ -1387,29 +1460,61 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
         let current_task = "n".repeat(600);
-        for task in ["old", current_task.as_str()] {
-            commit_request(
-                &mut database,
-                11,
-                &request(
-                    "swarm.session.save",
-                    json!({
-                        "swarm_key":"fenced", "task_id":task, "specs":[],
-                        "config":{"user_id":11}, "now_ms":100
-                    }),
-                    100,
-                ),
+        let save = |task: &str, now: u64| {
+            request(
+                "swarm.session.save",
+                json!({
+                    "swarm_key":"fenced", "task_id":task, "specs":[],
+                    "config":{"user_id":11}, "now_ms":now
+                }),
+                now,
             )
-            .unwrap();
-        }
+        };
+        commit_request(&mut database, 11, &save("old", 100)).unwrap();
+        // SQL parity: a legacy save cannot replace an accepted run; the
+        // replacement needs the exact teardown first.
+        assert_eq!(
+            commit_request(&mut database, 11, &save(current_task.as_str(), 110))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        commit_request(
+            &mut database,
+            11,
+            &request(
+                "swarm.session.delete_exact",
+                json!({
+                    "swarm_key":"fenced", "run_id":"old", "owner_id":11,
+                    "tenant_id":"", "conversation_id":"", "project_path":"",
+                    "disposition":"replacement", "checkpoint_writer_epoch":0
+                }),
+                120,
+            ),
+        )
+        .unwrap();
+        commit_request(
+            &mut database,
+            11,
+            &request(
+                "swarm.session.save",
+                json!({
+                    "swarm_key":"fenced", "task_id":current_task, "save_mode":"launch",
+                    "specs":[], "config":{"user_id":11}, "now_ms":130
+                }),
+                130,
+            ),
+        )
+        .unwrap();
         commit_request(
             &mut database,
             11,
             &request(
                 "swarm.agent.save",
                 json!({
-                    "swarm_key":"fenced", "agent_id":"worker", "status":"completed",
-                    "messages":[], "result":{"final_answer":"new evidence"},
+                    "swarm_key":"fenced", "run_id":current_task, "agent_id":"worker",
+                    "status":"completed", "messages":[],
+                    "result":{"final_answer":"new evidence"},
                     "delivered":false, "now_ms":200
                 }),
                 200,
@@ -1700,14 +1805,16 @@ mod tests {
     fn appended_checkpoints_read_exactly_as_full_saves_and_refuse_any_other_base() {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
-        for swarm_key in ["appended", "saved"] {
+        // One launch run id is single-use across sessions (SQL parity), so
+        // each session gets its own accepted run identity.
+        for (swarm_key, task_id) in [("appended", "launch-appended"), ("saved", "launch-saved")] {
             commit_request(
                 &mut database,
                 11,
                 &request(
                     "swarm.session.save",
                     json!({
-                        "swarm_key":swarm_key, "task_id":"launch", "specs":[],
+                        "swarm_key":swarm_key, "task_id":task_id, "specs":[],
                         "config":{"user_id":11}, "now_ms":100
                     }),
                     100,

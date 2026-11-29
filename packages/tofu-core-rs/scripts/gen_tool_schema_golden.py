@@ -336,7 +336,10 @@ def build():
             by_model = {}
             for model in MODELS:
                 result = _preflight(tool, model)
-                if result.get('tools') == [tool] and not result.get('isolated'):
+                if (result.get('tools') == [tool]
+                        and not result.get('isolated')
+                        and json.dumps(result['tools'], ensure_ascii=False)
+                        == json.dumps([tool], ensure_ascii=False)):
                     result = {'unchanged': True}
                 if result not in results:
                     results.append(result)

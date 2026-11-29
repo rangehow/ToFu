@@ -1,0 +1,1 @@
+NETWORK_TRACE_SUMMARY={"foreign_or_unresolved_ip": 0, "limits": "kernel trace records observed calls; inherited fd and payload identity need separate proof", "syscalls": {}, "trace_lines": 5, "undecoded_connects": 0}

@@ -755,6 +755,14 @@ changed:
   copied or edited carrier forces content-addressed verification) and renders,
   hashes or tokenizes no guidance.
 
+Role exception (owner decision 2026-11-27): a dispatch-only Coordinator never
+reads or edits files itself, so its round preparation does not acquire or
+deliver repository `AGENTS.md` rule files. The `project_coordinator` role block
+and the short `project_rules` locator remain, so review policy and the project
+journal stay visible without re-sending every repository rule. This is a role
+policy, not a general guidance change; every other role keeps the delivery
+above.
+
 The registry entry stays `required=True`; its stability and lifecycle become
 `conversation` because a block now stays valid across turns until its file
 changes. `Applies only within: <scope>` stays on every full block and every

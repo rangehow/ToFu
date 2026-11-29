@@ -1,0 +1,10 @@
+{"pid":1925540,"event":"guard_started"}
+{"pid":1925540,"event":"denied_path_temporary"}
+{"pid":1925540,"event":"denied_path_temporary"}
+{"pid":1925540,"event":"denied_network"}
+{"pid":1925540,"event":"self_test_passed"}
+{"pid":1925540,"event":"denied_path_checkout"}
+{"pid":1925540,"event":"denied_path_checkout"}
+{"pid":1925540,"event":"denied_path_checkout"}
+{"pid":1925540,"event":"denied_path_checkout"}
+{"pid":1926418,"event":"guard_started"}

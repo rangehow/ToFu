@@ -680,3 +680,29 @@ def test_missing_registered_worktree_is_a_typed_refusal(monkeypatch):
     with pytest.raises(ToolAdmissionRefused, match='registered owned isolated worktree'):
         admission.owned_workspace({'id': 'worker', 'config': {'projectPath': '/plain'}},
                                   {'projectPath': '/plain', 'owner': 7})
+
+
+@pytest.mark.parametrize('legacy, batch_allowed, program_allowed', [
+    (['execute_tools'], True, False),
+    (['execute_program'], False, True),
+    (['execute_tools', 'execute_program'], True, True),
+    (['execute'], True, True),
+    ([], False, False),
+])
+def test_unified_gateway_preserves_frozen_worker_lane_grants(granted, monkeypatch, legacy, batch_allowed, program_allowed):
+    from lib.llm.llm_errors import ToolAdmissionRefused
+    profile = {'mode': 'project', 'tools': legacy}
+    fake = SimpleNamespace(binding={'projectPath': str(granted.root)},
+                           assignment={}, registered_workspace=lambda _task: granted.row)
+    monkeypatch.setattr(admission, 'admit_dispatch', lambda _task: fake)
+    monkeypatch.setattr(scope, 'profile_for', lambda _assignment: profile)
+    assert ('execute' in scope.granted_tools(profile)) == (batch_allowed or program_allowed)
+    for args, allowed in [
+        ({'input': '{"calls":[{"name":"read_files","arguments":{}}]}'}, batch_allowed),
+        ({'input': 'return 1;'}, program_allowed),
+    ]:
+        if allowed:
+            assert scope.admit_tool(granted.task, 'execute', args, str(granted.root)) is None
+        else:
+            with pytest.raises(ToolAdmissionRefused):
+                scope.admit_tool(granted.task, 'execute', args, str(granted.root))

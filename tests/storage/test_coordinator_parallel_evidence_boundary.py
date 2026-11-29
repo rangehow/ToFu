@@ -76,6 +76,9 @@ def test_bounded_order_page_discovers_second_open_request_without_supplied_ids(p
         monkeypatch.setattr(ProjectDispatchRepository, name, forbidden)
     monkeypatch.setattr(SegmentedDispatch, '_legacy', forbidden)
     monkeypatch.setattr(r.c.repo.client(), 'command', forbidden)
+    # Isolate the work-evidence batch from the separate progress point reads.
+    monkeypatch.setattr('lib.conversations.coordinator_progress_evidence.read_progress_evidence',
+                        lambda *args, **kwargs: ([], [], []))
     result = progress.read(principal=r.c.principal)['workEvidence']
     assert result['requestId'] == second['id'] and result['sourceTurnId'] == 'second-human'
     assert result['scope'] == 'latest_request' and result['coverage'] == 'unknown'
@@ -110,7 +113,8 @@ def test_older_receipts_follow_exact_source_hold_and_current_board(parallel, cha
         assert _additional(progress.read(principal=r.c.principal)) == []
         progress.publish(scope, {'summary': 'Revived', 'tasks': [
             {'title': 'First outcome', 'status': 'in_progress'},
-            {'title': 'Second outcome', 'status': 'pending'}]})
+            {'title': 'Second outcome', 'status': 'pending',
+             'blocker': {'kind': 'next_action', 'action': 'Begin the second outcome'}}]})
         assert progress._head()['value']['taskKeys'] == keys
         assert progress._head()['version'] != before['version']
     after = progress.read(principal=r.c.principal)
@@ -175,7 +179,8 @@ def test_post_hydration_fences_reject_stale_additional_receipts(parallel, monkey
     monkeypatch.setattr(ProjectDispatchService, '_view', view)
     result = progress.read(principal=r.c.principal)
     assert _additional(result) == []
-    if change in ('board', 'binding'):
+    if change in ('board', 'binding', 'settlement'):
+        # Settlement creation advances the witnessed dispatch head as well.
         assert result['workEvidence'] == unknown_evidence()
     else:
         assert result['workEvidence']['requestId'] is not None
@@ -271,3 +276,55 @@ def test_damaged_additional_document_keeps_latest_positive_and_unknown_coverage(
     assert _additional(result) == []
     assert result['workEvidence']['coverage'] == 'unknown'
     assert result['workEvidence']['rows'][0]['assignmentId'] == latest['id']
+
+
+def test_older_revoked_after_progress_does_not_erase_stable_latest(parallel, monkeypatch):
+    from lib.conversations import coordinator_progress_evidence as module
+    r, progress, scope, keys, _, second, older, _ = parallel
+    progress.dispatch = lambda _: {**older, 'execution': {**older['execution'], 'status': 'running'}}
+    progress.publish(scope, {'changes': [{'title': 'First outcome',
+        'blocker': {'kind': 'active_dispatch', 'assignmentId': older['id']}}]})
+    original = module.read_progress_evidence
+
+    def project_then_revoke(*args, **kwargs):
+        result = original(*args, **kwargs)
+        r.c.repo.revoke(older['id'], expected_revision=older['grant']['revision'])
+        return result
+
+    monkeypatch.setattr(module, 'read_progress_evidence', project_then_revoke)
+    state = progress.read(principal=r.c.principal)
+    assert state['workEvidence']['requestId'] == second['id']
+    assert 'additionalRequests' not in state['workEvidence']
+    row = next(item for item in state['progressEvidence'] if item['taskKey'] == keys[0])
+    assert row['assignmentId'] == older['id'] and row['phase'] == 'unknown'
+    assert 'conversationId' not in row and 'idleTaskKeys' not in state
+
+
+def test_unrelated_candidate_aba_does_not_invalidate_positive_older_receipt(parallel, monkeypatch):
+    from lib.conversations import coordinator_progress_evidence as module
+    r, progress, _, _, first, _, older, _ = parallel
+    r.args['board_task_keys'] = []
+    unrelated = _delegate(r, 'synthetic-unrelated-candidate')
+    assert not unrelated['request'].get('boardTaskKeys')
+    before = r.c.repo.read_point(unrelated['id'])
+    version = r.c.repo.assignment_version(unrelated['id'])
+    original = module.read_progress_evidence
+
+    def project_then_aba(*args, **kwargs):
+        result = original(*args, **kwargs)
+        def add(row):
+            row['toolReservations'] = {'rootTaskId': 'synthetic-root', 'accountNonce': 'a' * 32, 'count': 0}
+        def remove(row):
+            row.pop('toolReservations', None)
+        r.c.repo.mutate(unrelated['id'], add)
+        r.c.repo.mutate(unrelated['id'], remove)
+        assert r.c.repo.read_point(unrelated['id']) == before
+        assert r.c.repo.assignment_version(unrelated['id']) > version
+        return result
+
+    monkeypatch.setattr(module, 'read_progress_evidence', project_then_aba)
+    state = progress.read(principal=r.c.principal)
+    additional = state['workEvidence']['additionalRequests']
+    assert additional[0]['requestId'] == first['id']
+    assert additional[0]['rows'][0]['assignmentId'] == older['id']
+    assert additional[0]['rows'][0]['phase'] == 'active'

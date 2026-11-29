@@ -230,6 +230,16 @@ def test_concurrent_identical_reports_commit_one_turn_and_one_attention_position
     assert len(r.turns) == 1 and r.repo.read()['unread']
 
 
+def test_report_tool_states_the_delivery_boundary():
+    """A report is Tofu-only; messaging delivery is an explicit channel path."""
+    from lib.tools.coordinator import COORDINATOR_TOOLS
+    tool = next(spec for spec in COORDINATOR_TOOLS if spec['function']['name'] == 'report_to_user')
+    description = tool['function']['description']
+    assert 'never sends to the owner' in description
+    assert 'by itself' in description
+    assert 'Global Router' in description
+
+
 def test_changed_idempotent_request_is_rejected_and_never_changes_original(reports):
     r = reports; r.repo.publish(r.scope, r.request)
     with pytest.raises(ValueError, match='conflicts'):

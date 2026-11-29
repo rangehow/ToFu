@@ -1,6 +1,6 @@
 /** Transient means an identical repeat can outlive the failure; every definitive rejection stays visible. */
 import { describe, expect, it } from 'vitest';
-import { isTransientApiFailure } from './errors';
+import { ApiError, apiFailureMessage, isTransientApiFailure } from './errors';
 
 const failure = (fields: Record<string, unknown>) => Object.assign(new Error('failure'), fields);
 
@@ -33,5 +33,49 @@ describe('isTransientApiFailure', () => {
 
   it('never repeats a cancellation', () => {
     expect(isTransientApiFailure(new DOMException('stopped', 'AbortError'))).toBe(false);
+  });
+});
+
+describe('apiFailureMessage', () => {
+  const reason = ('Storage engine 0e96a9e1f86d does not match this application '
+    + '(745881327ed8). Restart to deploy the certified engine for this source.');
+
+  it('keeps the v4 Problem detail, request id and typed code text intact', () => {
+    const problem = {
+      type: 'urn:tofu:problem:engine_unavailable', title: 'Bad request',
+      status: 400, detail: reason, instance: '/api/v4/database/backend',
+      code: 'engine_unavailable', requestId: 'rid-abcdef1234',
+    };
+    const error = new ApiError(`Bad request\n${reason}\nRequest ID: rid-abcdef1234`, {
+      status: 400, body: problem, problem,
+    });
+    const message = apiFailureMessage(error);
+    expect(message).toContain(reason);
+    expect(message).toContain('Request ID: rid-abcdef1234');
+    expect(message).not.toContain('[object Object]');
+  });
+
+  it('projects a legacy envelope object without stringifying it', () => {
+    const error = { body: { error: {
+      kind: 'internal', severity: 'error', retryable: false,
+      message: 'Internal error', detail: reason,
+      hint: 'Restart to deploy the certified engine.',
+      model: '', context: '', source: 'api_v1.database.backend', raw: '',
+    } } };
+    const message = apiFailureMessage(error);
+    expect(message).toContain(reason);
+    expect(message).toContain('Restart to deploy the certified engine.');
+    expect(message).not.toContain('[object Object]');
+  });
+
+  it('keeps a legacy string error', () => {
+    expect(apiFailureMessage({ body: { error: 'tofu-db engine is unavailable' } }))
+      .toBe('tofu-db engine is unavailable');
+  });
+
+  it('never renders a raw object or an object-stringified message', () => {
+    expect(apiFailureMessage({ unexpected: true })).toBe('Unknown error');
+    expect(apiFailureMessage(new Error('[object Object]'))).toBe('Unknown error');
+    expect(apiFailureMessage(null)).toBe('Unknown error');
   });
 });

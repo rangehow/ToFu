@@ -482,6 +482,32 @@ jobs:
           }
           echo "Built: $(ls -l dist/Tofu/Tofu.exe)"
 
+      # The executable manifest is the ONLY DPI declaration Windows applies
+      # before Python starts. If tofu.spec stops passing it, the runtime
+      # fallback cannot undo a window Windows already bitmap-stretched at
+      # 125%/150%/200%. Read the manifest back out of the PE resource so a
+      # green build proves the shipped bytes carry PerMonitorV2.
+      - name: Verify per-monitor DPI manifest
+        shell: bash
+        run: |
+          python - <<'PY'
+          from PyInstaller.utils.win32 import winmanifest
+          manifest = winmanifest.read_manifest_from_executable(
+              'dist/Tofu/Tofu.exe')
+          if isinstance(manifest, tuple):
+              manifest = next(
+                  (part for part in manifest
+                   if isinstance(part, (bytes, bytearray))),
+                  manifest[0])
+          if isinstance(manifest, (bytes, bytearray)):
+              manifest = bytes(manifest).decode('utf-8', 'replace')
+          elif not isinstance(manifest, str):
+              manifest = repr(manifest)
+          assert 'PerMonitorV2' in manifest, manifest
+          assert 'true/pm' in manifest, manifest
+          print('DPI_MANIFEST_OK PerMonitorV2')
+          PY
+
       # ── Smoke: the binary must actually START, not merely exist ──
       #
       # The gates above prove the artifact exists and (at release time) is of a

@@ -1,0 +1,196 @@
+candidate=a28afe127bfae8582b83ea88fa9c50225495ffeb
+unshare_net=unavailable (Operation not permitted on this host)
+GUARD_DENY external-open
+GUARD_DENY external-os.open
+GUARD_DENY external-stat
+GUARD_DENY external-lstat
+GUARD_DENY external-access
+GUARD_DENY external-listdir
+GUARD_DENY AF_INET-connect-127.0.0.1
+GUARD_DENY AF_INET-connect_ex-127.0.0.1
+GUARD_DENY AF_INET-bind-127.0.0.1
+GUARD_DENY AF_INET-sendto-127.0.0.1
+GUARD_DENY AF_INET-connect-192.0.2.1
+GUARD_DENY AF_INET-connect_ex-192.0.2.1
+GUARD_DENY AF_INET-bind-192.0.2.1
+GUARD_DENY AF_INET-sendto-192.0.2.1
+GUARD_DENY AF_INET6-connect-::1
+GUARD_DENY AF_INET6-connect_ex-::1
+GUARD_DENY AF_INET6-bind-::1
+GUARD_DENY AF_INET6-sendto-::1
+GUARD_DENY dns-getaddrinfo-localhost
+GUARD_DENY dns-gethostbyname
+GUARD_DENY dns-gethostbyaddr
+GUARD_DENY dns-getnameinfo
+PYTHON 3.12.2 | packaged by conda-forge | (main, Feb 16 2024, 20:50:58) [GCC 12.3.0]
+LIB_FILE /mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/__init__.py
+SYNTHETIC_CONFIG_OPENS ['features.json', 'server_config.json']
+GUARD_CANARIES_PASS; OS_SANDBOX=NO; socketpair=allowed
+test_01_drain_during_partial_start_tracks_real_threads (__main__.WatchdogProbes.test_01_drain_during_partial_start_tracks_real_threads) ... ERROR
+test_02_terminal_failure_retried_before_signal_and_replacement (__main__.WatchdogProbes.test_02_terminal_failure_retried_before_signal_and_replacement) ... ERROR
+test_03_other_owner_and_global_stop_block_during_retry_write (__main__.WatchdogProbes.test_03_other_owner_and_global_stop_block_during_retry_write) ... ERROR
+test_04_stop_racing_terminal_report_preserves_terminal_across_lifecycle (__main__.WatchdogProbes.test_04_stop_racing_terminal_report_preserves_terminal_across_lifecycle) ... ERROR
+test_05_unknown_preserved_no_misleading_resend_and_snapshot (__main__.WatchdogProbes.test_05_unknown_preserved_no_misleading_resend_and_snapshot) ... ERROR
+test_06_real_wechat_poll_no_connected_before_provider_success (__main__.WatchdogProbes.test_06_real_wechat_poll_no_connected_before_provider_success) ... ERROR
+
+======================================================================
+ERROR: test_01_drain_during_partial_start_tracks_real_threads (__main__.WatchdogProbes.test_01_drain_during_partial_start_tracks_real_threads)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "probe.py", line 173, in setUp
+    self.store.update_account(CHANNEL, lambda a: {
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 172, in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 114, in _update
+    self._put(key, value, version)
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 72, in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+  File "/mnt/rangehow/miniconda3/lib/python3.12/uuid.py", line 725, in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 87, in _audit
+    resolved = _path(path, write=write)
+               ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 42, in _path
+    _deny('outside ' + ('write' if write else 'read'), absolute)
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 27, in _deny
+    raise PermissionError('synthetic guard: ' + kind + ' denied')
+PermissionError: synthetic guard: outside read denied
+
+======================================================================
+ERROR: test_02_terminal_failure_retried_before_signal_and_replacement (__main__.WatchdogProbes.test_02_terminal_failure_retried_before_signal_and_replacement)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "probe.py", line 173, in setUp
+    self.store.update_account(CHANNEL, lambda a: {
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 172, in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 114, in _update
+    self._put(key, value, version)
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 72, in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+  File "/mnt/rangehow/miniconda3/lib/python3.12/uuid.py", line 725, in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 87, in _audit
+    resolved = _path(path, write=write)
+               ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 42, in _path
+    _deny('outside ' + ('write' if write else 'read'), absolute)
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 27, in _deny
+    raise PermissionError('synthetic guard: ' + kind + ' denied')
+PermissionError: synthetic guard: outside read denied
+
+======================================================================
+ERROR: test_03_other_owner_and_global_stop_block_during_retry_write (__main__.WatchdogProbes.test_03_other_owner_and_global_stop_block_during_retry_write)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "probe.py", line 173, in setUp
+    self.store.update_account(CHANNEL, lambda a: {
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 172, in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 114, in _update
+    self._put(key, value, version)
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 72, in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+  File "/mnt/rangehow/miniconda3/lib/python3.12/uuid.py", line 725, in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 87, in _audit
+    resolved = _path(path, write=write)
+               ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 42, in _path
+    _deny('outside ' + ('write' if write else 'read'), absolute)
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 27, in _deny
+    raise PermissionError('synthetic guard: ' + kind + ' denied')
+PermissionError: synthetic guard: outside read denied
+
+======================================================================
+ERROR: test_04_stop_racing_terminal_report_preserves_terminal_across_lifecycle (__main__.WatchdogProbes.test_04_stop_racing_terminal_report_preserves_terminal_across_lifecycle)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "probe.py", line 173, in setUp
+    self.store.update_account(CHANNEL, lambda a: {
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 172, in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 114, in _update
+    self._put(key, value, version)
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 72, in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+  File "/mnt/rangehow/miniconda3/lib/python3.12/uuid.py", line 725, in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 87, in _audit
+    resolved = _path(path, write=write)
+               ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 42, in _path
+    _deny('outside ' + ('write' if write else 'read'), absolute)
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 27, in _deny
+    raise PermissionError('synthetic guard: ' + kind + ' denied')
+PermissionError: synthetic guard: outside read denied
+
+======================================================================
+ERROR: test_05_unknown_preserved_no_misleading_resend_and_snapshot (__main__.WatchdogProbes.test_05_unknown_preserved_no_misleading_resend_and_snapshot)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "probe.py", line 173, in setUp
+    self.store.update_account(CHANNEL, lambda a: {
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 172, in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 114, in _update
+    self._put(key, value, version)
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 72, in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+  File "/mnt/rangehow/miniconda3/lib/python3.12/uuid.py", line 725, in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 87, in _audit
+    resolved = _path(path, write=write)
+               ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 42, in _path
+    _deny('outside ' + ('write' if write else 'read'), absolute)
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 27, in _deny
+    raise PermissionError('synthetic guard: ' + kind + ' denied')
+PermissionError: synthetic guard: outside read denied
+
+======================================================================
+ERROR: test_06_real_wechat_poll_no_connected_before_provider_success (__main__.WatchdogProbes.test_06_real_wechat_poll_no_connected_before_provider_success)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "probe.py", line 173, in setUp
+    self.store.update_account(CHANNEL, lambda a: {
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 172, in update_account
+    return self._update(self._account_key(channel), apply)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 114, in _update
+    self._put(key, value, version)
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/candidate/lib/channels/store.py", line 72, in _put
+    'channels:' + uuid.uuid4().hex)
+                  ^^^^^^^^^^^^
+  File "/mnt/rangehow/miniconda3/lib/python3.12/uuid.py", line 725, in uuid4
+    return UUID(bytes=os.urandom(16), version=4)
+                      ^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 87, in _audit
+    resolved = _path(path, write=write)
+               ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 42, in _path
+    _deny('outside ' + ('write' if write else 'read'), absolute)
+  File "/mnt/rangehow/github-recovery-2026-11/ToFu/data/integration/worktrees/7fbed8cffe2b/u1/project-worker-eea96eb2-712a-5881-a961-46149b0b8-5c8992a806/audit/a28afe12/watchdog/scratch/guard/sitecustomize.py", line 27, in _deny
+    raise PermissionError('synthetic guard: ' + kind + ' denied')
+PermissionError: synthetic guard: outside read denied
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.005s
+
+FAILED (errors=6)
+python_exit=1

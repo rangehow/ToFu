@@ -150,11 +150,14 @@ from lib.tool_input_repair._classify import (
 from lib.tool_input_repair._rejection import (
     HALLUCINATION_ABORT_THRESHOLD,
     REJECTION_ESCALATE_THRESHOLD,
+    build_repeat_notice,
     build_rejection_message,
     clear_rejection,
+    record_contract_rejection,
     record_rejection,
     report_hallucinated,
     report_invalid,
+    report_repeated_rejection,
     report_tool_name_aliased,
 )
 from lib.tool_input_repair._local_file import (
@@ -184,6 +187,8 @@ __all__ = [
     'resolve_tool_name', 'RENAMED_TOOL_NAMES', 'schema_hint',
     'classify_tool_call', 'suggest_tool_names', 'build_rejection_message',
     'record_rejection', 'clear_rejection', 'REJECTION_ESCALATE_THRESHOLD',
+    'record_contract_rejection', 'build_repeat_notice',
+    'report_repeated_rejection',
     'HALLUCINATION_ABORT_THRESHOLD',
     'report_hallucinated', 'report_tool_name_aliased', 'RepairLog',
     'ingest_tool_call', 'IngestedToolCall', 'contract_rejection_text',

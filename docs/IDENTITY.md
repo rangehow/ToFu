@@ -89,6 +89,29 @@ authentication succeeds only while that account exists, is active, and maps
 to the credential's owner. Suspending an account therefore invalidates all of
 its bound credentials without a cache-invalidation race.
 
+### Trusted front door peer
+
+Problem: the open-mode synthetic local admin is granted from the **direct
+socket peer**, deliberately ignoring raw `X-Forwarded-For`. A same-host front
+door (nginx/cloudflared, or the Rust Phase 1 host) makes every remote client
+look loopback, which would turn open mode into unauthenticated admin.
+
+Decision: `lib/trusted_proxy.py` defines one signed peer claim. The front door
+sends `X-Tofu-Proxy-Peer`, `X-Tofu-Proxy-Peer-Ts` and
+`X-Tofu-Proxy-Peer-Proof`, where the proof is
+`hex(HMAC-SHA256(secret, "peer|timestamp"))`. When
+`TOFU_BEHIND_TRUSTED_PROXY=1`, `routes/api_v1/auth.py` uses that claim for
+loopback/open-mode decisions and returns an empty peer for a missing, stale
+(±60 s), forged or non-loopback-signed claim; it never falls back to the
+loopback socket peer. The front door strips any client-supplied claim headers
+before signing its own. The Rust signer is
+`packages/tofu-front-rs/host/src/proxy_identity.rs`.
+
+Alternatives considered: trusting `X-Forwarded-For` (spoofable), installing a
+generic ProxyFix (same problem), or hardcoding the front door's address (breaks
+when it changes). Default-off preserves every direct deployment; enabling it
+without the matching `TOFU_FRONT_PROXY_SECRET` fails closed.
+
 ## Credential lifecycle
 
 `auth_credentials` in the selected storage authority is the sole credential store. Creating a

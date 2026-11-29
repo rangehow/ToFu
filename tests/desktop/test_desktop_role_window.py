@@ -326,15 +326,8 @@ class TrayWiringTest(unittest.TestCase):
         self.assertIn('secret=set (13 chars)', report)
         self.assertNotIn('tok_SECRET123', report)
         self.assertIn('link-ready', report)
-        window = _src('desktop/role_window.py')
-        self.assertIn('desktop.role.copyDiag', window,
-                      'the agent role window lost the copy-diag button')
-        import desktop._tk_theme as theme
-        for key in ('desktop.role.copyDiag', 'desktop.role.copyDiagDone'):
-            pair = theme.STRINGS.get(key)
-            self.assertIsNotNone(pair, '%s missing from STRINGS' % key)
-            self.assertIn('en', pair, '%s missing en' % key)
-            self.assertIn('zh', pair, '%s missing zh' % key)
+        self.assertIn('build revision: ' + 'a' * 40, report,
+                      'the bundle revision is missing from diagnostics')
 
     def _diag_report_for_one_joined_server(self, copy_diag):
         import tempfile
@@ -355,8 +348,141 @@ class TrayWiringTest(unittest.TestCase):
                     mock.patch('lib.desktop_agent.config.attachments',
                                return_value=[record]), \
                     mock.patch('lib.desktop_agent.config.config_path',
-                               return_value=os.path.join(scratch, 'node.json')):
+                               return_value=os.path.join(scratch, 'node.json')), \
+                    mock.patch('lib.runtime.build_identity.build_revision',
+                               return_value='a' * 40):
                 return copy_diag()
+
+
+class _TkWidget(mock.Mock):
+    """Record ttk construction, placement and activation without a display."""
+
+    @staticmethod
+    def create(parent, **options):
+        widget = _TkWidget()
+        widget.parent = parent
+        widget.options = options
+        widget.config.side_effect = lambda **options: widget.options.update(options)
+        widget.winfo_children.return_value = []
+        return widget
+
+    def invoke(self):
+        self.options['command']()
+
+
+@pytest.fixture
+def diagnostic_panel(monkeypatch):
+    from desktop import _tk_host, _tk_theme as theme, role_window
+
+    root = mock.Mock()
+    parent = mock.Mock()
+    widgets = []
+    cards = []
+
+    def make_widget(*args, **kwargs):
+        widget = _TkWidget.create(*args, **kwargs)
+        widgets.append(widget)
+        return widget
+
+    def make_card(parent, _palette):
+        card = _TkWidget.create(parent)
+        cards.append(card)
+        return card
+
+    class TclError(Exception):
+        pass
+
+    ttk = mock.Mock(Frame=make_widget, Label=make_widget, Button=make_widget)
+    tk = mock.Mock(ttk=ttk, Toplevel=mock.Mock(return_value=root), TclError=TclError)
+    monkeypatch.setitem(sys.modules, 'tkinter', tk)
+    monkeypatch.setattr(_tk_host, 'parent_or_none', lambda: parent)
+    monkeypatch.setattr(role_window, '_OPEN', {'root': None, 'refresh': None})
+    monkeypatch.setattr(theme, 'card_frame', make_card)
+    for name, value in {
+        'apply_dpi_scale': None, 'apply_theme': theme.LIGHT, 'ui_scale': 2,
+        'set_window_icon': None, 'load_logo_photo': None, 'dot_image': None,
+        'center_on_screen': None, 'Switch': mock.Mock(),
+    }.items():
+        monkeypatch.setattr(theme, name, mock.Mock(return_value=value))
+
+    def render(report, log):
+        state = role_window.role_state_full(15000, {}, (), lang='en')
+        state.update(server_detail='Server stopped', servers=[{
+            'id': str(i), 'text': f'Joined server {i}', 'tone': 'muted',
+        } for i in range(8)])
+        role_window.show_role_window(lambda: state, {'copy_diag': report}, log)
+        tk.Toplevel.assert_called_once_with(parent)
+        copy = next(w for w in widgets if w.options.get('text') == 'Copy diagnostics')
+        return copy, widgets, cards, root
+
+    return render
+
+
+def test_windows_diagnostic_button_stays_above_variable_content_and_copies(
+        monkeypatch, diagnostic_panel):
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    native = mock.Mock()
+    monkeypatch.setitem(sys.modules, 'pyperclip', native)
+    report = mock.Mock(return_value='诊断 🧪\nsecond line')
+    copy, widgets, cards, root = diagnostic_panel(report, mock.Mock())
+
+    action_row = copy.parent
+    assert action_row.parent is cards[0].parent
+    assert action_row.grid.call_args.kwargs['row'] < cards[0].grid.call_args.kwargs['row']
+    copy.invoke()
+
+    report.assert_called_once_with()
+    native.copy.assert_called_once_with('诊断 🧪\nsecond line')
+    root.clipboard_clear.assert_not_called()
+    assert copy.options['text'] == 'Copy diagnostics'
+    assert any(w.options.get('text') == 'Copied — paste it into the Tofu chat' for w in widgets)
+
+
+@pytest.mark.parametrize('platform', ['linux', 'win32'])
+def test_diagnostic_copy_uses_tk_when_native_backend_is_not_available(
+        monkeypatch, diagnostic_panel, platform):
+    monkeypatch.setattr(sys, 'platform', platform)
+    monkeypatch.setitem(sys.modules, 'pyperclip', None)
+    report = '诊断\nsecond line'
+    copy, widgets, _, root = diagnostic_panel(lambda: report, mock.Mock())
+    copy.invoke()
+
+    assert root.method_calls.index(mock.call.clipboard_clear()) < root.method_calls.index(
+        mock.call.clipboard_append(report))
+    assert any(w.options.get('text') == 'Copied — paste it into the Tofu chat' for w in widgets)
+
+
+@pytest.mark.parametrize('failure', ['report', 'windows_clipboard', 'tk_clipboard'])
+def test_diagnostic_copy_reports_failure_and_allows_retry(monkeypatch, diagnostic_panel, failure):
+    windows = failure != 'tk_clipboard'
+    monkeypatch.setattr(sys, 'platform', 'win32' if windows else 'linux')
+    native = mock.Mock()
+    monkeypatch.setitem(sys.modules, 'pyperclip', native)
+    error = RuntimeError('unavailable')
+    report = mock.Mock(return_value='report')
+    log = mock.Mock()
+    copy, widgets, _, root = diagnostic_panel(report, log)
+    failing_operation = {
+        'report': report, 'windows_clipboard': native.copy,
+        'tk_clipboard': root.clipboard_append,
+    }[failure]
+    failing_operation.side_effect = error
+
+    copy.invoke()
+    expected = ('Could not prepare diagnostics. Try again.' if failure == 'report'
+                else 'Could not copy diagnostics. Try again.')
+    status = next(w for w in widgets if w.options.get('text') == expected)
+    assert copy.options['text'] == 'Copy diagnostics'
+    log.assert_called_once()
+    assert 'unavailable' in log.call_args.args[0]
+    if failure == 'report':
+        native.copy.assert_not_called()
+    if windows:
+        root.clipboard_clear.assert_not_called()
+
+    failing_operation.side_effect = None
+    copy.invoke()
+    assert status.options['text'] == 'Copied — paste it into the Tofu chat'
 
 
 if __name__ == '__main__':

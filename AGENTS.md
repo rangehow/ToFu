@@ -8,7 +8,7 @@ verification.
 - A platform Worker, or any task bound to its own task worktree (its start
   directory), works and commits there and saves with `integration_checkpoint`:
   workspace isolation refuses its writes to every other checkout, a lane
-  included, and `scripts/lane.py` new/restore/save refuse inside it. Before
+  included, and `scripts/lane.py` new/restore/use/save refuse inside it. Before
   editing, and again before saving, it merges the shared checkout's branch into
   that worktree when `git merge-base --is-ancestor <branch> HEAD` fails. The
   lane and `git_land.py` workflow below serves agents working in the shared
@@ -21,10 +21,25 @@ verification.
   <branch>`, `git switch`, `git restore`, `git stash`, `git reset --hard`,
   or `git clean`: they can silently discard concurrent edits. Create each worktree
   with `python3 scripts/lane.py new <branch>`: it creates the
-  branch on a fast local disk and recycles a landed lane's checkout, so a new
-  lane costs about a second rather than minutes on the network volume. Resume
-  a lane whose checkout is gone with `python3 scripts/lane.py restore <branch>`;
-  settlement saves its uncommitted work at `refs/tofu/lanes/<branch>`.
+  branch on a fast local disk, recycles a landed lane's checkout, and binds
+  this conversation's project tools to the lane. Relative paths, the default
+  search/find root and `run_command`'s start directory resolve there from the
+  next tool call on; the shared checkout stays a read-only extra root, so an
+  explicit absolute canonical path is mapped to the lane (use `ToFu:path` to
+  read the shared copy). `python3 scripts/lane.py release` returns to the shared
+  checkout, `lane.py use <branch>` binds an existing lane, and `lane.py status`
+  shows the binding. A landing and every `lane.py new` sweep lanes whose branch
+  is already on trunk: a clean checkout is recycled and its branch deleted;
+  unmerged commits keep their checkout and are reported; unmerged working-tree
+  bytes are saved at `refs/tofu/lanes/<branch>` and the checkout is kept for
+  its writer (only `lane.py cleanup --force` recycles it after the save).
+  `lane.py list` shows saved work and `python3 scripts/lane.py restore
+  <branch>` recovers it. `lane.py cleanup` runs the sweep explicitly; the
+  current checkout and a lane bound to a conversation are not swept
+  automatically, so an active writer is never yanked. After every task round
+  that wrote in a lane, its working tree is committed to the lane branch and
+  the shared branch is merged forward; a sync conflict leaves the checkpoint
+  and appears as a next-round `[Trunk sync]` advisory.
   Commits made in an isolated worktree
   never reach the current branch by themselves: the
   executing agent (the model — never the human user) must land them itself,
@@ -33,19 +48,27 @@ verification.
   shared checkout. Unlike `git merge`, it does not refuse when other writers
   have uncommitted edits in the same files; it carries those edits forward
   with a three-way merge, recycles a lane's clean checkout for the next lane
-  and deletes the branch. Known generated outputs are rebuilt from merged
+  and deletes the branch. It also sweeps every other lane whose branch is
+  already on trunk (see the lane lifecycle above). Known generated outputs are rebuilt from merged
   sources; uncommitted sources and their outputs stay uncommitted. Do not
   reset generated files to unblock it. If it refuses, nothing was changed;
   follow its printed instruction (merge the current branch into the worktree
   branch to resolve a real conflict, or rerun after another writer's
-  overlapping lines are committed). It runs no tests (owner decision
-  2026-11-08): the verification done in the lane is the landing's evidence,
-  so land verified work promptly instead of rerunning a test ladder.
+  overlapping lines are committed). A non-fast-forward landing verifies the
+  merged result's affected tests (owner decision 2026-11-28); a fast-forward
+  uses the lane's verified tree. A retriable refusal — branch or
+  generated-output conflict, overlapping uncommitted checkout bytes, index
+  lock, operation in progress, or a regression — is recorded by the durable
+  merge queue: the command prints `Queued ...` and exits 0. The queue retries
+  when the branch or shared branch moves and sends the lane's conversation one
+  automatic repair Turn with the printed steps. A permanent refusal changes
+  nothing and exits 1.
   A `[Concurrent change]` notice means another conversation's unlanded work
   or a landing touches your files: read their change (the notice prints the
-  command) and merge the current branch before verifying. A task is
-  not complete until its worktree commits are merged into the current
-  branch. The merge commit's first parent is the pre-integration backup; the
+  command) and merge the current branch before verifying. A task is not
+  complete until its landing is accepted by the shared checkout: merged into
+  the current branch, or durably queued (`lane.py list` / `lane.py queue`
+  shows `landed`, `queued` or `blocked`). The merge commit's first parent is the pre-integration backup; the
   tool prints it, so record that SHA in the final answer instead of creating
   `backup/*` branches.
 - Start unfamiliar work with one bounded discovery batch over the owning
@@ -72,14 +95,13 @@ verification.
   removed when its assignment is delivered or discarded. Under
   heavy host load, fixed test deadlines (test bundling, bundle canary) can
   expire: rerun those failures serially before attributing them to a change.
-- Run every Rust `cargo build`/`test`/`check`/`clippy` off the production pod:
-  `python3 scripts/remote_cargo.py -C <crate dir> <cargo arguments>` (for
-  example `-C packages/tofu-db test --offline --lib turn::`) runs it as a Hope
-  CPU job on a snapshot of your checkout, uncommitted edits included, streams
-  the output and exits with cargo's status. Do not run cargo locally or choose
-  a `CARGO_TARGET_DIR`. Only `cargo fmt` and builds whose artifact the pod
-  itself executes (`serverctl_pkg.native_engine` engine preparation) stay
-  local. `docs/RUST_BUILDS.md` holds the contract and limits.
+- Run Rust Cargo build/test/check/clippy locally in the owning crate. Owner
+  decision 2026-11-27: “我们Rust不要采用远端构建了，以后就本地构建就好了。”
+  This supersedes the old Hope/DolphinFS requirement and remote rerun rule.
+  Follow `docs/RUST_BUILDS.md` for offline verification, the legacy entry's
+  explicit refusals, and the still-pending source-bound post-build oracles.
+  Do not delete another user's targets or caches, and do not treat a local
+  test as deployment or provenance certification.
 - Use `docs/README.md` as the first-hop map to the owning module and contract;
   `docs/catalog.json` is the machine-readable documentation inventory. Change
   the authority first, then derive generated clients and bundles. Edit
@@ -313,10 +335,10 @@ Five long-term product constraints govern every change in this repo.
    policy and graph paths, not model/tool loops or presentation state machines.
    Inspect the common owner first; extend it with explicit policy ports where
    needed, and remove redundant paths with behavioral parity tests. Synthetic
-   users never inherit human authorization, except through an explicit,
-   revocable, audited delegation the owner grants (owner decision 2026-11-06:
-   the Global Router acts, never speaks, for the owner; `docs/ROUTER.md` R9),
-   and domain-specific verification,
+   users never inherit human authorization, except through the owner's
+   audited, revocable, standing delegation (owner decision 2026-11-06;
+   standing form 2026-11-25: the leads act, never speak, for the owner;
+   `docs/ROUTER.md` R9), and domain-specific verification,
    learning and durable settlement remain explicit rather than flattened away.
 
 5. **Optimizations add no tuning hyperparameters.** Owner decision

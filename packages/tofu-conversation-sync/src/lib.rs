@@ -196,7 +196,7 @@ mod python {
     use super::*;
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
-    use pyo3::types::{PyDict, PyModule};
+    use pyo3::types::{PyAny, PyDict, PyModule};
 
     fn value_error(message: String) -> PyErr {
         PyValueError::new_err(message)
@@ -306,12 +306,83 @@ mod python {
         let private: std::collections::BTreeSet<String> = private_keys.into_iter().collect();
         let filtered = PyDict::new(py);
         for (key, value) in settings.iter() {
-            let name: String = key.extract()?;
-            if !private.contains(&name) {
+            // Python only treats an exact string key as public; other keys can
+            // never equal a private name and are copied verbatim.
+            let public = key
+                .extract::<String>()
+                .map_or(true, |name| !private.contains(&name));
+            if public {
                 filtered.set_item(key, value)?;
             }
         }
         Ok(filtered)
+    }
+
+    #[pyfunction(name = "public_execution_fields")]
+    fn public_execution_fields_py<'py>(
+        py: Python<'py>,
+        value: &Bound<'py, PyDict>,
+        reserved_keys: Vec<String>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let reserved: std::collections::BTreeSet<String> = reserved_keys.into_iter().collect();
+        let filtered = PyDict::new(py);
+        for (key, item) in value.iter() {
+            // Python only treats an exact string key as private; other keys can
+            // never equal a reserved name and are copied verbatim.
+            let public = key
+                .extract::<String>()
+                .map_or(true, |name| !reserved.contains(&name));
+            if public {
+                filtered.set_item(key, item)?;
+            }
+        }
+        Ok(filtered)
+    }
+
+    #[pyfunction(name = "bind_accepted_capabilities")]
+    fn bind_accepted_capabilities_py<'py>(
+        py: Python<'py>,
+        config: &Bound<'py, PyAny>,
+        envelope_key: &str,
+        binding_field: &str,
+        binding_fields: Vec<String>,
+        conversation_id: &Bound<'py, PyAny>,
+        turn_id: &Bound<'py, PyAny>,
+        attempt_id: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let Some(config_dict) = config.downcast::<PyDict>().ok() else {
+            return Ok(config.clone());
+        };
+        let Some(envelope) = config_dict.get_item(envelope_key)? else {
+            return Ok(config.clone());
+        };
+        let Ok(envelope_dict) = envelope.downcast::<PyDict>() else {
+            return Ok(config.clone());
+        };
+        let Some(binding) = envelope_dict.get_item(binding_field)? else {
+            return Ok(config.clone());
+        };
+        if !binding.is_none() {
+            return Ok(config.clone());
+        }
+        let bound = PyDict::new(py);
+        for (field, identity) in binding_fields
+            .iter()
+            .zip([conversation_id, turn_id, attempt_id])
+        {
+            bound.set_item(field.as_str(), identity.clone())?;
+        }
+        let new_envelope = PyDict::new(py);
+        for (key, item) in envelope_dict.iter() {
+            new_envelope.set_item(key, item)?;
+        }
+        new_envelope.set_item(binding_field, bound)?;
+        let new_config = PyDict::new(py);
+        for (key, item) in config_dict.iter() {
+            new_config.set_item(key, item)?;
+        }
+        new_config.set_item(envelope_key, new_envelope)?;
+        Ok(new_config.into_any())
     }
 
     #[pymodule]
@@ -330,6 +401,8 @@ mod python {
             module
         )?)?;
         module.add_function(wrap_pyfunction!(public_conversation_settings_py, module)?)?;
+        module.add_function(wrap_pyfunction!(public_execution_fields_py, module)?)?;
+        module.add_function(wrap_pyfunction!(bind_accepted_capabilities_py, module)?)?;
         Ok(())
     }
 }

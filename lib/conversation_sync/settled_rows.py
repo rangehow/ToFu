@@ -50,6 +50,11 @@ import sys
 from itertools import islice
 from typing import Any
 
+try:
+    import tofu_conversation_sync as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 __all__ = [
     'DerivedRows', 'FrameCharge', 'SettledDict', 'SettledList', 'SettledRowMutation',
     'UnsettleableValue', 'compact_json_bytes', 'derive_rows',
@@ -592,7 +597,7 @@ class DerivedRows:
         return type(None), ()
 
 
-def derive_rows(rows, derive, previous: DerivedRows | None = None, *, weigh=None):
+def _python_derive_rows(rows, derive, previous: DerivedRows | None = None, *, weigh=None):
     """Return ``(derived, memo)``; ``derived`` is a new list equal to ``derive(rows)``.
 
     ``derive(items)`` returns the derived rows of a list, position by
@@ -966,3 +971,10 @@ def detach_frame_sharing_settled(frame: dict) -> tuple[dict, FrameCharge]:
     owner = _SharingCopy(True, defer_atoms=True)
     detached = owner.copy_frame(frame)
     return detached, FrameCharge(detached, owner)
+
+
+def derive_rows(rows, derive, previous: DerivedRows | None = None, *, weigh=None):
+    if _native is not None:
+        return _native.derive_rows(
+            rows, derive, previous, weigh, is_settled, settled_retained_bytes)
+    return _python_derive_rows(rows, derive, previous, weigh=weigh)

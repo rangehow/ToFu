@@ -1781,6 +1781,145 @@ mod python_api {
         Ok((false, previous, projection))
     }
 
+    fn python_str(value: &Bound<'_, PyAny>) -> PyResult<String> {
+        Ok(value.str()?.to_string_lossy().into_owned())
+    }
+
+    fn copy_projection<'py>(
+        py: Python<'py>,
+        value: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        py.import("builtins")?
+            .getattr("dict")?
+            .call1((value,))?
+            .cast_into::<PyDict>()
+            .map_err(PyErr::from)
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn prepare_task_event_batch_entry<'py>(
+        py: Python<'py>,
+        task: &Bound<'py, PyAny>,
+        raw_event: &Bound<'py, PyAny>,
+        task_event: &Bound<'py, PyAny>,
+        projection_source: &Bound<'py, PyAny>,
+        attempt_id: &str,
+        user_id: i64,
+        actor: &str,
+        previous: &Bound<'py, PyAny>,
+        segments_stable: bool,
+        revision: i64,
+        fold_due: bool,
+        live_flow: bool,
+        now_ms: i64,
+        oversize_circuit_open: bool,
+        frame_projection: &Bound<'py, PyAny>,
+        projection_update_event_payload: &Bound<'py, PyAny>,
+        frame_projection_patch: &Bound<'py, PyAny>,
+        task_event_projection_is_progress: &Bound<'py, PyAny>,
+        publication_arguments: &Bound<'py, PyAny>,
+    ) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyAny>, bool, bool, usize)> {
+        let source = if !live_flow && !projection_source.is_none() {
+            projection_source.clone()
+        } else {
+            task.clone()
+        };
+        let source_is_task = source.is(task);
+        if !source_is_task {
+            let last_round = get_or_none(task, "_activityLastLlmRound")?
+                .unwrap_or_else(|| 0i64.into_pyobject(py).unwrap().into_any());
+            source
+                .cast::<PyDict>()?
+                .set_item("_activityLastLlmRound", last_round)?;
+        }
+        let event_kind = match get_or_none(raw_event, "type")? {
+            Some(value) if value.is_truthy()? => python_str(&value)?,
+            _ => "projection".to_owned(),
+        };
+        let progress = task_event_projection_is_progress
+            .call1((raw_event,))?
+            .is_truthy()?;
+        let mut slim = oversize_circuit_open || (progress && !fold_due);
+        let frame_kwargs = PyDict::new(py);
+        frame_kwargs.set_item("slim", slim)?;
+        frame_kwargs.set_item("oversize_circuit_open", oversize_circuit_open)?;
+        frame_kwargs.set_item("segments_stable", segments_stable)?;
+        frame_kwargs.set_item("actor", actor)?;
+        let frame =
+            frame_projection.call((source.clone(), previous, raw_event), Some(&frame_kwargs))?;
+        let frame = frame.cast::<PyTuple>()?;
+        slim = frame.get_item(0)?.extract()?;
+        let baseline = frame.get_item(1)?;
+        let projection = frame.get_item(2)?;
+        if !source_is_task {
+            if let Some(last_round) = get_or_none(&source, "_activityLastLlmRound")? {
+                task.cast::<PyDict>()?
+                    .set_item("_activityLastLlmRound", last_round)?;
+            }
+        }
+        let phase = get_or_none(&source, "phase")?.unwrap_or_else(|| py.None().into_bound(py));
+        let event_payload = projection_update_event_payload.call1((
+            phase,
+            event_kind.as_str(),
+            raw_event,
+            task_event,
+        ))?;
+        let task_id = match get_or_none(task, "id")? {
+            Some(value) if value.is_truthy()? => python_str(&value)?,
+            _ => String::new(),
+        };
+        let payload = PyDict::new(py);
+        payload.set_item("attempt_id", attempt_id)?;
+        payload.set_item("user_id", user_id)?;
+        payload.set_item("task_id", task_id)?;
+        payload.set_item("terminal", false)?;
+        payload.set_item("status", "running")?;
+        payload.set_item("settlement", PyDict::new(py))?;
+        payload.set_item("error", PyDict::new(py))?;
+        payload.set_item("event_type", "projection_updated")?;
+        payload.set_item("event_payload", event_payload)?;
+        payload.set_item("now", now_ms)?;
+        let patch_kwargs = PyDict::new(py);
+        patch_kwargs.set_item("slim", slim)?;
+        patch_kwargs.set_item("base_revision", revision)?;
+        let patch = frame_projection_patch
+            .call((baseline.clone(), projection.clone()), Some(&patch_kwargs))?;
+        let patch = patch.cast::<PyDict>()?;
+        for (key, value) in patch.iter() {
+            payload.set_item(key, value)?;
+        }
+        let publication = publication_arguments.call1((task,))?;
+        let publication = publication.cast::<PyDict>()?;
+        for (key, value) in publication.iter() {
+            payload.set_item(key, value)?;
+        }
+        if let Some(flow_root) = get_or_none(task, "_flowRootAttemptId")? {
+            if flow_root.is_truthy()? {
+                payload.set_item("flow_root_attempt_id", flow_root)?;
+            }
+        }
+        payload.set_item("task_event", task_event)?;
+        let applied = if slim {
+            let applied = copy_projection(py, &baseline)?;
+            if let Some(content) = get_or_none(&projection, "content")? {
+                applied.set_item("content", content)?;
+            }
+            if let Some(thinking) = get_or_none(&projection, "thinking")? {
+                applied.set_item("thinking", thinking)?;
+            }
+            applied.into_any()
+        } else {
+            projection
+        };
+        let preceding = get_or_none(task_event, "preceding_events")?;
+        let extra = match preceding {
+            Some(value) if value.is_truthy()? => value.len()?,
+            _ => 0,
+        };
+        Ok((payload, applied, slim, progress, 1 + extra))
+    }
+
     #[pymodule]
     fn tofu_turn_lifecycle(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(delta_text_fields, module)?)?;
@@ -1809,6 +1948,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(refused_frame_is_loggable, module)?)?;
         module.add_function(wrap_pyfunction!(stamp_task_abort, module)?)?;
         module.add_function(wrap_pyfunction!(frame_projection, module)?)?;
+        module.add_function(wrap_pyfunction!(prepare_task_event_batch_entry, module)?)?;
         module.add_function(wrap_pyfunction!(task_projection_state, module)?)?;
         module.add_function(wrap_pyfunction!(executor_written_steers, module)?)?;
         module.add_function(wrap_pyfunction!(remember_task_projection_state, module)?)?;

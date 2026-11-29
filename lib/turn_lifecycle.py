@@ -3818,7 +3818,7 @@ def _record_task_event_chunk(task: dict[str, Any], pending: list[TaskEventBatchE
     return True, True, None
 
 
-def _prepare_task_event_batch_entry(
+def _python_prepare_task_event_batch_entry(
     task: dict[str, Any], entry: TaskEventBatchEntry, *, attempt_id: str, user_id: int,
     actor: str, previous: dict[str, Any], segments_stable: bool, revision: int,
     fold_due: bool, live_flow: bool,
@@ -5354,6 +5354,36 @@ def _frame_projection(source, previous, raw_event, *, slim,
         source, previous, raw_event, slim=slim,
         oversize_circuit_open=oversize_circuit_open,
         segments_stable=segments_stable, actor=actor)
+
+
+def _prepare_task_event_batch_entry(
+        task, entry, *, attempt_id, user_id, actor, previous, segments_stable,
+        revision, fold_due, live_flow):
+    if (_native is not None and isinstance(task, dict)
+            and isinstance(entry.raw_event, dict)
+            and isinstance(entry.task_event, dict)
+            and isinstance(previous, dict)
+            and (entry.projection_source is None
+                 or isinstance(entry.projection_source, dict))):
+        from lib.tasks_pkg.worker_binding import publication_arguments
+        payload, applied, slim, progress, rows = (
+            _native.prepare_task_event_batch_entry(
+                task, entry.raw_event, entry.task_event,
+                entry.projection_source, attempt_id, int(user_id), actor,
+                previous, bool(segments_stable), int(revision), bool(fold_due),
+                bool(live_flow), int(_now_ms()), _oversize_circuit_open(task),
+                _frame_projection, _projection_update_event_payload,
+                _frame_projection_patch, task_event_projection_is_progress,
+                publication_arguments))
+        frozen = _CommandEncoding().frozen(payload)
+        return _PreparedBatchEntry(
+            entry=entry, payload=frozen, applied_projection=applied,
+            slim=slim, progress=progress, rows=rows,
+            wire=encode_json_value(frozen.wire_body()))
+    return _python_prepare_task_event_batch_entry(
+        task, entry, attempt_id=attempt_id, user_id=user_id, actor=actor,
+        previous=previous, segments_stable=segments_stable,
+        revision=revision, fold_due=fold_due, live_flow=live_flow)
 
 
 def _task_projection_state(task, attempt_id, user_id):

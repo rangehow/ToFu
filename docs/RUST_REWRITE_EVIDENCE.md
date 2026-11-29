@@ -2497,9 +2497,10 @@ injection/provenance/file-change/api-round tail, evidence references,
 projection event payload/patch builders, storage-free projection state,
 frame-failure classification/abort stamping and the projection-frame decision
 path (aborted batch items, terminal targets, batch merges, slim text and stable
-segment repair).
+segment repair) and preparation of one `turn.event.record_batch` entry (payload,
+projection patch, applied projection and row accounting).
 `.github/workflows/native-python-extensions.yml` builds all three extensions and
-runs their thirty-nine native parity suites (2752 tests) on every change to any of
+runs their forty native parity suites (2758 tests) on every change to any of
 these owners. The channel stdio link remains unwired. The Python
 owners remain the oracle and production path until their cutovers delete them.
 

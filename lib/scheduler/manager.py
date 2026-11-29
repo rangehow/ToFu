@@ -883,6 +883,9 @@ class ScheduledTaskManager:
             try:
                 from lib.llm_dispatch import smart_chat
 
+                if _native is not None:
+                    return True, _native.run_prompt_task(
+                        command, _task_owner_user_id(task), smart_chat)
                 content, usage = smart_chat(
                     messages=[{"role": "user", "content": command}],
                     max_tokens=4096,
@@ -1543,15 +1546,20 @@ class ScheduledTaskManager:
 
         # Update task poll state in DB
         current = self.get_task(task_id, user_id=int(task["user_id"])) or {}
-        self.update_task(
-            task_id,
-            user_id=int(task["user_id"]),
-            poll_count=int(current.get("poll_count", 0) or 0) + 1,
-            last_poll_at=now,
-            last_poll_decision=decision,
-            last_poll_reason=reason[:500],
-            last_run=now,
-        )
+        if _native is not None:
+            self.update_task(
+                task_id, user_id=int(task["user_id"]),
+                **_native.poll_update_fields(decision, reason, now, current))
+        else:
+            self.update_task(
+                task_id,
+                user_id=int(task["user_id"]),
+                poll_count=int(current.get("poll_count", 0) or 0) + 1,
+                last_poll_at=now,
+                last_poll_decision=decision,
+                last_poll_reason=reason[:500],
+                last_run=now,
+            )
 
         logger.info(
             "%s Poll decision: %s — reason: %s (tokens=%d, tier=%s)",
@@ -1583,14 +1591,19 @@ class ScheduledTaskManager:
         if exec_task_id:
             # Update execution state
             current = self.get_task(task_id, user_id=int(task["user_id"])) or {}
-            self.update_task(
-                task_id,
-                user_id=int(task["user_id"]),
-                last_execution_at=now,
-                last_execution_task_id=exec_task_id,
-                last_execution_status="running",
-                execution_count=int(current.get("execution_count", 0) or 0) + 1,
-            )
+            if _native is not None:
+                self.update_task(
+                    task_id, user_id=int(task["user_id"]),
+                    **_native.execution_update_fields(exec_task_id, now, current))
+            else:
+                self.update_task(
+                    task_id,
+                    user_id=int(task["user_id"]),
+                    last_execution_at=now,
+                    last_execution_task_id=exec_task_id,
+                    last_execution_status="running",
+                    execution_count=int(current.get("execution_count", 0) or 0) + 1,
+                )
 
             record_poll(
                 task_id,

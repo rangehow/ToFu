@@ -831,6 +831,80 @@ mod python_api {
         Ok((returncode == 0, result))
     }
 
+    #[pyfunction]
+    pub fn run_prompt_task(
+        py: Python<'_>,
+        command: &str,
+        owner_user_id: i64,
+        smart_chat: &Bound<'_, PyAny>,
+    ) -> PyResult<String> {
+        let message = PyDict::new(py);
+        message.set_item("role", "user")?;
+        message.set_item("content", command)?;
+        let messages = PyList::new(py, [message])?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("messages", messages)?;
+        kwargs.set_item("max_tokens", 4096)?;
+        kwargs.set_item("owner_user_id", owner_user_id)?;
+        kwargs.set_item("log_prefix", "[Scheduler]")?;
+        let result = smart_chat.call((), Some(&kwargs))?;
+        let result = result.cast::<pyo3::types::PyTuple>()?;
+        result.get_item(0)?.extract()
+    }
+
+    fn int_or_zero(py: Python<'_>, value: Option<Bound<'_, PyAny>>) -> PyResult<i64> {
+        let Some(value) = value else {
+            return Ok(0);
+        };
+        if !value.is_truthy()? {
+            return Ok(0);
+        }
+        if let Ok(number) = value.extract::<i64>() {
+            return Ok(number);
+        }
+        py.import("builtins")?
+            .getattr("int")?
+            .call1((value,))?
+            .extract()
+    }
+
+    #[pyfunction]
+    pub fn poll_update_fields<'py>(
+        py: Python<'py>,
+        decision: &str,
+        reason: &str,
+        now_text: &str,
+        current: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let count = int_or_zero(py, get_or_none(current, "poll_count")?)? + 1;
+        let fields = PyDict::new(py);
+        fields.set_item("poll_count", count)?;
+        fields.set_item("last_poll_at", now_text)?;
+        fields.set_item("last_poll_decision", decision)?;
+        fields.set_item(
+            "last_poll_reason",
+            reason.chars().take(500).collect::<String>(),
+        )?;
+        fields.set_item("last_run", now_text)?;
+        Ok(fields)
+    }
+
+    #[pyfunction]
+    pub fn execution_update_fields<'py>(
+        py: Python<'py>,
+        execution_task_id: &str,
+        now_text: &str,
+        current: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let count = int_or_zero(py, get_or_none(current, "execution_count")?)? + 1;
+        let fields = PyDict::new(py);
+        fields.set_item("last_execution_at", now_text)?;
+        fields.set_item("last_execution_task_id", execution_task_id)?;
+        fields.set_item("last_execution_status", "running")?;
+        fields.set_item("execution_count", count)?;
+        Ok(fields)
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -853,6 +927,9 @@ mod python_api {
         module.add_function(wrap_pyfunction!(poll_append_request, module)?)?;
         module.add_function(wrap_pyfunction!(proactive_turn_request, module)?)?;
         module.add_function(wrap_pyfunction!(run_code_task, module)?)?;
+        module.add_function(wrap_pyfunction!(run_prompt_task, module)?)?;
+        module.add_function(wrap_pyfunction!(poll_update_fields, module)?)?;
+        module.add_function(wrap_pyfunction!(execution_update_fields, module)?)?;
         module.add_function(wrap_pyfunction!(derive_condition_kind, module)?)?;
         module.add_function(wrap_pyfunction!(derive_scheduled_condition_kind, module)?)?;
         module.add_function(wrap_pyfunction!(claim_request, module)?)?;

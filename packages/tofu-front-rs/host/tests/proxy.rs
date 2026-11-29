@@ -1,0 +1,146 @@
+//! The host foundation proxies streaming requests and serves static files.
+
+use std::path::PathBuf;
+use tofu_front_host::{serve, Config, FrontHost};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+async fn upstream() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(value) => value,
+                Err(_) => return,
+            };
+            tokio::spawn(async move {
+                let mut buffer = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let read = stream.read(&mut chunk).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    buffer.extend_from_slice(&chunk[..read]);
+                    let Some(head) = find(&buffer, b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let headers = String::from_utf8_lossy(&buffer[..head]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buffer.len() >= head + 4 + length {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&buffer);
+                let first = request.lines().next().unwrap_or_default().to_owned();
+                let body = format!("echo:{first}");
+                let response = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nX-Upstream: yes\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (address, handle)
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+async fn host(upstream: std::net::SocketAddr, static_root: PathBuf) -> std::net::SocketAddr {
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream: format!("http://{upstream}").parse().unwrap(),
+        static_root,
+    };
+    let host = FrontHost::new(config).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (shutdown, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _ = serve(listener, host, receiver).await;
+        drop(shutdown);
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    address
+}
+
+async fn request(address: std::net::SocketAddr, raw: &str) -> String {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_to_end(&mut response),
+    )
+    .await
+    .expect("host did not close the HTTP/1.1 test response")
+    .unwrap();
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+#[tokio::test]
+async fn proxies_method_path_headers_and_body() {
+    let (upstream, server) = upstream().await;
+    let root = std::env::temp_dir().join(format!("tofu-front-test-{}", std::process::id()));
+    let address = host(upstream, root).await;
+    let response = request(
+        address,
+        "POST /api/echo?x=1 HTTP/1.1\r\nHost: front\r\nContent-Length: 4\r\nX-Client: keep\r\nConnection: close\r\n\r\nbody",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 201"), "{response}");
+    assert!(response.contains("x-upstream: yes") || response.contains("X-Upstream: yes"));
+    assert!(
+        response.contains("echo:POST /api/echo?x=1 HTTP/1.1"),
+        "{response}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn health_and_static_are_local() {
+    let (upstream, server) = upstream().await;
+    let root = std::env::temp_dir().join(format!("tofu-front-static-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("app.css"), b"body{}").unwrap();
+    let address = host(upstream, root.clone()).await;
+
+    let health = request(
+        address,
+        "GET /healthz HTTP/1.1\r\nHost: front\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    assert!(health.contains("tofu-front-host"), "{health}");
+
+    let css = request(
+        address,
+        "GET /static/app.css HTTP/1.1\r\nHost: front\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(css.starts_with("HTTP/1.1 200"), "{css}");
+    assert!(css.contains("text/css"), "{css}");
+    assert!(css.ends_with("body{}"), "{css}");
+
+    let escape = request(
+        address,
+        "GET /static/../Cargo.toml HTTP/1.1\r\nHost: front\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(escape.starts_with("HTTP/1.1 404"), "{escape}");
+
+    let _ = std::fs::remove_dir_all(root);
+    server.abort();
+}

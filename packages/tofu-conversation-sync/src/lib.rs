@@ -9,6 +9,7 @@
 
 use sha2::{Digest, Sha256};
 
+pub mod attempt_identity;
 pub mod worker_control;
 
 pub const MAX_CURSOR_CHARS: usize = 128;
@@ -273,6 +274,29 @@ mod python {
         worker_control::decode_cancellation(value).map_err(value_error)
     }
 
+    #[pyfunction(name = "is_conversation_attempt")]
+    fn is_conversation_attempt_py(
+        turn_id: Option<&str>,
+        attempt_id: Option<&str>,
+        inline_messages: bool,
+        virtual_user_subtask: bool,
+    ) -> bool {
+        attempt_identity::is_conversation_attempt(
+            turn_id,
+            attempt_id,
+            inline_messages,
+            virtual_user_subtask,
+        )
+    }
+
+    #[pyfunction(name = "persisted_result_is_conversation_attempt")]
+    fn persisted_result_is_conversation_attempt_py(
+        turn_id: Option<&str>,
+        attempt_id: Option<&str>,
+    ) -> bool {
+        attempt_identity::persisted_result_is_conversation_attempt(turn_id, attempt_id)
+    }
+
     #[pymodule]
     fn tofu_conversation_sync(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(encode_cursor_py, module)?)?;
@@ -283,6 +307,11 @@ mod python {
         module.add_function(wrap_pyfunction!(decode_sequence_hint_py, module)?)?;
         module.add_function(wrap_pyfunction!(encode_cancellation_py, module)?)?;
         module.add_function(wrap_pyfunction!(decode_cancellation_py, module)?)?;
+        module.add_function(wrap_pyfunction!(is_conversation_attempt_py, module)?)?;
+        module.add_function(wrap_pyfunction!(
+            persisted_result_is_conversation_attempt_py,
+            module
+        )?)?;
         Ok(())
     }
 }

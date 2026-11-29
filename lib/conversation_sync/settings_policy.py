@@ -19,6 +19,11 @@ from typing import Any
 
 from lib.conversation_sync.execution_identity import RESERVED_EXECUTION_FIELDS
 
+try:
+    import tofu_conversation_sync as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 CONVERSATION_SETTINGS_CONTRACT = json.loads(
     (Path(__file__).resolve().parents[2] / 'contracts'
      / 'conversation_settings_v1.json').read_text(encoding='utf-8'))
@@ -32,7 +37,7 @@ PRIVATE_CONVERSATION_SETTING_KEYS = (
 )
 
 
-def public_conversation_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
+def _python_public_conversation_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
     """Copy public keys without inspecting (possibly malformed) private values."""
     return {
         key: value for key, value in settings.items()
@@ -50,3 +55,11 @@ def public_conversation_defaults(defaults: Mapping[str, Any] | None) -> dict[str
     if isinstance(result.get('settings'), Mapping):
         result['settings'] = public_conversation_settings(result['settings'])
     return result
+
+def public_conversation_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy public keys without inspecting (possibly malformed) private values."""
+    if _native is not None:
+        return dict(_native.public_conversation_settings(
+            dict(settings), sorted(PRIVATE_CONVERSATION_SETTING_KEYS)))
+    return _python_public_conversation_settings(settings)
+

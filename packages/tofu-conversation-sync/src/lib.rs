@@ -196,7 +196,7 @@ mod python {
     use super::*;
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
-    use pyo3::types::PyModule;
+    use pyo3::types::{PyDict, PyModule};
 
     fn value_error(message: String) -> PyErr {
         PyValueError::new_err(message)
@@ -297,6 +297,23 @@ mod python {
         attempt_identity::persisted_result_is_conversation_attempt(turn_id, attempt_id)
     }
 
+    #[pyfunction(name = "public_conversation_settings")]
+    fn public_conversation_settings_py<'py>(
+        py: Python<'py>,
+        settings: &Bound<'py, PyDict>,
+        private_keys: Vec<String>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let private: std::collections::BTreeSet<String> = private_keys.into_iter().collect();
+        let filtered = PyDict::new(py);
+        for (key, value) in settings.iter() {
+            let name: String = key.extract()?;
+            if !private.contains(&name) {
+                filtered.set_item(key, value)?;
+            }
+        }
+        Ok(filtered)
+    }
+
     #[pymodule]
     fn tofu_conversation_sync(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(encode_cursor_py, module)?)?;
@@ -312,6 +329,7 @@ mod python {
             persisted_result_is_conversation_attempt_py,
             module
         )?)?;
+        module.add_function(wrap_pyfunction!(public_conversation_settings_py, module)?)?;
         Ok(())
     }
 }

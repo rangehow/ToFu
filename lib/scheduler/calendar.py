@@ -16,6 +16,22 @@ from zoneinfo import ZoneInfo
 from lib.automations.contract import SCHEDULE
 from .cron import validate_cron_expression
 
+try:
+    import tofu_scheduler as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
+
+def _parts(value: datetime) -> tuple[int, int, int, int, int, int, int]:
+    return (value.year, value.month, value.day, value.hour, value.minute,
+            value.second, value.microsecond)
+
+
+def _from_parts(value) -> datetime | None:
+    if value is None:
+        return None
+    return datetime(*value, tzinfo=timezone.utc)
+
 
 @dataclass(frozen=True, slots=True, init=False)
 class CronSchedule:
@@ -109,6 +125,10 @@ class CronSchedule:
 
     def next_after(self, clock: datetime) -> datetime | None:
         """The next distinct UTC slot, strictly after the supplied instant."""
+        if _native is not None:
+            boundary = self._utc(clock)
+            return _from_parts(_native.next_after(
+                self.expression, self.timezone_name, *_parts(boundary)))
         return self._nearest(clock, forward=True)
 
     def latest_between(self, after: datetime, through: datetime) -> datetime | None:
@@ -118,6 +138,9 @@ class CronSchedule:
             raise ValueError('Calendar interval regressed')
         if upper == lower:
             return None
+        if _native is not None:
+            return _from_parts(_native.latest_between(
+                self.expression, self.timezone_name, _parts(lower), _parts(upper)))
         candidate = self._nearest(upper, forward=False)
         return candidate if candidate is not None and candidate > lower else None
 
@@ -125,6 +148,10 @@ class CronSchedule:
         """Select one latest slot, or only the current UTC minute in skip mode."""
         if catch_up not in {'latest', 'skip'}:
             raise ValueError('Unsupported automation catch-up policy')
+        if _native is not None:
+            return _from_parts(_native.due_slot(
+                self.expression, self.timezone_name, _parts(self._utc(after)),
+                _parts(self._utc(now)), catch_up))
         candidate = self.latest_between(after, now)
         if (catch_up == 'skip' and candidate is not None
                 and candidate.replace(second=0, microsecond=0) != self._utc(now).replace(second=0, microsecond=0)):

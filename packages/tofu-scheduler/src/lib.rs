@@ -376,6 +376,139 @@ mod python_api {
         Ok(entry)
     }
 
+    #[pyclass(module = "tofu_scheduler")]
+    struct ThreadRegistry {
+        inner: std::sync::Mutex<std::collections::HashMap<String, Py<PyAny>>>,
+    }
+
+    #[pymethods]
+    impl ThreadRegistry {
+        #[new]
+        fn new() -> Self {
+            Self {
+                inner: std::sync::Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+
+        #[pyo3(signature = (task_id, default=None))]
+        fn get(
+            &self,
+            py: Python<'_>,
+            task_id: &str,
+            default: Option<Py<PyAny>>,
+        ) -> PyResult<Option<Py<PyAny>>> {
+            let inner = self.inner.lock().map_err(|_| {
+                pyo3::exceptions::PyRuntimeError::new_err("thread registry poisoned")
+            })?;
+            Ok(inner
+                .get(task_id)
+                .map(|value| value.clone_ref(py))
+                .or(default))
+        }
+
+        fn __getitem__(&self, py: Python<'_>, task_id: &str) -> PyResult<Py<PyAny>> {
+            let inner = self.inner.lock().map_err(|_| {
+                pyo3::exceptions::PyRuntimeError::new_err("thread registry poisoned")
+            })?;
+            inner
+                .get(task_id)
+                .map(|value| value.clone_ref(py))
+                .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(task_id.to_owned()))
+        }
+
+        fn __setitem__(&self, task_id: &str, thread: &Bound<'_, PyAny>) -> PyResult<()> {
+            let mut inner = self.inner.lock().map_err(|_| {
+                pyo3::exceptions::PyRuntimeError::new_err("thread registry poisoned")
+            })?;
+            inner.insert(task_id.to_owned(), thread.clone().unbind());
+            Ok(())
+        }
+
+        #[pyo3(signature = (task_id, default=None))]
+        fn pop(&self, task_id: &str, default: Option<Py<PyAny>>) -> PyResult<Option<Py<PyAny>>> {
+            let mut inner = self.inner.lock().map_err(|_| {
+                pyo3::exceptions::PyRuntimeError::new_err("thread registry poisoned")
+            })?;
+            Ok(inner.remove(task_id).or(default))
+        }
+
+        fn __contains__(&self, task_id: &str) -> PyResult<bool> {
+            let inner = self.inner.lock().map_err(|_| {
+                pyo3::exceptions::PyRuntimeError::new_err("thread registry poisoned")
+            })?;
+            Ok(inner.contains_key(task_id))
+        }
+
+        fn __len__(&self) -> PyResult<usize> {
+            let inner = self.inner.lock().map_err(|_| {
+                pyo3::exceptions::PyRuntimeError::new_err("thread registry poisoned")
+            })?;
+            Ok(inner.len())
+        }
+
+        fn values(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+            let inner = self.inner.lock().map_err(|_| {
+                pyo3::exceptions::PyRuntimeError::new_err("thread registry poisoned")
+            })?;
+            Ok(inner.values().map(|value| value.clone_ref(py)).collect())
+        }
+
+        fn items(&self, py: Python<'_>) -> PyResult<Vec<(String, Py<PyAny>)>> {
+            let inner = self.inner.lock().map_err(|_| {
+                pyo3::exceptions::PyRuntimeError::new_err("thread registry poisoned")
+            })?;
+            Ok(inner
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone_ref(py)))
+                .collect())
+        }
+
+        fn alive(&self, py: Python<'_>, task_id: &str) -> PyResult<bool> {
+            let thread = {
+                let inner = self.inner.lock().map_err(|_| {
+                    pyo3::exceptions::PyRuntimeError::new_err("thread registry poisoned")
+                })?;
+                inner.get(task_id).map(|value| value.clone_ref(py))
+            };
+            let Some(thread) = thread else {
+                return Ok(false);
+            };
+            let thread = thread.bind(py);
+            if thread.hasattr("is_alive")? {
+                thread.call_method0("is_alive")?.is_truthy()
+            } else {
+                Ok(false)
+            }
+        }
+
+        fn remove_if(
+            &self,
+            py: Python<'_>,
+            task_id: &str,
+            thread: &Bound<'_, PyAny>,
+        ) -> PyResult<bool> {
+            let mut inner = self.inner.lock().map_err(|_| {
+                pyo3::exceptions::PyRuntimeError::new_err("thread registry poisoned")
+            })?;
+            if inner
+                .get(task_id)
+                .is_some_and(|stored| stored.bind(py).is(thread))
+            {
+                inner.remove(task_id);
+                return Ok(true);
+            }
+            Ok(false)
+        }
+
+        fn clear(&self) -> PyResult<()> {
+            let mut inner = self.inner.lock().map_err(|_| {
+                pyo3::exceptions::PyRuntimeError::new_err("thread registry poisoned")
+            })?;
+            inner.clear();
+            Ok(())
+        }
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -399,6 +532,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(startup_snapshot, module)?)?;
         module.add_function(wrap_pyfunction!(startup_complete, module)?)?;
         module.add_class::<PendingReruns>()?;
+        module.add_class::<ThreadRegistry>()?;
         Ok(())
     }
 }

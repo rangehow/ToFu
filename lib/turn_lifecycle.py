@@ -3612,28 +3612,16 @@ def _record_task_events_locked(task: dict[str, Any], entries: list[TaskEventBatc
             entry.task_event = carrier
     from lib.agent_core import storage_event_policy
     budget = storage_event_policy.resolve_storage_event_budget()
-    batch_supported = True
-    # Split only the refused interval. A large first event may need a commit
-    # of its own; that is no evidence that the small suffix must also do so.
-    # The stack holds references to existing entries, never new event copies.
-    intervals = [entries]
-    while intervals:
-        pending = [entry for entry in intervals[-1] if entry.outcome is None]
-        if not pending:
-            intervals.pop()
-            continue
-        if batch_supported:
-            committed, batch_supported, refused_size = _record_task_event_chunk(
-                task, pending, attempt_id, budget, live_flow=live_flow)
-            if refused_size is not None:
-                half = refused_size // 2
-                intervals[-1:] = [part for part in (
-                    pending[refused_size:], pending[half:refused_size], pending[:half]) if part]
-                continue
-        else:
-            committed = _record_task_events_per_event(task, pending, live_flow=live_flow)
-        if not committed:
-            break
+
+    def chunk(pending):
+        return _record_task_event_chunk(
+            task, pending, attempt_id, budget, live_flow=live_flow)
+
+    def per_event(pending):
+        return _record_task_events_per_event(
+            task, pending, live_flow=live_flow)
+
+    _drive_task_event_batches(entries, chunk, per_event)
     return [entry.outcome or False for entry in entries]
 
 
@@ -3876,7 +3864,7 @@ def _finish_task_event_chunk(task: dict[str, Any], attempt_id: str,
         task.pop('_turnProjectionOversizeCount', None)
 
 
-def _task_event_rows_durable(task_id: str, entries: list[TaskEventBatchEntry]) -> bool:
+def _python_task_event_rows_durable(task_id: str, entries: list[TaskEventBatchEntry]) -> bool:
     """Reconcile one unacknowledged batch against its exact durable rows.
 
     True when every carried row is present and identical, False when none
@@ -5472,6 +5460,55 @@ def _plan_task_event_batch_chunk(task, pending, attempt_id, user_id, actor,
             fold_due = _structural_record_min_interval_s() <= 0
     return (chunk, any(prepared.progress for prepared in chunk),
             any(not prepared.slim for prepared in chunk))
+
+
+def _task_event_rows_durable(task_id, entries):
+    if _native is not None and isinstance(task_id, str) and isinstance(entries, list):
+        from lib.event_envelope import stamp_event_format_envelope
+        from lib.storage.protocol import canonical_json
+        from lib.task_replay.persistence_projection import (
+            project_event_usage_for_storage,
+        )
+        from lib.tasks_pkg.event_log import read_events
+        status, message = _native.task_event_rows_durable(
+            task_id, entries, stamp_event_format_envelope,
+            project_event_usage_for_storage, canonical_json, read_events)
+        if status == 'conflict':
+            raise StorageError('database_conflict', message)
+        return status == 'durable'
+    return _python_task_event_rows_durable(task_id, entries)
+
+
+def _python_drive_task_event_batches(entries, chunk, per_event):
+    # Split only the refused interval. A large first event may need a commit
+    # of its own; that is no evidence that the small suffix must also do so.
+    # The stack holds references to existing entries, never new event copies.
+    batch_supported = True
+    intervals = [entries]
+    while intervals:
+        pending = [entry for entry in intervals[-1] if entry.outcome is None]
+        if not pending:
+            intervals.pop()
+            continue
+        if batch_supported:
+            committed, batch_supported, refused_size = chunk(pending)
+            if refused_size is not None:
+                half = refused_size // 2
+                intervals[-1:] = [part for part in (
+                    pending[refused_size:], pending[half:refused_size],
+                    pending[:half]) if part]
+                continue
+        else:
+            committed = per_event(pending)
+        if not committed:
+            break
+
+
+def _drive_task_event_batches(entries, chunk, per_event):
+    if _native is not None and isinstance(entries, list):
+        _native.drive_task_event_batches(entries, chunk, per_event)
+        return
+    _python_drive_task_event_batches(entries, chunk, per_event)
 
 
 def _task_projection_state(task, attempt_id, user_id):

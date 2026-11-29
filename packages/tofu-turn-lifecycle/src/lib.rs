@@ -2218,6 +2218,149 @@ mod python_api {
         Ok(outcome)
     }
 
+    fn py_int(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<i64> {
+        py.import("builtins")?
+            .getattr("int")?
+            .call1((value,))?
+            .extract()
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn task_event_rows_durable(
+        py: Python<'_>,
+        task_id: &str,
+        entries: &Bound<'_, PyAny>,
+        stamp_event_format_envelope: &Bound<'_, PyAny>,
+        project_event_usage_for_storage: &Bound<'_, PyAny>,
+        canonical_json: &Bound<'_, PyAny>,
+        read_events: &Bound<'_, PyAny>,
+    ) -> PyResult<(&'static str, String)> {
+        let mut expected: std::collections::HashMap<i64, Vec<u8>> =
+            std::collections::HashMap::new();
+        for entry in entries.try_iter()? {
+            let entry = entry?;
+            let task_event = entry.getattr("task_event")?;
+            let mut rows: Vec<Bound<'_, PyAny>> = Vec::new();
+            if let Some(preceding) = get_or_none(&task_event, "preceding_events")? {
+                if preceding.is_truthy()? {
+                    for row in preceding.try_iter()? {
+                        rows.push(row?);
+                    }
+                }
+            }
+            rows.push(task_event);
+            for row in rows {
+                let sequence = py_int(py, &row.get_item("sequence")?)?;
+                let event = row.get_item("event")?;
+                let projected = project_event_usage_for_storage.call1((event,))?;
+                let stamped = stamp_event_format_envelope.call1((projected,))?;
+                let canonical = canonical_json.call1((stamped,))?.extract::<Vec<u8>>()?;
+                expected.insert(sequence, canonical);
+            }
+        }
+        if expected.is_empty() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "min() arg is an empty sequence",
+            ));
+        }
+        let first = *expected.keys().min().unwrap();
+        let last = *expected.keys().max().unwrap();
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("since_event_id", first - 1)?;
+        kwargs.set_item("limit", last - first + 1)?;
+        kwargs.set_item("raise_on_error", true)?;
+        let stored_rows = read_events.call((task_id,), Some(&kwargs))?;
+        let mut stored: std::collections::HashMap<i64, Vec<u8>> = std::collections::HashMap::new();
+        for row in stored_rows.try_iter()? {
+            let row = row?;
+            let event_id = py_int(py, &row.get_item("event_id")?)?;
+            if expected.contains_key(&event_id) {
+                let payload = row.get_item("payload")?;
+                let canonical = canonical_json.call1((payload,))?.extract::<Vec<u8>>()?;
+                stored.insert(event_id, canonical);
+            }
+        }
+        if stored.is_empty() {
+            return Ok(("missing", String::new()));
+        }
+        if stored == expected {
+            return Ok(("durable", String::new()));
+        }
+        Ok((
+            "conflict",
+            "Turn event batch is partially durable; refusing to rebase it".to_owned(),
+        ))
+    }
+
+    fn slice_entries<'py>(
+        py: Python<'py>,
+        pending: &Bound<'py, PyList>,
+        start: usize,
+        end: usize,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let part = PyList::empty(py);
+        let end = end.min(pending.len());
+        for index in start.min(end)..end {
+            part.append(pending.get_item(index)?)?;
+        }
+        Ok(part)
+    }
+
+    #[pyfunction]
+    pub fn drive_task_event_batches(
+        py: Python<'_>,
+        entries: &Bound<'_, PyAny>,
+        chunk: &Bound<'_, PyAny>,
+        per_event: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let entries = entries.cast::<PyList>()?;
+        let mut intervals: Vec<Bound<'_, PyList>> = vec![(entries.clone())];
+        let mut batch_supported = true;
+        while !intervals.is_empty() {
+            let current = intervals.last().unwrap().clone();
+            let pending = PyList::empty(py);
+            for entry in current.iter() {
+                if entry.getattr("outcome")?.is_none() {
+                    pending.append(entry)?;
+                }
+            }
+            if pending.is_empty() {
+                intervals.pop();
+                continue;
+            }
+            let committed;
+            if batch_supported {
+                let result = chunk.call1((&pending,))?;
+                let result = result.cast::<PyTuple>()?;
+                committed = result.get_item(0)?.is_truthy()?;
+                batch_supported = result.get_item(1)?.is_truthy()?;
+                let refused = result.get_item(2)?;
+                if !refused.is_none() {
+                    let refused_size = py_int(py, &refused)?;
+                    let refused_size = usize::try_from(refused_size).unwrap_or(usize::MAX);
+                    let half = refused_size / 2;
+                    let tail = slice_entries(py, &pending, refused_size, pending.len())?;
+                    let middle = slice_entries(py, &pending, half, refused_size)?;
+                    let head = slice_entries(py, &pending, 0, half)?;
+                    intervals.pop();
+                    for part in [tail, middle, head] {
+                        if !part.is_empty() {
+                            intervals.push(part);
+                        }
+                    }
+                    continue;
+                }
+            } else {
+                committed = per_event.call1((&pending,))?.is_truthy()?;
+            }
+            if !committed {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     #[pymodule]
     fn tofu_turn_lifecycle(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(delta_text_fields, module)?)?;
@@ -2253,6 +2396,8 @@ mod python_api {
         module.add_function(wrap_pyfunction!(classify_batch_error, module)?)?;
         module.add_function(wrap_pyfunction!(validate_batch_result, module)?)?;
         module.add_function(wrap_pyfunction!(unknown_batch_outcome, module)?)?;
+        module.add_function(wrap_pyfunction!(task_event_rows_durable, module)?)?;
+        module.add_function(wrap_pyfunction!(drive_task_event_batches, module)?)?;
         module.add_function(wrap_pyfunction!(task_projection_state, module)?)?;
         module.add_function(wrap_pyfunction!(executor_written_steers, module)?)?;
         module.add_function(wrap_pyfunction!(remember_task_projection_state, module)?)?;

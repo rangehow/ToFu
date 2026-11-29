@@ -20,6 +20,11 @@ from lib.turn_image_transport import (
     MAX_TURN_IMAGE_ENCODED_CHARS,
 )
 
+try:
+    import tofu_conversation_sync as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 
 class ConversationTurnImageNotFound(LookupError):
     pass
@@ -52,7 +57,7 @@ def turn_image_owner_scope(user_id: int, conversation_id: str) -> str:
     return digest.hexdigest()
 
 
-def decode_stored_turn_image(value: Any) -> ConversationTurnImage:
+def _python_decode_stored_turn_image(value: Any) -> ConversationTurnImage:
     """Validate one sidecar record as durable image evidence."""
     if not isinstance(value, str) or not value:
         raise StorageError(
@@ -96,3 +101,14 @@ __all__ = [
     "decode_stored_turn_image",
     "turn_image_owner_scope",
 ]
+
+def decode_stored_turn_image(value: Any) -> ConversationTurnImage:
+    """Validate one sidecar record as durable image evidence."""
+    if _native is not None and isinstance(value, str):
+        try:
+            content, media_type, digest = _native.decode_stored_turn_image(value)
+        except ValueError as error:
+            raise StorageError("database_integrity", str(error)) from None
+        return ConversationTurnImage(
+            content=content, media_type=media_type, digest=digest)
+    return _python_decode_stored_turn_image(value)

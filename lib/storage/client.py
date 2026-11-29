@@ -405,6 +405,50 @@ class StorageClient:
                                       command_id=command_id, priority=priority,
                                       deadline_unix_ms=deadline_unix_ms, pooled=pooled,
                                       request_id=request_id)
+        if _native is not None:
+            def exchange(request, wait):
+                if pooled:
+                    return self._pooled_exchange(
+                        request, wait, admit_response_frame)
+                with create_connection(
+                        self.endpoint, timeout=wait,
+                        cancellation=cancellation) as sock:
+                    with cancellation.bind(
+                            lambda: sock.shutdown(socket.SHUT_RDWR)):
+                        sock.settimeout(wait + _SOCKET_GRACE_S)
+                        send_frame(sock, request)
+                        return recv_frame(
+                            sock, before_payload=admit_response_frame)
+
+            try:
+                status, message, value, error_payload = (
+                    _native.storage_rpc_attempt(
+                        request, request_id, timeout, exchange,
+                        (TimeoutError, socket.timeout), PROTOCOL_VERSION))
+            finally:
+                if response_reservation is not None:
+                    response_reservation.close()
+            if status == 'timeout':
+                raise StorageError(
+                    'database_timeout', 'Storage request timed out', True, 50,
+                    request_id,
+                )
+            if status == 'unavailable':
+                raise StorageError(
+                    'database_unavailable', 'Storage sidecar is unavailable',
+                    True, 100, request_id,
+                )
+            if status == 'protocol':
+                raise StorageError(
+                    'database_protocol_error', message,
+                    operation_id=request_id,
+                )
+            if status == 'error':
+                classified = StorageError.from_payload(error_payload)
+                classified.operation_id = (
+                    classified.operation_id or request_id)
+                raise classified
+            return value
         try:
             if pooled:
                 response = self._pooled_exchange(

@@ -883,6 +883,48 @@ mod python_api {
         Ok(("result", String::new(), value, py.None().into_bound(py)))
     }
 
+    #[pyfunction]
+    pub fn storage_rpc_attempt<'py>(
+        py: Python<'py>,
+        request: &Bound<'py, PyAny>,
+        request_id: &str,
+        timeout: f64,
+        send_recv: &Bound<'py, PyAny>,
+        timeout_types: &Bound<'py, PyAny>,
+        protocol_version: &str,
+    ) -> PyResult<(&'static str, String, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let response = match send_recv.call1((request, timeout)) {
+            Ok(response) => response,
+            Err(error) => {
+                let value = error.value(py);
+                if value.is_instance(timeout_types)? {
+                    return Ok((
+                        "timeout",
+                        String::new(),
+                        py.None().into_bound(py),
+                        py.None().into_bound(py),
+                    ));
+                }
+                let os_error = py.import("builtins")?.getattr("OSError")?;
+                if value.is_instance(&os_error)? {
+                    return Ok((
+                        "unavailable",
+                        String::new(),
+                        py.None().into_bound(py),
+                        py.None().into_bound(py),
+                    ));
+                }
+                return Err(error);
+            }
+        };
+        let (status, message, value, error_payload) =
+            classify_storage_response(py, &response, request_id, protocol_version)?;
+        if status == "protocol_error" {
+            return Ok(("protocol", message, value, error_payload));
+        }
+        Ok((status, message, value, error_payload))
+    }
+
     #[pymodule]
     fn tofu_event_log(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(read_event_rows, module)?)?;
@@ -902,6 +944,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(build_storage_request_frame, module)?)?;
         module.add_function(wrap_pyfunction!(parse_committed_command_result, module)?)?;
         module.add_function(wrap_pyfunction!(classify_storage_response, module)?)?;
+        module.add_function(wrap_pyfunction!(storage_rpc_attempt, module)?)?;
         Ok(())
     }
 }

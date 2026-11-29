@@ -8,7 +8,7 @@ pub mod proactive;
 #[cfg(feature = "python")]
 mod python_api {
     use pyo3::prelude::*;
-    use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyModule, PySet, PyString};
+    use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyModule, PySet, PyString, PyTuple};
 
     use chrono::{Local, TimeZone};
     use regex::Regex;
@@ -1528,6 +1528,197 @@ mod python_api {
         Ok((accepted, result))
     }
 
+    #[pyfunction]
+    pub fn digest_select_deliveries<'py>(
+        py: Python<'py>,
+        projects: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let deliveries = PyList::empty(py);
+        for entry in projects.try_iter()? {
+            let entry = entry?;
+            let last_report = match entry.get_item("last_report") {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            if !last_report.is_truthy()? {
+                continue;
+            }
+            let kind = last_report
+                .get_item("kind")
+                .ok()
+                .and_then(|value| value.extract::<String>().ok());
+            let unread = last_report
+                .get_item("unread")
+                .ok()
+                .is_some_and(|value| value.is_truthy().unwrap_or(false));
+            if kind.as_deref() == Some("delivery") && unread {
+                let item = PyDict::new(py);
+                item.set_item("title", last_report.get_item("title")?)?;
+                item.set_item("project", entry.get_item("project_path")?)?;
+                deliveries.append(item)?;
+            }
+        }
+        Ok(deliveries)
+    }
+
+    #[pyfunction]
+    pub fn digest_select_silent<'py>(
+        py: Python<'py>,
+        projects: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let silent = PyList::empty(py);
+        for entry in projects.try_iter()? {
+            let entry = entry?;
+            let workers = match entry.get_item("active_workers") {
+                Ok(value) => value,
+                Err(_) => 0i64.into_pyobject(py)?.into_any(),
+            };
+            let has_report = entry
+                .get_item("last_report")
+                .ok()
+                .is_some_and(|value| value.is_truthy().unwrap_or(false));
+            if workers.gt(0i64)? && !has_report {
+                silent.append(digest_project_name(&entry.get_item("project_path")?)?)?;
+            }
+        }
+        Ok(silent)
+    }
+
+    fn exception_info<'py>(py: Python<'py>, error: &PyErr) -> PyResult<Bound<'py, PyTuple>> {
+        let traceback = match error.traceback(py) {
+            Some(traceback) => traceback.into_any(),
+            None => py.None().into_bound(py),
+        };
+        PyTuple::new(
+            py,
+            [
+                error.get_type(py).into_any(),
+                error.value(py).clone().into_any(),
+                traceback,
+            ],
+        )
+    }
+
+    #[pyfunction]
+    pub fn run_digest_task(
+        py: Python<'_>,
+        _task: &Bound<'_, PyAny>,
+        deps: &Bound<'_, PyDict>,
+    ) -> PyResult<(bool, String)> {
+        let owner_callback = dependency(deps, "owner")?;
+        let assemble = dependency(deps, "assemble")?;
+        let day_callback = dependency(deps, "day")?;
+        let command_chats = dependency(deps, "command_chats")?;
+        let enqueue = dependency(deps, "enqueue")?;
+        let outbox_state = dependency(deps, "outbox_state")?;
+        let enqueue_error_detail = dependency(deps, "enqueue_error_detail")?;
+        let log_enqueue_failure = dependency(deps, "log_enqueue_failure")?;
+        let global_router = dependency(deps, "global_router")?;
+        let router_home = dependency(deps, "router_home")?;
+        let publish = dependency(deps, "publish")?;
+        let title_for_language = dependency(deps, "title_for_language")?;
+
+        let owner = owner_callback.call0()?.extract::<i64>()?;
+        let assembled = assemble.call1((owner,))?;
+        let assembled = assembled.cast::<PyTuple>()?;
+        let message_text = assembled.get_item(0)?;
+        let counts = assembled.get_item(1)?;
+        if message_text.is_none() {
+            return Ok((true, "Nothing to digest; skipped.".to_owned()));
+        }
+        let day = day_callback.call0()?.extract::<String>()?;
+        let chats = command_chats.call1((owner,))?;
+        let mut returned = 0usize;
+        let mut failed = 0usize;
+        let mut observed: Vec<String> = Vec::new();
+        for chat in chats.try_iter()? {
+            let chat = chat?;
+            let (channel, label, command_chat) = chat.extract::<(String, String, String)>()?;
+            let key = format!("digest:{owner}:{day}:{channel}");
+            let origin = PyDict::new(py);
+            origin.set_item("initiator", "system")?;
+            origin.set_item("kind", "digest")?;
+            match enqueue.call1((owner, command_chat, &message_text, key, origin, "owner")) {
+                Ok(item) => {
+                    returned += 1;
+                    let state = outbox_state.call1((item,))?.extract::<Option<String>>()?;
+                    let display = match state.as_deref() {
+                        Some("sent") => "marked sent",
+                        Some(
+                            "draft" | "queued" | "sending" | "unknown" | "failed" | "discarded",
+                        ) => state.as_deref().unwrap(),
+                        _ => "status unavailable",
+                    };
+                    observed.push(format!("{label}={display}"));
+                    if matches!(state.as_deref(), Some("failed" | "discarded")) {
+                        failed += 1;
+                    }
+                }
+                Err(error) => {
+                    log_enqueue_failure.call1((&channel, exception_info(py, &error)?))?;
+                    let detail = enqueue_error_detail
+                        .call1((error.value(py).clone(),))?
+                        .extract::<String>()?;
+                    observed.push(format!(
+                        "{label}=enqueue failed ({detail}; commit/delivery unknown)"
+                    ));
+                    failed += 1;
+                }
+            }
+        }
+        let details = observed.join(", ");
+        if returned > 0 {
+            let prefix = if failed > 0 { "FAILED: " } else { "" };
+            return Ok((
+                true,
+                format!(
+                    "{prefix}Digest outbox results: {details}; these states do not prove recipient delivery: {}",
+                    text(&counts)?
+                ),
+            ));
+        }
+        let reason = if failed > 0 {
+            format!("FAILED: Digest enqueue results: {details}")
+        } else {
+            "No available command chat".to_owned()
+        };
+        let router = global_router.call1((owner,))?;
+        let availability = router
+            .get_item("availability")
+            .ok()
+            .and_then(|value| value.extract::<String>().ok());
+        if availability.as_deref() != Some("available") {
+            return Ok((
+                false,
+                format!("{reason}; in-app fallback unavailable (Global Router unavailable)."),
+            ));
+        }
+        let home = router_home.call1((owner,))?.extract::<String>()?;
+        let scope = PyDict::new(py);
+        scope.set_item("owner", owner)?;
+        scope.set_item("projectPath", home)?;
+        scope.set_item("coordinatorId", router.get_item("conversationId")?)?;
+        scope.set_item("bindingRevision", router.get_item("revision")?)?;
+        let language = match counts.cast::<PyDict>()?.get_item("language")? {
+            Some(value) => value,
+            None => py.None().into_bound(py),
+        };
+        let title = title_for_language.call1((language,))?.extract::<String>()?;
+        let payload = PyDict::new(py);
+        payload.set_item("kind", "progress")?;
+        payload.set_item("title", format!("{title} {day}"))?;
+        payload.set_item("message", &message_text)?;
+        payload.set_item("idempotency_key", format!("digest:{owner}:{day}"))?;
+        publish.call1((scope, payload))?;
+        Ok((
+            true,
+            format!(
+                "{reason}; in-app report publish returned: {}",
+                text(&counts)?
+            ),
+        ))
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -1565,6 +1756,9 @@ mod python_api {
         module.add_function(wrap_pyfunction!(project_wake_outcome, module)?)?;
         module.add_function(wrap_pyfunction!(run_project_wake_task, module)?)?;
         module.add_function(wrap_pyfunction!(run_scheduled_review_task, module)?)?;
+        module.add_function(wrap_pyfunction!(digest_select_deliveries, module)?)?;
+        module.add_function(wrap_pyfunction!(digest_select_silent, module)?)?;
+        module.add_function(wrap_pyfunction!(run_digest_task, module)?)?;
         module.add_function(wrap_pyfunction!(watchdog_review_notice, module)?)?;
         module.add_function(wrap_pyfunction!(watchdog_review_command_id, module)?)?;
         module.add_function(wrap_pyfunction!(watchdog_review_outcome, module)?)?;

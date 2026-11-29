@@ -193,10 +193,14 @@ def assemble_digest(owner, *, client=None, now=None, task=None, language=None):
     # 4. Verified deliveries since the last digest.
     deliveries = []
     try:
-        for entry in projects.get('projects', []):
-            last_report = entry.get('last_report')
-            if last_report and last_report.get('kind') == 'delivery' and last_report.get('unread'):
-                deliveries.append({'title': last_report['title'], 'project': entry['project_path']})
+        if _native is not None:
+            deliveries = _native.digest_select_deliveries(
+                projects.get('projects', []))
+        else:
+            for entry in projects.get('projects', []):
+                last_report = entry.get('last_report')
+                if last_report and last_report.get('kind') == 'delivery' and last_report.get('unread'):
+                    deliveries.append({'title': last_report['title'], 'project': entry['project_path']})
     except Exception as error:
         logger.debug('[Digest] verified-delivery scan unavailable: %s', error)
     if deliveries:
@@ -210,9 +214,13 @@ def assemble_digest(owner, *, client=None, now=None, task=None, language=None):
     # 5. Projects active but silent (no report in the last 24h).
     silent = []
     try:
-        for entry in projects.get('projects', []):
-            if entry.get('active_workers', 0) > 0 and not entry.get('last_report'):
-                silent.append(_project_name(entry['project_path']))
+        if _native is not None:
+            silent = _native.digest_select_silent(
+                projects.get('projects', []))
+        else:
+            for entry in projects.get('projects', []):
+                if entry.get('active_workers', 0) > 0 and not entry.get('last_report'):
+                    silent.append(_project_name(entry['project_path']))
     except Exception as error:
         logger.debug('[Digest] active-but-silent scan unavailable: %s', error)
     if silent:
@@ -260,7 +268,84 @@ def _push_command_chats(owner, client):
     return chats
 
 
+def _digest_dependencies(task, *, client, now):
+    def owner():
+        return require_user_id(task.get('user_id'), context='digest')
+
+    def assemble(owner_id):
+        return assemble_digest(owner_id, client=client, now=now, task=task)
+
+    def day():
+        return (now or datetime.now()).strftime('%Y-%m-%d')
+
+    def command_chats(owner_id):
+        return _push_command_chats(owner_id, client)
+
+    def enqueue(owner_id, command_chat, text, key, origin, authority):
+        from lib.channels.outbox import enqueue
+        return enqueue(owner_id, command_chat, text,
+                       idempotency_key=key, origin=origin,
+                       authority=authority)
+
+    def outbox_state(item):
+        from lib.channels.model import OutboxItem
+        state = (dict.get(item.__dict__, 'state')
+                 if type(item) is OutboxItem else None)
+        return state if type(state) is str else None
+
+    def enqueue_error_detail(error):
+        from lib.channels.model import ChannelError
+        code = (dict.get(error.__dict__, 'code')
+                if type(error) is ChannelError else None)
+        return ('idempotency_conflict'
+                if type(code) is str and code == 'idempotency_conflict'
+                else 'error')
+
+    def log_enqueue_failure(channel, exc_info):
+        logger.warning('[Digest] outbox enqueue failed channel=%s',
+                       channel, exc_info=exc_info)
+
+    def global_router(owner_id):
+        from lib.router.binding import global_router
+        return global_router(owner_id, create=False, client=client)
+
+    def router_home(owner_id):
+        from lib.router.home import router_home_path
+        return router_home_path(owner_id)
+
+    def publish(scope, payload):
+        from lib.conversations.coordinator_reports import CoordinatorReports
+        reports = CoordinatorReports(owner(), scope['projectPath'], client=client)
+        return reports.publish(scope, payload)
+
+    def title_for_language(language):
+        return messages(language)['title']
+
+    return {
+        'owner': owner,
+        'assemble': assemble,
+        'day': day,
+        'command_chats': command_chats,
+        'enqueue': enqueue,
+        'outbox_state': outbox_state,
+        'enqueue_error_detail': enqueue_error_detail,
+        'log_enqueue_failure': log_enqueue_failure,
+        'global_router': global_router,
+        'router_home': router_home,
+        'publish': publish,
+        'title_for_language': title_for_language,
+    }
+
+
 def run_digest(task, *, client=None, now=None):
+    """Scheduler handler for the daily digest. Returns (ok, result)."""
+    if _native is not None and isinstance(task, dict):
+        return _native.run_digest_task(
+            task, _digest_dependencies(task, client=client, now=now))
+    return _python_run_digest(task, client=client, now=now)
+
+
+def _python_run_digest(task, *, client=None, now=None):
     """Scheduler handler for the daily digest. Returns (ok, result)."""
     owner = require_user_id(task.get('user_id'), context='digest')
     text, counts = assemble_digest(owner, client=client, now=now, task=task)

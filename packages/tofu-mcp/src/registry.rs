@@ -119,6 +119,7 @@ mod tests {
         for value in ["", "0", "no", "enabled"] {
             assert!(!opensource_build_from(Some(value)), "{value}");
         }
-        assert!(!opensource_build_from(None));
+        // The oracle defaults TOFU_OPENSOURCE_BUILD to "1" (lib/mcp/registry.py).
+        assert!(opensource_build_from(None));
     }
 }

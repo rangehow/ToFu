@@ -305,21 +305,34 @@ def browser_request_is_cross_site(headers, host, *, origin_proven=False) -> bool
     return urlparse(origin).netloc.lower() != str(host or '').strip().lower()
 
 
+def _effective_peer_addr() -> str:
+    """The peer the open-mode trust policy may use for this request.
+
+    In direct mode this is the socket peer. When
+    ``TOFU_BEHIND_TRUSTED_PROXY`` is enabled, only a fresh HMAC-signed claim
+    from the front door is accepted; a missing, stale or forged claim yields
+    an empty peer so the loopback shortcut fails closed. Raw
+    ``X-Forwarded-For`` is never trusted (see ``lib/trusted_proxy.py``).
+    """
+    from lib.trusted_proxy import effective_peer
+    return effective_peer(
+        request.remote_addr or '',
+        request.headers,
+        str(current_app.secret_key or ''),
+    )
+
+
 def _remote_is_loopback() -> bool:
-    """True when the request peer is the local host (127.0.0.0/8, ::1).
+    """True when the effective request peer is the local host.
 
-    Uses ``request.remote_addr`` — the direct socket peer, NOT any
-    ``X-Forwarded-For`` header (which a remote client can spoof).
-
-    ⚠️ NOT a trust signal by itself. A reverse proxy on the SAME host
-    (nginx / ngrok / cloudflared → 127.0.0.1, the standard tunnel shape)
-    makes EVERY public request present as loopback, and ProxyFix is not
-    installed (), so the server cannot tell them
-    apart. Bridge endpoints therefore require a CREDENTIAL and never
-    consult this — see :func:`_is_bridge_path` and
+    Direct deployments use ``request.remote_addr``. A trusted same-host front
+    door (nginx/cloudflared-style, or the Rust Phase 1 host) must present the
+    signed peer claim; otherwise this is false even though the socket peer is
+    loopback. Bridge endpoints still require a CREDENTIAL and never consult
+    this — see :func:`_is_bridge_path` and
     ``docs/modules/integrations_api.md`` §3.2b / §3.4.
     """
-    return address_is_loopback(request.remote_addr)
+    return address_is_loopback(_effective_peer_addr())
 
 
 # ── Bridge endpoints: credential-only, never address-based ────────────
@@ -531,7 +544,7 @@ async def auth_before_request():
                     'Auth: open-mode synthetic admin refused for cross-site '
                     '%s %s (origin=%.120s)', request.method, path,
                     request.headers.get('Origin') or '')
-            elif open_mode_peer_allowed(request.remote_addr):
+            elif open_mode_peer_allowed(_effective_peer_addr()):
                 ctx_open = local_admin_context()
             else:
                 # Remote, unauthenticated, open mode → behave like

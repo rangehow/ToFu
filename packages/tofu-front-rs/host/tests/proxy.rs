@@ -59,6 +59,14 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 async fn host(upstream: std::net::SocketAddr, static_root: PathBuf) -> std::net::SocketAddr {
+    host_with_secret(upstream, static_root, None).await
+}
+
+async fn host_with_secret(
+    upstream: std::net::SocketAddr,
+    static_root: PathBuf,
+    proxy_secret: Option<String>,
+) -> std::net::SocketAddr {
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
         upstream: format!("http://{upstream}").parse().unwrap(),
@@ -66,6 +74,7 @@ async fn host(upstream: std::net::SocketAddr, static_root: PathBuf) -> std::net:
         index_file: static_root.join("index.html"),
         push_secret: None,
         push_bridge: None,
+        proxy_secret,
     };
     let host = FrontHost::new(config).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -224,6 +233,59 @@ async fn streams_sse_chunks_before_the_upstream_finishes() {
     let mut rest = Vec::new();
     client.read_to_end(&mut rest).await.unwrap();
     assert!(String::from_utf8_lossy(&rest).contains("data: two"));
+    let _ = std::fs::remove_dir_all(root);
+    server.abort();
+}
+
+#[tokio::test]
+async fn signs_the_real_peer_and_drops_a_client_supplied_claim() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let read = stream.read(&mut chunk).await.unwrap();
+            request.extend_from_slice(&chunk[..read]);
+            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let body = String::from_utf8_lossy(&request).into_owned();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+    let root = std::env::temp_dir().join(format!("tofu-front-peer-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let address = host_with_secret(upstream, root.clone(), Some("secret".into())).await;
+    let response = request(
+        address,
+        "GET /api/v1/keys/whoami HTTP/1.1\r\nHost: front\r\nX-Tofu-Proxy-Peer: 6.6.6.6\r\nX-Tofu-Proxy-Peer-Ts: 1\r\nX-Tofu-Proxy-Peer-Proof: forged\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert!(body.contains("x-tofu-proxy-peer: 127.0.0.1"), "{body}");
+    assert!(!body.contains("6.6.6.6"), "{body}");
+    let mut timestamp = None;
+    let mut proof = None;
+    for line in body.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(value) = lower.strip_prefix("x-tofu-proxy-peer-ts: ") {
+            timestamp = value.trim().parse::<i64>().ok();
+        }
+        if let Some(value) = lower.strip_prefix("x-tofu-proxy-peer-proof: ") {
+            proof = Some(value.trim().to_owned());
+        }
+    }
+    let timestamp = timestamp.expect("host must sign a timestamp");
+    let expected = tofu_front_host::proxy_identity::proof("secret", "127.0.0.1", timestamp);
+    assert_eq!(proof.as_deref(), Some(expected.as_str()));
     let _ = std::fs::remove_dir_all(root);
     server.abort();
 }

@@ -16,6 +16,7 @@
 
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
+pub mod proxy_identity;
 use http::{Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -52,6 +53,9 @@ pub struct Config {
     /// Python origin that carries `/api/push/front-door-bridge`; defaults to
     /// `upstream` when the secret is configured.
     pub push_bridge: Option<String>,
+    /// Shared secret for the signed client-peer claim; when set, the host
+    /// signs the real peer for every proxied request.
+    pub proxy_secret: Option<String>,
 }
 
 impl Config {
@@ -76,6 +80,9 @@ impl Config {
         let push_bridge = std::env::var("TOFU_PUSH_BRIDGE")
             .ok()
             .filter(|value| !value.is_empty());
+        let proxy_secret = std::env::var("TOFU_FRONT_PROXY_SECRET")
+            .ok()
+            .filter(|value| !value.is_empty());
         Ok(Self {
             listen,
             upstream,
@@ -83,6 +90,7 @@ impl Config {
             index_file,
             push_secret,
             push_bridge,
+            proxy_secret,
         })
     }
 }
@@ -93,6 +101,7 @@ pub struct FrontHost {
     index_file: PathBuf,
     client: Client<HttpConnector, BoxBody>,
     push: Option<Arc<PushFrontDoor>>,
+    proxy_secret: Option<String>,
 }
 
 impl FrontHost {
@@ -118,6 +127,7 @@ impl FrontHost {
             index_file: config.index_file,
             client: Client::builder(TokioExecutor::new()).build_http(),
             push,
+            proxy_secret: config.proxy_secret,
         }))
     }
 
@@ -140,7 +150,7 @@ impl FrontHost {
         let response = match (request.method(), request.uri().path()) {
             (&Method::GET, "/healthz") => self.health(),
             (&Method::GET, path) if path.starts_with("/static/") => self.static_file(path).await,
-            _ => self.proxy(request).await,
+            _ => self.proxy(request, peer).await,
         };
         Ok(response)
     }
@@ -180,7 +190,7 @@ impl FrontHost {
         }
     }
 
-    async fn proxy(&self, request: Request<Incoming>) -> Response<BoxBody> {
+    async fn proxy(&self, request: Request<Incoming>, peer: SocketAddr) -> Response<BoxBody> {
         let (parts, body) = request.into_parts();
         let path_and_query = parts
             .uri
@@ -204,7 +214,16 @@ impl FrontHost {
         }
         let mut upstream = Request::builder().method(parts.method).uri(target);
         for (name, value) in parts.headers.iter() {
-            if !hop_by_hop(name) {
+            if !hop_by_hop(name) && !proxy_identity::is_claim_header(name) {
+                upstream = upstream.header(name, value);
+            }
+        }
+        if let Some(secret) = &self.proxy_secret {
+            for (name, value) in proxy_identity::signed_headers(
+                secret,
+                &peer.ip().to_string(),
+                proxy_identity::now_seconds(),
+            ) {
                 upstream = upstream.header(name, value);
             }
         }

@@ -2,13 +2,15 @@
 
 pub mod calendar;
 pub mod cron;
+pub mod manager;
 
 #[cfg(feature = "python")]
 mod python_api {
     use pyo3::prelude::*;
-    use pyo3::types::PyModule;
+    use pyo3::types::{PyDict, PyModule};
 
     use crate::cron;
+    use crate::manager;
 
     #[pyfunction]
     fn cron_matches(
@@ -78,6 +80,86 @@ mod python_api {
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
+    fn get_or_none<'py>(
+        value: &Bound<'py, PyAny>,
+        key: &str,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        if let Ok(dict) = value.cast::<PyDict>() {
+            dict.get_item(key)
+        } else {
+            let result = value.call_method1("get", (key,))?;
+            if result.is_none() {
+                Ok(None)
+            } else {
+                Ok(Some(result))
+            }
+        }
+    }
+
+    #[pyfunction]
+    fn claim_column(task: &Bound<'_, PyAny>) -> PyResult<String> {
+        let task_type =
+            get_or_none(task, "task_type")?.and_then(|value| value.extract::<String>().ok());
+        Ok(manager::claim_column(task_type.as_deref()).to_owned())
+    }
+
+    #[pyfunction]
+    fn task_owner_user_id(py: Python<'_>, task: &Bound<'_, PyAny>) -> PyResult<i64> {
+        let Some(value) = get_or_none(task, "user_id")? else {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "scheduled task is missing a numeric owner",
+            ));
+        };
+        let owner: i64 = py
+            .import("builtins")?
+            .getattr("int")?
+            .call1((value,))
+            .and_then(|value| value.extract())
+            .map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err("scheduled task is missing a numeric owner")
+            })?;
+        if owner < 1 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "scheduled task owner must be positive",
+            ));
+        }
+        Ok(owner)
+    }
+
+    #[pyfunction]
+    fn require_agent_command(command: &str) -> PyResult<()> {
+        manager::require_agent_command(command).map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    #[pyfunction]
+    fn require_code_exec_allowed(task_type: &str, allow_code_exec: bool) -> PyResult<()> {
+        manager::require_code_exec_allowed(task_type, allow_code_exec)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    #[pyfunction]
+    fn require_schedulable_type_change(
+        current_type: &str,
+        new_type: &str,
+        allow_code_exec: bool,
+    ) -> PyResult<()> {
+        manager::require_schedulable_type_change(current_type, new_type, allow_code_exec)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
+    #[pyfunction]
+    fn validate_cron_schedule(
+        expression: &str,
+        year: i32,
+        month: u32,
+        day: u32,
+        hour: u32,
+        minute: u32,
+    ) -> PyResult<()> {
+        manager::validate_cron_schedule(expression, year, month, day, hour, minute)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -85,6 +167,12 @@ mod python_api {
         module.add_function(wrap_pyfunction!(next_after, module)?)?;
         module.add_function(wrap_pyfunction!(latest_between, module)?)?;
         module.add_function(wrap_pyfunction!(due_slot, module)?)?;
+        module.add_function(wrap_pyfunction!(claim_column, module)?)?;
+        module.add_function(wrap_pyfunction!(task_owner_user_id, module)?)?;
+        module.add_function(wrap_pyfunction!(require_agent_command, module)?)?;
+        module.add_function(wrap_pyfunction!(require_code_exec_allowed, module)?)?;
+        module.add_function(wrap_pyfunction!(require_schedulable_type_change, module)?)?;
+        module.add_function(wrap_pyfunction!(validate_cron_schedule, module)?)?;
         Ok(())
     }
 }

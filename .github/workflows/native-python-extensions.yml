@@ -86,6 +86,7 @@ jobs:
             tests/llm_dispatch/test_url_native_parity.py \
             tests/scheduler/test_cron_native_parity.py \
             tests/scheduler/test_calendar_native_parity.py \
+            tests/scheduler/test_manager_helpers_native_parity.py \
             tests/turn_lifecycle/test_projection_helpers_native_parity.py \
             tests/turn_lifecycle/test_steer_records_native_parity.py \
             tests/turn_lifecycle/test_file_changes_native_parity.py

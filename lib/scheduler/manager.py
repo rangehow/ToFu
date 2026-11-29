@@ -21,6 +21,11 @@ from lib.scheduler.contract import DUE_CLAIM_INTERVAL_SECONDS
 from lib.scheduler.cron import cron_matches, describe_cron, next_cron_run
 from lib.scheduler.process_runner import run_bounded_process
 
+try:
+    import tofu_scheduler as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 logger = get_logger(__name__)
 
 
@@ -48,7 +53,7 @@ def with_attribution(task: dict, *, user_id: int) -> dict:
     return {**task, **described, 'creator_state': creator_state(int(user_id), task)}
 
 
-def _task_owner_user_id(task: dict) -> int:
+def _python_task_owner_user_id(task: dict) -> int:
     try:
         owner_user_id = int(task['user_id'])
     except (KeyError, TypeError, ValueError) as exc:
@@ -98,7 +103,7 @@ def _validated_scheduler_process_principal(
 _CODE_EXEC_TASK_TYPES = frozenset({"command", "python"})
 
 
-def _require_agent_command(command) -> None:
+def _python_require_agent_command(command) -> None:
     """A scheduled agent's command is the instruction it executes when ready."""
     if not str(command or "").strip():
         raise ValueError(
@@ -108,7 +113,7 @@ def _require_agent_command(command) -> None:
         )
 
 
-def _require_code_exec_allowed(task_type) -> None:
+def _python_require_code_exec_allowed(task_type) -> None:
     """task_type='command'/'python' schedule unattended arbitrary code; the
     SCHEDULER_ALLOW_CODE_EXEC flag can disable that seam entirely."""
     if task_type in _CODE_EXEC_TASK_TYPES:
@@ -122,12 +127,12 @@ def _require_code_exec_allowed(task_type) -> None:
             )
 
 
-def _claim_column(task: dict) -> str:
+def _python_claim_column(task: dict) -> str:
     """The row column ``scheduler.task.claim_due`` stamps for this task's lane."""
     return "last_poll_at" if task.get("task_type") == "agent" else "last_run"
 
 
-def validate_schedule(schedule) -> None:
+def _python_validate_schedule(schedule) -> None:
     """Refuse a schedule that cannot fire: a malformed or past ``once:``, or a
     cron that matches no date within the next year."""
     if schedule.startswith("once:"):
@@ -158,7 +163,7 @@ def validate_schedule(schedule) -> None:
         )
 
 
-def _require_schedulable_type_change(current_type, new_type) -> None:
+def _python_require_schedulable_type_change(current_type, new_type) -> None:
     """A row switches only among the schedulable types; built-in and service
     rows keep their type, because their handlers run system-scoped work."""
     from lib.scheduler.tool_defs import SCHEDULABLE_TASK_TYPES
@@ -169,7 +174,7 @@ def _require_schedulable_type_change(current_type, new_type) -> None:
             f"{', '.join(SCHEDULABLE_TASK_TYPES)} are interchangeable; built-in and "
             "service tasks keep the type their owner created."
         )
-    _require_code_exec_allowed(new_type)
+    _python_require_code_exec_allowed(new_type)
 
 
 def _application_managed_storage_backups_enabled() -> bool:
@@ -2047,3 +2052,52 @@ __all__ = [
     "start_scheduler_worker",
     "stop_scheduler_worker",
 ]
+
+def _claim_column(task):
+    if _native is not None and isinstance(task, dict):
+        return _native.claim_column(task)
+    return _python_claim_column(task)
+
+
+def _task_owner_user_id(task):
+    if _native is not None and isinstance(task, dict):
+        return _native.task_owner_user_id(task)
+    return _python_task_owner_user_id(task)
+
+
+def _require_agent_command(command):
+    if _native is not None:
+        _native.require_agent_command(str(command or ""))
+        return
+    _python_require_agent_command(command)
+
+
+def _require_code_exec_allowed(task_type):
+    if _native is not None:
+        import lib as _lib
+        _native.require_code_exec_allowed(
+            task_type if isinstance(task_type, str) else str(task_type),
+            bool(getattr(_lib, "SCHEDULER_ALLOW_CODE_EXEC", True)))
+        return
+    _python_require_code_exec_allowed(task_type)
+
+
+def _require_schedulable_type_change(current_type, new_type):
+    if _native is not None:
+        import lib as _lib
+        _native.require_schedulable_type_change(
+            current_type if isinstance(current_type, str) else str(current_type),
+            new_type if isinstance(new_type, str) else str(new_type),
+            bool(getattr(_lib, "SCHEDULER_ALLOW_CODE_EXEC", True)))
+        return
+    _python_require_schedulable_type_change(current_type, new_type)
+
+
+def validate_schedule(schedule):
+    if (_native is not None and isinstance(schedule, str)
+            and not schedule.startswith("once:")):
+        now = datetime.now()
+        _native.validate_cron_schedule(
+            schedule, now.year, now.month, now.day, now.hour, now.minute)
+        return
+    _python_validate_schedule(schedule)

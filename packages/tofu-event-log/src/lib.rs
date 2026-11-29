@@ -3,7 +3,7 @@
 #[cfg(feature = "python")]
 mod python_api {
     use pyo3::prelude::*;
-    use pyo3::types::{PyDict, PyList};
+    use pyo3::types::{PyDict, PyList, PyString};
 
     fn int_value(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<i64> {
         py.import("builtins")?
@@ -164,11 +164,155 @@ mod python_api {
             .is_truthy()
     }
 
+    #[pyfunction]
+    pub fn append_input_error(
+        task_id: &Bound<'_, PyAny>,
+        event_id: &Bound<'_, PyAny>,
+        event: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<&'static str>> {
+        if !task_id.is_truthy()? {
+            return Ok(Some("task_id is required for durable events"));
+        }
+        if event_id.is_none() {
+            return Ok(Some(
+                "event_id is required; TaskRuntime owns sequence allocation",
+            ));
+        }
+        if !event.is_instance_of::<PyDict>() {
+            return Ok(Some("durable task events must be objects"));
+        }
+        Ok(None)
+    }
+
+    #[pyfunction]
+    pub fn normalize_require_attempts_live<'py>(
+        py: Python<'py>,
+        value: &Bound<'py, PyAny>,
+    ) -> PyResult<(bool, Option<Bound<'py, PyList>>, &'static str)> {
+        if value.is_none() {
+            return Ok((true, None, ""));
+        }
+        let mut ids = Vec::new();
+        for item in value.try_iter()? {
+            ids.push(item?);
+        }
+        let invalid = !(1..=2).contains(&ids.len())
+            || ids.iter().any(|item| {
+                !item.is_instance_of::<PyString>()
+                    || item
+                        .len()
+                        .map(|length| !(1..=128).contains(&length))
+                        .unwrap_or(true)
+            });
+        if invalid {
+            return Ok((
+                false,
+                None,
+                "require_attempts_live must be 1-2 attempt ids of <=128 chars",
+            ));
+        }
+        let result = PyList::empty(py);
+        for item in ids {
+            result.append(item)?;
+        }
+        Ok((true, Some(result), ""))
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_append_request<'py>(
+        py: Python<'py>,
+        task_id: &Bound<'py, PyAny>,
+        event_id: &Bound<'py, PyAny>,
+        projected: &Bound<'py, PyAny>,
+        require_live: &Bound<'py, PyAny>,
+        worker_claim: &Bound<'py, PyAny>,
+        user_id: &Bound<'py, PyAny>,
+        batch_timeout: &Bound<'py, PyAny>,
+    ) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyDict>)> {
+        let task_id = task_id.str()?;
+        let sequence = int_value(py, event_id)?;
+        let batch = PyDict::new(py);
+        batch.set_item("task_id", task_id.clone())?;
+        batch.set_item("sequence", sequence)?;
+        batch.set_item("event", projected)?;
+        batch.set_item("wait", true)?;
+        batch.set_item("timeout", batch_timeout)?;
+        batch.set_item("require_attempts_live", require_live)?;
+        if !worker_claim.is_none() {
+            batch.set_item("worker_claim", worker_claim)?;
+        }
+        if !user_id.is_none() {
+            batch.set_item("user_id", user_id)?;
+        }
+        let single = PyDict::new(py);
+        single.set_item("task_id", task_id.clone())?;
+        single.set_item("sequence", sequence)?;
+        single.set_item("event", projected)?;
+        if !require_live.is_none() {
+            single.set_item("require_attempts_live", require_live)?;
+        }
+        if !worker_claim.is_none() {
+            single.set_item("worker_claim", worker_claim)?;
+        }
+        if !user_id.is_none() {
+            single.set_item("user_id", user_id)?;
+        }
+        Ok((batch, single))
+    }
+
+    #[pyfunction]
+    pub fn append_rejection_reason(
+        py: Python<'_>,
+        result: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<String>> {
+        if !result.is_instance_of::<PyDict>() {
+            return Ok(None);
+        }
+        let reason = match result.get_item("rejected") {
+            Ok(value) => value,
+            Err(_) => return Ok(None),
+        };
+        if reason.is_none() {
+            return Ok(None);
+        }
+        let Ok(reason_text) = reason.extract::<String>() else {
+            return Ok(None);
+        };
+        if matches!(
+            reason_text.as_str(),
+            "attempt_not_live" | "worker_claim_stale"
+        ) {
+            return Ok(Some(reason_text));
+        }
+        let _ = py;
+        Ok(None)
+    }
+
+    #[pyfunction]
+    pub fn append_stale_message(
+        task_id: &Bound<'_, PyAny>,
+        event_id: &Bound<'_, PyAny>,
+        reason: &str,
+    ) -> PyResult<String> {
+        let task = task_id.str()?.to_string_lossy().into_owned();
+        let prefix: String = task.chars().take(8).collect();
+        Ok(format!(
+            "event {} for task {prefix} rejected: publication refused: {reason}",
+            event_id.str()?.to_string_lossy()
+        ))
+    }
+
     #[pymodule]
     fn tofu_event_log(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(read_event_rows, module)?)?;
         module.add_function(wrap_pyfunction!(read_event_bounds, module)?)?;
         module.add_function(wrap_pyfunction!(has_terminal_event, module)?)?;
+        module.add_function(wrap_pyfunction!(append_input_error, module)?)?;
+        module.add_function(wrap_pyfunction!(normalize_require_attempts_live, module)?)?;
+        module.add_function(wrap_pyfunction!(build_append_request, module)?)?;
+        module.add_function(wrap_pyfunction!(append_rejection_reason, module)?)?;
+        module.add_function(wrap_pyfunction!(append_stale_message, module)?)?;
         Ok(())
     }
 }

@@ -125,4 +125,5 @@ jobs:
             tests/turn_lifecycle/test_chunk_state_machine_native_parity.py \
             tests/turn_lifecycle/test_batch_durable_loop_native_parity.py \
             tests/tasks_pkg/test_event_log_read_native_parity.py \
-            tests/tasks_pkg/test_event_log_append_native_parity.py
+            tests/tasks_pkg/test_event_log_append_native_parity.py \
+            tests/tasks_pkg/test_event_batcher_native_parity.py

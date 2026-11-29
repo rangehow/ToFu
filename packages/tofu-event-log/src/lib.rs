@@ -3,7 +3,7 @@
 #[cfg(feature = "python")]
 mod python_api {
     use pyo3::prelude::*;
-    use pyo3::types::{PyDict, PyList, PyString};
+    use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
     fn int_value(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<i64> {
         py.import("builtins")?
@@ -303,6 +303,244 @@ mod python_api {
         ))
     }
 
+    fn copy_container<'py>(
+        py: Python<'py>,
+        name: &str,
+        value: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        py.import("builtins")?.getattr(name)?.call1((value,))
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn build_event_append<'py>(
+        py: Python<'py>,
+        task_id: &str,
+        sequence: &Bound<'py, PyAny>,
+        event: &Bound<'py, PyAny>,
+        require_live: &Bound<'py, PyAny>,
+        worker_claim: &Bound<'py, PyAny>,
+        user_id: &Bound<'py, PyAny>,
+        event_max_bytes: i64,
+        canonical_json: &Bound<'py, PyAny>,
+    ) -> PyResult<(
+        bool,
+        String,
+        Bound<'py, PyBytes>,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    )> {
+        let empty = PyBytes::new(py, b"");
+        let payload = PyDict::new(py);
+        payload.set_item("task_id", task_id)?;
+        payload.set_item("sequence", int_value(py, sequence)?)?;
+        payload.set_item("event", event)?;
+        if !require_live.is_none() {
+            payload.set_item(
+                "require_attempts_live",
+                copy_container(py, "list", require_live)?,
+            )?;
+        }
+        if !worker_claim.is_none() {
+            payload.set_item("worker_claim", copy_container(py, "dict", worker_claim)?)?;
+        }
+        if !user_id.is_none() {
+            payload.set_item("user_id", user_id)?;
+        }
+        let encoded = canonical_json.call1((&payload,))?;
+        let encoded = encoded.cast::<PyBytes>()?;
+        let wire_bytes = encoded.as_bytes().len() as i64;
+        if wire_bytes > event_max_bytes {
+            return Ok((
+                false,
+                "Storage event exceeds the batch frame budget".to_owned(),
+                empty,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ));
+        }
+        let envelope = PyDict::new(py);
+        for (key, value) in payload.iter() {
+            envelope.set_item(key, value)?;
+        }
+        envelope.set_item("event", py.None())?;
+        let raw_event_json_bytes = match canonical_json.call1((&envelope,)) {
+            Ok(value) => match value.cast::<PyBytes>() {
+                Ok(value) => (wire_bytes - value.as_bytes().len() as i64 + 4).max(0),
+                Err(_) => wire_bytes,
+            },
+            Err(_) => wire_bytes,
+        };
+        let task_id_bytes = task_id.len() as i64;
+        let (logical_type_bytes, event_type_bytes) = if let Ok(dict) = event.cast::<PyDict>() {
+            match dict.get_item("type")? {
+                Some(value) if value.is_instance_of::<PyString>() => {
+                    let text = value.extract::<String>()?;
+                    let short: String = text.chars().take(128).collect();
+                    let length = short.len() as i64;
+                    if length > 0 {
+                        (length, length)
+                    } else {
+                        (0, 10)
+                    }
+                }
+                _ => (0, 10),
+            }
+        } else {
+            (512, 512)
+        };
+        Ok((
+            true,
+            String::new(),
+            encoded.clone(),
+            wire_bytes,
+            wire_bytes + 1024 + 256,
+            raw_event_json_bytes,
+            task_id_bytes,
+            event_type_bytes,
+            logical_type_bytes,
+        ))
+    }
+
+    #[pyfunction]
+    pub fn plan_event_batch(
+        pending: &Bound<'_, PyAny>,
+        max_batch: i64,
+        max_batch_bytes: i64,
+        composition_capacity: &Bound<'_, PyAny>,
+        estimate_cost: &Bound<'_, PyAny>,
+    ) -> PyResult<(i64, i64, i64)> {
+        let has_composition = !composition_capacity.is_none();
+        let capacity = if has_composition {
+            composition_capacity.extract::<i64>()?
+        } else {
+            0
+        };
+        let mut count = 0i64;
+        let mut batch_bytes = 0i64;
+        let mut composition_bytes = 0i64;
+        for candidate in pending.try_iter()? {
+            let candidate = candidate?;
+            let payload = candidate.getattr("payload")?;
+            let is_barrier = payload.is_none();
+            let wire_bytes = candidate.getattr("wire_bytes")?.extract::<i64>()?;
+            let candidate_cost = if is_barrier || !has_composition {
+                0
+            } else {
+                estimate_cost
+                    .call1((
+                        candidate.getattr("raw_event_json_bytes")?,
+                        candidate.getattr("task_id_bytes")?,
+                        candidate.getattr("event_type_bytes")?,
+                        candidate.getattr("logical_type_bytes")?,
+                    ))?
+                    .extract::<i64>()?
+            };
+            if !is_barrier
+                && count > 0
+                && (batch_bytes + wire_bytes > max_batch_bytes
+                    || (has_composition && composition_bytes + candidate_cost > capacity))
+            {
+                break;
+            }
+            count += 1;
+            batch_bytes += wire_bytes;
+            composition_bytes += candidate_cost;
+            if is_barrier {
+                break;
+            }
+            if count >= max_batch {
+                break;
+            }
+        }
+        Ok((count, batch_bytes, composition_bytes))
+    }
+
+    #[pyfunction]
+    #[allow(clippy::type_complexity)]
+    pub fn classify_event_batch_response<'py>(
+        py: Python<'py>,
+        response: &Bound<'py, PyAny>,
+        expected_len: usize,
+    ) -> PyResult<(
+        &'static str,
+        String,
+        Bound<'py, PyList>,
+        i64,
+        i64,
+        Bound<'py, PyList>,
+    )> {
+        let empty = PyList::empty(py);
+        let Ok(response) = response.cast::<PyDict>() else {
+            return Ok((
+                "error",
+                "Storage event batch response is invalid".to_owned(),
+                empty,
+                0,
+                0,
+                PyList::empty(py),
+            ));
+        };
+        let results = match response.get_item("results")? {
+            Some(value) if value.is_truthy()? => value,
+            _ => PyList::empty(py).into_any(),
+        };
+        let Ok(results) = results.cast::<PyList>() else {
+            return Ok((
+                "error",
+                "Storage event batch response length mismatch".to_owned(),
+                empty,
+                0,
+                0,
+                PyList::empty(py),
+            ));
+        };
+        if results.len() != expected_len {
+            return Ok((
+                "error",
+                "Storage event batch response length mismatch".to_owned(),
+                empty,
+                0,
+                0,
+                PyList::empty(py),
+            ));
+        }
+        let stale = PyList::empty(py);
+        for (index, result) in results.iter().enumerate() {
+            if let Ok(result) = result.cast::<PyDict>() {
+                if let Some(reason) = result.get_item("rejected")? {
+                    if reason.extract::<String>().ok().as_deref() == Some("attempt_not_live") {
+                        stale.append(index)?;
+                    }
+                }
+            }
+        }
+        let inserted = match response.get_item("inserted")? {
+            Some(value) if value.is_truthy()? => int_value(py, &value)?,
+            _ => 0,
+        };
+        let deduplicated = match response.get_item("deduplicated")? {
+            Some(value) if value.is_truthy()? => int_value(py, &value)?,
+            _ => 0,
+        };
+        Ok((
+            "ok",
+            String::new(),
+            results.clone(),
+            inserted,
+            deduplicated,
+            stale,
+        ))
+    }
+
     #[pymodule]
     fn tofu_event_log(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(read_event_rows, module)?)?;
@@ -313,6 +551,9 @@ mod python_api {
         module.add_function(wrap_pyfunction!(build_append_request, module)?)?;
         module.add_function(wrap_pyfunction!(append_rejection_reason, module)?)?;
         module.add_function(wrap_pyfunction!(append_stale_message, module)?)?;
+        module.add_function(wrap_pyfunction!(build_event_append, module)?)?;
+        module.add_function(wrap_pyfunction!(plan_event_batch, module)?)?;
+        module.add_function(wrap_pyfunction!(classify_event_batch_response, module)?)?;
         Ok(())
     }
 }

@@ -118,3 +118,74 @@ def test_malformed_committed_events(events):
     assert status == 'error'
     assert message == 'Malformed storage committed-event envelope'
     assert value is None
+
+
+def _classify(response, request_id='rid'):
+    return storage_client._native.classify_storage_response(
+        response, request_id, storage_client.PROTOCOL_VERSION)
+
+
+def _response(**over):
+    response = {
+        'protocol': storage_client.PROTOCOL_VERSION,
+        'request_id': 'rid',
+        'ok': True,
+        'result': {'applied': True},
+    }
+    response.update(over)
+    return response
+
+
+def test_response_result():
+    assert _classify(_response()) == (
+        'result', '', {'applied': True}, None)
+
+
+def test_response_result_missing_is_none():
+    response = _response()
+    response.pop('result')
+    assert _classify(response) == ('result', '', None, None)
+
+
+def test_response_protocol_mismatch():
+    assert _classify(_response(protocol='other')) == (
+        'protocol_error', 'Storage protocol version mismatch', None, None)
+
+
+def test_response_correlation_failure_for_result():
+    assert _classify(_response(request_id='other')) == (
+        'protocol_error', 'Storage response correlation failed', None, None)
+
+
+def test_response_uncorrelated_classified_error_keeps_payload():
+    payload = {'code': 'database_timeout', 'message': 'busy',
+               'retryable': True, 'retry_after_ms': 25}
+    status, message, value, error = _classify(_response(
+        request_id='other', ok=False, error=payload))
+    assert status == 'error'
+    assert message == ''
+    assert value is None
+    assert error['operation_id'] == 'rid'
+    assert error['code'] == 'database_timeout'
+
+
+def test_response_uncorrelated_non_mapping_error_fails_closed():
+    assert _classify(_response(
+        request_id='other', ok=False, error='boom'))[0] == 'protocol_error'
+
+
+def test_response_matched_error_preserves_operation_id():
+    payload = {'code': 'database_conflict', 'message': 'conflict',
+               'operation_id': 'server-op'}
+    status, _, _, error = _classify(_response(ok=False, error=payload))
+    assert status == 'error'
+    assert error['operation_id'] == 'server-op'
+
+
+@pytest.mark.parametrize('error', [None, 'boom', 1, []])
+def test_response_matched_malformed_error(error):
+    status, message, value, payload = _classify(
+        _response(ok=False, error=error))
+    assert status == 'protocol_error'
+    assert message == 'Malformed storage error response'
+    assert value is None and payload is None

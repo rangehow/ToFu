@@ -777,6 +777,112 @@ mod python_api {
         Ok(("value", String::new(), value, events))
     }
 
+    fn mapping_dict<'py>(py: Python<'py>, value: &Bound<'py, PyAny>) -> Option<Bound<'py, PyDict>> {
+        if let Ok(dict) = value.cast::<PyDict>() {
+            return Some(dict.clone());
+        }
+        None.or_else(|| {
+            let _ = py;
+            None
+        })
+    }
+
+    #[pyfunction]
+    pub fn classify_storage_response<'py>(
+        py: Python<'py>,
+        response: &Bound<'py, PyAny>,
+        request_id: &str,
+        protocol_version: &str,
+    ) -> PyResult<(&'static str, String, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let Ok(response) = response.cast::<PyDict>() else {
+            return Ok((
+                "protocol_error",
+                "Storage response correlation failed".to_owned(),
+                py.None().into_bound(py),
+                py.None().into_bound(py),
+            ));
+        };
+        let protocol = response
+            .get_item("protocol")?
+            .and_then(|value| value.extract::<String>().ok());
+        if protocol.as_deref() != Some(protocol_version) {
+            return Ok((
+                "protocol_error",
+                "Storage protocol version mismatch".to_owned(),
+                py.None().into_bound(py),
+                py.None().into_bound(py),
+            ));
+        }
+        let correlated = response
+            .get_item("request_id")?
+            .and_then(|value| value.extract::<String>().ok())
+            .as_deref()
+            == Some(request_id);
+        if !correlated {
+            let error = response.get_item("error")?;
+            let ok_false = response
+                .get_item("ok")?
+                .is_some_and(|value| !value.is_truthy().unwrap_or(true));
+            let Some(error) = error else {
+                return Ok((
+                    "protocol_error",
+                    "Storage response correlation failed".to_owned(),
+                    py.None().into_bound(py),
+                    py.None().into_bound(py),
+                ));
+            };
+            if !ok_false || mapping_dict(py, &error).is_none() {
+                return Ok((
+                    "protocol_error",
+                    "Storage response correlation failed".to_owned(),
+                    py.None().into_bound(py),
+                    py.None().into_bound(py),
+                ));
+            }
+            let error = mapping_dict(py, &error).unwrap();
+            let operation_id = error
+                .get_item("operation_id")?
+                .and_then(|value| value.extract::<String>().ok())
+                .unwrap_or_default();
+            if operation_id.is_empty() {
+                error.set_item("operation_id", request_id)?;
+            }
+            return Ok((
+                "error",
+                String::new(),
+                py.None().into_bound(py),
+                error.into_any(),
+            ));
+        }
+        let ok = response
+            .get_item("ok")?
+            .is_some_and(|value| value.is_truthy().unwrap_or(false));
+        if !ok {
+            let Some(error) = response.get_item("error")? else {
+                return Ok((
+                    "protocol_error",
+                    "Malformed storage error response".to_owned(),
+                    py.None().into_bound(py),
+                    py.None().into_bound(py),
+                ));
+            };
+            if mapping_dict(py, &error).is_none() {
+                return Ok((
+                    "protocol_error",
+                    "Malformed storage error response".to_owned(),
+                    py.None().into_bound(py),
+                    py.None().into_bound(py),
+                ));
+            }
+            return Ok(("error", String::new(), py.None().into_bound(py), error));
+        }
+        let value = match response.get_item("result")? {
+            Some(value) => value,
+            None => py.None().into_bound(py),
+        };
+        Ok(("result", String::new(), value, py.None().into_bound(py)))
+    }
+
     #[pymodule]
     fn tofu_event_log(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(read_event_rows, module)?)?;
@@ -795,6 +901,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(barrier_failure, module)?)?;
         module.add_function(wrap_pyfunction!(build_storage_request_frame, module)?)?;
         module.add_function(wrap_pyfunction!(parse_committed_command_result, module)?)?;
+        module.add_function(wrap_pyfunction!(classify_storage_response, module)?)?;
         Ok(())
     }
 }

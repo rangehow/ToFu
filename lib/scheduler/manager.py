@@ -1232,6 +1232,18 @@ class ScheduledTaskManager:
                 return False
 
             def run_until_no_rerun() -> None:
+                if _native is not None:
+                    _native.run_single_flight(
+                        task_id, dict(task), self._run_claimed_task,
+                        self._stop_event, self._run_threads,
+                        self._pending_reruns,
+                        lambda exc, tid: logger.error(
+                            '[Scheduler] scheduled task %s failed outside '
+                            'result recording: %s', tid, exc, exc_info=True),
+                        lambda tid: logger.info(
+                            '[Scheduler] task %s rerun dropped: the '
+                            'scheduler is stopping', tid))
+                    return
                 occurrence = dict(task)
                 while True:
                     try:
@@ -1241,15 +1253,9 @@ class ScheduledTaskManager:
                             '[Scheduler] scheduled task %s failed outside '
                             'result recording: %s', task_id, exc, exc_info=True)
                     with self._maintenance_lock:
-                        if _native is not None:
-                            occurrence = self._pending_reruns.take(task_id)
-                        else:
-                            occurrence = self._pending_reruns.pop(task_id, None)
+                        occurrence = self._pending_reruns.pop(task_id, None)
                         if occurrence is None or self._stop_event.is_set():
-                            if _native is not None:
-                                self._run_threads.remove_if(
-                                    task_id, threading.current_thread())
-                            elif self._run_threads.get(task_id) is threading.current_thread():
+                            if self._run_threads.get(task_id) is threading.current_thread():
                                 self._run_threads.pop(task_id, None)
                             if occurrence is not None:
                                 logger.info(

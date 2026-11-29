@@ -240,6 +240,62 @@ mod python_api {
         Ok(set)
     }
 
+    #[pyclass(module = "tofu_scheduler")]
+    struct PendingReruns {
+        inner: std::sync::Mutex<std::collections::HashMap<String, Py<PyAny>>>,
+    }
+
+    #[pymethods]
+    impl PendingReruns {
+        #[new]
+        fn new() -> Self {
+            Self {
+                inner: std::sync::Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+
+        fn put(&self, task_id: &str, task: &Bound<'_, PyAny>) -> PyResult<Option<Py<PyAny>>> {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("pending queue poisoned"))?;
+            Ok(inner.insert(task_id.to_owned(), task.clone().unbind()))
+        }
+
+        fn take(&self, task_id: &str) -> PyResult<Option<Py<PyAny>>> {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("pending queue poisoned"))?;
+            Ok(inner.remove(task_id))
+        }
+
+        fn contains(&self, task_id: &str) -> PyResult<bool> {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("pending queue poisoned"))?;
+            Ok(inner.contains_key(task_id))
+        }
+
+        fn __len__(&self) -> PyResult<usize> {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("pending queue poisoned"))?;
+            Ok(inner.len())
+        }
+
+        fn clear(&self) -> PyResult<()> {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| pyo3::exceptions::PyRuntimeError::new_err("pending queue poisoned"))?;
+            inner.clear();
+            Ok(())
+        }
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -258,6 +314,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(startup_queue, module)?)?;
         module.add_function(wrap_pyfunction!(startup_snapshot, module)?)?;
         module.add_function(wrap_pyfunction!(startup_complete, module)?)?;
+        module.add_class::<PendingReruns>()?;
         Ok(())
     }
 }

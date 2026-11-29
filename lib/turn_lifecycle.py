@@ -20,6 +20,11 @@ from typing import Any
 
 import orjson
 
+try:
+    import tofu_turn_lifecycle as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 from lib.agent_core.events import interaction_types
 from lib.error_envelope import BadRequest, make_envelope, normalize_envelope
 from lib.conversation_sync.dispatch_contract import (
@@ -311,7 +316,7 @@ def _structural_fold_clear(attempt_id: str) -> None:
         _structural_last_fold.pop(attempt_id, None)
 
 
-def _delta_text_fields(task: dict[str, Any],
+def _python_delta_text_fields(task: dict[str, Any],
                        previous: dict[str, Any]) -> tuple[str, str]:
     """Cumulative content/thinking for a DELTA-class write.
 
@@ -837,7 +842,7 @@ def announce_related_turns(
 _LATER_TURN_PREVIEW_CHARS = 160
 
 
-def _later_turn_preview(projection: Any) -> str:
+def _python_later_turn_preview(projection: Any) -> str:
     content = projection.get('content') if isinstance(projection, Mapping) else None
     if not isinstance(content, str):
         return ''
@@ -1155,7 +1160,7 @@ def fail_start(attempt_id: str, error: Any, *, user_id: Any,
     record_task_event(task, {'type': 'error', 'error': error})
 
 
-def _projection_injection_records(records: Any, channel: str) -> Any:
+def _python_projection_injection_records(records: Any, channel: str) -> Any:
     """Copy a display-only injection lane and assign durable block identity.
 
     Task dictionaries remain executor-owned and are never mutated here.  The
@@ -1262,7 +1267,7 @@ def projection_with_committed_steer_authors(projection: Any, authority: Any) -> 
     return {**projection, '_userSteerInjects': kept} if changed else projection
 
 
-def _projection_provenance(task: dict[str, Any], previous: Any) -> Any:
+def _python_projection_provenance(task: dict[str, Any], previous: Any) -> Any:
     provenance = dict(previous) if isinstance(previous, dict) else {}
     for source, target in _PROJECTION_PROVENANCE_FIELDS:
         if task.get(source) is not None:
@@ -1331,13 +1336,13 @@ def _file_changes_block(
     return file_changes
 
 
-def _is_batch_item_progress(event):
+def _python_is_batch_item_progress(event):
     """A per-item receipt is structural, not a discardable progress tick."""
     return (event.get('type') == 'tool_progress'
             and any(key in event for key in ('batchItem', 'batchDone', 'batchTotal', 'batchOk')))
 
 
-def task_event_projection_is_progress(event):
+def _python_task_event_projection_is_progress(event):
     """The projection owner alone classifies shareable progress snapshots.
 
     A ``tool_progress`` frame carrying ``status`` is a row lifecycle
@@ -1345,7 +1350,7 @@ def task_event_projection_is_progress(event):
     ``toolRounds`` and is never coalesced away.
     """
     if event.get('type') == 'tool_progress' and (
-            event.get('status') or _is_batch_item_progress(event)):
+            event.get('status') or _python_is_batch_item_progress(event)):
         return False
     return event.get('type') in _COALESCIBLE_EVENT_KINDS
 
@@ -5029,3 +5034,39 @@ def accept_live_guidance_answer(conversation_id: str, turn_id: str, *,
         if exc.code == 'database_conflict':
             raise LifecycleConflict(exc.code, str(exc)) from exc
         raise
+
+def _delta_text_fields(task, previous):
+    if _native is not None and isinstance(task, Mapping) and isinstance(previous, Mapping):
+        content, thinking = _native.delta_text_fields(task, previous)
+        return content, thinking
+    return _python_delta_text_fields(task, previous)
+
+
+def _later_turn_preview(projection):
+    if _native is not None and isinstance(projection, Mapping):
+        return _native.later_turn_preview(projection)
+    return _python_later_turn_preview(projection)
+
+
+def _projection_injection_records(records, channel):
+    if _native is not None:
+        return _native.projection_injection_records(records, channel)
+    return _python_projection_injection_records(records, channel)
+
+
+def _projection_provenance(task, previous):
+    if _native is not None and isinstance(task, Mapping):
+        return _native.projection_provenance(task, previous)
+    return _python_projection_provenance(task, previous)
+
+
+def _is_batch_item_progress(event):
+    if _native is not None and isinstance(event, Mapping):
+        return _native.is_batch_item_progress(event)
+    return _python_is_batch_item_progress(event)
+
+
+def task_event_projection_is_progress(event):
+    if _native is not None and isinstance(event, Mapping):
+        return _native.task_event_projection_is_progress(event)
+    return _python_task_event_projection_is_progress(event)

@@ -1,0 +1,237 @@
+//! Turn projection/state helpers, ported from `lib/turn_lifecycle.py`.
+
+pub mod text;
+
+#[cfg(feature = "python")]
+mod python_api {
+    use pyo3::prelude::*;
+    use pyo3::types::{PyAny, PyBool, PyDict, PyInt, PyList, PyString};
+
+    use crate::text;
+
+    fn get_or_none<'py>(
+        value: &Bound<'py, PyAny>,
+        key: &str,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        if let Ok(dict) = value.cast::<PyDict>() {
+            dict.get_item(key)
+        } else {
+            let result = value.call_method1("get", (key,))?;
+            if result.is_none() {
+                Ok(None)
+            } else {
+                Ok(Some(result))
+            }
+        }
+    }
+
+    fn empty_text(py: Python<'_>) -> Bound<'_, PyAny> {
+        PyString::new(py, "").into_any()
+    }
+
+    #[pyfunction]
+    pub fn delta_text_fields<'py>(
+        py: Python<'py>,
+        task: &Bound<'py, PyAny>,
+        previous: &Bound<'py, PyAny>,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let owns_visible_run_turns = match get_or_none(task, "_turnVisibleRunTurnIds")? {
+            Some(value) => value.is_truthy()?,
+            None => false,
+        };
+        if owns_visible_run_turns {
+            let content = get_or_none(previous, "content")?.unwrap_or_else(|| empty_text(py));
+            let thinking = get_or_none(previous, "thinking")?.unwrap_or_else(|| empty_text(py));
+            return Ok((content, thinking));
+        }
+        let content = match get_or_none(task, "content")? {
+            Some(value) if value.is_truthy()? => value,
+            _ => empty_text(py),
+        };
+        let thinking = match get_or_none(task, "thinking")? {
+            Some(value) if !value.is_none() => value,
+            _ => get_or_none(previous, "thinking")?.unwrap_or_else(|| empty_text(py)),
+        };
+        Ok((content, thinking))
+    }
+
+    #[pyfunction]
+    pub fn later_turn_preview(projection: &Bound<'_, PyAny>) -> PyResult<String> {
+        let Some(content) = get_or_none(projection, "content")? else {
+            return Ok(String::new());
+        };
+        let Ok(content) = content.extract::<String>() else {
+            return Ok(String::new());
+        };
+        Ok(text::later_turn_preview(&content))
+    }
+
+    fn copy_dict<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+        let dict = value.cast::<PyDict>()?;
+        let copy = PyDict::new(value.py());
+        for (key, item) in dict.iter() {
+            copy.set_item(key, item)?;
+        }
+        Ok(copy)
+    }
+
+    #[pyfunction]
+    pub fn projection_injection_records<'py>(
+        py: Python<'py>,
+        records: &Bound<'py, PyAny>,
+        channel: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let Ok(records) = records.cast::<PyList>() else {
+            return Ok(records.clone());
+        };
+        let projected = PyList::empty(py);
+        let mut claimed: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        for record in records.iter() {
+            let Some(item) = record.cast::<PyDict>().ok() else {
+                projected.append(&record)?;
+                continue;
+            };
+            let copy = copy_dict(&record)?;
+            let round_token = match item.get_item("round")? {
+                Some(value)
+                    if value.is_instance_of::<PyInt>()
+                        && !value.is_instance_of::<PyBool>()
+                        && value.extract::<i64>().is_ok_and(|number| number >= 0) =>
+                {
+                    value.extract::<i64>()?.to_string()
+                }
+                _ => "unknown".to_owned(),
+            };
+            let declared = match item.get_item("blockId")? {
+                Some(value) => value
+                    .extract::<String>()
+                    .ok()
+                    .map(|value| value.trim().to_owned()),
+                None => None,
+            };
+            let preferred = match declared {
+                Some(value) if !value.is_empty() => value,
+                _ => format!("injection:{channel}:round-{round_token}"),
+            };
+            let occurrence = claimed.get(&preferred).copied().unwrap_or(0) + 1;
+            claimed.insert(preferred.clone(), occurrence);
+            copy.set_item(
+                "blockId",
+                if occurrence == 1 {
+                    preferred
+                } else {
+                    format!("{preferred}~{occurrence}")
+                },
+            )?;
+            projected.append(copy)?;
+        }
+        Ok(projected.into_any())
+    }
+
+    const PROVENANCE_FIELDS: [(&str, &str); 7] = [
+        ("_memoryPrefetch", "memoryPrefetch"),
+        ("_mcpLoginHint", "mcpLoginHint"),
+        ("_mcpToolsDelta", "mcpToolsDelta"),
+        ("_projectPathChange", "projectPathChange"),
+        ("_preferencesApplied", "preferencesApplied"),
+        ("_preferencesLearned", "preferencesLearned"),
+        ("_relatedConversations", "relatedConversations"),
+    ];
+
+    #[pyfunction]
+    pub fn projection_provenance<'py>(
+        py: Python<'py>,
+        task: &Bound<'py, PyAny>,
+        previous: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let provenance = if previous.cast::<PyDict>().is_ok() {
+            copy_dict(previous)?
+        } else {
+            PyDict::new(py)
+        };
+        for (source, target) in PROVENANCE_FIELDS {
+            let Some(value) = get_or_none(task, source)? else {
+                continue;
+            };
+            if value.is_none() {
+                continue;
+            }
+            let copied = if value.cast::<PyDict>().is_ok() {
+                copy_dict(&value)?.into_any()
+            } else if let Ok(rows) = value.cast::<PyList>() {
+                let copy = PyList::empty(py);
+                for row in rows.iter() {
+                    if row.cast::<PyDict>().is_ok() {
+                        copy.append(copy_dict(&row)?)?;
+                    } else {
+                        copy.append(row)?;
+                    }
+                }
+                copy.into_any()
+            } else {
+                value
+            };
+            provenance.set_item(target, copied)?;
+        }
+        let block_present = provenance
+            .get_item("blockId")?
+            .is_some_and(|value| value.is_truthy().unwrap_or(false));
+        if provenance.len() <= usize::from(block_present) {
+            return Ok(previous.clone());
+        }
+        provenance.set_item("blockId", "provenance")?;
+        Ok(provenance.into_any())
+    }
+
+    const BATCH_KEYS: [&str; 4] = ["batchItem", "batchDone", "batchTotal", "batchOk"];
+
+    #[pyfunction]
+    pub fn is_batch_item_progress(event: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Some(kind) = get_or_none(event, "type")? else {
+            return Ok(false);
+        };
+        if kind.extract::<String>().ok().as_deref() != Some("tool_progress") {
+            return Ok(false);
+        }
+        if let Ok(dict) = event.cast::<PyDict>() {
+            return Ok(BATCH_KEYS
+                .iter()
+                .any(|key| dict.contains(key).unwrap_or(false)));
+        }
+        for key in BATCH_KEYS {
+            if event.call_method1("__contains__", (key,))?.is_truthy()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[pyfunction]
+    pub fn task_event_projection_is_progress(event: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let kind = get_or_none(event, "type")?
+            .and_then(|value| value.extract::<String>().ok())
+            .unwrap_or_default();
+        if kind == "tool_progress" {
+            let status = get_or_none(event, "status")?
+                .is_some_and(|value| value.is_truthy().unwrap_or(false));
+            if status || is_batch_item_progress(event)? {
+                return Ok(false);
+            }
+        }
+        Ok(matches!(
+            kind.as_str(),
+            "delta" | "program_output" | "tool_progress"
+        ))
+    }
+
+    #[pymodule]
+    fn tofu_turn_lifecycle(module: &Bound<'_, PyModule>) -> PyResult<()> {
+        module.add_function(wrap_pyfunction!(delta_text_fields, module)?)?;
+        module.add_function(wrap_pyfunction!(later_turn_preview, module)?)?;
+        module.add_function(wrap_pyfunction!(projection_injection_records, module)?)?;
+        module.add_function(wrap_pyfunction!(projection_provenance, module)?)?;
+        module.add_function(wrap_pyfunction!(is_batch_item_progress, module)?)?;
+        module.add_function(wrap_pyfunction!(task_event_projection_is_progress, module)?)?;
+        Ok(())
+    }
+}

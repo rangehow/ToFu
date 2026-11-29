@@ -1635,6 +1635,152 @@ mod python_api {
         Ok(true)
     }
 
+    fn frame_rows<'py>(
+        py: Python<'py>,
+        previous: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        match get_or_none(previous, "toolRounds")? {
+            Some(value) if value.is_truthy()? => Ok(value),
+            _ => Ok(PyList::empty(py).into_any()),
+        }
+    }
+
+    fn stable_frame<'py>(
+        callback: &Bound<'py, PyAny>,
+        projection: &Bound<'py, PyAny>,
+        actor: &str,
+        status: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let kwargs = PyDict::new(projection.py());
+        kwargs.set_item("actor", actor)?;
+        kwargs.set_item("status", status)?;
+        callback.call((projection,), Some(&kwargs))
+    }
+
+    fn delta_pair<'py>(
+        callback: &Bound<'py, PyAny>,
+        source: &Bound<'py, PyAny>,
+        previous: &Bound<'py, PyAny>,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let result = callback.call1((source, previous))?;
+        let pair = result.cast::<PyTuple>()?;
+        Ok((pair.get_item(0)?, pair.get_item(1)?))
+    }
+
+    fn membership(container: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+        container
+            .call_method1("__contains__", (value,))?
+            .is_truthy()
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_projection<'py>(
+        py: Python<'py>,
+        source: &Bound<'py, PyAny>,
+        previous: &Bound<'py, PyAny>,
+        raw_event: &Bound<'py, PyAny>,
+        mut slim: bool,
+        oversize_circuit_open: bool,
+        segments_stable: bool,
+        actor: &str,
+        is_batch_item_progress: &Bound<'py, PyAny>,
+        batch_progress_target: &Bound<'py, PyAny>,
+        merge_batch_progress: &Bound<'py, PyAny>,
+        delta_text_fields: &Bound<'py, PyAny>,
+        projection_with_stable_segments: &Bound<'py, PyAny>,
+        task_projection: &Bound<'py, PyAny>,
+        terminal_statuses: &Bound<'py, PyAny>,
+    ) -> PyResult<(bool, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let mut previous = previous.clone();
+        let batch_item = is_batch_item_progress.call1((raw_event,))?.is_truthy()?;
+        if batch_item {
+            let aborted = get_or_none(source, "aborted")?
+                .is_some_and(|value| value.is_truthy().unwrap_or(false));
+            if aborted {
+                if !segments_stable {
+                    previous =
+                        stable_frame(projection_with_stable_segments, &previous, actor, "running")?;
+                }
+                return Ok((false, previous.clone(), previous));
+            }
+            let rows = frame_rows(py, &previous)?;
+            let target = batch_progress_target.call1((rows.clone(), source, raw_event))?;
+            if !target.is_none() {
+                let index: usize = target.extract()?;
+                let row = rows.get_item(index)?;
+                let status = get_or_none(&row, "status")?;
+                let terminal = match status {
+                    Some(status) => membership(terminal_statuses, &status)?,
+                    None => false,
+                };
+                if terminal {
+                    if !segments_stable {
+                        previous = stable_frame(
+                            projection_with_stable_segments,
+                            &previous,
+                            actor,
+                            "running",
+                        )?;
+                    }
+                    return Ok((false, previous.clone(), previous));
+                }
+            }
+            let has_status = get_or_none(raw_event, "status")?
+                .is_some_and(|value| value.is_truthy().unwrap_or(false));
+            if !has_status && !target.is_none() {
+                if !segments_stable {
+                    previous =
+                        stable_frame(projection_with_stable_segments, &previous, actor, "running")?;
+                }
+                let rows = frame_rows(py, &previous)?;
+                let merged =
+                    merge_batch_progress.call1((rows.clone(), rows.clone(), source, raw_event))?;
+                let projection = py
+                    .import("builtins")?
+                    .getattr("dict")?
+                    .call1((&previous,))?
+                    .cast_into::<PyDict>()?;
+                projection.set_item("toolRounds", merged)?;
+                let (content, thinking) = delta_pair(delta_text_fields, source, &previous)?;
+                projection.set_item("content", content)?;
+                projection.set_item("thinking", thinking)?;
+                let projection = stable_frame(
+                    projection_with_stable_segments,
+                    projection.as_any(),
+                    actor,
+                    "running",
+                )?;
+                return Ok((false, previous, projection));
+            }
+            slim = false;
+        }
+        if slim && !oversize_circuit_open {
+            let (content, thinking) = delta_pair(delta_text_fields, source, &previous)?;
+            let previous_content = get_or_none(&previous, "content")?
+                .is_some_and(|value| value.is_truthy().unwrap_or(false));
+            let previous_thinking = get_or_none(&previous, "thinking")?
+                .is_some_and(|value| value.is_truthy().unwrap_or(false));
+            if (content.is_truthy()? && !previous_content)
+                || (thinking.is_truthy()? && !previous_thinking)
+            {
+                slim = false;
+            }
+        }
+        if slim {
+            let (content, thinking) = delta_pair(delta_text_fields, source, &previous)?;
+            let projection = PyDict::new(py);
+            projection.set_item("content", content)?;
+            projection.set_item("thinking", thinking)?;
+            return Ok((true, previous, projection.into_any()));
+        }
+        if !segments_stable {
+            previous = stable_frame(projection_with_stable_segments, &previous, actor, "running")?;
+        }
+        let projection = task_projection.call1((source, &previous, raw_event))?;
+        Ok((false, previous, projection))
+    }
+
     #[pymodule]
     fn tofu_turn_lifecycle(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(delta_text_fields, module)?)?;
@@ -1662,6 +1808,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(is_settleable_budget_refusal, module)?)?;
         module.add_function(wrap_pyfunction!(refused_frame_is_loggable, module)?)?;
         module.add_function(wrap_pyfunction!(stamp_task_abort, module)?)?;
+        module.add_function(wrap_pyfunction!(frame_projection, module)?)?;
         module.add_function(wrap_pyfunction!(task_projection_state, module)?)?;
         module.add_function(wrap_pyfunction!(executor_written_steers, module)?)?;
         module.add_function(wrap_pyfunction!(remember_task_projection_state, module)?)?;

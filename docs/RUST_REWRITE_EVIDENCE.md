@@ -818,13 +818,12 @@ generated SSE/push types); the black-box harness and the `tests/sse`,
 `tests/websocket`, `tests/static_serving`, `tests/auth`, `tests/identity`
 subsets run with `TOFU_BLACKBOX_URL` against it (the manifest's
 `fixture:flask_client` signals mark the black-box files that still drive the
-app in-process and must first be pointed at a URL). **Blocker:** the tokio
-runtime's worker count. Its default is CPU-derived; whether that is compatible
-with "Hardware never limits work" is the owner's open question, and until he
-answers no CPU-sized pool may enter product code, so the front door cannot be
-merged into the running product before that decision (a fixed constant
-declared in `contracts/resource_policy_v1.json` is the alternative). Also
-open: the parity gaps recorded in the manifest.
+app in-process and must first be pointed at a URL). The tokio worker-count
+decision is no longer a blocker: the owner accepted a CPU-derived scheduler
+width on 2026-11-29, and `contracts/resource_policy_v1.json`
+(`runtime_parallelism`) plus `tests/meta/test_hardware_never_limits_work.py`
+record it as scheduling parallelism, never admission. Remaining: the axum host
+and the parity gaps recorded in the manifest.
 
 **Phase 7, generator part: started 2026-11-18.** `packages/tofu-xtask`
 (standalone crate, binary `tofu-xtask`; `serde_json`, `serde_yaml`) renders

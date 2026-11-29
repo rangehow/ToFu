@@ -43,8 +43,20 @@ class _PrefixFailure:
     operation_id: str
     request_not_dispatched: bool
 
+    def as_tuple(self):
+        return (self.ordinal, self.code, self.message, self.retryable,
+                self.retry_after_ms, self.operation_id,
+                self.request_not_dispatched)
+
+    @classmethod
+    def from_tuple(cls, value) -> '_PrefixFailure':
+        return cls(*value)
+
     @classmethod
     def capture(cls, ordinal: int, error: BaseException) -> '_PrefixFailure':
+        if _native is not None:
+            return cls(*_native.capture_event_batch_failure(
+                ordinal, error, StorageError, ERROR_CODES))
         if isinstance(error, StorageError):
             message = error.message[:1024] if type(error.message) is str else 'Storage event prefix persistence failed'
             operation_id = error.operation_id[:128] if type(error.operation_id) is str else ''
@@ -424,6 +436,16 @@ class StorageEventBatcher:
     def _note_prefix_failure_locked(self, pending: _PendingEvent, error: BaseException) -> None:
         if pending.accepted_ordinal == 0:
             return
+        if _native is not None:
+            current = self._prefix_failure
+            selected = _native.select_earliest_failure(
+                None if current is None else current.as_tuple(),
+                _PrefixFailure.capture(
+                    pending.accepted_ordinal, error).as_tuple())
+            self._prefix_failure = (
+                None if selected is None
+                else _PrefixFailure.from_tuple(selected))
+            return
         if self._prefix_failure is None or pending.accepted_ordinal < self._prefix_failure.ordinal:
             self._prefix_failure = _PrefixFailure.capture(pending.accepted_ordinal, error)
 
@@ -736,7 +758,16 @@ class StorageEventBatcher:
                     if pending.payload is None:
                         with self._condition:
                             failure = self._prefix_failure
-                            if failure is not None and failure.ordinal <= pending.barrier_prefix_ordinal:
+                            if _native is not None:
+                                selected = _native.barrier_failure(
+                                    None if failure is None
+                                    else failure.as_tuple(),
+                                    pending.barrier_prefix_ordinal)
+                                if selected is not None:
+                                    pending.error = (
+                                        _PrefixFailure.from_tuple(
+                                            selected).error())
+                            elif failure is not None and failure.ordinal <= pending.barrier_prefix_ordinal:
                                 pending.error = failure.error()
                     _release_pending_payload(pending)
                     pending.done.set()
@@ -764,9 +795,16 @@ class StorageEventBatcher:
             _release_pending_payload(pending)
             if is_barrier:
                 failure = self._prefix_failure
-                pending.error = (failure.error() if failure is not None
-                    and failure.ordinal <= pending.barrier_prefix_ordinal
-                    else _PrefixFailure.capture(0, error).error())
+                selected = (_native.barrier_failure(
+                    None if failure is None else failure.as_tuple(),
+                    pending.barrier_prefix_ordinal)
+                    if _native is not None else None)
+                if selected is not None:
+                    pending.error = _PrefixFailure.from_tuple(selected).error()
+                elif _native is None and failure is not None and failure.ordinal <= pending.barrier_prefix_ordinal:
+                    pending.error = failure.error()
+                else:
+                    pending.error = _PrefixFailure.capture(0, error).error()
             else:
                 pending.error = error
             pending.done.set()

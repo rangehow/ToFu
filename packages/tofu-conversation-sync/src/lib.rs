@@ -10,6 +10,8 @@
 use sha2::{Digest, Sha256};
 
 pub mod attempt_identity;
+#[cfg(feature = "python")]
+pub mod derived_rows;
 pub mod turn_image;
 pub mod worker_control;
 
@@ -412,6 +414,7 @@ mod python {
         )?)?;
         module.add_function(wrap_pyfunction!(public_conversation_settings_py, module)?)?;
         module.add_function(wrap_pyfunction!(decode_stored_turn_image_py, module)?)?;
+        module.add_function(wrap_pyfunction!(derived_rows::derive_rows, module)?)?;
         module.add_function(wrap_pyfunction!(public_execution_fields_py, module)?)?;
         module.add_function(wrap_pyfunction!(bind_accepted_capabilities_py, module)?)?;
         Ok(())

@@ -8,7 +8,7 @@ pub mod proactive;
 #[cfg(feature = "python")]
 mod python_api {
     use pyo3::prelude::*;
-    use pyo3::types::{PyDict, PyList, PyModule, PySet, PyString};
+    use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyModule, PySet, PyString};
 
     use crate::cron;
     use crate::manager;
@@ -935,6 +935,132 @@ mod python_api {
         Ok(Some((disposition, task_id)))
     }
 
+    fn require_str<'py>(summary: &Bound<'py, PyAny>, key: &str) -> PyResult<String> {
+        let value = get_or_none(summary, key)?
+            .ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err("missing field"))?;
+        let text = value.extract::<String>()?;
+        if text.trim().is_empty() {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err("empty field"));
+        }
+        Ok(text)
+    }
+
+    fn int_or_zero_simple(value: Option<Bound<'_, PyAny>>) -> i64 {
+        value
+            .and_then(|value| value.extract::<i64>().ok())
+            .unwrap_or(0)
+    }
+
+    fn one_decimal(py: Python<'_>, value: f64) -> PyResult<String> {
+        py.import("builtins")?
+            .getattr("format")?
+            .call1((value, ".1f"))?
+            .extract()
+    }
+
+    fn json_dumps<'py>(
+        py: Python<'py>,
+        summary: &Bound<'py, PyAny>,
+        ensure_ascii: bool,
+    ) -> PyResult<String> {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("sort_keys", true)?;
+        kwargs.set_item("ensure_ascii", ensure_ascii)?;
+        py.import("json")?
+            .getattr("dumps")?
+            .call((summary,), Some(&kwargs))?
+            .extract()
+    }
+
+    #[pyfunction]
+    pub fn format_storage_backup(py: Python<'_>, summary: &Bound<'_, PyAny>) -> PyResult<String> {
+        let ok = get_or_none(summary, "ok")?.is_some_and(|value| {
+            value.is_instance_of::<PyBool>() && value.is_truthy().unwrap_or(false)
+        });
+        let backup = require_str(summary, "backup").map_err(|_| {
+            pyo3::exceptions::PyRuntimeError::new_err("storage backup returned an invalid result")
+        })?;
+        let manifest = require_str(summary, "manifest").map_err(|_| {
+            pyo3::exceptions::PyRuntimeError::new_err("storage backup returned an invalid result")
+        })?;
+        let bytes = get_or_none(summary, "bytes")?
+            .filter(|value| value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>())
+            .and_then(|value| value.extract::<i64>().ok())
+            .filter(|value| *value >= 0)
+            .ok_or_else(|| {
+                pyo3::exceptions::PyRuntimeError::new_err(
+                    "storage backup returned an invalid result",
+                )
+            })?;
+        if !ok {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "storage backup returned an invalid result",
+            ));
+        }
+        let size = one_decimal(py, bytes as f64 / (1024.0 * 1024.0))?;
+        Ok(format!(
+            "backup ok: {backup} ({size} MiB; manifest {manifest})"
+        ))
+    }
+
+    #[pyfunction]
+    pub fn format_storage_reclaim(py: Python<'_>, result: &Bound<'_, PyAny>) -> PyResult<String> {
+        if result.cast::<PyDict>().is_err() {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "storage reclaim returned an invalid result",
+            ));
+        }
+        let reclaimed = int_or_zero_simple(get_or_none(result, "reclaimed")?);
+        let freed = one_decimal(
+            py,
+            int_or_zero_simple(get_or_none(result, "reclaimed_bytes")?) as f64 / (1024.0 * 1024.0),
+        )?;
+        let epochs = int_or_zero_simple(get_or_none(result, "epochs_completed")?);
+        let mut summary = format!(
+            "reclaim requested: {reclaimed} blocks ({freed} MiB) freed over {epochs} passes since the storage engine started"
+        );
+        if get_or_none(result, "epoch_in_progress")?
+            .is_some_and(|value| value.is_truthy().unwrap_or(false))
+        {
+            summary.push_str("; a pass is running");
+        }
+        Ok(summary)
+    }
+
+    #[pyfunction]
+    pub fn format_reserve_reclaim(result: &Bound<'_, PyAny>) -> PyResult<String> {
+        let reclaimed = get_or_none(result, "reclaimed")?
+            .unwrap_or_else(|| 0i64.into_pyobject(result.py()).unwrap().into_any());
+        let candidates = get_or_none(result, "candidates")?
+            .unwrap_or_else(|| 0i64.into_pyobject(result.py()).unwrap().into_any());
+        let micro = get_or_none(result, "reclaimed_micro")?
+            .unwrap_or_else(|| 0i64.into_pyobject(result.py()).unwrap().into_any());
+        let errors = get_or_none(result, "errors")?
+            .unwrap_or_else(|| 0i64.into_pyobject(result.py()).unwrap().into_any());
+        Ok(format!(
+            "reclaimed {}/{} hold(s), {}µ (errors={})",
+            reclaimed.str()?.to_string_lossy(),
+            candidates.str()?.to_string_lossy(),
+            micro.str()?.to_string_lossy(),
+            errors.str()?.to_string_lossy(),
+        ))
+    }
+
+    #[pyfunction]
+    pub fn daily_report_result(
+        py: Python<'_>,
+        summary: &Bound<'_, PyAny>,
+    ) -> PyResult<(bool, String)> {
+        let ok =
+            get_or_none(summary, "ok")?.is_some_and(|value| value.is_truthy().unwrap_or(false));
+        Ok((ok, json_dumps(py, summary, false)?))
+    }
+
+    #[pyfunction]
+    pub fn sorted_json_result(py: Python<'_>, summary: &Bound<'_, PyAny>) -> PyResult<String> {
+        json_dumps(py, summary, true)
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -959,6 +1085,11 @@ mod python_api {
         module.add_function(wrap_pyfunction!(run_code_task, module)?)?;
         module.add_function(wrap_pyfunction!(run_proactive_turn, module)?)?;
         module.add_function(wrap_pyfunction!(run_prompt_task, module)?)?;
+        module.add_function(wrap_pyfunction!(format_storage_backup, module)?)?;
+        module.add_function(wrap_pyfunction!(format_storage_reclaim, module)?)?;
+        module.add_function(wrap_pyfunction!(format_reserve_reclaim, module)?)?;
+        module.add_function(wrap_pyfunction!(daily_report_result, module)?)?;
+        module.add_function(wrap_pyfunction!(sorted_json_result, module)?)?;
         module.add_function(wrap_pyfunction!(poll_update_fields, module)?)?;
         module.add_function(wrap_pyfunction!(execution_update_fields, module)?)?;
         module.add_function(wrap_pyfunction!(derive_condition_kind, module)?)?;

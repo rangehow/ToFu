@@ -1504,7 +1504,7 @@ _BATCH_TERMINAL_ROUND_STATUSES = frozenset({
 })
 
 
-def _batch_round_key(row):
+def _python_batch_round_key(row):
     """A round is never identified by a label or a recycled ordinal alone."""
     if not isinstance(row, Mapping):
         return None
@@ -1519,7 +1519,7 @@ def _batch_round_key(row):
     return attempt, task_id, call, number if type(number) is int else None
 
 
-def _batch_progress_target(rows, task, event):
+def _python_batch_progress_target(rows, task, event):
     """Select a unique occurrence owned by this executor, or refuse to guess."""
     attempt = task.get('_attemptId') or task.get('attemptId') or ''
     task_id = task.get('id') or task.get('taskId') or ''
@@ -1540,7 +1540,7 @@ def _batch_progress_target(rows, task, event):
     return matches[0] if len(matches) == 1 else None
 
 
-def _merge_batch_progress(rows, previous_rows, task, event):
+def _python_merge_batch_progress(rows, previous_rows, task, event):
     """Carry committed receipts into fresh task snapshots and fold one item.
 
     ``batchDone`` is the producer's unique completion ordinal, not the item
@@ -5088,3 +5088,22 @@ def _file_changes_block(task_id, projection):
     if _native is not None and isinstance(task_id, str) and isinstance(projection, dict):
         return _native.file_changes_block(task_id, projection)
     return _python_file_changes_block(task_id, projection)
+
+def _batch_round_key(row):
+    if _native is not None and isinstance(row, Mapping):
+        return _native.batch_round_key(row)
+    return _python_batch_round_key(row)
+
+
+def _batch_progress_target(rows, task, event):
+    if (_native is not None and isinstance(rows, list)
+            and isinstance(task, Mapping) and isinstance(event, Mapping)):
+        return _native.batch_progress_target(rows, task, event)
+    return _python_batch_progress_target(rows, task, event)
+
+
+def _merge_batch_progress(rows, previous_rows, task, event):
+    if (_native is not None and isinstance(rows, list)
+            and isinstance(task, Mapping) and isinstance(event, Mapping)):
+        return _native.merge_batch_progress(rows, previous_rows, task, event)
+    return _python_merge_batch_progress(rows, previous_rows, task, event)

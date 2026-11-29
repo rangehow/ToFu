@@ -1061,6 +1061,46 @@ mod python_api {
         json_dumps(py, summary, true)
     }
 
+    #[pyfunction]
+    pub fn dispatch_service_task(
+        py: Python<'_>,
+        task: &Bound<'_, PyAny>,
+        handlers: &Bound<'_, PyDict>,
+        failures: &Bound<'_, PyDict>,
+        log_failure: &Bound<'_, PyAny>,
+    ) -> PyResult<(bool, String)> {
+        let task_type = task.get_item("task_type")?;
+        let Some(handler) = handlers.get_item(&task_type)? else {
+            return Ok((
+                false,
+                format!("Unknown task type: {}", task_type.str()?.to_string_lossy()),
+            ));
+        };
+        match handler.call1((task,)) {
+            Ok(result) => result.extract::<(bool, String)>(),
+            Err(err) => {
+                let failure = match failures.get_item(&task_type)? {
+                    Some(value) => value.extract::<String>()?,
+                    None => format!("{} failed (see logs)", task_type.str()?.to_string_lossy()),
+                };
+                let traceback = match err.traceback(py) {
+                    Some(traceback) => traceback.into_any(),
+                    None => py.None().into_bound(py),
+                };
+                let exc_info = pyo3::types::PyTuple::new(
+                    py,
+                    [
+                        err.get_type(py).into_any(),
+                        err.value(py).clone().into_any(),
+                        traceback,
+                    ],
+                )?;
+                log_failure.call1((task_type, exc_info))?;
+                Ok((false, failure))
+            }
+        }
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -1090,6 +1130,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(format_reserve_reclaim, module)?)?;
         module.add_function(wrap_pyfunction!(daily_report_result, module)?)?;
         module.add_function(wrap_pyfunction!(sorted_json_result, module)?)?;
+        module.add_function(wrap_pyfunction!(dispatch_service_task, module)?)?;
         module.add_function(wrap_pyfunction!(poll_update_fields, module)?)?;
         module.add_function(wrap_pyfunction!(execution_update_fields, module)?)?;
         module.add_function(wrap_pyfunction!(derive_condition_kind, module)?)?;

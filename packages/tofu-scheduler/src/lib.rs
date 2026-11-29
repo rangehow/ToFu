@@ -509,6 +509,50 @@ mod python_api {
         }
     }
 
+    fn copy_mapping<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyDict>> {
+        let source = value.cast::<PyDict>()?;
+        let copy = PyDict::new(value.py());
+        for (key, item) in source.iter() {
+            copy.set_item(key, item)?;
+        }
+        Ok(copy)
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_single_flight<'py>(
+        py: Python<'py>,
+        task_id: &str,
+        task: &Bound<'py, PyAny>,
+        execute: &Bound<'py, PyAny>,
+        stop_event: &Bound<'py, PyAny>,
+        registry: &Bound<'py, PyAny>,
+        pending: &Bound<'py, PyAny>,
+        on_error: Option<&Bound<'py, PyAny>>,
+        on_drop: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<()> {
+        let mut occurrence = copy_mapping(task)?.into_any();
+        loop {
+            if let Err(error) = execute.call1((occurrence.clone(),)) {
+                if let Some(on_error) = on_error {
+                    on_error.call1((error, task_id))?;
+                }
+            }
+            let next = pending.call_method1("take", (task_id,))?;
+            if next.is_none() || stop_event.call_method0("is_set")?.is_truthy()? {
+                let current = py.import("threading")?.getattr("current_thread")?.call0()?;
+                registry.call_method1("remove_if", (task_id, current))?;
+                if !next.is_none() {
+                    if let Some(on_drop) = on_drop {
+                        on_drop.call1((task_id,))?;
+                    }
+                }
+                return Ok(());
+            }
+            occurrence = next;
+        }
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -533,6 +577,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(startup_complete, module)?)?;
         module.add_class::<PendingReruns>()?;
         module.add_class::<ThreadRegistry>()?;
+        module.add_function(wrap_pyfunction!(run_single_flight, module)?)?;
         Ok(())
     }
 }

@@ -2484,7 +2484,7 @@ implementations in `packages/tofu-model-routing` (PyO3) with the same
 oracle/fallback split. The LLM dispatch URL helpers and
 serving-locality decision now have a native implementation in
 `packages/tofu-llm-dispatch` (PyO3). Scheduler cron matching, description, timezone-aware calendar slots and the
-manager validation, claim/queue helpers, pending-rerun queue, claimed-task execution request/log helpers and the thread registry now have native implementations in
+manager validation, claim/queue helpers, pending-rerun queue, claimed-task execution request/log helpers, the thread registry and the single-flight run loop now have native implementations in
 `packages/tofu-scheduler` (PyO3), and the
 first Turn projection helpers live in `packages/tofu-turn-lifecycle` (PyO3),
 including committed steer-record folding, author restoration, file-change
@@ -2494,7 +2494,7 @@ the `_task_projection` content/tool-round/task-field base fold plus its
 injection/provenance/file-change/api-round tail, evidence references and
 projection event payload/patch builders.
 `.github/workflows/native-python-extensions.yml` builds all three extensions and
-runs their twenty-nine native parity suites (1815 tests) on every change to any of
+runs their thirty native parity suites (1818 tests) on every change to any of
 these owners. The channel stdio link remains unwired. The Python
 owners remain the oracle and production path until their cutovers delete them.
 
@@ -2505,7 +2505,7 @@ owners remain the oracle and production path until their cutovers delete them.
 | Conversation-sync leaves (`lib/conversation_sync/`: cursor codec, cancellation envelope, attempt identity, public settings, execution-identity filters/binding, stored Turn-image decoding, incremental `DerivedRows` memo) | `packages/tofu-conversation-sync` (PyO3 abi3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (14); native parity (149); snapshot/turn-image/projection integration (405) |
 | Model-routing leaves (`lib/model_routing/wire_grants.py`, `offering_metadata.py`, `authorization_diff.py` cell derivation, ASCII `display_names.py` canonicalization, candidate-compiler eligibility/ranking helpers including credential authorization, traversal and score construction) | `packages/tofu-model-routing` (PyO3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (11); native parity (977); inheritance/metadata suites (26); probe/automation suites (88 passed, 70 skipped); display rule (32 passed); candidate compiler suites (339 passed); credential authorization (8 passed); traversal parity (22 passed) |
 | LLM dispatch URL locality (`lib/llm_dispatch/discovery/_url.py`, `lib/model_routing/serving_locality.py`) | `packages/tofu-llm-dispatch` (PyO3) | `_url.py` keeps the Python CIDR environment/cache and non-ASCII fallback; `serving_locality.py` delegates | `cargo test` (5); native parity (574) |
-| Scheduler cron/calendar/manager helpers (`lib/scheduler/cron.py`, `calendar.py`, `manager.py` validation, claim request, startup-queue, pending-rerun, claimed-task execution request/log helpers and thread registry) | `packages/tofu-scheduler` (PyO3, chrono-tz) | Python keeps thread creation, durable command execution, `ZoneInfo` construction and oracle fallback | `cargo test` (10); native parity (655) |
+| Scheduler cron/calendar/manager helpers (`lib/scheduler/cron.py`, `calendar.py`, `manager.py` validation, claim request, startup-queue, pending-rerun, claimed-task execution request/log helpers, thread registry and single-flight loop) | `packages/tofu-scheduler` (PyO3, chrono-tz) | Python keeps thread creation, task side effects, durable command execution, `ZoneInfo` construction and oracle fallback | `cargo test` (10); native parity (658) |
 | Turn projection helpers (`lib/turn_lifecycle.py`: delta text, preview, injection lanes, provenance, progress classification, steer folding and committed authors, file-change blocks/undo, batch-progress folding, plain-dict row transforms, `_derive_history_rows` orchestration, `_task_projection` base + injection/file/API-round tail, evidence/payload/patch builders) | `packages/tofu-turn-lifecycle` (PyO3) | Cost, timeline, trace, stable segments and the storage/state machine stay Python; native `DerivedRows` owns the row memo | `cargo test` (1); native parity (179) |
 
 ### MCP client: what the port keeps

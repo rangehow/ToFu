@@ -189,3 +189,66 @@ def test_response_matched_malformed_error(error):
     assert status == 'protocol_error'
     assert message == 'Malformed storage error response'
     assert value is None and payload is None
+
+
+def _attempt(response=None, error=None):
+    def send_recv(request, timeout):
+        if error is not None:
+            raise error
+        return response
+
+    return storage_client._native.storage_rpc_attempt(
+        {'protocol': storage_client.PROTOCOL_VERSION}, 'rid', 2.0,
+        send_recv, (TimeoutError, storage_client.socket.timeout),
+        storage_client.PROTOCOL_VERSION)
+
+
+def test_attempt_returns_result():
+    assert _attempt(_response()) == (
+        'result', '', {'applied': True}, None)
+
+
+def test_attempt_protocol_mismatch():
+    assert _attempt(_response(protocol='other')) == (
+        'protocol', 'Storage protocol version mismatch', None, None)
+
+
+def test_attempt_classified_error():
+    status, _, _, error = _attempt(_response(
+        ok=False, error={'code': 'database_timeout', 'message': 'busy'}))
+    assert status == 'error'
+    assert error['code'] == 'database_timeout'
+
+
+@pytest.mark.parametrize('error,expected', [
+    (TimeoutError('slow'), 'timeout'),
+    (storage_client.socket.timeout('slow'), 'timeout'),
+    (OSError('down'), 'unavailable'),
+])
+def test_attempt_transport_error_mapping(error, expected):
+    assert _attempt(error=error)[0] == expected
+
+
+def test_attempt_other_error_propagates():
+    with pytest.raises(RuntimeError):
+        _attempt(error=RuntimeError('boom'))
+    with pytest.raises(storage_client.StorageError):
+        _attempt(error=storage_client.StorageError(
+            'database_conflict', 'conflict'))
+
+
+def test_attempt_end_to_end_with_pooled_exchange(monkeypatch):
+    owner = storage_client.StorageClient.__new__(
+        storage_client.StorageClient)
+    owner._token = 'tok'
+    owner._response_frame_admission = type('A', (), {
+        'reserve_frame': lambda self, size: type('R', (), {
+            'close': lambda self: None})(),
+        'observe_frame': lambda self, kind, size: None})()
+    owner._pooled_exchange = (
+        lambda request, timeout, admit: _response(
+            request_id=request['request_id']))
+    result = storage_client.StorageClient._attempt(
+        owner, 'command', 'event.append_batch', {'events': []},
+        timeout=2.0, command_id='cid', priority='event')
+    assert result == {'applied': True}

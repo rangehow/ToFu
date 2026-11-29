@@ -296,6 +296,86 @@ mod python_api {
         }
     }
 
+    #[pyfunction]
+    fn run_claimed_kind(task_type: &str) -> &'static str {
+        if task_type == "agent" {
+            "proactive"
+        } else {
+            "record"
+        }
+    }
+
+    #[pyfunction]
+    fn thread_name(task_id: &str) -> String {
+        format!("tofu-scheduled-{task_id}")
+    }
+
+    #[pyfunction]
+    pub fn run_result_request<'py>(
+        py: Python<'py>,
+        task: &Bound<'py, PyAny>,
+        success: bool,
+        result: &str,
+        now_text: &str,
+    ) -> PyResult<(String, Bound<'py, PyDict>, String)> {
+        let task_id = get_or_none(task, "id")?
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("id"))?
+            .str()?
+            .to_string_lossy()
+            .into_owned();
+        let user_id: i64 = py
+            .import("builtins")?
+            .getattr("int")?
+            .call1((get_or_none(task, "user_id")?
+                .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("user_id"))?,))?
+            .extract()?;
+        let payload = PyDict::new(py);
+        payload.set_item("task_id", &task_id)?;
+        payload.set_item("user_id", user_id)?;
+        payload.set_item("now", now_text)?;
+        payload.set_item("result", result)?;
+        payload.set_item("success", success)?;
+        let command_id = format!("scheduler.result:{task_id}:{now_text}");
+        Ok((
+            "scheduler.task.record_result".to_owned(),
+            payload,
+            command_id,
+        ))
+    }
+
+    #[pyfunction]
+    pub fn execution_log_entry<'py>(
+        py: Python<'py>,
+        task: &Bound<'py, PyAny>,
+        success: bool,
+        result: &str,
+        now_text: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let task_id = get_or_none(task, "id")?
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("id"))?
+            .str()?
+            .to_string_lossy()
+            .into_owned();
+        let user_id: i64 = py
+            .import("builtins")?
+            .getattr("int")?
+            .call1((get_or_none(task, "user_id")?
+                .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("user_id"))?,))?
+            .extract()?;
+        let task_name = get_or_none(task, "name")?
+            .map(|value| value.str().map(|text| text.to_string_lossy().into_owned()))
+            .transpose()?
+            .unwrap_or_default();
+        let entry = PyDict::new(py);
+        entry.set_item("task_id", task_id)?;
+        entry.set_item("user_id", user_id)?;
+        entry.set_item("task_name", task_name)?;
+        entry.set_item("time", now_text)?;
+        entry.set_item("success", success)?;
+        entry.set_item("result", result.chars().take(2000).collect::<String>())?;
+        Ok(entry)
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -309,6 +389,10 @@ mod python_api {
         module.add_function(wrap_pyfunction!(require_code_exec_allowed, module)?)?;
         module.add_function(wrap_pyfunction!(require_schedulable_type_change, module)?)?;
         module.add_function(wrap_pyfunction!(validate_cron_schedule, module)?)?;
+        module.add_function(wrap_pyfunction!(run_claimed_kind, module)?)?;
+        module.add_function(wrap_pyfunction!(thread_name, module)?)?;
+        module.add_function(wrap_pyfunction!(run_result_request, module)?)?;
+        module.add_function(wrap_pyfunction!(execution_log_entry, module)?)?;
         module.add_function(wrap_pyfunction!(claim_request, module)?)?;
         module.add_function(wrap_pyfunction!(claim_outcome, module)?)?;
         module.add_function(wrap_pyfunction!(startup_queue, module)?)?;

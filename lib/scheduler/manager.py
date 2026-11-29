@@ -1251,7 +1251,8 @@ class ScheduledTaskManager:
 
             thread = threading.Thread(
                 target=run_until_no_rerun,
-                name=f'tofu-scheduled-{task_id}',
+                name=(_native.thread_name(task_id) if _native is not None
+                      else f'tofu-scheduled-{task_id}'),
                 daemon=True,
             )
             self._run_threads[task_id] = thread
@@ -1259,6 +1260,12 @@ class ScheduledTaskManager:
             return True
 
     def _run_claimed_task(self, task: dict) -> None:
+        if _native is not None:
+            if _native.run_claimed_kind(task['task_type']) == 'proactive':
+                self._run_proactive_poll(task)
+            else:
+                self._run_and_record(task)
+            return
         if task['task_type'] == 'agent':
             self._run_proactive_poll(task)
         else:
@@ -1357,24 +1364,32 @@ class ScheduledTaskManager:
         success, result = self._execute_task(task)
 
         now = datetime.now().isoformat()
-        _scheduler_client(write=True).command(
-            "scheduler.task.record_result",
-            {
-                "task_id": task_id,
-                "user_id": int(task["user_id"]),
-                "now": now,
-                "result": result,
-                "success": bool(success),
-            },
-            f"scheduler.result:{task_id}:{now}",
-        )
+        if _native is not None and isinstance(result, str):
+            operation, payload, command_id = _native.run_result_request(
+                task, bool(success), result, now)
+            _scheduler_client(write=True).command(
+                operation, payload, command_id)
+        else:
+            _scheduler_client(write=True).command(
+                "scheduler.task.record_result",
+                {
+                    "task_id": task_id,
+                    "user_id": int(task["user_id"]),
+                    "now": now,
+                    "result": result,
+                    "success": bool(success),
+                },
+                f"scheduler.result:{task_id}:{now}",
+            )
 
         status = "✅" if success else "❌"
         logger.info('%s "%s" → %s', status, task["name"], result[:200])
 
         with self._log_lock:
             self._execution_log.append(
-                {
+                _native.execution_log_entry(task, success, result, now)
+                if _native is not None and isinstance(result, str)
+                else {
                     "task_id": task_id,
                     "user_id": int(task["user_id"]),
                     "task_name": task["name"],

@@ -1,0 +1,59 @@
+name: Native Python extensions
+
+on:
+  pull_request:
+    paths:
+      - 'packages/tofu-conversation-sync/**'
+      - 'packages/tofu-model-routing/**'
+      - 'lib/conversation_sync/**'
+      - 'lib/model_routing/**'
+      - 'tests/conversation_sync/test_*native_parity.py'
+      - 'tests/model_routing/test_*native_parity.py'
+      - '.github/workflows/native-python-extensions.yml'
+  push:
+    branches: [main, master]
+    paths:
+      - 'packages/tofu-conversation-sync/**'
+      - 'packages/tofu-model-routing/**'
+      - 'lib/conversation_sync/**'
+      - 'lib/model_routing/**'
+      - 'tests/conversation_sync/test_*native_parity.py'
+      - 'tests/model_routing/test_*native_parity.py'
+      - '.github/workflows/native-python-extensions.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native-parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare pinned Rust toolchain
+        run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Install the wheel builder
+        run: python -m pip install uv==0.13.5
+      - name: Build the conversation-sync and model-routing wheels
+        env:
+          RUSTUP_TOOLCHAIN: '1.85.1'
+        run: |
+          uv build --wheel --out-dir /tmp/native-dist packages/tofu-conversation-sync
+          uv build --wheel --out-dir /tmp/native-dist packages/tofu-model-routing
+      - name: Install application test dependencies and the native wheels
+        run: |
+          python -m pip install '.[test]'
+          python -m pip install --no-deps /tmp/native-dist/*.whl
+      - name: Verify the native owners against their Python oracles
+        run: |
+          python -m pytest -q \
+            tests/conversation_sync/test_cursor_native_parity.py \
+            tests/conversation_sync/test_worker_control_native_parity.py \
+            tests/conversation_sync/test_attempt_identity_native_parity.py \
+            tests/conversation_sync/test_settings_policy_native_parity.py \
+            tests/conversation_sync/test_execution_identity_native_parity.py \
+            tests/model_routing/test_model_routing_native_parity.py \
+            tests/model_routing/test_authorization_diff_native_parity.py

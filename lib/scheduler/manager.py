@@ -222,6 +222,8 @@ def _run_daily_report_backfill(
             principal=_task_process_principal(
                 task, system_scope='reports:maintain', process_principal=process_principal),
         )
+        if _native is not None:
+            return _native.daily_report_result(summary)
         return bool(summary.get('ok')), json.dumps(
             summary, ensure_ascii=False, sort_keys=True)
     except Exception as e:
@@ -909,19 +911,22 @@ class ScheduledTaskManager:
                 summary = _scheduler_client().maintenance(
                     'system.backup', deadline=float(max_runtime),
                 )
-                if (not isinstance(summary, dict)
-                        or summary.get('ok') is not True
-                        or any(not isinstance(summary.get(field), str)
-                               or not summary[field].strip()
-                               for field in ('backup', 'manifest'))
-                        or type(summary.get('bytes')) is not int
-                        or summary['bytes'] < 0):
-                    raise RuntimeError('storage backup returned an invalid result')
-                size_mib = summary['bytes'] / (1024 * 1024)
-                result = (
-                    f"backup ok: {summary.get('backup')} "
-                    f"({size_mib:.1f} MiB; manifest {summary.get('manifest')})"
-                )
+                if _native is not None:
+                    result = _native.format_storage_backup(summary)
+                else:
+                    if (not isinstance(summary, dict)
+                            or summary.get('ok') is not True
+                            or any(not isinstance(summary.get(field), str)
+                                   or not summary[field].strip()
+                                   for field in ('backup', 'manifest'))
+                            or type(summary.get('bytes')) is not int
+                            or summary['bytes'] < 0):
+                        raise RuntimeError('storage backup returned an invalid result')
+                    size_mib = summary['bytes'] / (1024 * 1024)
+                    result = (
+                        f"backup ok: {summary.get('backup')} "
+                        f"({size_mib:.1f} MiB; manifest {summary.get('manifest')})"
+                    )
                 logger.info(
                     "[Scheduler] storage backup published: %s; durable_sequence=%s "
                     "elapsed_ms=%s", result, summary.get('durable_sequence'),
@@ -943,6 +948,8 @@ class ScheduledTaskManager:
                 result = _scheduler_client(write=True).command(
                     'system.reclaim', {}, None, priority='maintenance',
                     deadline=float(max_runtime))
+                if _native is not None:
+                    return True, _native.format_storage_reclaim(result)
                 if not isinstance(result, dict):
                     raise RuntimeError('storage reclaim returned an invalid result')
                 freed_mib = int(result.get('reclaimed_bytes') or 0) / (1024 * 1024)
@@ -969,7 +976,7 @@ class ScheduledTaskManager:
                     max_runtime=max_runtime,
                     cancel_event=detect_cancel_event or getattr(self, '_stop_event', None),
                 )
-                return True, json.dumps(summary, sort_keys=True)
+                return True, (_native.sorted_json_result(summary) if _native is not None else json.dumps(summary, sort_keys=True))
             except Exception:
                 logger.exception('[Scheduler] daily provider probe failed')
                 return False, 'Daily provider probe failed; recommendations not applied (see logs)'
@@ -982,7 +989,7 @@ class ScheduledTaskManager:
                         task, system_scope='providers', process_principal=process_principal),
                     max_runtime=max_runtime,
                 )
-                return True, json.dumps(summary, sort_keys=True)
+                return True, (_native.sorted_json_result(summary) if _native is not None else json.dumps(summary, sort_keys=True))
             except Exception:
                 logger.exception('[Scheduler] model intelligence update failed')
                 return False, 'Model intelligence update failed (see logs)'
@@ -1002,6 +1009,8 @@ class ScheduledTaskManager:
                 from lib.billing.wallet_janitor import sweep_stale_reserves
 
                 summary = sweep_stale_reserves()
+                if _native is not None:
+                    return True, _native.format_reserve_reclaim(summary)
                 return True, (
                     f"reclaimed {summary.get('reclaimed', 0)}/"
                     f"{summary.get('candidates', 0)} hold(s), "

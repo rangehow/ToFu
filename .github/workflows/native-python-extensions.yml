@@ -99,6 +99,7 @@ jobs:
             tests/scheduler/test_code_task_executor_native_parity.py \
             tests/scheduler/test_prompt_proactive_state_native_parity.py \
             tests/scheduler/test_proactive_dispatch_native_parity.py \
+            tests/scheduler/test_system_results_native_parity.py \
             tests/turn_lifecycle/test_projection_helpers_native_parity.py \
             tests/turn_lifecycle/test_steer_records_native_parity.py \
             tests/turn_lifecycle/test_file_changes_native_parity.py \

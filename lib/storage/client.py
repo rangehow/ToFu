@@ -298,6 +298,48 @@ class StorageClient:
         )
         stop_at = time.monotonic() + (timeout + _SOCKET_GRACE_S) * attempts
         started_at = time.monotonic()
+        if _native is not None:
+            def attempt(index):
+                result = self._attempt(
+                    kind, operation, payload, timeout=timeout,
+                    command_id=command_id, priority=priority,
+                    cancellation=cancellation,
+                )
+                _record_rpc(kind, operation, started_at, 'success')
+                observe_storage_service(
+                    kind, operation, time.monotonic() - started_at)
+                return result
+
+            def sleep_retry(delay, index, total, code, error):
+                if retry_log_throttle().allow(f'v1:{kind}:{operation}'):
+                    logger.warning(
+                        '[StorageClient] retrying %s %s (attempt %d/%d) in '
+                        '%.2fs after %s: %s',
+                        kind, operation, index + 2, total, delay, code,
+                        str(error)[:160])
+                time.sleep(delay + random.uniform(0.0, min(0.025, delay)))
+
+            def on_retry(index, total, delay, code):
+                with self._transport_metrics_lock:
+                    self._pre_dispatch_command_retries += 1
+
+            def on_exhausted():
+                with self._transport_metrics_lock:
+                    self._pre_dispatch_command_retry_exhaustions += 1
+
+            def on_error(code):
+                _record_rpc(kind, operation, started_at, 'error', code)
+
+            def on_cancelled():
+                _record_rpc(kind, operation, started_at, 'cancelled')
+
+            return _native.run_storage_retry_loop(
+                kind, attempts, stop_at, attempt, time.monotonic,
+                sleep_retry,
+                lambda: (cancellation is not None
+                         and cancellation.cancelled),
+                on_retry, on_exhausted, on_error, on_cancelled,
+                StorageError, _RETRYABLE_CODES)
         for attempt in range(attempts):
             try:
                 result = self._attempt(

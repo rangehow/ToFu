@@ -128,4 +128,5 @@ jobs:
             tests/tasks_pkg/test_event_log_append_native_parity.py \
             tests/tasks_pkg/test_event_batcher_native_parity.py \
             tests/tasks_pkg/test_storage_frame_commit_native_parity.py \
-            tests/tasks_pkg/test_storage_socket_exchange_native_parity.py
+            tests/tasks_pkg/test_storage_socket_exchange_native_parity.py \
+            tests/tasks_pkg/test_storage_retry_loop_native_parity.py

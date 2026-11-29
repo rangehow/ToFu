@@ -998,6 +998,91 @@ mod python_api {
         }
     }
 
+    fn attr_truthy(value: &Bound<'_, PyAny>, name: &str) -> bool {
+        value
+            .getattr(name)
+            .ok()
+            .is_some_and(|item| item.is_truthy().unwrap_or(false))
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_storage_retry_loop<'py>(
+        py: Python<'py>,
+        kind: &str,
+        attempts: usize,
+        stop_at: f64,
+        attempt: &Bound<'py, PyAny>,
+        now: &Bound<'py, PyAny>,
+        sleep: &Bound<'py, PyAny>,
+        cancelled: &Bound<'py, PyAny>,
+        on_retry: &Bound<'py, PyAny>,
+        on_exhausted: &Bound<'py, PyAny>,
+        on_error: &Bound<'py, PyAny>,
+        on_cancelled: &Bound<'py, PyAny>,
+        storage_error_type: &Bound<'py, PyAny>,
+        retryable_codes: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let read_replay_safe = matches!(kind, "query" | "health" | "metrics");
+        for index in 0..attempts {
+            match attempt.call1((index,)) {
+                Ok(result) => return Ok(result),
+                Err(error) => {
+                    if !error.value(py).is_instance(storage_error_type)? {
+                        return Err(error);
+                    }
+                    if cancelled.call0()?.is_truthy()? {
+                        on_cancelled.call0()?;
+                        return Err(error);
+                    }
+                    let value = error.value(py);
+                    let code = value
+                        .getattr("code")
+                        .ok()
+                        .and_then(|code| code.extract::<String>().ok())
+                        .unwrap_or_default();
+                    let retryable = attr_truthy(value, "retryable");
+                    let not_dispatched = attr_truthy(value, "request_not_dispatched");
+                    let retry_classified = retryable
+                        && retryable_codes
+                            .call_method1("__contains__", (code.as_str(),))?
+                            .is_truthy()?;
+                    let command_replay_safe = kind == "command" && not_dispatched;
+                    let replay_safe = read_replay_safe || command_replay_safe;
+                    let exhausted = index + 1 >= attempts;
+                    if !retry_classified || !replay_safe || exhausted {
+                        if command_replay_safe && retry_classified && exhausted {
+                            on_exhausted.call0()?;
+                        }
+                        on_error.call1((code,))?;
+                        return Err(error);
+                    }
+                    let remaining = stop_at - now.call0()?.extract::<f64>()?;
+                    if remaining <= 0.05 {
+                        if command_replay_safe {
+                            on_exhausted.call0()?;
+                        }
+                        on_error.call1((code,))?;
+                        return Err(error);
+                    }
+                    let retry_after = value
+                        .getattr("retry_after_ms")
+                        .ok()
+                        .and_then(|value| value.extract::<i64>().ok())
+                        .unwrap_or(50);
+                    let delay = (retry_after.max(0) as f64 / 1000.0).min(remaining);
+                    if command_replay_safe {
+                        on_retry.call1((index, attempts, delay, code.clone()))?;
+                    }
+                    sleep.call1((delay, index, attempts, code, value.clone()))?;
+                }
+            }
+        }
+        Err(pyo3::exceptions::PyRuntimeError::new_err(
+            "Storage retry loop exited unexpectedly",
+        ))
+    }
+
     #[pymodule]
     fn tofu_event_log(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(read_event_rows, module)?)?;
@@ -1019,6 +1104,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(classify_storage_response, module)?)?;
         module.add_function(wrap_pyfunction!(storage_rpc_attempt, module)?)?;
         module.add_function(wrap_pyfunction!(storage_socket_exchange, module)?)?;
+        module.add_function(wrap_pyfunction!(run_storage_retry_loop, module)?)?;
         Ok(())
     }
 }

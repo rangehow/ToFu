@@ -34,6 +34,11 @@ from __future__ import annotations
 
 import re
 
+try:
+    import tofu_model_routing as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 _SEPARATORS = re.compile(r'[\s_/\-]+')
 # Word keys fold every separator the maintained catalog folds, dots included,
 # so ``claude-opus-4-7`` and ``Claude Opus 4.7`` are one spelling.
@@ -131,7 +136,7 @@ def _join_trailing_version(tokens: list[str]) -> list[str]:
     return tokens[:split] + ['.'.join(parts)]
 
 
-def canonical_display_name(value: object) -> str:
+def _python_canonical_display_name(value: object) -> str:
     """The one spelling of *value* this policy publishes (idempotent)."""
     if not isinstance(value, str):
         return ''
@@ -148,7 +153,7 @@ def _is_placeholder(name: object, model_id: str) -> bool:
     return _spelling_key(name) == _spelling_key(model_id)
 
 
-def resolve_display_name(model_id: str, declared: object = None) -> str:
+def _python_resolve_display_name(model_id: str, declared: object = None) -> str:
     """The display name to publish for *model_id* (never a bare wire id)."""
     if not _is_placeholder(declared, model_id):
         return canonical_display_name(declared)
@@ -158,7 +163,7 @@ def resolve_display_name(model_id: str, declared: object = None) -> str:
     return canonical_display_name(model_id)
 
 
-def is_derived_display_name(name: object, model_id: str) -> bool:
+def _python_is_derived_display_name(name: object, model_id: str) -> bool:
     """Whether a stored name is catalog-derived, so a repair may replace it.
 
     A name equal to the wire id, to a respelling of it, or to this wire's
@@ -171,7 +176,7 @@ def is_derived_display_name(name: object, model_id: str) -> bool:
     return bool(price) and _spelling_key(str(name)) == _spelling_key(price)
 
 
-def display_name_issues(name: object, model_id: str) -> list[str]:
+def _python_display_name_issues(name: object, model_id: str) -> list[str]:
     """Violations of the published display-name rule [] when conforming."""
     issues: list[str] = []
     if not isinstance(name, str) or not name.strip():
@@ -265,6 +270,41 @@ def wire_identity_conflicts(document: dict) -> list[dict]:
         for (access_id, wire), refs in bound.items()
         if wire and len(refs) > 1
     ]
+
+
+def _ascii_text(value: object) -> bool:
+    return value is None or (isinstance(value, str) and value.isascii())
+
+
+def canonical_display_name(value: object) -> str:
+    if _native is not None and isinstance(value, str) and value.isascii():
+        return _native.canonical_display_name(value)
+    return _python_canonical_display_name(value)
+
+
+def resolve_display_name(model_id: str, declared: object = None) -> str:
+    if (_native is not None and isinstance(model_id, str) and model_id.isascii()
+            and _ascii_text(declared)):
+        price = price_card_name(model_id)
+        if _ascii_text(price):
+            return _native.resolve_display_name(model_id, declared, price)
+    return _python_resolve_display_name(model_id, declared)
+
+
+def is_derived_display_name(name: object, model_id: str) -> bool:
+    if (_native is not None and isinstance(name, str) and name.isascii()
+            and isinstance(model_id, str) and model_id.isascii()):
+        price = price_card_name(model_id)
+        if _ascii_text(price):
+            return _native.is_derived_display_name(name, model_id, price)
+    return _python_is_derived_display_name(name, model_id)
+
+
+def display_name_issues(name: object, model_id: str) -> list[str]:
+    if (_native is not None and isinstance(name, str) and name.isascii()
+            and isinstance(model_id, str) and model_id.isascii()):
+        return list(_native.display_name_issues(name, model_id))
+    return _python_display_name_issues(name, model_id)
 
 
 __all__ = [

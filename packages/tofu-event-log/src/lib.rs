@@ -677,6 +677,106 @@ mod python_api {
         }
     }
 
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_storage_request_frame<'py>(
+        py: Python<'py>,
+        kind: &str,
+        operation: &str,
+        payload: &Bound<'py, PyAny>,
+        token: &str,
+        command_id: &Bound<'py, PyAny>,
+        priority: &str,
+        deadline_unix_ms: i64,
+        pooled: bool,
+        request_id: &str,
+        protocol_version: &str,
+        wire_payload: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let request = PyDict::new(py);
+        request.set_item("protocol", protocol_version)?;
+        request.set_item("request_id", request_id)?;
+        request.set_item("auth", token)?;
+        request.set_item("kind", kind)?;
+        request.set_item("operation", operation)?;
+        request.set_item("payload", wire_payload.call1((payload,))?)?;
+        request.set_item("deadline_unix_ms", deadline_unix_ms)?;
+        if kind == "command" {
+            request.set_item("command_id", command_id)?;
+            request.set_item("priority", priority)?;
+        }
+        if pooled {
+            request.set_item("keep_alive", true)?;
+        }
+        Ok(request)
+    }
+
+    #[pyfunction]
+    pub fn parse_committed_command_result<'py>(
+        py: Python<'py>,
+        result: &Bound<'py, PyAny>,
+        contract: &str,
+    ) -> PyResult<(&'static str, String, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        let Ok(mapping) = result.cast::<PyDict>() else {
+            return Ok((
+                "plain",
+                String::new(),
+                result.clone(),
+                py.None().into_bound(py),
+            ));
+        };
+        let Some(version) = mapping.get_item("_storageCommitContract")? else {
+            return Ok((
+                "plain",
+                String::new(),
+                result.clone(),
+                py.None().into_bound(py),
+            ));
+        };
+        if version.extract::<String>().ok().as_deref() != Some(contract) {
+            return Ok((
+                "error",
+                "Storage committed-event envelope version mismatch".to_owned(),
+                py.None().into_bound(py),
+                py.None().into_bound(py),
+            ));
+        }
+        let events = match mapping.get_item("events")? {
+            Some(value) => value,
+            None => {
+                return Ok((
+                    "error",
+                    "Malformed storage committed-event envelope".to_owned(),
+                    py.None().into_bound(py),
+                    py.None().into_bound(py),
+                ));
+            }
+        };
+        let Ok(events_list) = events.cast::<PyList>() else {
+            return Ok((
+                "error",
+                "Malformed storage committed-event envelope".to_owned(),
+                py.None().into_bound(py),
+                py.None().into_bound(py),
+            ));
+        };
+        for event in events_list.iter() {
+            if !event.is_instance_of::<PyDict>() {
+                return Ok((
+                    "error",
+                    "Malformed storage committed-event envelope".to_owned(),
+                    py.None().into_bound(py),
+                    py.None().into_bound(py),
+                ));
+            }
+        }
+        let value = match mapping.get_item("value")? {
+            Some(value) => value,
+            None => py.None().into_bound(py),
+        };
+        Ok(("value", String::new(), value, events))
+    }
+
     #[pymodule]
     fn tofu_event_log(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(read_event_rows, module)?)?;
@@ -693,6 +793,8 @@ mod python_api {
         module.add_function(wrap_pyfunction!(capture_event_batch_failure, module)?)?;
         module.add_function(wrap_pyfunction!(select_earliest_failure, module)?)?;
         module.add_function(wrap_pyfunction!(barrier_failure, module)?)?;
+        module.add_function(wrap_pyfunction!(build_storage_request_frame, module)?)?;
+        module.add_function(wrap_pyfunction!(parse_committed_command_result, module)?)?;
         Ok(())
     }
 }

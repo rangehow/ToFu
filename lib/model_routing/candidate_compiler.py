@@ -323,6 +323,7 @@ def _compile_candidates(
         rejections=rejections,
         one_authorization_witness=one_authorization_witness,
         account_quota=account_quota,
+        streaming=max_candidates is not None,
     ), max_candidates=max_candidates, key=lambda candidate: candidate.score)
 
 
@@ -339,25 +340,9 @@ def _rank_candidates(candidates: Iterable[RouteCandidate], *, max_candidates, ke
     return heapq.nsmallest(max_candidates, candidates, key=key)
 
 
-def _iter_candidates(
-    idx: Mapping[str, Any],
-    selection: NativeModelSelection,
-    *,
-    policy: RoutePolicy | None = None,
-    health: RouteHealthRegistry | None = None,
-    excluded_deployment_ids: Sequence[str] = (),
-    excluded_connection_ids: Sequence[str] = (),
-    excluded_credential_ids: Sequence[str] = (),
-    rejections: dict[str, int] | None = None,
-    one_authorization_witness: bool = False,
-    account_quota: Mapping[str, Mapping[str, Any]] | None = None,
-) -> Iterator[RouteCandidate]:
-    policy = policy or RoutePolicy()
-    excluded_deployments = set(excluded_deployment_ids)
-    excluded_connections = set(excluded_connection_ids)
-    excluded_credentials = set(excluded_credential_ids)
-    preferred_provider_id = selection.preferred_provider_id
-
+def _resolve_targets(
+    idx: Mapping[str, Any], selection: NativeModelSelection,
+) -> tuple[list[dict[str, Any]], ModelRef | None]:
     target_offerings: list[dict[str, Any]] = []
     target_model: ModelRef | None = selection.model
     if selection.provider_offering is not None:
@@ -384,6 +369,28 @@ def _iter_candidates(
         target_offerings = idx["offerings_by_model"].get(resolved, [])
     else:
         raise ModelRoutingError("model selection is empty")
+    return target_offerings, target_model
+
+
+def _python_iter_candidates(
+    idx: Mapping[str, Any],
+    selection: NativeModelSelection,
+    *,
+    policy: RoutePolicy | None = None,
+    health: RouteHealthRegistry | None = None,
+    excluded_deployment_ids: Sequence[str] = (),
+    excluded_connection_ids: Sequence[str] = (),
+    excluded_credential_ids: Sequence[str] = (),
+    rejections: dict[str, int] | None = None,
+    one_authorization_witness: bool = False,
+    account_quota: Mapping[str, Mapping[str, Any]] | None = None,
+) -> Iterator[RouteCandidate]:
+    policy = policy or RoutePolicy()
+    excluded_deployments = set(excluded_deployment_ids)
+    excluded_connections = set(excluded_connection_ids)
+    excluded_credentials = set(excluded_credential_ids)
+    preferred_provider_id = selection.preferred_provider_id
+    target_offerings, target_model = _resolve_targets(idx, selection)
 
     def reject(reason: str) -> None:
         # Fixed reason codes only: no credential, endpoint or caller content.
@@ -658,6 +665,9 @@ def _eligible_accounts(idx, account_fingerprints):
             list(account_fingerprints), time.time())
     return _python_eligible_accounts(idx, account_fingerprints)
 
+_CREDENTIAL_AUTHORIZATION_ORACLE = None
+
+
 def _credential_authorization(
     credential: Mapping[str, Any],
     *,
@@ -684,3 +694,67 @@ def _credential_authorization(
     return _python_credential_authorization(
         credential, connection_id=connection_id, model_ref=model_ref,
         wire_model_id=wire_model_id, revoked_grants=revoked_grants)
+
+def _iter_candidates(
+    idx: Mapping[str, Any],
+    selection: NativeModelSelection,
+    *,
+    policy: RoutePolicy | None = None,
+    health: RouteHealthRegistry | None = None,
+    excluded_deployment_ids: Sequence[str] = (),
+    excluded_connection_ids: Sequence[str] = (),
+    excluded_credential_ids: Sequence[str] = (),
+    rejections: dict[str, int] | None = None,
+    one_authorization_witness: bool = False,
+    account_quota: Mapping[str, Mapping[str, Any]] | None = None,
+    streaming: bool = False,
+) -> Iterator[RouteCandidate]:
+    # A test or embedder may instrument the credential gate; honoring the
+    # replacement keeps that observability seam exact.
+    if (_native is None or streaming
+            or _credential_authorization is not _CREDENTIAL_AUTHORIZATION_ORACLE):
+        yield from _python_iter_candidates(
+            idx, selection, policy=policy, health=health,
+            excluded_deployment_ids=excluded_deployment_ids,
+            excluded_connection_ids=excluded_connection_ids,
+            excluded_credential_ids=excluded_credential_ids,
+            rejections=rejections,
+            one_authorization_witness=one_authorization_witness,
+            account_quota=account_quota)
+        return
+    policy = policy or RoutePolicy()
+    target_offerings, target_model = _resolve_targets(idx, selection)
+    now = time.time()
+    quota_ranks = {}
+    if account_quota:
+        for account_id, snapshot in account_quota.items():
+            quota_ranks[str(account_id)] = _account_quota_rank(snapshot, now)
+    health_state = None
+    if health is not None:
+        from types import SimpleNamespace
+        def health_state(provider, deployment, connection, credential, account_id):
+            return health.candidate_state(SimpleNamespace(
+                provider=provider, deployment=deployment, connection=connection,
+                credential=credential, subscription_account_id=account_id))
+    from .operations import OPENAI_OPERATION_PROTOCOLS, protocols_for_capability
+    def dispatch_ok(offering, required):
+        capabilities = {cap for cap in offering['capabilities']
+                        if protocols_for_capability(cap) != OPENAI_OPERATION_PROTOCOLS}
+        return set(required).issubset(capabilities)
+    specs = _native.iter_candidate_specs(
+        idx, target_offerings,
+        None if target_model is None else (target_model.creator_id, target_model.model_id),
+        None if selection.provider_offering is None else selection.provider_offering.provider_id,
+        selection.preferred_provider_id or '',
+        sorted(policy.required_capabilities), policy.required_context,
+        sorted(policy.required_protocols), policy.cache_affinity_connection_id,
+        list(excluded_deployment_ids), list(excluded_connection_ids),
+        list(excluded_credential_ids), one_authorization_witness,
+        health_state, quota_ranks, rejections,
+        policy.max_input_price, policy.max_output_price, policy.price_currency,
+        dispatch_ok, now)
+    for spec in specs:
+        yield RouteCandidate(**spec)
+
+
+_CREDENTIAL_AUTHORIZATION_ORACLE = _credential_authorization

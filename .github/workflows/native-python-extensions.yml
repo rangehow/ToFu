@@ -68,4 +68,5 @@ jobs:
             tests/model_routing/test_display_names_native_parity.py \
             tests/model_routing/test_candidate_helpers_native_parity.py \
             tests/model_routing/test_credential_authorization_native_parity.py \
+            tests/model_routing/test_candidate_traversal_native_parity.py \
             tests/llm_dispatch/test_url_native_parity.py

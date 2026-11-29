@@ -826,8 +826,10 @@ record it as scheduling parallelism, never admission. `packages/tofu-front-rs/ho
 now supplies a tested foundation: a hyper listener, local `/healthz`, static
 assets, a streaming reverse proxy to the retained Python application, and —
 when `TOFU_PUSH_SECRET` names the Python bridge secret — native `/api/push`
-sockets through `tofu-front-push`. It is **not selected**: auth, identity,
-conversation SSE and the parity gaps recorded in the manifest remain before a
+sockets through `tofu-front-push`. The SSE transport is conformance-tested
+against a chunked upstream: the first event reaches the client before the
+upstream's later pause. It is **not selected**: auth, identity, conversation
+SSE ownership and the parity gaps recorded in the manifest remain before a
 front-door cutover.
 
 **Phase 7, generator part: started 2026-11-18.** `packages/tofu-xtask`

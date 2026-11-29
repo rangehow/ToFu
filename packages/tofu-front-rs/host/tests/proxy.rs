@@ -177,3 +177,53 @@ async fn a_missing_index_falls_back_to_the_upstream() {
     let _ = std::fs::remove_dir_all(root);
     server.abort();
 }
+
+#[tokio::test]
+async fn streams_sse_chunks_before_the_upstream_finishes() {
+    use std::time::{Duration, Instant};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 1024];
+        let _ = stream.read(&mut request).await;
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        stream.write_all(b"data: one\n\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        stream.write_all(b"data: two\n\n").await.unwrap();
+        let _ = stream.shutdown().await;
+    });
+    let root = std::env::temp_dir().join(format!("tofu-front-sse-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let address = host(upstream, root.clone()).await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            b"GET /api/v4/conversations/one/events HTTP/1.1\r\nHost: front\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let mut first = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !String::from_utf8_lossy(&first).contains("data: one") {
+        let read = client.read(&mut chunk).await.unwrap();
+        assert!(read > 0, "front closed before the first event");
+        first.extend_from_slice(&chunk[..read]);
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "the first SSE event was buffered behind the upstream's 600 ms pause"
+        );
+    }
+    assert!(String::from_utf8_lossy(&first).contains("text/event-stream"));
+    let mut rest = Vec::new();
+    client.read_to_end(&mut rest).await.unwrap();
+    assert!(String::from_utf8_lossy(&rest).contains("data: two"));
+    let _ = std::fs::remove_dir_all(root);
+    server.abort();
+}

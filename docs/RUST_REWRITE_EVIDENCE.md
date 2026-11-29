@@ -828,7 +828,8 @@ assets, a streaming reverse proxy to the retained Python application, and —
 when `TOFU_PUSH_SECRET` names the Python bridge secret — native `/api/push`
 sockets through `tofu-front-push`. The SSE transport is conformance-tested
 against a chunked upstream: the first event reaches the client before the
-upstream's later pause. The auth boundary now has its signed peer claim:
+upstream's later pause, and a downstream disconnect closes the upstream stream
+instead of leaking it. The auth boundary now has its signed peer claim:
 the host signs the real client for a trusted proxy and Python verifies it
 behind `TOFU_BEHIND_TRUSTED_PROXY`, failing closed rather than trusting the
 loopback socket. Credential validation, scopes and conversation SSE ownership

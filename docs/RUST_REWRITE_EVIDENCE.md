@@ -2469,9 +2469,10 @@ Two Phase 5 leaf owners have complete Rust ports. Neither depends on Phase 0.
 The MCP client is selectable now: `lib.mcp.client._state.local_bridge` builds
 `RustMCPBridge` when `TOFU_MCP_HOST_BIN` names `tofu-mcp-host` or a packaged
 `tofu-mcp-host` is on `PATH`, and keeps the Python bridge otherwise. The
-conversation-sync cursor codec now has a native implementation in
-`packages/tofu-conversation-sync` (PyO3); `lib/conversation_sync/cursor.py`
-prefers it and keeps the Python oracle as fallback. The channel stdio link
+conversation-sync cursor codec and cancellation envelope now have native
+implementations in `packages/tofu-conversation-sync` (PyO3);
+`lib/conversation_sync/cursor.py` and `worker_control.py` prefer them and keep
+the Python oracles as fallback. The channel stdio link
 remains unwired. The Python owners remain the oracle and production path until
 their cutovers delete them.
 

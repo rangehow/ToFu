@@ -63,6 +63,8 @@ async fn host(upstream: std::net::SocketAddr, static_root: PathBuf) -> std::net:
         listen: "127.0.0.1:0".parse().unwrap(),
         upstream: format!("http://{upstream}").parse().unwrap(),
         static_root,
+        push_secret: None,
+        push_bridge: None,
     };
     let host = FrontHost::new(config).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

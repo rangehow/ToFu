@@ -2476,7 +2476,10 @@ implementations in `packages/tofu-conversation-sync` (PyO3);
 `execution_identity.py` prefer them and keep the Python oracles as fallback.
 Three model-routing leaves (`wire_grants.py`, `offering_metadata.py` and the
 cell derivation of `authorization_diff.py`) now have native implementations in
-`packages/tofu-model-routing` (PyO3) with the same oracle/fallback split. The channel stdio link remains unwired. The Python
+`packages/tofu-model-routing` (PyO3) with the same oracle/fallback split.
+`.github/workflows/native-python-extensions.yml` builds both extensions and
+runs their seven native parity suites (134 tests) on every change to either
+owner. The channel stdio link remains unwired. The Python
 owners remain the oracle and production path until their cutovers delete them.
 
 | Owner | Rust port | Python binding (parity seam) | Parity evidence |

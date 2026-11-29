@@ -201,6 +201,7 @@ see [SDK project retirement](DEVELOPER_RUNTIME.md) for the lifetime boundary.
 | `packages/tofu-conversation-sync/` | standalone abi3 wheel | lazy native conversation-sync leaves (cursor codec, cancellation envelope, identity/settings filters, stored Turn-image decoding); Python oracle fallback | member `Cargo.toml` |
 | `packages/tofu-model-routing/` | standalone abi3 wheel | lazy native model-routing leaves (wire grants, Offering metadata, access-matrix cells, ASCII display names, candidate quota/pricing/account checks and credential authorization); Python oracle fallback | member `Cargo.toml` |
 | `packages/tofu-llm-dispatch/` | standalone abi3 wheel | lazy native URL locality and serving-location classification; Python CIDR/non-ASCII fallback | member `Cargo.toml` |
+| `packages/tofu-scheduler/` | standalone abi3 wheel | lazy native cron matching/description; Python validation and datetime walk | member `Cargo.toml` |
 | `packages/tofu-contracts/` | standalone crate, no runtime consumer yet | serde types generated from `contracts/api_v1.yaml` and `contracts/events_v1.json` (Rust rewrite Phase 0) | member `Cargo.toml`; [`packages/tofu-contracts/AGENTS.md`](../packages/tofu-contracts/AGENTS.md) |
 | `packages/tofu-xtask/` | standalone build tool, not shipped | contract generators: Rust, TypeScript and Python outputs of `api_v1.yaml`, `events_v1.json`, `storage_operations_v1.json` (Rust rewrite Phase 7) | member `Cargo.toml`; [`packages/tofu-xtask/AGENTS.md`](../packages/tofu-xtask/AGENTS.md) |
 | `packages/tofu-workspace/` | standalone prototype | native immutable workspace revisions, WIP and checkout; no application/Git dependency | [`NATIVE_WORKSPACE.md`](NATIVE_WORKSPACE.md) |
@@ -266,7 +267,7 @@ names the implemented physical executor and remaining domain integrations.
 
 `tofu-repo-kernel` builds independently of the shared uv workspace. Source builds
 require Rust; platform-wheel consumers do not. The PyO3 conversation-sync and
-model-routing and llm-dispatch crates also build independently with their member `Cargo.toml`;
+model-routing, llm-dispatch and scheduler crates also build independently with their member `Cargo.toml`;
 `uv build --wheel packages/<name>` produces their abi3 wheels, and
 `.github/workflows/native-python-extensions.yml` installs them and runs the
 native parity suites. Their Python owners import the extension when present and

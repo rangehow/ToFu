@@ -2482,7 +2482,8 @@ canonicalization and the candidate-compiler eligibility/ranking helpers
 implementations in `packages/tofu-model-routing` (PyO3) with the same
 oracle/fallback split. The LLM dispatch URL helpers and
 serving-locality decision now have a native implementation in
-`packages/tofu-llm-dispatch` (PyO3).
+`packages/tofu-llm-dispatch` (PyO3). Scheduler cron matching and description
+now have a native implementation in `packages/tofu-scheduler` (PyO3).
 `.github/workflows/native-python-extensions.yml` builds all three extensions and
 runs their twelve native parity suites (955 tests) on every change to any of
 these owners. The channel stdio link remains unwired. The Python
@@ -2495,6 +2496,7 @@ owners remain the oracle and production path until their cutovers delete them.
 | Conversation-sync leaves (`lib/conversation_sync/`: cursor codec, cancellation envelope, attempt identity, public settings, execution-identity filters/binding, stored Turn-image decoding) | `packages/tofu-conversation-sync` (PyO3 abi3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (14); native parity (145); snapshot/turn-image integration (255) |
 | Model-routing leaves (`lib/model_routing/wire_grants.py`, `offering_metadata.py`, `authorization_diff.py` cell derivation, ASCII `display_names.py` canonicalization, candidate-compiler eligibility/ranking helpers including credential authorization) | `packages/tofu-model-routing` (PyO3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (11); native parity (955); inheritance/metadata suites (26); probe/automation suites (88 passed, 70 skipped); display rule (32 passed); candidate compiler suites (130 passed); credential authorization (8 passed) |
 | LLM dispatch URL locality (`lib/llm_dispatch/discovery/_url.py`, `lib/model_routing/serving_locality.py`) | `packages/tofu-llm-dispatch` (PyO3) | `_url.py` keeps the Python CIDR environment/cache and non-ASCII fallback; `serving_locality.py` delegates | `cargo test` (5); native parity (574) |
+| Scheduler cron (`lib/scheduler/cron.py` matching and description) | `packages/tofu-scheduler` (PyO3) | Python keeps validation and `next_cron_run`; ASCII matching/description delegate | `cargo test` (3); native parity (138) |
 
 ### MCP client: what the port keeps
 

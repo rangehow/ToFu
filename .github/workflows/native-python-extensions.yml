@@ -6,12 +6,15 @@ on:
       - 'packages/tofu-conversation-sync/**'
       - 'packages/tofu-model-routing/**'
       - 'packages/tofu-llm-dispatch/**'
+      - 'packages/tofu-scheduler/**'
       - 'lib/conversation_sync/**'
       - 'lib/model_routing/**'
       - 'lib/llm_dispatch/**'
+      - 'lib/scheduler/**'
       - 'tests/conversation_sync/test_*native_parity.py'
       - 'tests/model_routing/test_*native_parity.py'
       - 'tests/llm_dispatch/test_*native_parity.py'
+      - 'tests/scheduler/test_*native_parity.py'
       - '.github/workflows/native-python-extensions.yml'
   push:
     branches: [main, master]
@@ -19,12 +22,15 @@ on:
       - 'packages/tofu-conversation-sync/**'
       - 'packages/tofu-model-routing/**'
       - 'packages/tofu-llm-dispatch/**'
+      - 'packages/tofu-scheduler/**'
       - 'lib/conversation_sync/**'
       - 'lib/model_routing/**'
       - 'lib/llm_dispatch/**'
+      - 'lib/scheduler/**'
       - 'tests/conversation_sync/test_*native_parity.py'
       - 'tests/model_routing/test_*native_parity.py'
       - 'tests/llm_dispatch/test_*native_parity.py'
+      - 'tests/scheduler/test_*native_parity.py'
       - '.github/workflows/native-python-extensions.yml'
 
 permissions:
@@ -50,6 +56,7 @@ jobs:
           uv build --wheel --out-dir /tmp/native-dist packages/tofu-conversation-sync
           uv build --wheel --out-dir /tmp/native-dist packages/tofu-model-routing
           uv build --wheel --out-dir /tmp/native-dist packages/tofu-llm-dispatch
+          uv build --wheel --out-dir /tmp/native-dist packages/tofu-scheduler
       - name: Install application test dependencies and the native wheels
         run: |
           python -m pip install '.[test]'
@@ -69,4 +76,5 @@ jobs:
             tests/model_routing/test_candidate_helpers_native_parity.py \
             tests/model_routing/test_credential_authorization_native_parity.py \
             tests/model_routing/test_candidate_traversal_native_parity.py \
-            tests/llm_dispatch/test_url_native_parity.py
+            tests/llm_dispatch/test_url_native_parity.py \
+            tests/scheduler/test_cron_native_parity.py

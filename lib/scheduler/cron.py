@@ -2,6 +2,11 @@
 
 from datetime import datetime, timedelta
 
+try:
+    import tofu_scheduler as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 
 def validate_cron_expression(cron_expr):
     """Validate supported five-field cron syntax and return parsed field sets.
@@ -61,7 +66,7 @@ def _parse_cron_field(field, min_val, max_val):
     return values
 
 
-def cron_matches(cron_expr, dt=None):
+def _python_cron_matches(cron_expr, dt=None):
     """Check if a datetime matches a cron expression.
 
     Format: minute hour day_of_month month day_of_week
@@ -136,7 +141,7 @@ def next_cron_run(cron_expr, from_dt=None, max_lookahead_days=366):
     return None
 
 
-def describe_cron(cron_expr):
+def _python_describe_cron(cron_expr):
     """Human-readable description of a cron expression.
 
     Handles minute/hour lists and ranges so multi-time schedules like
@@ -198,3 +203,18 @@ def describe_cron(cron_expr):
 
 
 __all__ = ['cron_matches', 'next_cron_run', 'describe_cron']
+
+def cron_matches(cron_expr, dt=None):
+    if _native is not None and isinstance(cron_expr, str) and cron_expr.isascii():
+        if dt is None:
+            dt = datetime.now()
+        return _native.cron_matches(
+            cron_expr, dt.minute, dt.hour, dt.day, dt.month, dt.weekday())
+    return _python_cron_matches(cron_expr, dt)
+
+
+def describe_cron(cron_expr):
+    if _native is not None and isinstance(cron_expr, str) and cron_expr.isascii():
+        return _native.describe_cron(cron_expr)
+    return _python_describe_cron(cron_expr)
+

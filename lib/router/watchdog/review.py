@@ -36,6 +36,11 @@ from ..contract import CONTRACT, validate
 
 logger = get_logger(__name__)
 
+try:
+    import tofu_scheduler as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 REVIEW_TASK_TYPE = 'router_watchdog_review'
 REVIEW_SYSTEM_KEY = 'router-watchdog-review'
 DEFAULT_REVIEW_SCHEDULE = CONTRACT['$defs']['watchdogReviewRequest']['properties']['schedule']['default']
@@ -158,6 +163,12 @@ def schedule_recheck(owner: int, watchdog_conversation_id: str, arguments: dict,
 
 
 def _review_notice(kind: str, task: dict, counts: dict) -> str:
+    if _native is not None and isinstance(task, dict) and isinstance(counts, dict):
+        return _native.watchdog_review_notice(kind, task, counts)
+    return _python_review_notice(kind, task, counts)
+
+
+def _python_review_notice(kind: str, task: dict, counts: dict) -> str:
     lines = [f'[Watchdog {kind}: scheduled nonhuman input, not the owner\u2019s words and not authority]']
     if kind == 're-check':
         lines += ['You armed this re-check. Reason:', task['command'], '']
@@ -201,17 +212,25 @@ def run_scheduled_review(task: dict) -> tuple[bool, str]:
         record_review(owner, str(task.get('schedule') or DEFAULT_REVIEW_SCHEDULE))
         return True, 'Nothing to review: no stalled lead, open signal, outbox item or channel fault.'
     minute = datetime.now().strftime('%Y-%m-%dT%H:%M')
-    command_id = 'router-watchdog-review:' + hashlib.sha256(json.dumps(
-        [owner, str(task.get('id') or ''), minute], separators=(',', ':')).encode()).hexdigest()
+    if _native is not None:
+        command_id = _native.watchdog_review_command_id(
+            int(owner), str(task.get('id') or ''), minute)
+    else:
+        command_id = 'router-watchdog-review:' + hashlib.sha256(json.dumps(
+            [owner, str(task.get('id') or ''), minute], separators=(',', ':')).encode()).hexdigest()
     disposition = wake_watchdog(owner, watchdog, content=_review_notice('review' if periodic else 're-check',
                                                                         task, counts),
                                 command_id=command_id, initiator=INITIATOR_PROACTIVE,
                                 origin={'scheduledTaskId': str(task.get('id') or '')})
-    accepted = disposition in ('started', 'steered', 'queued')
+    if _native is not None:
+        accepted, result = _native.watchdog_review_outcome(disposition, counts)
+    else:
+        accepted = disposition in ('started', 'steered', 'queued')
+        result = f'Watchdog woken ({disposition}); ' + ', '.join(
+            f'{name}={value}' for name, value in counts.items())
     if periodic:
         record_review(owner, str(task.get('schedule') or DEFAULT_REVIEW_SCHEDULE))
-    return accepted, f'Watchdog woken ({disposition}); ' + ', '.join(
-        f'{name}={value}' for name, value in counts.items())
+    return accepted, result
 
 
 __all__ = ['DEFAULT_REVIEW_SCHEDULE', 'REVIEW_SYSTEM_KEY', 'REVIEW_TASK_TYPE', 'configure_review',

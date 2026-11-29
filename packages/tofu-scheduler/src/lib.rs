@@ -8,7 +8,7 @@ pub mod proactive;
 #[cfg(feature = "python")]
 mod python_api {
     use pyo3::prelude::*;
-    use pyo3::types::{PyDict, PyModule, PySet};
+    use pyo3::types::{PyDict, PyModule, PySet, PyString};
 
     use crate::cron;
     use crate::manager;
@@ -662,6 +662,104 @@ mod python_api {
         crate::proactive::derive_scheduled_condition_kind(task_type, condition_command)
     }
 
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll_append_request<'py>(
+        py: Python<'py>,
+        task_id: &str,
+        decision: &str,
+        reason: &str,
+        model: &str,
+        tokens_used: i64,
+        status_snapshot: &str,
+        execution_task_id: &str,
+        tier: &str,
+        predicate_matched: i64,
+        llm_agreed: i64,
+        user_id: i64,
+        now_text: &str,
+    ) -> PyResult<(String, Bound<'py, PyDict>, String)> {
+        let payload = PyDict::new(py);
+        payload.set_item("task_id", task_id)?;
+        payload.set_item("user_id", user_id)?;
+        payload.set_item("poll_time", now_text)?;
+        payload.set_item("decision", decision)?;
+        payload.set_item("reason", reason)?;
+        payload.set_item("status_snapshot", status_snapshot)?;
+        payload.set_item("model", model)?;
+        payload.set_item("tokens_used", tokens_used)?;
+        payload.set_item("execution_task_id", execution_task_id)?;
+        payload.set_item("tier", tier)?;
+        payload.set_item("predicate_matched", predicate_matched)?;
+        payload.set_item("llm_agreed", llm_agreed)?;
+        Ok((
+            "scheduler.poll.append".to_owned(),
+            payload,
+            format!("scheduler.poll:{task_id}:{now_text}"),
+        ))
+    }
+
+    #[pyfunction]
+    #[allow(clippy::type_complexity)]
+    pub fn proactive_turn_request<'py>(
+        py: Python<'py>,
+        task: &Bound<'py, PyAny>,
+        now_text: &str,
+    ) -> PyResult<Option<(String, Bound<'py, PyDict>, Bound<'py, PyAny>, i64, String)>> {
+        let target = get_or_none(task, "target_conv_id")?
+            .map(|value| value.str().map(|text| text.to_string_lossy().into_owned()))
+            .transpose()?
+            .unwrap_or_default();
+        if target.is_empty() {
+            return Ok(None);
+        }
+        let instruction = get_or_none(task, "command")?
+            .map(|value| value.str().map(|text| text.to_string_lossy().into_owned()))
+            .transpose()?
+            .unwrap_or_default();
+        if instruction.is_empty() {
+            return Ok(None);
+        }
+        let poll_count: i64 = get_or_none(task, "poll_count")?
+            .and_then(|value| {
+                if value.is_truthy().unwrap_or(false) {
+                    value.extract::<i64>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let task_id = get_or_none(task, "id")?
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("id"))?
+            .str()?
+            .to_string_lossy()
+            .into_owned();
+        let name = get_or_none(task, "name")?
+            .map(|value| value.str().map(|text| text.to_string_lossy().into_owned()))
+            .transpose()?
+            .unwrap_or_default();
+        let content = format!(
+            "⏰ **[Proactive Agent — Poll #{}]** \"{name}\"\n\n{instruction}",
+            poll_count + 1
+        );
+        let message = PyDict::new(py);
+        message.set_item("role", "user")?;
+        message.set_item("content", content)?;
+        message.set_item("timestamp", now_text)?;
+        message.set_item("_proactive", true)?;
+        message.set_item("_proactiveTaskId", &task_id)?;
+        let tools = get_or_none(task, "tools_config")?
+            .unwrap_or_else(|| PyString::new(py, "{}").into_any());
+        let user_id: i64 = py
+            .import("builtins")?
+            .getattr("int")?
+            .call1((get_or_none(task, "user_id")?
+                .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("user_id"))?,))?
+            .extract()?;
+        let command_id = format!("proactive:{task_id}:{}", poll_count + 1);
+        Ok(Some((target, message, tools, user_id, command_id)))
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -681,6 +779,8 @@ mod python_api {
         module.add_function(wrap_pyfunction!(execution_log_entry, module)?)?;
         module.add_function(wrap_pyfunction!(run_and_record, module)?)?;
         module.add_function(wrap_pyfunction!(reconcile_and_decide, module)?)?;
+        module.add_function(wrap_pyfunction!(poll_append_request, module)?)?;
+        module.add_function(wrap_pyfunction!(proactive_turn_request, module)?)?;
         module.add_function(wrap_pyfunction!(derive_condition_kind, module)?)?;
         module.add_function(wrap_pyfunction!(derive_scheduled_condition_kind, module)?)?;
         module.add_function(wrap_pyfunction!(claim_request, module)?)?;

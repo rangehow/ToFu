@@ -24,6 +24,11 @@ from lib.scheduler._shared import evaluate_predicate, predicate_audit_fields, re
 
 logger = get_logger(__name__)
 
+try:
+    import tofu_scheduler as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 
 def _scheduler_client(*, write: bool = False):
     from lib.storage import get_storage_client
@@ -203,16 +208,24 @@ def record_poll(task_id: str, decision: str, reason: str, model: str,
     """
     try:
         now = datetime.now().isoformat()
-        _scheduler_client(write=True).command(
-            'scheduler.poll.append', {
-                'task_id': task_id, 'user_id': int(user_id),
-                'poll_time': now,
-                'decision': decision, 'reason': reason,
-                'status_snapshot': status_snapshot, 'model': model,
-                'tokens_used': tokens_used, 'execution_task_id': execution_task_id,
-                'tier': tier, 'predicate_matched': predicate_matched,
-                'llm_agreed': llm_agreed,
-            }, f'scheduler.poll:{task_id}:{now}')
+        if _native is not None:
+            operation, payload, command_id = _native.poll_append_request(
+                task_id, decision, reason, model, int(tokens_used),
+                status_snapshot, execution_task_id, tier,
+                int(predicate_matched), int(llm_agreed), int(user_id), now)
+            _scheduler_client(write=True).command(
+                operation, payload, command_id)
+        else:
+            _scheduler_client(write=True).command(
+                'scheduler.poll.append', {
+                    'task_id': task_id, 'user_id': int(user_id),
+                    'poll_time': now,
+                    'decision': decision, 'reason': reason,
+                    'status_snapshot': status_snapshot, 'model': model,
+                    'tokens_used': tokens_used, 'execution_task_id': execution_task_id,
+                    'tier': tier, 'predicate_matched': predicate_matched,
+                    'llm_agreed': llm_agreed,
+                }, f'scheduler.poll:{task_id}:{now}')
     except Exception as e:
         logger.warning('[Proactive] Failed to record poll for task %s: %s', task_id, e, exc_info=True)
 
@@ -371,27 +384,36 @@ def execute_proactive_task(task: dict[str, Any]) -> str | None:
     logger.info('%s 🚀 Executing agent task in conv=%s (poll #%d triggered)',
                 log_prefix, target_conv, poll_count)
 
-    # Build the proactive-specific user message
-    user_message = {
-        'role': 'user',
-        'content': (
-            f'⏰ **[Proactive Agent — Poll #{poll_count + 1}]** '
-            f'"{task["name"]}"\n\n'
-            f'{instruction}'
-        ),
-        'timestamp': datetime.now().isoformat(),
-        '_proactive': True,
-        '_proactiveTaskId': task['id'],
-    }
+    if _native is not None:
+        request = _native.proactive_turn_request(
+            task, datetime.now().isoformat())
+        if request is None:
+            return None
+        target_conv, user_message, tools_config, user_id, command_id = request
+    else:
+        user_message = {
+            'role': 'user',
+            'content': (
+                f'⏰ **[Proactive Agent — Poll #{poll_count + 1}]** '
+                f'"{task["name"]}"\n\n'
+                f'{instruction}'
+            ),
+            'timestamp': datetime.now().isoformat(),
+            '_proactive': True,
+            '_proactiveTaskId': task['id'],
+        }
+        tools_config = task.get('tools_config', '{}')
+        user_id = int(task['user_id'])
+        command_id = (f'proactive:{task["id"]}:'
+                      f'{int(task.get("poll_count") or 0) + 1}')
 
     try:
         dispatch = dispatch_scheduled_turn(
             conversation_id=target_conv,
             user_message=user_message,
-            tools_config=task.get('tools_config', '{}'),
-            user_id=int(task['user_id']),
-            command_id=(f'proactive:{task["id"]}:'
-                        f'{int(task.get("poll_count") or 0) + 1}'),
+            tools_config=tools_config,
+            user_id=user_id,
+            command_id=command_id,
             log_prefix=log_prefix,
         )
     except Exception as exc:

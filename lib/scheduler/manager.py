@@ -797,6 +797,26 @@ class ScheduledTaskManager:
                     'the creator\'s lead can delete this task, or an agent holding code execution '
                     'can schedule it again from its own project.')
 
+        if _native is not None and task_type in _CODE_EXEC_TASK_TYPES:
+            try:
+                from lib.compat import get_shell_args
+
+                return _native.run_code_task(
+                    task_type, command, int(max_runtime), str(task.get("id") or ""),
+                    _task_process_principal(task, process_principal=process_principal),
+                    cwd, getattr(self, "_stop_event", None), get_shell_args,
+                    sys.executable, run_bounded_process)
+            except Exception as e:
+                logger.error(
+                    "[Scheduler] %s task failed %s: %s",
+                    task_type.capitalize(), command_log_fields(command), e,
+                    exc_info=True)
+                return (
+                    False,
+                    "Command execution error (see logs)"
+                    if task_type == "command"
+                    else "Python execution error (see logs)")
+
         if task_type == "command":
             try:
                 from lib.compat import get_shell_args

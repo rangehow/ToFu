@@ -16,6 +16,11 @@ from .domain import ModelRef, ModelRoutingError, NativeModelSelection
 from .health import RouteHealthRegistry
 from .selection_resolution import _indexes, _resolve_model_ref
 
+try:
+    import tofu_model_routing as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 
 @dataclass(frozen=True, slots=True)
 class RoutePolicy:
@@ -58,7 +63,7 @@ class RouteCandidate:
         return str(self.provider["provider_id"])
 
 
-def _account_quota_rank(
+def _python_account_quota_rank(
     snapshot: Mapping[str, Any] | None, now: float,
 ) -> tuple[bool, int]:
     """One account's quota projection as (exhausted, rank).
@@ -94,7 +99,7 @@ def _account_quota_rank(
     return False, 0
 
 
-def _eligible_accounts(
+def _python_eligible_accounts(
     idx: Mapping[str, Any], account_fingerprints: tuple[str, ...],
 ) -> list[tuple[str, bool]]:
     """Inventory accounts authorized for this wire, default first, stable order.
@@ -116,7 +121,7 @@ def _eligible_accounts(
     return [(row["account_id"], bool(row.get("is_default"))) for row in rows]
 
 
-def _pricing_allowed(offering: Mapping[str, Any], policy: RoutePolicy) -> bool:
+def _python_pricing_allowed(offering: Mapping[str, Any], policy: RoutePolicy) -> bool:
     if policy.max_input_price is None and policy.max_output_price is None:
         return True
     pricing = offering.get("actual_pricing")
@@ -629,3 +634,26 @@ def compile_model_fallback_candidates(
         original_provider_id=original_provider_id, excluded_models=excluded_models,
         max_candidates=max_candidates, account_quota=account_quota,
     )
+
+def _account_quota_rank(snapshot, now):
+    if _native is not None and (snapshot is None or isinstance(snapshot, Mapping)):
+        return _native.account_quota_rank(snapshot, float(now))
+    return _python_account_quota_rank(snapshot, now)
+
+
+def _pricing_allowed(offering, policy):
+    if (_native is not None and isinstance(offering, Mapping)
+            and isinstance(policy.price_currency, str)):
+        pricing = offering.get("actual_pricing")
+        if isinstance(pricing, Mapping) and isinstance(pricing, dict):
+            return _native.pricing_allowed(
+                offering, policy.max_input_price, policy.max_output_price,
+                policy.price_currency)
+    return _python_pricing_allowed(offering, policy)
+
+def _eligible_accounts(idx, account_fingerprints):
+    if _native is not None:
+        return _native.eligible_accounts(
+            idx["document"].get("subscription_accounts", ()),
+            list(account_fingerprints), time.time())
+    return _python_eligible_accounts(idx, account_fingerprints)

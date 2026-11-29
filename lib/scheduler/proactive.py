@@ -385,11 +385,22 @@ def execute_proactive_task(task: dict[str, Any]) -> str | None:
                 log_prefix, target_conv, poll_count)
 
     if _native is not None:
-        request = _native.proactive_turn_request(
-            task, datetime.now().isoformat())
-        if request is None:
+        try:
+            dispatched = _native.run_proactive_turn(
+                task, datetime.now().isoformat(), log_prefix,
+                dispatch_scheduled_turn)
+        except Exception as exc:
+            logger.error('%s Scheduled turn dispatch failed: %s', log_prefix,
+                         exc, exc_info=True)
             return None
-        target_conv, user_message, tools_config, user_id, command_id = request
+        if dispatched is None:
+            return None
+        disposition, task_id = dispatched
+        if disposition != 'started':
+            logger.info('%s Scheduled turn not started (%s)',
+                        log_prefix, disposition)
+            return None
+        return task_id
     else:
         user_message = {
             'role': 'user',

@@ -905,6 +905,36 @@ mod python_api {
         Ok(fields)
     }
 
+    #[pyfunction]
+    pub fn run_proactive_turn(
+        py: Python<'_>,
+        task: &Bound<'_, PyAny>,
+        now_text: &str,
+        log_prefix: &str,
+        dispatch: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<(String, String)>> {
+        let Some(request) = proactive_turn_request(py, task, now_text)? else {
+            return Ok(None);
+        };
+        let (conversation_id, user_message, tools_config, user_id, command_id) = request;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("conversation_id", conversation_id)?;
+        kwargs.set_item("user_message", user_message)?;
+        kwargs.set_item("tools_config", tools_config)?;
+        kwargs.set_item("user_id", user_id)?;
+        kwargs.set_item("command_id", command_id)?;
+        kwargs.set_item("log_prefix", log_prefix)?;
+        let result = dispatch.call((), Some(&kwargs))?;
+        let disposition = attr_or_none(&result, "disposition")?
+            .and_then(|value| value.extract::<String>().ok())
+            .unwrap_or_default();
+        let task_id = attr_or_none(&result, "task_id")?
+            .map(|value| value.str().map(|text| text.to_string_lossy().into_owned()))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Some((disposition, task_id)))
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -927,6 +957,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(poll_append_request, module)?)?;
         module.add_function(wrap_pyfunction!(proactive_turn_request, module)?)?;
         module.add_function(wrap_pyfunction!(run_code_task, module)?)?;
+        module.add_function(wrap_pyfunction!(run_proactive_turn, module)?)?;
         module.add_function(wrap_pyfunction!(run_prompt_task, module)?)?;
         module.add_function(wrap_pyfunction!(poll_update_fields, module)?)?;
         module.add_function(wrap_pyfunction!(execution_update_fields, module)?)?;

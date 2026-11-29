@@ -553,6 +553,28 @@ mod python_api {
         }
     }
 
+    #[pyfunction]
+    pub fn run_and_record(
+        py: Python<'_>,
+        task: &Bound<'_, PyAny>,
+        execute: &Bound<'_, PyAny>,
+        client: &Bound<'_, PyAny>,
+        now_provider: &Bound<'_, PyAny>,
+        append_log: &Bound<'_, PyAny>,
+    ) -> PyResult<(bool, String)> {
+        let executed = execute.call1((task,))?;
+        let executed = executed.cast::<pyo3::types::PyTuple>()?;
+        let success: bool = executed.get_item(0)?.extract()?;
+        let result: String = executed.get_item(1)?.extract()?;
+        let now_text: String = now_provider.call0()?.extract()?;
+        let (operation, payload, command_id) =
+            run_result_request(py, task, success, &result, &now_text)?;
+        client.call_method1("command", (operation, payload, command_id))?;
+        let entry = execution_log_entry(py, task, success, &result, &now_text)?;
+        append_log.call1((entry,))?;
+        Ok((success, result))
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -570,6 +592,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(thread_name, module)?)?;
         module.add_function(wrap_pyfunction!(run_result_request, module)?)?;
         module.add_function(wrap_pyfunction!(execution_log_entry, module)?)?;
+        module.add_function(wrap_pyfunction!(run_and_record, module)?)?;
         module.add_function(wrap_pyfunction!(claim_request, module)?)?;
         module.add_function(wrap_pyfunction!(claim_outcome, module)?)?;
         module.add_function(wrap_pyfunction!(startup_queue, module)?)?;

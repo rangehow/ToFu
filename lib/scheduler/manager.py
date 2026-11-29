@@ -1375,6 +1375,14 @@ class ScheduledTaskManager:
         task_id = task["id"]
         logger.info('▶️ Running scheduled task "%s"', task["name"])
 
+        if _native is not None:
+            success, result = _native.run_and_record(
+                task, self._execute_task, _scheduler_client(write=True),
+                lambda: datetime.now().isoformat(), self._append_execution_log)
+            status = "✅" if success else "❌"
+            logger.info('%s "%s" → %s', status, task["name"], result[:200])
+            return
+
         success, result = self._execute_task(task)
 
         now = datetime.now().isoformat()
@@ -1412,6 +1420,12 @@ class ScheduledTaskManager:
                     "result": result[:2000],
                 }
             )
+            if len(self._execution_log) > 100:
+                self._execution_log = self._execution_log[-50:]
+
+    def _append_execution_log(self, entry):
+        with self._log_lock:
+            self._execution_log.append(entry)
             if len(self._execution_log) > 100:
                 self._execution_log = self._execution_log[-50:]
 

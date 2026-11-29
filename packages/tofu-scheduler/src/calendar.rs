@@ -1,0 +1,394 @@
+//! Timezone-aware automation calendar slots, ported from
+//! `lib/scheduler/calendar.py`.
+//!
+//! Python keeps constructor validation and the `ZoneInfo` handle; these
+//! functions own date jumping, DST gap/fold handling and UTC slot selection.
+
+use std::collections::BTreeSet;
+use std::str::FromStr;
+
+use chrono::{DateTime, Datelike, LocalResult, NaiveDate, TimeZone, Timelike, Utc};
+use chrono_tz::Tz;
+
+use crate::cron::parse_field;
+
+pub type UtcParts = (i32, u32, u32, u32, u32, u32, u32);
+
+pub const CALENDAR_CYCLE_YEARS: i32 = 400;
+pub const MIN_YEAR: i32 = 1;
+pub const MAX_YEAR: i32 = 9999;
+
+#[derive(Clone, Debug)]
+pub struct CalendarFields {
+    pub minutes: BTreeSet<i32>,
+    pub hours: BTreeSet<i32>,
+    pub days: BTreeSet<i32>,
+    pub months: BTreeSet<i32>,
+    pub weekdays: BTreeSet<i32>,
+}
+
+pub fn parse_calendar(expression: &str) -> Result<CalendarFields, String> {
+    let fields: Vec<&str> = expression.split_whitespace().collect();
+    if fields.len() != 5 {
+        return Err(format!(
+            "Invalid cron expression (need 5 fields): {expression}"
+        ));
+    }
+    Ok(CalendarFields {
+        minutes: parse_field(fields[0], 0, 59)?,
+        hours: parse_field(fields[1], 0, 23)?,
+        days: parse_field(fields[2], 1, 31)?,
+        months: parse_field(fields[3], 1, 12)?,
+        weekdays: parse_field(fields[4], 0, 6)?,
+    })
+}
+
+pub fn parse_zone(name: &str) -> Result<Tz, String> {
+    Tz::from_str(name).map_err(|_| format!("unknown timezone: {name}"))
+}
+
+fn month_days(year: i32, month: u32) -> u32 {
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+    let next = NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap();
+    (next - first).num_days() as u32
+}
+
+impl CalendarFields {
+    fn python_weekdays(&self) -> BTreeSet<i32> {
+        self.weekdays
+            .iter()
+            .map(|day| (day - 1).rem_euclid(7))
+            .collect()
+    }
+
+    fn dates(&self, start: NaiveDate, forward: bool) -> Vec<NaiveDate> {
+        let years: Vec<i32> = if forward {
+            (start.year()..=MAX_YEAR.min(start.year() + CALENDAR_CYCLE_YEARS)).collect()
+        } else {
+            (MIN_YEAR.max(start.year() - CALENDAR_CYCLE_YEARS)..=start.year())
+                .rev()
+                .collect()
+        };
+        let mut months: Vec<i32> = self.months.iter().copied().collect();
+        let mut days: Vec<i32> = self.days.iter().copied().collect();
+        if !forward {
+            months.reverse();
+            days.reverse();
+        }
+        let weekdays = self.python_weekdays();
+        let mut out = Vec::new();
+        for year in years {
+            for month in &months {
+                let last_day = month_days(year, *month as u32);
+                for day in &days {
+                    if *day < 1 || *day as u32 > last_day {
+                        continue;
+                    }
+                    let Some(candidate) = NaiveDate::from_ymd_opt(year, *month as u32, *day as u32)
+                    else {
+                        continue;
+                    };
+                    if !weekdays.contains(&(candidate.weekday().num_days_from_monday() as i32)) {
+                        continue;
+                    }
+                    if (forward && candidate >= start) || (!forward && candidate <= start) {
+                        out.push(candidate);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn slots(&self, day: NaiveDate, zone: Tz) -> Vec<DateTime<Utc>> {
+        let mut out = Vec::new();
+        for hour in &self.hours {
+            for minute in &self.minutes {
+                let Some(wall) = day.and_hms_opt(*hour as u32, *minute as u32, 0) else {
+                    continue;
+                };
+                match zone.from_local_datetime(&wall) {
+                    LocalResult::Single(local) => {
+                        if local.with_timezone(&zone).naive_local() == wall {
+                            out.push(local.with_timezone(&Utc));
+                        }
+                    }
+                    LocalResult::Ambiguous(first, second) => {
+                        if first.offset() != second.offset() {
+                            for local in [first, second] {
+                                if local.with_timezone(&zone).naive_local() == wall {
+                                    out.push(local.with_timezone(&Utc));
+                                }
+                            }
+                        } else if first.with_timezone(&zone).naive_local() == wall {
+                            out.push(first.with_timezone(&Utc));
+                        }
+                    }
+                    LocalResult::None => {}
+                }
+            }
+        }
+        out
+    }
+
+    fn nearest(&self, boundary: DateTime<Utc>, zone: Tz, forward: bool) -> Option<DateTime<Utc>> {
+        let boundary_date = boundary.date_naive();
+        let start = if forward {
+            boundary_date.pred_opt().unwrap_or(boundary_date)
+        } else {
+            boundary_date.succ_opt().unwrap_or(boundary_date)
+        };
+        let start = start
+            .max(NaiveDate::from_ymd_opt(MIN_YEAR, 1, 1).unwrap())
+            .min(NaiveDate::from_ymd_opt(MAX_YEAR, 12, 31).unwrap());
+        let mut best: Option<DateTime<Utc>> = None;
+        for day in self.dates(start, forward) {
+            if let Some(best) = best {
+                let best_ordinal = best.date_naive().num_days_from_ce();
+                let day_ordinal = day.num_days_from_ce();
+                if (forward && day_ordinal > best_ordinal + 1)
+                    || (!forward && day_ordinal < best_ordinal - 1)
+                {
+                    break;
+                }
+            }
+            for slot in self.slots(day, zone) {
+                let eligible = if forward {
+                    slot > boundary
+                } else {
+                    slot <= boundary
+                };
+                if !eligible {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some(current) => {
+                        if forward {
+                            slot < current
+                        } else {
+                            slot > current
+                        }
+                    }
+                };
+                if better {
+                    best = Some(slot);
+                }
+            }
+        }
+        best
+    }
+}
+
+fn utc_from_parts(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    microsecond: u32,
+) -> Result<DateTime<Utc>, String> {
+    let date = NaiveDate::from_ymd_opt(year, month, day).ok_or("invalid UTC date")?;
+    let naive = date
+        .and_hms_micro_opt(hour, minute, second, microsecond)
+        .ok_or("invalid UTC time")?;
+    Ok(Utc.from_utc_datetime(&naive))
+}
+
+fn parts(value: DateTime<Utc>) -> Option<UtcParts> {
+    if !(MIN_YEAR..=MAX_YEAR).contains(&value.year()) {
+        return None;
+    }
+    Some((
+        value.year(),
+        value.month(),
+        value.day(),
+        value.hour(),
+        value.minute(),
+        value.second(),
+        value.nanosecond() / 1_000,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn next_after(
+    expression: &str,
+    timezone: &str,
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    microsecond: u32,
+) -> Result<Option<UtcParts>, String> {
+    let fields = parse_calendar(expression)?;
+    let zone = parse_zone(timezone)?;
+    let clock = utc_from_parts(year, month, day, hour, minute, second, microsecond)?;
+    Ok(fields.nearest(clock, zone, true).and_then(parts))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn latest_between(
+    expression: &str,
+    timezone: &str,
+    after: (i32, u32, u32, u32, u32, u32, u32),
+    through: (i32, u32, u32, u32, u32, u32, u32),
+) -> Result<Option<UtcParts>, String> {
+    let fields = parse_calendar(expression)?;
+    let zone = parse_zone(timezone)?;
+    let lower = utc_from_parts(
+        after.0, after.1, after.2, after.3, after.4, after.5, after.6,
+    )?;
+    let upper = utc_from_parts(
+        through.0, through.1, through.2, through.3, through.4, through.5, through.6,
+    )?;
+    if upper < lower {
+        return Err("Calendar interval regressed".to_owned());
+    }
+    if upper == lower {
+        return Ok(None);
+    }
+    Ok(fields
+        .nearest(upper, zone, false)
+        .filter(|candidate| *candidate > lower)
+        .and_then(parts))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn due_slot(
+    expression: &str,
+    timezone: &str,
+    after: (i32, u32, u32, u32, u32, u32, u32),
+    now: (i32, u32, u32, u32, u32, u32, u32),
+    catch_up: &str,
+) -> Result<Option<UtcParts>, String> {
+    if catch_up != "latest" && catch_up != "skip" {
+        return Err("Unsupported automation catch-up policy".to_owned());
+    }
+    let fields = parse_calendar(expression)?;
+    let zone = parse_zone(timezone)?;
+    let now_value = utc_from_parts(now.0, now.1, now.2, now.3, now.4, now.5, now.6)?;
+    let candidate = latest_between(expression, timezone, after, now)?;
+    if catch_up == "skip" {
+        if let Some(candidate) = candidate {
+            let (y, mo, d, h, mi, _s, _us) = candidate;
+            let candidate = utc_from_parts(y, mo, d, h, mi, 0, 0)?;
+            let now_floor = now_value
+                .with_second(0)
+                .and_then(|value| value.with_nanosecond(0))
+                .ok_or("invalid UTC floor")?;
+            if candidate != now_floor {
+                return Ok(None);
+            }
+        }
+    }
+    let _ = fields;
+    let _ = zone;
+    Ok(candidate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utc(value: &str) -> (i32, u32, u32, u32, u32, u32, u32) {
+        let parsed = DateTime::parse_from_rfc3339(value)
+            .unwrap()
+            .with_timezone(&Utc);
+        parts(parsed).unwrap()
+    }
+
+    #[test]
+    fn next_slot_and_latest_are_strict_and_upper_inclusive() {
+        let start = utc("2026-10-03T03:00:00Z");
+        assert_eq!(
+            next_after(
+                "*/5 * * * *",
+                "Asia/Shanghai",
+                start.0,
+                start.1,
+                start.2,
+                start.3,
+                start.4,
+                start.5,
+                start.6
+            )
+            .unwrap(),
+            Some(utc("2026-10-03T03:05:00Z"))
+        );
+        assert_eq!(
+            latest_between(
+                "*/5 * * * *",
+                "Asia/Shanghai",
+                start,
+                utc("2026-10-03T03:20:00Z")
+            )
+            .unwrap(),
+            Some(utc("2026-10-03T03:20:00Z"))
+        );
+    }
+
+    #[test]
+    fn dst_gap_and_fold_follow_iana_rules() {
+        let before = utc("2026-03-08T00:00:00Z");
+        assert_eq!(
+            next_after(
+                "30 2 * * *",
+                "America/New_York",
+                before.0,
+                before.1,
+                before.2,
+                before.3,
+                before.4,
+                before.5,
+                before.6
+            )
+            .unwrap(),
+            Some(utc("2026-03-09T06:30:00Z"))
+        );
+        let first = utc("2026-11-01T05:30:00Z");
+        assert_eq!(
+            next_after(
+                "30 1 * * *",
+                "America/New_York",
+                first.0,
+                first.1,
+                first.2,
+                first.3,
+                first.4,
+                first.5,
+                first.6
+            )
+            .unwrap(),
+            Some(utc("2026-11-01T06:30:00Z"))
+        );
+    }
+
+    #[test]
+    fn leap_day_and_impossible_dates() {
+        let start = utc("2025-03-01T00:00:00Z");
+        assert_eq!(
+            next_after(
+                "0 0 29 2 *",
+                "UTC",
+                start.0,
+                start.1,
+                start.2,
+                start.3,
+                start.4,
+                start.5,
+                start.6
+            )
+            .unwrap(),
+            Some(utc("2028-02-29T00:00:00Z"))
+        );
+        assert!(parse_calendar("0 0 31 2 *").is_ok());
+    }
+}

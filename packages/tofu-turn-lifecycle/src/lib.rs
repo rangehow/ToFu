@@ -5,7 +5,7 @@ pub mod text;
 #[cfg(feature = "python")]
 mod python_api {
     use pyo3::prelude::*;
-    use pyo3::types::{PyAny, PyBool, PyDict, PyInt, PyList, PyString};
+    use pyo3::types::{PyAny, PyBool, PyDict, PyInt, PyList, PyString, PyTuple};
 
     use crate::text;
 
@@ -921,6 +921,160 @@ mod python_api {
         rows.clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn derive_one<'py>(
+        py: Python<'py>,
+        values: &Bound<'py, PyDict>,
+        memos: &Bound<'py, PyDict>,
+        next_memos: &Bound<'py, PyDict>,
+        plans: &Bound<'py, PyDict>,
+        field: &str,
+        derive: &Bound<'py, PyAny>,
+        weigh: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
+        let Some(rows) = values.get_item(field)? else {
+            return Ok(None);
+        };
+        if rows.cast::<PyList>().is_err() {
+            return Ok(None);
+        }
+        let previous = memos
+            .get_item(field)?
+            .unwrap_or_else(|| py.None().into_bound(py));
+        let settled = py.import("lib.conversation_sync.settled_rows")?;
+        let kwargs = PyDict::new(py);
+        if let Some(weigh) = weigh {
+            kwargs.set_item("weigh", weigh)?;
+        }
+        let result = settled
+            .getattr("derive_rows")?
+            .call((rows.clone(), derive, previous), Some(&kwargs))?;
+        let result = result.cast::<PyTuple>()?;
+        let derived = result.get_item(0)?;
+        let memo = result.get_item(1)?;
+        values.set_item(field, &derived)?;
+        next_memos.set_item(field, &memo)?;
+        let identity: i64 = py
+            .import("builtins")?
+            .getattr("id")?
+            .call1((&derived,))?
+            .extract()?;
+        plans.set_item(identity, &memo)?;
+        Ok(Some((derived, memo)))
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_history_rows<'py>(
+        py: Python<'py>,
+        task: &Bound<'py, PyAny>,
+        values: &Bound<'py, PyAny>,
+        api_derive: &Bound<'py, PyAny>,
+        tool_derive: &Bound<'py, PyAny>,
+        segment_derive: &Bound<'py, PyAny>,
+        same_derive: &Bound<'py, PyAny>,
+        tool_weigh: &Bound<'py, PyAny>,
+        compact: &Bound<'py, PyAny>,
+        injected_notes_field: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let task = task.cast::<PyDict>()?;
+        let values = values.cast::<PyDict>()?;
+        let memos = match task.get_item("_projectionCaptureRows")? {
+            Some(value) if value.cast::<PyDict>().is_ok() => value.cast::<PyDict>()?.clone(),
+            _ => PyDict::new(py),
+        };
+        let next_memos = PyDict::new(py);
+        let plans = PyDict::new(py);
+
+        if let Some(api_rounds) = values.get_item("apiRounds")? {
+            if api_rounds.is_instance_of::<PyList>() && api_rounds.is_truthy()? {
+                derive_one(
+                    py,
+                    values,
+                    &memos,
+                    &next_memos,
+                    &plans,
+                    "apiRounds",
+                    api_derive,
+                    None,
+                )?;
+            }
+        }
+        if let Some(tool_rounds) = values.get_item("toolRounds")? {
+            if tool_rounds.is_instance_of::<PyList>() {
+                if let Some((rows, memo)) = derive_one(
+                    py,
+                    values,
+                    &memos,
+                    &next_memos,
+                    &plans,
+                    "toolRounds",
+                    tool_derive,
+                    Some(tool_weigh),
+                )? {
+                    let live = memo.getattr("live")?;
+                    let mut summed = 0i64.into_pyobject(py)?.into_any();
+                    for position in live.try_iter()? {
+                        let position: usize = position?.extract()?;
+                        let row = rows.cast::<PyList>()?.get_item(position)?;
+                        let value = tool_weigh.call1((row,))?;
+                        summed = summed.call_method1("__add__", (value,))?;
+                    }
+                    let weight = memo.getattr("weight")?;
+                    let payload_chars = weight.call_method1("__add__", (summed,))?;
+                    let kwargs = PyDict::new(py);
+                    kwargs.set_item("payload_chars", payload_chars)?;
+                    let compacted = compact.call((rows.clone(),), Some(&kwargs))?;
+                    if !compacted.is(&rows) {
+                        let identity: i64 = py
+                            .import("builtins")?
+                            .getattr("id")?
+                            .call1((&rows,))?
+                            .extract()?;
+                        plans.del_item(identity).ok();
+                        values.set_item("toolRounds", compacted)?;
+                    }
+                }
+            }
+        }
+        if let Some(segments) = values.get_item("segments")? {
+            if segments.is_instance_of::<PyList>() {
+                derive_one(
+                    py,
+                    values,
+                    &memos,
+                    &next_memos,
+                    &plans,
+                    "segments",
+                    segment_derive,
+                    None,
+                )?;
+            }
+        }
+        for field in [
+            "_timingStatusHistory",
+            "_checkpointToolRounds",
+            injected_notes_field,
+        ] {
+            if let Some(rows) = values.get_item(field)? {
+                if rows.is_instance_of::<PyList>() && rows.is_truthy()? {
+                    derive_one(
+                        py,
+                        values,
+                        &memos,
+                        &next_memos,
+                        &plans,
+                        field,
+                        same_derive,
+                        None,
+                    )?;
+                }
+            }
+        }
+        task.set_item("_projectionCaptureRows", next_memos)?;
+        Ok(plans)
+    }
+
     #[pymodule]
     fn tofu_turn_lifecycle(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(delta_text_fields, module)?)?;
@@ -943,6 +1097,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(trimmed_tool_rounds, module)?)?;
         module.add_function(wrap_pyfunction!(segments_without_round_mirror, module)?)?;
         module.add_function(wrap_pyfunction!(same_rows, module)?)?;
+        module.add_function(wrap_pyfunction!(derive_history_rows, module)?)?;
         Ok(())
     }
 }

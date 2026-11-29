@@ -2476,13 +2476,14 @@ implementations in `packages/tofu-conversation-sync` (PyO3);
 `execution_identity.py` and the stored-image decoder of `turn_images.py` prefer
 them and keep the Python oracles as fallback.
 Four model-routing leaves (`wire_grants.py`, `offering_metadata.py`, the cell
-derivation of `authorization_diff.py` and ASCII `display_names.py`
-canonicalization) now have native implementations in `packages/tofu-model-routing`
-(PyO3) with the same oracle/fallback split. The LLM dispatch URL helpers and
+derivation of `authorization_diff.py`, ASCII `display_names.py`
+canonicalization and the candidate-compiler quota/pricing/account helpers) now
+have native implementations in `packages/tofu-model-routing` (PyO3) with the
+same oracle/fallback split. The LLM dispatch URL helpers and
 serving-locality decision now have a native implementation in
 `packages/tofu-llm-dispatch` (PyO3).
 `.github/workflows/native-python-extensions.yml` builds both extensions and
-runs their ten native parity suites (746 tests) on every change to any of
+runs their eleven native parity suites (947 tests) on every change to any of
 these owners. The channel stdio link remains unwired. The Python
 owners remain the oracle and production path until their cutovers delete them.
 
@@ -2491,7 +2492,7 @@ owners remain the oracle and production path until their cutovers delete them.
 | MCP client (`lib/mcp`: bridge call path and lifecycle, `queue_policy.py`, `stdio_environment.py`, `transport.py`, `result_content.py`, `documents.py`, `bridge_relay.py`, `health_probe.py`, `browser_credentials.py`, `client/_install.py`, `client/_vendor.py`, `vendored.py`, `tool_search.py`, `progressive.py`, `connector_guidance.py`, `updates.py`, the registry edition filter) | `packages/tofu-mcp` (rmcp 3.11.0 client; binary `tofu-mcp-host`) | `lib/mcp/rust_host.py` (`RustMCPHost`, `RustMCPBridge`, host-to-binding callbacks) | `cargo test` (104); ten `tests/mcp_protocol/test_rust_*.py` suites (729), and `test_rust_coverage_map.py` proves every `tests/mcp_protocol` oracle file is Rust-backed |
 | Channel stdio host (`lib/channels/protocol/stdio.py`) | `packages/tofu-channel-stdio` (std threads; binary `tofu-channel-stdio-link`) | `lib/channels/protocol/rust_stdio.py` (`RustStdioLink`) | `cargo test` (32, including a 26-step differential against Python's `StdioLink`); `tests/channels/conformance/test_rust_stdio_link.py` (31 pass and 3 n/a, matching `reference-stdio` in `baseline.json`, plus the malformed-response cases shared with Python) |
 | Conversation-sync leaves (`lib/conversation_sync/`: cursor codec, cancellation envelope, attempt identity, public settings, execution-identity filters/binding, stored Turn-image decoding) | `packages/tofu-conversation-sync` (PyO3 abi3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (14); native parity (145); snapshot/turn-image integration (255) |
-| Model-routing leaves (`lib/model_routing/wire_grants.py`, `offering_metadata.py`, `authorization_diff.py` cell derivation, ASCII `display_names.py` canonicalization) | `packages/tofu-model-routing` (PyO3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (7); native parity (172); inheritance/metadata suites (26); probe/automation suites (88 passed, 70 skipped); display rule (32 passed) |
+| Model-routing leaves (`lib/model_routing/wire_grants.py`, `offering_metadata.py`, `authorization_diff.py` cell derivation, ASCII `display_names.py` canonicalization, candidate-compiler quota/pricing/account helpers) | `packages/tofu-model-routing` (PyO3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (11); native parity (947); inheritance/metadata suites (26); probe/automation suites (88 passed, 70 skipped); display rule (32 passed); candidate compiler suites (130 passed) |
 | LLM dispatch URL locality (`lib/llm_dispatch/discovery/_url.py`, `lib/model_routing/serving_locality.py`) | `packages/tofu-llm-dispatch` (PyO3) | `_url.py` keeps the Python CIDR environment/cache and non-ASCII fallback; `serving_locality.py` delegates | `cargo test` (5); native parity (574) |
 
 ### MCP client: what the port keeps

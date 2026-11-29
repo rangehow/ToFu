@@ -82,6 +82,136 @@ pub fn account_quota_rank(
     Ok(candidate::account_quota_rank(Some(&snapshot), now))
 }
 
+fn contains_text(values: &Bound<'_, PyAny>, needle: &str) -> PyResult<bool> {
+    for value in values.try_iter()? {
+        if value?
+            .extract::<String>()
+            .is_ok_and(|value| value == needle)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn grant_matches(grant: &Bound<'_, PyAny>, creator_id: &str, model_id: &str) -> PyResult<bool> {
+    Ok(
+        text_or_empty(get_or_none(grant, "creator_id")?.as_ref())? == creator_id
+            && text_or_empty(get_or_none(grant, "model_id")?.as_ref())? == model_id,
+    )
+}
+
+fn grant_excludes_wire(grant: &Bound<'_, PyAny>, wire_model_id: &str) -> PyResult<bool> {
+    match get_or_none(grant, "excluded_wire_model_ids")? {
+        Some(values) if !values.is_none() => contains_text(&values, wire_model_id),
+        _ => Ok(false),
+    }
+}
+
+#[pyfunction]
+pub fn credential_authorization<'py>(
+    py: Python<'py>,
+    credential: &Bound<'py, PyAny>,
+    connection_id: &str,
+    model_ref: Option<(String, String)>,
+    wire_model_id: &str,
+    revoked_grants: &Bound<'py, PyAny>,
+) -> PyResult<(Option<String>, Bound<'py, PyTuple>)> {
+    let authorization = get_or_none(credential, "authorization")?
+        .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("authorization"))?;
+    let connection_ids = get_or_none(&authorization, "connection_ids")?
+        .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("connection_ids"))?;
+    if !contains_text(&connection_ids, connection_id)? {
+        return Ok((
+            Some("credential_connection_denied".to_owned()),
+            PyTuple::empty(py),
+        ));
+    }
+    let account_grants = get_or_none(&authorization, "codex_account_grants")?;
+    let account_grants_truthy = match &account_grants {
+        Some(value) => value.is_truthy()?,
+        None => false,
+    };
+    let Some((creator_id, model_id)) = model_ref else {
+        let rejection = account_grants_truthy.then(|| "credential_model_denied".to_owned());
+        return Ok((rejection, PyTuple::empty(py)));
+    };
+    let models = get_or_none(&authorization, "models")?
+        .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("models"))?;
+    for grant in models.try_iter()? {
+        let grant = grant?;
+        if grant_matches(&grant, &creator_id, &model_id)? {
+            if grant_excludes_wire(&grant, wire_model_id)? {
+                return Ok((
+                    Some("credential_wire_denied".to_owned()),
+                    PyTuple::empty(py),
+                ));
+            }
+            return Ok((None, PyTuple::empty(py)));
+        }
+    }
+    let kind = text_or_empty(get_or_none(credential, "kind")?.as_ref())?;
+    if !account_grants_truthy || kind != "oauth" {
+        return Ok((
+            Some("credential_model_denied".to_owned()),
+            PyTuple::empty(py),
+        ));
+    }
+    let credential_id = get_or_none(credential, "credential_id")?
+        .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("credential_id"))?;
+    if let Ok(revoked_map) = revoked_grants.cast::<PyDict>() {
+        if let Some(revoked) =
+            revoked_map.get_item((credential_id, creator_id.as_str(), model_id.as_str()))?
+        {
+            if let Some(model_revoked) = get_or_none(&revoked, "model_revoked")? {
+                if model_revoked.is_truthy()? {
+                    return Ok((
+                        Some("credential_model_denied".to_owned()),
+                        PyTuple::empty(py),
+                    ));
+                }
+            }
+            if let Some(values) = get_or_none(&revoked, "excluded_wire_model_ids")? {
+                if contains_text(&values, wire_model_id)? {
+                    return Ok((
+                        Some("credential_wire_denied".to_owned()),
+                        PyTuple::empty(py),
+                    ));
+                }
+            }
+        }
+    }
+    let mut accounts = Vec::new();
+    if let Some(account_grants) = account_grants {
+        if let Ok(account_map) = account_grants.cast::<PyDict>() {
+            for (account, grants) in account_map.iter() {
+                let mut matched = false;
+                for grant in grants.try_iter()? {
+                    let grant = grant?;
+                    if grant_matches(&grant, &creator_id, &model_id)?
+                        && text_or_empty(get_or_none(&grant, "wire_model_id")?.as_ref())?
+                            == wire_model_id
+                    {
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    accounts.push(account.extract::<String>()?);
+                }
+            }
+        }
+    }
+    if accounts.is_empty() {
+        return Ok((
+            Some("credential_model_denied".to_owned()),
+            PyTuple::empty(py),
+        ));
+    }
+    accounts.sort();
+    Ok((None, PyTuple::new(py, accounts)?))
+}
+
 #[pyfunction]
 pub fn eligible_accounts(
     rows: &Bound<'_, PyAny>,

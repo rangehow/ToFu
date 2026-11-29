@@ -60,6 +60,10 @@ mod python_api {
         module.add_function(wrap_pyfunction!(candidate_py::account_quota_rank, module)?)?;
         module.add_function(wrap_pyfunction!(candidate_py::pricing_allowed, module)?)?;
         module.add_function(wrap_pyfunction!(candidate_py::eligible_accounts, module)?)?;
+        module.add_function(wrap_pyfunction!(
+            candidate_py::credential_authorization,
+            module
+        )?)?;
         Ok(())
     }
 }

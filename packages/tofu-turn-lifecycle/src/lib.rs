@@ -1188,6 +1188,141 @@ mod python_api {
         Ok(projection)
     }
 
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn task_projection_tail<'py>(
+        py: Python<'py>,
+        projection: &Bound<'py, PyDict>,
+        task: &Bound<'py, PyAny>,
+        previous: &Bound<'py, PyAny>,
+        raw_event: Option<&Bound<'py, PyAny>>,
+        lanes: &Bound<'py, PyAny>,
+        attempt_id: &str,
+        background_record: &Bound<'py, PyAny>,
+        sanitize_rounds: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        for lane in lanes.try_iter()? {
+            let lane = lane?;
+            let source: String = lane.get_item(0)?.extract()?;
+            let target: String = lane.get_item(1)?.extract()?;
+            let channel: String = lane.get_item(2)?.extract()?;
+            let mut records = match get_or_none(task, &source)? {
+                Some(value) if !value.is_none() => Some(value),
+                _ => projection.get_item(&target)?,
+            };
+            let background_event = raw_event
+                .and_then(|event| get_or_none(event, "type").ok().flatten())
+                .is_some_and(|value| {
+                    value.extract::<String>().ok().as_deref() == Some("background_command_inject")
+                });
+            let previous_records = get_or_none(previous, &target)?;
+            if source == "_bgCommandInjects"
+                && (records.is_some() || previous_records.is_some() || background_event)
+            {
+                let empty = PyDict::new(py).into_any();
+                let previous_records = previous_records.as_ref().unwrap_or(&empty);
+                let committed = projection_injection_records(py, previous_records, &channel)?;
+                let local = match records.as_ref() {
+                    Some(records) => projection_injection_records(py, records, &channel)?,
+                    None => PyList::empty(py).into_any(),
+                };
+                let merged = PyList::empty(py);
+                let mut known = std::collections::HashSet::new();
+                if let Ok(committed) = committed.cast::<PyList>() {
+                    for item in committed.iter() {
+                        if let Ok(item_dict) = item.cast::<PyDict>() {
+                            if let Some(block) = item_dict.get_item("blockId")? {
+                                if let Ok(text) = block.extract::<String>() {
+                                    known.insert(text);
+                                }
+                            }
+                        }
+                        merged.append(item)?;
+                    }
+                }
+                if let Ok(local) = local.cast::<PyList>() {
+                    for item in local.iter() {
+                        let block = item.cast::<PyDict>().ok().and_then(|dict| {
+                            dict.get_item("blockId")
+                                .ok()
+                                .flatten()
+                                .and_then(|value| value.extract::<String>().ok())
+                        });
+                        if block.as_ref().is_none_or(|block| !known.contains(block)) {
+                            merged.append(item)?;
+                        }
+                    }
+                }
+                if background_event {
+                    let kwargs = PyDict::new(py);
+                    kwargs.set_item("attempt_id", attempt_id)?;
+                    let receipt = background_record.call((raw_event.unwrap(),), Some(&kwargs))?;
+                    let receipt_id = receipt
+                        .cast::<PyDict>()?
+                        .get_item("blockId")?
+                        .and_then(|value| value.extract::<String>().ok());
+                    let filtered = PyList::empty(py);
+                    for item in merged.iter() {
+                        let block = item.cast::<PyDict>().ok().and_then(|dict| {
+                            dict.get_item("blockId")
+                                .ok()
+                                .flatten()
+                                .and_then(|value| value.extract::<String>().ok())
+                        });
+                        if block != receipt_id {
+                            filtered.append(item)?;
+                        }
+                    }
+                    filtered.append(receipt)?;
+                    records = Some(filtered.into_any());
+                } else {
+                    records = Some(merged.into_any());
+                }
+            }
+            if source == "_userSteerInjects" && records.is_some() {
+                let previous_value =
+                    get_or_none(previous, &target)?.unwrap_or_else(|| py.None().into_bound(py));
+                records = Some(merge_user_steer_records(
+                    py,
+                    &previous_value,
+                    records.as_ref().unwrap(),
+                )?);
+            }
+            if let Some(records) = records {
+                projection.set_item(
+                    &target,
+                    projection_injection_records(py, &records, &channel)?,
+                )?;
+            }
+        }
+        let previous_provenance = projection
+            .get_item("provenance")?
+            .unwrap_or_else(|| py.None().into_bound(py));
+        let provenance = projection_provenance(py, task, &previous_provenance)?;
+        if !provenance.is_none() {
+            projection.set_item("provenance", provenance)?;
+        }
+        let task_id = get_or_none(task, "id")?
+            .and_then(|value| value.extract::<String>().ok())
+            .or_else(|| {
+                get_or_none(task, "taskId")
+                    .ok()
+                    .flatten()
+                    .and_then(|value| value.extract::<String>().ok())
+            })
+            .unwrap_or_default();
+        let file_changes = file_changes_block(py, &task_id, projection)?;
+        if let Some(file_changes) = file_changes {
+            projection.set_item("fileChanges", file_changes)?;
+        }
+        if let Some(rounds) = get_or_none(task, "apiRounds")? {
+            if rounds.is_truthy()? {
+                projection.set_item("apiRounds", sanitize_rounds.call1((rounds,))?)?;
+            }
+        }
+        Ok(projection.clone())
+    }
+
     #[pymodule]
     fn tofu_turn_lifecycle(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(delta_text_fields, module)?)?;
@@ -1212,6 +1347,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(same_rows, module)?)?;
         module.add_function(wrap_pyfunction!(derive_history_rows, module)?)?;
         module.add_function(wrap_pyfunction!(task_projection_base, module)?)?;
+        module.add_function(wrap_pyfunction!(task_projection_tail, module)?)?;
         Ok(())
     }
 }

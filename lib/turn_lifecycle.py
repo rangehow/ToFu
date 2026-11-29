@@ -1623,56 +1623,12 @@ def _python_merge_batch_progress(rows, previous_rows, task, event):
 
 def _finish_task_projection(projection, task, previous, raw_event):
     attempt_id = task.get("_attemptId") or task.get("attemptId") or ""
-    # Display-only injection records are copied and normalized independently:
-    # unlike content/tool facts, their stable render identity is part of the
-    # projection contract and must survive hydration.  Normalize previous
-    # projections too so the next event upgrades rows written before blockId.
-    for source, target, channel in _PROJECTION_INJECTION_LANES:
-        records = (task[source] if task.get(source) is not None
-                   else projection.get(target))
-        if source == '_bgCommandInjects' and (
-                records is not None or previous.get(target) is not None
-                or (raw_event and raw_event.get('type') == 'background_command_inject')):
-            # A lost commit ACK can leave the executor behind durable receipt
-            # state. Never let its older sidecar erase a committed delivery.
-            committed = _projection_injection_records(previous.get(target), channel)
-            local = _projection_injection_records(records, channel)
-            records = list(committed) if isinstance(committed, list) else []
-            known = {item['blockId'] for item in records
-                     if isinstance(item, dict) and item.get('blockId')}
-            for item in local if isinstance(local, list) else []:
-                if not isinstance(item, dict) or item.get('blockId') not in known:
-                    records.append(item)
-            if raw_event and raw_event.get('type') == 'background_command_inject':
-                from lib.background_command_projection import background_command_injection_record
-                receipt = background_command_injection_record(
-                    raw_event, attempt_id=str(attempt_id))
-                records = [item for item in records if not isinstance(item, dict)
-                           or item.get('blockId') != receipt['blockId']]
-                records.append(receipt)
-        if source == '_userSteerInjects' and records is not None:
-            records = _merge_user_steer_records(previous.get(target), records)
-        if records is not None:
-            projection[target] = _projection_injection_records(records, channel)
-    provenance = _projection_provenance(task, projection.get('provenance'))
-    if provenance is not None:
-        projection['provenance'] = provenance
-    # The legacy counter/list remain readable during migration, but the
-    # renderer consumes one explicit, stable content block.  Derive it at the
-    # projection authority so every client sees the same identity and list.
-    file_changes = _file_changes_block(str(task.get('id') or ''), projection)
-    if file_changes is not None:
-        projection['fileChanges'] = file_changes
-    # Per-round usage breakdown. The context-health gauge's "last round
-    # prompt" reading is only honest when per-round usage survives a reload;
-    # without it the frontend can only divide the turn's ACCUMULATED bill by
-    # one and presents the whole turn's cost as a single prompt
-    # (2026-08-20 fake "1.3M / 1.1M = 100%" reading on a ~170k prompt).
-    # Sanitize like the legacy persist path so ``_wire_*`` diagnostics never
-    # reach durable rows (measured GiB-class bloat in round_usage storage).
-    if task.get('apiRounds'):
-        projection['apiRounds'] = sanitize_api_rounds_for_persist(
-            task['apiRounds'])
+    from lib.background_command_projection import background_command_injection_record
+    projection = _native.task_projection_tail(
+        projection, task, previous, raw_event,
+        list(_PROJECTION_INJECTION_LANES), attempt_id,
+        background_command_injection_record, sanitize_api_rounds_for_persist)
+
     # Authoritative settled-cost snapshot: ONE top-level total the finish
     # footer / cost popover read; apiRounds stays the per-round ledger.
     # Mirrors the done-event stamp in orchestrator/_finalize so live and

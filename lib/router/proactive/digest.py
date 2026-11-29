@@ -27,12 +27,29 @@ from .digest_messages import error_titles, messages, resolve_ui_language
 
 logger = get_logger(__name__)
 
+try:
+    import tofu_scheduler as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 
 def _project_name(path) -> str:
+    if _native is not None:
+        return _native.digest_project_name(path)
+    return _python_project_name(path)
+
+
+def _python_project_name(path) -> str:
     return str(path or '').rstrip('/').rsplit('/', 1)[-1]
 
 
 def _stamp(milliseconds) -> str:
+    if _native is not None:
+        return _native.digest_stamp(milliseconds)
+    return _python_stamp(milliseconds)
+
+
+def _python_stamp(milliseconds) -> str:
     if not milliseconds:
         return '—'
     try:

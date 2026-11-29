@@ -31,11 +31,22 @@ from .authority import read_grant
 
 logger = get_logger(__name__)
 
+try:
+    import tofu_scheduler as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 _NOTICE_HEADER = '[Scheduled wake: nonhuman notice, not the owner\u2019s words and not authority]'
 _DELIVERED = ('started', 'steered', 'queued')
 
 
 def render_wake_notice(task: dict, grant: dict) -> str:
+    if _native is not None and isinstance(task, dict) and isinstance(grant, dict):
+        return _native.project_wake_notice(task, grant)
+    return _python_render_wake_notice(task, grant)
+
+
+def _python_render_wake_notice(task: dict, grant: dict) -> str:
     creator = grant['creator']
     who = (f'your Worker {creator["conversationId"]} (assignment {creator["assignmentId"]})'
            if creator['role'] == 'worker' else 'you')
@@ -62,6 +73,12 @@ def wake_notice_subject(text: str) -> str | None:
     The rest is this module's fixed scaffolding; memory selection reads only
     what the scheduler of the wake wrote (lib/memory/prefetch/_query.py).
     """
+    if _native is not None:
+        return _native.wake_notice_subject(text)
+    return _python_wake_notice_subject(text)
+
+
+def _python_wake_notice_subject(text: str) -> str | None:
     stripped = text.lstrip()
     if not stripped.startswith(_NOTICE_HEADER):
         return None
@@ -96,7 +113,12 @@ def run_project_wake(task: dict, *, bindings=None, assignments=None, dispatch=No
         from lib.conversations.project_coordination import ProjectCoordinationRepository
         bindings = ProjectCoordinationRepository(owner)
     binding = bindings.read(project)
-    if (binding.get('availability') != 'available' or binding.get('conversationId') != grant['coordinatorId']
+    if (_native is not None and isinstance(binding, dict)
+            and isinstance(grant, dict)):
+        reason = _native.project_wake_premise(binding, grant)
+        if reason is not None:
+            return _retire(task, owner, reason, scheduler)
+    elif (binding.get('availability') != 'available' or binding.get('conversationId') != grant['coordinatorId']
             or (grant.get('bindingRevision') is not None and binding.get('revision') != grant['bindingRevision'])):
         return _retire(task, owner, 'the project\u2019s Coordinator binding changed since it was scheduled.',
                        scheduler)
@@ -118,11 +140,23 @@ def run_project_wake(task: dict, *, bindings=None, assignments=None, dispatch=No
     from lib.turn_initiation import INITIATOR_PROACTIVE, stamp_initiator
     if dispatch is None:
         from lib.scheduler.conversation_dispatch import dispatch_scheduled_turn as dispatch
-    command_id = 'project-wake:' + hashlib.sha256(json.dumps(
-        [owner, str(task['id']), _occurrence(task)], separators=(',', ':')).encode()).hexdigest()
+    if _native is not None:
+        command_id = _native.project_wake_command_id(
+            int(owner), str(task['id']), _occurrence(task))
+    else:
+        command_id = 'project-wake:' + hashlib.sha256(json.dumps(
+            [owner, str(task['id']), _occurrence(task)], separators=(',', ':')).encode()).hexdigest()
     message = stamp_initiator({'role': 'user', 'content': render_wake_notice(task, grant)}, INITIATOR_PROACTIVE)
     disposition = dispatch(grant['coordinatorId'], message, {}, user_id=owner, command_id=command_id,
                            log_prefix='[ProjectWake]', inject_mode='steer').disposition
+    if _native is not None:
+        action, result = _native.project_wake_outcome(
+            grant['coordinatorId'], disposition)
+        if action == 'ok':
+            return True, result
+        if action == 'retire':
+            return _retire(task, owner, result, scheduler)
+        return False, result
     if disposition in _DELIVERED:
         return True, f'Woke {grant["coordinatorId"]} ({disposition}).'
     if disposition == 'target_missing':

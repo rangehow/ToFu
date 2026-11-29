@@ -64,3 +64,32 @@ def test_task_projection_injection_and_file_changes_match():
     assert native['fileChanges']['state'] == 'error'
     assert native['_userSteerInjects'][0]['author'] == 'owner'
     assert native['provenance']['memoryPrefetch'] == {'k': 1}
+
+
+def test_background_injection_and_api_round_sanitize_match():
+    task = _task(
+        apiRounds=[{'id': 1, '_wire_debug': 'secret', 'model': 'm'}],
+        _bgCommandInjects=[],
+    )
+    event = {'type': 'background_command_inject', 'attemptId': 'a',
+             'roundNum': 1, 'previews': [{'id': 'p'}]}
+    native = life._task_projection(copy.deepcopy(task), {}, event)
+    oracle = life._python_task_projection(copy.deepcopy(task), {}, event)
+    assert native == oracle
+    assert native['_bgCommandInjects'][0]['blockId'].startswith(
+        'injection:background-command:')
+    assert native['apiRounds'] == oracle['apiRounds']
+
+
+def test_background_injection_keeps_prior_committed_delivery():
+    previous = {'_bgCommandInjects': [
+        {'blockId': 'injection:background-command:kept', 'round': 0}]}
+    task = _task(_bgCommandInjects=[])
+    event = {'type': 'background_command_inject', 'attemptId': 'a',
+             'roundNum': 1, 'previews': [{'id': 'p'}]}
+    native = life._task_projection(copy.deepcopy(task), previous, event)
+    oracle = life._python_task_projection(copy.deepcopy(task), previous, event)
+    assert native == oracle
+    ids = [item['blockId'] for item in native['_bgCommandInjects']]
+    assert 'injection:background-command:kept' in ids
+    assert len(ids) == 2

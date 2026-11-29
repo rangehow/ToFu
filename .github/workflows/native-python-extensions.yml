@@ -5,20 +5,26 @@ on:
     paths:
       - 'packages/tofu-conversation-sync/**'
       - 'packages/tofu-model-routing/**'
+      - 'packages/tofu-llm-dispatch/**'
       - 'lib/conversation_sync/**'
       - 'lib/model_routing/**'
+      - 'lib/llm_dispatch/**'
       - 'tests/conversation_sync/test_*native_parity.py'
       - 'tests/model_routing/test_*native_parity.py'
+      - 'tests/llm_dispatch/test_*native_parity.py'
       - '.github/workflows/native-python-extensions.yml'
   push:
     branches: [main, master]
     paths:
       - 'packages/tofu-conversation-sync/**'
       - 'packages/tofu-model-routing/**'
+      - 'packages/tofu-llm-dispatch/**'
       - 'lib/conversation_sync/**'
       - 'lib/model_routing/**'
+      - 'lib/llm_dispatch/**'
       - 'tests/conversation_sync/test_*native_parity.py'
       - 'tests/model_routing/test_*native_parity.py'
+      - 'tests/llm_dispatch/test_*native_parity.py'
       - '.github/workflows/native-python-extensions.yml'
 
 permissions:
@@ -43,6 +49,7 @@ jobs:
         run: |
           uv build --wheel --out-dir /tmp/native-dist packages/tofu-conversation-sync
           uv build --wheel --out-dir /tmp/native-dist packages/tofu-model-routing
+          uv build --wheel --out-dir /tmp/native-dist packages/tofu-llm-dispatch
       - name: Install application test dependencies and the native wheels
         run: |
           python -m pip install '.[test]'
@@ -58,4 +65,5 @@ jobs:
             tests/conversation_sync/test_turn_images_native_parity.py \
             tests/model_routing/test_model_routing_native_parity.py \
             tests/model_routing/test_authorization_diff_native_parity.py \
-            tests/model_routing/test_display_names_native_parity.py
+            tests/model_routing/test_display_names_native_parity.py \
+            tests/llm_dispatch/test_url_native_parity.py

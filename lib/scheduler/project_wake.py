@@ -101,7 +101,78 @@ def _retire(task: dict, owner: int, reason: str, scheduler) -> tuple[bool, str]:
     return True, f'Inert, nothing delivered and the task is disabled: {reason}'
 
 
-def run_project_wake(task: dict, *, bindings=None, assignments=None, dispatch=None,
+def _project_wake_dependencies(task, *, bindings, assignments, dispatch, scheduler):
+    def owner():
+        return require_user_id(task.get('user_id'), context='project wake')
+
+    def bindings_read(project):
+        nonlocal bindings
+        if bindings is None:
+            from lib.conversations.project_coordination import (
+                ProjectCoordinationRepository,
+            )
+            bindings = ProjectCoordinationRepository(owner())
+        return bindings.read(project)
+
+    def assignments_read(project, assignment_id):
+        nonlocal assignments
+        if assignments is None:
+            from lib.project_dispatch.repository import ProjectDispatchRepository
+            assignments = ProjectDispatchRepository(owner(), project)
+        return assignments.read(assignment_id)
+
+    def is_transient_error(error):
+        from lib.project_dispatch.repository import transient_dispatch_failure
+        return transient_dispatch_failure(error)
+
+    def retire_callback(task_row, owner_id, reason):
+        return _retire(task_row, owner_id, reason, scheduler)
+
+    def dispatch_callback(conversation_id, message, user_id, command_id):
+        dispatch_fn = dispatch
+        if dispatch_fn is None:
+            from lib.scheduler.conversation_dispatch import (
+                dispatch_scheduled_turn as dispatch_fn,
+            )
+        return dispatch_fn(
+            conversation_id, message, {}, user_id=user_id,
+            command_id=command_id, log_prefix='[ProjectWake]',
+            inject_mode='steer').disposition
+
+    def occurrence():
+        return _occurrence(task)
+
+    def stamp_initiator(message):
+        from lib.turn_initiation import INITIATOR_PROACTIVE, stamp_initiator
+        return stamp_initiator(message, INITIATOR_PROACTIVE)
+
+    return {
+        'read_grant': read_grant,
+        'owner': owner,
+        'bindings_read': bindings_read,
+        'assignments_read': assignments_read,
+        'is_transient_error': is_transient_error,
+        'retire': retire_callback,
+        'dispatch': dispatch_callback,
+        'occurrence': occurrence,
+        'stamp_initiator': stamp_initiator,
+    }
+
+
+def run_project_wake(task: dict, *, bindings=None, assignments=None,
+                     dispatch=None, scheduler=None) -> tuple[bool, str]:
+    """Scheduler handler of ``project_wake`` rows; returns (ok, result)."""
+    if _native is not None and isinstance(task, dict):
+        return _native.run_project_wake_task(
+            task, _project_wake_dependencies(
+                task, bindings=bindings, assignments=assignments,
+                dispatch=dispatch, scheduler=scheduler))
+    return _python_run_project_wake(
+        task, bindings=bindings, assignments=assignments,
+        dispatch=dispatch, scheduler=scheduler)
+
+
+def _python_run_project_wake(task: dict, *, bindings=None, assignments=None, dispatch=None,
                      scheduler=None) -> tuple[bool, str]:
     """Scheduler handler of ``project_wake`` rows; returns (ok, result)."""
     grant = read_grant(task)

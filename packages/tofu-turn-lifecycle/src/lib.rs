@@ -1075,6 +1075,119 @@ mod python_api {
         Ok(plans)
     }
 
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn task_projection_base<'py>(
+        py: Python<'py>,
+        task: &Bound<'py, PyAny>,
+        previous: &Bound<'py, PyAny>,
+        raw_event: Option<&Bound<'py, PyAny>>,
+        owns_visible_run_turns: bool,
+        merged_rounds: &Bound<'py, PyAny>,
+        fields: &Bound<'py, PyAny>,
+        trim: &Bound<'py, PyAny>,
+        compact: &Bound<'py, PyAny>,
+        todo_state: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let projection = copy_dict(previous)?;
+        let content = if owns_visible_run_turns {
+            get_or_none(previous, "content")?.unwrap_or_else(|| PyString::new(py, "").into_any())
+        } else {
+            match get_or_none(task, "content")? {
+                Some(value) if value.is_truthy()? => value,
+                _ => PyString::new(py, "").into_any(),
+            }
+        };
+        let thinking = if owns_visible_run_turns {
+            get_or_none(previous, "thinking")?.unwrap_or_else(|| PyString::new(py, "").into_any())
+        } else {
+            match get_or_none(task, "thinking")? {
+                Some(value) if !value.is_none() => value,
+                _ => get_or_none(previous, "thinking")?
+                    .unwrap_or_else(|| PyString::new(py, "").into_any()),
+            }
+        };
+        let projected = PyList::empty(py);
+        for row in merged_rounds.try_iter()? {
+            projected.append(trim.call1((row?,))?)?;
+        }
+        let previous_batch = get_or_none(previous, "toolRounds")?;
+        let batch_event = match raw_event {
+            Some(event) => is_batch_item_progress(event)?,
+            None => false,
+        };
+        let mut previous_batch_value = previous_batch.clone();
+        if batch_event
+            && raw_event
+                .and_then(|event| get_or_none(event, "status").ok().flatten())
+                .is_some_and(|value| value.is_truthy().unwrap_or(false))
+            && previous_batch
+                .as_ref()
+                .is_some_and(|value| value.is_instance_of::<PyList>())
+        {
+            let previous_rows = previous_batch.as_ref().unwrap();
+            previous_batch_value = Some(
+                merge_batch_progress(py, previous_rows, previous_rows, task, raw_event.unwrap())?
+                    .into_any(),
+            );
+        }
+        let empty_event;
+        let event = match raw_event {
+            Some(event) => event,
+            None => {
+                empty_event = PyDict::new(py).into_any();
+                &empty_event
+            }
+        };
+        let previous_rows = previous_batch_value.as_ref().unwrap_or(event);
+        let merged = merge_batch_progress(py, &projected, previous_rows, task, event)?;
+        let compacted = compact.call1((merged,))?;
+        projection.set_item("content", content)?;
+        projection.set_item("thinking", thinking)?;
+        projection.set_item("toolRounds", compacted)?;
+        if let Some(images) = get_or_none(task, "_mcpImages")? {
+            if !images.is_none() {
+                let list = PyList::empty(py);
+                if let Some(values) = get_or_none(task, "_mcpImages")? {
+                    if !values.is_none() {
+                        for value in values.try_iter()? {
+                            list.append(value?)?;
+                        }
+                    }
+                }
+                projection.set_item("images", list)?;
+            }
+        }
+        let skip = [
+            "segments",
+            "modifiedFiles",
+            "modifiedFileList",
+            "modifiedFilesTruncated",
+            "todoState",
+        ];
+        for pair in fields.try_iter()? {
+            let pair = pair?;
+            let source: String = pair.get_item(0)?.extract()?;
+            let target = pair.get_item(1)?;
+            if owns_visible_run_turns && skip.contains(&source.as_str()) {
+                continue;
+            }
+            if let Some(value) = get_or_none(task, &source)? {
+                if !value.is_none() {
+                    projection.set_item(target, value)?;
+                }
+            }
+        }
+        if !owns_visible_run_turns {
+            if let Some(todo) = get_or_none(task, "_todoState")? {
+                if todo.is_truthy()? {
+                    projection.set_item("todoState", todo_state.call1((todo,))?)?;
+                }
+            }
+        }
+        Ok(projection)
+    }
+
     #[pymodule]
     fn tofu_turn_lifecycle(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(delta_text_fields, module)?)?;
@@ -1098,6 +1211,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(segments_without_round_mirror, module)?)?;
         module.add_function(wrap_pyfunction!(same_rows, module)?)?;
         module.add_function(wrap_pyfunction!(derive_history_rows, module)?)?;
+        module.add_function(wrap_pyfunction!(task_projection_base, module)?)?;
         Ok(())
     }
 }

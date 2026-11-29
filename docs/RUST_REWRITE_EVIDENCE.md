@@ -2494,10 +2494,12 @@ block derivation, local undo eligibility, batch-progress folding, plain-dict
 history-row transforms, the end-to-end `_derive_history_rows` orchestration and
 the `_task_projection` content/tool-round/task-field base fold plus its
 injection/provenance/file-change/api-round tail, evidence references,
-projection event payload/patch builders, storage-free projection state and
-frame-failure classification/abort stamping.
+projection event payload/patch builders, storage-free projection state,
+frame-failure classification/abort stamping and the projection-frame decision
+path (aborted batch items, terminal targets, batch merges, slim text and stable
+segment repair).
 `.github/workflows/native-python-extensions.yml` builds all three extensions and
-runs their thirty-nine native parity suites (2741 tests) on every change to any of
+runs their thirty-nine native parity suites (2752 tests) on every change to any of
 these owners. The channel stdio link remains unwired. The Python
 owners remain the oracle and production path until their cutovers delete them.
 

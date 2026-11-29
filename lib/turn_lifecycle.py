@@ -2264,7 +2264,7 @@ def _oversize_circuit_open(task: dict[str, Any]) -> bool:
     return time.monotonic() < retry_at
 
 
-def _frame_projection(
+def _python_frame_projection(
     source: dict[str, Any],
     previous: dict[str, Any],
     raw_event: dict[str, Any],
@@ -5339,6 +5339,22 @@ def _frame_projection_patch(previous, projection, *, slim, base_revision):
             previous, projection, slim, base_revision, build_projection_patch)
     return _python_frame_projection_patch(
         previous, projection, slim=slim, base_revision=base_revision)
+
+def _frame_projection(source, previous, raw_event, *, slim,
+                      oversize_circuit_open, segments_stable, actor):
+    if (_native is not None and isinstance(source, dict)
+            and isinstance(previous, dict) and isinstance(raw_event, dict)):
+        return _native.frame_projection(
+            source, previous, raw_event, slim, oversize_circuit_open,
+            segments_stable, actor, _is_batch_item_progress,
+            _batch_progress_target, _merge_batch_progress, _delta_text_fields,
+            projection_with_stable_segments, _task_projection,
+            _BATCH_TERMINAL_ROUND_STATUSES)
+    return _python_frame_projection(
+        source, previous, raw_event, slim=slim,
+        oversize_circuit_open=oversize_circuit_open,
+        segments_stable=segments_stable, actor=actor)
+
 
 def _task_projection_state(task, attempt_id, user_id):
     if _native is not None and isinstance(task, dict):

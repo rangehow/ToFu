@@ -110,4 +110,5 @@ jobs:
             tests/turn_lifecycle/test_projection_payload_native_parity.py \
             tests/turn_lifecycle/test_turn_projection_state_native_parity.py \
             tests/turn_lifecycle/test_frame_failure_native_parity.py \
-            tests/turn_lifecycle/test_frame_projection_native_parity.py
+            tests/turn_lifecycle/test_frame_projection_native_parity.py \
+            tests/turn_lifecycle/test_batch_entry_prep_native_parity.py

@@ -2327,7 +2327,7 @@ def _frame_projection(
     return False, previous, _task_projection(source, previous, raw_event)
 
 
-def _projection_update_event_payload(
+def _python_projection_update_event_payload(
     phase: Any,
     event_kind: str,
     raw_event: dict[str, Any],
@@ -2342,7 +2342,7 @@ def _projection_update_event_payload(
         # outlives conversation replay, the attempt event names the row and
         # replay resolves it (docs/STORAGE_EVENT_REPLAY.md, "Diagnostic
         # evidence is stored once"). Otherwise the frame rides inline.
-        reference = _carried_evidence_reference(event_kind, task_event)
+        reference = _python_carried_evidence_reference(event_kind, task_event)
         if reference is None:
             event_payload['event'] = raw_event
         else:
@@ -2350,7 +2350,7 @@ def _projection_update_event_payload(
     return event_payload
 
 
-def _carried_evidence_reference(
+def _python_carried_evidence_reference(
     event_kind: str, task_event: Mapping[str, Any] | None,
 ) -> dict[str, Any] | None:
     if event_kind not in STRUCTURAL_EVENT_TYPES or not isinstance(task_event, Mapping):
@@ -2362,7 +2362,7 @@ def _carried_evidence_reference(
     return {'taskId': task_id, 'sequence': sequence}
 
 
-def _frame_projection_patch(
+def _python_frame_projection_patch(
     previous: dict[str, Any],
     projection: dict[str, Any],
     *,
@@ -5239,3 +5239,27 @@ def _task_projection(task, previous, raw_event=None):
             public_todo_state)
         return _finish_task_projection(projection, task, previous, raw_event)
     return _python_task_projection(task, previous, raw_event)
+
+def _carried_evidence_reference(event_kind, task_event):
+    if _native is not None and (task_event is None or isinstance(task_event, Mapping)):
+        return _native.carried_evidence_reference(
+            event_kind, task_event, sorted(STRUCTURAL_EVENT_TYPES))
+    return _python_carried_evidence_reference(event_kind, task_event)
+
+
+def _projection_update_event_payload(phase, event_kind, raw_event, task_event):
+    if _native is not None and (task_event is None or isinstance(task_event, Mapping)):
+        return _native.projection_update_event_payload(
+            phase, event_kind, raw_event, task_event,
+            sorted(_DEBUG_EVIDENCE_EVENTS), sorted(STRUCTURAL_EVENT_TYPES),
+            ATTEMPT_EVIDENCE_REFERENCE_KEY)
+    return _python_projection_update_event_payload(
+        phase, event_kind, raw_event, task_event)
+
+
+def _frame_projection_patch(previous, projection, *, slim, base_revision):
+    if _native is not None and isinstance(previous, dict) and isinstance(projection, dict):
+        return _native.frame_projection_patch(
+            previous, projection, slim, base_revision, build_projection_patch)
+    return _python_frame_projection_patch(
+        previous, projection, slim=slim, base_revision=base_revision)

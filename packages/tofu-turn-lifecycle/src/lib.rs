@@ -1323,6 +1323,110 @@ mod python_api {
         Ok(projection.clone())
     }
 
+    #[pyfunction]
+    pub fn carried_evidence_reference<'py>(
+        py: Python<'py>,
+        event_kind: &str,
+        task_event: Option<&Bound<'py, PyAny>>,
+        structural_types: Vec<String>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(task_event) = task_event else {
+            return Ok(None);
+        };
+        if !structural_types.iter().any(|value| value == event_kind) {
+            return Ok(None);
+        }
+        let Ok(task_event) = task_event.cast::<PyDict>() else {
+            return Ok(None);
+        };
+        let task_id = task_event
+            .get_item("task_id")?
+            .and_then(|value| value.extract::<String>().ok());
+        let sequence = task_event.get_item("sequence")?.and_then(|value| {
+            if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() {
+                value.extract::<i64>().ok()
+            } else {
+                None
+            }
+        });
+        let Some(task_id) = task_id.filter(|value| !value.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(sequence) = sequence.filter(|value| *value >= 0) else {
+            return Ok(None);
+        };
+        if task_event
+            .get_item("event")?
+            .is_none_or(|value| value.cast::<PyDict>().is_err())
+        {
+            return Ok(None);
+        }
+        let reference = PyDict::new(py);
+        reference.set_item("taskId", task_id)?;
+        reference.set_item("sequence", sequence)?;
+        Ok(Some(reference))
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn projection_update_event_payload<'py>(
+        py: Python<'py>,
+        phase: &Bound<'py, PyAny>,
+        event_kind: &str,
+        raw_event: &Bound<'py, PyAny>,
+        task_event: Option<&Bound<'py, PyAny>>,
+        debug_events: Vec<String>,
+        structural_types: Vec<String>,
+        reference_key: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let payload = PyDict::new(py);
+        payload.set_item("phase", phase)?;
+        payload.set_item("updateKind", event_kind)?;
+        if debug_events.iter().any(|value| value == event_kind) {
+            let reference =
+                carried_evidence_reference(py, event_kind, task_event, structural_types)?;
+            match reference {
+                Some(reference) => payload.set_item(reference_key, reference)?,
+                None => payload.set_item("event", raw_event)?,
+            }
+        }
+        Ok(payload)
+    }
+
+    #[pyfunction]
+    pub fn frame_projection_patch<'py>(
+        py: Python<'py>,
+        previous: &Bound<'py, PyAny>,
+        projection: &Bound<'py, PyAny>,
+        slim: bool,
+        base_revision: i64,
+        build_patch: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let source = PyDict::new(py);
+        if slim {
+            let previous = previous.cast::<PyDict>()?;
+            for field in ["content", "thinking"] {
+                if let Some(value) = previous.get_item(field)? {
+                    source.set_item(field, value)?;
+                }
+            }
+        }
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("base_revision", base_revision)?;
+        kwargs.set_item("target_revision", base_revision + 1)?;
+        let patch = if slim {
+            build_patch.call((source.into_any(), projection), Some(&kwargs))?
+        } else {
+            build_patch.call((previous, projection), Some(&kwargs))?
+        };
+        let payload = PyDict::new(py);
+        payload.set_item("projection_patch", patch)?;
+        if !slim {
+            payload.set_item("projection_segments_stable", true)?;
+        }
+        Ok(payload)
+    }
+
     #[pymodule]
     fn tofu_turn_lifecycle(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(delta_text_fields, module)?)?;
@@ -1348,6 +1452,9 @@ mod python_api {
         module.add_function(wrap_pyfunction!(derive_history_rows, module)?)?;
         module.add_function(wrap_pyfunction!(task_projection_base, module)?)?;
         module.add_function(wrap_pyfunction!(task_projection_tail, module)?)?;
+        module.add_function(wrap_pyfunction!(carried_evidence_reference, module)?)?;
+        module.add_function(wrap_pyfunction!(projection_update_event_payload, module)?)?;
+        module.add_function(wrap_pyfunction!(frame_projection_patch, module)?)?;
         Ok(())
     }
 }

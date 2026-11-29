@@ -198,6 +198,8 @@ see [SDK project retirement](DEVELOPER_RUNTIME.md) for the lifetime boundary.
 | `packages/tofu-db/` | `tofu-db` | certified, selectable personal storage engine (not the default backend) | member `Cargo.toml` |
 | `packages/tofu-search/` | `tofu-search` | standalone, lazily loaded search/fetch capability | member `pyproject.toml` |
 | `packages/tofu-repo-kernel/` | `tofu-repo-kernel` | optional standalone Rust CSR ranking; lazy in-process C ABI | member `pyproject.toml` |
+| `packages/tofu-conversation-sync/` | standalone abi3 wheel | lazy native conversation-sync leaves (cursor codec, cancellation envelope, identity/settings filters, stored Turn-image decoding); Python oracle fallback | member `Cargo.toml` |
+| `packages/tofu-model-routing/` | standalone abi3 wheel | lazy native model-routing leaves (wire grants, Offering metadata, access-matrix cells, ASCII display names); Python oracle fallback | member `Cargo.toml` |
 | `packages/tofu-contracts/` | standalone crate, no runtime consumer yet | serde types generated from `contracts/api_v1.yaml` and `contracts/events_v1.json` (Rust rewrite Phase 0) | member `Cargo.toml`; [`packages/tofu-contracts/AGENTS.md`](../packages/tofu-contracts/AGENTS.md) |
 | `packages/tofu-xtask/` | standalone build tool, not shipped | contract generators: Rust, TypeScript and Python outputs of `api_v1.yaml`, `events_v1.json`, `storage_operations_v1.json` (Rust rewrite Phase 7) | member `Cargo.toml`; [`packages/tofu-xtask/AGENTS.md`](../packages/tofu-xtask/AGENTS.md) |
 | `packages/tofu-workspace/` | standalone prototype | native immutable workspace revisions, WIP and checkout; no application/Git dependency | [`NATIVE_WORKSPACE.md`](NATIVE_WORKSPACE.md) |
@@ -262,7 +264,12 @@ names the implemented physical executor and remaining domain integrations.
 ## Workspace and verification
 
 `tofu-repo-kernel` builds independently of the shared uv workspace. Source builds
-require Rust; platform-wheel consumers do not. Its standard-library-only C ABI
+require Rust; platform-wheel consumers do not. The PyO3 conversation-sync and
+model-routing crates also build independently with their member `Cargo.toml`;
+`uv build --wheel packages/<name>` produces their abi3 wheels, and
+`.github/workflows/native-python-extensions.yml` installs them and runs the
+native parity suites. Their Python owners import the extension when present and
+retain the pure-Python oracle otherwise. Its standard-library-only C ABI
 loads on the first repository-ranking call and retains one immutable binding.
 The application prefers a verified installed wheel and uses the dependency-free
 Python kernel (`lib/repo_map/_python_rank.py`) when the component is absent or

@@ -1,9 +1,9 @@
-"""The production owner-bridge factory selects the Rust host explicitly.
+"""The production owner-bridge factory selects the Rust host.
 
-`TOFU_MCP_HOST_BIN` is the only selector. With it set, the factory owns one
-`tofu-mcp-host` child and exposes the same breaker/credential/lifecycle
-surface the settings routes and startup worker use; without it the retained
-Python bridge is unchanged.
+`TOFU_MCP_HOST_BIN` names an exact binary; otherwise a packaged
+`tofu-mcp-host` on `PATH` is selected. With either, the factory owns one child
+and exposes the same breaker/credential/lifecycle surface the settings routes
+and startup worker use; with neither the retained Python bridge is unchanged.
 """
 from __future__ import annotations
 
@@ -48,8 +48,20 @@ def test_local_bridge_uses_the_rust_host_when_selected(monkeypatch):
     assert bridge._disconnect_one('missing') is True
 
 
-def test_local_bridge_keeps_python_without_a_selected_binary(monkeypatch):
+def test_local_bridge_keeps_python_without_a_selected_binary(monkeypatch, tmp_path):
     monkeypatch.delenv('TOFU_MCP_HOST_BIN', raising=False)
+    monkeypatch.setenv('PATH', str(tmp_path))
     bridge = mcp_client.get_bridge(1)
     assert not isinstance(bridge, RustMCPBridge)
     assert bridge.connect_all() == {}
+
+
+def test_host_binary_falls_back_to_a_packaged_path(monkeypatch, tmp_path):
+    from lib.mcp.rust_host import host_binary
+
+    binary = tmp_path / 'tofu-mcp-host'
+    binary.write_text('#!/bin/sh\n', encoding='utf-8')
+    binary.chmod(0o755)
+    monkeypatch.delenv('TOFU_MCP_HOST_BIN', raising=False)
+    monkeypatch.setenv('PATH', str(tmp_path))
+    assert host_binary() == str(binary)

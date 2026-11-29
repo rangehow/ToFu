@@ -13,7 +13,8 @@ categories exactly like the execution-shard relay (``lib/mcp/bridge_relay``).
 
 This is the parity seam of the Rust rewrite (docs/RUST_REWRITE_EVIDENCE.md,
 Phase 5 "MCP (rmcp)"). ``lib.mcp.client._state.local_bridge`` selects it when
-``TOFU_MCP_HOST_BIN`` names the executable; without that selector the retained
+``TOFU_MCP_HOST_BIN`` names an exact executable; otherwise a packaged
+``tofu-mcp-host`` on ``PATH`` is selected, and with neither the retained
 Python bridge is unchanged. Entry points: ``RustMCPHost``, ``RustMCPBridge``,
 ``host_binary``. Dependencies: ``lib.mcp.bridge_relay`` (result/error codec).
 """
@@ -22,6 +23,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import shutil
 import subprocess
 import threading
 from concurrent.futures import Future
@@ -40,9 +42,16 @@ class RustHostError(RuntimeError):
 
 
 def host_binary() -> str | None:
-    """The configured ``tofu-mcp-host`` executable, or None."""
+    """The selected ``tofu-mcp-host`` executable, or None.
+
+    ``TOFU_MCP_HOST_BIN`` names an exact binary. Otherwise a packaged
+    ``tofu-mcp-host`` on ``PATH`` is the default; a source checkout with
+    neither keeps the Python bridge.
+    """
     path = os.environ.get(BINARY_ENV, '')
-    return path if path and os.access(path, os.X_OK) else None
+    if path and os.access(path, os.X_OK):
+        return path
+    return shutil.which('tofu-mcp-host')
 
 
 def _network_route_candidates(params: dict) -> list[dict]:

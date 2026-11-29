@@ -1324,6 +1324,111 @@ mod python_api {
         }
     }
 
+    fn dependency<'py>(deps: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+        deps.get_item(key)?
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err(key.to_owned()))
+    }
+
+    #[pyfunction]
+    pub fn run_project_wake_task(
+        py: Python<'_>,
+        task: &Bound<'_, PyAny>,
+        deps: &Bound<'_, PyDict>,
+    ) -> PyResult<(bool, String)> {
+        let read_grant = dependency(deps, "read_grant")?;
+        let owner_callback = dependency(deps, "owner")?;
+        let bindings_read = dependency(deps, "bindings_read")?;
+        let assignments_read = dependency(deps, "assignments_read")?;
+        let is_transient_error = dependency(deps, "is_transient_error")?;
+        let retire = dependency(deps, "retire")?;
+        let dispatch = dependency(deps, "dispatch")?;
+        let occurrence_callback = dependency(deps, "occurrence")?;
+        let stamp_initiator = dependency(deps, "stamp_initiator")?;
+
+        let grant = read_grant.call1((task,))?;
+        if grant.is_none() {
+            return Ok((
+                false,
+                "Invalid project wake: the row carries no readable grant; nothing delivered."
+                    .to_owned(),
+            ));
+        }
+        let owner = owner_callback.call0()?.extract::<i64>()?;
+        let project = grant.get_item("projectPath")?;
+        let binding = bindings_read.call1((&project,))?;
+        if let Some(reason) = project_wake_premise(&binding, &grant)? {
+            return retire
+                .call1((task, owner, reason))?
+                .extract::<(bool, String)>();
+        }
+        let creator = grant.get_item("creator")?;
+        let role = text(&creator.get_item("role")?)?;
+        if role == "worker" {
+            let assignment_id = creator.get_item("assignmentId")?;
+            let row = match assignments_read.call1((&project, &assignment_id)) {
+                Ok(row) => row,
+                Err(error) => {
+                    let error_text = text(error.value(py))?;
+                    let transient = is_transient_error
+                        .call1((error.value(py).clone(),))?
+                        .is_truthy()?;
+                    if transient {
+                        return Ok((
+                            false,
+                            format!(
+                                "The creating Worker\u{2019}s grant could not be read ({error_text}); nothing delivered."
+                            ),
+                        ));
+                    }
+                    return retire
+                        .call1((
+                            task,
+                            owner,
+                            format!(
+                                "the creating Worker\u{2019}s assignment is gone ({error_text})."
+                            ),
+                        ))?
+                        .extract::<(bool, String)>();
+                }
+            };
+            let grant_row = row.get_item("grant")?;
+            if grant_row
+                .get_item("revoked")
+                .ok()
+                .is_some_and(|value| value.is_truthy().unwrap_or(false))
+            {
+                return retire
+                    .call1((
+                        task,
+                        owner,
+                        "the creating Worker\u{2019}s grant was revoked.",
+                    ))?
+                    .extract::<(bool, String)>();
+            }
+        }
+        let task_id = text(&task.get_item("id")?)?;
+        let occurrence = occurrence_callback.call0()?.extract::<String>()?;
+        let command_id = project_wake_command_id(owner, &task_id, &occurrence);
+        let message = PyDict::new(py);
+        message.set_item("role", "user")?;
+        message.set_item("content", project_wake_notice(task, &grant)?)?;
+        let message = stamp_initiator.call1((message,))?;
+        let coordinator = grant.get_item("coordinatorId")?;
+        let disposition = dispatch
+            .call1((&coordinator, message, owner, command_id))?
+            .extract::<String>()?;
+        let (action, result) = project_wake_outcome(&text(&coordinator)?, &disposition);
+        if action == "ok" {
+            return Ok((true, result));
+        }
+        if action == "retire" {
+            return retire
+                .call1((task, owner, result))?
+                .extract::<(bool, String)>();
+        }
+        Ok((false, result))
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -1359,6 +1464,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(project_wake_command_id, module)?)?;
         module.add_function(wrap_pyfunction!(project_wake_premise, module)?)?;
         module.add_function(wrap_pyfunction!(project_wake_outcome, module)?)?;
+        module.add_function(wrap_pyfunction!(run_project_wake_task, module)?)?;
         module.add_function(wrap_pyfunction!(watchdog_review_notice, module)?)?;
         module.add_function(wrap_pyfunction!(watchdog_review_command_id, module)?)?;
         module.add_function(wrap_pyfunction!(watchdog_review_outcome, module)?)?;

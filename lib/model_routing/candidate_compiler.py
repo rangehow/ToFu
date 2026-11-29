@@ -142,7 +142,7 @@ def _python_pricing_allowed(offering: Mapping[str, Any], policy: RoutePolicy) ->
     return True
 
 
-def _credential_authorization(
+def _python_credential_authorization(
     credential: Mapping[str, Any],
     *,
     connection_id: str,
@@ -657,3 +657,30 @@ def _eligible_accounts(idx, account_fingerprints):
             idx["document"].get("subscription_accounts", ()),
             list(account_fingerprints), time.time())
     return _python_eligible_accounts(idx, account_fingerprints)
+
+def _credential_authorization(
+    credential: Mapping[str, Any],
+    *,
+    connection_id: str,
+    model_ref: ModelRef | None,
+    wire_model_id: str,
+    revoked_grants: Mapping,
+) -> tuple[str | None, tuple[str, ...]]:
+    if _native is not None and isinstance(credential, Mapping) and isinstance(revoked_grants, dict):
+        authorization = credential.get("authorization")
+        if isinstance(authorization, dict):
+            account_grants = authorization.get("codex_account_grants")
+            if (isinstance(credential, dict)
+                    and isinstance(authorization.get("models"), (list, tuple))
+                    and isinstance(authorization.get("connection_ids"), (list, tuple))
+                    and (not account_grants or isinstance(account_grants, dict))):
+                return _native.credential_authorization(
+                    credential,
+                    connection_id,
+                    None if model_ref is None else (model_ref.creator_id, model_ref.model_id),
+                    wire_model_id,
+                    revoked_grants,
+                )
+    return _python_credential_authorization(
+        credential, connection_id=connection_id, model_ref=model_ref,
+        wire_model_id=wire_model_id, revoked_grants=revoked_grants)

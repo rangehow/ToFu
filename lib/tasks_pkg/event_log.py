@@ -44,6 +44,11 @@ from runtime_guards import deployment_resource_default
 
 logger = get_logger(__name__)
 
+try:
+    import tofu_event_log as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 # Streaming frames remain available for reconnects; structural request
 # snapshots remain available for the Request Inspector.
 EVENT_TTL_MS = TASK_EVENT_STREAMING_RETENTION_MS
@@ -413,6 +418,32 @@ def read_events(
     raise_on_error=False,
 ):
     """Read a bounded, ordered cold-replay page from the Sidecar authority."""
+    if _native is None or not isinstance(task_id, str):
+        return _python_read_events(
+            task_id, since_event_id, limit, raise_on_error=raise_on_error)
+    try:
+        from lib.storage import get_storage_client
+        return _native.read_event_rows(
+            task_id, since_event_id, limit,
+            get_storage_client().query, check_event_readable)
+    except EventFormatError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            '[EventLog] cold replay failed task=%s: %s', task_log_tag(task_id), exc)
+        if raise_on_error:
+            raise
+        return []
+
+
+def _python_read_events(
+    task_id,
+    since_event_id=None,
+    limit=10_000,
+    *,
+    raise_on_error=False,
+):
+    """Python oracle for :func:`read_events`."""
     if not task_id:
         return []
     try:

@@ -180,7 +180,73 @@ def _python_review_notice(kind: str, task: dict, counts: dict) -> str:
     return '\n'.join(lines)
 
 
+def _scheduled_review_dependencies(task):
+    cached = {}
+
+    def owner():
+        if 'owner' not in cached:
+            cached['owner'] = require_user_id(
+                task.get('user_id'), context='watchdog review')
+        return cached['owner']
+
+    def watchdog_read(owner_id):
+        if 'watchdog' not in cached:
+            from .binding import router_watchdog
+            cached['watchdog'] = router_watchdog(owner_id, create=False)
+        return cached['watchdog']
+
+    def ingest_patrols(owner_id):
+        from .compute_patrol import ingest_compute_patrols
+        ingest_compute_patrols(owner_id)
+
+    def settle_quota(owner_id):
+        from .quota import settle_quota_alerts
+        settle_quota_alerts(owner_id)
+
+    def read_page(cursor):
+        from .snapshot import health_snapshot, needs_review
+        page = health_snapshot(owner(), after_id=cursor)
+        return {'counts': needs_review(page), 'next_cursor': page['next_cursor']}
+
+    def record(owner_id, schedule):
+        from .heartbeat import record_review
+        record_review(owner_id, schedule)
+
+    def wake(content, command_id):
+        from lib.turn_initiation import INITIATOR_PROACTIVE
+        from .signals import wake_watchdog
+        return wake_watchdog(
+            owner(), watchdog_read(owner()), content=content,
+            command_id=command_id, initiator=INITIATOR_PROACTIVE,
+            origin={'scheduledTaskId': str(task.get('id') or '')})
+
+    def now_minute():
+        return datetime.now().strftime('%Y-%m-%dT%H:%M')
+
+    return {
+        'owner': owner,
+        'watchdog_read': watchdog_read,
+        'ingest_patrols': ingest_patrols,
+        'settle_quota': settle_quota,
+        'read_page': read_page,
+        'record_review': record,
+        'wake': wake,
+        'now_minute': now_minute,
+        'owner_wide_counts': _OWNER_WIDE_COUNTS,
+        'review_system_key': REVIEW_SYSTEM_KEY,
+        'default_schedule': DEFAULT_REVIEW_SCHEDULE,
+    }
+
+
 def run_scheduled_review(task: dict) -> tuple[bool, str]:
+    """Scheduler handler for ``router_watchdog_review`` rows; returns (success, result)."""
+    if _native is not None and isinstance(task, dict):
+        return _native.run_scheduled_review_task(
+            task, _scheduled_review_dependencies(task))
+    return _python_run_scheduled_review(task)
+
+
+def _python_run_scheduled_review(task: dict) -> tuple[bool, str]:
     """Scheduler handler for ``router_watchdog_review`` rows; returns (success, result)."""
     from lib.turn_initiation import INITIATOR_PROACTIVE
     from .binding import router_watchdog

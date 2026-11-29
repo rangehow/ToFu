@@ -27,6 +27,11 @@ from lib.storage.session_pool import SessionPool
 
 logger = get_logger(__name__)
 
+try:
+    import tofu_event_log as _native
+except ImportError:  # source checkout / pure install: Python path below.
+    _native = None
+
 
 def _payload_owner(payload) -> int | None:
     """The owner a storage.v1 command names explicitly, for owner-scoped redaction.
@@ -350,6 +355,13 @@ class StorageClient:
 
     def _request_frame(self, kind, operation, payload, *, timeout, command_id, priority,
                        deadline_unix_ms, pooled, request_id):
+        if _native is not None:
+            if deadline_unix_ms is None:
+                deadline_unix_ms = int((time.time() + timeout) * 1000)
+            return _native.build_storage_request_frame(
+                kind, operation, payload, self._token, command_id, priority,
+                deadline_unix_ms, bool(pooled), request_id, PROTOCOL_VERSION,
+                wire_payload)
         request: dict[str, Any] = {
             'protocol': PROTOCOL_VERSION,
             'request_id': request_id,
@@ -599,6 +611,18 @@ class StorageClient:
             redact_known_credentials(payload, owner_user_id=_payload_owner(payload)),
             deadline=deadline, command_id=command_id, priority=priority,
         )
+        if _native is not None:
+            status, message, value, events = (
+                _native.parse_committed_command_result(
+                    result, 'storage.committed-events/v1'))
+            if status == 'error':
+                raise StorageError('database_protocol_error', message)
+            if status == 'plain':
+                publish_committed_operation(operation)
+                return value
+            publish_committed_events(events)
+            publish_committed_operation(operation)
+            return value
         if not isinstance(result, Mapping) or '_storageCommitContract' not in result:
             publish_committed_operation(operation)
             return result

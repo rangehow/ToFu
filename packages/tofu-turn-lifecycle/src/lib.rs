@@ -6,8 +6,13 @@ pub mod text;
 mod python_api {
     use pyo3::prelude::*;
     use pyo3::types::{PyAny, PyBool, PyDict, PyInt, PyList, PyString, PyTuple};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::text;
+
+    const FRAME_LIMIT_FRAGMENT: &str = "frame exceeds the size limit";
+    const SETTLEABLE_BUDGET_REFUSAL: &str =
+        "Turn reconstructed state exceeds its settleable snapshot budget";
 
     fn get_or_none<'py>(
         value: &Bound<'py, PyAny>,
@@ -526,7 +531,7 @@ mod python_api {
         "_batchFailed",
         "_batchFailedOrdinals",
     ];
-    const BATCH_TERMINAL: [&str; 9] = [
+    const BATCH_TERMINAL: [&str; 10] = [
         "done",
         "completed",
         "error",
@@ -536,6 +541,7 @@ mod python_api {
         "canceled",
         "aborted",
         "interrupted",
+        "unanswerable",
     ];
 
     fn or_text(value: Option<Bound<'_, PyAny>>) -> PyResult<String> {
@@ -1590,6 +1596,45 @@ mod python_api {
         Ok(())
     }
 
+    #[pyfunction]
+    pub fn is_frame_overflow_error(code: &str, message: &str) -> bool {
+        code == "storage_payload_too_large"
+            || (code == "database_protocol_error"
+                && message.to_lowercase().contains(FRAME_LIMIT_FRAGMENT))
+    }
+
+    #[pyfunction]
+    pub fn is_settleable_budget_refusal(code: &str, message: &str) -> bool {
+        code == "database_resource_exhausted" && message == SETTLEABLE_BUDGET_REFUSAL
+    }
+
+    #[pyfunction]
+    pub fn refused_frame_is_loggable(
+        code: &str,
+        message: &str,
+        has_task_event: bool,
+        barrier: bool,
+    ) -> bool {
+        is_settleable_budget_refusal(code, message) && has_task_event && !barrier
+    }
+
+    #[pyfunction]
+    pub fn stamp_task_abort(task: &Bound<'_, PyDict>, reason: &str) -> PyResult<bool> {
+        if get_or_none(task.as_any(), "aborted")?
+            .is_some_and(|value| value.is_truthy().unwrap_or(false))
+        {
+            return Ok(false);
+        }
+        task.set_item("aborted", true)?;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs_f64())
+            .unwrap_or_default();
+        task.set_item("_abort_timestamp", timestamp)?;
+        task.set_item("_abort_reason", reason)?;
+        Ok(true)
+    }
+
     #[pymodule]
     fn tofu_turn_lifecycle(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(delta_text_fields, module)?)?;
@@ -1613,6 +1658,10 @@ mod python_api {
         module.add_function(wrap_pyfunction!(segments_without_round_mirror, module)?)?;
         module.add_function(wrap_pyfunction!(same_rows, module)?)?;
         module.add_function(wrap_pyfunction!(derive_history_rows, module)?)?;
+        module.add_function(wrap_pyfunction!(is_frame_overflow_error, module)?)?;
+        module.add_function(wrap_pyfunction!(is_settleable_budget_refusal, module)?)?;
+        module.add_function(wrap_pyfunction!(refused_frame_is_loggable, module)?)?;
+        module.add_function(wrap_pyfunction!(stamp_task_abort, module)?)?;
         module.add_function(wrap_pyfunction!(task_projection_state, module)?)?;
         module.add_function(wrap_pyfunction!(executor_written_steers, module)?)?;
         module.add_function(wrap_pyfunction!(remember_task_projection_state, module)?)?;

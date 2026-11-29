@@ -20,6 +20,7 @@ path = "src/main.rs"
 path = "src/lib.rs"
 
 [dependencies]
+tofu-front-push = { path = "../push" }
 tokio = { version = "1.51", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util", "fs", "signal"] }
 hyper = { version = "1.12", features = ["server", "http1", "client"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server-auto", "client-legacy", "http1"] }

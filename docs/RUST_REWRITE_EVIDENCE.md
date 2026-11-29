@@ -824,9 +824,11 @@ width on 2026-11-29, and `contracts/resource_policy_v1.json`
 (`runtime_parallelism`) plus `tests/meta/test_hardware_never_limits_work.py`
 record it as scheduling parallelism, never admission. `packages/tofu-front-rs/host`
 now supplies a tested foundation: a hyper listener, local `/healthz`, static
-assets and a streaming reverse proxy to the retained Python application. It is
-**not selected**: auth, identity, conversation SSE, WS `/api/push` and the
-parity gaps recorded in the manifest remain before a front-door cutover.
+assets, a streaming reverse proxy to the retained Python application, and —
+when `TOFU_PUSH_SECRET` names the Python bridge secret — native `/api/push`
+sockets through `tofu-front-push`. It is **not selected**: auth, identity,
+conversation SSE and the parity gaps recorded in the manifest remain before a
+front-door cutover.
 
 **Phase 7, generator part: started 2026-11-18.** `packages/tofu-xtask`
 (standalone crate, binary `tofu-xtask`; `serde_json`, `serde_yaml`) renders

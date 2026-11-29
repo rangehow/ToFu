@@ -4,8 +4,9 @@
 //! from the checkout's `static/` tree, and stream every other request to the
 //! retained Python application. The proxy preserves method, path, query,
 //! headers and streaming request/response bodies, so SSE and large uploads do
-//! not need buffering. WebSocket upgrades are deliberately not proxied yet:
-//! the Rust push socket owner is wired by its own Phase 1e step.
+//! not need buffering. When `TOFU_PUSH_SECRET` is configured, an HTML5
+//! WebSocket upgrade on `/api/push` is served by `tofu-front-push` and its
+//! Python bridge; otherwise that path is proxied with every other route.
 //!
 //! This crate is a foundation, not a selected production front door. Auth,
 //! identity, conversation SSE ownership and the WS `/api/push` multiplex stay
@@ -27,6 +28,7 @@ use std::error::Error;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use tofu_front_push::PushFrontDoor;
 use tokio::net::TcpListener;
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
@@ -42,6 +44,12 @@ pub struct Config {
     pub upstream: Uri,
     /// Checkout `static/` directory served for `/static/*`.
     pub static_root: PathBuf,
+    /// Secret shared with the Python `/api/push` bridge. When set, the host
+    /// owns `/api/push` sockets through `tofu-front-push`.
+    pub push_secret: Option<String>,
+    /// Python origin that carries `/api/push/front-door-bridge`; defaults to
+    /// `upstream` when the secret is configured.
+    pub push_bridge: Option<String>,
 }
 
 impl Config {
@@ -57,10 +65,18 @@ impl Config {
         let static_root = std::env::var("TOFU_FRONT_STATIC")
             .unwrap_or_else(|_| "static".to_string())
             .into();
+        let push_secret = std::env::var("TOFU_PUSH_SECRET")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let push_bridge = std::env::var("TOFU_PUSH_BRIDGE")
+            .ok()
+            .filter(|value| !value.is_empty());
         Ok(Self {
             listen,
             upstream,
             static_root,
+            push_secret,
+            push_bridge,
         })
     }
 }
@@ -69,6 +85,7 @@ pub struct FrontHost {
     upstream: Uri,
     static_root: PathBuf,
     client: Client<HttpConnector, BoxBody>,
+    push: Option<Arc<PushFrontDoor>>,
 }
 
 impl FrontHost {
@@ -81,17 +98,32 @@ impl FrontHost {
         if config.upstream.authority().is_none() {
             return Err("TOFU_FRONT_UPSTREAM must name an authority".to_string());
         }
+        let push = config.push_secret.as_deref().map(|secret| {
+            let bridge = config
+                .push_bridge
+                .clone()
+                .unwrap_or_else(|| config.upstream.to_string());
+            Arc::new(PushFrontDoor::new(&bridge, secret))
+        });
         Ok(Arc::new(Self {
             upstream: config.upstream,
             static_root: config.static_root,
             client: Client::builder(TokioExecutor::new()).build_http(),
+            push,
         }))
     }
 
     pub async fn handle(
         self: Arc<Self>,
         request: Request<Incoming>,
+        peer: SocketAddr,
     ) -> Result<Response<BoxBody>, Infallible> {
+        if let Some(push) = &self.push {
+            if PushFrontDoor::accepts(&request) {
+                let response = push.handle(request, peer).await;
+                return Ok(response.map(|body| body.map_err(BoxError::from).boxed()));
+            }
+        }
         let response = match (request.method(), request.uri().path()) {
             (&Method::GET, "/healthz") => self.health(),
             (&Method::GET, path) if path.starts_with("/static/") => self.static_file(path).await,
@@ -194,12 +226,12 @@ pub async fn serve(
         tokio::select! {
             _ = &mut shutdown => return Ok(()),
             accepted = listener.accept() => {
-                let (stream, _peer) = accepted?;
+                let (stream, peer) = accepted?;
                 let host = Arc::clone(&host);
                 tokio::spawn(async move {
                     let service = service_fn(move |request| {
                         let host = Arc::clone(&host);
-                        async move { host.handle(request).await }
+                        async move { host.handle(request, peer).await }
                     });
                     let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
                         .serve_connection_with_upgrades(TokioIo::new(stream), service)

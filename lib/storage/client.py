@@ -9,6 +9,8 @@ from tofu_db._loopback import create_connection
 import threading
 import time
 import uuid
+
+import orjson
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -19,8 +21,8 @@ from lib.storage.errors import StorageError
 from lib.storage.frame_admission import FrameByteAdmission
 from lib.storage.commit_events import publish_committed_events, publish_committed_operation
 from lib.storage.protocol import (
-    PROTOCOL_VERSION, PipelinedFrames, encode_frame, recv_frame, send_frame, validate_operation,
-    wire_payload,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION, PipelinedFrames, encode_frame,
+    recv_frame, send_frame, validate_operation, wire_payload,
 )
 from lib.storage.retry_log import retry_log_throttle
 from lib.storage.session_pool import SessionPool
@@ -524,6 +526,21 @@ class StorageClient:
         session = self._pool.acquire(timeout)
         reusable = False
         try:
+            if _native is not None:
+                status, message, response = _native.storage_socket_exchange(
+                    session.sock, encode_frame(request),
+                    timeout + _SOCKET_GRACE_S, MAX_FRAME_BYTES,
+                    admit_response_frame, orjson.loads)
+                if status == 'unavailable':
+                    raise StorageError(
+                        'database_unavailable', message, True, 100)
+                if status == 'protocol':
+                    raise StorageError('database_protocol_error', message)
+                policy = response.get('keep_alive')
+                if isinstance(policy, Mapping):
+                    self._adopt_idle_policy(policy)
+                    reusable = True
+                return response
             session.sock.settimeout(timeout + _SOCKET_GRACE_S)
             send_frame(session.sock, request)
             response = recv_frame(session.sock, before_payload=admit_response_frame)

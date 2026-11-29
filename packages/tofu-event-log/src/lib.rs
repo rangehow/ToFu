@@ -3,7 +3,7 @@
 #[cfg(feature = "python")]
 mod python_api {
     use pyo3::prelude::*;
-    use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
+    use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
 
     fn int_value(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<i64> {
         py.import("builtins")?
@@ -925,6 +925,79 @@ mod python_api {
         Ok((status, message, value, error_payload))
     }
 
+    fn recv_exact(
+        py: Python<'_>,
+        sock: &Bound<'_, PyAny>,
+        size: usize,
+    ) -> PyResult<Option<Vec<u8>>> {
+        let mut data = Vec::with_capacity(size);
+        while data.len() < size {
+            let remaining = size - data.len();
+            let chunk = PyByteArray::new(py, &vec![0u8; remaining]);
+            let read = sock
+                .call_method1("recv_into", (&chunk, remaining))?
+                .extract::<usize>()?;
+            if read == 0 {
+                return Ok(None);
+            }
+            let bytes = chunk.to_vec();
+            data.extend_from_slice(&bytes[..read.min(bytes.len())]);
+        }
+        Ok(Some(data))
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn storage_socket_exchange<'py>(
+        py: Python<'py>,
+        sock: &Bound<'py, PyAny>,
+        request: &Bound<'py, PyAny>,
+        socket_timeout: f64,
+        max_frame_bytes: u32,
+        before_payload: &Bound<'py, PyAny>,
+        decode_json: &Bound<'py, PyAny>,
+    ) -> PyResult<(&'static str, String, Bound<'py, PyAny>)> {
+        let request = request.cast::<PyBytes>()?;
+        sock.call_method1("settimeout", (socket_timeout,))?;
+        sock.call_method1("sendall", (request,))?;
+        let Some(header) = recv_exact(py, sock, 4)? else {
+            return Ok((
+                "unavailable",
+                "Storage connection closed mid-frame".to_owned(),
+                py.None().into_bound(py),
+            ));
+        };
+        let size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        if size == 0 || size > max_frame_bytes {
+            return Ok((
+                "protocol",
+                "Invalid storage frame length".to_owned(),
+                py.None().into_bound(py),
+            ));
+        }
+        before_payload.call1((size,))?;
+        let Some(body) = recv_exact(py, sock, size as usize)? else {
+            return Ok((
+                "unavailable",
+                "Storage connection closed mid-frame".to_owned(),
+                py.None().into_bound(py),
+            ));
+        };
+        match decode_json.call1((PyBytes::new(py, &body),)) {
+            Ok(value) if value.is_instance_of::<PyDict>() => Ok(("response", String::new(), value)),
+            Ok(_) => Ok((
+                "protocol",
+                "Storage frame must be an object".to_owned(),
+                py.None().into_bound(py),
+            )),
+            Err(_) => Ok((
+                "protocol",
+                "Invalid storage frame JSON".to_owned(),
+                py.None().into_bound(py),
+            )),
+        }
+    }
+
     #[pymodule]
     fn tofu_event_log(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(read_event_rows, module)?)?;
@@ -945,6 +1018,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(parse_committed_command_result, module)?)?;
         module.add_function(wrap_pyfunction!(classify_storage_response, module)?)?;
         module.add_function(wrap_pyfunction!(storage_rpc_attempt, module)?)?;
+        module.add_function(wrap_pyfunction!(storage_socket_exchange, module)?)?;
         Ok(())
     }
 }

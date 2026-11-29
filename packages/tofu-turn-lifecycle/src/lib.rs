@@ -399,6 +399,125 @@ mod python_api {
         Ok(copy.into_any())
     }
 
+    fn text_or_empty(value: Option<&Bound<'_, PyAny>>) -> PyResult<String> {
+        let Some(value) = value else {
+            return Ok(String::new());
+        };
+        if !value.is_truthy()? {
+            return Ok(String::new());
+        }
+        Ok(value.str()?.to_string_lossy().into_owned())
+    }
+
+    fn is_host_file_change(entry: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Ok(entry) = entry.cast::<PyDict>() else {
+            return Ok(false);
+        };
+        if let Some(source) = entry.get_item("source")? {
+            if !source.is_none() && source.extract::<String>().ok().as_deref() != Some("local") {
+                return Ok(false);
+            }
+        }
+        let root = text_or_empty(entry.get_item("rootPath")?.as_ref())?;
+        Ok(!root.starts_with("remote:"))
+    }
+
+    #[pyfunction]
+    pub fn local_undo_available(files: &Bound<'_, PyAny>, truncated: bool) -> PyResult<bool> {
+        if truncated || !files.is_truthy()? {
+            return Ok(false);
+        }
+        for row in files.try_iter()? {
+            let row = row?;
+            if !is_host_file_change(&row)? {
+                return Ok(false);
+            }
+            let Ok(row_dict) = row.cast::<PyDict>() else {
+                return Ok(false);
+            };
+            if let Some(value) = row_dict.get_item("undoAvailable")? {
+                if value.is_instance_of::<PyBool>() && !value.is_truthy()? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    #[pyfunction]
+    pub fn file_changes_block<'py>(
+        py: Python<'py>,
+        task_id: &str,
+        projection: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Ok(projection) = projection.cast::<PyDict>() else {
+            return Ok(None);
+        };
+        let Some(modified) = projection.get_item("modifiedFileList")? else {
+            return Ok(None);
+        };
+        let Ok(modified) = modified.cast::<PyList>() else {
+            return Ok(None);
+        };
+        let count = match projection.get_item("modifiedFiles")? {
+            Some(value)
+                if value.is_instance_of::<PyInt>()
+                    && !value.is_instance_of::<PyBool>()
+                    && value.extract::<i64>().is_ok_and(|count| count >= 0) =>
+            {
+                value.extract::<i64>()?
+            }
+            _ => 0,
+        };
+        let previous = match projection.get_item("fileChanges")? {
+            Some(value) if value.cast::<PyDict>().is_ok() => copy_dict(&value)?,
+            _ => PyDict::new(py),
+        };
+        let next_files = PyList::empty(py);
+        for item in modified.iter() {
+            if item.cast::<PyDict>().is_ok() {
+                next_files.append(copy_dict(&item)?)?;
+            } else {
+                next_files.append(item)?;
+            }
+        }
+        let truncated = projection
+            .get_item("modifiedFilesTruncated")?
+            .is_some_and(|value| value.is_truthy().unwrap_or(false));
+        let mut same_operation = false;
+        if !task_id.is_empty() {
+            if let Some(previous_task) = previous.get_item("taskId")? {
+                if previous_task.extract::<String>().ok().as_deref() == Some(task_id) {
+                    if let Some(previous_files) = previous.get_item("files")? {
+                        same_operation = previous_files.eq(&next_files)?;
+                    }
+                }
+            }
+        }
+        let file_changes = PyDict::new(py);
+        file_changes.set_item("blockId", "file-changes")?;
+        if !task_id.is_empty() {
+            file_changes.set_item("taskId", task_id)?;
+        }
+        file_changes.set_item("count", count.max(modified.len() as i64))?;
+        file_changes.set_item("state", "applied")?;
+        file_changes.set_item("files", &next_files)?;
+        if !local_undo_available(next_files.as_any(), truncated)? {
+            file_changes.set_item("undoAvailable", false)?;
+        }
+        if truncated {
+            file_changes.set_item("truncated", true)?;
+        }
+        if same_operation {
+            for key in ["state", "commandId", "error", "effect"] {
+                if let Some(value) = previous.get_item(key)? {
+                    file_changes.set_item(key, value)?;
+                }
+            }
+        }
+        Ok(Some(file_changes))
+    }
+
     #[pymodule]
     fn tofu_turn_lifecycle(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(delta_text_fields, module)?)?;
@@ -412,6 +531,8 @@ mod python_api {
             projection_with_committed_steer_authors,
             module
         )?)?;
+        module.add_function(wrap_pyfunction!(local_undo_available, module)?)?;
+        module.add_function(wrap_pyfunction!(file_changes_block, module)?)?;
         Ok(())
     }
 }

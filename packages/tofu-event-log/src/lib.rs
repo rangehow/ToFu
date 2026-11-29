@@ -3,7 +3,7 @@
 #[cfg(feature = "python")]
 mod python_api {
     use pyo3::prelude::*;
-    use pyo3::types::{PyBytes, PyDict, PyList, PyString};
+    use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
 
     fn int_value(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<i64> {
         py.import("builtins")?
@@ -541,6 +541,142 @@ mod python_api {
         ))
     }
 
+    fn truncated_text(value: &Bound<'_, PyAny>, limit: usize) -> PyResult<Option<String>> {
+        if !value.is_instance_of::<PyString>() {
+            return Ok(None);
+        }
+        let text = value.str()?.to_string_lossy().into_owned();
+        Ok(Some(text.chars().take(limit).collect()))
+    }
+
+    fn exact_true_value(value: Option<Bound<'_, PyAny>>) -> bool {
+        value.is_some_and(|value| {
+            value.is_instance_of::<PyBool>() && value.is_truthy().unwrap_or(false)
+        })
+    }
+
+    #[pyfunction]
+    #[allow(clippy::type_complexity)]
+    pub fn capture_event_batch_failure<'py>(
+        py: Python<'py>,
+        ordinal: i64,
+        error: &Bound<'py, PyAny>,
+        storage_error_type: &Bound<'py, PyAny>,
+        error_codes: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyTuple>> {
+        let is_storage = error.is_instance(storage_error_type)?;
+        let (code, message, retryable, retry_after, operation_id, not_dispatched) = if is_storage {
+            let mut code = "database_internal".to_owned();
+            if let Ok(value) = error.getattr("code") {
+                if value.is_instance_of::<PyString>() {
+                    let text = value.str()?.to_string_lossy().into_owned();
+                    let known = error_codes
+                        .call_method1("__contains__", (text.as_str(),))?
+                        .is_truthy()?;
+                    if known {
+                        code = text;
+                    }
+                }
+            }
+            let message = match error.getattr("message") {
+                Ok(value) => truncated_text(&value, 1024)?
+                    .unwrap_or_else(|| "Storage event prefix persistence failed".to_owned()),
+                Err(_) => "Storage event prefix persistence failed".to_owned(),
+            };
+            let operation_id = match error.getattr("operation_id") {
+                Ok(value) => truncated_text(&value, 128)?.unwrap_or_default(),
+                Err(_) => String::new(),
+            };
+            let retry_after = match error.getattr("retry_after_ms") {
+                Ok(value)
+                    if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() =>
+                {
+                    match value.extract::<i128>() {
+                        Ok(number) if (0..(1i128 << 63)).contains(&number) => Some(number as i64),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            (
+                code,
+                message,
+                exact_true_value(error.getattr("retryable").ok()),
+                retry_after,
+                operation_id,
+                exact_true_value(error.getattr("request_not_dispatched").ok()),
+            )
+        } else {
+            (
+                "database_internal".to_owned(),
+                "Storage event batch failed".to_owned(),
+                false,
+                None,
+                String::new(),
+                false,
+            )
+        };
+        let values: Vec<Bound<'py, PyAny>> = vec![
+            ordinal.into_pyobject(py)?.into_any(),
+            code.into_pyobject(py)?.into_any(),
+            message.into_pyobject(py)?.into_any(),
+            retryable.into_pyobject(py)?.to_owned().into_any(),
+            match retry_after {
+                Some(value) => value.into_pyobject(py)?.into_any(),
+                None => py.None().into_bound(py),
+            },
+            operation_id.into_pyobject(py)?.into_any(),
+            not_dispatched.into_pyobject(py)?.to_owned().into_any(),
+        ];
+        PyTuple::new(py, values)
+    }
+
+    fn tuple_ordinal(value: &Bound<'_, PyAny>) -> PyResult<i64> {
+        value.get_item(0)?.extract()
+    }
+
+    #[pyfunction]
+    pub fn select_earliest_failure<'py>(
+        current: &Bound<'py, PyAny>,
+        candidate: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<Bound<'py, PyTuple>>> {
+        let ordinal = tuple_ordinal(candidate)?;
+        if ordinal == 0 {
+            return Ok(if current.is_none() {
+                None
+            } else {
+                Some(current.cast::<PyTuple>()?.clone())
+            });
+        }
+        if current.is_none() {
+            return Ok(Some(candidate.cast::<PyTuple>()?.clone()));
+        }
+        let current_tuple = current.cast::<PyTuple>()?;
+        let current_ordinal = tuple_ordinal(current)?;
+        if ordinal < current_ordinal {
+            Ok(Some(candidate.cast::<PyTuple>()?.clone()))
+        } else {
+            Ok(Some(current_tuple.clone()))
+        }
+    }
+
+    #[pyfunction]
+    pub fn barrier_failure<'py>(
+        prefix: &Bound<'py, PyAny>,
+        barrier_prefix_ordinal: i64,
+    ) -> PyResult<Option<Bound<'py, PyTuple>>> {
+        if prefix.is_none() {
+            return Ok(None);
+        }
+        let prefix = prefix.cast::<PyTuple>()?;
+        let ordinal = tuple_ordinal(prefix)?;
+        if ordinal <= barrier_prefix_ordinal {
+            Ok(Some(prefix.clone()))
+        } else {
+            Ok(None)
+        }
+    }
+
     #[pymodule]
     fn tofu_event_log(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(read_event_rows, module)?)?;
@@ -554,6 +690,9 @@ mod python_api {
         module.add_function(wrap_pyfunction!(build_event_append, module)?)?;
         module.add_function(wrap_pyfunction!(plan_event_batch, module)?)?;
         module.add_function(wrap_pyfunction!(classify_event_batch_response, module)?)?;
+        module.add_function(wrap_pyfunction!(capture_event_batch_failure, module)?)?;
+        module.add_function(wrap_pyfunction!(select_earliest_failure, module)?)?;
+        module.add_function(wrap_pyfunction!(barrier_failure, module)?)?;
         Ok(())
     }
 }

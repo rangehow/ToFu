@@ -146,3 +146,68 @@ def test_batch_response_non_mapping_is_an_error():
         [], 1)
     assert status == 'error'
     assert message == 'Storage event batch response is invalid'
+
+
+def _failure(**kwargs):
+    return event_batcher._native.capture_event_batch_failure(
+        5, event_batcher.StorageError(**kwargs),
+        event_batcher.StorageError, event_batcher.ERROR_CODES)
+
+
+def test_capture_storage_failure_fields():
+    assert _failure(code='database_timeout', message='down', retryable=True,
+                    retry_after_ms=25, operation_id='op',
+                    request_not_dispatched=True) == (
+        5, 'database_timeout', 'down', True, 25, 'op', True)
+
+
+def test_capture_unknown_code_and_truncation():
+    _, code, message, retryable, retry_after, operation_id, *_ = _failure(
+        code='not_a_code', message='x' * 2000, operation_id='y' * 300)
+    assert code == 'database_internal'
+    assert len(message) == 1024
+    assert len(operation_id) == 128
+    assert retry_after is None
+
+
+@pytest.mark.parametrize('retryable,retry_after,not_dispatched,expected', [
+    (1, 5, 1, (False, 5, False)),
+    (True, -1, True, (True, 0, True)),
+    (True, True, False, (True, 1, False)),
+    (True, 2**63, False, (True, None, False)),
+])
+def test_capture_flag_semantics(retryable, retry_after, not_dispatched,
+                                expected):
+    captured = _failure(code='database_timeout', message='m',
+                        retryable=retryable, retry_after_ms=retry_after,
+                        request_not_dispatched=not_dispatched)
+    assert (captured[3], captured[4], captured[6]) == expected
+
+
+def test_capture_non_storage_error():
+    assert event_batcher._native.capture_event_batch_failure(
+        3, RuntimeError('boom'), event_batcher.StorageError,
+        event_batcher.ERROR_CODES) == (
+        3, 'database_internal', 'Storage event batch failed', False, None,
+        '', False)
+
+
+def test_select_earliest_failure():
+    native = event_batcher._native.select_earliest_failure
+    first = (2, 'database_timeout', 'a', True, None, '', False)
+    earlier = (1, 'database_timeout', 'b', True, None, '', False)
+    later = (3, 'database_timeout', 'c', True, None, '', False)
+    zero = (0, 'database_internal', 'z', False, None, '', False)
+    assert native(None, first) == first
+    assert native(first, later) == first
+    assert native(first, earlier) == earlier
+    assert native(None, zero) is None
+    assert native(first, zero) == first
+
+
+def test_barrier_failure():
+    native = event_batcher._native.barrier_failure
+    failure = (2, 'database_timeout', 'a', True, None, '', False)
+    assert native(None, 3) is None
+    assert native(failure, 2) == failure
+    assert native(failure, 1) is None

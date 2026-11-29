@@ -5,6 +5,7 @@
 //! The Python modules keep their functions as the oracle and fall back to them
 //! when this extension is absent.
 
+pub mod display_names;
 pub mod offering;
 pub mod wire;
 
@@ -13,7 +14,7 @@ mod python_api {
     use pyo3::prelude::*;
     use pyo3::types::PyModule;
 
-    use crate::{authorization_py, offering_py, wire_py};
+    use crate::{authorization_py, display_names_py, offering_py, wire_py};
 
     #[pymodule]
     fn tofu_model_routing(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -39,12 +40,31 @@ mod python_api {
             authorization_py::build_cell_states,
             module
         )?)?;
+        module.add_function(wrap_pyfunction!(
+            display_names_py::canonical_display_name,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(
+            display_names_py::resolve_display_name,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(
+            display_names_py::is_derived_display_name,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(
+            display_names_py::display_name_issues,
+            module
+        )?)?;
         Ok(())
     }
 }
 
 #[cfg(feature = "python")]
 mod authorization_py;
+
+#[cfg(feature = "python")]
+mod display_names_py;
 
 #[cfg(feature = "python")]
 mod offering_py;

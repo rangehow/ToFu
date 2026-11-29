@@ -1621,7 +1621,122 @@ def _python_merge_batch_progress(rows, previous_rows, task, event):
     return result
 
 
-def _task_projection(
+def _finish_task_projection(projection, task, previous, raw_event):
+    attempt_id = task.get("_attemptId") or task.get("attemptId") or ""
+    # Display-only injection records are copied and normalized independently:
+    # unlike content/tool facts, their stable render identity is part of the
+    # projection contract and must survive hydration.  Normalize previous
+    # projections too so the next event upgrades rows written before blockId.
+    for source, target, channel in _PROJECTION_INJECTION_LANES:
+        records = (task[source] if task.get(source) is not None
+                   else projection.get(target))
+        if source == '_bgCommandInjects' and (
+                records is not None or previous.get(target) is not None
+                or (raw_event and raw_event.get('type') == 'background_command_inject')):
+            # A lost commit ACK can leave the executor behind durable receipt
+            # state. Never let its older sidecar erase a committed delivery.
+            committed = _projection_injection_records(previous.get(target), channel)
+            local = _projection_injection_records(records, channel)
+            records = list(committed) if isinstance(committed, list) else []
+            known = {item['blockId'] for item in records
+                     if isinstance(item, dict) and item.get('blockId')}
+            for item in local if isinstance(local, list) else []:
+                if not isinstance(item, dict) or item.get('blockId') not in known:
+                    records.append(item)
+            if raw_event and raw_event.get('type') == 'background_command_inject':
+                from lib.background_command_projection import background_command_injection_record
+                receipt = background_command_injection_record(
+                    raw_event, attempt_id=str(attempt_id))
+                records = [item for item in records if not isinstance(item, dict)
+                           or item.get('blockId') != receipt['blockId']]
+                records.append(receipt)
+        if source == '_userSteerInjects' and records is not None:
+            records = _merge_user_steer_records(previous.get(target), records)
+        if records is not None:
+            projection[target] = _projection_injection_records(records, channel)
+    provenance = _projection_provenance(task, projection.get('provenance'))
+    if provenance is not None:
+        projection['provenance'] = provenance
+    # The legacy counter/list remain readable during migration, but the
+    # renderer consumes one explicit, stable content block.  Derive it at the
+    # projection authority so every client sees the same identity and list.
+    file_changes = _file_changes_block(str(task.get('id') or ''), projection)
+    if file_changes is not None:
+        projection['fileChanges'] = file_changes
+    # Per-round usage breakdown. The context-health gauge's "last round
+    # prompt" reading is only honest when per-round usage survives a reload;
+    # without it the frontend can only divide the turn's ACCUMULATED bill by
+    # one and presents the whole turn's cost as a single prompt
+    # (2026-08-20 fake "1.3M / 1.1M = 100%" reading on a ~170k prompt).
+    # Sanitize like the legacy persist path so ``_wire_*`` diagnostics never
+    # reach durable rows (measured GiB-class bloat in round_usage storage).
+    if task.get('apiRounds'):
+        projection['apiRounds'] = sanitize_api_rounds_for_persist(
+            task['apiRounds'])
+    # Authoritative settled-cost snapshot: ONE top-level total the finish
+    # footer / cost popover read; apiRounds stays the per-round ledger.
+    # Mirrors the done-event stamp in orchestrator/_finalize so live and
+    # reload paths sum each API round under its own model/provider/tier.
+    # Without this fold a reloaded projection carried usage but no cost, and
+    # the footer fell back to a client-side batch lookup whose async landing
+    # was diffed away by the surface footer compare (2026-08-29,
+    # mtd9ci53zq3xfm: no hover cost breakdown after reload).
+    projection.pop('cost', None)
+    if projection.get('usage') or projection.get('apiRounds'):
+        try:
+            from lib.cost import compute_api_rounds_cost, compute_cost
+            from lib.request_quotes import fold_stored_quotes, has_receipt_evidence
+            rounds = projection.get('apiRounds') or []
+            model = str(projection.get('model') or task.get('model') or '')
+            provider = task.get('provider_id') or None
+            _settled_cost = fold_stored_quotes(rounds, usage=projection.get('usage'), model=model, provider=provider)
+            if (rounds and not has_receipt_evidence(rounds)
+                    and task.get('_nativeFrozenCostProjection') is not True):
+                # Old, unstamped live rows retain their display estimate.
+                _settled_cost = compute_api_rounds_cost(
+                    rounds, fallback_model_id=model, fallback_provider_id=provider)
+            if not rounds and task.get('_nativeFrozenCostProjection') is not True:
+                _settled_cost = compute_cost(projection['usage'], model_id=model, provider_id=provider)
+            if _settled_cost:
+                projection['cost'] = _settled_cost
+        except Exception as _cost_exc:
+            logger.debug('[TurnLifecycle] settled-cost fold failed: %s',
+                         _cost_exc)
+    if raw_event is not None:
+        # Runtime events remain the canonical facts.  The public Turn owns one
+        # bounded, replay-safe presentation projection so a refresh preserves
+        # exactly when a tool was isolated, a model switched, or an error
+        # occurred without putting any of those diagnostics into LLM context.
+        from lib.turn_activity_timeline import fold_activity_timeline
+        # Per-item labels/detail can contain a raw query or URL (including
+        # credentials). The existing task event owns that payload; newly
+        # structural item frames must not copy it into the Turn timeline.
+        timeline_event = ({key: value for key, value in raw_event.items()
+                           if key not in ('batchItem', 'detail')}
+                          if _is_batch_item_progress(raw_event) else raw_event)
+        activity_timeline = fold_activity_timeline(
+            projection.get('activityTimeline'), timeline_event, task,
+        )
+        if activity_timeline is not None:
+            # Later folds replace rows instead of editing them: share them.
+            activity_timeline['entries'] = settle_items(activity_timeline['entries'])
+            projection['activityTimeline'] = activity_timeline
+    # The live status remains transient for rendering, but its bounded history
+    # is durable diagnostic evidence. Provider-ingress isolation may keep an
+    # individual phase frame memory-local; this cumulative projection crosses
+    # the next authoritative boundary and prevents that user-visible prompt
+    # from disappearing from postmortem analysis.
+    from lib.tasks_pkg.turn_trace import project_running_trace_status
+    projection = project_running_trace_status(projection, task)
+    return projection_with_stable_segments(
+        projection,
+        actor=str(task.get('_turnActor') or 'assistant'),
+        status=str(task.get('_turnStatus') or task.get('status') or 'running'),
+        injected_notes=task.get(INJECTED_NOTES_FIELD),
+    )
+
+
+def _python_task_projection(
     task: dict[str, Any],
     previous: dict[str, Any],
     raw_event: Mapping[str, Any] | None = None,
@@ -5141,3 +5256,30 @@ def _derive_history_rows(task, values):
             tool_round_payload_chars, compact_tool_rounds_for_frame_budget,
             INJECTED_NOTES_FIELD)
     return _python_derive_history_rows(task, values)
+
+def _task_projection(task, previous, raw_event=None):
+    if _native is not None and isinstance(task, dict) and isinstance(previous, dict):
+        owns_visible_run_turns = bool(task.get('_turnVisibleRunTurnIds'))
+        cfg = task.get('config') or {}
+        checkpoint_rounds = (task.get('_checkpointToolRounds')
+                             or cfg.get('checkpointToolRounds') or [])
+        attempt_id = task.get('_attemptId') or task.get('attemptId') or ''
+        task_id = task.get('id') or task.get('taskId') or ''
+        merged_rounds = tool_rounds_with_execution_identity(
+            checkpoint_rounds, attempt_id='', task_id='',
+        ) + tool_rounds_with_execution_identity(
+            task.get('toolRounds') or [],
+            attempt_id=attempt_id,
+            task_id=task_id if attempt_id else '',
+            overwrite=bool(attempt_id),
+        )
+        if owns_visible_run_turns:
+            merged_rounds = previous.get('toolRounds') or []
+        from lib.tools.todo import public_todo_state
+        projection = _native.task_projection_base(
+            task, previous, raw_event, owns_visible_run_turns,
+            merged_rounds, list(_PROJECTION_TASK_FIELDS),
+            trim_tool_round_copy, compact_tool_rounds_for_frame_budget,
+            public_todo_state)
+        return _finish_task_projection(projection, task, previous, raw_event)
+    return _python_task_projection(task, previous, raw_event)

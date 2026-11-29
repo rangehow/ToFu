@@ -1920,6 +1920,304 @@ mod python_api {
         Ok((payload, applied, slim, progress, 1 + extra))
     }
 
+    fn exact_true(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+        Ok(value.is_instance_of::<PyBool>() && value.is_truthy()?)
+    }
+
+    fn is_mapping(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let mapping = py.import("collections.abc")?.getattr("Mapping")?;
+        py.import("builtins")?
+            .getattr("isinstance")?
+            .call1((value, mapping))?
+            .is_truthy()
+    }
+
+    fn prepared_field<'py>(
+        prepared: &Bound<'py, PyAny>,
+        field: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        prepared.getattr(field)
+    }
+
+    #[pyfunction]
+    pub fn authority_lacks_turn_event_batch(code: &str, message: &str) -> bool {
+        matches!(code, "unknown_operation" | "operation_not_implemented")
+            || (code == "database_internal" && message == "unknown_operation")
+            || (code == "database_protocol_error" && message == "Unknown storage operation")
+    }
+
+    #[pyfunction]
+    pub fn unknown_batch_prefix_length(
+        marker: &Bound<'_, PyAny>,
+        attempt_id: &str,
+        pending_sequences: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<usize>> {
+        if marker.is_none() {
+            return Ok(None);
+        }
+        let marker_attempt = get_or_none(marker, "attemptId")?;
+        if marker_attempt
+            .as_ref()
+            .and_then(|value| value.extract::<String>().ok())
+            .as_deref()
+            != Some(attempt_id)
+        {
+            return Ok(None);
+        }
+        let Some(sequences) = get_or_none(marker, "sequences")? else {
+            return Ok(None);
+        };
+        let Ok(sequences) = sequences.cast::<PyList>() else {
+            return Ok(None);
+        };
+        let pending = pending_sequences.cast::<PyList>()?;
+        if sequences.len() > pending.len() {
+            return Ok(None);
+        }
+        for (marker_sequence, pending_sequence) in sequences.iter().zip(pending.iter()) {
+            if !marker_sequence.eq(&pending_sequence)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(sequences.len()))
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_task_event_batch_chunk<'py>(
+        py: Python<'py>,
+        task: &Bound<'py, PyAny>,
+        entries: &Bound<'py, PyAny>,
+        attempt_id: &str,
+        user_id: i64,
+        actor: &str,
+        state: &Bound<'py, PyAny>,
+        max_events: i64,
+        max_bytes: i64,
+        mut fold_due: bool,
+        live_flow: bool,
+        structural_followup_due: bool,
+        prepare: &Bound<'py, PyAny>,
+    ) -> PyResult<(Bound<'py, PyList>, bool, bool)> {
+        let revision = get_or_none(state, "projectionRevision")?
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("projectionRevision"))?
+            .extract::<i64>()?;
+        let mut previous = get_or_none(state, "projection")?
+            .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("projection"))?;
+        let mut segments_stable = true;
+        if let Some(value) = get_or_none(state, "segmentsStable")? {
+            if value.is_instance_of::<PyBool>() && !value.is_truthy()? {
+                segments_stable = false;
+            }
+        }
+        let chunk = PyList::empty(py);
+        let mut rows: i64 = 0;
+        let mut wire_bytes: i64 = 0;
+        let mut progress = false;
+        let mut structural = false;
+        for entry in entries.try_iter()? {
+            let entry = entry?;
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("attempt_id", attempt_id)?;
+            kwargs.set_item("user_id", user_id)?;
+            kwargs.set_item("actor", actor)?;
+            kwargs.set_item("previous", &previous)?;
+            kwargs.set_item("segments_stable", segments_stable)?;
+            kwargs.set_item("revision", revision + chunk.len() as i64)?;
+            kwargs.set_item("fold_due", fold_due)?;
+            kwargs.set_item("live_flow", live_flow)?;
+            let prepared = prepare.call((task, entry), Some(&kwargs))?;
+            let entry_rows = prepared_field(&prepared, "rows")?.extract::<i64>()?;
+            let entry_wire = prepared_field(&prepared, "wire_bytes")?.extract::<i64>()?;
+            if !chunk.is_empty()
+                && (rows + entry_rows > max_events || wire_bytes + entry_wire > max_bytes)
+            {
+                break;
+            }
+            let entry_progress = prepared_field(&prepared, "progress")?.is_truthy()?;
+            let entry_slim = prepared_field(&prepared, "slim")?.is_truthy()?;
+            chunk.append(&prepared)?;
+            rows += entry_rows;
+            wire_bytes += entry_wire;
+            previous = prepared_field(&prepared, "applied_projection")?;
+            segments_stable = !entry_slim;
+            if !entry_slim {
+                fold_due = structural_followup_due;
+            }
+            progress |= entry_progress;
+            structural |= !entry_slim;
+        }
+        Ok((chunk, progress, structural))
+    }
+
+    #[pyfunction]
+    pub fn classify_batch_error(
+        code: &str,
+        message: &str,
+        request_not_dispatched: bool,
+        chunk_len: usize,
+        allow_rebase: bool,
+    ) -> &'static str {
+        let definitive = matches!(
+            code,
+            "turn_projection_stale"
+                | "database_protocol_error"
+                | "storage_payload_too_large"
+                | "unknown_operation"
+                | "operation_not_implemented"
+                | "database_integrity"
+                | "database_conflict"
+                | "database_forbidden"
+                | "database_invalid_payload"
+                | "database_resource_exhausted"
+        );
+        if !definitive && !request_not_dispatched {
+            return "unknown";
+        }
+        if code == "database_resource_exhausted" {
+            return if chunk_len > 1 { "bisect" } else { "per_event" };
+        }
+        if authority_lacks_turn_event_batch(code, message) {
+            return "per_event_unsupported";
+        }
+        if code == "turn_projection_stale" {
+            return if allow_rebase {
+                "stale"
+            } else {
+                "stale_rebase"
+            };
+        }
+        if code == "database_integrity" {
+            return "integrity";
+        }
+        if matches!(
+            code,
+            "database_protocol_error" | "storage_payload_too_large"
+        ) {
+            return "per_event_refused";
+        }
+        "raise"
+    }
+
+    #[pyfunction]
+    pub fn validate_batch_result<'py>(
+        py: Python<'py>,
+        result: &Bound<'py, PyAny>,
+        chunk_rows: &Bound<'py, PyAny>,
+        revision: i64,
+    ) -> PyResult<(&'static str, String)> {
+        let Ok(items) = result.cast::<PyList>() else {
+            return Ok((
+                "error",
+                "Storage did not confirm every batched turn event".to_owned(),
+            ));
+        };
+        let Ok(rows) = chunk_rows.cast::<PyList>() else {
+            return Ok((
+                "error",
+                "Storage did not confirm every batched turn event".to_owned(),
+            ));
+        };
+        if items.len() != rows.len() {
+            return Ok((
+                "error",
+                "Storage did not confirm every batched turn event".to_owned(),
+            ));
+        }
+        for item in items.iter() {
+            if !is_mapping(py, &item)? {
+                return Ok((
+                    "error",
+                    "Storage did not confirm every batched turn event".to_owned(),
+                ));
+            }
+        }
+        let mut any_applied = false;
+        for item in items.iter() {
+            if get_or_none(&item, "applied")?
+                .is_some_and(|value| value.is_truthy().unwrap_or(false))
+            {
+                any_applied = true;
+                break;
+            }
+        }
+        if !any_applied {
+            return Ok(("rejected", String::new()));
+        }
+        for (offset, (item, expected_rows)) in items.iter().zip(rows.iter()).enumerate() {
+            let applied = get_or_none(&item, "applied")?
+                .is_some_and(|value| exact_true(&value).unwrap_or(false));
+            let task_event_present =
+                get_or_none(&item, "task_event")?.is_some_and(|value| !value.is_none());
+            let revision_ok = get_or_none(&item, "projection_revision")?
+                .is_some_and(|value| value.eq(revision + offset as i64 + 1).unwrap_or(false));
+            let count = get_or_none(&item, "task_event_count")?;
+            let count_ok = count.is_some_and(|value| {
+                value.is_instance_of::<PyInt>()
+                    && !value.is_instance_of::<PyBool>()
+                    && value.eq(&expected_rows).unwrap_or(false)
+            });
+            if !applied || !task_event_present || !revision_ok || !count_ok {
+                return Ok((
+                    "error",
+                    "Storage did not confirm the complete turn event batch".to_owned(),
+                ));
+            }
+        }
+        Ok(("valid", String::new()))
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn unknown_batch_outcome<'py>(
+        py: Python<'py>,
+        attempt_id: &str,
+        state: &Bound<'py, PyAny>,
+        chunk: &Bound<'py, PyAny>,
+        revision: i64,
+        progress: bool,
+        structural: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let chunk = chunk.cast::<PyList>()?;
+        let sequences = PyList::empty(py);
+        for prepared in chunk.iter() {
+            sequences.append(prepared.getattr("entry")?.getattr("sequence")?)?;
+        }
+        let turn = PyDict::new(py);
+        turn.set_item(
+            "conversationId",
+            get_or_none(state, "conversationId")?
+                .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("conversationId"))?,
+        )?;
+        turn.set_item(
+            "turnId",
+            get_or_none(state, "turnId")?
+                .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("turnId"))?,
+        )?;
+        turn.set_item(
+            "actor",
+            get_or_none(state, "actor")?
+                .ok_or_else(|| pyo3::exceptions::PyKeyError::new_err("actor"))?,
+        )?;
+        let last = chunk
+            .get_item(chunk.len().saturating_sub(1))?
+            .getattr("applied_projection")?;
+        let last_slim = chunk
+            .get_item(chunk.len().saturating_sub(1))?
+            .getattr("slim")?
+            .is_truthy()?;
+        let outcome = PyDict::new(py);
+        outcome.set_item("attemptId", attempt_id)?;
+        outcome.set_item("sequences", sequences)?;
+        outcome.set_item("turn", turn)?;
+        outcome.set_item("revision", revision + chunk.len() as i64)?;
+        outcome.set_item("projection", last)?;
+        outcome.set_item("segmentsStable", !last_slim)?;
+        outcome.set_item("progress", progress)?;
+        outcome.set_item("structural", structural)?;
+        Ok(outcome)
+    }
+
     #[pymodule]
     fn tofu_turn_lifecycle(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(delta_text_fields, module)?)?;
@@ -1949,6 +2247,12 @@ mod python_api {
         module.add_function(wrap_pyfunction!(stamp_task_abort, module)?)?;
         module.add_function(wrap_pyfunction!(frame_projection, module)?)?;
         module.add_function(wrap_pyfunction!(prepare_task_event_batch_entry, module)?)?;
+        module.add_function(wrap_pyfunction!(authority_lacks_turn_event_batch, module)?)?;
+        module.add_function(wrap_pyfunction!(unknown_batch_prefix_length, module)?)?;
+        module.add_function(wrap_pyfunction!(plan_task_event_batch_chunk, module)?)?;
+        module.add_function(wrap_pyfunction!(classify_batch_error, module)?)?;
+        module.add_function(wrap_pyfunction!(validate_batch_result, module)?)?;
+        module.add_function(wrap_pyfunction!(unknown_batch_outcome, module)?)?;
         module.add_function(wrap_pyfunction!(task_projection_state, module)?)?;
         module.add_function(wrap_pyfunction!(executor_written_steers, module)?)?;
         module.add_function(wrap_pyfunction!(remember_task_projection_state, module)?)?;

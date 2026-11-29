@@ -3652,7 +3652,7 @@ def _record_task_events_per_event(task: dict[str, Any], entries: list[TaskEventB
     return True
 
 
-def _authority_lacks_turn_event_batch(exc: StorageError) -> bool:
+def _python_authority_lacks_turn_event_batch(exc: StorageError) -> bool:
     """An older native engine or SQL authority predates the batch command."""
     return (exc.code in ('unknown_operation', 'operation_not_implemented')
             or (exc.code == 'database_internal' and str(exc) == 'unknown_operation')
@@ -3676,9 +3676,10 @@ def _record_task_event_chunk(task: dict[str, Any], pending: list[TaskEventBatchE
     from lib.tasks_pkg.manager._registry import task_user_id
     user_id = task_user_id(task)
     marker = task.pop(_TURN_EVENT_BATCH_UNKNOWN_KEY, None)
-    if (marker is not None and marker['attemptId'] == attempt_id
-            and marker['sequences'] == [entry.sequence for entry in pending[:len(marker['sequences'])]]):
-        unknown = pending[:len(marker['sequences'])]
+    marker_prefix = _unknown_batch_prefix_length(
+        marker, attempt_id, [entry.sequence for entry in pending])
+    if marker_prefix is not None:
+        unknown = pending[:marker_prefix]
         task[_TURN_EVENT_BATCH_UNKNOWN_KEY] = marker
         if _task_event_rows_durable(task['id'], unknown):
             task.pop(_TURN_EVENT_BATCH_UNKNOWN_KEY, None)
@@ -3709,29 +3710,10 @@ def _record_task_event_chunk(task: dict[str, Any], pending: list[TaskEventBatchE
             projection_revision=int(turn.get('projectionRevision') or 0))
         state = _task_projection_state(task, attempt_id, user_id)
     revision = state['projectionRevision']
-    previous = state['projection']
-    segments_stable = state.get('segmentsStable', True) is not False
-    fold_due = _structural_fold_due(attempt_id)
-    chunk: list[_PreparedBatchEntry] = []
-    rows = wire_bytes = 0
-    for entry in pending:
-        prepared = _prepare_task_event_batch_entry(
-            task, entry, attempt_id=attempt_id, user_id=user_id, actor=state['actor'],
-            previous=previous, segments_stable=segments_stable,
-            revision=revision + len(chunk), fold_due=fold_due, live_flow=live_flow)
-        if chunk and (rows + prepared.rows > budget.batch_max_events
-                      or wire_bytes + prepared.wire_bytes > budget.batch_max_bytes):
-            break
-        chunk.append(prepared)
-        rows += prepared.rows
-        wire_bytes += prepared.wire_bytes
-        previous, segments_stable = prepared.applied_projection, not prepared.slim
-        if not prepared.slim:
-            # The sequential path stamps the fold after this commit.
-            fold_due = _structural_record_min_interval_s() <= 0
+    chunk, progress, structural = _plan_task_event_batch_chunk(
+        task, pending, attempt_id, user_id, state['actor'], state,
+        budget, _structural_fold_due(attempt_id), live_flow)
     entries = [prepared.entry for prepared in chunk]
-    progress = any(prepared.progress for prepared in chunk)
-    structural = any(not prepared.slim for prepared in chunk)
     command_id = (
         f'turn-event-batch:{attempt_id}:{_now_ms()}'
         f':{entries[0].sequence}-{entries[-1].sequence}:revision:{revision}'
@@ -3744,19 +3726,20 @@ def _record_task_event_chunk(task: dict[str, Any], pending: list[TaskEventBatchE
                 {'entries': b'[' + b','.join(prepared.wire for prepared in chunk) + b']'}),
             command_id, priority='event')
     except StorageError as exc:
-        if exc.code not in _BATCH_DEFINITIVE_REFUSALS and not exc.request_not_dispatched:
+        action = _classify_batch_error(exc, len(chunk), allow_rebase)
+        if action == 'unknown':
             task[_TURN_EVENT_BATCH_UNKNOWN_KEY] = _unknown_batch_outcome(
                 attempt_id, state, chunk, revision, progress, structural)
             raise
-        if exc.code == 'database_resource_exhausted':
-            if len(chunk) > 1:
-                return False, True, len(chunk)
+        if action == 'bisect':
+            return False, True, len(chunk)
+        if action == 'per_event':
             # A lone refused entry follows the single-event rules: a Turn at
             # its settleable ceiling keeps the rows in the attempt event log.
             return _record_task_events_per_event(task, entries, live_flow=live_flow), True, None
-        if _authority_lacks_turn_event_batch(exc):
+        if action == 'per_event_unsupported':
             return _record_task_events_per_event(task, entries, live_flow=live_flow), False, None
-        if exc.code == 'turn_projection_stale':
+        if action in ('stale', 'stale_rebase'):
             task.pop(_TURN_PROJECTION_STATE_KEY, None)
             if _task_event_rows_durable(task['id'], entries):
                 # An earlier unknown outcome committed exactly these rows; the
@@ -3764,17 +3747,17 @@ def _record_task_event_chunk(task: dict[str, Any], pending: list[TaskEventBatchE
                 _finish_task_event_chunk(task, attempt_id, entries, progress, structural)
                 return True, True, None
             task['_turnProjectionRebasePending'] = attempt_id
-            if not allow_rebase:
+            if action == 'stale_rebase':
                 raise ProjectionRebaseRequired(
                     exc.code, exc.message, retryable=True,
                     operation_id=exc.operation_id) from exc
             return _record_task_event_chunk(task, pending, attempt_id, budget,
                                             live_flow=live_flow, allow_rebase=False)
-        if exc.code == 'database_integrity':
+        if action == 'integrity':
             _signal_authority_integrity_abort(
                 task, attempt_id, 'turn_event_batch', detail=str(exc)[:300])
             raise
-        if exc.code in ('database_protocol_error', 'storage_payload_too_large'):
+        if action == 'per_event_refused':
             logger.warning(
                 '[TurnLifecycle] turn event batch refused task=%s attempt=%s '
                 'events=%d reason=%s; recording them one by one',
@@ -3786,11 +3769,10 @@ def _record_task_event_chunk(task: dict[str, Any], pending: list[TaskEventBatchE
         task[_TURN_EVENT_BATCH_UNKNOWN_KEY] = _unknown_batch_outcome(
             attempt_id, state, chunk, revision, progress, structural)
         raise
-    if (not isinstance(result, list) or len(result) != len(chunk)
-            or not all(isinstance(item, Mapping) for item in result)):
-        raise StorageError('database_protocol_error',
-                           'Storage did not confirm every batched turn event')
-    if not any(item.get('applied') for item in result):
+    outcome, reason = _validate_batch_result(result, chunk, revision)
+    if outcome == 'error':
+        raise StorageError('database_protocol_error', reason)
+    if outcome == 'rejected':
         task.pop(_TURN_PROJECTION_STATE_KEY, None)
         try:
             latest_attempt = get_attempt(attempt_id, user_id=user_id)
@@ -3800,13 +3782,6 @@ def _record_task_event_chunk(task: dict[str, Any], pending: list[TaskEventBatchE
                 or latest_attempt.get('status') not in LIVE_ATTEMPT_STATUSES):
             _signal_stale_attempt_abort(task, attempt_id, 'event-record-rejected')
         return False, True, None
-    for offset, (prepared, item) in enumerate(zip(chunk, result)):
-        count = item.get('task_event_count')
-        if (item.get('applied') is not True or item.get('task_event') is None
-                or item.get('projection_revision') != revision + offset + 1
-                or type(count) is not int or count != prepared.rows):
-            raise StorageError('database_protocol_error',
-                               'Storage did not confirm the complete turn event batch')
     _remember_task_projection_state(
         task, attempt_id=attempt_id, user_id=user_id,
         turn={'conversationId': state['conversationId'], 'turnId': state['turnId'],
@@ -3869,7 +3844,7 @@ def _python_prepare_task_event_batch_entry(
         wire=encode_json_value(frozen.wire_body()))
 
 
-def _unknown_batch_outcome(attempt_id: str, state: dict[str, Any],
+def _python_unknown_batch_outcome(attempt_id: str, state: dict[str, Any],
                            chunk: list[_PreparedBatchEntry], revision: int,
                            progress: bool, structural: bool) -> dict[str, Any]:
     """What a proven commit of this unacknowledged chunk must remember."""
@@ -5384,6 +5359,119 @@ def _prepare_task_event_batch_entry(
         task, entry, attempt_id=attempt_id, user_id=user_id, actor=actor,
         previous=previous, segments_stable=segments_stable,
         revision=revision, fold_due=fold_due, live_flow=live_flow)
+
+
+def _authority_lacks_turn_event_batch(exc: StorageError) -> bool:
+    if _native is not None and isinstance(exc, StorageError):
+        return _native.authority_lacks_turn_event_batch(
+            str(exc.code), str(exc))
+    return _python_authority_lacks_turn_event_batch(exc)
+
+
+def _unknown_batch_prefix_length(marker, attempt_id, pending_sequences):
+    if (_native is not None and isinstance(marker, Mapping)
+            and isinstance(pending_sequences, list)):
+        return _native.unknown_batch_prefix_length(
+            marker, attempt_id, pending_sequences)
+    if marker is None:
+        return None
+    if marker['attemptId'] != attempt_id:
+        return None
+    sequences = marker['sequences']
+    if not isinstance(sequences, list) or len(sequences) > len(pending_sequences):
+        return None
+    if sequences != pending_sequences[:len(sequences)]:
+        return None
+    return len(sequences)
+
+
+def _unknown_batch_outcome(attempt_id, state, chunk, revision, progress,
+                           structural):
+    if (_native is not None and isinstance(state, Mapping)
+            and isinstance(chunk, list)):
+        return _native.unknown_batch_outcome(
+            attempt_id, state, chunk, int(revision), bool(progress),
+            bool(structural))
+    return _python_unknown_batch_outcome(
+        attempt_id, state, chunk, revision, progress, structural)
+
+
+def _python_classify_batch_error(exc: StorageError, chunk_len: int,
+                                 allow_rebase: bool) -> str:
+    if (exc.code not in _BATCH_DEFINITIVE_REFUSALS
+            and not exc.request_not_dispatched):
+        return 'unknown'
+    if exc.code == 'database_resource_exhausted':
+        return 'bisect' if chunk_len > 1 else 'per_event'
+    if _python_authority_lacks_turn_event_batch(exc):
+        return 'per_event_unsupported'
+    if exc.code == 'turn_projection_stale':
+        return 'stale' if allow_rebase else 'stale_rebase'
+    if exc.code == 'database_integrity':
+        return 'integrity'
+    if exc.code in ('database_protocol_error', 'storage_payload_too_large'):
+        return 'per_event_refused'
+    return 'raise'
+
+
+def _classify_batch_error(exc: StorageError, chunk_len: int,
+                          allow_rebase: bool) -> str:
+    if _native is not None and isinstance(exc, StorageError):
+        return _native.classify_batch_error(
+            str(exc.code), str(exc), exc.request_not_dispatched is True,
+            int(chunk_len), bool(allow_rebase))
+    return _python_classify_batch_error(exc, chunk_len, allow_rebase)
+
+
+def _validate_batch_result(result, chunk, revision):
+    if _native is not None and isinstance(chunk, list):
+        return _native.validate_batch_result(
+            result, [prepared.rows for prepared in chunk], int(revision))
+    if (not isinstance(result, list) or len(result) != len(chunk)
+            or not all(isinstance(item, Mapping) for item in result)):
+        return 'error', 'Storage did not confirm every batched turn event'
+    if not any(item.get('applied') for item in result):
+        return 'rejected', ''
+    for offset, (prepared, item) in enumerate(zip(chunk, result)):
+        count = item.get('task_event_count')
+        if (item.get('applied') is not True or item.get('task_event') is None
+                or item.get('projection_revision') != revision + offset + 1
+                or type(count) is not int or count != prepared.rows):
+            return 'error', 'Storage did not confirm the complete turn event batch'
+    return 'valid', ''
+
+
+def _plan_task_event_batch_chunk(task, pending, attempt_id, user_id, actor,
+                                 state, budget, fold_due, live_flow):
+    if (_native is not None and isinstance(task, dict)
+            and isinstance(pending, list) and isinstance(state, dict)):
+        return _native.plan_task_event_batch_chunk(
+            task, pending, attempt_id, int(user_id), actor, state,
+            int(budget.batch_max_events), int(budget.batch_max_bytes),
+            bool(fold_due), bool(live_flow),
+            _structural_record_min_interval_s() <= 0,
+            _prepare_task_event_batch_entry)
+    previous = state['projection']
+    segments_stable = state.get('segmentsStable', True) is not False
+    chunk = []
+    rows = wire_bytes = 0
+    for entry in pending:
+        prepared = _prepare_task_event_batch_entry(
+            task, entry, attempt_id=attempt_id, user_id=user_id,
+            actor=actor, previous=previous, segments_stable=segments_stable,
+            revision=state['projectionRevision'] + len(chunk),
+            fold_due=fold_due, live_flow=live_flow)
+        if chunk and (rows + prepared.rows > budget.batch_max_events
+                      or wire_bytes + prepared.wire_bytes > budget.batch_max_bytes):
+            break
+        chunk.append(prepared)
+        rows += prepared.rows
+        wire_bytes += prepared.wire_bytes
+        previous, segments_stable = prepared.applied_projection, not prepared.slim
+        if not prepared.slim:
+            fold_due = _structural_record_min_interval_s() <= 0
+    return (chunk, any(prepared.progress for prepared in chunk),
+            any(not prepared.slim for prepared in chunk))
 
 
 def _task_projection_state(task, attempt_id, user_id):

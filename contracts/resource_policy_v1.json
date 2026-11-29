@@ -24,6 +24,11 @@
       "oom_score_adj": "inherited"
     }
   },
+  "runtime_parallelism": {
+    "class": "unlimited",
+    "owner": "packages/tofu-runtime",
+    "description": "tokio worker-thread count follows the host CPU count (owner decision 2026-11-29). It is scheduling parallelism, not admission: every accepted unit of work is spawned and no task is refused, queued behind a capacity check, or sized by hardware."
+  },
   "launch_settings": {
     "TOFU_AGENT_WORKERS": {
       "unit": "count",

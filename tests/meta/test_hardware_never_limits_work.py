@@ -108,6 +108,17 @@ def test_every_launch_setting_declares_its_limit_class():
         f'retention: {undeclared}')
 
 
+def test_tokio_scheduler_width_is_declared_as_non_admission_parallelism():
+    policy = json.loads(
+        (ROOT / 'contracts/resource_policy_v1.json').read_text(encoding='utf-8'))
+    declaration = policy['runtime_parallelism']
+    assert declaration['class'] == 'unlimited'
+    assert declaration['owner'] == 'packages/tofu-runtime'
+    assert 'CPU count' in declaration['description']
+    assert 'not admission' in declaration['description']
+    assert 'no task is refused' in declaration['description']
+
+
 # A setting shaped like a concurrency or admission knob can never be filed as
 # retention, the only class allowed to follow the hardware probe.
 _EXECUTION_SHAPED = re.compile(

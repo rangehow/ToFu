@@ -295,13 +295,13 @@ limits work") intact:
   queues work beyond it. Blocking filesystem calls, which matter on the FUSE mount
   (`server.py:829-888` already offloads static files for that reason), use an
   uncapped blocking pool or dedicated threads. They never run on async workers.
-- tokio sizes its worker-thread count from the CPU count. That count is
-  scheduling parallelism, not admission, because no task is refused or queued
-  behind a capacity check. It still must be declared in
-  `contracts/resource_policy_v1.json`. **Open question for the owner:** whether
-  a CPU-derived scheduler width is acceptable under that policy, or must be a
-  fixed constant. `tests/meta/test_hardware_never_limits_work.py` changes only by
-  owner decision.
+- tokio sizes its worker-thread count from the CPU count. **Owner decision
+  2026-11-29:** a CPU-derived scheduler width is acceptable. It is scheduling
+  parallelism, not admission: every accepted unit of work is spawned, and no
+  task is refused, queued behind a capacity check, or sized by hardware. The
+  declaration lives in `contracts/resource_policy_v1.json`
+  (`runtime_parallelism`) and `tests/meta/test_hardware_never_limits_work.py`
+  pins it. Changing to a fixed width requires a new owner decision.
 - Cancellation is explicit: `CancellationToken` plus joined shutdown. Dropping a
   future never ends a tool effect silently (see the behaviour list).
 

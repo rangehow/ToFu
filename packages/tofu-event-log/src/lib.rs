@@ -89,9 +89,86 @@ mod python_api {
         Ok(out)
     }
 
+    fn empty_bounds<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let bounds = PyDict::new(py);
+        bounds.set_item("retained_count", 0)?;
+        bounds.set_item("base_cursor", 0)?;
+        bounds.set_item("next_cursor", 0)?;
+        Ok(bounds)
+    }
+
+    #[pyfunction]
+    pub fn read_event_bounds<'py>(
+        py: Python<'py>,
+        task_id: &str,
+        query: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if task_id.is_empty() {
+            return empty_bounds(py);
+        }
+        let payload = PyDict::new(py);
+        payload.set_item("task_id", task_id)?;
+        let raw = query.call1(("event.bounds", payload))?;
+        if !raw.is_truthy()? {
+            return empty_bounds(py);
+        }
+        let retained_count = match raw.get_item("retained_count") {
+            Ok(value) if value.is_truthy()? => int_value(py, &value)?.max(0),
+            _ => 0,
+        };
+        if retained_count == 0 {
+            return empty_bounds(py);
+        }
+        let base_cursor = match raw.get_item("base_cursor") {
+            Ok(value) if value.is_truthy()? => int_value(py, &value)?.max(0),
+            _ => 0,
+        };
+        let next_cursor = match raw.get_item("next_cursor") {
+            Ok(value) if value.is_truthy()? => int_value(py, &value)?,
+            _ => 0,
+        }
+        .max(base_cursor + 1);
+        let bounds = PyDict::new(py);
+        bounds.set_item("retained_count", retained_count)?;
+        bounds.set_item("base_cursor", base_cursor)?;
+        bounds.set_item("next_cursor", next_cursor)?;
+        Ok(bounds)
+    }
+
+    #[pyfunction]
+    pub fn has_terminal_event(
+        py: Python<'_>,
+        task_id: &str,
+        query: &Bound<'_, PyAny>,
+        terminal_types: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if task_id.is_empty() {
+            return Ok(false);
+        }
+        let payload = PyDict::new(py);
+        payload.set_item("task_id", task_id)?;
+        let row = query.call1(("event.latest", payload))?;
+        if !row.is_truthy()? {
+            return Ok(false);
+        }
+        let event = match row.get_item("event") {
+            Ok(value) if value.is_truthy()? => value,
+            _ => PyDict::new(py).into_any(),
+        };
+        let event_type = match event.get_item("type") {
+            Ok(value) => value,
+            Err(_) => py.None().into_bound(py),
+        };
+        terminal_types
+            .call_method1("__contains__", (event_type,))?
+            .is_truthy()
+    }
+
     #[pymodule]
     fn tofu_event_log(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(read_event_rows, module)?)?;
+        module.add_function(wrap_pyfunction!(read_event_bounds, module)?)?;
+        module.add_function(wrap_pyfunction!(has_terminal_event, module)?)?;
         Ok(())
     }
 }

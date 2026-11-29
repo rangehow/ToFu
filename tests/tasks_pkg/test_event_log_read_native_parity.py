@@ -132,3 +132,108 @@ def test_wrapper_propagates_event_format_error(monkeypatch):
         lambda payload: (_ for _ in ()).throw(event_log.EventFormatError('newer')))
     with pytest.raises(event_log.EventFormatError):
         event_log.read_events('t', raise_on_error=False)
+
+
+def _bounds(query):
+    return event_log._native.read_event_bounds('t', query)
+
+
+def _terminal(query, types=frozenset({'done', 'error'})):
+    return event_log._native.has_terminal_event('t', query, types)
+
+
+def test_bounds_empty_task_does_not_query():
+    query = _Query([{'retained_count': 5, 'base_cursor': 1, 'next_cursor': 9}])
+    assert event_log._native.read_event_bounds('', query) == {
+        'retained_count': 0, 'base_cursor': 0, 'next_cursor': 0}
+    assert query.calls == []
+
+
+def test_bounds_zero_or_missing_is_empty():
+    assert _bounds(_Query([{}])) == {
+        'retained_count': 0, 'base_cursor': 0, 'next_cursor': 0}
+    assert _bounds(_Query([{'retained_count': 0, 'base_cursor': 4,
+                            'next_cursor': 9}])) == {
+        'retained_count': 0, 'base_cursor': 0, 'next_cursor': 0}
+
+
+def test_bounds_normalizes_cursors():
+    query = _Query([{'retained_count': 5, 'base_cursor': 2,
+                     'next_cursor': 10}])
+    assert _bounds(query) == {
+        'retained_count': 5, 'base_cursor': 2, 'next_cursor': 10}
+    assert _bounds(_Query([{'retained_count': 5}])) == {
+        'retained_count': 5, 'base_cursor': 0, 'next_cursor': 1}
+    assert _bounds(_Query([{'retained_count': 5, 'base_cursor': 3,
+                            'next_cursor': 1}])) == {
+        'retained_count': 5, 'base_cursor': 3, 'next_cursor': 4}
+    assert _bounds(_Query([{'retained_count': 5, 'base_cursor': -2,
+                            'next_cursor': -9}])) == {
+        'retained_count': 5, 'base_cursor': 0, 'next_cursor': 1}
+
+
+def test_bounds_errors_propagate():
+    with pytest.raises(ValueError):
+        _bounds(_Query([], error=ValueError('boom')))
+    with pytest.raises(ValueError):
+        _bounds(_Query([{'retained_count': 'bad'}]))
+
+
+def test_terminal_probe_matches_latest_type():
+    assert _terminal(_Query([{'event': {'type': 'done'}}])) is True
+    assert _terminal(_Query([{'event': {'type': 'error'}}])) is True
+    assert _terminal(_Query([{'event': {'type': 'delta'}}])) is False
+    assert _terminal(_Query([{}])) is False
+    assert _terminal(_Query([{'event': None}])) is False
+    assert _terminal(_Query([None])) is False
+    assert _terminal(_Query([])) is False
+
+
+def test_terminal_probe_empty_task_does_not_query():
+    query = _Query([{'event': {'type': 'done'}}])
+    assert event_log._native.has_terminal_event(
+        '', query, frozenset({'done'})) is False
+    assert query.calls == []
+
+
+def test_terminal_probe_errors_propagate_to_the_wrapper_policy():
+    with pytest.raises(ValueError):
+        _terminal(_Query([], error=ValueError('boom')))
+    with pytest.raises(TypeError):
+        _terminal(_Query([{'event': {'type': ['unhashable']}}]))
+
+
+def test_bounds_and_terminal_wrappers_match_oracle(monkeypatch):
+    import lib.storage as storage
+
+    page = [{'retained_count': 4, 'base_cursor': 2, 'next_cursor': 7}]
+    monkeypatch.setattr(
+        storage, 'get_storage_client',
+        lambda: type('C', (), {'query': _Query(page)})())
+    native = event_log.read_event_bounds('t')
+    monkeypatch.setattr(
+        storage, 'get_storage_client',
+        lambda: type('C', (), {'query': _Query(page)})())
+    oracle = event_log._python_read_event_bounds('t')
+    assert native == oracle
+
+    latest = [{'event': {'type': 'done'}}]
+    monkeypatch.setattr(
+        storage, 'get_storage_client',
+        lambda: type('C', (), {'query': _Query(latest)})())
+    assert event_log.has_terminal_event('t') is True
+    monkeypatch.setattr(
+        storage, 'get_storage_client',
+        lambda: type('C', (), {'query': _Query(latest)})())
+    assert event_log._python_has_terminal_event('t') is True
+
+
+def test_terminal_wrapper_returns_false_on_probe_failure(monkeypatch):
+    import lib.storage as storage
+
+    monkeypatch.setattr(
+        storage, 'get_storage_client',
+        lambda: type('C', (), {
+            'query': _Query([], error=RuntimeError('down'))})())
+    monkeypatch.setattr(event_log, '_native', event_log._native)
+    assert event_log.has_terminal_event('t') is False

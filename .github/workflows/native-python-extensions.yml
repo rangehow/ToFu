@@ -91,4 +91,5 @@ jobs:
             tests/scheduler/test_pending_reruns_native_parity.py \
             tests/turn_lifecycle/test_projection_helpers_native_parity.py \
             tests/turn_lifecycle/test_steer_records_native_parity.py \
-            tests/turn_lifecycle/test_file_changes_native_parity.py
+            tests/turn_lifecycle/test_file_changes_native_parity.py \
+            tests/turn_lifecycle/test_batch_progress_native_parity.py

@@ -518,6 +518,336 @@ mod python_api {
         Ok(Some(file_changes))
     }
 
+    type BatchKey = (String, String, String, Option<i64>);
+
+    const BATCH_FIELDS: [&str; 4] = [
+        "_batchTotal",
+        "_batchDone",
+        "_batchFailed",
+        "_batchFailedOrdinals",
+    ];
+    const BATCH_TERMINAL: [&str; 9] = [
+        "done",
+        "completed",
+        "error",
+        "failed",
+        "rejected",
+        "cancelled",
+        "canceled",
+        "aborted",
+        "interrupted",
+    ];
+
+    fn or_text(value: Option<Bound<'_, PyAny>>) -> PyResult<String> {
+        match value {
+            Some(value) if value.is_truthy()? => Ok(value.extract::<String>()?),
+            _ => Ok(String::new()),
+        }
+    }
+
+    fn or_text2(
+        first: Option<Bound<'_, PyAny>>,
+        second: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<String> {
+        if let Some(value) = first {
+            if value.is_truthy()? {
+                return value.extract::<String>();
+            }
+        }
+        or_text(second)
+    }
+
+    fn optional_text(value: Option<Bound<'_, PyAny>>) -> PyResult<Option<String>> {
+        match value {
+            Some(value) if value.is_truthy()? => Ok(value.extract::<String>().ok()),
+            _ => Ok(Some(String::new())),
+        }
+    }
+
+    fn optional_text2(
+        first: Option<Bound<'_, PyAny>>,
+        second: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Option<String>> {
+        if let Some(value) = first {
+            if value.is_truthy()? {
+                return Ok(value.extract::<String>().ok());
+            }
+        }
+        optional_text(second)
+    }
+
+    fn round_number(value: Option<Bound<'_, PyAny>>) -> PyResult<Option<i64>> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() {
+            return Ok(Some(value.extract::<i64>()?));
+        }
+        Ok(None)
+    }
+
+    #[pyfunction]
+    pub fn batch_round_key(row: &Bound<'_, PyAny>) -> PyResult<Option<BatchKey>> {
+        let Ok(row) = row.cast::<PyDict>() else {
+            return Ok(None);
+        };
+        let Some(attempt) =
+            optional_text2(row.get_item("attemptId")?, row.get_item("_attemptId")?)?
+        else {
+            return Ok(None);
+        };
+        let Some(task_id) = optional_text2(row.get_item("taskId")?, row.get_item("_taskId")?)?
+        else {
+            return Ok(None);
+        };
+        let Some(call) = optional_text(row.get_item("toolCallId")?)? else {
+            return Ok(None);
+        };
+        let number = round_number(row.get_item("roundNum")?)?;
+        if call.is_empty() && number.is_none() {
+            return Ok(None);
+        }
+        Ok(Some((attempt, task_id, call, number)))
+    }
+
+    fn terminal_status(row: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Some(value) = get_or_none(row, "status")? else {
+            return Ok(false);
+        };
+        let Ok(status) = value.extract::<String>() else {
+            return Ok(false);
+        };
+        Ok(BATCH_TERMINAL.contains(&status.as_str()))
+    }
+
+    #[pyfunction]
+    pub fn batch_progress_target(
+        rows: &Bound<'_, PyAny>,
+        task: &Bound<'_, PyAny>,
+        event: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<usize>> {
+        let attempt = or_text2(
+            get_or_none(task, "_attemptId")?,
+            get_or_none(task, "attemptId")?,
+        )?;
+        let task_id = or_text2(get_or_none(task, "id")?, get_or_none(task, "taskId")?)?;
+        if let Some(value) = get_or_none(event, "attemptId")? {
+            if value.is_truthy()? && value.extract::<String>()? != attempt {
+                return Ok(None);
+            }
+        }
+        if let Some(value) = get_or_none(event, "taskId")? {
+            if value.is_truthy()? && value.extract::<String>()? != task_id {
+                return Ok(None);
+            }
+        }
+        let call = or_text(get_or_none(event, "toolCallId")?)?;
+        let number = round_number(get_or_none(event, "roundNum")?)?;
+        if call.is_empty() && number.is_none() {
+            return Ok(None);
+        }
+        let mut matches = Vec::new();
+        for (index, row) in rows.try_iter()?.enumerate() {
+            let Ok(row) = row?.cast::<PyDict>().cloned() else {
+                continue;
+            };
+            let row_attempt = or_text2(row.get_item("attemptId")?, row.get_item("_attemptId")?)?;
+            let row_task = or_text2(row.get_item("taskId")?, row.get_item("_taskId")?)?;
+            if row_attempt != attempt || row_task != task_id {
+                continue;
+            }
+            if !call.is_empty() && or_text(row.get_item("toolCallId")?)? != call {
+                continue;
+            }
+            if let Some(number) = number {
+                if round_number(row.get_item("roundNum")?)? != Some(number) {
+                    continue;
+                }
+            }
+            matches.push(index);
+        }
+        Ok(if matches.len() == 1 {
+            Some(matches[0])
+        } else {
+            None
+        })
+    }
+
+    fn dict_has_fields(row: &Bound<'_, PyAny>, fields: &[&str]) -> PyResult<bool> {
+        let row = row.cast::<PyDict>()?;
+        for field in fields {
+            if row.contains(field)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn replace_with_copy(
+        result: &Bound<'_, PyList>,
+        index: usize,
+        source: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        if source.cast::<PyDict>().is_ok() {
+            result.set_item(index, copy_dict(source)?)?;
+        } else {
+            result.set_item(index, source)?;
+        }
+        Ok(())
+    }
+
+    #[pyfunction]
+    pub fn merge_batch_progress<'py>(
+        py: Python<'py>,
+        rows: &Bound<'py, PyAny>,
+        previous_rows: &Bound<'py, PyAny>,
+        task: &Bound<'py, PyAny>,
+        event: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let mut old: std::collections::HashMap<BatchKey, Vec<Bound<'py, PyAny>>> =
+            std::collections::HashMap::new();
+        if let Ok(previous_rows) = previous_rows.cast::<PyList>() {
+            for row in previous_rows.iter() {
+                if let Some(key) = batch_round_key(&row)? {
+                    old.entry(key).or_default().push(row);
+                }
+            }
+        }
+        let mut current: std::collections::HashMap<BatchKey, Vec<usize>> =
+            std::collections::HashMap::new();
+        let source_rows = rows.cast::<PyList>()?;
+        for (index, row) in source_rows.iter().enumerate() {
+            if let Some(key) = batch_round_key(&row)? {
+                current.entry(key).or_default().push(index);
+            }
+        }
+        let result = PyList::empty(py);
+        for row in source_rows.iter() {
+            result.append(row)?;
+        }
+        let terminal_event = match get_or_none(event, "type")? {
+            Some(value) => matches!(
+                value.extract::<String>().ok().as_deref(),
+                Some("done" | "error" | "aborted")
+            ),
+            None => false,
+        };
+        for (key, positions) in current {
+            let Some(previous) = old.get(&key) else {
+                continue;
+            };
+            if positions.len() != 1 || previous.len() != 1 {
+                continue;
+            }
+            let index = positions[0];
+            let previous = &previous[0];
+            if !dict_has_fields(previous, &BATCH_FIELDS)? {
+                if is_batch_item_progress(event)?
+                    && terminal_status(previous)?
+                    && !terminal_status(&result.get_item(index)?)?
+                {
+                    replace_with_copy(&result, index, previous)?;
+                }
+                continue;
+            }
+            let mut row = copy_dict(&result.get_item(index)?)?;
+            if terminal_status(previous)? && !terminal_status(&row)? {
+                row = copy_dict(previous)?;
+            }
+            let previous_dict = previous.cast::<PyDict>()?;
+            for field in BATCH_FIELDS {
+                if let Some(value) = previous_dict.get_item(field)? {
+                    row.set_item(field, value)?;
+                }
+            }
+            if terminal_event || terminal_status(row.as_any())? {
+                row.del_item("_batchFailedOrdinals").ok();
+            }
+            result.set_item(index, row)?;
+        }
+        if !is_batch_item_progress(event)? {
+            return Ok(result);
+        }
+        if get_or_none(task, "aborted")?.is_some_and(|value| value.is_truthy().unwrap_or(false)) {
+            return Ok(result);
+        }
+        let total = match get_or_none(event, "batchTotal")? {
+            Some(value) if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() => {
+                value.extract::<i64>()?
+            }
+            _ => return Ok(result),
+        };
+        let ordinal = match get_or_none(event, "batchDone")? {
+            Some(value) if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() => {
+                value.extract::<i64>()?
+            }
+            _ => return Ok(result),
+        };
+        if total < 1 || ordinal < 1 || ordinal > total {
+            return Ok(result);
+        }
+        let Some(index) = batch_progress_target(&result, task, event)? else {
+            return Ok(result);
+        };
+        let row = copy_dict(&result.get_item(index)?)?;
+        if terminal_status(&row)? {
+            return Ok(result);
+        }
+        if let Some(existing) = get_or_none(&row, "_batchTotal")? {
+            if existing.extract::<i64>().ok() != Some(total) {
+                return Ok(result);
+            }
+        }
+        row.set_item("_batchTotal", total)?;
+        let done = get_or_none(&row, "_batchDone")?
+            .and_then(|value| value.extract::<i64>().ok())
+            .unwrap_or(0);
+        row.set_item("_batchDone", done.max(ordinal))?;
+        let batch_ok_false = match get_or_none(event, "batchOk")? {
+            Some(value) => value.is_instance_of::<PyBool>() && !value.is_truthy()?,
+            None => false,
+        };
+        if batch_ok_false {
+            let mut ordinals: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+            if let Some(failed) = get_or_none(&row, "_batchFailedOrdinals")? {
+                let values = if let Ok(text) = failed.extract::<String>() {
+                    serde_json::from_str::<serde_json::Value>(&text).ok()
+                } else {
+                    None
+                };
+                let values = values.or_else(|| {
+                    failed.cast::<PyList>().ok().map(|list| {
+                        serde_json::Value::Array(
+                            list.iter()
+                                .filter_map(|item| item.extract::<i64>().ok())
+                                .map(serde_json::Value::from)
+                                .collect(),
+                        )
+                    })
+                });
+                if let Some(serde_json::Value::Array(values)) = values {
+                    for value in values {
+                        if let Some(value) = value.as_i64() {
+                            if 1 <= value && value <= total {
+                                ordinals.insert(value);
+                            }
+                        }
+                    }
+                }
+            }
+            ordinals.insert(ordinal);
+            let encoded = serde_json::to_string(&ordinals.iter().collect::<Vec<_>>())
+                .unwrap_or_else(|_| "[]".to_owned());
+            row.set_item("_batchFailedOrdinals", encoded)?;
+            let prior = get_or_none(&row, "_batchFailed")?
+                .and_then(|value| value.extract::<i64>().ok())
+                .unwrap_or(0);
+            row.set_item("_batchFailed", prior.max(ordinals.len() as i64))?;
+        }
+        result.set_item(index, row)?;
+        Ok(result)
+    }
+
     #[pymodule]
     fn tofu_turn_lifecycle(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(delta_text_fields, module)?)?;
@@ -533,6 +863,9 @@ mod python_api {
         )?)?;
         module.add_function(wrap_pyfunction!(local_undo_available, module)?)?;
         module.add_function(wrap_pyfunction!(file_changes_block, module)?)?;
+        module.add_function(wrap_pyfunction!(batch_round_key, module)?)?;
+        module.add_function(wrap_pyfunction!(batch_progress_target, module)?)?;
+        module.add_function(wrap_pyfunction!(merge_batch_progress, module)?)?;
         Ok(())
     }
 }

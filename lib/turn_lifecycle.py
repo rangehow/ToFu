@@ -1287,7 +1287,7 @@ def _python_projection_provenance(task: dict[str, Any], previous: Any) -> Any:
     return provenance
 
 
-def _file_changes_block(
+def _python_file_changes_block(
     task_id: str,
     projection: dict[str, Any],
 ) -> dict[str, Any] | None:
@@ -1313,7 +1313,7 @@ def _file_changes_block(
     )
     next_files = [dict(item) if isinstance(item, dict) else item
                   for item in modified_file_list]
-    from lib.conversation_sync.file_change_policy import local_undo_available
+    from lib.conversation_sync.file_change_policy import _python_local_undo_available as local_undo_available
     truncated = bool(projection.get('modifiedFilesTruncated'))
     same_operation = bool(
         task_id
@@ -5082,3 +5082,9 @@ def projection_with_committed_steer_authors(projection, authority):
             and (authority is None or isinstance(authority, dict))):
         return _native.projection_with_committed_steer_authors(projection, authority)
     return _python_projection_with_committed_steer_authors(projection, authority)
+
+
+def _file_changes_block(task_id, projection):
+    if _native is not None and isinstance(task_id, str) and isinstance(projection, dict):
+        return _native.file_changes_block(task_id, projection)
+    return _python_file_changes_block(task_id, projection)

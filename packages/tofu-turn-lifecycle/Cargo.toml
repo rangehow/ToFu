@@ -1,0 +1,23 @@
+[package]
+name = "tofu-turn-lifecycle"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Rust Turn projection/state helpers for Tofu (Phase 5)"
+publish = false
+
+[workspace]
+
+[lib]
+name = "tofu_turn_lifecycle"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -848,6 +848,79 @@ mod python_api {
         Ok(result)
     }
 
+    const TRANSIENT_OUTPUT_FIELDS: [&str; 3] = [
+        "_partialOutput",
+        "_partialOutputTotalChars",
+        "_partialOutputTruncated",
+    ];
+
+    #[pyfunction]
+    pub fn trim_tool_round_copy<'py>(row: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let Ok(dict) = row.cast::<PyDict>() else {
+            return Ok(row.clone());
+        };
+        let closed = dict.contains("_toolResultPublicationClosed")?;
+        let done = dict
+            .get_item("status")?
+            .and_then(|value| value.extract::<String>().ok())
+            .as_deref()
+            == Some("done");
+        let transient = done
+            && TRANSIENT_OUTPUT_FIELDS
+                .iter()
+                .any(|field| dict.contains(field).unwrap_or(false));
+        if !closed && !transient {
+            return Ok(row.clone());
+        }
+        let copy = copy_dict(row)?;
+        copy.del_item("_toolResultPublicationClosed").ok();
+        if done {
+            for field in TRANSIENT_OUTPUT_FIELDS {
+                copy.del_item(field).ok();
+            }
+        }
+        Ok(copy.into_any())
+    }
+
+    #[pyfunction]
+    pub fn trimmed_tool_rounds<'py>(
+        py: Python<'py>,
+        rows: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty(py);
+        for row in rows.try_iter()? {
+            out.append(trim_tool_round_copy(&row?)?)?;
+        }
+        Ok(out)
+    }
+
+    #[pyfunction]
+    pub fn segments_without_round_mirror<'py>(
+        py: Python<'py>,
+        segments: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty(py);
+        for segment in segments.try_iter()? {
+            let segment = segment?;
+            let Ok(dict) = segment.cast::<PyDict>() else {
+                out.append(segment)?;
+                continue;
+            };
+            if !dict.contains("_round")? {
+                out.append(segment)?;
+                continue;
+            }
+            let copy = dict_without(py, dict, "_round")?;
+            out.append(copy)?;
+        }
+        Ok(out)
+    }
+
+    #[pyfunction]
+    pub fn same_rows<'py>(rows: &Bound<'py, PyAny>) -> Bound<'py, PyAny> {
+        rows.clone()
+    }
+
     #[pymodule]
     fn tofu_turn_lifecycle(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(delta_text_fields, module)?)?;
@@ -866,6 +939,10 @@ mod python_api {
         module.add_function(wrap_pyfunction!(batch_round_key, module)?)?;
         module.add_function(wrap_pyfunction!(batch_progress_target, module)?)?;
         module.add_function(wrap_pyfunction!(merge_batch_progress, module)?)?;
+        module.add_function(wrap_pyfunction!(trim_tool_round_copy, module)?)?;
+        module.add_function(wrap_pyfunction!(trimmed_tool_rounds, module)?)?;
+        module.add_function(wrap_pyfunction!(segments_without_round_mirror, module)?)?;
+        module.add_function(wrap_pyfunction!(same_rows, module)?)?;
         Ok(())
     }
 }

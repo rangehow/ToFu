@@ -1398,17 +1398,17 @@ def _segment_without_round_mirror(segment):
     return segment
 
 
-def _trimmed_tool_rounds(rows):
+def _python_trimmed_tool_rounds(rows):
     return [trim_tool_round_copy(row) for row in rows]
 
 
-def _segments_without_round_mirror(segments):
+def _python_segments_without_round_mirror(segments):
     # Stable-segment normalization drops every segment's ``_round`` mirror
     # (the sibling toolRounds own it) and never reads it.
     return [_segment_without_round_mirror(segment) for segment in segments]
 
 
-def _same_rows(rows):
+def _python_same_rows(rows):
     return rows
 
 
@@ -5107,3 +5107,27 @@ def _merge_batch_progress(rows, previous_rows, task, event):
             and isinstance(task, Mapping) and isinstance(event, Mapping)):
         return _native.merge_batch_progress(rows, previous_rows, task, event)
     return _python_merge_batch_progress(rows, previous_rows, task, event)
+
+_TRIM_TOOL_ROUND_DEFAULT = trim_tool_round_copy
+_SEGMENT_WITHOUT_ROUND_DEFAULT = _segment_without_round_mirror
+
+def _trimmed_tool_rounds(rows):
+    if (_native is not None and isinstance(rows, list)
+            and trim_tool_round_copy is _TRIM_TOOL_ROUND_DEFAULT
+            and all(type(row) is dict for row in rows)):
+        return _native.trimmed_tool_rounds(rows)
+    return _python_trimmed_tool_rounds(rows)
+
+
+def _segments_without_round_mirror(segments):
+    if (_native is not None and isinstance(segments, list)
+            and _segment_without_round_mirror is _SEGMENT_WITHOUT_ROUND_DEFAULT
+            and all(type(segment) is dict for segment in segments)):
+        return _native.segments_without_round_mirror(segments)
+    return _python_segments_without_round_mirror(segments)
+
+
+def _same_rows(rows):
+    if _native is not None:
+        return _native.same_rows(rows)
+    return _python_same_rows(rows)

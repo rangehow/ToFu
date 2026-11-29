@@ -289,3 +289,56 @@ async fn signs_the_real_peer_and_drops_a_client_supplied_claim() {
     let _ = std::fs::remove_dir_all(root);
     server.abort();
 }
+
+#[tokio::test]
+async fn a_client_disconnect_releases_the_upstream_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 1024];
+        let _ = stream.read(&mut request).await;
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        stream.write_all(b"data: one\n\n").await.unwrap();
+        let mut chunk = [0u8; 64];
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => {
+                    let _ = closed_tx.send(());
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    });
+    let root = std::env::temp_dir().join(format!("tofu-front-drop-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let address = host(upstream, root.clone()).await;
+    let mut client = TcpStream::connect(address).await.unwrap();
+    client
+        .write_all(
+            b"GET /api/v4/conversations/one/events HTTP/1.1\r\nHost: front\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !String::from_utf8_lossy(&seen).contains("data: one") {
+        let read = client.read(&mut chunk).await.unwrap();
+        assert!(read > 0);
+        seen.extend_from_slice(&chunk[..read]);
+    }
+    drop(client);
+    tokio::time::timeout(std::time::Duration::from_secs(3), closed_rx)
+        .await
+        .expect("host kept the upstream SSE stream alive after the client left")
+        .expect("upstream close notification");
+    let _ = std::fs::remove_dir_all(root);
+    server.abort();
+}

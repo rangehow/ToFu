@@ -224,6 +224,181 @@ mod python_api {
         ))
     }
 
+    fn dict_without<'py>(
+        py: Python<'py>,
+        value: &Bound<'py, PyDict>,
+        omitted: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let copy = PyDict::new(py);
+        for (key, item) in value.iter() {
+            if key.extract::<String>().ok().as_deref() != Some(omitted) {
+                copy.set_item(key, item)?;
+            }
+        }
+        Ok(copy)
+    }
+
+    fn merge_dict<'py>(
+        py: Python<'py>,
+        left: &Bound<'py, PyDict>,
+        right: &Bound<'py, PyDict>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let merged = copy_dict(left)?;
+        for (key, item) in right.iter() {
+            merged.set_item(key, item)?;
+        }
+        let _ = py;
+        Ok(merged)
+    }
+
+    #[pyfunction]
+    pub fn merge_user_steer_records<'py>(
+        py: Python<'py>,
+        previous: &Bound<'py, PyAny>,
+        local: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let Ok(local) = local.cast::<PyList>() else {
+            return Ok(local.clone());
+        };
+        let result = PyList::empty(py);
+        if let Ok(old) = previous.cast::<PyList>() {
+            for item in old.iter() {
+                if item.cast::<PyDict>().is_ok() {
+                    result.append(copy_dict(&item)?)?;
+                } else {
+                    result.append(item)?;
+                }
+            }
+        }
+        let mut index_by_id: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (index, item) in result.iter().enumerate() {
+            if let Ok(record) = item.cast::<PyDict>() {
+                if let Some(block_id) = record
+                    .get_item("blockId")?
+                    .and_then(|value| value.extract::<String>().ok())
+                {
+                    if !block_id.is_empty() {
+                        index_by_id.insert(block_id, index);
+                    }
+                }
+            }
+        }
+        for item in local.iter() {
+            let Ok(record) = item.cast::<PyDict>() else {
+                result.append(item)?;
+                continue;
+            };
+            let stripped = dict_without(py, record, "author")?;
+            let block_id = stripped
+                .get_item("blockId")?
+                .and_then(|value| value.extract::<String>().ok());
+            let Some(block_id) = block_id.filter(|value| !value.is_empty()) else {
+                result.append(stripped)?;
+                continue;
+            };
+            let Some(index) = index_by_id.get(&block_id).copied() else {
+                index_by_id.insert(block_id, result.len());
+                result.append(stripped)?;
+                continue;
+            };
+            let current = result.get_item(index)?;
+            let current = current.cast::<PyDict>()?;
+            let current_state = current
+                .get_item("deliveryState")?
+                .and_then(|value| value.extract::<String>().ok());
+            let next_state = stripped
+                .get_item("deliveryState")?
+                .and_then(|value| value.extract::<String>().ok());
+            let settled =
+                |state: &Option<String>| matches!(state.as_deref(), Some("delivered" | "queued"));
+            if settled(&current_state) && next_state.as_deref() == Some("pending") {
+                continue;
+            }
+            if settled(&current_state) && settled(&next_state) && current_state != next_state {
+                continue;
+            }
+            result.set_item(index, merge_dict(py, current, &stripped)?)?;
+        }
+        Ok(result.into_any())
+    }
+
+    #[pyfunction]
+    pub fn projection_with_committed_steer_authors<'py>(
+        py: Python<'py>,
+        projection: &Bound<'py, PyAny>,
+        authority: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let Ok(projection_dict) = projection.cast::<PyDict>() else {
+            return Ok(projection.clone());
+        };
+        let Some(records) = projection_dict.get_item("_userSteerInjects")? else {
+            return Ok(projection.clone());
+        };
+        let Ok(records) = records.cast::<PyList>() else {
+            return Ok(projection.clone());
+        };
+        let mut authors: std::collections::HashMap<String, Bound<'py, PyAny>> =
+            std::collections::HashMap::new();
+        if let Ok(authority_dict) = authority.cast::<PyDict>() {
+            if let Some(Some(stored)) = authority_dict.get_item("_userSteerInjects")?.map(Some) {
+                if let Ok(stored) = stored.cast::<PyList>() {
+                    for record in stored.iter() {
+                        let Ok(record) = record.cast::<PyDict>() else {
+                            continue;
+                        };
+                        if let Some(block_id) = record
+                            .get_item("blockId")?
+                            .and_then(|value| value.extract::<String>().ok())
+                        {
+                            if let Some(author) = record.get_item("author")? {
+                                authors.insert(block_id, author);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let kept = PyList::empty(py);
+        let mut changed = false;
+        for record in records.iter() {
+            let Ok(record_dict) = record.cast::<PyDict>() else {
+                kept.append(record)?;
+                continue;
+            };
+            let block_id = record_dict
+                .get_item("blockId")?
+                .and_then(|value| value.extract::<String>().ok());
+            let author = block_id.as_ref().and_then(|key| authors.get(key));
+            if author.is_none() && record_dict.contains("author")? {
+                kept.append(dict_without(py, record_dict, "author")?)?;
+                changed = true;
+            } else if let Some(author) = author {
+                let current = record_dict.get_item("author")?;
+                let same = match current {
+                    Some(current) => current.eq(author)?,
+                    None => false,
+                };
+                if !same {
+                    let copy = copy_dict(&record)?;
+                    copy.set_item("author", author)?;
+                    kept.append(copy)?;
+                    changed = true;
+                } else {
+                    kept.append(record)?;
+                }
+            } else {
+                kept.append(record)?;
+            }
+        }
+        if !changed {
+            return Ok(projection.clone());
+        }
+        let copy = copy_dict(projection)?;
+        copy.set_item("_userSteerInjects", kept)?;
+        Ok(copy.into_any())
+    }
+
     #[pymodule]
     fn tofu_turn_lifecycle(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(delta_text_fields, module)?)?;
@@ -232,6 +407,11 @@ mod python_api {
         module.add_function(wrap_pyfunction!(projection_provenance, module)?)?;
         module.add_function(wrap_pyfunction!(is_batch_item_progress, module)?)?;
         module.add_function(wrap_pyfunction!(task_event_projection_is_progress, module)?)?;
+        module.add_function(wrap_pyfunction!(merge_user_steer_records, module)?)?;
+        module.add_function(wrap_pyfunction!(
+            projection_with_committed_steer_authors,
+            module
+        )?)?;
         Ok(())
     }
 }

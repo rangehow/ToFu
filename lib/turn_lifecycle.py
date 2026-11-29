@@ -1194,7 +1194,7 @@ def _python_projection_injection_records(records: Any, channel: str) -> Any:
     return projected_records
 
 
-def _merge_user_steer_records(previous: Any, local: Any) -> Any:
+def _python_merge_user_steer_records(previous: Any, local: Any) -> Any:
     """Fold confirmed steer delivery into its accepted pending card.
 
     A steer is committed to the Turn before its executor is woken. Its
@@ -1240,7 +1240,7 @@ def _merge_user_steer_records(previous: Any, local: Any) -> Any:
     return result
 
 
-def projection_with_committed_steer_authors(projection: Any, authority: Any) -> Any:
+def _python_projection_with_committed_steer_authors(projection: Any, authority: Any) -> Any:
     """Keep every stored steer ``author`` through a whole-projection client edit.
 
     Authors are written only by ``turn.steer.commit``; an edit can neither add
@@ -5070,3 +5070,15 @@ def task_event_projection_is_progress(event):
     if _native is not None and isinstance(event, Mapping):
         return _native.task_event_projection_is_progress(event)
     return _python_task_event_projection_is_progress(event)
+
+def _merge_user_steer_records(previous, local):
+    if _native is not None:
+        return _native.merge_user_steer_records(previous, local)
+    return _python_merge_user_steer_records(previous, local)
+
+
+def projection_with_committed_steer_authors(projection, authority):
+    if (_native is not None and isinstance(projection, Mapping)
+            and (authority is None or isinstance(authority, dict))):
+        return _native.projection_with_committed_steer_authors(projection, authority)
+    return _python_projection_with_committed_steer_authors(projection, authority)

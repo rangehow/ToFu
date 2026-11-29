@@ -123,10 +123,20 @@ def local_bridge(user_id):
             if bridge._registry_in_use:
                 raise RuntimeError('MCP owner bridge is still stopping')
             pkg._bridges.pop(owner)
+            closer = getattr(bridge, 'close', None)
+            if closer is not None:
+                closer()
             bridge = None
         if bridge is not None:
             return bridge
-        bridge = pkg.MCPBridge(owner_user_id=owner)
+        from lib.mcp.rust_host import host_binary
+        binary = host_binary()
+        if binary:
+            from lib.mcp.rust_host import RustMCPBridge, RustMCPHost, launcher_callbacks
+            bridge = RustMCPBridge(
+                RustMCPHost(binary, callbacks=launcher_callbacks()), owner)
+        else:
+            bridge = pkg.MCPBridge(owner_user_id=owner)
         pkg._bridges[owner] = bridge
     return bridge
 
@@ -149,3 +159,10 @@ def disconnect_all_bridges() -> None:
                 if (not bridge._registry_in_use
                         and pkg._bridges.get(owner) is bridge):
                     pkg._bridges.pop(owner)
+            closer = getattr(bridge, 'close', None)
+            if closer is not None:
+                try:
+                    closer()
+                except Exception as exc:
+                    logger.warning('[MCP] owner host close failed: %s',
+                                   type(exc).__name__)

@@ -1,0 +1,42 @@
+//! Model-routing leaf owners, byte-identical to their Python oracles.
+//!
+//! `lib/model_routing/wire_grants.py` owns wire-level credential grants and
+//! `lib/model_routing/offering_metadata.py` owns declared Model inheritance.
+//! The Python modules keep their functions as the oracle and fall back to them
+//! when this extension is absent.
+
+pub mod offering;
+pub mod wire;
+
+#[cfg(feature = "python")]
+mod python_api {
+    use pyo3::prelude::*;
+    use pyo3::types::PyModule;
+
+    use crate::{offering_py, wire_py};
+
+    #[pymodule]
+    fn tofu_model_routing(module: &Bound<'_, PyModule>) -> PyResult<()> {
+        module.add_function(wrap_pyfunction!(wire_py::grant_for, module)?)?;
+        module.add_function(wrap_pyfunction!(wire_py::grant_allows_wire, module)?)?;
+        module.add_function(wrap_pyfunction!(
+            wire_py::grant_exclusions_by_model,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(
+            offering_py::declared_context_window,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(
+            offering_py::inherited_model_fields,
+            module
+        )?)?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "python")]
+mod offering_py;
+
+#[cfg(feature = "python")]
+mod wire_py;

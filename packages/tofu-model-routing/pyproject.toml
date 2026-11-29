@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "tofu-model-routing"
+version = "0.1.0"
+description = "Rust model-routing leaf helpers for Tofu"
+requires-python = ">=3.10"
+license = "MIT"
+
+[tool.maturin]
+module-name = "tofu_model_routing"
+features = ["python"]

@@ -13,6 +13,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+try:
+    import tofu_model_routing as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 __all__ = [
     "grant_exclusions_by_model",
     "grant_allows_wire",
@@ -25,7 +30,7 @@ def grant_key(ref: Mapping[str, Any]) -> tuple[str, str]:
     return (str(ref.get("creator_id") or ""), str(ref.get("model_id") or ""))
 
 
-def grant_for(
+def _python_grant_for(
     grants: list[Mapping[str, Any]],
     ref: Mapping[str, Any],
 ) -> Mapping[str, Any] | None:
@@ -36,7 +41,7 @@ def grant_for(
     return None
 
 
-def grant_allows_wire(
+def _python_grant_allows_wire(
     grant: Mapping[str, Any] | None,
     wire_model_id: str,
 ) -> bool:
@@ -46,7 +51,7 @@ def grant_allows_wire(
     return wire_model_id not in excluded
 
 
-def grant_exclusions_by_model(
+def _python_grant_exclusions_by_model(
     credentials: list[Mapping[str, Any]],
 ) -> dict[tuple[str, str], set[str]]:
     """Union of every credential's exclusions, keyed by (creator, model).
@@ -63,3 +68,28 @@ def grant_exclusions_by_model(
             out.setdefault(grant_key(grant), set()).update(
                 str(w) for w in grant.get("excluded_wire_model_ids") or ())
     return out
+
+def grant_for(
+    grants: list[Mapping[str, Any]],
+    ref: Mapping[str, Any],
+) -> Mapping[str, Any] | None:
+    if _native is not None:
+        return _native.grant_for(grants, ref)
+    return _python_grant_for(grants, ref)
+
+
+def grant_allows_wire(
+    grant: Mapping[str, Any] | None,
+    wire_model_id: str,
+) -> bool:
+    if _native is not None:
+        return _native.grant_allows_wire(grant, wire_model_id)
+    return _python_grant_allows_wire(grant, wire_model_id)
+
+
+def grant_exclusions_by_model(
+    credentials: list[Mapping[str, Any]],
+) -> dict[tuple[str, str], set[str]]:
+    if _native is not None:
+        return dict(_native.grant_exclusions_by_model(credentials))
+    return _python_grant_exclusions_by_model(credentials)

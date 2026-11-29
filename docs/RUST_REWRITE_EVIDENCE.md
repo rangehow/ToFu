@@ -2473,14 +2473,17 @@ conversation-sync cursor codec and cancellation envelope now have native
 implementations in `packages/tofu-conversation-sync` (PyO3);
 `lib/conversation_sync/cursor.py`, `worker_control.py`, `attempt_identity.py`,
 `settings_policy.py` and the public/capability-binding helpers of
-`execution_identity.py` prefer them and keep the Python oracles as fallback. The channel stdio link
-remains unwired. The Python owners remain the oracle and production path until
-their cutovers delete them.
+`execution_identity.py` prefer them and keep the Python oracles as fallback.
+Two model-routing leaves (`wire_grants.py`, `offering_metadata.py`) now have
+native implementations in `packages/tofu-model-routing` (PyO3) with the same
+oracle/fallback split. The channel stdio link remains unwired. The Python
+owners remain the oracle and production path until their cutovers delete them.
 
 | Owner | Rust port | Python binding (parity seam) | Parity evidence |
 |---|---|---|---|
 | MCP client (`lib/mcp`: bridge call path and lifecycle, `queue_policy.py`, `stdio_environment.py`, `transport.py`, `result_content.py`, `documents.py`, `bridge_relay.py`, `health_probe.py`, `browser_credentials.py`, `client/_install.py`, `client/_vendor.py`, `vendored.py`, `tool_search.py`, `progressive.py`, `connector_guidance.py`, `updates.py`, the registry edition filter) | `packages/tofu-mcp` (rmcp 3.11.0 client; binary `tofu-mcp-host`) | `lib/mcp/rust_host.py` (`RustMCPHost`, `RustMCPBridge`, host-to-binding callbacks) | `cargo test` (104); ten `tests/mcp_protocol/test_rust_*.py` suites (729), and `test_rust_coverage_map.py` proves every `tests/mcp_protocol` oracle file is Rust-backed |
 | Channel stdio host (`lib/channels/protocol/stdio.py`) | `packages/tofu-channel-stdio` (std threads; binary `tofu-channel-stdio-link`) | `lib/channels/protocol/rust_stdio.py` (`RustStdioLink`) | `cargo test` (32, including a 26-step differential against Python's `StdioLink`); `tests/channels/conformance/test_rust_stdio_link.py` (31 pass and 3 n/a, matching `reference-stdio` in `baseline.json`, plus the malformed-response cases shared with Python) |
+| Model-routing leaves (`lib/model_routing/wire_grants.py`, `offering_metadata.py`) | `packages/tofu-model-routing` (PyO3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (3); `tests/model_routing/test_model_routing_native_parity.py` (22); inheritance/metadata suites (26) |
 
 ### MCP client: what the port keeps
 

@@ -18,6 +18,11 @@ from lib.model_routing.wire_grants import (
     grant_key,
 )
 
+try:
+    import tofu_model_routing as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 __all__ = [
     "ProposedAuthorization",
     "apply_proposed_authorizations",
@@ -40,7 +45,7 @@ def _display_state(evidence: Mapping[str, Any] | None) -> str:
     return "pending"
 
 
-def derive_cell_state(
+def _python_derive_cell_state(
     *,
     credential: Mapping[str, Any],
     wire_model_id: str,
@@ -66,7 +71,7 @@ def derive_cell_state(
     }
 
 
-def build_cell_states(
+def _python_build_cell_states(
     *,
     credentials: Sequence[Mapping[str, Any]],
     deployments_by_model: Mapping[tuple[str, str], Sequence[Mapping[str, Any]]],
@@ -84,7 +89,7 @@ def build_cell_states(
                 wire = str(deployment.get("wire_model_id") or "")
                 if not wire:
                     continue
-                cells.append(derive_cell_state(
+                cells.append(_python_derive_cell_state(
                     credential=credential,
                     wire_model_id=wire,
                     model_ref=ref,
@@ -206,3 +211,32 @@ def apply_proposed_authorizations(
         new_credential["authorization"] = authorization
         updated.append(new_credential)
     return updated
+
+def derive_cell_state(
+    *,
+    credential: Mapping[str, Any],
+    wire_model_id: str,
+    model_ref: Mapping[str, Any],
+    evidence: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    if _native is not None and isinstance(model_ref, Mapping):
+        return _native.derive_cell_state(
+            credential, wire_model_id, dict(model_ref), evidence)
+    return _python_derive_cell_state(
+        credential=credential, wire_model_id=wire_model_id,
+        model_ref=model_ref, evidence=evidence)
+
+
+def build_cell_states(
+    *,
+    credentials: Sequence[Mapping[str, Any]],
+    deployments_by_model: Mapping[tuple[str, str], Sequence[Mapping[str, Any]]],
+    evidence_by_wire: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    if (_native is not None and isinstance(deployments_by_model, Mapping)
+            and isinstance(evidence_by_wire, Mapping)):
+        return list(_native.build_cell_states(
+            credentials, deployments_by_model, evidence_by_wire))
+    return _python_build_cell_states(
+        credentials=credentials, deployments_by_model=deployments_by_model,
+        evidence_by_wire=evidence_by_wire)

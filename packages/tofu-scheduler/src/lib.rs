@@ -8,7 +8,7 @@ pub mod proactive;
 #[cfg(feature = "python")]
 mod python_api {
     use pyo3::prelude::*;
-    use pyo3::types::{PyDict, PyModule, PySet, PyString};
+    use pyo3::types::{PyDict, PyList, PyModule, PySet, PyString};
 
     use crate::cron;
     use crate::manager;
@@ -760,6 +760,77 @@ mod python_api {
         Ok(Some((target, message, tools, user_id, command_id)))
     }
 
+    fn attr_or_none<'py>(
+        value: &Bound<'py, PyAny>,
+        key: &str,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        match value.getattr(key) {
+            Ok(item) if !item.is_none() => Ok(Some(item)),
+            _ => Ok(None),
+        }
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_code_task<'py>(
+        py: Python<'py>,
+        task_type: &str,
+        command: &str,
+        max_runtime: i64,
+        job_id: &str,
+        principal: &Bound<'py, PyAny>,
+        cwd: Option<&str>,
+        cancel_event: &Bound<'py, PyAny>,
+        shell_args: &Bound<'py, PyAny>,
+        python_exe: &str,
+        run_process: &Bound<'py, PyAny>,
+    ) -> PyResult<(bool, String)> {
+        let argv = if task_type == "command" {
+            shell_args.call1((command,))?
+        } else {
+            PyList::new(py, [python_exe, "-c", command])?.into_any()
+        };
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("max_runtime", max_runtime)?;
+        kwargs.set_item("job_id", job_id)?;
+        kwargs.set_item("job_type", task_type)?;
+        kwargs.set_item("principal", principal)?;
+        kwargs.set_item("cwd", cwd)?;
+        kwargs.set_item("cancel_event", cancel_event)?;
+        let execution = run_process.call((argv,), Some(&kwargs))?;
+        if let Some(error) = attr_or_none(&execution, "error")? {
+            if error.is_truthy()? {
+                let text = error.str()?.to_string_lossy().into_owned();
+                return Ok((false, text));
+            }
+        }
+        let stdout = attr_or_none(&execution, "stdout")?
+            .and_then(|value| value.extract::<String>().ok())
+            .unwrap_or_default();
+        let stderr = attr_or_none(&execution, "stderr")?
+            .and_then(|value| value.extract::<String>().ok())
+            .unwrap_or_default();
+        let returncode = attr_or_none(&execution, "returncode")?
+            .and_then(|value| value.extract::<i64>().ok())
+            .unwrap_or(-1);
+        let mut output = stdout;
+        if !stderr.is_empty() {
+            output.push_str(&format!("\n[stderr] {stderr}"));
+        }
+        let result = if task_type == "command" {
+            if output.trim().is_empty() {
+                format!("(exit code: {returncode})")
+            } else {
+                output
+            }
+        } else if output.is_empty() {
+            format!("(exit code: {returncode})")
+        } else {
+            output
+        };
+        Ok((returncode == 0, result))
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -781,6 +852,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(reconcile_and_decide, module)?)?;
         module.add_function(wrap_pyfunction!(poll_append_request, module)?)?;
         module.add_function(wrap_pyfunction!(proactive_turn_request, module)?)?;
+        module.add_function(wrap_pyfunction!(run_code_task, module)?)?;
         module.add_function(wrap_pyfunction!(derive_condition_kind, module)?)?;
         module.add_function(wrap_pyfunction!(derive_scheduled_condition_kind, module)?)?;
         module.add_function(wrap_pyfunction!(claim_request, module)?)?;

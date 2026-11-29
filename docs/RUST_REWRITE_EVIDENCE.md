@@ -2457,9 +2457,11 @@ What these numbers mean:
 
 ## Phase 5 progress: leaf owners
 
-Two Phase 5 leaf owners now have complete Rust ports. Neither depends on Phase 0, and
-neither is wired into the product yet. The Python owners remain the oracle and
-the production path until a cutover deletes them. Status 2026-11-18.
+Two Phase 5 leaf owners have complete Rust ports. Neither depends on Phase 0.
+The MCP client is selectable now: `lib.mcp.client._state.local_bridge` builds
+`RustMCPBridge` when `TOFU_MCP_HOST_BIN` names `tofu-mcp-host`, and keeps the
+Python bridge otherwise. The channel stdio link remains unwired. The Python
+owners remain the oracle and production path until their cutovers delete them.
 
 | Owner | Rust port | Python binding (parity seam) | Parity evidence |
 |---|---|---|---|

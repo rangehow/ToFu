@@ -211,6 +211,88 @@ def _storage_backup_timeout_seconds() -> int:
     return storage_backup_timeout_seconds()
 
 
+def _service_router_watchdog_review(task):
+    from lib.router.watchdog.review import run_scheduled_review
+    return run_scheduled_review(task)
+
+
+def _service_proactive_digest(task):
+    from lib.router.proactive.digest import run_digest
+    return run_digest(task)
+
+
+def _service_router_portfolio_review(task):
+    from lib.router.portfolio.review import run_portfolio_review
+    return run_portfolio_review(task)
+
+
+def _service_proactive_quiet_release(task):
+    from lib.router.proactive.held import release_held
+    _released, summary = release_held(int(task['user_id']))
+    return True, summary
+
+
+def _service_project_wake(task):
+    from lib.scheduler.project_wake import run_project_wake
+    return run_project_wake(task)
+
+
+def _service_coordinator_commitment_due(task):
+    from lib.conversations.coordinator_commitments import run_commitment_due
+    return run_commitment_due(task)
+
+
+_SERVICE_TASK_HANDLERS = {
+    'router_watchdog_review': _service_router_watchdog_review,
+    'proactive_digest': _service_proactive_digest,
+    'router_portfolio_review': _service_router_portfolio_review,
+    'proactive_quiet_release': _service_proactive_quiet_release,
+    'project_wake': _service_project_wake,
+    'coordinator_commitment_due': _service_coordinator_commitment_due,
+}
+_SERVICE_TASK_FAILURES = {
+    'router_watchdog_review': 'Router Watchdog review failed (see logs)',
+    'proactive_digest': 'Proactive digest failed (see logs)',
+    'router_portfolio_review': 'Portfolio review failed (see logs)',
+    'proactive_quiet_release': 'Quiet-hours release failed (see logs)',
+    'project_wake': 'Project wake failed (see logs)',
+    'coordinator_commitment_due': 'Coordinator commitment-due wake failed (see logs)',
+}
+_SERVICE_TASK_LOG_MESSAGES = {
+    'router_watchdog_review': '[Scheduler] Router Watchdog review failed',
+    'proactive_digest': '[Scheduler] Proactive digest failed',
+    'router_portfolio_review': '[Scheduler] Portfolio review failed',
+    'proactive_quiet_release': '[Scheduler] Quiet-hours release failed',
+    'project_wake': '[Scheduler] Project wake failed',
+    'coordinator_commitment_due': '[Scheduler] Coordinator commitment-due wake failed',
+}
+
+
+def _log_service_task_failure(task_type, exc_info):
+    logger.error(_SERVICE_TASK_LOG_MESSAGES[task_type], exc_info=exc_info)
+
+
+def _python_dispatch_service_task(task):
+    """Python oracle for the system-service dispatch boundary."""
+    task_type = task['task_type']
+    handler = _SERVICE_TASK_HANDLERS.get(task_type)
+    if handler is None:
+        return False, f'Unknown task type: {task_type}'
+    try:
+        return handler(task)
+    except Exception:
+        logger.exception(_SERVICE_TASK_LOG_MESSAGES[task_type])
+        return False, _SERVICE_TASK_FAILURES[task_type]
+
+
+def _dispatch_service_task(task):
+    if _native is not None:
+        return _native.dispatch_service_task(
+            task, _SERVICE_TASK_HANDLERS, _SERVICE_TASK_FAILURES,
+            _log_service_task_failure)
+    return _python_dispatch_service_task(task)
+
+
 def _run_daily_report_backfill(
     task: dict, *, process_principal: PrincipalContext | None = None,
 ) -> tuple[bool, str]:
@@ -1023,73 +1105,6 @@ class ScheduledTaskManager:
                 )
                 return False, "Reserve reclaim error (see logs)"
 
-        elif task_type == "router_watchdog_review":
-            # Router Watchdog review or re-check (docs/ROUTER.md R7): ``command``
-            # is informational; the owner's own Watchdog service decides.
-            try:
-                from lib.router.watchdog.review import run_scheduled_review
-
-                return run_scheduled_review(task)
-            except Exception:
-                logger.exception("[Scheduler] Router Watchdog review failed")
-                return False, "Router Watchdog review failed (see logs)"
-
-        elif task_type == "proactive_digest":
-            # Daily proactive digest (docs/ROUTER.md R10): deterministic, no model call.
-            try:
-                from lib.router.proactive.digest import run_digest
-
-                return run_digest(task)
-            except Exception:
-                logger.exception("[Scheduler] Proactive digest failed")
-                return False, "Proactive digest failed (see logs)"
-
-        elif task_type == "router_portfolio_review":
-            # The owner's portfolio review (docs/ROUTER.md R10): deterministic
-            # ranking, kill conditions and starts; no model request here.
-            try:
-                from lib.router.portfolio.review import run_portfolio_review
-
-                return run_portfolio_review(task)
-            except Exception:
-                logger.exception("[Scheduler] Portfolio review failed")
-                return False, "Portfolio review failed (see logs)"
-
-        elif task_type == "proactive_quiet_release":
-            # Quiet-hours release (docs/ROUTER.md R10): deterministic, no model call.
-            try:
-                from lib.router.proactive.held import release_held
-
-                count, summary = release_held(int(task['user_id']))
-                return True, summary
-            except Exception:
-                logger.exception("[Scheduler] Quiet-hours release failed")
-                return False, "Quiet-hours release failed (see logs)"
-
-        elif task_type == "project_wake":
-            # A project role's wake of its Coordinator (scheduling_ops.md,
-            # "Governed scheduling"): ``command`` is the row's grant; the
-            # handler re-reads its premise and delivers one nonhuman notice.
-            try:
-                from lib.scheduler.project_wake import run_project_wake
-
-                return run_project_wake(task)
-            except Exception:
-                logger.exception("[Scheduler] Project wake failed")
-                return False, "Project wake failed (see logs)"
-
-        elif task_type == "coordinator_commitment_due":
-            # A task-board commitment to the owner is due (docs/ROUTER.md R10).
-            # ``command`` is JSON {projectPath, coordinatorId, bindingRevision};
-            # the handler re-reads the board and wakes only open due commitments.
-            try:
-                from lib.conversations.coordinator_commitments import run_commitment_due
-
-                return run_commitment_due(task)
-            except Exception:
-                logger.exception("[Scheduler] Coordinator commitment-due wake failed")
-                return False, "Coordinator commitment-due wake failed (see logs)"
-
         elif task_type == "optimizer":
             # Daily Optimizer: runs lib.optimizer.run_once() in-process.
             # ``command`` is informational only (the handler ignores it so
@@ -1124,6 +1139,9 @@ class ScheduledTaskManager:
             except Exception as e:
                 logger.error("[Scheduler] Optimizer task failed: %s", e, exc_info=True)
                 return False, "Optimizer execution error (see logs)"
+
+        elif task_type in _SERVICE_TASK_HANDLERS:
+            return _dispatch_service_task(task)
 
         return False, f"Unknown task type: {task_type}"
 

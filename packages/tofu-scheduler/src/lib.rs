@@ -1429,6 +1429,105 @@ mod python_api {
         Ok((false, result))
     }
 
+    #[pyfunction]
+    pub fn run_scheduled_review_task(
+        py: Python<'_>,
+        task: &Bound<'_, PyAny>,
+        deps: &Bound<'_, PyDict>,
+    ) -> PyResult<(bool, String)> {
+        let owner_callback = dependency(deps, "owner")?;
+        let watchdog_read = dependency(deps, "watchdog_read")?;
+        let ingest_patrols = dependency(deps, "ingest_patrols")?;
+        let settle_quota = dependency(deps, "settle_quota")?;
+        let read_page = dependency(deps, "read_page")?;
+        let record_review = dependency(deps, "record_review")?;
+        let wake = dependency(deps, "wake")?;
+        let now_minute = dependency(deps, "now_minute")?;
+        let owner_wide_counts = dependency(deps, "owner_wide_counts")?;
+        let review_system_key = dependency(deps, "review_system_key")?.extract::<String>()?;
+        let default_schedule = dependency(deps, "default_schedule")?.extract::<String>()?;
+
+        let owner = owner_callback.call0()?.extract::<i64>()?;
+        let watchdog = watchdog_read.call1((owner,))?;
+        let availability = watchdog
+            .get_item("availability")
+            .ok()
+            .and_then(|value| value.extract::<String>().ok());
+        if availability.as_deref() != Some("available") {
+            return Ok((
+                false,
+                "The Watchdog conversation is unavailable; open the main coordinator to restore it."
+                    .to_owned(),
+            ));
+        }
+        ingest_patrols.call1((owner,))?;
+        settle_quota.call1((owner,))?;
+
+        let periodic = task
+            .get_item("system_key")
+            .ok()
+            .and_then(|value| value.extract::<String>().ok())
+            .as_deref()
+            == Some(review_system_key.as_str());
+        let counts = PyDict::new(py);
+        let mut cursor: Option<Bound<'_, PyAny>> = None;
+        loop {
+            let page = match &cursor {
+                Some(cursor) => read_page.call1((cursor.clone(),))?,
+                None => read_page.call1((py.None(),))?,
+            };
+            let page_counts = page.get_item("counts")?;
+            for (name, value) in page_counts.cast::<PyDict>()?.iter() {
+                let include = cursor.is_none()
+                    || !owner_wide_counts
+                        .call_method1("__contains__", (name.clone(),))?
+                        .is_truthy()?;
+                if include {
+                    let updated = match counts.get_item(&name)? {
+                        Some(current) => current.add(&value)?,
+                        None => value.clone(),
+                    };
+                    counts.set_item(name, updated)?;
+                }
+            }
+            let next_cursor = page.get_item("next_cursor")?;
+            if next_cursor.is_none() {
+                break;
+            }
+            cursor = Some(next_cursor);
+        }
+        let mut any_counts = false;
+        for (_, value) in counts.iter() {
+            if value.is_truthy()? {
+                any_counts = true;
+                break;
+            }
+        }
+        let schedule = match task.get_item("schedule").ok() {
+            Some(value) if value.is_truthy()? => text(&value)?,
+            _ => default_schedule,
+        };
+        if periodic && !any_counts {
+            record_review.call1((owner, schedule))?;
+            return Ok((
+                true,
+                "Nothing to review: no stalled lead, open signal, outbox item or channel fault."
+                    .to_owned(),
+            ));
+        }
+        let minute = now_minute.call0()?.extract::<String>()?;
+        let task_id = text_or_empty(task.get_item("id").ok())?;
+        let command_id = watchdog_review_command_id(owner, &task_id, &minute);
+        let kind = if periodic { "review" } else { "re-check" };
+        let notice = watchdog_review_notice(kind, task, counts.as_any())?;
+        let disposition = wake.call1((notice, command_id))?.extract::<String>()?;
+        let (accepted, result) = watchdog_review_outcome(&disposition, counts.as_any())?;
+        if periodic {
+            record_review.call1((owner, schedule))?;
+        }
+        Ok((accepted, result))
+    }
+
     #[pymodule]
     fn tofu_scheduler(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(cron_matches, module)?)?;
@@ -1465,6 +1564,7 @@ mod python_api {
         module.add_function(wrap_pyfunction!(project_wake_premise, module)?)?;
         module.add_function(wrap_pyfunction!(project_wake_outcome, module)?)?;
         module.add_function(wrap_pyfunction!(run_project_wake_task, module)?)?;
+        module.add_function(wrap_pyfunction!(run_scheduled_review_task, module)?)?;
         module.add_function(wrap_pyfunction!(watchdog_review_notice, module)?)?;
         module.add_function(wrap_pyfunction!(watchdog_review_command_id, module)?)?;
         module.add_function(wrap_pyfunction!(watchdog_review_outcome, module)?)?;

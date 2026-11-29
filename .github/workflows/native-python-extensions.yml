@@ -85,4 +85,5 @@ jobs:
             tests/model_routing/test_candidate_traversal_native_parity.py \
             tests/llm_dispatch/test_url_native_parity.py \
             tests/scheduler/test_cron_native_parity.py \
-            tests/turn_lifecycle/test_projection_helpers_native_parity.py
+            tests/turn_lifecycle/test_projection_helpers_native_parity.py \
+            tests/turn_lifecycle/test_steer_records_native_parity.py

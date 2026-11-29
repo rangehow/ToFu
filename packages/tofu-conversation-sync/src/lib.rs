@@ -9,6 +9,8 @@
 
 use sha2::{Digest, Sha256};
 
+pub mod worker_control;
+
 pub const MAX_CURSOR_CHARS: usize = 128;
 const HEX_DIGITS: usize = 16;
 const NO_DIGEST: &str = "-";
@@ -261,6 +263,16 @@ mod python {
         decode_sequence_hint(conversation_id, user_id, hint).map_err(value_error)
     }
 
+    #[pyfunction(name = "encode_cancellation")]
+    fn encode_cancellation_py(reason: &str, detail: &str) -> String {
+        worker_control::encode_cancellation(reason, detail)
+    }
+
+    #[pyfunction(name = "decode_cancellation")]
+    fn decode_cancellation_py(value: &str) -> PyResult<(String, String)> {
+        worker_control::decode_cancellation(value).map_err(value_error)
+    }
+
     #[pymodule]
     fn tofu_conversation_sync(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(encode_cursor_py, module)?)?;
@@ -269,6 +281,8 @@ mod python {
         module.add_function(wrap_pyfunction!(encode_sequence_hint_py, module)?)?;
         module.add_function(wrap_pyfunction!(stream_start_cursor_py, module)?)?;
         module.add_function(wrap_pyfunction!(decode_sequence_hint_py, module)?)?;
+        module.add_function(wrap_pyfunction!(encode_cancellation_py, module)?)?;
+        module.add_function(wrap_pyfunction!(decode_cancellation_py, module)?)?;
         Ok(())
     }
 }

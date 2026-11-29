@@ -2711,7 +2711,7 @@ def _task_projection_critical_section(task: dict[str, Any]) -> Iterator[None]:
             yield
 
 
-def _task_projection_state(
+def _python_task_projection_state(
     task: dict[str, Any], attempt_id: str, user_id: int,
 ) -> dict[str, Any] | None:
     """Return the validated last-applied Turn state for this executor."""
@@ -2732,7 +2732,7 @@ def _task_projection_state(
     return state
 
 
-def executor_written_steers(task: Mapping[str, Any]) -> tuple[int, list[Any]] | None:
+def _python_executor_written_steers(task: Mapping[str, Any]) -> tuple[int, list[Any]] | None:
     """The Turn revision this executor last wrote and that write's steer records.
 
     ``lib.tasks_pkg.committed_steers`` compares it with the Turn's metadata
@@ -2750,7 +2750,7 @@ def executor_written_steers(task: Mapping[str, Any]) -> tuple[int, list[Any]] | 
     return revision, list(records) if isinstance(records, list) else []
 
 
-def _remember_task_projection_state(
+def _python_remember_task_projection_state(
     task: dict[str, Any],
     *,
     attempt_id: str,
@@ -5263,3 +5263,29 @@ def _frame_projection_patch(previous, projection, *, slim, base_revision):
             previous, projection, slim, base_revision, build_projection_patch)
     return _python_frame_projection_patch(
         previous, projection, slim=slim, base_revision=base_revision)
+
+def _task_projection_state(task, attempt_id, user_id):
+    if _native is not None and isinstance(task, dict):
+        return _native.task_projection_state(task, attempt_id, int(user_id))
+    return _python_task_projection_state(task, attempt_id, user_id)
+
+
+def executor_written_steers(task):
+    if _native is not None and isinstance(task, Mapping):
+        return _native.executor_written_steers(task)
+    return _python_executor_written_steers(task)
+
+
+def _remember_task_projection_state(task, *, attempt_id, user_id, turn,
+                                    projection, projection_revision,
+                                    segments_stable=True):
+    if (_native is not None and isinstance(task, dict)
+            and isinstance(turn, dict) and isinstance(projection, dict)):
+        _native.remember_task_projection_state(
+            task, attempt_id, int(user_id), turn, projection,
+            int(projection_revision), bool(segments_stable))
+        return
+    _python_remember_task_projection_state(
+        task, attempt_id=attempt_id, user_id=user_id, turn=turn,
+        projection=projection, projection_revision=projection_revision,
+        segments_stable=segments_stable)

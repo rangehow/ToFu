@@ -1427,6 +1427,169 @@ mod python_api {
         Ok(payload)
     }
 
+    #[pyfunction]
+    pub fn task_projection_state<'py>(
+        task: &Bound<'py, PyAny>,
+        attempt_id: &str,
+        user_id: i64,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let Some(state) = get_or_none(task, "_turnProjectionState")? else {
+            return Ok(None);
+        };
+        let Ok(state) = state.cast::<PyDict>() else {
+            return Ok(None);
+        };
+        let revision = match state.get_item("projectionRevision")? {
+            Some(value) if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() => {
+                value.extract::<i64>()?
+            }
+            _ => return Ok(None),
+        };
+        let Some(projection) = state.get_item("projection")? else {
+            return Ok(None);
+        };
+        if projection.cast::<PyDict>().is_err()
+            || state
+                .get_item("attemptId")?
+                .and_then(|v| v.extract::<String>().ok())
+                .as_deref()
+                != Some(attempt_id)
+            || state
+                .get_item("userId")?
+                .and_then(|v| v.extract::<i64>().ok())
+                != Some(user_id)
+            || revision < 0
+        {
+            return Ok(None);
+        }
+        match state.get_item("segmentsStable")? {
+            None => {}
+            Some(value) if value.is_instance_of::<PyBool>() => {}
+            _ => return Ok(None),
+        }
+        let task_turn_id = get_or_none(task, "_turnId")?
+            .map(|value| value.str().map(|text| text.to_string_lossy().into_owned()))
+            .transpose()?
+            .unwrap_or_default();
+        if !task_turn_id.is_empty()
+            && state
+                .get_item("turnId")?
+                .and_then(|v| v.extract::<String>().ok())
+                != Some(task_turn_id)
+        {
+            return Ok(None);
+        }
+        Ok(Some(state.clone().into_any()))
+    }
+
+    #[pyfunction]
+    pub fn executor_written_steers<'py>(
+        py: Python<'py>,
+        task: &Bound<'py, PyAny>,
+    ) -> PyResult<Option<(i64, Bound<'py, PyList>)>> {
+        let Some(state) = get_or_none(task, "_turnProjectionState")? else {
+            return Ok(None);
+        };
+        let Ok(state) = state.cast::<PyDict>() else {
+            return Ok(None);
+        };
+        let attempt = get_or_none(task, "_attemptId")?;
+        let state_attempt = state.get_item("attemptId")?;
+        let same = match (attempt.as_ref(), state_attempt.as_ref()) {
+            (Some(left), Some(right)) => left.eq(right)?,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            return Ok(None);
+        }
+        let revision = match state.get_item("projectionRevision")? {
+            Some(value) if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() => {
+                value.extract::<i64>()?
+            }
+            _ => return Ok(None),
+        };
+        let Some(projection) = state.get_item("projection")? else {
+            return Ok(None);
+        };
+        if projection.cast::<PyDict>().is_err() {
+            return Ok(None);
+        }
+        let records = PyList::empty(py);
+        if let Some(value) = get_or_none(&projection, "_userSteerInjects")? {
+            if let Ok(list) = value.cast::<PyList>() {
+                for item in list.iter() {
+                    records.append(item)?;
+                }
+            }
+        }
+        Ok(Some((revision, records)))
+    }
+
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    pub fn remember_task_projection_state<'py>(
+        py: Python<'py>,
+        task: &Bound<'py, PyDict>,
+        attempt_id: &str,
+        user_id: i64,
+        turn: &Bound<'py, PyAny>,
+        projection: &Bound<'py, PyDict>,
+        projection_revision: i64,
+        segments_stable: bool,
+    ) -> PyResult<()> {
+        let conversation = get_or_none(turn, "conversationId")?
+            .map(|value| value.str().map(|text| text.to_string_lossy().into_owned()))
+            .transpose()?
+            .or_else(|| {
+                get_or_none(task, "convId")
+                    .ok()
+                    .flatten()
+                    .map(|value| value.str().map(|text| text.to_string_lossy().into_owned()))
+                    .transpose()
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_default();
+        let turn_id = get_or_none(turn, "turnId")?
+            .map(|value| value.str().map(|text| text.to_string_lossy().into_owned()))
+            .transpose()?
+            .or_else(|| {
+                get_or_none(task, "_turnId")
+                    .ok()
+                    .flatten()
+                    .map(|value| value.str().map(|text| text.to_string_lossy().into_owned()))
+                    .transpose()
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_default();
+        let actor = get_or_none(turn, "actor")?
+            .map(|value| value.str().map(|text| text.to_string_lossy().into_owned()))
+            .transpose()?
+            .or_else(|| {
+                get_or_none(task, "_turnActor")
+                    .ok()
+                    .flatten()
+                    .map(|value| value.str().map(|text| text.to_string_lossy().into_owned()))
+                    .transpose()
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_else(|| "assistant".to_owned());
+        let state = PyDict::new(py);
+        state.set_item("attemptId", attempt_id)?;
+        state.set_item("userId", user_id)?;
+        state.set_item("conversationId", conversation)?;
+        state.set_item("turnId", turn_id)?;
+        state.set_item("actor", actor)?;
+        state.set_item("projectionRevision", projection_revision)?;
+        state.set_item("projection", projection)?;
+        state.set_item("segmentsStable", segments_stable)?;
+        task.set_item("_turnProjectionState", state)?;
+        Ok(())
+    }
+
     #[pymodule]
     fn tofu_turn_lifecycle(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_function(wrap_pyfunction!(delta_text_fields, module)?)?;
@@ -1450,6 +1613,9 @@ mod python_api {
         module.add_function(wrap_pyfunction!(segments_without_round_mirror, module)?)?;
         module.add_function(wrap_pyfunction!(same_rows, module)?)?;
         module.add_function(wrap_pyfunction!(derive_history_rows, module)?)?;
+        module.add_function(wrap_pyfunction!(task_projection_state, module)?)?;
+        module.add_function(wrap_pyfunction!(executor_written_steers, module)?)?;
+        module.add_function(wrap_pyfunction!(remember_task_projection_state, module)?)?;
         module.add_function(wrap_pyfunction!(task_projection_base, module)?)?;
         module.add_function(wrap_pyfunction!(task_projection_tail, module)?)?;
         module.add_function(wrap_pyfunction!(carried_evidence_reference, module)?)?;

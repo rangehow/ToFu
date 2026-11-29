@@ -494,6 +494,30 @@ def _python_read_events(
 
 def read_event_bounds(task_id):
     """Return exact count and absolute cursors for one durable event window."""
+    if _native is not None and isinstance(task_id, str):
+        from lib.storage import get_storage_client
+        return _native.read_event_bounds(
+            task_id, get_storage_client().query)
+    return _python_read_event_bounds(task_id)
+
+
+def has_terminal_event(task_id) -> bool:
+    """Return whether the latest persisted event is terminal."""
+    if _native is not None and isinstance(task_id, str):
+        try:
+            from lib.storage import get_storage_client
+            return _native.has_terminal_event(
+                task_id, get_storage_client().query, TERMINAL_EVENT_TYPES)
+        except Exception as exc:
+            logger.debug(
+                '[EventLog] terminal probe failed task=%s: %s',
+                task_log_tag(task_id), exc)
+            return False
+    return _python_has_terminal_event(task_id)
+
+
+def _python_read_event_bounds(task_id):
+    """Return exact count and absolute cursors for one durable event window."""
     if not task_id:
         return {
             'retained_count': 0,
@@ -520,7 +544,7 @@ def read_event_bounds(task_id):
     }
 
 
-def has_terminal_event(task_id) -> bool:
+def _python_has_terminal_event(task_id) -> bool:
     """Return whether the latest persisted event is terminal."""
     if not task_id:
         return False

@@ -1417,7 +1417,7 @@ def _python_same_rows(rows):
 _PROJECTION_ROWS_KEY = '_projectionCaptureRows'
 
 
-def _derive_history_rows(task, values):
+def _python_derive_history_rows(task, values):
     """Replace the history lists of ``values`` by their derived rows.
 
     Returns the detach plans (``{id(rows): memo}``) of the derived lists and
@@ -5131,3 +5131,13 @@ def _same_rows(rows):
     if _native is not None:
         return _native.same_rows(rows)
     return _python_same_rows(rows)
+
+
+def _derive_history_rows(task, values):
+    if _native is not None and isinstance(task, dict) and isinstance(values, dict):
+        return _native.derive_history_rows(
+            task, values, sanitize_api_rounds_for_persist,
+            _trimmed_tool_rounds, _segments_without_round_mirror, _same_rows,
+            tool_round_payload_chars, compact_tool_rounds_for_frame_budget,
+            INJECTED_NOTES_FIELD)
+    return _python_derive_history_rows(task, values)

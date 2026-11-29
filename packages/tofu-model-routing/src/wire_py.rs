@@ -5,55 +5,8 @@ use std::collections::BTreeSet;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PySet};
 
+use crate::py_support::{exclusion_set, get_or_none, grant_for_in, grant_key_of};
 use crate::wire::allows_wire;
-
-/// Python renders a falsy value as `""`, otherwise `str(value)`.
-fn text_or_empty(value: Option<&Bound<'_, PyAny>>) -> PyResult<String> {
-    match value {
-        None => Ok(String::new()),
-        Some(value) => {
-            if !value.is_truthy()? {
-                return Ok(String::new());
-            }
-            Ok(value.str()?.to_string_lossy().into_owned())
-        }
-    }
-}
-
-fn get_or_none<'py>(value: &Bound<'py, PyAny>, key: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
-    if let Ok(dict) = value.cast::<PyDict>() {
-        dict.get_item(key)
-    } else {
-        let result = value.call_method1("get", (key,))?;
-        if result.is_none() {
-            Ok(None)
-        } else {
-            Ok(Some(result))
-        }
-    }
-}
-
-/// `grant_key(ref)` over a mapping's `creator_id` and `model_id`.
-fn grant_key_of(value: &Bound<'_, PyAny>) -> PyResult<(String, String)> {
-    let creator = text_or_empty(get_or_none(value, "creator_id")?.as_ref())?;
-    let model = text_or_empty(get_or_none(value, "model_id")?.as_ref())?;
-    Ok((creator, model))
-}
-
-/// One credential's `excluded_wire_model_ids` as exact Python `str` values.
-fn exclusion_set(grant: &Bound<'_, PyAny>) -> PyResult<BTreeSet<String>> {
-    let mut excluded = BTreeSet::new();
-    let Some(values) = get_or_none(grant, "excluded_wire_model_ids")? else {
-        return Ok(excluded);
-    };
-    if !values.is_truthy()? {
-        return Ok(excluded);
-    }
-    for value in values.try_iter()? {
-        excluded.insert(value?.str()?.to_string_lossy().into_owned());
-    }
-    Ok(excluded)
-}
 
 #[pyfunction]
 pub fn grant_for<'py>(
@@ -61,13 +14,7 @@ pub fn grant_for<'py>(
     reference: &Bound<'py, PyAny>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
     let wanted = grant_key_of(reference)?;
-    for grant in grants.try_iter()? {
-        let grant = grant?;
-        if grant_key_of(&grant)? == wanted {
-            return Ok(Some(grant));
-        }
-    }
-    Ok(None)
+    grant_for_in(grants, &wanted)
 }
 
 #[pyfunction]

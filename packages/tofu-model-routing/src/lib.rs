@@ -13,7 +13,7 @@ mod python_api {
     use pyo3::prelude::*;
     use pyo3::types::PyModule;
 
-    use crate::{offering_py, wire_py};
+    use crate::{authorization_py, offering_py, wire_py};
 
     #[pymodule]
     fn tofu_model_routing(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -31,12 +31,26 @@ mod python_api {
             offering_py::inherited_model_fields,
             module
         )?)?;
+        module.add_function(wrap_pyfunction!(
+            authorization_py::derive_cell_state,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(
+            authorization_py::build_cell_states,
+            module
+        )?)?;
         Ok(())
     }
 }
 
 #[cfg(feature = "python")]
+mod authorization_py;
+
+#[cfg(feature = "python")]
 mod offering_py;
+
+#[cfg(feature = "python")]
+mod py_support;
 
 #[cfg(feature = "python")]
 mod wire_py;

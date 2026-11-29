@@ -242,7 +242,8 @@ class ScheduledTaskManager:
         self._log_lock = threading.Lock()  # protects _execution_log
         # Guards claimed-task run threads, pending reruns and startup hints.
         self._maintenance_lock = threading.Lock()
-        self._run_threads: dict[str, threading.Thread] = {}
+        self._run_threads = (_native.ThreadRegistry()
+                             if _native is not None else {})
         self._pending_reruns = (_native.PendingReruns()
                                 if _native is not None else {})
         self._startup_task_ids: set[str] = set()
@@ -1215,8 +1216,12 @@ class ScheduledTaskManager:
         """
         task_id = str(task['id'])
         with self._maintenance_lock:
-            existing = self._run_threads.get(task_id)
-            if existing is not None and existing.is_alive():
+            if _native is not None:
+                running = self._run_threads.alive(task_id)
+            else:
+                existing = self._run_threads.get(task_id)
+                running = existing is not None and existing.is_alive()
+            if running:
                 if _native is not None:
                     self._pending_reruns.put(task_id, dict(task))
                 else:
@@ -1241,7 +1246,10 @@ class ScheduledTaskManager:
                         else:
                             occurrence = self._pending_reruns.pop(task_id, None)
                         if occurrence is None or self._stop_event.is_set():
-                            if self._run_threads.get(task_id) is threading.current_thread():
+                            if _native is not None:
+                                self._run_threads.remove_if(
+                                    task_id, threading.current_thread())
+                            elif self._run_threads.get(task_id) is threading.current_thread():
                                 self._run_threads.pop(task_id, None)
                             if occurrence is not None:
                                 logger.info(

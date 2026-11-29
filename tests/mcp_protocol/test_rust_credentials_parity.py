@@ -795,12 +795,18 @@ def test_learning_scenarios_on_both(worlds, rust_side, name, caplog):
     python, rust = _both(worlds, rust_side, LEARNING_SCENARIOS[name])
     assert rust == python
     expected = {
-        'session_cookie': lambda r: len(r['match']) == 1 and len(r['match'][0][1]) == 1
-        and r['match'][0][0] == 'live-device' and not r['named'] and len(r['answered']) == 1
+        # Both NOTES_SESSION and the session-like NOTES_USER value are
+        # answered candidates; only the cookie binding may be stored.
+        # Both NOTES_SESSION and the session-like NOTES_USER value are
+        # answered candidates; only the NOTES_SESSION cookie binding is stored.
+        'session_cookie': lambda r: len(r['match']) == 1 and len(r['match'][0][1]) == 2
+        and r['match'][0][0] == 'live-device' and not r['named'] and len(r['answered']) == 2
         and {k: r['entry'][k] for k in ('kind', 'name', 'url', 'client_id')} == {
             'kind': 'cookie', 'name': 'sid', 'url': 'https://notes.example/', 'client_id': 'live-device'}
         and r['changed'] == ['NOTES_SESSION'] and r['env']['NOTES_SESSION'] == oracle.NOTES_ROTATED
-        and r['bound'] == ['NOTES_SESSION'],
+        # The script-readable `user` cookie is a companion of the HttpOnly
+        # session cookie, so NOTES_USER binds beside NOTES_SESSION.
+        and r['bound'] == ['NOTES_SESSION', 'NOTES_USER'],
         'cookie_header': lambda r: {k: r['binding'][k] for k in ('kind', 'url', 'names', 'required')} == {
             'kind': 'cookie_header', 'url': 'https://xiaohongshu.com/',
             'names': ['a1', 'webId', 'web_session'], 'required': ['a1', 'web_session']}

@@ -1030,6 +1030,14 @@ def _exec_run_command(fn_args, base_path, conv_id, task_id, kwargs):
         from lib.project_mod.git_command_scope import leading_cd_directory
         directory = leading_cd_directory(admission_str, cwd)
         if is_readonly_path(directory, conv_id=conv_id):
+            if (not is_readonly_path(cwd, conv_id=conv_id)
+                    and os.path.realpath(cwd) != os.path.realpath(directory)):
+                return (
+                    f"run_command refused: the command starts in the writable "
+                    f"root '{cwd}', but its leading `cd` moves it to "
+                    f"'{directory}', inside a READ-ONLY workspace root. "
+                    f"Commands that could modify files are not allowed there. "
+                    f"Run it without that `cd`, or use read-only commands only.")
             return (
                 f"run_command refused: the command runs in '{directory}', "
                 f"inside a READ-ONLY workspace root. Commands that could "

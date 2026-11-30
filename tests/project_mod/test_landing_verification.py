@@ -900,8 +900,11 @@ def test_the_command_line_previews_and_lands_a_fast_forward_without_running_test
     assert not marker.exists()
 
 
-def test_the_command_line_queues_a_regressed_merged_result(shared, feature):
-    """A non-fast-forward merged tree is verified before publication."""
+def test_the_command_line_fast_lands_by_default_and_queues_regressed_when_verify_opted_in(
+        shared, feature):
+    """Owner decision 2026-11-30: git_land fast-lands by default (async Green Spine
+    verifies refs/tofu/verified); explicit --verify still runs synchronous verification
+    and queues a regressed merged result."""
     write(feature, 'pkg/report.py',
           'from pkg.calc import scale\n\ndef report(x):\n    return str(scale(x))\n')
     write(feature, 'tests/test_report.py',
@@ -914,8 +917,9 @@ def test_the_command_line_queues_a_regressed_merged_result(shared, feature):
     before = git(shared, 'rev-parse', 'HEAD').strip()
     env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
 
-    result = subprocess.run([sys.executable, str(SCRIPT), 'feature', '--into', str(shared)],
-                            cwd=shared, env=env, text=True, capture_output=True, timeout=180)
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), 'feature', '--into', str(shared), '--verify'],
+        cwd=shared, env=env, text=True, capture_output=True, timeout=180)
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.startswith('Queued feature ')
@@ -925,6 +929,14 @@ def test_the_command_line_queues_a_regressed_merged_result(shared, feature):
     record = merge_queue.branch_state(shared, 'feature')
     assert record is not None and record.state == 'queued'
     assert 'regressed tests' in record.reason
+
+    # Default CLI without --verify fast-lands without running slow pytest.
+    fast = subprocess.run(
+        [sys.executable, str(SCRIPT), 'feature', '--into', str(shared)],
+        cwd=shared, env=env, text=True, capture_output=True, timeout=60)
+    assert fast.returncode == 0, fast.stdout + fast.stderr
+    assert fast.stdout.startswith('Landed feature on trunk: merge ')
+    assert merge_queue.branch_state(shared, 'feature') is None
 
 
 def test_recording_pending_batches_converges_instead_of_restarting(shared, tmp_path):

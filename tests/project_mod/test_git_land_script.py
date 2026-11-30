@@ -604,22 +604,117 @@ def test_command_line_reports_and_exits_by_outcome(shared, feature):
     assert merge_queue.queue_summary(shared) == []
 
 
-def test_a_landing_holds_a_restart_protected_step_and_check_mode_does_not(monkeypatch, tmp_path):
-    """A restart must not boot from a half-landed checkout: while the CLI can change
-    the checkout, the restart-protection signal sees it (lib/runtime/protected_steps.py)."""
+def test_a_landing_holds_a_restart_protected_step_only_during_publish_and_check_mode_does_not(
+        shared, feature, monkeypatch, tmp_path):
+    """A restart must not boot from a half-landed checkout, AND private merge
+    preparation must not hold landing.lock across restarts: protected_step
+    guards ONLY the delta-sized _publish_plan critical section."""
     from lib.runtime import protected_steps
     monkeypatch.setattr(protected_steps, 'protected_steps_root', lambda: str(tmp_path / 'steps'))
-    seen = []
+    replace_line(feature / 'notes.txt', 2, 'line 2 from the branch')
+    commit_all(feature, 'feature work')
 
-    def observed_land(branch, *, into=None, keep=False, check=False, **kwargs):
-        seen.append((check, [step['kind'] for step in protected_steps.active_protected_steps()]))
-        return {'status': 'landable' if check else 'already-merged', 'branch': branch, 'into': 'main',
-                'paths': 0, 'preIntegration': 'abc'}
-    monkeypatch.setattr(land, 'land', observed_land)
-    assert land.main(['feature/x']) == 0
-    assert land.main(['feature/x', '--check']) == 0
-    assert seen == [(False, ['git_land']), (True, [])]
+    seen_merge: list[list[str]] = []
+    seen_publish: list[list[str]] = []
+    orig_merge = land._merge_tree
+    orig_publish = land._publish_plan
+
+    def observed_merge(*args, **kwargs):
+        seen_merge.append([step['kind'] for step in protected_steps.active_protected_steps()])
+        return orig_merge(*args, **kwargs)
+
+    def observed_publish(*args, **kwargs):
+        seen_publish.append([step['kind'] for step in protected_steps.active_protected_steps()])
+        return orig_publish(*args, **kwargs)
+
+    monkeypatch.setattr(land, '_merge_tree', observed_merge)
+    monkeypatch.setattr(land, '_publish_plan', observed_publish)
+
+    assert land.main(['feature', '--into', str(shared), '--check']) == 0
+    assert seen_merge == [[]] and seen_publish == []
     assert protected_steps.active_protected_steps() == []
+
+    assert land.main(['feature', '--into', str(shared)]) == 0
+    assert seen_merge == [[], []]
+    assert seen_publish == [['git_land']]
+    assert protected_steps.active_protected_steps() == []
+
+
+def test_clean_non_ff_merge_uses_in_memory_ort_without_materializing_worktree(
+        shared, feature, monkeypatch):
+    """A clean non-fast-forward merge uses git merge-tree --write-tree and never
+    allocates a scratch merge_checkout."""
+    from lib.project_mod import landing_verification
+    (feature / 'a.txt').write_text('branch file\n')
+    commit_all(feature, 'branch change')
+    (shared / 'b.txt').write_text('trunk file\n')
+    commit_all(shared, 'trunk change')
+
+    def forbidden_checkout(*_args, **_kwargs):
+        raise AssertionError('clean in-memory merge must not materialize merge_checkout')
+
+    monkeypatch.setattr(landing_verification, 'merge_checkout', forbidden_checkout)
+
+    result = land.land('feature', cwd=shared)
+    assert result['status'] == 'landed'
+    assert (shared / 'a.txt').read_text() == 'branch file\n'
+    assert (shared / 'b.txt').read_text() == 'trunk file\n'
+
+
+def test_fast_sanity_check_refuses_newly_broken_python_and_json_and_conflict_markers(
+        shared, feature):
+    """Fast object-only sanity checks catch broken syntax/JSON/conflict markers in milliseconds."""
+    (feature / 'broken.py').write_text('def broken(:\n    pass\n')
+    commit_all(feature, 'broken python')
+    before = state(shared)
+    with pytest.raises(land.Refused, match='fast structural checks') as refused:
+        land.land('feature', cwd=shared)
+    assert any('broken.py' in p for p in refused.value.paths)
+    assert state(shared) == before
+
+    (feature / 'broken.py').write_text('def fixed():\n    return 1\n')
+    (feature / 'bad.json').write_text('{not json\n')
+    commit_all(feature, 'bad json')
+    with pytest.raises(land.Refused, match='fast structural checks') as refused:
+        land.land('feature', cwd=shared)
+    assert any('bad.json' in p for p in refused.value.paths)
+
+    (feature / 'bad.json').write_text('{"ok": true}\n')
+    (feature / 'doc.txt').write_text('<<<<<<< HEAD\na\n=======\nb\n>>>>>>> feat\n')
+    commit_all(feature, 'conflict markers')
+    with pytest.raises(land.Refused, match='fast structural checks') as refused:
+        land.land('feature', cwd=shared)
+    assert any('doc.txt' in p for p in refused.value.paths)
+
+    (feature / 'doc.txt').write_text('clean\n')
+    commit_all(feature, 'clean')
+    assert land.land('feature', cwd=shared)['status'] == 'landed'
+
+
+def test_merge_commit_carries_structured_lane_owner_trailers(shared):
+    """Merge commits embed Tofu-Lane-* trailers for Green Spine bisect/repair routing."""
+    from lib.project_mod import lanes, workspace_binding
+    checkout, _ = lanes.create_lane(shared, 'owned-feat')
+    (checkout / 'owned.txt').write_text('owned work\n')
+    commit_all(checkout, 'owned work')
+    workspace_binding.write_binding(shared, 'conv-owner-42', checkout, 'owned-feat', user_id=9)
+
+    result = land.land('owned-feat', cwd=shared)
+    assert result['status'] == 'landed'
+    body = git(shared, 'log', '-1', '--format=%B', result['commit'])
+    assert body.splitlines()[0] == "Merge branch 'owned-feat' into main"
+    assert 'Tofu-Lane-Branch: owned-feat' in body
+    assert 'Tofu-Lane-Owner: conv-owner-42' in body
+    assert 'Tofu-Lane-User-Id: 9' in body
+
+
+def test_per_branch_lock_refuses_duplicate_concurrent_landing_of_same_branch(shared, feature):
+    (feature / 'dup.txt').write_text('work\n')
+    commit_all(feature, 'work')
+    with land._branch_land_lock(shared, 'feature'):
+        with pytest.raises(land.Refused, match='already being landed'):
+            land.land('feature', cwd=shared)
+    assert land.land('feature', cwd=shared)['status'] == 'landed'
 
 
 def test_a_section_added_where_the_branch_added_one_lands_after_it(shared, feature):

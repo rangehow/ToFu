@@ -280,7 +280,12 @@ def _dispatch(args: argparse.Namespace, cwd: Path, lanes: Any,
         for row in rows:
             detail = (', '.join(row.get('paths') or ()) or row.get('error')
                       or row.get('reason') or '-')
-            print(f"{row['state']:10} {row['branch']}  owner={row['owner'] or '-'}  {detail}")
+            progress = ''
+            if row.get('state') == 'processing':
+                progress = (f"  elapsed={int(row.get('elapsedSeconds') or 0)}s"
+                            f" attempts={int(row.get('attempts') or 0)}")
+            print(f"{row['state']:10} {row['branch']}  owner={row['owner'] or '-'}"
+                  f"{progress}  {detail}")
         return 0
     if args.command == 'prepare-spare':
         print(lanes.prepare_spare(cwd))

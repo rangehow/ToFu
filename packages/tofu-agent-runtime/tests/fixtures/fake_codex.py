@@ -57,6 +57,18 @@ for line in sys.stdin:
         send({'id': message['id'], 'result': {
             'thread': {'id': thread_id}, 'model': 'gpt-x',
             'modelProvider': 'openai', 'cwd': params.get('cwd')}})
+    elif method == 'thread/read':
+        if params.get('threadId') == 'missing-thread':
+            send({'id': message['id'],
+                  'error': {'code': -32600, 'message': 'thread not found'}})
+        else:
+            send({'id': message['id'], 'result': {
+                'thread': {'id': params.get('threadId', thread_id),
+                           'cwd': params.get('cwd', '')}}})
+    elif method == 'thread/list':
+        send({'id': message['id'], 'result': {
+            'data': [{'id': thread_id, 'cwd': params.get('cwd', ''),
+                      'preview': 'fake thread'}]}})
     elif method == 'thread/resume':
         send({'id': message['id'], 'result': {
             'thread': {'id': params.get('threadId', thread_id)},

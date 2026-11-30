@@ -843,7 +843,12 @@ the host signs the real client for a trusted proxy and Python verifies it
 behind `TOFU_BEHIND_TRUSTED_PROXY`, failing closed rather than trusting the
 loopback socket. Credential validation, scopes and conversation SSE ownership
 remain Python. It is **not selected**: those owners and the parity gaps
-recorded in the manifest remain before a front-door cutover.
+recorded in the manifest remain before a front-door cutover. On 2026-11-30 the
+host gained a Rust auth-state/scope owner in `host/src/auth.rs`
+(`require_user_id`, the closed scope vocabulary, normalisation, admin/open-mode
+grants and identity-field validation) with mirrored tests; credential lookup
+and storage-backed authority remain Python, so the Phase 1 auth gate is not
+complete.
 
 **Phase 7, generator part: started 2026-11-18.** `packages/tofu-xtask`
 (standalone crate, binary `tofu-xtask`; `serde_json`, `serde_yaml`) renders

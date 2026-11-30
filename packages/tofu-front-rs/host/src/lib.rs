@@ -16,6 +16,7 @@
 
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
+pub mod auth;
 pub mod credential;
 pub mod proxy_identity;
 use http::{Method, Request, Response, StatusCode, Uri};

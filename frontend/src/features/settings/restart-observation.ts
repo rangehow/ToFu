@@ -1,11 +1,25 @@
 /** Restart health projection. Entry: projectRestartHealth; no I/O or timers.
- * Boot identity proves replacement; server phases, never elapsed time, prove
- * progress. The retained update bridge owns one observation for its lifetime.
+ * Boot identity proves replacement; server phases, never elapsed time alone,
+ * prove progress. The retained update bridge owns one observation for its
+ * lifetime.
  */
 export interface RestartBootPhase {
   index: number;
   key: string;
   label?: string;
+}
+
+/** Previous boot's measured shape, exposed by /api/health as `bootProfile`. */
+export interface RestartBootProfilePhase {
+  index: number;
+  key?: string;
+  duration_s: number;
+}
+
+export interface RestartBootProfile {
+  phase_total?: number;
+  boot_to_ready_s?: number;
+  phases?: readonly RestartBootProfilePhase[];
 }
 
 export interface RestartBoot {
@@ -14,11 +28,42 @@ export interface RestartBoot {
   currentPhase?: RestartBootPhase | null;
   failedPhase?: RestartBootPhase | null;
   error?: string | null;
+  bootProfile?: RestartBootProfile | null;
 }
 export type RestartHealthVerdict =
   | { kind: 'unavailable' | 'old' }
   | { kind: 'ready'; info: Record<string, unknown> }
   | { kind: 'booting' | 'failed'; boot: RestartBoot };
+
+const PHASE_FLOOR = 20;
+const PHASE_CEILING = 96;
+
+/** Server labels are English; this build may predate a catalog entry. Never
+ *  paint a raw i18n key while a human-readable label exists. */
+const PHASE_FALLBACK_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  prepare: 'Preparing application resources…',
+  shutdown: 'Shutting down the previous process…',
+  bind: 'Binding the port, waiting for the server…',
+  frontend_assets: 'Preparing frontend assets…',
+  storage_boundary: 'Establishing the exclusive storage boundary…',
+  storage_authority_sql: 'Starting the storage sidecar…',
+  storage_sidecar: 'Starting the storage sidecar…',
+  storage_recovery: 'Recovering storage state…',
+  model_routing: 'Initializing model routing…',
+  critical_imports: 'Validating critical imports…',
+  background_workers: 'Starting background workers…',
+  optional_services: 'Starting optional services…',
+  readiness: 'Announcing readiness…',
+  execution_service: 'Starting the execution service…',
+  online: 'Back online',
+});
+
+function readBootProfile(value: unknown): RestartBootProfile | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const profile = value as RestartBootProfile;
+  if (profile.phases !== undefined && !Array.isArray(profile.phases)) return null;
+  return profile;
+}
 
 export function projectRestartHealth(payload: unknown, previousBootId: string | null): RestartHealthVerdict {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return { kind: 'unavailable' };
@@ -27,7 +72,9 @@ export function projectRestartHealth(payload: unknown, previousBootId: string | 
   if (previousBootId && info.bootId === previousBootId) return { kind: 'old' };
   const boot = info.boot as RestartBoot | undefined;
   if (boot && typeof boot.status === 'string' && boot.status !== 'ready') {
-    return { kind: boot.status === 'failed' ? 'failed' : 'booting', boot };
+    const profile = readBootProfile(info.bootProfile) ?? readBootProfile(boot.bootProfile);
+    const projected = profile ? { ...boot, bootProfile: profile } : boot;
+    return { kind: boot.status === 'failed' ? 'failed' : 'booting', boot: projected };
   }
   return { kind: 'ready', info };
 }
@@ -45,7 +92,8 @@ export function restartWaitNotice(waitingForS: number, unreachableForS: number, 
 }
 
 /** Phase copy. The server owns the phase key and its label; a key this build
- *  has no catalog entry for falls back to that label, never to the raw key. */
+ *  has no catalog entry for falls back to that label, then to built-in copy for
+ *  client-owned stages, and never to the raw i18n key. */
 export function restartPhaseLabel(
   key: string,
   serverLabel: string | null | undefined,
@@ -57,16 +105,117 @@ export function restartPhaseLabel(
   try {
     translated = translate(i18nKey);
   } catch {
-    // i18n may not be ready yet; the server label still says what is running.
+    // i18n may not be ready yet; the server label or built-in copy still says
+    // what is running.
   }
-  return translated && translated !== i18nKey ? translated : (serverLabel || i18nKey);
+  if (translated && translated !== i18nKey) return translated;
+  if (serverLabel) return serverLabel;
+  const fallback = PHASE_FALLBACK_LABELS[key];
+  if (fallback) return fallback;
+  // A phase key added by a newer server: show readable words, not a key.
+  return key.replace(/[_-]+/g, ' ').trim().replace(/^./, first => first.toUpperCase());
 }
 
-/** A running phase advances only through completed predecessors. */
-export function restartPhaseProgress(boot: RestartBoot): { pct: number; key: string } | null {
+/** Per-phase budgets from the host's previous boot. Missing phases (a newer
+ *  phase total) borrow the mean measured duration; no profile means equal
+ *  shares, the old behavior. */
+function phaseWeights(
+  profile: RestartBootProfile | null | undefined,
+  total: number,
+): number[] | null {
+  if (!profile || !Array.isArray(profile.phases) || !profile.phases.length) return null;
+  if (!Number.isInteger(total) || total < 1) return null;
+  const measured = new Map<number, number>();
+  for (const entry of profile.phases) {
+    if (!entry || !Number.isInteger(entry.index)) continue;
+    if (entry.index < 1 || entry.index > total) continue;
+    const duration = Number(entry.duration_s);
+    if (Number.isFinite(duration) && duration >= 0) measured.set(entry.index, duration);
+  }
+  if (!measured.size) return null;
+  const positive = [...measured.values()].filter(value => value > 0);
+  const measuredTotal = positive.reduce((sum, value) => sum + value, 0);
+  const mean = positive.length ? measuredTotal / positive.length : 1;
+  // A phase the profile predates is a second boot phase of this same host
+  // (the execution service). Split the measured boot's own total across the
+  // unmeasured tail instead of treating it as an instant phase.
+  const missing = Math.max(0, total - measured.size);
+  const fallback = missing > 0 ? Math.max(mean, measuredTotal / missing) : mean;
+  return Array.from({ length: total }, (_, offset) => measured.get(offset + 1) ?? fallback);
+}
+
+interface PhaseBand {
+  start: number;
+  end: number;
+  expectedS: number | null;
+}
+
+function phaseBand(
+  index: number,
+  total: number,
+  profile: RestartBootProfile | null | undefined,
+): PhaseBand {
+  const weights = phaseWeights(profile, total);
+  const own = weights ? weights[index - 1] : 1;
+  const weightedTotal = weights
+    ? weights.reduce((sum, value) => sum + value, 0)
+    : total;
+  const before = weights
+    ? weights.slice(0, index - 1).reduce((sum, value) => sum + value, 0)
+    : index - 1;
+  const span = PHASE_CEILING - PHASE_FLOOR;
+  return {
+    start: PHASE_FLOOR + span * before / weightedTotal,
+    end: index === total
+      ? PHASE_CEILING
+      : PHASE_FLOOR + span * (before + own) / weightedTotal,
+    expectedS: weights && own > 0 ? own : null,
+  };
+}
+
+export interface RestartProgressOptions {
+  profile?: RestartBootProfile | null;
+  /** Seconds this phase has been the observed running phase. */
+  phaseElapsedS?: number | null;
+}
+
+/** A running phase advances only through completed predecessors. With a
+ *  measured profile, the bar also eases through that phase's expected duration
+ *  instead of jumping only when the phase changes. */
+export function restartPhaseProgress(
+  boot: RestartBoot,
+  options: RestartProgressOptions = {},
+): { pct: number; key: string } | null {
   const phase = boot.currentPhase;
   const total = boot.phaseTotal;
   if (!phase || !Number.isInteger(phase.index) || !total || !Number.isInteger(total)
       || phase.index < 1 || phase.index > total || !phase.key) return null;
-  return { pct: 20 + 76 * (phase.index - 1) / total, key: phase.key };
+  const band = phaseBand(phase.index, total, options.profile);
+  let pct = band.start;
+  const elapsed = Number(options.phaseElapsedS);
+  if (band.expectedS && Number.isFinite(elapsed) && elapsed > 0) {
+    // Leave headroom inside the phase: the next phase's start is what proves
+    // completion, so the bar never reaches this phase's end on time alone.
+    const fraction = Math.min(0.92, elapsed / band.expectedS);
+    pct = band.start + (band.end - band.start) * fraction;
+  }
+  return { pct: Math.min(PHASE_CEILING, pct), key: phase.key };
+}
+
+/** The old process is gone and no new boot snapshot has answered yet. Ease
+ *  inside the first phase's band (labelled as binding), never into a later
+ *  phase the server has not reported. */
+export function restartBindProgress(
+  profile: RestartBootProfile | null | undefined,
+  elapsedS: number,
+): number {
+  const total = Number(profile?.phase_total)
+    || (Array.isArray(profile?.phases) ? profile!.phases!.length : 0)
+    || 9;
+  const band = phaseBand(1, Math.max(1, total), profile);
+  const cap = Math.max(PHASE_FLOOR, band.end - 0.5);
+  const expected = Number(profile?.boot_to_ready_s);
+  const tau = Number.isFinite(expected) && expected > 0 ? Math.max(1, expected) : 6;
+  const fraction = 1 - Math.exp(-Math.max(0, elapsedS) / tau);
+  return PHASE_FLOOR + (cap - PHASE_FLOOR) * fraction;
 }

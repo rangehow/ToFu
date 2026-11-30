@@ -34,13 +34,19 @@ def record_boot_phases(
     *,
     phase_total: int,
     boot_to_ready_s: float,
+    readiness_owner: bool = True,
 ) -> dict[str, Any] | None:
     """Persist one boot's measured phase timings; best-effort, never raises.
 
     ``phases`` is a list of ``{key,label,index,duration_s}`` in run order.
+    Only the process that owns readiness (the API host) writes the profile:
+    the resident execution host boots the same data root with fewer phases and
+    would otherwise overwrite the shape the next restart's bar budgets from.
     Returns the written payload (also exposed to callers for tests) or None
     when persistence failed — a boot must never fail over telemetry.
     """
+    if not readiness_owner:
+        return None
     try:
         from lib.json_store import write_json_atomic
 

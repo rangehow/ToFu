@@ -75,6 +75,7 @@ fn projection_lock(
         .map_err(|_| poisoned("turn-search projection"))
 }
 
+#[cfg(test)]
 fn acknowledge(
     authority: &Arc<Mutex<AuthorityDatabase>>,
     scope: crate::maintenance::MaintenanceScope,
@@ -93,9 +94,97 @@ fn acknowledge(
     Ok(true)
 }
 
+fn acknowledge_batch(
+    authority: &Arc<Mutex<AuthorityDatabase>>,
+    scope: crate::maintenance::MaintenanceScope,
+    tokens: &[crate::search_dirty::DirtyToken],
+    metrics: &mut TurnSearchWorkerMetrics,
+) -> io::Result<bool> {
+    if tokens.is_empty() {
+        return Ok(true);
+    }
+    let Some(mut database) = try_authority(authority, metrics)? else {
+        return Ok(false);
+    };
+    let _hold = crate::authority_watch::AuthorityHoldTimer::probe("search.acknowledge");
+    let acknowledged =
+        database.acknowledge_search_dirty_batch(scope.tenant_id, scope.owner_user_id, tokens)?;
+    metrics.acknowledged_tokens = metrics
+        .acknowledged_tokens
+        .saturating_add(acknowledged as u64);
+    Ok(true)
+}
+
+/// Switches the projection store to deferred WAL sync (`Normal`) for one
+/// batch of dirty conversations, then restores `Strict` (issuing one covering
+/// `fdatasync`) before any authority dirty token is acknowledged. Dropping
+/// early on an error or cancellation restores `Strict` without acknowledging.
+struct ProjectionBatchDurabilityGuard<'a> {
+    projection: &'a Arc<Mutex<TurnSearchProjection>>,
+    active: bool,
+}
+
+impl<'a> ProjectionBatchDurabilityGuard<'a> {
+    fn enter(projection: &'a Arc<Mutex<TurnSearchProjection>>) -> io::Result<Self> {
+        projection_lock(projection)?.set_wal_durability(crate::wal::WalDurability::Normal)?;
+        Ok(Self {
+            projection,
+            active: true,
+        })
+    }
+
+    fn commit_strict(mut self) -> io::Result<()> {
+        self.active = false;
+        projection_lock(self.projection)?.set_wal_durability(crate::wal::WalDurability::Strict)
+    }
+}
+
+impl Drop for ProjectionBatchDurabilityGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut guard) = projection_lock(self.projection) {
+                let _ = guard.set_wal_durability(crate::wal::WalDurability::Strict);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConversationIndexOutcome {
+    Completed,
+    PageBudgetExhausted,
+    Stopped,
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn process_conversation(
     authority: &Arc<Mutex<AuthorityDatabase>>,
+    projection: &Arc<Mutex<TurnSearchProjection>>,
+    scope: crate::maintenance::MaintenanceScope,
+    dirty: &DirtyConversation,
+    source: AuthorityTransaction,
+    metrics: &mut TurnSearchWorkerMetrics,
+    replica: &AuthorityDatabase,
+    should_stop: &impl Fn() -> bool,
+) -> io::Result<bool> {
+    match process_conversation_index(
+        projection,
+        scope,
+        dirty,
+        source,
+        metrics,
+        replica,
+        should_stop,
+    )? {
+        ConversationIndexOutcome::Completed => acknowledge(authority, scope, dirty, metrics),
+        ConversationIndexOutcome::PageBudgetExhausted => Ok(true),
+        ConversationIndexOutcome::Stopped => Ok(false),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_conversation_index(
     projection: &Arc<Mutex<TurnSearchProjection>>,
     scope: crate::maintenance::MaintenanceScope,
     dirty: &DirtyConversation,
@@ -103,9 +192,9 @@ fn process_conversation(
     metrics: &mut TurnSearchWorkerMetrics,
     replica: &AuthorityDatabase,
     should_stop: &impl Fn() -> bool,
-) -> io::Result<bool> {
+) -> io::Result<ConversationIndexOutcome> {
     if should_stop() {
-        return Ok(false);
+        return Ok(ConversationIndexOutcome::Stopped);
     }
     // Source reads run on the pinned read replica: they never hold the
     // foreground authority mutex, so a slow-mount page read can never
@@ -123,7 +212,7 @@ fn process_conversation(
             conversation,
         )?;
         metrics.removed_conversations = metrics.removed_conversations.saturating_add(1);
-        return acknowledge(authority, scope, dirty, metrics);
+        return Ok(ConversationIndexOutcome::Completed);
     };
     let turns = turn::search_projection_revisions(replica, &mut source, conversation)?;
     let archives =
@@ -139,7 +228,7 @@ fn process_conversation(
     // page and the publish each commit whole, and the diff of a later round
     // resumes from the item records; dirty tokens stay until the final ACK.
     if should_stop() {
-        return Ok(false);
+        return Ok(ConversationIndexOutcome::Stopped);
     }
     let retracted = projection_lock(projection)?.retract_scope_items(
         scope.tenant_id,
@@ -236,21 +325,24 @@ fn process_conversation(
     if first_publish || diff.rebuild || pages.flushed != 0 || !diff.retract.is_empty() {
         metrics.rebuilt_conversations = metrics.rebuilt_conversations.saturating_add(1);
     }
-    acknowledge(authority, scope, dirty, metrics)
+    Ok(ConversationIndexOutcome::Completed)
 }
 
-fn stopped(metrics: &mut TurnSearchWorkerMetrics, pages: &ScopePages<'_>) -> bool {
+fn stopped(metrics: &mut TurnSearchWorkerMetrics, pages: &ScopePages<'_>) -> ConversationIndexOutcome {
     metrics.source_pages = metrics.source_pages.saturating_add(pages.flushed as u64);
-    false
+    ConversationIndexOutcome::Stopped
 }
 
 /// A conversation whose changed items need more than one round's page budget
 /// keeps its dirty tokens: later rounds resume from its item records, and the
 /// owner's coverage reports indexing until the scope matches its source.
-fn page_budget_exhausted(metrics: &mut TurnSearchWorkerMetrics, pages: usize) -> bool {
+fn page_budget_exhausted(
+    metrics: &mut TurnSearchWorkerMetrics,
+    pages: usize,
+) -> ConversationIndexOutcome {
     metrics.source_pages = metrics.source_pages.saturating_add(pages as u64);
     metrics.page_budget_exhaustions = metrics.page_budget_exhaustions.saturating_add(1);
-    true
+    ConversationIndexOutcome::PageBudgetExhausted
 }
 
 enum PendingContent {
@@ -616,9 +708,11 @@ fn process_turn_search_batch_with_control(
     let Some(replica) = replica else {
         return Ok(metrics);
     };
+    let durability_guard = ProjectionBatchDurabilityGuard::enter(projection)?;
+    let mut pending_ack_tokens = Vec::new();
+    let mut stopped_mid_batch = false;
     for (dirty, source) in dirty.iter().zip(sources) {
-        let processed = match process_conversation(
-            authority,
+        let outcome = match process_conversation_index(
             projection,
             scope,
             dirty,
@@ -644,13 +738,26 @@ fn process_turn_search_batch_with_control(
                         scope.tenant_id, scope.owner_user_id, dirty.conversation_id
                     ),
                 );
-                acknowledge(authority, scope, dirty, &mut metrics)?
+                ConversationIndexOutcome::Completed
             }
             result => result?,
         };
-        if !processed {
-            break;
+        match outcome {
+            ConversationIndexOutcome::Completed => {
+                pending_ack_tokens.extend(dirty.tokens.iter().cloned());
+            }
+            ConversationIndexOutcome::PageBudgetExhausted => {}
+            ConversationIndexOutcome::Stopped => {
+                stopped_mid_batch = true;
+                break;
+            }
         }
+    }
+    // Flush every projection write from this batch with a single Strict
+    // fdatasync BEFORE acknowledging any dirty token on the source authority.
+    durability_guard.commit_strict()?;
+    if !stopped_mid_batch && !pending_ack_tokens.is_empty() {
+        let _ = acknowledge_batch(authority, scope, &pending_ack_tokens, &mut metrics)?;
     }
     Ok(metrics)
 }
@@ -2206,5 +2313,178 @@ mod tests {
         assert!(search_dirty::list(&authority.lock().unwrap(), 7, 11)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn search_batch_syncs_projection_once_and_acknowledges_all_dirty_conversations_together() {
+        use crate::vfs::Vfs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct SyncCountingVfs {
+            inner: Arc<crate::vfs::DeterministicVfs>,
+            syncs: Arc<AtomicU64>,
+        }
+        struct SyncCountingFile {
+            inner: Box<dyn crate::vfs::VfsFile>,
+            syncs: Arc<AtomicU64>,
+        }
+        impl crate::vfs::VfsFile for SyncCountingFile {
+            fn len(&self) -> io::Result<u64> {
+                self.inner.len()
+            }
+            fn read_all(&mut self, maximum: usize) -> io::Result<Vec<u8>> {
+                self.inner.read_all(maximum)
+            }
+            fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+                self.inner.read_exact_at(offset, bytes)
+            }
+            fn write_all_at(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+                self.inner.write_all_at(offset, bytes)
+            }
+            fn set_len(&mut self, length: u64) -> io::Result<()> {
+                self.inner.set_len(length)
+            }
+            fn sync_data(&mut self) -> io::Result<()> {
+                self.syncs.fetch_add(1, Ordering::Relaxed);
+                self.inner.sync_data()
+            }
+            fn sync_all(&mut self) -> io::Result<()> {
+                self.syncs.fetch_add(1, Ordering::Relaxed);
+                self.inner.sync_all()
+            }
+            fn try_lock_exclusive(&mut self) -> io::Result<()> {
+                self.inner.try_lock_exclusive()
+            }
+        }
+        impl crate::vfs::Vfs for SyncCountingVfs {
+            fn filesystem_capacity(
+                &self,
+                path: &std::path::Path,
+            ) -> io::Result<crate::vfs::FilesystemCapacity> {
+                self.inner.filesystem_capacity(path)
+            }
+            fn open(
+                &self,
+                path: &std::path::Path,
+                request: crate::vfs::OpenRequest,
+            ) -> io::Result<Box<dyn crate::vfs::VfsFile>> {
+                Ok(Box::new(SyncCountingFile {
+                    inner: self.inner.open(path, request)?,
+                    syncs: Arc::clone(&self.syncs),
+                }))
+            }
+            fn create_dir(&self, path: &std::path::Path) -> io::Result<()> {
+                self.inner.create_dir(path)
+            }
+            fn rename(&self, src: &std::path::Path, dst: &std::path::Path) -> io::Result<()> {
+                self.inner.rename(src, dst)
+            }
+            fn remove_file(&self, path: &std::path::Path) -> io::Result<()> {
+                self.inner.remove_file(path)
+            }
+            fn metadata(&self, path: &std::path::Path) -> io::Result<crate::vfs::FileKind> {
+                self.inner.metadata(path)
+            }
+            fn read_directory(&self, path: &std::path::Path) -> io::Result<Vec<std::path::PathBuf>> {
+                self.inner.read_directory(path)
+            }
+            fn read_directory_bounded(
+                &self,
+                path: &std::path::Path,
+                maximum: usize,
+            ) -> io::Result<crate::vfs::BoundedDirectoryEntries> {
+                self.inner.read_directory_bounded(path, maximum)
+            }
+            fn match_directory_prefix_bounded(
+                &self,
+                path: &std::path::Path,
+                prefix: &str,
+                maximum: usize,
+                matches: usize,
+            ) -> io::Result<crate::vfs::BoundedDirectoryMatches> {
+                self.inner
+                    .match_directory_prefix_bounded(path, prefix, maximum, matches)
+            }
+            fn sync_directory(&self, path: &std::path::Path) -> io::Result<()> {
+                self.inner.sync_directory(path)
+            }
+        }
+
+        let auth_inner = Arc::new(crate::vfs::DeterministicVfs::new(None));
+        auth_inner.create_dir(std::path::Path::new("/auth")).unwrap();
+        auth_inner.sync_directory(std::path::Path::new("/")).unwrap();
+        let auth_syncs = Arc::new(AtomicU64::new(0));
+        let auth_vfs: Arc<dyn crate::vfs::Vfs> = Arc::new(SyncCountingVfs {
+            inner: Arc::clone(&auth_inner),
+            syncs: Arc::clone(&auth_syncs),
+        });
+
+        let proj_inner = Arc::new(crate::vfs::DeterministicVfs::new(None));
+        proj_inner.create_dir(std::path::Path::new("/proj")).unwrap();
+        proj_inner.sync_directory(std::path::Path::new("/")).unwrap();
+        let proj_syncs = Arc::new(AtomicU64::new(0));
+        let proj_vfs: Arc<dyn crate::vfs::Vfs> = Arc::new(SyncCountingVfs {
+            inner: Arc::clone(&proj_inner),
+            syncs: Arc::clone(&proj_syncs),
+        });
+
+        let database =
+            AuthorityDatabase::initialize_with_vfs(std::path::Path::new("/auth"), auth_vfs)
+                .unwrap();
+        let authority = Arc::new(Mutex::new(database));
+        let projection = Arc::new(Mutex::new(
+            TurnSearchProjection::initialize_with_vfs(
+                std::path::Path::new("/proj"),
+                proj_vfs,
+                16 * 1024 * 1024,
+            )
+            .unwrap(),
+        ));
+        let scope = crate::maintenance::MaintenanceScope::new(7, 11).unwrap();
+        // Complete initial activation/backfill once.
+        process_turn_search_batch(&authority, &projection, scope).unwrap();
+
+        // Create 8 dirty conversations.
+        {
+            let mut db = authority.lock().unwrap();
+            for index in 0..8 {
+                let mut tx = db.begin_with_identity_claim_scopes(7, 11).unwrap();
+                crate::conversation_header::create(
+                    &db,
+                    &mut tx,
+                    &CreateRequest {
+                        conversation_id: format!("batch-conv-{index}"),
+                        title: format!("batchneedle {index}"),
+                        settings_json: b"{}".to_vec(),
+                        created_at_ms: 100 + index,
+                        updated_at_ms: 100 + index,
+                        committed_at_ms: 100 + index,
+                    },
+                )
+                .unwrap();
+                db.commit(tx).unwrap();
+            }
+        }
+        auth_syncs.store(0, Ordering::Relaxed);
+        proj_syncs.store(0, Ordering::Relaxed);
+
+        let metrics = process_turn_search_batch(&authority, &projection, scope).unwrap();
+        assert_eq!(metrics.rebuilt_conversations, 8);
+        assert_eq!(metrics.acknowledged_tokens, 8);
+        // Batched sync: O(1) projection syncs across all 8 conversations (instead
+        // of >= 2 per conversation) and a single batched authority ack sync.
+        let p_syncs = proj_syncs.load(Ordering::Relaxed);
+        let a_syncs = auth_syncs.load(Ordering::Relaxed);
+        assert!(
+            p_syncs <= 4,
+            "expected O(1) batched projection syncs for 8 conversations, got {p_syncs} (auth={a_syncs})"
+        );
+        assert!(
+            a_syncs <= 2,
+            "expected single batched authority ack sync for 8 conversations, got {a_syncs}"
+        );
+        assert!(search_dirty::list(&authority.lock().unwrap(), 7, 11)
+            .unwrap()
+            .is_empty());
+        assert_eq!(search(&projection, "batchneedle").len(), 8);
     }
 }

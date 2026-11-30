@@ -1397,14 +1397,11 @@ mod tests {
     fn ungraceful_close_wakes_background_drivers_without_poll_sleep_stalls() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("authority");
-        let projection_parent = tempfile::tempdir().unwrap();
-        let projection_dir = projection_parent.path().join("projection");
         std::fs::create_dir_all(&data_dir).unwrap();
         drop(AuthorityDatabase::initialize(&data_dir).unwrap());
         let mut secret = *b"embedded-transport-test-secret-0001";
         let runtime =
-            EmbeddedRuntime::open(&data_dir, 11, Some(7), Some(&projection_dir), &mut secret)
-                .unwrap();
+            EmbeddedRuntime::open(&data_dir, 11, Some(7), None, &mut secret).unwrap();
         let started = std::time::Instant::now();
         runtime.close_ungraceful().unwrap();
         assert!(

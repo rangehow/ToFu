@@ -446,6 +446,12 @@ impl Drop for Engine {
             let _ = driver.stop_and_join();
         }
         self.wal_barrier = None;
+        if !self
+            .restart_required
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let _ = self.wal.trim_preallocated_tail();
+        }
         if self.control_dirty
             && !self
                 .restart_required
@@ -3808,6 +3814,7 @@ impl Engine {
         // succeeds (a successor file it created is reused by the retry), so a
         // missed barrier deadline in either publication abandons it.
         self.flush_dirty_control(ControlStaging::Unstaged("WAL generation handover"))?;
+        self.wal.trim_preallocated_tail()?;
         let generation = self
             .state
             .active_log_generation

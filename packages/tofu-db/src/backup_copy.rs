@@ -136,9 +136,14 @@ impl ForegroundShare {
     }
 
     /// Operations the share currently admits at once.
+    fn current_admitted(&self) -> usize {
+        self.lock().admitted
+    }
+
+    /// Operations the share currently admits at once.
     #[cfg(test)]
     pub(crate) fn admitted(&self) -> usize {
-        self.lock().admitted
+        self.current_admitted()
     }
 }
 
@@ -302,9 +307,13 @@ struct Schedule<N> {
     /// prove their subgraph (unverified stores, untyped copies, variants).
     walked: HashSet<VisitKey>,
     publish: Vec<VisitKey>,
+    /// Distinct visits currently in `State::Queued`.
+    queued: usize,
     /// Open nodes (taken, not finished) by depth.
     open: BTreeMap<u32, usize>,
     open_count: usize,
+    /// Active copy worker threads (including the calling thread).
+    workers: usize,
     busy: usize,
     roots_waiting: usize,
     failure: Option<io::Error>,
@@ -364,6 +373,7 @@ struct BarrierState {
     requested: u64,
     durable: u64,
     failure: Option<(io::ErrorKind, String)>,
+    spawned: bool,
     closed: bool,
 }
 
@@ -385,22 +395,63 @@ impl ShardBarriers {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn request(&self, shard: usize) -> u64 {
-        let ticket = {
+    fn request<'s, 'e>(
+        &'e self,
+        shard: usize,
+        scope: Option<&'s std::thread::Scope<'s, 'e>>,
+        destination: &'e BlockStore,
+        share: Option<&'e ForegroundShare>,
+        stop: &'e AtomicBool,
+        component: usize,
+    ) -> u64 {
+        let (ticket, should_spawn) = {
             let mut state = self.state(shard);
             state.requested += 1;
-            state.requested
+            let should_spawn =
+                self.threaded && scope.is_some() && !state.spawned && !state.closed;
+            if should_spawn {
+                state.spawned = true;
+            }
+            (state.requested, should_spawn)
         };
+        if should_spawn {
+            if let Some(scope) = scope {
+                let spawned = std::thread::Builder::new()
+                    .name("tofu-db-backup-sync".to_owned())
+                    .spawn_scoped(scope, move || {
+                        crate::fsync_stats::set_current_component(component);
+                        self.serve(destination, shard, share, stop);
+                    });
+                if spawned.is_err() {
+                    // Fall back to inline sync in `wait()` so waiters still complete.
+                    self.state(shard).spawned = false;
+                }
+            }
+        }
         self.shards[shard].1.notify_all();
         ticket
     }
 
-    fn sync(&self, destination: &BlockStore, shard: usize) -> io::Result<()> {
+    fn sync(
+        &self,
+        destination: &BlockStore,
+        shard: usize,
+        share: Option<&ForegroundShare>,
+        stop: &AtomicBool,
+    ) -> io::Result<()> {
+        let _slot = enter_share(share, stop, "backup copy stopping")?;
         self.syncs.fetch_add(1, Ordering::Relaxed);
         destination.sync_copy_shard(BlockId([shard as u8; 32]))
     }
 
-    fn wait(&self, destination: &BlockStore, shard: usize, ticket: u64) -> io::Result<()> {
+    fn wait(
+        &self,
+        destination: &BlockStore,
+        shard: usize,
+        ticket: u64,
+        share: Option<&ForegroundShare>,
+        stop: &AtomicBool,
+    ) -> io::Result<()> {
         let mut state = self.state(shard);
         loop {
             if let Some((kind, message)) = &state.failure {
@@ -409,15 +460,16 @@ impl ShardBarriers {
             if state.durable >= ticket {
                 return Ok(());
             }
-            if !self.threaded {
+            if !self.threaded || !state.spawned {
                 let target = state.requested;
                 drop(state);
-                let result = self.sync(destination, shard);
+                let result = self.sync(destination, shard, share, stop);
                 state = self.state(shard);
                 match result {
                     Ok(()) => state.durable = state.durable.max(target),
                     Err(error) => state.failure = Some((error.kind(), error.to_string())),
                 }
+                self.shards[shard].1.notify_all();
                 continue;
             }
             state = self.shards[shard]
@@ -429,7 +481,13 @@ impl ShardBarriers {
 
     /// A shard's syncing thread: one sync per round, covering every request
     /// registered before the round began.
-    fn serve(&self, destination: &BlockStore, shard: usize) {
+    fn serve(
+        &self,
+        destination: &BlockStore,
+        shard: usize,
+        share: Option<&ForegroundShare>,
+        stop: &AtomicBool,
+    ) {
         let (lock, signal) = &self.shards[shard];
         let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
@@ -444,7 +502,7 @@ impl ShardBarriers {
             }
             let target = state.requested;
             drop(state);
-            let result = self.sync(destination, shard);
+            let result = self.sync(destination, shard, share, stop);
             state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             match result {
                 Ok(()) => state.durable = target,
@@ -554,13 +612,36 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
 
     /// Makes every rename finished so far in `shards` durable: requests all
     /// first, so threaded shards sync in parallel, then waits for each.
-    fn make_durable(&self, shards: &BTreeMap<usize, Vec<BlockId>>) -> io::Result<()> {
+    fn make_durable<'s, 'e>(
+        &'e self,
+        shards: &BTreeMap<usize, Vec<BlockId>>,
+        scope: Option<&'s std::thread::Scope<'s, 'e>>,
+        component: usize,
+    ) -> io::Result<()> {
         let tickets = shards
             .keys()
-            .map(|shard| (*shard, self.barriers.request(*shard)))
+            .map(|shard| {
+                (
+                    *shard,
+                    self.barriers.request(
+                        *shard,
+                        scope,
+                        self.copy.destination,
+                        self.copy.share,
+                        self.copy.stop,
+                        component,
+                    ),
+                )
+            })
             .collect::<Vec<_>>();
         for (shard, ticket) in tickets {
-            self.barriers.wait(self.copy.destination, shard, ticket)?;
+            self.barriers.wait(
+                self.copy.destination,
+                shard,
+                ticket,
+                self.copy.share,
+                self.copy.stop,
+            )?;
         }
         for (shard, ids) in shards {
             let mut in_flight = self.unbarriered[*shard]
@@ -597,7 +678,12 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
     /// payload at a time. Every shard touched (by a rename, or by a present
     /// name another worker has not made durable) is made durable before this
     /// returns, so nothing above these leaves can be published first.
-    fn copy_leaves(&self, leaves: Vec<G::Node>) -> io::Result<()> {
+    fn copy_leaves<'s, 'e>(
+        &'e self,
+        leaves: Vec<G::Node>,
+        scope: Option<&'s std::thread::Scope<'s, 'e>>,
+        component: usize,
+    ) -> io::Result<()> {
         let copy = self.copy;
         let mut touched: BTreeMap<usize, Vec<BlockId>> = BTreeMap::new();
         let mut absent = Vec::new();
@@ -642,10 +728,16 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
             self.publish_unbarriered(id, &payload)?;
             renamed.push(id);
         }
-        self.make_durable(&touched)
+        self.make_durable(&touched, scope, component)
     }
 
-    fn expand(&self, key: VisitKey, node: &G::Node) -> io::Result<Expanded<G::Node>> {
+    fn expand<'s, 'e>(
+        &'e self,
+        key: VisitKey,
+        node: &G::Node,
+        scope: Option<&'s std::thread::Scope<'s, 'e>>,
+        component: usize,
+    ) -> io::Result<Expanded<G::Node>> {
         self.stopping()?;
         self.note(|progress| &progress.visited_blocks, 1);
         let (present, in_flight) = {
@@ -653,7 +745,11 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
             self.present(key.0)?
         };
         if in_flight {
-            self.make_durable(&BTreeMap::from([(shard_of(key.0), Vec::new())]))?;
+            self.make_durable(
+                &BTreeMap::from([(shard_of(key.0), Vec::new())]),
+                scope,
+                component,
+            )?;
         }
         if present && self.trusted(node) {
             self.note(|progress| &progress.present_subgraphs, 1);
@@ -670,14 +766,20 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
             .references(node, &payload)?
             .into_iter()
             .partition::<Vec<_>, _>(|reference| self.copy.graph.is_leaf(reference));
-        self.copy_leaves(leaves)?;
+        self.copy_leaves(leaves, scope, component)?;
         Ok(Expanded::Opened {
             payload: (!present).then_some(payload),
             interiors,
         })
     }
 
-    fn publish(&self, key: VisitKey, payload: Option<Vec<u8>>) -> io::Result<()> {
+    fn publish<'s, 'e>(
+        &'e self,
+        key: VisitKey,
+        payload: Option<Vec<u8>>,
+        scope: Option<&'s std::thread::Scope<'s, 'e>>,
+        component: usize,
+    ) -> io::Result<()> {
         let Some(payload) = payload else {
             return Ok(());
         };
@@ -687,7 +789,61 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
             self.copy.destination.ensure_copy_shard(key.0)?;
             self.publish_unbarriered(key.0, &payload)?;
         }
-        self.make_durable(&BTreeMap::from([(shard_of(key.0), vec![key.0])]))
+        self.make_durable(
+            &BTreeMap::from([(shard_of(key.0), vec![key.0])]),
+            scope,
+            component,
+        )
+    }
+
+    fn worker_limit(&self) -> usize {
+        match self.copy.share {
+            Some(share) => share.current_admitted().clamp(1, SHARDS),
+            None => SHARDS,
+        }
+    }
+
+    fn reserve_worker_spawns(&self, schedule: &mut Schedule<G::Node>) -> usize {
+        if schedule.finished() {
+            return 0;
+        }
+        let demand = schedule.busy + schedule.publish.len() + schedule.queued;
+        let desired = demand.min(self.worker_limit());
+        if desired <= schedule.workers {
+            return 0;
+        }
+        let to_spawn = desired - schedule.workers;
+        schedule.workers += to_spawn;
+        to_spawn
+    }
+
+    fn spawn_workers<'s, 'e>(
+        &'e self,
+        scope: Option<&'s std::thread::Scope<'s, 'e>>,
+        count: usize,
+        component: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let Some(scope) = scope else {
+            return;
+        };
+        let mut failed = 0usize;
+        for _ in 0..count {
+            let spawned = std::thread::Builder::new()
+                .name("tofu-db-backup-copy".to_owned())
+                .spawn_scoped(scope, move || {
+                    crate::fsync_stats::set_current_component(component);
+                    self.work(false, Some(scope), component);
+                });
+            if spawned.is_err() {
+                failed += 1;
+            }
+        }
+        if failed > 0 {
+            self.lock().workers -= failed;
+        }
     }
 
     /// Admits `node` below `parent`; whether the parent must wait for it.
@@ -722,6 +878,7 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
                 state: State::Queued,
             },
         );
+        schedule.queued += 1;
         schedule.push(depth, key);
         true
     }
@@ -751,6 +908,7 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
                 return None;
             }
             schedule.heap.pop();
+            schedule.queued -= 1;
             schedule.open_count += 1;
             *schedule.open.entry(depth).or_default() += 1;
             schedule.metrics.peak_open_nodes = schedule
@@ -822,7 +980,13 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
         }
     }
 
-    fn apply(&self, task_key: VisitKey, result: io::Result<Option<Expanded<G::Node>>>) {
+    fn apply<'s, 'e>(
+        &'e self,
+        task_key: VisitKey,
+        result: io::Result<Option<Expanded<G::Node>>>,
+        scope: Option<&'s std::thread::Scope<'s, 'e>>,
+        component: usize,
+    ) {
         let mut schedule = self.lock();
         schedule.busy -= 1;
         let mut woken = 0;
@@ -858,10 +1022,18 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
             }
         }
         let finished = schedule.finished();
+        let to_spawn = if scope.is_some() {
+            self.reserve_worker_spawns(&mut schedule)
+        } else {
+            0
+        };
         drop(schedule);
         if finished {
             self.wake.notify_all();
         } else {
+            if to_spawn > 0 {
+                self.spawn_workers(scope, to_spawn, component);
+            }
             for _ in 0..woken.min(SHARDS) {
                 self.wake.notify_one();
             }
@@ -871,7 +1043,12 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
     /// A worker: publishes ready nodes first, then expands the deepest
     /// admissible visit, until the copy finishes. The calling thread also
     /// watches the stop flag while it waits.
-    fn work(&self, watches_stop: bool) {
+    fn work<'s, 'e>(
+        &'e self,
+        watches_stop: bool,
+        scope: Option<&'s std::thread::Scope<'s, 'e>>,
+        component: usize,
+    ) {
         loop {
             let task =
                 {
@@ -933,12 +1110,12 @@ impl<'a, 'c, G: CopyGraph> Shared<'a, 'c, G> {
                     return;
                 }
                 Some(Task::Publish(key, payload)) => {
-                    let result = self.publish(key, payload).map(|()| None);
-                    self.apply(key, result);
+                    let result = self.publish(key, payload, scope, component).map(|()| None);
+                    self.apply(key, result, scope, component);
                 }
                 Some(Task::Expand(key, node)) => {
-                    let result = self.expand(key, &node).map(Some);
-                    self.apply(key, result);
+                    let result = self.expand(key, &node, scope, component).map(Some);
+                    self.apply(key, result, scope, component);
                 }
             }
         }
@@ -951,6 +1128,7 @@ pub(crate) fn copy_graph<G: CopyGraph>(
     roots: Vec<G::Node>,
 ) -> io::Result<GraphCopyOutcome> {
     let parallel = copy.destination.supports_concurrent_file_publication();
+    let component = crate::fsync_stats::current_component();
     let shared = Shared {
         copy,
         schedule: Mutex::new(Schedule {
@@ -959,8 +1137,10 @@ pub(crate) fn copy_graph<G: CopyGraph>(
             active: HashMap::new(),
             walked: HashSet::new(),
             publish: Vec::new(),
+            queued: 0,
             open: BTreeMap::new(),
             open_count: 0,
+            workers: 1,
             busy: 0,
             roots_waiting: 0,
             failure: None,
@@ -976,47 +1156,31 @@ pub(crate) fn copy_graph<G: CopyGraph>(
         roots.into_iter().partition(|root| copy.graph.is_leaf(root));
     // Leaf roots copy first; interior roots queue before any worker starts,
     // so no worker can see an empty, finished schedule.
-    let prepare = || -> io::Result<bool> {
-        shared.copy_leaves(leaf_roots)?;
-        let mut schedule = shared.lock();
-        for root in interior_roots {
-            if shared.discover(&mut schedule, root, Parent::Root, 0) {
-                schedule.roots_waiting += 1;
-            }
-        }
-        Ok(schedule.roots_waiting > 0)
-    };
     let result = if parallel {
-        let component = crate::fsync_stats::current_component();
         std::thread::scope(|scope| {
             let shared = &shared;
-            for shard in 0..SHARDS {
-                // An unserved shard would never answer its waiters, so a
-                // refused syncing thread refuses the copy.
-                let spawned = std::thread::Builder::new()
-                    .name("tofu-db-backup-sync".to_owned())
-                    .spawn_scoped(scope, move || {
-                        shared.barriers.serve(shared.copy.destination, shard)
-                    });
-                if let Err(error) = spawned {
-                    shared.barriers.close();
-                    return Err(error);
-                }
-            }
-            let result = prepare().map(|has_work| {
+            let result = (|| -> io::Result<()> {
+                shared.copy_leaves(leaf_roots, Some(scope), component)?;
+                let (has_work, to_spawn) = {
+                    let mut schedule = shared.lock();
+                    for root in interior_roots {
+                        if shared.discover(&mut schedule, root, Parent::Root, 0) {
+                            schedule.roots_waiting += 1;
+                        }
+                    }
+                    let has_work = schedule.roots_waiting > 0;
+                    let to_spawn = if has_work {
+                        shared.reserve_worker_spawns(&mut schedule)
+                    } else {
+                        0
+                    };
+                    (has_work, to_spawn)
+                };
                 if !has_work {
-                    return;
+                    return Ok(());
                 }
-                for _ in 1..SHARDS {
-                    // A refused worker spawn only leaves fewer workers.
-                    let _ = std::thread::Builder::new()
-                        .name("tofu-db-backup-copy".to_owned())
-                        .spawn_scoped(scope, move || {
-                            crate::fsync_stats::set_current_component(component);
-                            shared.work(false);
-                        });
-                }
-                shared.work(true);
+                shared.spawn_workers(Some(scope), to_spawn, component);
+                shared.work(true, Some(scope), component);
                 // A worker may still be finishing a task (and waiting on a
                 // barrier) after the schedule finished: the syncing threads
                 // stop only once none runs.
@@ -1027,16 +1191,28 @@ pub(crate) fn copy_graph<G: CopyGraph>(
                         .wait(schedule)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
-            });
+                Ok(())
+            })();
             shared.barriers.close();
             result
         })
     } else {
-        prepare().map(|has_work| {
+        (|| -> io::Result<()> {
+            shared.copy_leaves(leaf_roots, None, component)?;
+            let has_work = {
+                let mut schedule = shared.lock();
+                for root in interior_roots {
+                    if shared.discover(&mut schedule, root, Parent::Root, 0) {
+                        schedule.roots_waiting += 1;
+                    }
+                }
+                schedule.roots_waiting > 0
+            };
             if has_work {
-                shared.work(true);
+                shared.work(true, None, component);
             }
-        })
+            Ok(())
+        })()
     };
     result?;
     let peak_open_nodes = shared.lock().metrics.peak_open_nodes;
@@ -1062,9 +1238,180 @@ struct VisitSchedule<N> {
     /// Interior visits already admitted. Leaves are marked on every visit
     /// instead (marks are idempotent), so this holds interiors only.
     seen: HashSet<VisitKey>,
+    workers: usize,
     busy: usize,
     failure: Option<io::Error>,
     visited: u64,
+}
+
+struct MarkShared<'a, G: CopyGraph> {
+    graph: &'a G,
+    stop: &'a AtomicBool,
+    share: Option<&'a ForegroundShare>,
+    mark: &'a (dyn Fn(&[BlockId]) -> io::Result<()> + Sync),
+    schedule: Mutex<VisitSchedule<G::Node>>,
+    wake: Condvar,
+}
+
+impl<G: CopyGraph> MarkShared<'_, G> {
+    fn lock(&self) -> MutexGuard<'_, VisitSchedule<G::Node>> {
+        self.schedule
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn worker_limit(&self) -> usize {
+        match self.share {
+            Some(share) => share.current_admitted().clamp(1, SHARDS),
+            None => SHARDS,
+        }
+    }
+
+    fn admit(&self, state: &mut VisitSchedule<G::Node>, node: G::Node, depth: u32) -> bool {
+        if state
+            .seen
+            .insert((self.graph.block_id(&node), self.graph.variant(&node)))
+        {
+            state.sequence += 1;
+            let slot = state.sequence as usize;
+            state.nodes.insert(slot, node);
+            state.heap.push((depth, Reverse(state.sequence), slot));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reserve_worker_spawns(&self, state: &mut VisitSchedule<G::Node>) -> usize {
+        if state.failure.is_some() {
+            return 0;
+        }
+        let demand = state.busy + state.heap.len();
+        let desired = demand.min(self.worker_limit());
+        if desired <= state.workers {
+            return 0;
+        }
+        let to_spawn = desired - state.workers;
+        state.workers += to_spawn;
+        to_spawn
+    }
+
+    fn spawn_workers<'s, 'e>(
+        &'e self,
+        scope: Option<&'s std::thread::Scope<'s, 'e>>,
+        count: usize,
+        component: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let Some(scope) = scope else {
+            return;
+        };
+        let mut failed = 0usize;
+        for _ in 0..count {
+            let spawned = std::thread::Builder::new()
+                .name("tofu-db-backup-mark".to_owned())
+                .spawn_scoped(scope, move || {
+                    crate::fsync_stats::set_current_component(component);
+                    self.work(Some(scope), component);
+                });
+            if spawned.is_err() {
+                failed += 1;
+            }
+        }
+        if failed > 0 {
+            self.lock().workers -= failed;
+        }
+    }
+
+    fn process(&self, node: G::Node) -> io::Result<(Vec<G::Node>, u64)> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "backup mark stopping",
+            ));
+        }
+        let payload = {
+            let _slot = enter_share(self.share, self.stop, "backup mark stopping")?;
+            self.graph.read(&node)?
+        };
+        let (leaves, interiors): (Vec<_>, Vec<_>) = self
+            .graph
+            .references(&node, &payload)?
+            .into_iter()
+            .partition(|reference| self.graph.is_leaf(reference));
+        let mut ids = Vec::with_capacity(leaves.len() + 1);
+        ids.push(self.graph.block_id(&node));
+        ids.extend(leaves.iter().map(|leaf| self.graph.block_id(leaf)));
+        (self.mark)(&ids)?;
+        Ok((interiors, ids.len() as u64))
+    }
+
+    fn work<'s, 'e>(&'e self, scope: Option<&'s std::thread::Scope<'s, 'e>>, component: usize) {
+        loop {
+            let next = {
+                let mut state = self.lock();
+                loop {
+                    if state.failure.is_some() {
+                        break None;
+                    }
+                    if let Some((depth, _, slot)) = state.heap.pop() {
+                        let node = state.nodes.remove(&slot).expect("a queued node is stored");
+                        state.busy += 1;
+                        break Some((depth, node));
+                    }
+                    if state.busy == 0 {
+                        break None;
+                    }
+                    state = self
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            };
+            let Some((depth, node)) = next else {
+                self.wake.notify_all();
+                return;
+            };
+            let result = self.process(node);
+            let mut state = self.lock();
+            state.busy -= 1;
+            let mut admitted = 0;
+            match result {
+                Ok((interiors, visited)) => {
+                    state.visited += visited;
+                    for child in interiors {
+                        if self.admit(&mut state, child, depth + 1) {
+                            admitted += 1;
+                        }
+                    }
+                }
+                Err(error) => {
+                    if state.failure.is_none() {
+                        state.failure = Some(error);
+                    }
+                }
+            }
+            let done = state.failure.is_some() || (state.busy == 0 && state.heap.is_empty());
+            let to_spawn = if !done && scope.is_some() {
+                self.reserve_worker_spawns(&mut state)
+            } else {
+                0
+            };
+            drop(state);
+            if done {
+                self.wake.notify_all();
+            } else {
+                if to_spawn > 0 {
+                    self.spawn_workers(scope, to_spawn, component);
+                }
+                for _ in 0..admitted.min(SHARDS) {
+                    self.wake.notify_one();
+                }
+            }
+        }
+    }
 }
 
 /// Visits every node reachable from `roots`, reading each interior visit
@@ -1081,34 +1428,22 @@ pub(crate) fn visit_graph<G: CopyGraph>(
     share: Option<&ForegroundShare>,
     mark: &(dyn Fn(&[BlockId]) -> io::Result<()> + Sync),
 ) -> io::Result<u64> {
-    let schedule = Mutex::new(VisitSchedule {
-        heap: BinaryHeap::new(),
-        nodes: HashMap::new(),
-        sequence: 0,
-        seen: HashSet::new(),
-        busy: 0,
-        failure: None,
-        visited: 0,
-    });
-    let wake = Condvar::new();
-    let lock = || {
-        schedule
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    };
-    let admit = |state: &mut VisitSchedule<G::Node>, node: G::Node, depth: u32| {
-        if state
-            .seen
-            .insert((graph.block_id(&node), graph.variant(&node)))
-        {
-            state.sequence += 1;
-            let slot = state.sequence as usize;
-            state.nodes.insert(slot, node);
-            state.heap.push((depth, Reverse(state.sequence), slot));
-            true
-        } else {
-            false
-        }
+    let shared = MarkShared {
+        graph,
+        stop,
+        share,
+        mark,
+        schedule: Mutex::new(VisitSchedule {
+            heap: BinaryHeap::new(),
+            nodes: HashMap::new(),
+            sequence: 0,
+            seen: HashSet::new(),
+            workers: 1,
+            busy: 0,
+            failure: None,
+            visited: 0,
+        }),
+        wake: Condvar::new(),
     };
     let (leaf_roots, interior_roots): (Vec<_>, Vec<_>) =
         roots.into_iter().partition(|root| graph.is_leaf(root));
@@ -1118,105 +1453,30 @@ pub(crate) fn visit_graph<G: CopyGraph>(
             .map(|root| graph.block_id(root))
             .collect::<Vec<_>>(),
     )?;
-    {
-        let mut state = lock();
+    let to_spawn = {
+        let mut state = shared.lock();
         state.visited += leaf_roots.len() as u64;
         for root in interior_roots {
-            admit(&mut state, root, 0);
+            shared.admit(&mut state, root, 0);
         }
-    }
-    let process = |node: G::Node| -> io::Result<(Vec<G::Node>, u64)> {
-        if stop.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "backup mark stopping",
-            ));
-        }
-        let payload = {
-            let _slot = enter_share(share, stop, "backup mark stopping")?;
-            graph.read(&node)?
-        };
-        let (leaves, interiors): (Vec<_>, Vec<_>) = graph
-            .references(&node, &payload)?
-            .into_iter()
-            .partition(|reference| graph.is_leaf(reference));
-        let mut ids = Vec::with_capacity(leaves.len() + 1);
-        ids.push(graph.block_id(&node));
-        ids.extend(leaves.iter().map(|leaf| graph.block_id(leaf)));
-        mark(&ids)?;
-        Ok((interiors, ids.len() as u64))
-    };
-    let work = || loop {
-        let next = {
-            let mut state = lock();
-            loop {
-                if state.failure.is_some() {
-                    break None;
-                }
-                if let Some((depth, _, slot)) = state.heap.pop() {
-                    let node = state.nodes.remove(&slot).expect("a queued node is stored");
-                    state.busy += 1;
-                    break Some((depth, node));
-                }
-                if state.busy == 0 {
-                    break None;
-                }
-                state = wake
-                    .wait(state)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-            }
-        };
-        let Some((depth, node)) = next else {
-            wake.notify_all();
-            return;
-        };
-        let result = process(node);
-        let mut state = lock();
-        state.busy -= 1;
-        let mut admitted = 0;
-        match result {
-            Ok((interiors, visited)) => {
-                state.visited += visited;
-                for child in interiors {
-                    if admit(&mut state, child, depth + 1) {
-                        admitted += 1;
-                    }
-                }
-            }
-            Err(error) => {
-                if state.failure.is_none() {
-                    state.failure = Some(error);
-                }
-            }
-        }
-        let done = state.failure.is_some() || (state.busy == 0 && state.heap.is_empty());
-        drop(state);
-        if done {
-            wake.notify_all();
+        if parallel {
+            shared.reserve_worker_spawns(&mut state)
         } else {
-            for _ in 0..admitted.min(SHARDS) {
-                wake.notify_one();
-            }
+            0
         }
     };
     if parallel {
         let component = crate::fsync_stats::current_component();
         std::thread::scope(|scope| {
-            for _ in 1..SHARDS {
-                let work = &work;
-                let _ = std::thread::Builder::new()
-                    .name("tofu-db-backup-mark".to_owned())
-                    .spawn_scoped(scope, move || {
-                        crate::fsync_stats::set_current_component(component);
-                        work();
-                    });
-            }
-            work();
+            let shared = &shared;
+            shared.spawn_workers(Some(scope), to_spawn, component);
+            shared.work(Some(scope), component);
         });
     } else {
-        work();
+        shared.work(None, 0);
     }
-    let state = schedule
+    let state = shared
+        .schedule
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     match state.failure {

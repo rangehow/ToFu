@@ -1276,6 +1276,13 @@ impl OpenTurnSearchProjection {
         self.database.checkpoint_wal_window()
     }
 
+    pub(crate) fn set_wal_durability(
+        &mut self,
+        durability: crate::wal::WalDurability,
+    ) -> io::Result<()> {
+        self.database.set_wal_durability(durability)
+    }
+
     pub(crate) fn owner_binding_in(
         &self,
         transaction: &mut AuthorityTransaction,

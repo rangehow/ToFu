@@ -251,6 +251,14 @@ pub trait VfsFile: Send {
         self.write_all_vectored_at(offset, buffers)
     }
     fn set_len(&mut self, length: u64) -> io::Result<()>;
+    /// Extends the file with zero-initialized allocated extents up to at least
+    /// `target_len` and synchronizes metadata once, so subsequent positioned
+    /// writes below `target_len` do not extend `i_size` or convert unwritten
+    /// extents during `sync_data`. Implementations that do not benefit (such as
+    /// in-memory simulators or framed encrypting wrappers) return `Ok(0)`.
+    fn preallocate_zeroed(&mut self, _target_len: u64) -> io::Result<u64> {
+        Ok(0)
+    }
     fn sync_data(&mut self) -> io::Result<()>;
     fn sync_all(&mut self) -> io::Result<()>;
     fn try_lock_exclusive(&mut self) -> io::Result<()>;
@@ -608,6 +616,38 @@ impl VfsFile for RealFile {
         self.file
             .set_len(length)
             .map_err(on_path("set_len", &self.path))
+    }
+
+    fn preallocate_zeroed(&mut self, target_len: u64) -> io::Result<u64> {
+        let current_len = VfsFile::len(self)?;
+        if target_len <= current_len {
+            return Ok(current_len);
+        }
+        static ZERO_CHUNK: [u8; 64 * 1024] = [0_u8; 64 * 1024];
+        let _profile = crate::request_profile::Probe::new(crate::request_profile::VFS_WRITE);
+        self.file
+            .seek(SeekFrom::Start(current_len))
+            .map_err(on_path("preallocate_zeroed", &self.path))?;
+        let mut remaining = target_len - current_len;
+        while remaining > 0 {
+            let chunk = (remaining as usize).min(ZERO_CHUNK.len());
+            if let Err(error) = self.file.write_all(&ZERO_CHUNK[..chunk]) {
+                // Restore original length so a volume-full refusal leaves the
+                // file untouched and callers can fall back to exact-size writes.
+                let _ = self.file.set_len(current_len);
+                return Err(annotate("preallocate_zeroed", &self.path, None, error));
+            }
+            remaining -= chunk as u64;
+        }
+        crate::request_profile::work(
+            crate::request_profile::Work::WriteBytes,
+            target_len - current_len,
+        );
+        if let Err(error) = self.file.sync_all() {
+            let _ = self.file.set_len(current_len);
+            return Err(annotate("preallocate_zeroed", &self.path, None, error));
+        }
+        Ok(target_len)
     }
 
     fn sync_data(&mut self) -> io::Result<()> {

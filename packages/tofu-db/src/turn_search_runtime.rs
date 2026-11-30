@@ -434,6 +434,16 @@ impl TurnSearchProjection {
         }
     }
 
+    pub(crate) fn set_wal_durability(
+        &mut self,
+        durability: crate::wal::WalDurability,
+    ) -> io::Result<()> {
+        match self.opened.as_mut() {
+            Some(opened) => opened.set_wal_durability(durability),
+            None => Ok(()),
+        }
+    }
+
     /// Coverage is READY only after the worker consumed every invalidation
     /// committed for this owner before the query.
     pub(crate) fn owner_indexing(&self, tenant: u64, owner: u64) -> io::Result<bool> {

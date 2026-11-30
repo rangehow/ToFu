@@ -7,8 +7,9 @@
 //! (lexical rerank scores), `urlkey` (canonical URL keys), `authority` (URL
 //! source hints), `citations` (BibTeX/reference parsing and identifiers) and
 //! `html` (`html.parser`/BeautifulSoup tree and the extractor's document
-//! assembly). `pyurl`/`pyre` reproduce the CPython library behaviour those
-//! owners depend on. The optional `python` feature exposes them as the
+//! assembly), and `rerank` (the pure text-representation and entity/domain
+//! diversity helpers after BM25). `pyurl`/`pyre` reproduce the CPython library
+//! behaviour those owners depend on. The optional `python` feature exposes them as the
 //! `tofu_search._native` extension. Kernels are single-threaded and release
 //! the GIL; callers own concurrency.
 
@@ -24,6 +25,7 @@ pub mod passages;
 pub mod py_tables;
 pub mod pyre;
 pub mod pyurl;
+pub mod rerank;
 #[rustfmt::skip]
 pub mod unicode_tables;
 pub mod urlkey;
@@ -32,3 +34,5 @@ pub mod urlkey;
 mod python;
 #[cfg(feature = "python")]
 mod python_layers;
+#[cfg(feature = "python")]
+mod python_rerank;

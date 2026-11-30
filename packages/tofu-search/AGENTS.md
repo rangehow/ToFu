@@ -65,8 +65,8 @@ HTTP/2, budgets, SSRF and import graph before changing these public ports.
 `tofu_search/lexical.py` owns subject parsing/tokenization shared by fetch
 admission, ranking and excerpts; `passages.py` preserves original source spans
 for search context, query-focused reads and the host's extraction windows.
-`rust/` is the native port of the `lexical`, `passages`, `dedup` decision and
-BM25 kernels, `canonical_url_key`, `search/authority.py`, `verify/parse.py`
+`rust/` is the native port of the `lexical`, `passages`, `dedup` decision,
+BM25 and rerank text/diversity kernels, `canonical_url_key`, `search/authority.py`, `verify/parse.py`
 (with the vertical DOI/arXiv patterns it shares) and `html_extract.py`'s
 `_assemble_document`, everything after trafilatura (`tofu_search._native`,
 loaded by `_native_kernels.py`). A behaviour change edits the Python body in

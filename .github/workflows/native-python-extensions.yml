@@ -93,6 +93,7 @@ jobs:
             tests/scheduler/test_cron_native_parity.py \
             tests/scheduler/test_calendar_native_parity.py \
             tests/scheduler/test_manager_helpers_native_parity.py \
+            tests/scheduler/test_scheduler_authority_native_parity.py \
             tests/scheduler/test_claim_queue_native_parity.py \
             tests/scheduler/test_pending_reruns_native_parity.py \
             tests/scheduler/test_execution_helpers_native_parity.py \

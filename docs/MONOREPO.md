@@ -218,7 +218,9 @@ see [SDK project retirement](DEVELOPER_RUNTIME.md) for the lifetime boundary.
 |---|---|---|---|
 | repository root, `tofu_agent/`, selected `lib/` | `tofu-agent` | application source composition plus embeddable/headless agent | root `pyproject.toml` and `VERSION` |
 | `packages/tofu-db/` | `tofu-db` | certified, selectable personal storage engine (not the default backend) | member `Cargo.toml` |
+| `packages/tofu-storage-client/` | standalone client crate, not shipped | storage.v2 client plus pure retry/deadline decision tables; not wired into the serving app | member `Cargo.toml` |
 | `packages/tofu-search/` | `tofu-search` | standalone, lazily loaded search/fetch capability | member `pyproject.toml` |
+| `packages/tofu-memory/` | standalone abi3 wheel | lazy native memory relevance tokenizer, BM25 scoring, shortlist selection and retained-corpus index; Python oracle fallback | member `Cargo.toml` |
 | `packages/tofu-repo-kernel/` | `tofu-repo-kernel` | optional standalone Rust CSR ranking; lazy in-process C ABI | member `pyproject.toml` |
 | `packages/tofu-conversation-sync/` | standalone abi3 wheel | lazy native conversation-sync leaves (cursor codec, cancellation envelope, identity/settings filters, stored Turn-image decoding, incremental row memo); Python oracle fallback | member `Cargo.toml` |
 | `packages/tofu-model-routing/` | standalone abi3 wheel | lazy native model-routing leaves (wire grants, Offering metadata, access-matrix cells, ASCII display names, candidate quota/pricing/account checks, credential authorization, traversal and score construction); Python oracle fallback | member `Cargo.toml` |

@@ -2737,7 +2737,10 @@ classified transient failures (`database_timeout`, `database_busy`,
 unchanged receipt identity — with no aggregate time window. Every replay keeps
 the full per-attempt wire deadline and the existing backoff: busy commands
 2 ms doubling to 250 ms; otherwise the server hint, then 0.5 s doubling to 8 s,
-jittered. Liveness comes only from existing supervision state: between attempts
+jittered. The pure retry/deadline decision tables now have a Rust
+implementation in `packages/tofu-storage-client/src/policy.rs` with
+`tests/storage/test_storage_policy_native_parity.py`; Python remains the caller
+and the oracle. Liveness comes only from existing supervision state: between attempts
 the client pauses on `StorageRuntime._recover_client`, which returns the ready
 generation while the runtime reports its authority ready (including a starved
 attachment the external monitor keeps and a managed child not yet recycled),

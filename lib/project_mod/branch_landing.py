@@ -856,10 +856,10 @@ def _land_now(branch: str, *, into: str | None = None, keep: bool = False,
 
 
 def _sweep_lanes(top: Path, *, skip=()) -> list[str]:
-    """Retire every other merged lane; never fail the landing that triggered it."""
+    """Retire every other clean merged lane; never fail or stall the landing."""
     try:
         from lib.project_mod import lanes
-        result = lanes.cleanup_merged_lanes(top, skip_branches=set(skip))
+        result = lanes.cleanup_merged_lanes(top, skip_branches=set(skip), save_dirty=False)
     except Exception as error:  # noqa: BLE001 - the published landing is already durable
         return [f'lane sweep skipped: {error}']
     notes = []

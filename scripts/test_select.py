@@ -59,6 +59,8 @@ BLAST_RADIUS = {
 # Cross-cutting guards the inner loop always runs. Landing verification skips a
 # recorded guard only when its whole run was observed and none of its
 # dependencies changed; a guard that starts other programs always runs.
+# ``test_jsdom_runner_structured.py`` launches Node/jsdom (39-158 s) and is
+# scoped to frontend/jsdom inputs below rather than every backend/docs change.
 GUARD_CORE_BASENAMES = (
     'test_frontend_backend_contract.py',
     'test_frontend_api_contract.py',
@@ -66,8 +68,41 @@ GUARD_CORE_BASENAMES = (
     'test_api_field_contract.py',
     'test_frontend_harness_expect_ratchet.py',
     'test_bundle_manifest_parity.py',
+)
+FRONTEND_GUARD_BASENAMES = (
     'test_jsdom_runner_structured.py',
 )
+_FRONTEND_GUARD_PREFIXES = (
+    'frontend/',
+    'static/',
+    'tests/_jsdom',
+    'tests/_runtime_sections.py',
+)
+_FRONTEND_GUARD_FILES = frozenset({
+    'package.json',
+    'package-lock.json',
+    'vite.config.mjs',
+    'vitest.config.mjs',
+    'tsconfig.json',
+})
+_NON_CODE_DOC_SUFFIXES = ('.md', '.txt', '.rst')
+_NON_CODE_DOC_NAMES = frozenset({'LICENSE', 'NOTICE'})
+
+
+def _is_doc_only_path(path: str) -> bool:
+    name = os.path.basename(path)
+    return (name in _NON_CODE_DOC_NAMES
+            or name.upper().startswith(('CHANGELOG', 'README', 'AGENTS.MD'))
+            or path.lower().endswith(_NON_CODE_DOC_SUFFIXES))
+
+
+def _touches_frontend_guard(changed: set[str]) -> bool:
+    return any(
+        path in _FRONTEND_GUARD_FILES
+        or path.startswith(_FRONTEND_GUARD_PREFIXES)
+        or os.path.basename(path) in FRONTEND_GUARD_BASENAMES
+        for path in changed
+    )
 
 # Execution inputs are separate from selection implementation. Legacy selectors
 # without this declaration retain their whole-file execution dependency.
@@ -341,6 +376,8 @@ def select_tests(index: dict, changed: list[str]):
         if package := _execution.package_directory(test):
             packages.setdefault(package, []).append(test)
     for f in sorted(changed_set):
+        if _is_doc_only_path(f):
+            continue  # Pure docs inside a package (e.g. AGENTS.md) never trigger its whole suite.
         owners = [package for package in packages if f.startswith(package + '/')]
         if owners:
             package = max(owners, key=len)
@@ -364,6 +401,12 @@ def select_tests(index: dict, changed: list[str]):
             raise ValueError(f'required guard is missing: {name}; update the selector')
         for path in matches:
             selected.setdefault(path, 'guard-core')
+
+    if _touches_frontend_guard(changed_set):
+        for name in FRONTEND_GUARD_BASENAMES:
+            for path in all_tests:
+                if os.path.basename(path) == name:
+                    selected.setdefault(path, 'guard-frontend')
 
     return set(selected), selected
 

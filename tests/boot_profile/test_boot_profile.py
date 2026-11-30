@@ -67,6 +67,23 @@ def test_load_returns_none_on_schema_mismatch(tmp_path, monkeypatch):
     assert bp.load_boot_profile() is None
 
 
+def test_non_readiness_owner_never_overwrites_the_profile(tmp_path, monkeypatch):
+    """The resident execution host boots the same data root with fewer phases;
+    its profile must not replace the API host's shape mid-boot."""
+    import lib.boot_profile as bp
+
+    path = tmp_path / 'boot_profile.json'
+    monkeypatch.setattr(bp, '_profile_path', lambda: str(path))
+    owner = bp.record_boot_phases(
+        _PHASES, phase_total=9, boot_to_ready_s=34.5)
+    skipped = bp.record_boot_phases(
+        _PHASES[:2], phase_total=8, boot_to_ready_s=0.7, readiness_owner=False)
+
+    assert owner is not None
+    assert skipped is None
+    assert bp.load_boot_profile() == owner
+
+
 def test_record_never_raises_on_bad_entries(tmp_path, monkeypatch):
     """Telemetry must not gate readiness: malformed phase entries are dropped,
     and a persistence failure returns None instead of raising."""

@@ -724,6 +724,10 @@ def register_production_lifecycle(
             runner.measured,
             phase_total=phase_total,
             boot_to_ready_s=runner.snapshot()['elapsedS'] or 0.0,
+            # A resident execution host boots the same data root with fewer
+            # phases; only the readiness-owning API host describes this host's
+            # boot shape for the next restart's progress budget.
+            readiness_owner=announce_ready is not None,
         )
         gate = app.extensions.get('tofu_production_startup_gate')
         if gate is not None:

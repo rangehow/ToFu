@@ -342,3 +342,108 @@ async fn a_client_disconnect_releases_the_upstream_stream() {
     let _ = std::fs::remove_dir_all(root);
     server.abort();
 }
+
+struct FakeValidator {
+    token: &'static str,
+    context: tofu_front_host::auth::AuthContext,
+}
+
+impl tofu_front_host::storage_auth::CredentialValidator for FakeValidator {
+    fn validate(
+        &self,
+        token: &str,
+    ) -> Result<Option<tofu_front_host::auth::AuthContext>, tofu_front_host::storage_auth::AuthError>
+    {
+        if token == self.token {
+            Ok(Some(self.context.clone()))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+async fn host_with_auth(
+    upstream: std::net::SocketAddr,
+    static_root: PathBuf,
+    gate: std::sync::Arc<tofu_front_host::storage_auth::AuthGate>,
+) -> std::net::SocketAddr {
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        upstream: format!("http://{upstream}").parse().unwrap(),
+        static_root: static_root.clone(),
+        index_file: static_root.join("index.html"),
+        push_secret: None,
+        push_bridge: None,
+        proxy_secret: None,
+    };
+    let host = FrontHost::new(config).unwrap().with_auth(gate);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (shutdown, receiver) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _ = serve(listener, host, receiver).await;
+        drop(shutdown);
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    address
+}
+
+fn auth_context(scopes: &[&str]) -> tofu_front_host::auth::AuthContext {
+    tofu_front_host::auth::AuthContext {
+        key_id: "key".to_string(),
+        name: "key".to_string(),
+        scopes: scopes.iter().map(|scope| (*scope).to_string()).collect(),
+        rate_limit_rpm: 0,
+        rate_limit_tpd: 0,
+        via_open_mode: false,
+        owner_user_id: Some(7),
+        account_user_id: String::new(),
+        tenant_id: None,
+    }
+    .validate()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn auth_gate_decides_before_proxy() {
+    let (upstream, server) = upstream().await;
+    let root = std::env::temp_dir().join(format!("tofu-front-auth-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let gate = std::sync::Arc::new(tofu_front_host::storage_auth::AuthGate::new(
+        std::sync::Arc::new(FakeValidator {
+            token: "tofu_live_valid",
+            context: auth_context(&["usage"]),
+        }),
+    ));
+    let address = host_with_auth(upstream, root, gate).await;
+
+    let unauthorized = request(
+        address,
+        "GET /api/v4/usage HTTP/1.1\r\nHost: front\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(unauthorized.starts_with("HTTP/1.1 401"), "{unauthorized}");
+
+    let forbidden = request(
+        address,
+        "GET /api/v4/oauth/subscriptions HTTP/1.1\r\nHost: front\r\nAuthorization: Bearer tofu_live_valid\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(forbidden.starts_with("HTTP/1.1 403"), "{forbidden}");
+
+    let allowed = request(
+        address,
+        "GET /api/v4/usage HTTP/1.1\r\nHost: front\r\nAuthorization: Bearer tofu_live_valid\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(allowed.starts_with("HTTP/1.1 201"), "{allowed}");
+    assert!(allowed.contains("echo:GET /api/v4/usage HTTP/1.1"));
+
+    let unknown = request(
+        address,
+        "GET /api/v4/not-a-route HTTP/1.1\r\nHost: front\r\nAuthorization: Bearer tofu_live_valid\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(unknown.starts_with("HTTP/1.1 404"), "{unknown}");
+    server.abort();
+}

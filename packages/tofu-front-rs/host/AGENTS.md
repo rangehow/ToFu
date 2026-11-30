@@ -17,7 +17,20 @@ resolved auth state / scope vocabulary (`auth.rs`).
   their Python owners until their Phase 1 parity gates pass.
 - `auth.rs` owns identity/scope state only. It does not authenticate a token,
   read storage, allocate owners or coerce an account subject into a repository
-  owner. `owner_user_id` is the only repository identity.
+  owner. `owner_user_id` is the only repository identity. Owner ids accept
+  ASCII and the Arabic-Indic, Extended Arabic-Indic, Devanagari and Fullwidth
+  decimal blocks; other Unicode Nd blocks and values above `i64` are an
+  intentional narrowing recorded here, not silent parity.
+- `authz.rs` reads `public` / `required_scopes` from the generated
+  `tofu_contracts::generated_api_v1::OPERATIONS`; never add a second route-scope
+  table. `files`, `capabilities`, `agents:bridge`, `agents:mcp`,
+  `agents:trading`, `conversation.execute`, `skills:read` and `skills:install`
+  are capability/below-route scopes, not HTTP route scopes.
+- `storage_auth.rs` is the enforcing credential path: it validates through the
+  storage client's `credential.validate` and treats `credential.touch` as a
+  best-effort audit write that never rejects a validated principal. The host
+  connects as `TOFUDB_OWNER_ID` (default personal id `1`) through the loopback
+  storage connection; that is an authority identity, not a request principal.
 - `credential.rs` selects a transport candidate; it never validates it.
 - `proxy_identity.rs` signs the real client peer for a trusted proxy; Python
   verifies the claim behind `TOFU_BEHIND_TRUSTED_PROXY` and fails closed.
@@ -28,6 +41,7 @@ resolved auth state / scope vocabulary (`auth.rs`).
 ```sh
 cd packages/tofu-front-rs/host
 cargo test --offline
+cargo test --offline --test proxy
 cargo clippy --offline --all-targets -- -D warnings
 cargo fmt --check
 ```

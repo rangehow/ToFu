@@ -115,10 +115,12 @@ native compaction, fork, MCP bridging or background execution.
 `tofu-agent-runtime` reads one JSON request per line and writes one response.
 Methods: `probe`, `open`/`open_session`, `run_turn`, `resume`, `fork`,
 `compact`, `cancel`, `request_cancel`, `close_session`, `close`, `shutdown`.
-It owns sessions for its own process lifetime. It performs no conversation,
-routing, storage or authorization decision; the caller supplies an explicit
-binding/session. This is the boundary a Python task adapter can call without
-reimplementing the runtime.
+`run_turn` executes on a worker thread, so a concurrent `request_cancel` wakes
+the active request and sends the vendor's interrupt/cancel while the turn is
+still running. It owns sessions for its own process lifetime. It performs no
+conversation, routing, storage or authorization decision; the caller supplies
+an explicit binding/session. This is the boundary a Python task adapter can
+call without reimplementing the runtime.
 
 ## Tool, memory and multi-agent boundaries
 

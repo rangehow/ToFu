@@ -21,6 +21,27 @@ pub const DEFAULT_NOTIFICATION_BUFFER: usize = 1024;
 const TERMINATE_GRACE: Duration = Duration::from_millis(1000);
 const TERMINATE_POLL: Duration = Duration::from_millis(10);
 
+#[derive(Clone)]
+pub struct CancelHandle {
+    cancel_tx: SyncSender<Incoming>,
+    pending: PendingMap,
+}
+
+impl CancelHandle {
+    /// Wake the active request and signal the turn loop to send its native
+    /// interrupt/cancel. Safe to call from a control request on another thread.
+    pub fn request_cancel(&self) {
+        let _ = self.cancel_tx.try_send(Incoming::Cancelled);
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for (_, sender) in pending.drain() {
+            let _ = sender.send(Err(RuntimeError::Cancelled));
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Incoming {
     Notification(Value),
@@ -148,13 +169,13 @@ impl JsonLineProcess {
 
     pub fn request_cancel(&self) {
         self.cancel_requested.store(true, Ordering::SeqCst);
-        let _ = self.cancel_tx.try_send(Incoming::Cancelled);
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for (_, sender) in pending.drain() {
-            let _ = sender.send(Err(RuntimeError::Cancelled));
+        self.cancel_handle().request_cancel();
+    }
+
+    pub fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle {
+            cancel_tx: self.cancel_tx.clone(),
+            pending: Arc::clone(&self.pending),
         }
     }
 

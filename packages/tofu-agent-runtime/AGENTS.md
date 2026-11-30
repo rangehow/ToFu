@@ -50,6 +50,7 @@ cargo clippy -p tofu-agent-runtime --all-targets -- -D warnings
 cargo fmt --check -p tofu-agent-runtime
 ```
 
-Fixtures `tests/fixtures/fake_codex.py` and `fake_acp.py` are scripted peers.
-They verify framing, event mapping, usage, denied approvals, failure status and
-resume/close behavior without a real login.
+Fixtures `tests/fixtures/fake_codex.py`, `fake_acp.py` and `fake_codex_slow.py`
+are scripted peers. They verify framing, event mapping, usage, denied approvals,
+failure status, resume/close and the stdio service's concurrent
+`request_cancel` path without a real login.

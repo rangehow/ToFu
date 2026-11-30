@@ -104,6 +104,10 @@ impl AcpRuntime {
         }
     }
 
+    pub fn cancel_handle(&self) -> Option<crate::process::CancelHandle> {
+        self.process.as_ref().map(JsonLineProcess::cancel_handle)
+    }
+
     pub fn probe(&mut self) -> RuntimeProbe {
         let environment = self.child_environment();
         let Some(executable) = resolve_executable(&self.binding) else {

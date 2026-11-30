@@ -96,6 +96,10 @@ impl CodexRuntime {
         }
     }
 
+    pub fn cancel_handle(&self) -> Option<crate::process::CancelHandle> {
+        self.process.as_ref().map(JsonLineProcess::cancel_handle)
+    }
+
     pub fn probe(&mut self) -> RuntimeProbe {
         let environment = self.child_environment();
         let executable = match resolve_executable(&self.binding, &environment) {

@@ -66,12 +66,16 @@ REASONING_FIELDS = ('thinkingDepth', 'thinkingEnabled')
 
 
 def apply_session_policy(conversation_id: str, config: dict, *, owner: int,
-                         use_composer_model: bool = False) -> dict:
+                         use_composer_model: bool = False,
+                         coordinator_id: str | None = None) -> dict:
     """Set model and effort from one owned settings read; return any composer route.
 
     An explicit session override takes precedence. Coordinator continuations
     otherwise use the saved composer selection; Worker grants keep their own
-    model. No composer route is inherited when it names a different model.
+    model. When a Worker conversation has no explicit thinkingDepth of its own,
+    the bound Coordinator's ``workerThinkingDepth`` (if configured by the owner)
+    decouples Worker reasoning depth from the Coordinator's own thinkingDepth.
+    No composer route is inherited when it names a different model.
     """
     from lib.conv_config import resolve_conv_config
     settings = _conversation_settings(conversation_id, owner)
@@ -83,6 +87,14 @@ def apply_session_policy(conversation_id: str, config: dict, *, owner: int,
         config['model'] = resolved['model']
     if resolved.get('thinkingDepth'):
         config.update((key, resolved[key]) for key in REASONING_FIELDS)
+    elif coordinator_id and coordinator_id != conversation_id:
+        from lib.conversations.project_coordination import WORKER_THINKING_DEPTH_SETTING
+        coord_depth = _conversation_settings(coordinator_id, owner).get(WORKER_THINKING_DEPTH_SETTING)
+        if isinstance(coord_depth, str) and coord_depth.strip():
+            worker_resolved = resolve_conv_config(
+                conv_settings={'thinkingDepth': coord_depth.strip()}, is_active=False)
+            if worker_resolved.get('thinkingDepth'):
+                config.update((key, worker_resolved[key]) for key in REASONING_FIELDS)
     if not use_composer_model or not resolved['model'] or config['model'] != resolved['model']:
         return {}
     route = resolved['modelRef']

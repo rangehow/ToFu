@@ -87,21 +87,33 @@ def admit_worker_model(owner: int, model: str, *, tenant_id: str | None = None,
     return model
 
 
-def resolve_worker_model(repository, task, *, fallback='') -> str:
+def resolve_worker_model(repository, task, *, fallback='', tier='standard', role='worker') -> str:
     """Read the owned Coordinator selection at grant admission, not its running config.
 
-    A Worker override wins over the Coordinator's session override and composer
-    model. The grant records a logical model only, not the Coordinator's route.
+    Owner-configured role/tier overrides win in priority order:
+      - ``role == 'reviewer'``: ``reviewerModel`` → ``workerModel`` → Coordinator model
+      - ``tier == 'fast'``: ``fastWorkerModel`` → ``workerModel`` → Coordinator model
+      - default (``tier == 'standard'``): ``workerModel`` → Coordinator model
+    The grant records a logical model only, not the Coordinator's route. Models
+    never supply arbitrary model IDs; every tier resolves strictly from the
+    owner's route-admitted settings.
     """
     from collections.abc import Mapping
-    from lib.conversations.project_coordination import WORKER_MODEL_SETTING
+    from lib.conversations.project_coordination import (
+        FAST_WORKER_MODEL_SETTING, REVIEWER_MODEL_SETTING, WORKER_MODEL_SETTING,
+    )
     from lib.conversations.session_model import SETTING
     from lib.tasks_pkg.coordinator_policy import coordinator_scope
     scope = coordinator_scope(task)
     if scope:
         settings = repository._conversation(scope['conversation_id'])
         ref = settings.get('modelRef')
-        candidates = (settings.get(WORKER_MODEL_SETTING), settings.get(SETTING),
+        tier_override = (
+            settings.get(REVIEWER_MODEL_SETTING) if role == 'reviewer'
+            else settings.get(FAST_WORKER_MODEL_SETTING) if tier == 'fast'
+            else None
+        )
+        candidates = (tier_override, settings.get(WORKER_MODEL_SETTING), settings.get(SETTING),
                       ref.get('model_id') if isinstance(ref, Mapping) else None, settings.get('model'))
         for model in candidates:
             if isinstance(model, str) and model.strip():
@@ -133,7 +145,25 @@ def request_delegation(repository, task):
     return shared, prior
 
 
-def issued_worker_policy(repository, task, *, recorded=None):
+def allowed_worker_models(repository, task, *, fallback='', recorded=None,
+                          allow_tiers: bool = True) -> frozenset[str]:
+    """The set of owner-authorized Worker models for a Coordinator delegation.
+
+    Exact command replay allows only the originally recorded model. Fresh
+    delegations allow the standard Worker model plus owner-configured tier/role
+    models (``fastWorkerModel``, ``reviewerModel``); rework (``allow_tiers=False``)
+    restricts to the standard Worker model so failed fast-tier work escalates.
+    """
+    if recorded is not None:
+        return frozenset({recorded['model']})
+    models = {resolve_worker_model(repository, task, fallback=fallback, tier='standard')}
+    if allow_tiers:
+        models.add(resolve_worker_model(repository, task, fallback=fallback, tier='fast'))
+        models.add(resolve_worker_model(repository, task, fallback=fallback, role='reviewer'))
+    return frozenset(models)
+
+
+def issued_worker_policy(repository, task, *, recorded=None, tier='standard', role='worker'):
     """Resumed human attempts retain the first worker capability ceiling.
 
     The Workers' model is the owner's current choice: after a provider refusal
@@ -144,7 +174,7 @@ def issued_worker_policy(repository, task, *, recorded=None):
     if prior is None:
         issued = task['_coordinatorWorkerPolicy']
         model = recorded['model'] if recorded is not None else resolve_worker_model(
-            repository, task, fallback=issued.model or '')
+            repository, task, fallback=issued.model or '', tier=tier, role=role)
         return replace(issued, model=model)
     request = prior['request']; policy = request['delegation']['policy']
     controls = policy.get('continuation') or {}
@@ -154,7 +184,7 @@ def issued_worker_policy(repository, task, *, recorded=None):
     # it after a provider refusal). Without a Coordinator scope there is no
     # setting to resolve and the issued model stands.
     model = recorded['model'] if recorded is not None else resolve_worker_model(
-        repository, task, fallback=request['model'])
+        repository, task, fallback=request['model'], tier=tier, role=role)
     # The first Worker's request records the Workers' model; continuation
     # controls record the Coordinator's own model.
     return CoordinatorWorkerPolicy(tuple(controls.get('workerTools', request['profile']['tools'])),

@@ -667,13 +667,40 @@ logical model is inherited, not the Coordinator's provider route, and models
 cannot choose models. A light Coordinator can still delegate to a different
 model by setting `workerModel` explicitly.
 
-**Current state.** `workerModel` is a server-authored key of
+**Current state.** `workerModel`, `fastWorkerModel`, `reviewerModel`, and
+`workerThinkingDepth` are server-authored keys of
 `contracts/conversation_settings_v1.json`, written only by
-`ProjectCoordinationRepository.set_worker_model` (HTTP
-`POST /api/v4/router/worker-model`) after `admit_worker_model` resolves it in
-the owner's routing document; `null` clears it. `GET
-/api/v4/router/worker-model?path=` reads it for any bound router. The owner
-sees and sets it in the browser (`frontend/src/features/router-worker-model.ts`):
+`ProjectCoordinationRepository.set_worker_policy` / `set_worker_model` (HTTP
+`POST /api/v4/router/worker-model` and `router_project(action=configure_router)`)
+after `admit_worker_model` resolves each non-null model in the owner's routing
+document (`null` clears a key). `GET /api/v4/router/worker-model?path=` reads
+all four fields for any bound router.
+
+**Worker model tiers and decoupled thinking depth (owner decision 2026-11-30).**
+Problem: Coordinators previously had one shared `workerModel` and forced every
+Worker to inherit the Coordinator's own `thinkingDepth`, causing 74.7% of
+Coordinator rounds and 79.6% of Worker rounds in production to run at
+`thinkingDepth=max` and routing routine mechanical Workers and independent
+reviewers onto the same high-cost model as complex coding Workers. Decision:
+1. `workerThinkingDepth` decouples Worker reasoning depth from the Coordinator's
+   own `thinkingDepth`: `apply_session_policy` applies the Coordinator's
+   `workerThinkingDepth` at Worker dispatch admission (`TrustedDispatch.capture`)
+   whenever the Worker conversation has no explicit `thinkingDepth` of its own,
+   while Coordinator continuations keep reading the Coordinator's own
+   `thinkingDepth`.
+2. `fastWorkerModel` and `reviewerModel` let the owner pre-authorize distinct
+   models for economical routine delegations (`delegate_project_work(tier="fast")`)
+   and independent review-loop reviewers (`review_loops._Ports.delegate`).
+   Models never choose arbitrary model IDs: `tier` is an enum (`standard`|`fast`)
+   that falls back cleanly to `workerModel` when `fastWorkerModel` is unset and
+   always escalates to `standard` on `rework_of`; reviewers use `reviewerModel`
+   and fall back to `workerModel` when unset.
+Alternative rejected: letting `delegate_project_work` accept arbitrary model
+strings (breaks R5's owner-only route admission boundary) or hardcoding model
+slugs in backend code.
+
+The owner
+sees and sets `workerModel` in the browser (`frontend/src/features/router-worker-model.ts`):
 one compact labelled select on a single row (its closed value is the current
 model, its tooltip the explanation) whose choices are the composer model
 picker's catalog and visibility policy (hidden models, chat capability,

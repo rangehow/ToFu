@@ -316,6 +316,12 @@ impl QueryResultCache {
         }
         state.bytes += bytes;
     }
+    pub(crate) fn capacity(&self) -> usize {
+        self.state
+            .try_read()
+            .map(|state| state.capacity)
+            .unwrap_or(0)
+    }
     pub(crate) fn metrics(&self) -> serde_json::Value {
         let Ok(state) = self.state.try_read() else {
             return serde_json::json!({"available": false});

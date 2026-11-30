@@ -368,6 +368,17 @@ impl EmbeddedRuntime {
             .map_err(|_| io_other("embedded authority poisoned"))?
             .worker_control
             .clone();
+        let published_search = search_projection
+            .as_ref()
+            .map(|projection| {
+                let guard = projection
+                    .lock()
+                    .map_err(|_| io_other("search projection mutex poisoned"))?;
+                let view = guard.published_view();
+                view.configure_cache_capacity(published_queries.query_cache_capacity());
+                Ok::<_, io::Error>(view)
+            })
+            .transpose()?;
         Ok(Self {
             database,
             search_projection,
@@ -388,6 +399,7 @@ impl EmbeddedRuntime {
                 worker_control: Some((worker_control, config.scope)),
                 authority_admission: Arc::default(),
                 published_queries: Some(published_queries),
+                published_search,
                 authority_gc_budget: AuthorityGarbageCollectionBudget::from_resource_budget(
                     config.resource_budget,
                 ),
@@ -482,14 +494,31 @@ impl EmbeddedRuntime {
             return None;
         }
         let started = crate::request_profile::enabled().then(std::time::Instant::now);
-        let view = self.dispatch_bindings.published_queries.as_ref()?;
-        let cached = view.try_cached(crate::query_result_cache::Lookup {
+        let lookup = crate::query_result_cache::Lookup {
             owner_id: self.scope.owner_id,
             tenant_id: self.scope.tenant_id,
             schema_id: STORAGE_SCHEMA_VERSION,
             operation,
             payload,
-        })?;
+        };
+        let cached = if operation == "conversation.search" {
+            if self
+                .search_projection
+                .as_ref()
+                .is_none_or(|projection| projection.is_poisoned())
+            {
+                return None;
+            }
+            self.dispatch_bindings
+                .published_search
+                .as_ref()?
+                .try_cached(lookup)?
+        } else {
+            self.dispatch_bindings
+                .published_queries
+                .as_ref()?
+                .try_cached(lookup)?
+        };
         // Empty/cold keys pay only the optional cache lookup. Health is still
         // mandatory before admission and before any cached bytes can escape.
         if self.database.is_poisoned()
@@ -538,12 +567,86 @@ impl EmbeddedRuntime {
                 | "conversation.get"
                 | "conversation.list"
                 | "conversation.count"
+                | "conversation.search"
                 | "turn.get"
                 | "turn.list"
                 | "turn.sync.snapshot"
         );
         if !eligible || payload.len() > crate::protocol::MAX_PAYLOAD_BYTES {
             return Err((operation, payload));
+        }
+        if operation == "conversation.search" {
+            let Some(published_search) = self.dispatch_bindings.published_search.as_ref() else {
+                return Err((operation, payload));
+            };
+            let Some(tenant_id) = self.scope.tenant_id else {
+                return Err((operation, payload));
+            };
+            if self.database.is_poisoned()
+                || self
+                    .search_projection
+                    .as_ref()
+                    .is_none_or(|projection| projection.is_poisoned())
+                || self.closed.try_lock().ok().is_none_or(|closed| *closed)
+                || self.dispatch_bindings.wal_barrier.is_none()
+                || !transport_is_healthy()
+            {
+                return Err((operation, payload));
+            }
+            let now_ms = now_unix_ms();
+            let started = crate::request_profile::enabled().then(std::time::Instant::now);
+            let request = Request {
+                correlation_id: [1; 16],
+                deadline_unix_ms,
+                owner_id: self.scope.owner_id,
+                tenant_id: self.scope.tenant_id,
+                command_id: None,
+                schema_id: STORAGE_SCHEMA_VERSION,
+                operation,
+                payload,
+            };
+            let Some((admitted_op, remaining_millis)) = self.session.admit_borrowed_query(
+                self.scope.owner_id,
+                self.scope.tenant_id,
+                STORAGE_SCHEMA_VERSION,
+                &request.operation,
+                request.payload.len(),
+                deadline_unix_ms,
+                now_ms,
+            ) else {
+                return Err((request.operation, request.payload));
+            };
+            let executed = published_search.try_with_cache_only(
+                tenant_id,
+                self.scope.owner_id,
+                |snapshot, replica, pending| {
+                    let admitted = crate::semantic::AdmittedRequest {
+                        request: &request,
+                        operation: admitted_op,
+                        remaining_millis,
+                    };
+                    let payload_bytes =
+                        crate::semantic_executor::execute_search_admitted_on_database(
+                            &replica, true, pending, admitted, now_ms,
+                        )
+                        .ok()?;
+                    published_search.remember(&request, snapshot, &payload_bytes, pending);
+                    Some(encode_ok_envelope(&payload_bytes))
+                },
+            );
+            let Some(encoded) = executed else {
+                return Err((request.operation, request.payload));
+            };
+            crate::fsync_stats::note_foreground_request();
+            let _queue = crate::request_profile::QueueContext::completed_inline();
+            let mut profile = started.and_then(|start| {
+                crate::request_profile::RequestGuard::start_at(&request.operation, start)
+            });
+            if let Some(profile) = profile.as_mut() {
+                profile.finish("ok");
+            }
+            drop(profile);
+            return Ok(Ok(encoded));
         }
         let Some(view) = self.dispatch_bindings.published_queries.as_ref() else {
             return Err((operation, payload));

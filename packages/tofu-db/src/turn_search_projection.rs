@@ -33,6 +33,9 @@ mod generation_dictionary;
 #[path = "turn_search_query.rs"]
 mod query;
 pub use query::ConversationSearchPage;
+pub(crate) use query::{
+    search_page_with_coverage_in_database, ConversationSearchPageWithCoverage,
+};
 
 const HEADER_NAMESPACE: &str = "search_header_v1";
 const ACTIVE_NAMESPACE: &str = "search_active_v1";
@@ -552,6 +555,71 @@ fn reserved_header_bytes(encoded_bytes: usize, id_bytes: usize) -> io::Result<u6
         .ok_or_else(|| {
             crate::resource_exhaustion::accounting_overflow("search header reservation overflow")
         })
+}
+
+enum HeaderBloomPrecheck<'a> {
+    Rejected {
+        updated_at_ms: u64,
+        chunk_count: u64,
+        conversation_id: &'a str,
+    },
+    Matched(Header),
+}
+
+/// Single-pass header validation with optional zero-allocation bloom pre-check.
+/// Performs identical framing, UTF-8, scope-length, trailing-byte, and key
+/// validation as `decode_header` + `header_key_matches`, skipping all three
+/// `String` allocations when `bloom_bits` rejects the header.
+fn decode_header_with_bloom_precheck<'a>(
+    stored_key: &[u8],
+    mut input: &'a [u8],
+    bloom_bits: Option<&[usize]>,
+) -> io::Result<HeaderBloomPrecheck<'a>> {
+    if input.first().copied() != Some(FORMAT_VERSION) {
+        return Err(invalid_data("search header version is unsupported"));
+    }
+    input = &input[1..];
+    let updated_at_ms = take_u64(&mut input)?;
+    let revision = take_u64(&mut input)?;
+    let item_bytes = take_u64(&mut input)?;
+    let incomplete_items = take_u64(&mut input)?;
+    let chunk_count = take_u64(&mut input)?;
+    let built_generation = take_u64(&mut input)?;
+    let conversation_id = read_str(&mut input)?;
+    let scope = read_str(&mut input)?;
+    let title = read_str(&mut input)?;
+    if input.len() < BLOOM_BYTES {
+        return Err(invalid_data("search conversation bloom is truncated"));
+    }
+    let bloom_slice: &[u8; BLOOM_BYTES] = input[..BLOOM_BYTES].try_into().unwrap();
+    finish_decode(&input[BLOOM_BYTES..])?;
+    if scope.is_empty() || scope.len() > MAX_GENERATION_BYTES {
+        return Err(invalid_data("search header scope is malformed"));
+    }
+    if !header_key_matches(stored_key, updated_at_ms, conversation_id) {
+        return Err(invalid_data("search header order key is malformed"));
+    }
+    if let Some(bits) = bloom_bits {
+        if !bloom_might_contain(bloom_slice, bits) {
+            return Ok(HeaderBloomPrecheck::Rejected {
+                updated_at_ms,
+                chunk_count,
+                conversation_id,
+            });
+        }
+    }
+    Ok(HeaderBloomPrecheck::Matched(Header {
+        conversation_id: conversation_id.to_owned(),
+        scope: scope.to_owned(),
+        revision,
+        updated_at_ms,
+        title: title.to_owned(),
+        item_bytes,
+        incomplete_items,
+        chunk_count,
+        built_generation,
+        bloom: *bloom_slice,
+    }))
 }
 
 fn decode_header(mut input: &[u8]) -> io::Result<Header> {
@@ -1306,6 +1374,74 @@ fn check_search_stop(
     Ok(())
 }
 
+fn owner_binding_in_db(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+) -> io::Result<Vec<u8>> {
+    let stored_key = key(transaction, "search_format", b"version")?;
+    let value = database
+        .entity_get(transaction, &stored_key)?
+        .unwrap_or_default();
+    Ok(value.get(2..).unwrap_or_default().to_vec())
+}
+
+fn owner_indexing_in_db(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+) -> io::Result<bool> {
+    let stored_key = key(transaction, USAGE_NAMESPACE, b"indexing")?;
+    Ok(database
+        .entity_get(transaction, &stored_key)?
+        .as_deref()
+        != Some(&[0]))
+}
+
+fn load_text_in_db(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    meta: &TurnMeta,
+) -> io::Result<String> {
+    if meta.chunk_count == 1 {
+        let chunk_key = turn_text_key(
+            transaction,
+            &meta.conversation_id,
+            &meta.scope,
+            meta.ordinal,
+            &meta.turn_id,
+            meta.chunk_index,
+            0,
+        )?;
+        let bytes = database
+            .entity_get(transaction, &chunk_key)?
+            .ok_or_else(|| invalid_data("search projection text chunk is missing"))?;
+        if bytes.len() > MAX_SEARCH_TEXT_BYTES {
+            return Err(invalid_data("search projection text exceeds its bound"));
+        }
+        return String::from_utf8(bytes)
+            .map_err(|_| invalid_data("search projection text is not UTF-8"));
+    }
+    let mut text = Vec::new();
+    for chunk in 0..meta.chunk_count {
+        let chunk_key = turn_text_key(
+            transaction,
+            &meta.conversation_id,
+            &meta.scope,
+            meta.ordinal,
+            &meta.turn_id,
+            meta.chunk_index,
+            chunk,
+        )?;
+        let bytes = database
+            .entity_get(transaction, &chunk_key)?
+            .ok_or_else(|| invalid_data("search projection text chunk is missing"))?;
+        text.extend_from_slice(&bytes);
+        if text.len() > MAX_SEARCH_TEXT_BYTES {
+            return Err(invalid_data("search projection text exceeds its bound"));
+        }
+    }
+    String::from_utf8(text).map_err(|_| invalid_data("search projection text is not UTF-8"))
+}
+
 impl OpenTurnSearchProjection {
     pub(crate) fn install_stop(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         self.stop = Some(stop);
@@ -1323,6 +1459,12 @@ impl OpenTurnSearchProjection {
         self.admission_source.is_none() || self.admitted_owners.contains(&(tenant, owner))
     }
 
+    pub(crate) fn admission_snapshot(
+        &self,
+    ) -> (Option<uuid::Uuid>, std::collections::BTreeSet<(u64, u64)>) {
+        (self.admission_source, self.admitted_owners.clone())
+    }
+
     /// Graceful-stop hook mirroring the main authority: merge any pending
     /// overlay deltas, then retire the projection engine's active WAL
     /// window so the next daemon open does not replay it.
@@ -1338,29 +1480,12 @@ impl OpenTurnSearchProjection {
         self.database.set_wal_durability(durability)
     }
 
-    pub(crate) fn owner_binding_in(
-        &self,
-        transaction: &mut AuthorityTransaction,
-    ) -> io::Result<Vec<u8>> {
-        let stored_key = key(transaction, "search_format", b"version")?;
-        let value = self
-            .database
-            .entity_get(transaction, &stored_key)?
-            .unwrap_or_default();
-        Ok(value.get(2..).unwrap_or_default().to_vec())
-    }
-
     pub(crate) fn owner_indexing(&self, tenant: u64, owner: u64) -> io::Result<bool> {
         if !self.owner_admitted(tenant, owner) {
             return Ok(true);
         }
         let mut transaction = self.database.begin(tenant, owner)?;
-        let stored_key = key(&transaction, USAGE_NAMESPACE, b"indexing")?;
-        Ok(self
-            .database
-            .entity_get(&mut transaction, &stored_key)?
-            .as_deref()
-            != Some(&[0]))
+        owner_indexing_in_db(&self.database, &mut transaction)
     }
 
     pub(crate) fn set_owner_indexing(
@@ -2833,47 +2958,7 @@ impl OpenTurnSearchProjection {
         transaction: &mut AuthorityTransaction,
         meta: &TurnMeta,
     ) -> io::Result<String> {
-        if meta.chunk_count == 1 {
-            let chunk_key = turn_text_key(
-                transaction,
-                &meta.conversation_id,
-                &meta.scope,
-                meta.ordinal,
-                &meta.turn_id,
-                meta.chunk_index,
-                0,
-            )?;
-            let bytes = self
-                .database
-                .entity_get(transaction, &chunk_key)?
-                .ok_or_else(|| invalid_data("search projection text chunk is missing"))?;
-            if bytes.len() > MAX_SEARCH_TEXT_BYTES {
-                return Err(invalid_data("search projection text exceeds its bound"));
-            }
-            return String::from_utf8(bytes)
-                .map_err(|_| invalid_data("search projection text is not UTF-8"));
-        }
-        let mut text = Vec::new();
-        for chunk in 0..meta.chunk_count {
-            let chunk_key = turn_text_key(
-                transaction,
-                &meta.conversation_id,
-                &meta.scope,
-                meta.ordinal,
-                &meta.turn_id,
-                meta.chunk_index,
-                chunk,
-            )?;
-            let bytes = self
-                .database
-                .entity_get(transaction, &chunk_key)?
-                .ok_or_else(|| invalid_data("search projection text chunk is missing"))?;
-            text.extend_from_slice(&bytes);
-            if text.len() > MAX_SEARCH_TEXT_BYTES {
-                return Err(invalid_data("search projection text exceeds its bound"));
-            }
-        }
-        String::from_utf8(text).map_err(|_| invalid_data("search projection text is not UTF-8"))
+        load_text_in_db(&self.database, transaction, meta)
     }
 }
 
@@ -4708,3 +4793,4 @@ mod shutdown_checkpoint_tests {
 
 // Public runtime owns capacity admission and retryable deferred opening.
 pub use crate::turn_search_runtime::TurnSearchProjection;
+pub(crate) use crate::turn_search_runtime::PublishedSearchView;

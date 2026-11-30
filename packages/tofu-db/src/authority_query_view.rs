@@ -75,6 +75,9 @@ pub(crate) struct CachedQueryResult {
     response: Arc<crate::transaction_ir::IrResponse>,
 }
 impl CachedQueryResult {
+    pub(crate) fn from_response(response: Arc<crate::transaction_ir::IrResponse>) -> Self {
+        Self { response }
+    }
     pub(crate) fn into_response(self) -> crate::transaction_ir::IrResponse {
         (*self.response).clone()
     }
@@ -102,6 +105,19 @@ impl PublishedQueryView {
             return None;
         }
         Some(CachedQueryResult { response })
+    }
+    pub(crate) fn is_healthy_current_snapshot(
+        &self,
+        expected: crate::entity::EntitySnapshot,
+    ) -> bool {
+        self.options.try_read().is_ok()
+            && self
+                .entities
+                .with_healthy_current_snapshot(|snapshot| snapshot == expected)
+                .unwrap_or(false)
+    }
+    pub(crate) fn query_cache_capacity(&self) -> usize {
+        self.results.capacity()
     }
     pub(crate) fn remember(
         &self,

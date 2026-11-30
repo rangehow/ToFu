@@ -14,7 +14,7 @@ use uuid::Uuid;
 #[path = "authority_query_view.rs"]
 mod query_view;
 pub use query_view::PublishedQueryObserver;
-pub(crate) use query_view::PublishedQueryView;
+pub(crate) use query_view::{CachedQueryResult, PublishedQueryView};
 
 use crate::authority_gc::{
     AuthorityGarbageCollectionBudget, AuthorityGarbageCollectionMetrics,

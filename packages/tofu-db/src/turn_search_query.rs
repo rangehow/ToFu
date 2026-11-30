@@ -114,6 +114,60 @@ pub struct ConversationSearchPage {
     pub incomplete: bool,
 }
 
+pub(crate) struct ConversationSearchPageWithCoverage {
+    pub page: ConversationSearchPage,
+    pub source_incomplete: bool,
+    pub owner_indexing_durable: bool,
+}
+
+fn cow_to_lowercase(value: &str) -> std::borrow::Cow<'_, str> {
+    if value
+        .bytes()
+        .all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
+    {
+        std::borrow::Cow::Borrowed(value)
+    } else {
+        std::borrow::Cow::Owned(value.to_lowercase())
+    }
+}
+
+fn set_after(after: &mut Option<(u64, String)>, updated_at_ms: u64, conversation_id: &str) {
+    match after {
+        Some((ts, id)) => {
+            *ts = updated_at_ms;
+            id.clear();
+            id.push_str(conversation_id);
+        }
+        None => *after = Some((updated_at_ms, conversation_id.to_owned())),
+    }
+}
+
+fn finish_with_coverage(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    include_coverage: bool,
+    page: ConversationSearchPage,
+) -> io::Result<ConversationSearchPageWithCoverage> {
+    if !include_coverage {
+        return Ok(ConversationSearchPageWithCoverage {
+            page,
+            source_incomplete: false,
+            owner_indexing_durable: false,
+        });
+    }
+    let source_incomplete = partial_count(database, transaction)? > 0;
+    let owner_indexing_durable = if source_incomplete || page.incomplete {
+        false
+    } else {
+        owner_indexing_in_db(database, transaction)?
+    };
+    Ok(ConversationSearchPageWithCoverage {
+        page,
+        source_incomplete,
+        owner_indexing_durable,
+    })
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Continuation {
@@ -250,6 +304,456 @@ fn rank(meta: &TurnMeta, phrase: bool) -> (bool, bool, bool, u64, &str, u32) {
     )
 }
 
+pub(crate) fn search_page_with_coverage_in_database(
+    database: &AuthorityDatabase,
+    owner_admitted: bool,
+    request: &ConversationSearchRequest,
+    cursor: Option<&str>,
+    include_coverage: bool,
+    mut deadline_elapsed: impl FnMut() -> bool,
+) -> io::Result<ConversationSearchPageWithCoverage> {
+    let query = normalize(request)?;
+
+    if !owner_admitted {
+        return Ok(ConversationSearchPageWithCoverage {
+            page: ConversationSearchPage {
+                items: Vec::new(),
+                next_cursor: None,
+                incomplete: false,
+            },
+            source_incomplete: false,
+            owner_indexing_durable: true,
+        });
+    }
+    let mut words: Vec<&str> = Vec::new();
+    for word in query.split_whitespace() {
+        if !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    let all_bits = u32::MAX.checked_shr(32 - words.len() as u32).unwrap_or(0);
+    let word_blooms: Vec<_> = words.iter().map(|word| bloom_query_bits(word)).collect();
+    // One snapshot per query: search, cursor binding, and page coverage all
+    // read the exact same transaction snapshot (1 begin instead of 3).
+    let mut transaction = database.begin(request.tenant_id, request.owner_user_id)?;
+    let binding = digest(
+        b"tofu-db:conversation-search:cursor:v2\0",
+        &[
+            database.authority_uuid().as_bytes(),
+            &owner_binding_in_db(database, &mut transaction)?,
+            &request.tenant_id.to_be_bytes(),
+            &request.owner_user_id.to_be_bytes(),
+            query.as_bytes(),
+        ],
+    );
+    let mut state = continuation(cursor, URL_SAFE.encode(binding), all_bits)?;
+    let mut items = Vec::new();
+    if query.chars().count() < 2 {
+        return finish_with_coverage(
+            database,
+            &mut transaction,
+            include_coverage,
+            ConversationSearchPage {
+                items,
+                next_cursor: None,
+                incomplete: false,
+            },
+        );
+    }
+    // The posting index serves candidate sets only in its READY state;
+    // every other state (legacy store, post-wipe backfill, budget-degraded)
+    // takes the exact legacy full-walk path. Conversation generations
+    // whose emission overflowed a write bound are always candidates.
+    let mut gram_index_ready =
+        read_gram_state(database, &mut transaction)? == Some(GRAM_STATE_READY);
+    let mut gram_excluded: HashSet<u64> = HashSet::new();
+    if gram_index_ready {
+        let (start, end) = EntityKey::prefix_range(
+            request.tenant_id,
+            request.owner_user_id,
+            GRAM_EXCLUSION_NAMESPACE,
+            b"",
+        )?;
+        let rows = database.entity_scan(
+            &mut transaction,
+            &start,
+            &end,
+            GRAM_EXCLUSION_SCAN_CAP,
+        )?;
+        if rows.len() == GRAM_EXCLUSION_SCAN_CAP {
+            // Too many excluded generations to trust the index: walk.
+            gram_index_ready = false;
+        }
+        for (stored_key, _) in &rows {
+            let raw = stored_key.key_bytes();
+            if raw.len() != 32 {
+                return Err(invalid_data("search gram exclusion key is malformed"));
+            }
+            gram_excluded.insert(u64::from_be_bytes(raw[..8].try_into().unwrap()));
+        }
+    }
+    let conversation_blooms = [
+        bloom_query_bits(query.as_str()),
+        words
+            .iter()
+            .flat_map(|word| bloom_query_bits(word))
+            .collect::<Vec<_>>(),
+    ];
+    let mut gram_sets: [Option<Option<HashSet<u64>>>; 2] = [None, None];
+    #[cfg(test)]
+    let mut generation_meta_scans = 0_usize;
+    let mut gram_budget = GRAM_POSTING_READ_BUDGET;
+    let mut barren = 0usize;
+    let mut headers_read = 0;
+    let mut chunks_read = 0;
+    let mut headers: VecDeque<(EntityKey, Vec<u8>)> = VecDeque::new();
+    let mut headers_exhausted = false;
+    while state.phase <= u8::from(words.len() > 1) {
+        deadline(&mut deadline_elapsed)?;
+        if headers_read >= CANDIDATE_SCAN_PAGE || chunks_read >= CHUNK_SCAN_PAGE {
+            #[cfg(test)]
+            record_generation_scans(&generation_meta_scans);
+            let result_page = page(items, &state, true)?;
+            return finish_with_coverage(database, &mut transaction, include_coverage, result_page);
+        }
+        let mut bloom_already_checked = false;
+        let header = if state.pending.is_some() {
+            chunks_read = 0;
+            let (time, id) = state.after.as_ref().unwrap();
+            let stored_key = header_key(&transaction, *time, id)?;
+            let raw = database.entity_get(&mut transaction, &stored_key)?;
+            match raw {
+                Some(raw) => decode_header(&raw)?,
+                None => {
+                    let active_key = active_key(&transaction, id)?;
+                    let raw = database.entity_get(&mut transaction, &active_key)?;
+                    match raw {
+                        Some(raw) => {
+                            let header = decode_header(&raw)?;
+                            state.pending = None;
+                            state.after = None;
+                            chunks_read = 0;
+                            header
+                        }
+                        None => {
+                            state.pending = None;
+                            continue;
+                        }
+                    }
+                }
+            }
+        } else if let Some((stored_key, raw)) = headers.pop_front() {
+            let phase = usize::from(state.phase);
+            let bloom_bits = gram_index_ready.then_some(conversation_blooms[phase].as_slice());
+            match decode_header_with_bloom_precheck(stored_key.key_bytes(), &raw, bloom_bits)? {
+                HeaderBloomPrecheck::Rejected {
+                    updated_at_ms,
+                    chunk_count,
+                    conversation_id,
+                } => {
+                    headers_read += 1;
+                    chunks_read = chunks_read
+                        .saturating_add(usize::try_from(chunk_count).unwrap_or(usize::MAX));
+                    state.pending = None;
+                    set_after(&mut state.after, updated_at_ms, conversation_id);
+                    barren += 1;
+                    continue;
+                }
+                HeaderBloomPrecheck::Matched(header) => {
+                    bloom_already_checked = bloom_bits.is_some();
+                    header
+                }
+            }
+        } else if headers_exhausted {
+            state.phase += 1;
+            state.after = None;
+            headers_exhausted = false;
+            barren = 0;
+            continue;
+        } else {
+            let (mut start, end) = EntityKey::prefix_range(
+                request.tenant_id,
+                request.owner_user_id,
+                HEADER_NAMESPACE,
+                b"",
+            )?;
+            if let Some((time, id)) = &state.after {
+                let mut next = header_key(&transaction, *time, id)?.key_bytes().to_vec();
+                next.push(0);
+                start = key(&transaction, HEADER_NAMESPACE, &next)?;
+            }
+            let batch = HEADER_SCAN_BATCH.min(CANDIDATE_SCAN_PAGE - headers_read);
+            let rows = database.entity_scan(&mut transaction, &start, &end, batch)?;
+            headers_exhausted = rows.len() < batch;
+            headers.extend(rows);
+            continue;
+        };
+        headers_read += 1;
+        let binding = header.generation();
+        if gram_index_ready
+            && state
+                .pending
+                .as_ref()
+                .is_none_or(|pending| pending.generation != binding)
+        {
+            let phase = usize::from(state.phase);
+            if !bloom_already_checked
+                && !bloom_might_contain(&header.bloom, &conversation_blooms[phase])
+            {
+                chunks_read = chunks_read
+                    .saturating_add(usize::try_from(header.chunk_count).unwrap_or(usize::MAX));
+                state.pending = None;
+                set_after(&mut state.after, header.updated_at_ms, &header.conversation_id);
+                barren += 1;
+                continue;
+            }
+            if gram_sets[phase].is_none() && barren >= GRAM_ACTIVATE_AFTER_BARREN {
+                let terms: &[&str] = if phase == 0 {
+                    &[query.as_str()]
+                } else {
+                    &words
+                };
+                gram_sets[phase] = Some(gram_candidate_set(
+                    database,
+                    &mut transaction,
+                    terms,
+                    &mut gram_budget,
+                    &mut deadline_elapsed,
+                )?);
+            }
+            if let Some(candidates) = gram_sets[phase].as_ref().and_then(|set| set.as_ref()) {
+                let skip = if candidates.is_empty() && gram_excluded.is_empty() {
+                    true
+                } else {
+                    let digest = scope_digest(&header.conversation_id, &header.scope);
+                    let fingerprint = u64::from_be_bytes(digest[..8].try_into().unwrap());
+                    let scope_id = generation_dictionary::lookup(
+                        database,
+                        &mut transaction,
+                        &digest,
+                    )?
+                    .ok_or_else(|| invalid_data("published search scope has no stable ID"))?;
+                    !gram_excluded.contains(&fingerprint) && !candidates.contains(&scope_id)
+                };
+                if skip {
+                    chunks_read = chunks_read.saturating_add(
+                        usize::try_from(header.chunk_count).unwrap_or(usize::MAX),
+                    );
+                    state.pending = None;
+                    set_after(&mut state.after, header.updated_at_ms, &header.conversation_id);
+                    continue;
+                }
+            }
+        }
+        let title = cow_to_lowercase(&header.title);
+        let title_hit = title.contains(&query);
+        let id_hit = cow_to_lowercase(&header.conversation_id).contains(&query);
+        let mut pending = state
+            .pending
+            .take()
+            .filter(|p| p.generation == binding)
+            .unwrap_or_else(|| Pending {
+                generation: binding.clone(),
+                mask: words.iter().enumerate().fold(0, |bits, (i, word)| {
+                    bits | (u32::from(title.contains(word)) << i)
+                }),
+                ..Default::default()
+            });
+        set_after(&mut state.after, header.updated_at_ms, &header.conversation_id);
+        let mut best: Option<(TurnMeta, String, Option<String>, bool)> = None;
+        if !pending.best.is_empty() {
+            let (meta, text, lower, phrase) = cursor_chunk_in(
+                database,
+                &mut transaction,
+                &header,
+                &pending.best,
+                &query,
+                words[0],
+            )?;
+            best = Some((meta, text, lower, phrase));
+        }
+        let mut complete = title_hit || id_hit || !header.has_chunks();
+        pending.phrase |= title_hit || id_hit;
+        while !complete {
+            deadline(&mut deadline_elapsed)?;
+            let budget = CHUNK_SCAN_BATCH.min(CHUNK_SCAN_PAGE - chunks_read);
+            if budget == 0 {
+                state.pending = Some(pending);
+                #[cfg(test)]
+                record_generation_scans(&generation_meta_scans);
+                let result_page = page(items, &state, true)?;
+                return finish_with_coverage(
+                    database,
+                    &mut transaction,
+                    include_coverage,
+                    result_page,
+                );
+            }
+            let (mut start, end) = scope_range(
+                &transaction,
+                TURN_META_NAMESPACE,
+                &header.conversation_id,
+                &header.scope,
+            )?;
+            if !pending.after.is_empty() {
+                if !pending
+                    .after
+                    .starts_with(&scope_prefix(&header.conversation_id, &header.scope))
+                {
+                    return Err(invalid_input("search cursor escaped its scope"));
+                }
+                let mut next = pending.after.clone();
+                next.push(0);
+                start = key(&transaction, TURN_META_NAMESPACE, &next)?;
+            }
+            #[cfg(test)]
+            {
+                generation_meta_scans += 1;
+            }
+            let rows = database.entity_scan(&mut transaction, &start, &end, budget)?;
+            chunks_read += rows.len();
+            for (stored_key, raw) in &rows {
+                deadline(&mut deadline_elapsed)?;
+                if !meta_bloom_precheck(
+                    raw,
+                    &header.conversation_id,
+                    &header.scope,
+                    &word_blooms,
+                )? {
+                    continue;
+                }
+                let meta = decode_meta(raw)?;
+                let text = load_text_in_db(database, &mut transaction, &meta)?;
+                let lowered_owned = if text
+                    .bytes()
+                    .all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
+                {
+                    None
+                } else {
+                    Some(text.to_lowercase())
+                };
+                let lowered: &str = lowered_owned.as_deref().unwrap_or(&text);
+                let phrase = lowered.contains(&query);
+                pending.phrase |= phrase;
+                for (i, word) in words.iter().enumerate() {
+                    pending.mask |= u32::from(lowered.contains(word)) << i;
+                }
+                if (phrase || lowered.contains(words[0]))
+                    && best.as_ref().is_none_or(|(old, _, _, old_phrase)| {
+                        rank(&meta, phrase) < rank(old, *old_phrase)
+                    })
+                {
+                    pending.best = stored_key.key_bytes().to_vec();
+                    best = Some((meta, text, lowered_owned, phrase));
+                }
+            }
+            if let Some((last_key, _)) = rows.last() {
+                pending.after = last_key.key_bytes().to_vec();
+            }
+            complete = rows.len() < budget;
+        }
+        let matched = if state.phase == 0 {
+            pending.phrase
+        } else {
+            !pending.phrase && pending.mask == all_bits
+        };
+        if matched {
+            if title_hit || id_hit {
+                pending.best.clear();
+            }
+            let (snippet, role, match_field, turn) = if title_hit || (best.is_none() && !id_hit) {
+                (String::new(), None, "title".to_owned(), None)
+            } else if id_hit {
+                (header.conversation_id.clone(), None, "id".to_owned(), None)
+            } else {
+                let (meta, text, lowered_owned, phrase) = best.unwrap();
+                let lowered: &str = lowered_owned.as_deref().unwrap_or(&text);
+                let term = if phrase { query.as_str() } else { words[0] };
+                let turn = (!meta.turn_id.starts_with(ARCHIVED_SOURCE_PREFIX))
+                    .then_some((meta.turn_id, meta.ordinal));
+                (
+                    make_snippet_with_lower(&text, lowered, term, request.snippet_radius),
+                    Some(meta.role),
+                    meta.match_field,
+                    turn,
+                )
+            };
+            let (turn_id, ordinal) = turn.unzip();
+            items.push(ConversationSearchHit {
+                id: header.conversation_id,
+                snippet,
+                role,
+                match_field,
+                turn_id,
+                ordinal,
+            });
+        }
+        if items.len() >= request.limit {
+            #[cfg(test)]
+            {
+                record_generation_scans(&generation_meta_scans);
+            }
+            let result_page = page(items, &state, false)?;
+            return finish_with_coverage(database, &mut transaction, include_coverage, result_page);
+        }
+        if matched {
+            barren = 0;
+        } else {
+            barren += 1;
+        }
+    }
+    #[cfg(test)]
+    {
+        record_generation_scans(&generation_meta_scans);
+    }
+    finish_with_coverage(
+        database,
+        &mut transaction,
+        include_coverage,
+        ConversationSearchPage {
+            items,
+            next_cursor: None,
+            incomplete: false,
+        },
+    )
+}
+
+fn cursor_chunk_in(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    header: &Header,
+    raw_key: &[u8],
+    query: &str,
+    first: &str,
+) -> io::Result<(TurnMeta, String, Option<String>, bool)> {
+    if !raw_key.starts_with(&scope_prefix(&header.conversation_id, &header.scope)) {
+        return Err(invalid_input("search cursor escaped its scope"));
+    }
+    let stored_key = key(transaction, TURN_META_NAMESPACE, raw_key)?;
+    let raw = database
+        .entity_get(transaction, &stored_key)?
+        .ok_or_else(|| invalid_input("search cursor chunk is unavailable"))?;
+    let meta = decode_meta(&raw)?;
+    let text = load_text_in_db(database, transaction, &meta)?;
+    let lower_owned = if text
+        .bytes()
+        .all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
+    {
+        None
+    } else {
+        Some(text.to_lowercase())
+    };
+    let lower: &str = lower_owned.as_deref().unwrap_or(&text);
+    if meta.conversation_id != header.conversation_id
+        || meta.scope != header.scope
+        || !lower.contains(first)
+    {
+        return Err(invalid_input("search cursor chunk does not match"));
+    }
+    let phrase = lower.contains(query);
+    Ok((meta, text, lower_owned, phrase))
+}
+
 impl OpenTurnSearchProjection {
     pub fn search(
         &self,
@@ -272,417 +776,28 @@ impl OpenTurnSearchProjection {
         &self,
         request: &ConversationSearchRequest,
         cursor: Option<&str>,
-        mut deadline_elapsed: impl FnMut() -> bool,
+        deadline_elapsed: impl FnMut() -> bool,
     ) -> io::Result<ConversationSearchPage> {
-        let query = normalize(request)?;
-
-        if !self.owner_admitted(request.tenant_id, request.owner_user_id) {
-            return Ok(ConversationSearchPage {
-                items: Vec::new(),
-                next_cursor: None,
-                incomplete: false,
-            });
-        }
-        let mut words: Vec<&str> = Vec::new();
-        for word in query.split_whitespace() {
-            if !words.contains(&word) {
-                words.push(word);
-            }
-        }
-        let all_bits = u32::MAX.checked_shr(32 - words.len() as u32).unwrap_or(0);
-        let word_blooms: Vec<_> = words.iter().map(|word| bloom_query_bits(word)).collect();
-        // One snapshot per query: the search used to open a fresh
-        // transaction per scan batch (~40 begins per page, each paying
-        // witness setup plus an overlay merge view). A single read
-        // transaction is both cheaper and strictly more consistent —
-        // cursor paging semantics are unchanged (cursors are key-based,
-        // not snapshot-based). The cursor's owner binding rides the same
-        // snapshot instead of a separate transaction.
-        let mut transaction = self
-            .database
-            .begin(request.tenant_id, request.owner_user_id)?;
-        let binding = digest(
-            b"tofu-db:conversation-search:cursor:v2\0",
-            &[
-                self.database.authority_uuid().as_bytes(),
-                &self.owner_binding_in(&mut transaction)?,
-                &request.tenant_id.to_be_bytes(),
-                &request.owner_user_id.to_be_bytes(),
-                query.as_bytes(),
-            ],
-        );
-        let mut state = continuation(cursor, URL_SAFE.encode(binding), all_bits)?;
-        let mut items = Vec::new();
-        if query.chars().count() < 2 {
-            return Ok(ConversationSearchPage {
-                items,
-                next_cursor: None,
-                incomplete: false,
-            });
-        }
-        // The posting index serves candidate sets only in its READY state;
-        // every other state (legacy store, post-wipe backfill, budget-degraded)
-        // takes the exact legacy full-walk path. Conversation generations
-        // whose emission overflowed a write bound are always candidates.
-        let mut gram_index_ready =
-            read_gram_state(&self.database, &mut transaction)? == Some(GRAM_STATE_READY);
-        let mut gram_excluded: HashSet<u64> = HashSet::new();
-        if gram_index_ready {
-            let (start, end) = EntityKey::prefix_range(
-                request.tenant_id,
-                request.owner_user_id,
-                GRAM_EXCLUSION_NAMESPACE,
-                b"",
-            )?;
-            let rows = self.database.entity_scan(
-                &mut transaction,
-                &start,
-                &end,
-                GRAM_EXCLUSION_SCAN_CAP,
-            )?;
-            if rows.len() == GRAM_EXCLUSION_SCAN_CAP {
-                // Too many excluded generations to trust the index: walk.
-                gram_index_ready = false;
-            }
-            for (stored_key, _) in &rows {
-                let raw = stored_key.key_bytes();
-                if raw.len() != 32 {
-                    return Err(invalid_data("search gram exclusion key is malformed"));
-                }
-                gram_excluded.insert(u64::from_be_bytes(raw[..8].try_into().unwrap()));
-            }
-        }
-        let conversation_blooms = [
-            bloom_query_bits(query.as_str()),
-            words
-                .iter()
-                .flat_map(|word| bloom_query_bits(word))
-                .collect::<Vec<_>>(),
-        ];
-        let mut gram_sets: [Option<Option<HashSet<u64>>>; 2] = [None, None];
-        #[cfg(test)]
-        let mut generation_meta_scans = 0_usize;
-        let mut gram_budget = GRAM_POSTING_READ_BUDGET;
-        // Lazy activation: a candidate set is computed only after this many
-        // consecutive conversations in the current phase matched nothing.
-        // Queries that match early and often (the walk is already optimal
-        // there) never pay for the index; barren queries activate it after a
-        // handful of conversations and skip the rest.
-        let mut barren = 0usize;
-        let mut headers_read = 0;
-        let mut chunks_read = 0;
-        let mut headers = VecDeque::new();
-        let mut headers_exhausted = false;
-        while state.phase <= u8::from(words.len() > 1) {
-            deadline(&mut deadline_elapsed)?;
-            if headers_read >= CANDIDATE_SCAN_PAGE || chunks_read >= CHUNK_SCAN_PAGE {
-                #[cfg(test)]
-                record_generation_scans(&generation_meta_scans);
-                return page(items, &state, true);
-            }
-            let header = if state.pending.is_some() {
-                chunks_read = 0;
-                let (time, id) = state.after.as_ref().unwrap();
-                let stored_key = header_key(&transaction, *time, id)?;
-                let raw = self.database.entity_get(&mut transaction, &stored_key)?;
-                match raw {
-                    Some(raw) => decode_header(&raw)?,
-                    None => {
-                        let active_key = active_key(&transaction, id)?;
-                        let raw = self.database.entity_get(&mut transaction, &active_key)?;
-                        match raw {
-                            Some(raw) => {
-                                let header = decode_header(&raw)?;
-                                state.pending = None;
-                                state.after = None;
-                                chunks_read = 0;
-                                header
-                            }
-                            None => {
-                                state.pending = None;
-                                continue;
-                            }
-                        }
-                    }
-                }
-            } else if let Some(header) = headers.pop_front() {
-                header
-            } else if headers_exhausted {
-                state.phase += 1;
-                state.after = None;
-                headers_exhausted = false;
-                barren = 0;
-                continue;
-            } else {
-                let (mut start, end) = EntityKey::prefix_range(
-                    request.tenant_id,
-                    request.owner_user_id,
-                    HEADER_NAMESPACE,
-                    b"",
-                )?;
-                if let Some((time, id)) = &state.after {
-                    let mut next = header_key(&transaction, *time, id)?.key_bytes().to_vec();
-                    next.push(0);
-                    start = key(&transaction, HEADER_NAMESPACE, &next)?;
-                }
-                let batch = HEADER_SCAN_BATCH.min(CANDIDATE_SCAN_PAGE - headers_read);
-                let rows = self
-                    .database
-                    .entity_scan(&mut transaction, &start, &end, batch)?;
-                headers_exhausted = rows.len() < batch;
-                for (stored_key, raw) in rows {
-                    let header = decode_header(&raw)?;
-                    if !header_key_matches(
-                        stored_key.key_bytes(),
-                        header.updated_at_ms,
-                        &header.conversation_id,
-                    ) {
-                        return Err(invalid_data("search header order key is malformed"));
-                    }
-                    headers.push_back(header);
-                }
-                continue;
-            };
-            headers_read += 1;
-            // Gram-posting candidate filter. A conversation outside this
-            // phase's candidate set cannot satisfy the phase predicate:
-            // phase-0 requires the phrase (whose every gram was emitted)
-            // in the title, id, or one chunk; phase-1 requires every word
-            // (again with every gram emitted) somewhere across them. The
-            // namespace is never opened. Its exact chunk count is already in
-            // the header, preserving scan-page budgets without metadata reads.
-            let binding = header.generation();
-            if gram_index_ready
-                && state
-                    .pending
-                    .as_ref()
-                    .is_none_or(|pending| pending.generation != binding)
-            {
-                let phase = usize::from(state.phase);
-                if !bloom_might_contain(&header.bloom, &conversation_blooms[phase]) {
-                    chunks_read = chunks_read
-                        .saturating_add(usize::try_from(header.chunk_count).unwrap_or(usize::MAX));
-                    state.pending = None;
-                    state.after = Some((header.updated_at_ms, header.conversation_id.clone()));
-                    barren += 1;
-                    continue;
-                }
-                if gram_sets[phase].is_none() && barren >= GRAM_ACTIVATE_AFTER_BARREN {
-                    let terms: &[&str] = if phase == 0 {
-                        &[query.as_str()]
-                    } else {
-                        &words
-                    };
-                    gram_sets[phase] = Some(gram_candidate_set(
-                        &self.database,
-                        &mut transaction,
-                        terms,
-                        &mut gram_budget,
-                        &mut deadline_elapsed,
-                    )?);
-                }
-                if let Some(candidates) = gram_sets[phase].as_ref().and_then(|set| set.as_ref()) {
-                    let skip = if candidates.is_empty() && gram_excluded.is_empty() {
-                        true
-                    } else {
-                        let digest = scope_digest(&header.conversation_id, &header.scope);
-                        let fingerprint = u64::from_be_bytes(digest[..8].try_into().unwrap());
-                        let scope_id = generation_dictionary::lookup(
-                            &self.database,
-                            &mut transaction,
-                            &digest,
-                        )?
-                        .ok_or_else(|| invalid_data("published search scope has no stable ID"))?;
-                        !gram_excluded.contains(&fingerprint) && !candidates.contains(&scope_id)
-                    };
-                    if skip {
-                        chunks_read = chunks_read.saturating_add(
-                            usize::try_from(header.chunk_count).unwrap_or(usize::MAX),
-                        );
-                        state.pending = None;
-                        state.after = Some((header.updated_at_ms, header.conversation_id.clone()));
-                        continue;
-                    }
-                }
-            }
-            let title = header.title.to_lowercase();
-            let title_hit = title.contains(&query);
-            let id_hit = header.conversation_id.to_lowercase().contains(&query);
-            let mut pending = state
-                .pending
-                .take()
-                .filter(|p| p.generation == binding)
-                .unwrap_or_else(|| Pending {
-                    generation: binding.clone(),
-                    mask: words.iter().enumerate().fold(0, |bits, (i, word)| {
-                        bits | (u32::from(title.contains(word)) << i)
-                    }),
-                    ..Default::default()
-                });
-            state.after = Some((header.updated_at_ms, header.conversation_id.clone()));
-            let mut best: Option<(TurnMeta, String, String, bool)> = None;
-            if !pending.best.is_empty() {
-                best =
-                    Some(self.cursor_chunk(request, &header, &pending.best, &query, words[0])?);
-            }
-            let mut complete = title_hit || id_hit || !header.has_chunks();
-            pending.phrase |= title_hit || id_hit;
-            while !complete {
-                deadline(&mut deadline_elapsed)?;
-                let budget = CHUNK_SCAN_BATCH.min(CHUNK_SCAN_PAGE - chunks_read);
-                if budget == 0 {
-                    state.pending = Some(pending);
-                    #[cfg(test)]
-                    record_generation_scans(&generation_meta_scans);
-                    return page(items, &state, true);
-                }
-                let (mut start, end) = scope_range(
-                    &transaction,
-                    TURN_META_NAMESPACE,
-                    &header.conversation_id,
-                    &header.scope,
-                )?;
-                if !pending.after.is_empty() {
-                    if !pending
-                        .after
-                        .starts_with(&scope_prefix(&header.conversation_id, &header.scope))
-                    {
-                        return Err(invalid_input("search cursor escaped its scope"));
-                    }
-                    let mut next = pending.after.clone();
-                    next.push(0);
-                    start = key(&transaction, TURN_META_NAMESPACE, &next)?;
-                }
-                #[cfg(test)]
-                {
-                    generation_meta_scans += 1;
-                }
-                let rows = self
-                    .database
-                    .entity_scan(&mut transaction, &start, &end, budget)?;
-                chunks_read += rows.len();
-                for (stored_key, raw) in &rows {
-                    deadline(&mut deadline_elapsed)?;
-                    if !meta_bloom_precheck(
-                        raw,
-                        &header.conversation_id,
-                        &header.scope,
-                        &word_blooms,
-                    )? {
-                        continue;
-                    }
-                    let meta = decode_meta(raw)?;
-                    let text = self.load_text(&mut transaction, &meta)?;
-                    let lowered = text.to_lowercase();
-                    let phrase = lowered.contains(&query);
-                    pending.phrase |= phrase;
-                    for (i, word) in words.iter().enumerate() {
-                        pending.mask |= u32::from(lowered.contains(word)) << i;
-                    }
-                    if (phrase || lowered.contains(words[0]))
-                        && best.as_ref().is_none_or(|(old, _, _, old_phrase)| {
-                            rank(&meta, phrase) < rank(old, *old_phrase)
-                        })
-                    {
-                        pending.best = stored_key.key_bytes().to_vec();
-                        best = Some((meta, text, lowered, phrase));
-                    }
-                }
-                if let Some((last_key, _)) = rows.last() {
-                    pending.after = last_key.key_bytes().to_vec();
-                }
-                complete = rows.len() < budget;
-            }
-            let matched = if state.phase == 0 {
-                pending.phrase
-            } else {
-                !pending.phrase && pending.mask == all_bits
-            };
-            if matched {
-                if title_hit || id_hit {
-                    pending.best.clear();
-                }
-                let (snippet, role, match_field, turn) = if title_hit || (best.is_none() && !id_hit)
-                {
-                    (String::new(), None, "title".to_owned(), None)
-                } else if id_hit {
-                    (header.conversation_id.clone(), None, "id".to_owned(), None)
-                } else {
-                    let (meta, text, lowered, phrase) = best.unwrap();
-                    let term = if phrase { query.as_str() } else { words[0] };
-                    let turn = (!meta.turn_id.starts_with(ARCHIVED_SOURCE_PREFIX))
-                        .then_some((meta.turn_id, meta.ordinal));
-                    (
-                        make_snippet_with_lower(&text, &lowered, term, request.snippet_radius),
-                        Some(meta.role),
-                        meta.match_field,
-                        turn,
-                    )
-                };
-                let (turn_id, ordinal) = turn.unzip();
-                items.push(ConversationSearchHit {
-                    id: header.conversation_id,
-                    snippet,
-                    role,
-                    match_field,
-                    turn_id,
-                    ordinal,
-                });
-            }
-            if items.len() >= request.limit {
-                #[cfg(test)]
-                {
-                    record_generation_scans(&generation_meta_scans);
-                }
-                return page(items, &state, false);
-            }
-            if matched {
-                barren = 0;
-            } else {
-                barren += 1;
-            }
-        }
-        #[cfg(test)]
-        {
-            record_generation_scans(&generation_meta_scans);
-        }
-        Ok(ConversationSearchPage {
-            items,
-            next_cursor: None,
-            incomplete: false,
-        })
+        Ok(self
+            .search_page_with_coverage_until(request, cursor, false, deadline_elapsed)?
+            .page)
     }
 
-    fn cursor_chunk(
+    pub(crate) fn search_page_with_coverage_until(
         &self,
         request: &ConversationSearchRequest,
-        header: &Header,
-        raw_key: &[u8],
-        query: &str,
-        first: &str,
-    ) -> io::Result<(TurnMeta, String, String, bool)> {
-        if !raw_key.starts_with(&scope_prefix(&header.conversation_id, &header.scope)) {
-            return Err(invalid_input("search cursor escaped its scope"));
-        }
-        let mut transaction = self
-            .database
-            .begin(request.tenant_id, request.owner_user_id)?;
-        let stored_key = key(&transaction, TURN_META_NAMESPACE, raw_key)?;
-        let raw = self
-            .database
-            .entity_get(&mut transaction, &stored_key)?
-            .ok_or_else(|| invalid_input("search cursor chunk is unavailable"))?;
-        let meta = decode_meta(&raw)?;
-        let text = self.load_text(&mut transaction, &meta)?;
-        let lower = text.to_lowercase();
-        if meta.conversation_id != header.conversation_id
-            || meta.scope != header.scope
-            || !lower.contains(first)
-        {
-            return Err(invalid_input("search cursor chunk does not match"));
-        }
-        let phrase = lower.contains(query);
-        Ok((meta, text, lower, phrase))
+        cursor: Option<&str>,
+        include_coverage: bool,
+        deadline_elapsed: impl FnMut() -> bool,
+    ) -> io::Result<ConversationSearchPageWithCoverage> {
+        search_page_with_coverage_in_database(
+            &self.database,
+            self.owner_admitted(request.tenant_id, request.owner_user_id),
+            request,
+            cursor,
+            include_coverage,
+            deadline_elapsed,
+        )
     }
 }
 
@@ -702,6 +817,18 @@ fn make_snippet_with_lower(text: &str, lower: &str, term: &str, radius: usize) -
     let Some(byte_position) = lower.find(term) else {
         return String::new();
     };
+    if text.is_ascii() && lower.is_ascii() {
+        let start = byte_position.saturating_sub(radius);
+        let end = byte_position
+            .saturating_add(term.len())
+            .saturating_add(radius)
+            .min(text.len());
+        let slice = &text[start..end];
+        if !slice.contains('\n') {
+            return format!("…{}…", slice.trim());
+        }
+        return format!("…{}…", slice.replace('\n', " ").trim());
+    }
     let position = lower[..byte_position].chars().count();
     let end_position = position + term.chars().count();
     let (mut start, mut end, mut offset) = (text.chars().count(), text.chars().count(), 0);

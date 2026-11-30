@@ -40,8 +40,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Physical filesystem block floor for transient WAL overlay delta
+/// compression: below one 4 KiB page, compressing a transient delta saves no
+/// filesystem blocks while adding Zstd CPU time under the serialized writer
+/// mutex (durable entity pages and history blocks compress independently).
+const COMPRESSED_DELTA_MIN_BYTES: usize = 4096;
+
 fn compress_overlay_delta(raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.len() < 128 {
+    if raw.len() < COMPRESSED_DELTA_MIN_BYTES {
         return None;
     }
     let compressed = DELTA_COMPRESSOR.with(|cell| {
@@ -100,7 +106,12 @@ fn decompress_overlay_delta(payload: &[u8]) -> io::Result<Vec<u8>> {
 /// (key, value-or-tombstone) entries, transparently Zstd-compressed when
 /// strictly smaller.
 pub(crate) fn encode_overlay_delta(writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Vec<u8> {
-    let mut encoded = Vec::with_capacity(4 + writes.len() * 16);
+    let total_bytes = 4usize
+        + writes
+            .iter()
+            .map(|(key, value)| 8 + key.len() + value.as_ref().map_or(0, Vec::len))
+            .sum::<usize>();
+    let mut encoded = Vec::with_capacity(total_bytes);
     encoded.extend_from_slice(&(writes.len() as u32).to_le_bytes());
     for (key, value) in writes {
         encoded.extend_from_slice(&(key.len() as u32).to_le_bytes());
@@ -1081,8 +1092,17 @@ mod tests {
 
     #[test]
     fn compressed_overlay_delta_shrinks_and_rejects_truncation_trailing_and_forged_len() {
+        let mut small = BTreeMap::new();
+        small.insert(b"tenant/7/owner/11/small".to_vec(), Some(vec![b'a'; 256]));
+        let small_encoded = encode_overlay_delta(&small);
+        assert_ne!(
+            u32::from_le_bytes(small_encoded[0..4].try_into().unwrap()),
+            COMPRESSED_DELTA_SENTINEL
+        );
+        assert_eq!(decode_overlay_delta(&small_encoded).unwrap(), small);
+
         let mut writes = BTreeMap::new();
-        for index in 0..16u32 {
+        for index in 0..24u32 {
             writes.insert(
                 format!("tenant/7/owner/11/turn/conv-0001/turn-{index:04}").into_bytes(),
                 Some(

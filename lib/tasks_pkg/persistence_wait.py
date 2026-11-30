@@ -4,11 +4,12 @@ Entries: wait_for_persistence; checkpoint_invocation (tool/ready/terminal
 effect boundaries) and checkpoint_model_dispatch (the pre-request boundary,
 which never waits for request diagnostics). Callers supply a replay-safe,
 frozen operation (receipt ID/payload, an idempotent checkpoint or an
-owner-scoped read). This
-retries only that operation, never preparation, a model request, a tool, or an
-entire agent. RPC deadlines remain bounded; transient pressure has no
-agent-attempt ceiling. No worker, queue, durable journal or backend is created
-here.
+owner-scoped read). This retries only that operation, never a model request,
+a tool, or an entire agent. An effect-free context-projection read may also
+use it during attempt preparation; the wait is cancelled by Stop or shutdown
+and never grants replay of an effect. RPC deadlines remain bounded; transient
+pressure has no agent-attempt ceiling. No worker, queue, durable journal or
+backend is created here.
 """
 from __future__ import annotations
 

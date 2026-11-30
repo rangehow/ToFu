@@ -262,6 +262,13 @@ def _run_claimed_attempt(context, payload, *, application=None):
             if identity != task_id or reason is not None:
                 raise WorkerDomainSettlementUnknown('Conversation executor startup did not settle')
         except BaseException as error:
+            from lib.llm.llm_errors import AbortedError
+            if isinstance(error, AbortedError):
+                # The storage wait is cancellable. A Stop during preparation
+                # is a cancellation, not a failed start that would mint
+                # another Turn.
+                from lib.durable_worker import WorkerCancellationRequested
+                raise WorkerCancellationRequested() from None
             from lib.conversation_sync.worker_recovery import retain_preparation_exit
             retain_preparation_exit(context, entered, turn, error=error, config=config)
             raise

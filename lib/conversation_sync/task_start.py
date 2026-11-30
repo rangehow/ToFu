@@ -236,13 +236,34 @@ def start_conversation_attempt_executor(
         _throttled_cleanup_old_tasks()
 
     from lib.turn_lifecycle import build_api_messages
+    # A transient storage outage during this read is a wait, not a failed
+    # Turn: the contract requires transient storage failures to wait without
+    # a task deadline, and a terminal start failure would make the wake owner
+    # mint a fresh Turn (and a fresh brief) for the same work. The read is
+    # effect-free and idempotent, so retrying the exact projection is safe.
+    from lib.tasks_pkg.persistence_wait import wait_for_persistence
+    read_task = {'id': 'conversation-context:' + str(config.get('_attemptId') or ''),
+                 'convId': conv_id}
+    if worker_context is not None:
+        read_task['_invocationAbortCheck'] = (
+            lambda: bool(worker_context.cancellation_requested))
     with measure_task_startup('context', identity=timing_identity):
-        api_messages = build_api_messages(
-            conv_id,
-            config.get('_turnId') or '',
-            config,
-            user_id=owner_user_id,
-            observe_stage=_context_stage,
+        api_messages = wait_for_persistence(
+            read_task,
+            lambda: build_api_messages(
+                conv_id,
+                config.get('_turnId') or '',
+                config,
+                user_id=owner_user_id,
+                observe_stage=_context_stage,
+            ),
+            label='turn.context.read',
+            effect_free=True,
+            stopping=(lambda: bool(
+                worker_context.authority_lost or (
+                    worker_context.shutdown_event is not None
+                    and worker_context.shutdown_event.is_set()))
+                if worker_context is not None else False),
         )
     if api_messages is None:
         return None, 'conversation_not_found'

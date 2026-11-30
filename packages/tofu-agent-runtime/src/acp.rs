@@ -1,21 +1,25 @@
-//! Generic ACP agent runtime; Antigravity is the first verified vendor.
+//! Generic ACP agent runtime; Antigravity and OpenCode are verified vendors.
 //!
-//! Protocol facts come from a live `agy acp` handshake (protocolVersion 1,
-//! `sessionCapabilities.resume/close`, `_meta.antigravity.systemPrompt.append`).
-//! The vendor CLI owns its login and never hands Tofu a token.
+//! Protocol facts come from live `agy acp` and `opencode acp` handshakes
+//! (protocolVersion 1). Both advertise session resume/close; OpenCode also
+//! advertises fork/list/delete and returns its model catalog as
+//! `configOptions` instead of `models.availableModels`. The vendor CLI owns its
+//! login and never hands Tofu a token.
 
+use crate::approval::{ApprovalMode, ApprovalSpec, ServerReply};
 use crate::contracts::{
     ContextAuthority, EventKind, RuntimeBinding, RuntimeCapabilities, RuntimeError, RuntimeEvent,
     RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult, RuntimeUsage, TurnRequest,
     TurnStatus,
 };
-use crate::process::JsonLineProcess;
+use crate::process::{CancelHandle, Incoming, JsonLineProcess};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub const DRIVER: &str = "acp";
+pub const OPENCODE_DRIVER: &str = "opencode_acp";
 const PROTOCOL: &str = "acp-v1";
 const AUTH_REQUIRED: i64 = -32000;
 const CHILD_ENV: &[&str] = &[
@@ -31,6 +35,10 @@ const CHILD_ENV: &[&str] = &[
     "LC_CTYPE",
     "DBUS_SESSION_BUS_ADDRESS",
     "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
@@ -39,54 +47,66 @@ const CHILD_ENV: &[&str] = &[
     "SSL_CERT_DIR",
 ];
 
-pub fn capabilities(resume: bool, system_prompt: bool) -> RuntimeCapabilities {
+pub fn capabilities(
+    resume: bool,
+    system_prompt: bool,
+    fork: bool,
+    mcp: bool,
+) -> RuntimeCapabilities {
     RuntimeCapabilities {
         context_authority: ContextAuthority::External,
         supports_model_round: false,
         supports_system_prompt: system_prompt,
         supports_context_injection: true,
         supports_native_resume: resume,
-        supports_native_fork: false,
+        supports_native_fork: fork,
         supports_native_compaction: false,
+        // ACP vendors may accept a second prompt as steering, but this adapter
+        // does not yet own concurrent turn control; do not claim the ability.
         supports_steering: false,
-        supports_mcp: false,
+        supports_mcp: mcp,
         supports_approvals: true,
         supports_usage: false,
         supports_background_execution: false,
         protocol_version: PROTOCOL.to_string(),
         evidence: vec![
-            "agy acp initialize handshake".to_string(),
-            "ACP protocolVersion 1".to_string(),
+            "ACP protocolVersion 1 handshake".to_string(),
+            "vendor sessionCapabilities".to_string(),
         ],
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Handshake {
+    resume: bool,
+    fork: bool,
+    list: bool,
+    delete: bool,
+    system_prompt: bool,
 }
 
 pub struct AcpRuntime {
     binding: RuntimeBinding,
     process: Option<JsonLineProcess>,
     initialized: bool,
-    resume: bool,
-    system_prompt: bool,
+    handshake: Handshake,
     models: Vec<RuntimeModel>,
     sequence: u64,
-    pending_events: Arc<Mutex<Vec<RuntimeEvent>>>,
 }
 
 impl AcpRuntime {
     pub fn new(binding: RuntimeBinding) -> Result<Self, RuntimeError> {
-        if binding.driver != DRIVER {
-            return Err(RuntimeError::invalid("expected acp driver"));
+        if !matches!(binding.driver.as_str(), DRIVER | OPENCODE_DRIVER) {
+            return Err(RuntimeError::invalid("expected acp or opencode_acp driver"));
         }
         binding.validate()?;
         Ok(Self {
             binding,
             process: None,
             initialized: false,
-            resume: false,
-            system_prompt: false,
+            handshake: Handshake::default(),
             models: Vec::new(),
             sequence: 0,
-            pending_events: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -95,7 +115,12 @@ impl AcpRuntime {
     }
 
     pub fn capabilities(&self) -> RuntimeCapabilities {
-        capabilities(self.resume, self.system_prompt)
+        capabilities(
+            self.handshake.resume,
+            self.handshake.system_prompt,
+            self.handshake.fork,
+            self.binding.option_value("mcp_servers").is_some(),
+        )
     }
 
     pub fn request_cancel(&self) {
@@ -104,7 +129,7 @@ impl AcpRuntime {
         }
     }
 
-    pub fn cancel_handle(&self) -> Option<crate::process::CancelHandle> {
+    pub fn cancel_handle(&self) -> Option<CancelHandle> {
         self.process.as_ref().map(JsonLineProcess::cancel_handle)
     }
 
@@ -113,11 +138,11 @@ impl AcpRuntime {
         let Some(executable) = resolve_executable(&self.binding) else {
             return RuntimeProbe {
                 state: "missing_cli".to_string(),
-                driver: DRIVER.to_string(),
+                driver: self.binding.driver.clone(),
                 capabilities: None,
                 models: Vec::new(),
                 account: BTreeMap::new(),
-                issue: "antigravity_cli_missing".to_string(),
+                issue: self.missing_issue().to_string(),
             };
         };
         if let Err(error) = self.ensure_ready(&executable, &environment) {
@@ -127,7 +152,7 @@ impl AcpRuntime {
                 } else {
                     "unavailable".to_string()
                 },
-                driver: DRIVER.to_string(),
+                driver: self.binding.driver.clone(),
                 capabilities: Some(self.capabilities()),
                 models: Vec::new(),
                 account: BTreeMap::new(),
@@ -141,7 +166,7 @@ impl AcpRuntime {
                 let _ = self.close_session(&session);
                 RuntimeProbe {
                     state: "ready".to_string(),
-                    driver: DRIVER.to_string(),
+                    driver: self.binding.driver.clone(),
                     capabilities: Some(self.capabilities()),
                     models,
                     account: BTreeMap::new(),
@@ -154,12 +179,28 @@ impl AcpRuntime {
                 } else {
                     "unavailable".to_string()
                 },
-                driver: DRIVER.to_string(),
+                driver: self.binding.driver.clone(),
                 capabilities: Some(self.capabilities()),
                 models: Vec::new(),
                 account: BTreeMap::new(),
                 issue: error.kind().to_string(),
             },
+        }
+    }
+
+    fn missing_issue(&self) -> &'static str {
+        if self.binding.driver == OPENCODE_DRIVER {
+            "opencode_cli_missing"
+        } else {
+            "antigravity_cli_missing"
+        }
+    }
+
+    fn launch_arguments(&self) -> Vec<String> {
+        if self.binding.driver == OPENCODE_DRIVER {
+            vec!["acp".to_string()]
+        } else {
+            vec!["acp".to_string(), "--sandbox".to_string()]
         }
     }
 
@@ -212,37 +253,79 @@ impl AcpRuntime {
         if cwd.is_empty() {
             return Err(RuntimeError::invalid("runtime cwd is unavailable"));
         }
-        let pending_events = Arc::clone(&self.pending_events);
         let handler = Arc::new(move |method: &str, params: &Value| {
             if method != "session/request_permission" {
                 return Err(RuntimeError::protocol("unsupported ACP server request"));
             }
-            if let Ok(mut events) = pending_events.lock() {
-                events.push(RuntimeEvent {
-                    kind: EventKind::ApprovalRequested,
-                    origin: crate::contracts::ExecutionOrigin::RuntimeNative,
-                    turn_id: String::new(),
-                    sequence: 0,
-                    payload: json!({
-                        "method": method,
-                        "session_id": params.get("sessionId").and_then(Value::as_str).unwrap_or_default(),
-                    }),
-                });
-            }
-            let mut outcome = json!({"outcome": "cancelled"});
+            let summary = BTreeMap::from([
+                (
+                    "session_id".to_string(),
+                    json!(params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()),
+                ),
+                (
+                    "tool_call_id".to_string(),
+                    json!(params
+                        .get("toolCall")
+                        .and_then(|tool| tool.get("toolCallId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()),
+                ),
+                (
+                    "title".to_string(),
+                    json!(params
+                        .get("toolCall")
+                        .and_then(|tool| tool.get("title"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()),
+                ),
+            ]);
+            let mut descriptors = Vec::new();
+            let mut responses = BTreeMap::new();
+            let mut allow = json!({"outcome": "cancelled"});
+            let mut allow_for_session = json!({"outcome": "cancelled"});
+            let mut deny = json!({"outcome": "cancelled"});
             if let Some(options) = params.get("options").and_then(Value::as_array) {
                 for option in options {
-                    if option.get("kind").and_then(Value::as_str) == Some("reject_once") {
-                        if let Some(option_id) = option.get("optionId").and_then(Value::as_str) {
-                            outcome = json!({"outcome": "selected", "optionId": option_id});
-                            break;
-                        }
+                    let Some(option_id) = option.get("optionId").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let kind = option
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let response = json!({
+                        "outcome": {"outcome": "selected", "optionId": option_id}
+                    });
+                    descriptors.push(json!({
+                        "option_id": option_id,
+                        "kind": kind,
+                        "name": option.get("name").and_then(Value::as_str).unwrap_or_default(),
+                    }));
+                    responses.insert(option_id.to_string(), response.clone());
+                    match kind {
+                        "allow_once" => allow = response,
+                        "allow_always" => allow_for_session = response,
+                        "reject_once" => deny = response,
+                        _ => {}
                     }
                 }
             }
-            Ok(json!({"outcome": outcome}))
+            Ok(ServerReply::Approval(
+                ApprovalSpec::new(
+                    method,
+                    allow,
+                    allow_for_session,
+                    deny,
+                    json!({"outcome": "cancelled"}),
+                )
+                .with_summary(summary)
+                .with_options(descriptors, responses),
+            ))
         });
-        let arguments = vec!["acp".to_string(), "--sandbox".to_string()];
+        let arguments = self.launch_arguments();
         let process = JsonLineProcess::spawn(
             executable.to_str().unwrap_or_default(),
             &arguments,
@@ -250,6 +333,7 @@ impl AcpRuntime {
             Some(environment),
             Some("2.0"),
             Some(handler),
+            ApprovalMode::from_option(self.binding.option_string("approval_mode").as_deref()),
         )?;
         self.process = Some(process);
         self.initialized = false;
@@ -295,22 +379,27 @@ impl AcpRuntime {
             .get("sessionCapabilities")
             .cloned()
             .unwrap_or(Value::Null);
-        self.resume = agent
-            .get("loadSession")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || agent
-                .get("load_session")
+        self.handshake = Handshake {
+            resume: agent
+                .get("loadSession")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
-            || sessions.get("resume").is_some();
-        self.system_prompt = agent
-            .get("_meta")
-            .and_then(|meta| meta.get("antigravity"))
-            .and_then(|antigravity| antigravity.get("systemPrompt"))
-            .and_then(|prompt| prompt.get("append"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+                || agent
+                    .get("load_session")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                || sessions.get("resume").is_some(),
+            fork: sessions.get("fork").is_some(),
+            list: sessions.get("list").is_some(),
+            delete: sessions.get("delete").is_some(),
+            system_prompt: agent
+                .get("_meta")
+                .and_then(|meta| meta.get("antigravity"))
+                .and_then(|antigravity| antigravity.get("systemPrompt"))
+                .and_then(|prompt| prompt.get("append"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        };
         self.initialized = true;
         Ok(())
     }
@@ -332,7 +421,7 @@ impl AcpRuntime {
     ) -> Result<RuntimeSession, RuntimeError> {
         let environment = self.child_environment();
         let executable = resolve_executable(&self.binding)
-            .ok_or_else(|| RuntimeError::unavailable("antigravity_cli_missing"))?;
+            .ok_or_else(|| RuntimeError::unavailable(self.missing_issue()))?;
         self.ensure_ready(&executable, &environment)?;
         let cwd = if !workspace.trim().is_empty() {
             workspace.to_string()
@@ -344,9 +433,14 @@ impl AcpRuntime {
                 "a workspace or binding cwd is required",
             ));
         }
-        let mut params = json!({"cwd": cwd, "mcpServers": []});
+        let mut params = json!({"cwd": cwd});
+        match self.binding.option_value("mcp_servers") {
+            Some(Value::Array(rows)) => params["mcpServers"] = Value::Array(rows.clone()),
+            Some(_) => return Err(RuntimeError::invalid("mcp_servers must be an array")),
+            None => params["mcpServers"] = json!([]),
+        }
         if let Some(system_prompt) = metadata.get("system_prompt").and_then(Value::as_str) {
-            if self.system_prompt && !system_prompt.trim().is_empty() {
+            if self.handshake.system_prompt && !system_prompt.trim().is_empty() {
                 params["_meta"] = json!({
                     "antigravity": {"systemPrompt": {"append": system_prompt}}
                 });
@@ -356,7 +450,9 @@ impl AcpRuntime {
             Ok(result) => result,
             Err(RuntimeError::Rpc { code }) if code == AUTH_REQUIRED => {
                 return Err(RuntimeError::AuthRequired {
-                    kind: "antigravity_login_required".to_string(),
+                    kind: self
+                        .missing_issue()
+                        .replace("_cli_missing", "_login_required"),
                 })
             }
             Err(error) => return Err(error),
@@ -411,15 +507,23 @@ impl AcpRuntime {
                 "sessionId": session.external_session_id,
                 "prompt": [{"type": "text", "text": request.text}],
             }),
-            &mut |value| {
-                notification(
+            &mut |message| match message {
+                Incoming::Notification(value) => notification(
                     &value,
                     &session.external_session_id,
                     &turn_id,
                     &mut text,
                     &mut sequence,
                     events,
-                );
+                ),
+                Incoming::Approval(approval) => {
+                    sequence += 1;
+                    events(
+                        &RuntimeEvent::new(EventKind::ApprovalRequested, &turn_id, sequence)
+                            .with_payload(approval.payload()),
+                    );
+                }
+                _ => {}
             },
         ) {
             Ok(result) => result,
@@ -428,13 +532,11 @@ impl AcpRuntime {
                     "session/cancel",
                     Some(json!({"sessionId": session.external_session_id})),
                 );
-                self.drain_pending_events(events);
                 return Ok(cancelled_result(session, &turn_id));
             }
             Err(error) => return Err(error),
         };
         self.sequence = sequence;
-        self.drain_pending_events(events);
         let stop_reason = result
             .get("stopReason")
             .and_then(Value::as_str)
@@ -478,17 +580,6 @@ impl AcpRuntime {
         }
     }
 
-    fn drain_pending_events(&self, events: &mut dyn FnMut(&RuntimeEvent)) {
-        let pending = self
-            .pending_events
-            .lock()
-            .map(|mut rows| std::mem::take(&mut *rows))
-            .unwrap_or_default();
-        for event in pending {
-            events(&event);
-        }
-    }
-
     fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
         self.process
             .as_ref()
@@ -513,10 +604,16 @@ impl AcpRuntime {
             .get("cwd")
             .and_then(Value::as_str)
             .unwrap_or(&session.workspace_id);
-        let result = self.request(
-            "session/resume",
-            json!({"sessionId": session.external_session_id, "cwd": cwd, "mcpServers": []}),
-        )?;
+        let mut params = json!({
+            "sessionId": session.external_session_id,
+            "cwd": cwd,
+        });
+        match self.binding.option_value("mcp_servers") {
+            Some(Value::Array(rows)) => params["mcpServers"] = Value::Array(rows.clone()),
+            Some(_) => return Err(RuntimeError::invalid("mcp_servers must be an array")),
+            None => params["mcpServers"] = json!([]),
+        }
+        let result = self.request("session/resume", params)?;
         let session_id = result
             .get("sessionId")
             .and_then(Value::as_str)
@@ -528,6 +625,52 @@ impl AcpRuntime {
             external_session_id: session_id,
             ..session.clone()
         })
+    }
+
+    pub fn fork(&mut self, session: &RuntimeSession) -> Result<RuntimeSession, RuntimeError> {
+        self.capabilities().require("supports_native_fork")?;
+        let cwd = session
+            .metadata
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or(&session.workspace_id);
+        let result = self.request(
+            "session/fork",
+            json!({"sessionId": session.external_session_id, "cwd": cwd}),
+        )?;
+        let session_id = result
+            .get("sessionId")
+            .or_else(|| {
+                result
+                    .get("session")
+                    .and_then(|session| session.get("sessionId"))
+            })
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| RuntimeError::protocol("ACP agent did not return a forked session"))?;
+        Ok(RuntimeSession {
+            external_session_id: session_id.to_string(),
+            generation: session.generation + 1,
+            ..session.clone()
+        })
+    }
+
+    pub fn list_sessions(&mut self) -> Result<Value, RuntimeError> {
+        if !self.handshake.list {
+            return Err(RuntimeError::unsupported("session/list"));
+        }
+        self.request("session/list", json!({}))
+    }
+
+    pub fn delete_session(&mut self, session: &RuntimeSession) -> Result<(), RuntimeError> {
+        if !self.handshake.delete {
+            return Err(RuntimeError::unsupported("session/delete"));
+        }
+        self.request(
+            "session/delete",
+            json!({"sessionId": session.external_session_id}),
+        )
+        .map(|_| ())
     }
 
     pub fn compact(&mut self, _session: &RuntimeSession) -> Result<bool, RuntimeError> {
@@ -574,8 +717,13 @@ fn resolve_executable(binding: &RuntimeBinding) -> Option<PathBuf> {
     if let Ok(home) = std::env::var("HOME") {
         search.push(Path::new(&home).join(".local/bin"));
     }
+    let executable = if binding.driver == OPENCODE_DRIVER {
+        "opencode"
+    } else {
+        "agy"
+    };
     for directory in search {
-        let candidate = directory.join("agy");
+        let candidate = directory.join(executable);
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -643,28 +791,68 @@ fn notification(
 }
 
 fn parse_models(result: &Value) -> Vec<RuntimeModel> {
-    let Some(rows) = result
+    if let Some(rows) = result
         .get("models")
         .and_then(|models| models.get("availableModels"))
         .and_then(Value::as_array)
-    else {
+    {
+        let models: Vec<RuntimeModel> = rows
+            .iter()
+            .filter_map(|row| {
+                let id = row.get("modelId").and_then(Value::as_str)?;
+                Some(RuntimeModel {
+                    id: id.to_string(),
+                    name: row
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(id)
+                        .to_string(),
+                    is_default: false,
+                    hidden: false,
+                })
+            })
+            .collect();
+        if !models.is_empty() {
+            return models;
+        }
+    }
+    // OpenCode returns a generic config-option list; the model selector is the
+    // authoritative catalog for this session.
+    let Some(options) = result.get("configOptions").and_then(Value::as_array) else {
         return Vec::new();
     };
-    rows.iter()
-        .filter_map(|row| {
-            let id = row.get("modelId").and_then(Value::as_str)?;
-            Some(RuntimeModel {
-                id: id.to_string(),
-                name: row
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(id)
-                    .to_string(),
-                is_default: false,
-                hidden: false,
-            })
+    let Some(selector) = options.iter().find(|option| {
+        option.get("id").and_then(Value::as_str) == Some("model")
+            || option.get("category").and_then(Value::as_str) == Some("model")
+    }) else {
+        return Vec::new();
+    };
+    let current = selector
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    selector
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|choices| {
+            choices
+                .iter()
+                .filter_map(|choice| {
+                    let id = choice.get("value").and_then(Value::as_str)?;
+                    Some(RuntimeModel {
+                        id: id.to_string(),
+                        name: choice
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(id)
+                            .to_string(),
+                        is_default: id == current,
+                        hidden: false,
+                    })
+                })
+                .collect()
         })
-        .collect()
+        .unwrap_or_default()
 }
 
 fn parse_usage(result: &Value) -> Option<RuntimeUsage> {

@@ -1207,7 +1207,8 @@ def command_workspace_refusal(task: dict, command: str, cwd: str) -> str:
                 'task-owned worktree. Run it from the start directory (the bound '
                 'worktree) with relative targets, and name a file in another '
                 'writable root by its absolute path instead of cd-ing into a '
-                'checkout; command was not started.')
+                'checkout; command was not started. To start a new lane, run '
+                '`python3 scripts/lane.py new <branch>` from the shared checkout.')
     def judge(source, start, inherited=None):
         for scope in git_command_scopes(source, start, environment=os.environ, strict=False):
             if scope.classification == 'readonly':

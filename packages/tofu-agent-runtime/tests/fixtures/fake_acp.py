@@ -60,7 +60,10 @@ for line in sys.stdin:
               'method': 'session/request_permission',
               'params': {'sessionId': session_id,
                          'toolCall': {'toolCallId': 'tool-1', 'title': 'write'},
-                         'options': [{'optionId': 'reject-1',
+                         'options': [{'optionId': 'allow-1',
+                                      'kind': 'allow_once',
+                                      'name': 'Allow once'},
+                                     {'optionId': 'reject-1',
                                       'kind': 'reject_once',
                                       'name': 'Reject'}]}})
         await_reply(700)

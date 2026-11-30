@@ -105,6 +105,8 @@ def test_read_only_guard_follows_a_cd_into_a_read_only_root(tmp_path):
         refused = run(f'cd {reference} && rm -f keep.txt')
         refused_via_link = run('cd ref-link && rm -f keep.txt')
         listed = run(f'cd {reference} && ls')
+        expanded = run(f'cd {reference} && ls missing; echo rc=$?')
+        substituted = run(f'cd {reference} && echo "$(touch x)"')
         script = run(f"cat > s.sh <<'EOF'\ncd {reference} && rm -f keep.txt\nEOF")
     finally:
         clear_conv_state(conv_id)
@@ -114,6 +116,11 @@ def test_read_only_guard_follows_a_cd_into_a_read_only_root(tmp_path):
     assert f"starts in the writable root '{primary}'" in refused_via_link
     assert (reference / 'keep.txt').read_text() == 'reference'
     assert 'keep.txt' in listed
+    # $VAR/$? only produce words; they do not execute a writer.
+    assert 'READ-ONLY' not in expanded
+    assert 'rc=' in expanded
+    # A command substitution does execute a program while the shell expands.
+    assert 'READ-ONLY workspace root' in substituted
     # A heredoc body is file content: writing it never enters the root.
     assert 'READ-ONLY' not in script
     assert (primary / 's.sh').read_text() == f'cd {reference} && rm -f keep.txt\n'

@@ -107,7 +107,7 @@ fn stdio_service_cancels_a_running_turn() {
             cancel_ack = value["result"]["cancel_requested"].as_bool() == Some(true);
         }
         if value["id"] == 3 {
-            cancelled = value["result"]["result"]["status"].as_str() == Some("cancelled");
+            cancelled = value["result"]["status"].as_str() == Some("cancelled");
             break;
         }
     }

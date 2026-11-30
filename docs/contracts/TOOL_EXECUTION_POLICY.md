@@ -2153,7 +2153,10 @@ output redirection. Admission injects `PYTHONDONTWRITEBYTECODE=1` into the
 command environment (it also reaches Python children) unless the command
 explicitly sets it false, so pytest's own bytecode and cache writes stay out
 of the root. It still executes the project's test code, so this remains a
-textual admission policy, not a filesystem boundary. `readonly_command_verdict`
+textual admission policy, not a filesystem boundary. Parameter expansions
+(`$VAR`, `$?`, `${VAR}`) and inert arithmetic only produce words and stay
+read-only; a command substitution, backtick or process substitution executes a
+program and keeps the command write-classified. `readonly_command_verdict`
 in `command_analysis.py` owns the admission. Human approval uses
 `run_command_requires_approval`, which demotes read-only commands and every
 pytest verification run in any cache form. The snapshot/index heuristic

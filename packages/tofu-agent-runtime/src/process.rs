@@ -27,8 +27,12 @@ const TERMINATE_POLL: Duration = Duration::from_millis(10);
 #[derive(Clone)]
 pub struct CancelHandle {
     cancel_tx: SyncSender<Incoming>,
+    stdin: Arc<Mutex<ChildStdin>>,
     pending: PendingMap,
     approvals: Arc<ApprovalBroker>,
+    next_id: Arc<AtomicU64>,
+    closed: Arc<AtomicBool>,
+    jsonrpc: Option<String>,
 }
 
 impl CancelHandle {
@@ -50,6 +54,41 @@ impl CancelHandle {
     /// pending (already cancelled, resolved, or belonging to another runtime).
     pub fn resolve_approval(&self, approval_id: u64, decision: ApprovalDecision) -> bool {
         self.approvals.resolve(approval_id, decision)
+    }
+
+    /// Send one request without taking the runtime's session lock. Used for
+    /// concurrent control operations such as `turn/steer` while `run_turn`
+    /// owns the turn loop on another thread.
+    pub fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(RuntimeError::unavailable("agent_cli_closed"));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let (sender, receiver) = mpsc::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(id, sender);
+        write_message(
+            &self.stdin,
+            self.jsonrpc.as_deref(),
+            serde_json::json!({"id": id, "method": method, "params": params}),
+        )?;
+        match receiver.recv() {
+            Ok(value) => value,
+            Err(_) => Err(RuntimeError::unavailable("agent_cli_closed")),
+        }
+    }
+
+    pub fn notify(&self, method: &str, params: Option<Value>) -> Result<(), RuntimeError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(RuntimeError::unavailable("agent_cli_closed"));
+        }
+        let mut message = serde_json::json!({"method": method});
+        if let Some(params) = params {
+            message["params"] = params;
+        }
+        write_message(&self.stdin, self.jsonrpc.as_deref(), message)
     }
 }
 
@@ -88,7 +127,7 @@ pub struct JsonLineProcess {
     cancel_tx: SyncSender<Incoming>,
     pending: PendingMap,
     streaming: Arc<Mutex<Option<u64>>>,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     cancel_requested: AtomicBool,
     closed: Arc<AtomicBool>,
     approvals: Arc<ApprovalBroker>,
@@ -167,7 +206,7 @@ impl JsonLineProcess {
             cancel_tx: message_tx.clone(),
             pending,
             streaming,
-            next_id: AtomicU64::new(0),
+            next_id: Arc::new(AtomicU64::new(0)),
             cancel_requested: AtomicBool::new(false),
             closed,
             approvals,
@@ -196,28 +235,17 @@ impl JsonLineProcess {
     pub fn cancel_handle(&self) -> CancelHandle {
         CancelHandle {
             cancel_tx: self.cancel_tx.clone(),
+            stdin: Arc::clone(&self.stdin),
             pending: Arc::clone(&self.pending),
             approvals: Arc::clone(&self.approvals),
+            next_id: Arc::clone(&self.next_id),
+            closed: Arc::clone(&self.closed),
+            jsonrpc: self.jsonrpc.clone(),
         }
     }
 
     pub fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
-        if !self.running() {
-            return Err(RuntimeError::unavailable("agent_cli_closed"));
-        }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
-        let (sender, receiver) = mpsc::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(id, sender);
-        self.write_message(serde_json::json!({
-            "id": id, "method": method, "params": params
-        }))?;
-        match receiver.recv() {
-            Ok(value) => value,
-            Err(_) => Err(RuntimeError::unavailable("agent_cli_closed")),
-        }
+        self.cancel_handle().request(method, params)
     }
 
     /// One request whose intermediate notifications are delivered to the
@@ -273,14 +301,7 @@ impl JsonLineProcess {
     }
 
     pub fn notify(&self, method: &str, params: Option<Value>) -> Result<(), RuntimeError> {
-        if !self.running() {
-            return Err(RuntimeError::unavailable("agent_cli_closed"));
-        }
-        let mut message = serde_json::json!({"method": method});
-        if let Some(params) = params {
-            message["params"] = params;
-        }
-        self.write_message(message)
+        self.cancel_handle().notify(method, params)
     }
 
     pub fn next_message(&self) -> Result<Incoming, RuntimeError> {
@@ -303,20 +324,7 @@ impl JsonLineProcess {
     }
 
     fn write_message(&self, value: Value) -> Result<(), RuntimeError> {
-        let mut value = value;
-        if let Some(version) = &self.jsonrpc {
-            if let Value::Object(map) = &mut value {
-                map.insert("jsonrpc".to_string(), Value::String(version.clone()));
-            }
-        }
-        let mut line = serde_json::to_vec(&value)
-            .map_err(|_| RuntimeError::protocol("could not encode a runtime frame"))?;
-        line.push(b'\n');
-        let mut stdin = self.stdin.lock().unwrap_or_else(|error| error.into_inner());
-        stdin
-            .write_all(&line)
-            .and_then(|_| stdin.flush())
-            .map_err(|_| RuntimeError::unavailable("agent_cli_input_closed"))
+        write_message(&self.stdin, self.jsonrpc.as_deref(), value)
     }
 
     pub fn close(&mut self) {
@@ -475,6 +483,27 @@ fn read_loop(stdout: std::process::ChildStdout, shared: Arc<ReaderShared>) {
         closed,
         RuntimeError::unavailable("agent_cli_closed"),
     );
+}
+
+fn write_message(
+    stdin: &Arc<Mutex<ChildStdin>>,
+    jsonrpc: Option<&str>,
+    value: Value,
+) -> Result<(), RuntimeError> {
+    let mut value = value;
+    if let Some(version) = jsonrpc {
+        if let Value::Object(map) = &mut value {
+            map.insert("jsonrpc".to_string(), Value::String(version.to_string()));
+        }
+    }
+    let mut line = serde_json::to_vec(&value)
+        .map_err(|_| RuntimeError::protocol("could not encode a runtime frame"))?;
+    line.push(b'\n');
+    let mut stdin = stdin.lock().unwrap_or_else(|error| error.into_inner());
+    stdin
+        .write_all(&line)
+        .and_then(|_| stdin.flush())
+        .map_err(|_| RuntimeError::unavailable("agent_cli_input_closed"))
 }
 
 fn forward_approval(

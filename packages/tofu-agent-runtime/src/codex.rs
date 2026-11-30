@@ -664,7 +664,6 @@ impl CodexRuntime {
     }
 
     pub fn cancel(&mut self, session: &RuntimeSession, turn_id: &str) -> Result<(), RuntimeError> {
-        self.capabilities().require("supports_steering")?;
         self.request(
             "turn/interrupt",
             json!({"threadId": session.external_session_id, "turnId": turn_id}),
@@ -672,8 +671,27 @@ impl CodexRuntime {
         .map(|_| ())
     }
 
+    pub fn read_session(&mut self, thread_id: &str) -> Result<Value, RuntimeError> {
+        self.request(
+            "thread/read",
+            json!({"threadId": thread_id, "includeTurns": false}),
+        )
+        .map_err(|error| match error {
+            RuntimeError::Rpc { .. } => RuntimeError::unavailable("codex_thread_missing"),
+            other => other,
+        })
+    }
+
+    pub fn list_sessions(&mut self, params: Value) -> Result<Value, RuntimeError> {
+        self.request("thread/list", params)
+    }
+
     pub fn resume(&mut self, session: &RuntimeSession) -> Result<RuntimeSession, RuntimeError> {
         self.capabilities().require("supports_native_resume")?;
+        // Prove the native thread still exists before claiming a resume. A
+        // missing thread must flow back as a handoff-triggering failure, not a
+        // blind `thread/resume` error later.
+        self.read_session(&session.external_session_id)?;
         let mut params = json!({
             "threadId": session.external_session_id,
             "excludeTurns": true,

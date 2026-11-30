@@ -597,8 +597,17 @@ impl ArchiveSealDriver {
         })
     }
 
-    pub fn stop_and_join(&self) -> io::Result<()> {
+    pub(crate) fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        if let Ok(guard) = self.thread.lock() {
+            if let Some(thread) = guard.as_ref() {
+                thread.thread().unpark();
+            }
+        }
+    }
+
+    pub fn stop_and_join(&self) -> io::Result<()> {
+        self.signal_stop();
         let thread = self
             .thread
             .lock()

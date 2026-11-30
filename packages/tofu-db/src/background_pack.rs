@@ -544,6 +544,14 @@ impl BackgroundPacker {
             .unwrap_or_default()
     }
 
+    pub(crate) fn signal_stop(&self) {
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.stopping = true;
+        }
+        self.shared.wake.notify_all();
+        let _ = self.shared.blocks.wake_background_packer();
+    }
+
     pub fn stop_and_join(&self) -> io::Result<()> {
         {
             let mut state = self

@@ -47,9 +47,10 @@ pub(crate) fn encode_overlay_delta(writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) 
     encoded
 }
 
-pub(crate) fn decode_overlay_delta(
+pub(crate) fn visit_overlay_delta(
     payload: &[u8],
-) -> io::Result<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+    mut visit: impl FnMut(&[u8], Option<&[u8]>) -> io::Result<()>,
+) -> io::Result<()> {
     if payload.len() < 4 {
         return Err(invalid_data("entity overlay delta header is truncated"));
     }
@@ -62,13 +63,12 @@ pub(crate) fn decode_overlay_delta(
         ));
     }
     let mut offset = 4_usize;
-    let mut writes = BTreeMap::new();
     for _ in 0..count {
         let key_len = read_u32(payload, &mut offset)? as usize;
         if key_len > crate::generated_tofudb_ir::MAX_ENTITY_KEY_BYTES + 82 {
             return Err(invalid_data("entity overlay delta key exceeds its bound"));
         }
-        let key = take(payload, &mut offset, key_len)?.to_vec();
+        let key = take(payload, &mut offset, key_len)?;
         let value_len = read_u32(payload, &mut offset)?;
         let value = if value_len == u32::MAX {
             None
@@ -77,13 +77,24 @@ pub(crate) fn decode_overlay_delta(
             if value_len > crate::generated_tofudb_ir::MAX_ENTITY_INLINE_VALUE_BYTES {
                 return Err(invalid_data("entity overlay delta value exceeds its bound"));
             }
-            Some(take(payload, &mut offset, value_len)?.to_vec())
+            Some(take(payload, &mut offset, value_len)?)
         };
-        writes.insert(key, value);
+        visit(key, value)?;
     }
     if offset != payload.len() {
         return Err(invalid_data("entity overlay delta has trailing bytes"));
     }
+    Ok(())
+}
+
+pub(crate) fn decode_overlay_delta(
+    payload: &[u8],
+) -> io::Result<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
+    let mut writes = BTreeMap::new();
+    visit_overlay_delta(payload, |key, value| {
+        writes.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+        Ok(())
+    })?;
     Ok(writes)
 }
 
@@ -323,6 +334,27 @@ impl EntityOverlay {
         );
         self.last_sequence = sequence;
         for (key, value) in writes {
+            if self.position.covers(sequence, &key) {
+                continue;
+            }
+            let record = Record::new(key, value, sequence, &self.resident);
+            self.bytes += record.pending_bytes();
+            self.entries += 1;
+            self.by_commit.insert(Arc::clone(&record));
+            self.by_key.insert(record);
+        }
+    }
+
+    /// Startup replay bulk loader: no reader holds a snapshot older than the
+    /// durable head, so only each key's newest committed `(sequence, value)`
+    /// after `self.position` can ever be observed or materialized.
+    pub(crate) fn apply_replayed_latest(
+        &mut self,
+        max_sequence: u64,
+        latest: impl IntoIterator<Item = (Vec<u8>, (u64, Option<Vec<u8>>))>,
+    ) {
+        self.last_sequence = self.last_sequence.max(max_sequence);
+        for (key, (sequence, value)) in latest {
             if self.position.covers(sequence, &key) {
                 continue;
             }
@@ -920,5 +952,47 @@ mod tests {
         assert!(overlay.resident_bytes() > 0);
         drop(pinned);
         assert_eq!(overlay.resident_bytes(), 0);
+    }
+
+    #[test]
+    fn replayed_latest_deduplicates_overwrites_and_preserves_occ_versions() {
+        let mut live = EntityOverlay::default();
+        let mut latest = std::collections::HashMap::new();
+        for sequence in 1..=20u64 {
+            let mut writes = BTreeMap::new();
+            let hot = b"hot".to_vec();
+            let hot_val = (sequence % 3 != 0).then(|| sequence.to_le_bytes().to_vec());
+            writes.insert(hot.clone(), hot_val.clone());
+            let unique = format!("k/{sequence:02}").into_bytes();
+            let unique_val = Some(vec![sequence as u8]);
+            writes.insert(unique.clone(), unique_val.clone());
+            live.apply_delta(sequence, writes);
+            latest.insert(hot, (sequence, hot_val));
+            latest.insert(unique, (sequence, unique_val));
+        }
+        let mut replayed = EntityOverlay::default();
+        replayed.apply_replayed_latest(20, latest);
+        assert_eq!(replayed.entries(), 21);
+        assert_eq!(replayed.last_sequence(), 20);
+        let live_view = live.view(20);
+        let replayed_view = replayed.view(20);
+        assert_eq!(
+            replayed_view.resolve_versioned(b"hot", 20),
+            live_view.resolve_versioned(b"hot", 20)
+        );
+        for sequence in 1..=20u64 {
+            let key = format!("k/{sequence:02}").into_bytes();
+            assert_eq!(
+                replayed_view.resolve_versioned(&key, 20),
+                live_view.resolve_versioned(&key, 20)
+            );
+        }
+        let mut next = BTreeMap::new();
+        next.insert(b"hot".to_vec(), Some(b"after-reopen".to_vec()));
+        replayed.apply_delta(21, next);
+        assert_eq!(
+            replayed.view(21).resolve_versioned(b"hot", 21),
+            Some((21, Some(b"after-reopen".to_vec())))
+        );
     }
 }

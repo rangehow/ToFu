@@ -7003,7 +7003,9 @@ impl EntityDatabase {
                     "materialization position is beyond durable head",
                 ));
             }
-            let mut deltas = Vec::new();
+            let mut latest: std::collections::HashMap<Vec<u8>, (u64, Option<Vec<u8>>)> =
+                std::collections::HashMap::new();
+            let mut max_sequence = 0_u64;
             if let Some(first) = position
                 .sequence
                 .checked_add(u64::from(position.key.is_none()))
@@ -7015,12 +7017,25 @@ impl EntityDatabase {
                     )? {
                         for record in records {
                             if record.kind == crate::transaction::FamilyRecordKind::EntityOverlay {
-                                let mut delta =
-                                    crate::entity_overlay::decode_overlay_delta(record.payload)?;
-                                delta.retain(|key, _| !position.covers(sequence, key));
-                                if !delta.is_empty() {
-                                    deltas.push((sequence, delta));
-                                }
+                                max_sequence = max_sequence.max(sequence);
+                                crate::entity_overlay::visit_overlay_delta(
+                                    record.payload,
+                                    |key, value| {
+                                        if position.covers(sequence, key) {
+                                            return Ok(());
+                                        }
+                                        if let Some(slot) = latest.get_mut(key) {
+                                            slot.0 = sequence;
+                                            slot.1 = value.map(<[u8]>::to_vec);
+                                        } else {
+                                            latest.insert(
+                                                key.to_vec(),
+                                                (sequence, value.map(<[u8]>::to_vec)),
+                                            );
+                                        }
+                                        Ok(())
+                                    },
+                                )?;
                             }
                         }
                     }
@@ -7032,9 +7047,7 @@ impl EntityDatabase {
                 .write()
                 .map_err(|_| io::Error::other("entity overlay lock is poisoned"))?;
             overlay.note_merged(position);
-            for (sequence, delta) in deltas {
-                overlay.apply_delta(sequence, delta);
-            }
+            overlay.apply_replayed_latest(max_sequence, latest);
             self.overlay_trigger_bytes
                 .store(overlay.bytes(), std::sync::atomic::Ordering::Release);
             self.overlay_trigger_entries

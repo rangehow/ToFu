@@ -714,6 +714,29 @@ impl EmbeddedRuntime {
             .checkpoint_calls
             .write()
             .map_err(|_| io_other("embedded checkpoint lifecycle poisoned"))?;
+        // Signal every background driver to stop in parallel first so they all
+        // wake and exit concurrently before we collect their join results.
+        if let Some(driver) = self.maintenance.as_ref() {
+            driver.signal_stop();
+        }
+        if let Some(driver) = self.background_packer.as_ref() {
+            driver.signal_stop();
+        }
+        if let Some(driver) = self.online_gc_driver.as_ref() {
+            driver.signal_stop();
+        }
+        if let Some(driver) = self.search_gc_driver.as_ref() {
+            driver.signal_stop();
+        }
+        if let Some(driver) = self.online_backup_driver.as_ref() {
+            driver.signal_stop();
+        }
+        self.authority_watch.signal_stop();
+        if let Some(driver) = self.archive_seal_driver.as_ref() {
+            driver.signal_stop();
+        }
+        self.adoption_driver.signal_stop();
+        self.rotation_driver.signal_stop();
         let maintenance_result =
             embedded_stop_phase(crate::fsync_stats::STAGE_EMBEDDED_STOP_MAINTENANCE, || {
                 self.maintenance
@@ -1368,6 +1391,27 @@ mod tests {
             )
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn ungraceful_close_wakes_background_drivers_without_poll_sleep_stalls() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("authority");
+        let projection_parent = tempfile::tempdir().unwrap();
+        let projection_dir = projection_parent.path().join("projection");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        drop(AuthorityDatabase::initialize(&data_dir).unwrap());
+        let mut secret = *b"embedded-transport-test-secret-0001";
+        let runtime =
+            EmbeddedRuntime::open(&data_dir, 11, Some(7), Some(&projection_dir), &mut secret)
+                .unwrap();
+        let started = std::time::Instant::now();
+        runtime.close_ungraceful().unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "ungraceful close stalled for {:?} waiting on idle driver polls",
+            started.elapsed()
+        );
     }
 }
 

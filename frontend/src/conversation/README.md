@@ -512,10 +512,12 @@ wire-parity test.
 
 ### Intent-first action stream
 
-Every reply, live or settled, reads in grouped zones owned by the pure
+Every agent Turn, live or settled — a reply, an Autopilot virtual-user input,
+or a critic input — reads in grouped zones owned by the pure
 `presentation/grouped-turn-layout.ts`: leading context, ONE merged reasoning
 disclosure, ONE tool panel, the prose (narration and answer in order), then
-trailing receipts. The panel holds every tool/program call plus the process
+trailing receipts. Role is not the predicate: any input Turn carrying process
+evidence groups; a plain input Turn keeps authored order. The panel holds every tool/program call plus the process
 events between them (failures, retries, interventions, injections) in authored
 order, so a failure sits directly below the call it followed. The view model
 stays chronological; only the Surface's mounted order is grouped, so anchoring,

@@ -184,14 +184,76 @@ describe('grouped turn layout', () => {
     expect(ids(groupedTurnEntries(layout, false))).toEqual(['activity:wait', 'answer']);
   });
 
-  it('leaves input Turns in authored order', () => {
+  it('groups an agentic input Turn with the same zones as a reply', () => {
+    const state = createTurnState('conv');
+    state.turnsById.vu = {
+      turnId: 'vu', presentationId: 'vu', runId: 'run', conversationId: 'conv', laneId: 'main', ordinal: 0,
+      actor: 'virtual_user', kind: 'autopilot_virtual_user', status: 'completed', currentAttemptId: null,
+      projectionRevision: 1, createdAt: 1, updatedAt: 2, settlement: {},
+      projection: {
+        content: 'Verified; continue.',
+        segments: [
+          { type: 'thinking', blockId: 'think-0', llmRound: 0, ...scope, text: 'Verify the workspace.' },
+          { type: 'text', blockId: 'narrate-0', llmRound: 0, ...scope, text: 'Checking the workspace first.' },
+          tool('tool-a', 0),
+          { type: 'system_note', blockId: 'note-0', llmRound: 1, ...scope, text: 'Directory rules' },
+          { type: 'thinking', blockId: 'think-1', llmRound: 1, ...scope, text: 'Compare the results.' },
+          tool('tool-b', 1),
+          { type: 'text', blockId: 'answer', llmRound: 2, ...scope, text: 'Verified; continue.', terminal: true, deliverable: true },
+        ],
+      },
+    } as never;
+    state.laneOrder.main = ['vu'];
+    const turn = selectConversationViewModel(state).mainLane.turns[0];
+    const layout = groupedTurnLayout(turn)!;
+    expect(layout.thinking?.memberBlockIds).toEqual(['think-0', 'think-1']);
+    expect(layout.panel).toEqual({
+      toolCount: 2, roundCount: 2, errorCount: 0, active: false, defaultOpen: false,
+    });
+    expect(ids(groupedTurnEntries(layout, false)))
+      .toEqual(['think-0', TOOL_PANEL_BLOCK_ID, 'narrate-0', 'answer']);
+    expect(ids(groupedTurnEntries(layout, true))).toEqual([
+      'think-0', TOOL_PANEL_BLOCK_ID, 'tool-a', 'note-0', 'tool-b', 'narrate-0', 'answer',
+    ]);
+    expect([...interimNarrationIds(groupedTurnEntries(layout, false))]).toEqual(['narrate-0']);
+  });
+
+  it('groups a critic input Turn with process evidence', () => {
+    const state = createTurnState('conv');
+    state.turnsById.critic = {
+      turnId: 'critic', presentationId: 'critic', runId: 'run', conversationId: 'conv', laneId: 'main', ordinal: 0,
+      actor: 'critic', kind: 'flow_node', status: 'running', currentAttemptId: null,
+      projectionRevision: 1, createdAt: 1, updatedAt: 2, settlement: {},
+      projection: {
+        segments: [
+          { type: 'thinking', blockId: 'think-0', llmRound: 0, ...scope, text: 'Check the claim.' },
+          tool('tool-a', 0, 'running'),
+          { type: 'text', blockId: 'verdict', llmRound: 1, ...scope, text: 'Still checking.', terminal: true, deliverable: true },
+        ],
+        content: 'Still checking.',
+      },
+    } as never;
+    state.laneOrder.main = ['critic'];
+    const layout = groupedTurnLayout(selectConversationViewModel(state).mainLane.turns[0])!;
+    expect(layout.thinking?.memberBlockIds).toEqual(['think-0']);
+    expect(layout.panel!.defaultOpen).toBe(true);
+  });
+
+  it('leaves a plain input Turn in authored order', () => {
     const state = createTurnState('conv');
     state.turnsById.input = {
       turnId: 'input', presentationId: 'input', runId: '', conversationId: 'conv', laneId: 'main', ordinal: 0,
       actor: 'human', kind: 'input', status: 'completed', currentAttemptId: null,
       projectionRevision: 1, createdAt: 1, updatedAt: 1, settlement: {}, projection: { content: 'Hi' },
     } as never;
-    state.laneOrder.main = ['input'];
-    expect(groupedTurnLayout(selectConversationViewModel(state).mainLane.turns[0])).toBeNull();
+    state.turnsById.vu = {
+      turnId: 'vu', presentationId: 'vu', runId: '', conversationId: 'conv', laneId: 'main', ordinal: 1,
+      actor: 'virtual_user', kind: 'autopilot_virtual_user', status: 'completed', currentAttemptId: null,
+      projectionRevision: 1, createdAt: 1, updatedAt: 1, settlement: {}, projection: { content: 'Continue.' },
+    } as never;
+    state.laneOrder.main = ['input', 'vu'];
+    const turns = selectConversationViewModel(state).mainLane.turns;
+    expect(groupedTurnLayout(turns[0])).toBeNull();
+    expect(groupedTurnLayout(turns[1])).toBeNull();
   });
 });

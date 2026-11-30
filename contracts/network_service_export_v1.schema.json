@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tofu.network-service-export/v1",
+  "title": "ToFu network service export and task-scoped egress v1",
+  "description": "Bidirectional network resource sharing (P_effective = P_home ∩ P_node ∩ P_resource ∩ P_task), single-hop service relay, task-scoped egress settlement and registered gateways (docs/modules/resource_fabric.md).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["exports"],
+  "properties": {
+    "exports": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/networkServiceExport"}
+    },
+    "task_grants": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/taskNetworkGrant"}
+    }
+  },
+  "$defs": {
+    "bridgeKind": {
+      "enum": ["service_relay", "task_scoped_egress", "network_gateway"]
+    },
+    "dataClassification": {
+      "enum": ["public", "internal", "restricted"]
+    },
+    "dataPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allow_source_egress", "max_classification"],
+      "properties": {
+        "allow_source_egress": {"type": "boolean"},
+        "max_classification": {"$ref": "#/$defs/dataClassification"},
+        "allowed_environments": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 64}}
+      }
+    },
+    "networkServiceExport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "provider_node_id",
+        "bridge_kind",
+        "target",
+        "service_scope",
+        "protocol",
+        "home_allowed",
+        "node_exported",
+        "resource_allowed",
+        "max_hops",
+        "data_policy",
+        "revoked"
+      ],
+      "properties": {
+        "id": {"$ref": "resource_fabric_v1.schema.json#/$defs/id"},
+        "provider_node_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"},
+        "owner_home_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"},
+        "bridge_kind": {"$ref": "#/$defs/bridgeKind"},
+        "target": {"type": "string", "minLength": 1, "maxLength": 512},
+        "service_scope": {"type": "string", "minLength": 1, "maxLength": 256},
+        "protocol": {"type": "string", "minLength": 1, "maxLength": 64},
+        "home_allowed": {"type": "boolean"},
+        "node_exported": {"type": "boolean"},
+        "resource_allowed": {"type": "boolean"},
+        "allowed_consumers": {"type": "array", "items": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"}},
+        "allowed_task_scopes": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+        "max_hops": {"type": "integer", "minimum": 1, "maximum": 1},
+        "data_policy": {"$ref": "#/$defs/dataPolicy"},
+        "expires_at": {"type": "number", "minimum": 0},
+        "revoked": {"type": "boolean"}
+      },
+      "description": "Single-hop export only (max_hops=1). Multi-Home attachments never cascade recursively."
+    },
+    "taskNetworkGrant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "task_id",
+        "export_id",
+        "consumer_node_id",
+        "provider_node_id",
+        "target",
+        "bridge_kind",
+        "granted_at",
+        "revoked",
+        "settled",
+        "data_policy"
+      ],
+      "properties": {
+        "id": {"$ref": "resource_fabric_v1.schema.json#/$defs/grantId"},
+        "task_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/id"},
+        "export_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/id"},
+        "consumer_node_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"},
+        "provider_node_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"},
+        "target": {"type": "string", "minLength": 1, "maxLength": 512},
+        "bridge_kind": {"$ref": "#/$defs/bridgeKind"},
+        "granted_at": {"type": "number", "minimum": 0},
+        "expires_at": {"type": "number", "minimum": 0},
+        "revoked": {"type": "boolean"},
+        "settled": {"type": "boolean"},
+        "settled_reason": {"type": "string", "maxLength": 256},
+        "data_policy": {"$ref": "#/$defs/dataPolicy"}
+      }
+    },
+    "networkPlacementMode": {
+      "enum": ["direct", "configured_proxy", "service_relay", "task_scoped_egress", "network_gateway"]
+    },
+    "networkPlacementRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["consumer_node_id", "target", "protocol", "data_classification", "requires_source_egress"],
+      "properties": {
+        "task_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/id"},
+        "task_scope": {"type": "string", "minLength": 1, "maxLength": 128},
+        "consumer_node_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"},
+        "home_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"},
+        "target": {"type": "string", "minLength": 1, "maxLength": 512},
+        "protocol": {"type": "string", "minLength": 1, "maxLength": 64},
+        "configured_proxy_available": {"type": "boolean"},
+        "data_classification": {"$ref": "#/$defs/dataClassification"},
+        "requires_source_egress": {"type": "boolean"},
+        "preferred_provider_nodes": {"type": "array", "items": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"}},
+        "excluded_provider_nodes": {"type": "array", "items": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"}}
+      }
+    },
+    "networkPlacementDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "provider_node_id", "target", "reachability_state", "hops", "reasons"],
+      "properties": {
+        "mode": {"$ref": "#/$defs/networkPlacementMode"},
+        "provider_node_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"},
+        "export_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/id"},
+        "grant_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/grantId"},
+        "target": {"type": "string", "minLength": 1, "maxLength": 512},
+        "reachability_state": {"$ref": "network_observation_v1.schema.json#/$defs/reachabilityState"},
+        "hops": {"type": "integer", "minimum": 0, "maximum": 1},
+        "reasons": {"type": "array", "items": {"type": "string", "maxLength": 512}}
+      }
+    }
+  }
+}

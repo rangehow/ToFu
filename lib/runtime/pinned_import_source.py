@@ -375,6 +375,12 @@ class PinnedImportSource:
                     return self._spec(fullname, origin, pin, locations)
         spec = importlib.machinery.PathFinder.find_spec(fullname, path)
         if spec is not None and spec.origin:
+            if isinstance(spec.loader, importlib.machinery.ExtensionFileLoader):
+                # A compiled extension is an installation artifact: it has no
+                # source to pin and the package exposing it is already frozen.
+                # Defer to PathFinder; refusing it made tofu_search._native
+                # unimportable and took the whole search runtime down.
+                return None
             # A virtualenv under the checkout has its own import root. Its
             # installed dependencies belong to the interpreter fingerprint,
             # not the application's pins. Classify by module/package topology

@@ -1409,7 +1409,8 @@ def _with_command_execution_source(function):
 def tool_run_command(base, command, timeout=None, stdin_callback=None, task=None,
                      on_chunk=None, on_spawn=None,
                      credentials=None, on_grep_intercept=None,
-                     runtime_context=None, environment_root=None):
+                     runtime_context=None, environment_root=None,
+                     env_overrides=None):
     """Execute a shell command with optional interactive stdin support.
 
     Args:
@@ -1459,7 +1460,7 @@ def tool_run_command(base, command, timeout=None, stdin_callback=None, task=None
             on_chunk=on_chunk, on_spawn=on_spawn,
             credentials=credentials, on_grep_intercept=on_grep_intercept,
             runtime_context=runtime_context, environment_root=environment_root,
-            redaction=redaction)
+            env_overrides=env_overrides, redaction=redaction)
     finally:
         redaction.close()
         # A finished command may have installed a package (apt, uv, npm): the
@@ -1484,7 +1485,8 @@ def tool_run_command(base, command, timeout=None, stdin_callback=None, task=None
 
 def _run_command_tool(base, command, *, timeout, stdin_callback, task, on_chunk,
                       on_spawn, credentials, on_grep_intercept,
-                      runtime_context, environment_root, redaction):
+                      runtime_context, environment_root, env_overrides,
+                      redaction):
     """``tool_run_command`` body; ``redaction`` activates at the credential seam."""
     if not command or not command.strip():
         return 'Error: Empty command.'
@@ -1559,6 +1561,9 @@ def _run_command_tool(base, command, *, timeout, stdin_callback, task, on_chunk,
             project_root=environment_root,
             project_path=canonical_project_path(task or {}),
             venv_start=leading_cd_directory(command, base) if base else None)
+        if env_overrides:
+            child_env.update({str(key): str(value)
+                              for key, value in env_overrides.items()})
     except Exception as _env_e:
         logger.error(
             'run_command environment setup failed (cwd=%s): %s',

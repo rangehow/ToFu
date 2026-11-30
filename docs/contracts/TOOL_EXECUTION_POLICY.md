@@ -2142,7 +2142,10 @@ read-only-root refusal and Python environment selection use the directory a
 leading literal `cd` chain leaves the shell in (`leading_cd_directory`): the
 directory `working_dir` used to name, judged once, in time linear in the
 command. A `cd` after another command is not followed there, as it was not
-before.
+before. When only that leading `cd` moved the command into the read-only
+root, the refusal names the writable start directory so the command can be
+rerun without the `cd`; a command already starting inside the root keeps the
+plain refusal.
 
 Problem: `working_dir` was a second spelling of `cd` with the same path
 tokens. Its only distinct behavior, a per-task sticky directory, was invisible

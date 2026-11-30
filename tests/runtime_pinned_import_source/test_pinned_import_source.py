@@ -1,5 +1,6 @@
 """A long-running process imports application modules from the source it pinned near boot."""
 import importlib
+import importlib.machinery
 import importlib.util
 import os
 import sys
@@ -249,6 +250,23 @@ def test_frozen_application_does_not_own_an_installed_environment_under_its_root
     assert importlib.import_module(dependency_name).VALUE == 'installed dependency'
     assert importlib.import_module(dependency_name + '.helper').VALUE == 'lazy installed module'
     assert source.freeze() == identity
+
+
+def test_frozen_generation_admits_a_compiled_extension_module(checkout):
+    """A built extension is an installation artifact, not pinned application source.
+
+    ``tofu_search._native`` sits beside the pinned Python sources of the dev
+    search root; treating it as unprepared source made the whole search
+    runtime unimportable in the execution host.
+    """
+    extension = checkout.root / checkout.package / (
+        'native' + importlib.machinery.EXTENSION_SUFFIXES[0])
+    extension.write_bytes(b'\x7fELF compiled outside this checkout')
+    source = checkout.install()
+    source.freeze()
+    spec = importlib.util.find_spec(f'{checkout.package}.native')
+    assert spec is not None
+    assert isinstance(spec.loader, importlib.machinery.ExtensionFileLoader)
 
 
 def test_frozen_generation_still_refuses_new_nested_application_packages(checkout):

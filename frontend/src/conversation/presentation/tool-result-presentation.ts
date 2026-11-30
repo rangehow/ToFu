@@ -769,6 +769,9 @@ export function createToolResultPresentation(
     }
     const unavailableReason = translate(isDeferred
       ? 'tool.resultDeferred' : 'tool.editFailureUnavailable');
+    // A rendered gate notice already explains the failed call above;
+    // repeating "details were not retained" in every row adds no evidence.
+    const gateNoticeHtml = writeGateNoticeHtml(round, resultMetadata);
 
     const editSummaries = Array.isArray(resultMetadata.editSummaries)
       ? resultMetadata.editSummaries.map(record)
@@ -788,7 +791,7 @@ export function createToolResultPresentation(
           operation: parsed.operation || stringField(summary, 'operation'),
           kind: parsed.kind || (stringField(summary, 'status') === 'fail' ? wholeCallKind : ''),
           message: (parsed.message || (stringField(summary, 'status') === 'fail'
-            ? wholeCallReason || unavailableReason : ''))
+            ? wholeCallReason || (gateNoticeHtml ? '' : unavailableReason) : ''))
             .slice(0, EDIT_FAILURE_LIMITS.tooltipChars),
         });
       },
@@ -809,7 +812,7 @@ export function createToolResultPresentation(
         path: stringField(parseToolArguments(round.toolArgs), 'path'),
         operation: '',
         kind: wholeCallKind,
-        message: (wholeCallReason || unavailableReason)
+        message: (wholeCallReason || (gateNoticeHtml ? '' : unavailableReason))
           .slice(0, EDIT_FAILURE_LIMITS.tooltipChars),
       }));
     }
@@ -893,7 +896,7 @@ export function createToolResultPresentation(
            ${header.rootPillHtml}
            <span class="ptool-text">${header.queryHtml}</span>
            ${header.badgeHtml}
-         </summary>${writeGateNoticeHtml(round, resultMetadata)}
+         </summary>${gateNoticeHtml}
          <div class="ptool-result-body">
            ${isDeferred ? `<p class="ptool-result-trunc">${escapeHtmlText(translate('tool.resultDeferred'))}</p>` : ''}
            <div class="ptool-batch-done-list">${rowsHtml}</div>
@@ -934,6 +937,9 @@ export function createToolResultPresentation(
 
     const deferred = record(round._snapshotToolResult);
     const isDeferred = typeof deferred.preview === 'string' && typeof deferred.chars === 'number';
+    // The gate notice above carries the cause; a synthesized "details were not
+    // retained" row line would only repeat its absence.
+    const gateNoticeHtml = writeGateNoticeHtml(round, resultMetadata);
 
     // Failed edits carry no diff, but the tool still returned a per-edit
     // `[N] FAIL ...` line to the model. Recover those lines from the
@@ -1009,7 +1015,9 @@ export function createToolResultPresentation(
 
       const returned = failed
         ? failureLineByIndex.get(index + 1) || stringField(summary, 'detail')
-          || translate(isDeferred ? 'tool.resultDeferred' : 'tool.editFailureUnavailable')
+          || (gateNoticeHtml
+            ? ''
+            : translate(isDeferred ? 'tool.resultDeferred' : 'tool.editFailureUnavailable'))
         : '';
       const outsideWorkspace = summary.outsideWorkspace === true;
       let failureHtml = '';
@@ -1050,7 +1058,7 @@ export function createToolResultPresentation(
            ${header.rootPillHtml}
            <span class="ptool-text">${header.queryHtml}</span>
            ${header.badgeHtml}
-         </summary>${writeGateNoticeHtml(round, resultMetadata)}
+         </summary>${gateNoticeHtml}
          <div class="ptool-result-body">
            ${isDeferred ? `<p class="ptool-result-trunc">${escapeHtmlText(translate('tool.resultDeferred'))}</p>` : ''}
            <div class="ptool-batch-done-list">${itemsHtml}</div>

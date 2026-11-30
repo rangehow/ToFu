@@ -1786,16 +1786,19 @@ def _approval_stops_tool_call(
     # Strictest-wins: the registry-declared Auto exception
     # (``ToolSpec.auto_approval_tools``, a validated subset of
     # ``confirmation_tools``) must not bypass the per-call demotions below —
-    # a destructive ``run_command`` still requires confirmation even in Auto,
-    # and a browser tool without a durable grant still asks. Only the narrow
-    # documented exceptions (navigate/close_tab/research_page, or a live
-    # domain grant) may demote a confirmation tool.
+    # a ``run_command`` with a writer still requires confirmation even in
+    # Auto, and a browser tool without a durable grant still asks. Only the
+    # narrow documented exceptions (navigate/close_tab/research_page, a
+    # verification command, or a live domain grant) may demote a confirmation
+    # tool.
     _demoted_by_exception = False
     if fn_name in confirmation_tools:
         from lib.tools.registry import all_specs
         if fn_name == 'run_command':
-            from lib.project_mod.command_analysis import _is_destructive_command
-            _demoted_by_exception = not _is_destructive_command(
+            from lib.project_mod.command_analysis import (
+                run_command_requires_approval,
+            )
+            _demoted_by_exception = not run_command_requires_approval(
                 fn_args.get('command', ''))
         elif fn_name.startswith('browser_'):
             if fn_name in (
@@ -1865,8 +1868,11 @@ def _approval_stops_tool_call(
         and not (round_entry and round_entry.get('toolName') == 'code_exec')
     )
     if needs_approval and fn_name == 'run_command':
-        from lib.project_mod.command_analysis import _is_destructive_command
-        needs_approval = _is_destructive_command(fn_args.get('command', ''))
+        from lib.project_mod.command_analysis import (
+            run_command_requires_approval,
+        )
+        needs_approval = run_command_requires_approval(
+            fn_args.get('command', ''))
 
     if needs_approval and fn_name.startswith('browser_'):
         if fn_name in (

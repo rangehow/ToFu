@@ -56,8 +56,11 @@ def _would_gate(fn_name, fn_args, *, cfg, attended, write_tools, aborted=False,
         and not is_code_exec
     )
     if needs_approval and fn_name == 'run_command':
-        from lib.project_mod.command_analysis import _is_destructive_command
-        needs_approval = _is_destructive_command(fn_args.get('command', ''))
+        from lib.project_mod.command_analysis import (
+            run_command_requires_approval,
+        )
+        needs_approval = run_command_requires_approval(
+            fn_args.get('command', ''))
     return needs_approval
 
 
@@ -95,14 +98,28 @@ class TestGateDerivesFromPartition:
 class TestRunCommandGate:
     def test_destructive_run_command_gates(self):
         for cmd in ('rm foo.py', 'echo hi > config.json', "sed -i 's/a/b/' x",
-                    'git reset --hard', 'python destructive.py'):
+                    'git reset --hard', 'python destructive.py',
+                    'pytest -q; rm -rf x'):
             assert _would_gate('run_command', {'command': cmd},
                                cfg={'autoApply': False}, attended=True,
                                write_tools=_WRITE_TOOLS), cmd
 
     def test_readonly_run_command_does_not_gate(self):
         for cmd in ('grep -r TODO src/', 'ls -la', 'cat README.md',
-                    'git status', 'git log --oneline'):
+                    'git status', 'git log --oneline',
+                    'git merge-base --is-ancestor abc HEAD; echo rc=$?'):
+            assert not _would_gate('run_command', {'command': cmd},
+                                   cfg={'autoApply': False}, attended=True,
+                                   write_tools=_WRITE_TOOLS), cmd
+
+    def test_pytest_verification_run_does_not_gate(self):
+        for cmd in (
+            'python3 -m pytest -q -p no:cacheprovider tests/',
+            'PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q '
+            '-p no:cacheprovider tests/',
+            'pytest -q tests/',
+            'cd tests && pytest --junitxml=out.xml',
+        ):
             assert not _would_gate('run_command', {'command': cmd},
                                    cfg={'autoApply': False}, attended=True,
                                    write_tools=_WRITE_TOOLS), cmd

@@ -2134,8 +2134,10 @@ canonical checkout becomes a read-only extra root, and `route_project_tool_args`
 canonical absolute paths to the lane. `run_command` starts in the lane and its existing
 environment builder selects the lane's `.venv`/current directory; `lane.py release` clears
 the record and returns to canonical. `lane.py status`/`list` show the binding (the list marks
-it with `*`). A platform Worker's own task checkout is never rebound, and task completion
-never settles a conversation lane as a managed workspace. `lane.py new`/`restore`/`use`
+it with `*`). A platform Worker's own task checkout is never rebound; a conversation's
+existing lane is, so a later `lane.py new`/`use` record moves the task from the lane it was
+bound to into the new one at the next tool admission. Task completion never settles a
+conversation lane as a managed workspace. `lane.py new`/`restore`/`use`
 clear older records for a reused checkout path, and a record whose lane root disappeared is
 retired on the next restore, so a recycled spare never inherits another conversation's
 binding. Alternatives rejected: requiring

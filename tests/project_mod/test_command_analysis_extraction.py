@@ -94,6 +94,7 @@ def test_read_only_verdict_admits_only_cache_suppressed_pytest():
     from lib.project_mod.command_analysis import (
         _is_destructive_command,
         readonly_command_verdict,
+        run_command_requires_approval,
     )
 
     safe = ('PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q '
@@ -132,3 +133,26 @@ def test_read_only_verdict_admits_only_cache_suppressed_pytest():
     assert readonly_command_verdict('make test') == 'writes'
     assert readonly_command_verdict('ls -la') == 'read-only'
     assert readonly_command_verdict('git status') == 'read-only'
+
+    # Parameter expansions only produce words; command/process substitution
+    # executes a program. The snapshot heuristic keeps the stricter check.
+    assert readonly_command_verdict(
+        'cd x && git merge-base --is-ancestor abc HEAD; echo rc=$?') == 'read-only'
+    assert readonly_command_verdict('echo $VAR') == 'read-only'
+    assert readonly_command_verdict('echo "$(touch x)"') == 'writes'
+    assert readonly_command_verdict('cat <(touch x)') == 'writes'
+    assert _is_destructive_command('echo $VAR') is True
+
+    # Human approval demotes every pytest verification run (any cache form),
+    # while the snapshot/index heuristic above keeps treating it as
+    # destructive. A parameter expansion does not make a read-only command
+    # approval-requiring.
+    assert not run_command_requires_approval(
+        'python3 -m pytest -p no:cacheprovider tests/x.py')
+    assert not run_command_requires_approval('pytest -q tests')
+    assert not run_command_requires_approval('ls -la')
+    assert not run_command_requires_approval(
+        'git merge-base --is-ancestor abc HEAD; echo rc=$?')
+    assert run_command_requires_approval('pytest -q; rm -rf x')
+    assert run_command_requires_approval('make test')
+    assert run_command_requires_approval('python destructive.py')

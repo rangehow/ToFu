@@ -3144,10 +3144,15 @@ def _command_effect_verdict(command, *, allow_read_only_test_run=False):
 
     cmd = command.strip()
 
-    # Shell expansion can execute writes before any nominally readonly verb.
-    # Conservatively reject even quoted expansion markers; token-only parsing
-    # is not evidence that a command substitution or variable is harmless.
-    if shell_source_has_expansion(cmd, pathname=False):
+    # A command substitution or process substitution executes a program while
+    # the shell expands, so it can write before any nominally readonly verb.
+    # Parameter expansions (``$VAR``, ``$?``, ``${VAR}``) and inert arithmetic
+    # only produce words; they do not execute. The snapshot/index heuristic
+    # keeps the stricter all-expansion test, because it cannot know the words.
+    if allow_read_only_test_run:
+        if command_segment_executes_substitution(cmd):
+            return 'writes'
+    elif shell_source_has_expansion(cmd, pathname=False):
         return 'writes'
 
     # Output redirection → always a write. Strip harmless redirects to
@@ -3247,15 +3252,26 @@ def readonly_command_verdict(command):
     return _command_effect_verdict(command, allow_read_only_test_run=True)
 
 
+def run_command_requires_approval(command):
+    """Human approval for ``run_command``: only a non-pytest writer needs it.
+
+    Read-only commands and every pytest verification run are demoted, in any
+    cache form. The snapshot/index heuristic stays separate: it still treats
+    every pytest run as destructive.
+    """
+    return readonly_command_verdict(command) == 'writes'
+
+
 def _is_destructive_command(command):
     """Analyze whether a shell command could modify the filesystem.
 
     Returns True if the command is potentially destructive and file
     change tracking (snapshot/diff) should be performed.
 
-    This is a best-effort snapshot heuristic, not a safety/admission proof.
-    Common inspection/filter binaries skip tracking even though some options
-    or embedded programs can write. Unknown binaries, interpreters and build
+    This is a best-effort snapshot/index heuristic, not a safety/admission
+    proof; human approval uses ``run_command_requires_approval``. Common
+    inspection/filter binaries skip tracking even though some options or
+    embedded programs can write. Unknown binaries, interpreters and build
     tools are assumed destructive; so is every pytest run, even the
     cache-suppressed form read-only-root admission accepts. Writer exclusion
     uses the separate fail-closed lease parser, never this heuristic.

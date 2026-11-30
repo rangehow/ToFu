@@ -119,9 +119,39 @@ def test_canonical_write_is_refused_but_the_lane_is_writable(tmp_path):
 
     assert workspace_target_refusal(task, str(repo / 'README'))
     assert workspace_target_refusal(task, str(lane / 'README')) == ''
-    assert 'workspace-isolation' in command_workspace_refusal(
+    refused = command_workspace_refusal(
         task, f'touch {repo}/new.txt', str(lane))
+    assert 'workspace-isolation' in refused
+    assert 'lane.py new' in refused
     assert command_workspace_refusal(task, 'touch new.txt', str(lane)) == ''
+
+
+def test_a_new_lane_record_moves_the_task_from_its_previous_lane(tmp_path):
+    repo, old_lane, task = _bound(tmp_path, 'conv-rebind')
+    restore_task_binding(task, force=True)
+    assert Path(task['config']['projectPath']) == old_lane.resolve()
+
+    new_lane, _recycled = lanes.create_lane(repo, 'feat/rebind')
+    records.write_binding(repo, 'conv-rebind', new_lane, 'feat/rebind')
+
+    cfg = restore_task_binding(task, force=True)
+
+    assert Path(cfg['projectPath']) == new_lane.resolve()
+    assert Path(cfg['canonicalProjectPath']) == repo.resolve()
+    assert task['_workspaceBinding']['branch'] == 'feat/rebind'
+
+
+def test_a_new_lane_record_is_applied_at_the_next_tool_admission(tmp_path):
+    repo, old_lane, task = _bound(tmp_path, 'conv-rebind-auto')
+    restore_task_binding(task, force=True)
+    new_lane, _recycled = lanes.create_lane(repo, 'feat/rebind-auto')
+    records.write_binding(repo, 'conv-rebind-auto', new_lane, 'feat/rebind-auto')
+    from lib.tasks_pkg.workspace_delivery import ensure_execution_roots
+
+    policy = ensure_execution_roots(task)
+
+    assert Path(policy['primaryPath']) == new_lane.resolve()
+    assert Path(task['config']['projectPath']) == new_lane.resolve()
 
 
 def test_release_returns_to_the_canonical_checkout(tmp_path):

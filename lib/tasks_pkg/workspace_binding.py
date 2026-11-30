@@ -175,7 +175,14 @@ def restore_task_binding(task: dict, cfg: dict | None = None, *,
             return _apply_canonical(task, cfg)
         return cfg
     current = _resolved(cfg.get('projectPath'))
-    if current not in {_resolved(canonical), _resolved(binding.root)}:
+    rebindable = {_resolved(canonical), _resolved(binding.root)}
+    previous = task.get(_BINDING_KEY) or {}
+    if (previous.get('root') and previous.get('canonical')
+            and _resolved(previous['canonical']) == _resolved(canonical)):
+        # A lane command may bind this same conversation to a new lane; the
+        # task's current root is then the lane it is moving away from.
+        rebindable.add(_resolved(previous['root']))
+    if current not in rebindable:
         # This task is executing in another checkout (for example a platform
         # Worker's task checkout); a conversation record never rebinds it.
         return cfg

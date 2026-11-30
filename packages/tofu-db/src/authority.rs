@@ -2602,6 +2602,7 @@ impl AuthorityDatabase {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn acknowledge_search_dirty(
         &mut self,
         tenant_id: u64,

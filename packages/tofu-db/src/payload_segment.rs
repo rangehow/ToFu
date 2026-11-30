@@ -26,6 +26,14 @@ use crate::FORMAT_VERSION;
 
 const HEADER_MAGIC: &[u8; 8] = b"TDBSEG01";
 const TRAILER_MAGIC: &[u8; 8] = b"TDBSGEND";
+/// Segment version permitting per-entry Zstd compression marked by
+/// `COMPRESSED_LEN_FLAG` in bit 31 of `IndexEntry::payload_len`. Version 1
+/// (`FORMAT_VERSION`) remains accepted and is still emitted when every block
+/// in a segment stays raw.
+const COMPRESSED_SEGMENT_VERSION: u32 = 2;
+const COMPRESSED_LEN_FLAG: u32 = 1 << 31;
+const STORED_LEN_MASK: u32 = !COMPRESSED_LEN_FLAG;
+const COMPRESSED_ENTRY_HEADER_BYTES: usize = 4;
 const HEADER_BYTES: usize = 48;
 const INDEX_ENTRY_BYTES: usize = 48;
 const TRAILER_PREFIX_BYTES: usize = 28;
@@ -69,6 +77,80 @@ pub(crate) struct IndexEntry {
     payload_offset: u64,
     payload_len: u32,
     payload_crc32c: u32,
+}
+
+impl IndexEntry {
+    fn stored_len(self) -> usize {
+        (self.payload_len & STORED_LEN_MASK) as usize
+    }
+
+    fn is_compressed(self) -> bool {
+        (self.payload_len & COMPRESSED_LEN_FLAG) != 0
+    }
+}
+
+thread_local! {
+    static SEGMENT_COMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { std::cell::RefCell::new(None) };
+    static SEGMENT_DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// History routing pages (`TDBHLP01`) and stream segments (`TDBSEG01`) use
+/// direct byte-range reads through `PayloadByteSource::Segment`, so keep them
+/// uncompressed. Every other block tries fast Zstd level 1 and stores
+/// compressed only when strictly smaller than raw.
+fn maybe_compress_segment_entry(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() < 128
+        || payload.starts_with(b"TDBHLP01")
+        || payload.starts_with(b"TDBSEG01")
+    {
+        return None;
+    }
+    let compressed = SEGMENT_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = zstd::bulk::Compressor::new(1).ok();
+        }
+        slot.as_mut().and_then(|comp| comp.compress(payload).ok())
+    })?;
+    if COMPRESSED_ENTRY_HEADER_BYTES + compressed.len() >= payload.len() {
+        return None;
+    }
+    let mut stored = Vec::with_capacity(COMPRESSED_ENTRY_HEADER_BYTES + compressed.len());
+    stored.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    stored.extend_from_slice(&compressed);
+    Some(stored)
+}
+
+fn decompress_segment_entry(stored: &[u8]) -> io::Result<Vec<u8>> {
+    if stored.len() <= COMPRESSED_ENTRY_HEADER_BYTES {
+        return Err(invalid_data("compressed payload segment block is truncated"));
+    }
+    let logical_len = u32::from_le_bytes(stored[..4].try_into().unwrap()) as usize;
+    if logical_len > MAX_BLOCK_BYTES {
+        return Err(invalid_data(
+            "compressed payload segment block exceeds maximum size",
+        ));
+    }
+    let decompressed = SEGMENT_DECOMPRESSOR
+        .with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = zstd::bulk::Decompressor::new().ok();
+            }
+            match slot.as_mut() {
+                Some(decomp) => decomp.decompress(&stored[4..], logical_len),
+                None => zstd::bulk::decompress(&stored[4..], logical_len),
+            }
+        })
+        .map_err(|_| invalid_data("compressed payload segment block failed to decompress"))?;
+    if decompressed.len() != logical_len {
+        return Err(invalid_data(
+            "compressed payload segment block length mismatch",
+        ));
+    }
+    Ok(decompressed)
 }
 
 /// Reconstructible negative membership filter over one verified index.
@@ -159,14 +241,14 @@ impl PayloadSegment {
     pub(crate) fn index_entries(&self) -> impl ExactSizeIterator<Item = (BlockId, u32)> + '_ {
         self.entries
             .iter()
-            .map(|entry| (entry.block_id, entry.payload_len))
+            .map(|entry| (entry.block_id, entry.stored_len() as u32))
     }
 
     pub fn get(&self, block_id: BlockId) -> io::Result<Option<Vec<u8>>> {
         let Some(entry) = self.entry_for_block(block_id) else {
             return Ok(None);
         };
-        let mut payload = vec![0_u8; entry.payload_len as usize];
+        let mut payload = vec![0_u8; entry.stored_len()];
         let mut file = open_read(self.vfs.as_ref(), &self.path)?;
         file.read_exact_at(entry.payload_offset, &mut payload)?;
         verify_entry_payload(entry, block_id, payload).map(Some)
@@ -180,12 +262,18 @@ fn verify_entry_payload(
     block_id: BlockId,
     payload: Vec<u8>,
 ) -> io::Result<Vec<u8>> {
-    if crc32c::crc32c(&payload) != entry.payload_crc32c
-        || BlockId::for_payload(&payload) != block_id
-    {
+    if crc32c::crc32c(&payload) != entry.payload_crc32c {
         return Err(invalid_data("payload segment block integrity mismatch"));
     }
-    Ok(payload)
+    let logical = if entry.is_compressed() {
+        decompress_segment_entry(&payload)?
+    } else {
+        payload
+    };
+    if BlockId::for_payload(&logical) != block_id {
+        return Err(invalid_data("payload segment block integrity mismatch"));
+    }
+    Ok(logical)
 }
 
 /// Default index-byte budget for the open-segment cache. Cached entries are
@@ -764,7 +852,7 @@ impl PayloadSegmentStore {
         let segment_id = segment.metadata.segment_id;
         let handle = self.shared_read_handle(segment_id)?;
         self.read_through(segment_id, &handle, |file| {
-            let mut payload = vec![0_u8; entry.payload_len as usize];
+            let mut payload = vec![0_u8; entry.stored_len()];
             file.read_exact_at(entry.payload_offset, &mut payload)?;
             verify_entry_payload(entry, block_id, payload).map(Some)
         })
@@ -887,11 +975,12 @@ impl PayloadSegmentStore {
                     ..OpenRequest::default()
                 },
             )?;
-            let header = encode_header(segment_id, block_ids.len() as u32, 0);
+            let header = encode_header(FORMAT_VERSION, segment_id, block_ids.len() as u32, 0);
             file.write_all_at(0, &header)?;
 
             let mut entries = Vec::with_capacity(block_ids.len());
             let mut payload_bytes = 0_u64;
+            let mut any_compressed = false;
             let mut write_buffer = Vec::with_capacity(SEGMENT_WRITE_BUFFER_BYTES);
             let mut write_offset = HEADER_BYTES as u64;
             for block_id in block_ids {
@@ -899,8 +988,15 @@ impl PayloadSegmentStore {
                 if payload.len() > MAX_BLOCK_BYTES || BlockId::for_payload(&payload) != block_id {
                     return Err(invalid_data("payload segment source block is invalid"));
                 }
-                let payload_len = payload.len() as u64;
-                payload_bytes = payload_bytes.checked_add(payload_len).ok_or_else(|| {
+                let (stored_bytes, compressed) = match maybe_compress_segment_entry(&payload) {
+                    Some(compressed) => {
+                        any_compressed = true;
+                        (compressed, true)
+                    }
+                    None => (payload, false),
+                };
+                let stored_len = stored_bytes.len() as u64;
+                payload_bytes = payload_bytes.checked_add(stored_len).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "payload segment size overflow")
                 })?;
                 if payload_bytes > MAX_SEGMENT_PAYLOAD_BYTES {
@@ -909,34 +1005,41 @@ impl PayloadSegmentStore {
                         "payload segment exceeds the 256 MiB victim bound",
                     ));
                 }
-                let payload_offset = HEADER_BYTES as u64 + payload_bytes - payload_len;
-                if payload.len() > SEGMENT_WRITE_BUFFER_BYTES - write_buffer.len() {
+                let payload_offset = HEADER_BYTES as u64 + payload_bytes - stored_len;
+                if stored_bytes.len() > SEGMENT_WRITE_BUFFER_BYTES - write_buffer.len() {
                     if !write_buffer.is_empty() {
                         file.write_all_at(write_offset, &write_buffer)?;
                         write_offset += write_buffer.len() as u64;
                         write_buffer.clear();
                     }
-                    if payload.len() > SEGMENT_WRITE_BUFFER_BYTES {
-                        file.write_all_at(write_offset, &payload)?;
-                        write_offset += payload_len;
+                    if stored_bytes.len() > SEGMENT_WRITE_BUFFER_BYTES {
+                        file.write_all_at(write_offset, &stored_bytes)?;
+                        write_offset += stored_len;
                     } else {
-                        write_buffer.extend_from_slice(&payload);
+                        write_buffer.extend_from_slice(&stored_bytes);
                     }
                 } else {
-                    write_buffer.extend_from_slice(&payload);
+                    write_buffer.extend_from_slice(&stored_bytes);
                 }
+                let encoded_len = (stored_bytes.len() as u32)
+                    | if compressed { COMPRESSED_LEN_FLAG } else { 0 };
                 entries.push(IndexEntry {
                     block_id,
                     payload_offset,
-                    payload_len: payload.len() as u32,
-                    payload_crc32c: crc32c::crc32c(&payload),
+                    payload_len: encoded_len,
+                    payload_crc32c: crc32c::crc32c(&stored_bytes),
                 });
             }
 
             if !write_buffer.is_empty() {
                 file.write_all_at(write_offset, &write_buffer)?;
             }
-            let header = encode_header(segment_id, entries.len() as u32, payload_bytes);
+            let version = if any_compressed {
+                COMPRESSED_SEGMENT_VERSION
+            } else {
+                FORMAT_VERSION
+            };
+            let header = encode_header(version, segment_id, entries.len() as u32, payload_bytes);
             file.write_all_at(0, &header)?;
             let index = encode_index(&entries);
             let index_offset = HEADER_BYTES as u64 + payload_bytes;
@@ -1036,7 +1139,7 @@ fn verify_segment_framing(
     }
     let mut header = [0_u8; HEADER_BYTES];
     file.read_exact_at(0, &mut header)?;
-    let (stored_id, block_count, payload_bytes) = decode_header(&header)?;
+    let (version, stored_id, block_count, payload_bytes) = decode_header(&header)?;
     if stored_id != segment_id || block_count == 0 || block_count as usize > MAX_SEGMENT_BLOCKS {
         return Err(invalid_data(
             "payload segment header identity or count mismatch",
@@ -1072,7 +1175,7 @@ fn verify_segment_framing(
     {
         return Err(invalid_data("payload segment index integrity mismatch"));
     }
-    let entries = decode_index(&index, payload_bytes)?;
+    let entries = decode_index(&index, payload_bytes, version)?;
     Ok((
         PayloadSegmentMetadata {
             segment_id,
@@ -1945,7 +2048,7 @@ impl PayloadSegmentStore {
             None => self.shared_read_handle(reference.segment_id)?,
         };
         self.read_through(reference.segment_id, &handle, |file| {
-            let mut payload = vec![0_u8; entry.payload_len as usize];
+            let mut payload = vec![0_u8; entry.stored_len()];
             file.read_exact_at(entry.payload_offset, &mut payload)?;
             verify_entry_payload(entry, block_id, payload).map(Some)
         })
@@ -1953,8 +2056,8 @@ impl PayloadSegmentStore {
 
     /// Where `block_id`'s payload starts in `reference`'s file, when the index
     /// entry a [`CatalogLocationTable`] attributed to `reference` at `position`
-    /// names it; the payload is not read. Same entry source and error meaning
-    /// as `read_located`.
+    /// names it and stores raw bytes; the payload is not read. Same entry
+    /// source and error meaning as `read_located`.
     pub(crate) fn located_payload_offset(
         &self,
         reference: &crate::payload_manifest::PayloadSegmentReference,
@@ -1962,7 +2065,7 @@ impl PayloadSegmentStore {
         block_id: BlockId,
     ) -> io::Result<Option<u64>> {
         let entry = self.located_entry(reference, position, &mut None)?;
-        Ok((entry.block_id == block_id).then_some(entry.payload_offset))
+        Ok((entry.block_id == block_id && !entry.is_compressed()).then_some(entry.payload_offset))
     }
 
     /// Fills `bytes` from offset `offset` of segment `segment_id`'s file
@@ -2150,11 +2253,13 @@ fn read_index_entry(
         &mut encoded,
     )?;
     let entry = decode_index_entry(&encoded);
-    if entry.payload_len as usize > MAX_BLOCK_BYTES
+    let stored_len = entry.stored_len();
+    if stored_len > MAX_BLOCK_BYTES
+        || (entry.is_compressed() && stored_len <= COMPRESSED_ENTRY_HEADER_BYTES)
         || entry.payload_offset < HEADER_BYTES as u64
         || entry
             .payload_offset
-            .checked_add(u64::from(entry.payload_len))
+            .checked_add(stored_len as u64)
             .is_none_or(|end| end > index_offset)
     {
         return Err(invalid_data(
@@ -2260,10 +2365,15 @@ fn open_read(vfs: &dyn Vfs, path: &Path) -> io::Result<Box<dyn VfsFile>> {
     )
 }
 
-fn encode_header(segment_id: Uuid, block_count: u32, payload_bytes: u64) -> [u8; HEADER_BYTES] {
+fn encode_header(
+    version: u32,
+    segment_id: Uuid,
+    block_count: u32,
+    payload_bytes: u64,
+) -> [u8; HEADER_BYTES] {
     let mut header = [0_u8; HEADER_BYTES];
     header[..8].copy_from_slice(HEADER_MAGIC);
-    header[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    header[8..12].copy_from_slice(&version.to_le_bytes());
     header[12..16].copy_from_slice(&(HEADER_BYTES as u32).to_le_bytes());
     header[16..32].copy_from_slice(segment_id.as_bytes());
     header[32..36].copy_from_slice(&block_count.to_le_bytes());
@@ -2272,15 +2382,17 @@ fn encode_header(segment_id: Uuid, block_count: u32, payload_bytes: u64) -> [u8;
     header
 }
 
-fn decode_header(header: &[u8; HEADER_BYTES]) -> io::Result<(Uuid, u32, u64)> {
+fn decode_header(header: &[u8; HEADER_BYTES]) -> io::Result<(u32, Uuid, u32, u64)> {
+    let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
     if &header[..8] != HEADER_MAGIC
-        || u32::from_le_bytes(header[8..12].try_into().unwrap()) != FORMAT_VERSION
+        || (version != FORMAT_VERSION && version != COMPRESSED_SEGMENT_VERSION)
         || u32::from_le_bytes(header[12..16].try_into().unwrap()) != HEADER_BYTES as u32
         || u32::from_le_bytes(header[36..40].try_into().unwrap()) != INDEX_ENTRY_BYTES as u32
     {
         return Err(invalid_data("payload segment header format mismatch"));
     }
     Ok((
+        version,
         Uuid::from_bytes(header[16..32].try_into().unwrap()),
         u32::from_le_bytes(header[32..36].try_into().unwrap()),
         u64::from_le_bytes(header[40..48].try_into().unwrap()),
@@ -2307,16 +2419,25 @@ fn decode_index_entry(encoded: &[u8; INDEX_ENTRY_BYTES]) -> IndexEntry {
     }
 }
 
-fn decode_index(index: &[u8], payload_bytes: u64) -> io::Result<Vec<IndexEntry>> {
+fn decode_index(index: &[u8], payload_bytes: u64, version: u32) -> io::Result<Vec<IndexEntry>> {
     let mut entries = Vec::with_capacity(index.len() / INDEX_ENTRY_BYTES);
     let mut expected_offset = HEADER_BYTES as u64;
     for encoded in index.as_chunks::<INDEX_ENTRY_BYTES>().0 {
         let entry = decode_index_entry(encoded);
-        if entry.payload_len as usize > MAX_BLOCK_BYTES || entry.payload_offset != expected_offset {
+        if version == FORMAT_VERSION && entry.is_compressed() {
+            return Err(invalid_data(
+                "v1 payload segment index cannot contain compressed entries",
+            ));
+        }
+        let stored_len = entry.stored_len();
+        if stored_len > MAX_BLOCK_BYTES
+            || (entry.is_compressed() && stored_len <= COMPRESSED_ENTRY_HEADER_BYTES)
+            || entry.payload_offset != expected_offset
+        {
             return Err(invalid_data("payload segment index has an invalid extent"));
         }
         expected_offset = expected_offset
-            .checked_add(entry.payload_len as u64)
+            .checked_add(stored_len as u64)
             .ok_or_else(|| invalid_data("payload segment extent overflow"))?;
         entries.push(entry);
     }
@@ -3032,10 +3153,16 @@ mod tests {
     fn coalesced_segment_writes_preserve_exact_bytes_and_bounded_calls() {
         let vfs = DeterministicVfs::new(None);
         let store = simulated_store(&vfs);
+        // Use high-entropy deterministic payloads so the segment stays raw (1 MiB)
+        // and exercises all four 256 KiB coalesced write buffers.
         let payloads: BTreeMap<_, _> = (0..128_u32)
             .map(|value| {
-                let mut payload = vec![7; 8192];
-                payload[..4].copy_from_slice(&value.to_le_bytes());
+                let mut payload = vec![0_u8; 8192];
+                blake3::Hasher::new()
+                    .update(b"coalesce-test-block")
+                    .update(&value.to_le_bytes())
+                    .finalize_xof()
+                    .fill(&mut payload);
                 (BlockId::for_payload(&payload), payload)
             })
             .collect();
@@ -3554,6 +3681,100 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn segment_v2_compresses_compressible_entries_and_preserves_slice_read_magics() {
+        let vfs = DeterministicVfs::new(None);
+        let store = simulated_store(&vfs);
+        let json_payload = serde_json::json!({
+            "role": "assistant",
+            "content": "repeated agent output ".repeat(200),
+            "status": "completed",
+        })
+        .to_string()
+        .into_bytes();
+        let mut routing_page = b"TDBHLP01".to_vec();
+        routing_page.resize(8192, 0xAA);
+        let mut random_payload = vec![0_u8; 4096];
+        blake3::Hasher::new()
+            .update(b"random-incompressible")
+            .finalize_xof()
+            .fill(&mut random_payload);
+        let json_id = BlockId::for_payload(&json_payload);
+        let routing_id = BlockId::for_payload(&routing_page);
+        let random_id = BlockId::for_payload(&random_payload);
+        let mut map = BTreeMap::new();
+        map.insert(json_id, json_payload.clone());
+        map.insert(routing_id, routing_page.clone());
+        map.insert(random_id, random_payload.clone());
+
+        let segment_id = Uuid::from_bytes([42; 16]);
+        let segment = store
+            .create(segment_id, map.keys().copied().collect(), |id| {
+                Ok(map[&id].clone())
+            })
+            .unwrap();
+        let raw_total = (json_payload.len() + routing_page.len() + random_payload.len()) as u64;
+        assert!(
+            segment.metadata().payload_bytes < raw_total - 2048,
+            "expected Zstd compression on JSON block (stored={}, raw={})",
+            segment.metadata().payload_bytes,
+            raw_total
+        );
+        // Compressed entry round-trips via get, get_with_handle, and read_located.
+        assert_eq!(segment.get(json_id).unwrap().unwrap(), json_payload);
+        assert_eq!(
+            store.get_with_handle(&segment, json_id).unwrap().unwrap(),
+            json_payload
+        );
+        assert_eq!(segment.get(routing_id).unwrap().unwrap(), routing_page);
+        assert_eq!(segment.get(random_id).unwrap().unwrap(), random_payload);
+        let reference = crate::payload_manifest::PayloadSegmentReference::new(
+            segment.metadata(),
+            segment.first_block_id(),
+            segment.last_block_id(),
+        )
+        .unwrap();
+        for (pos, (id, _)) in segment.index_entries().enumerate() {
+            assert_eq!(
+                store.read_located(&reference, pos as u32, id).unwrap().unwrap(),
+                map[&id]
+            );
+            let located_off = store
+                .located_payload_offset(&reference, pos as u32, id)
+                .unwrap();
+            if id == routing_id || id == random_id {
+                assert!(located_off.is_some(), "uncompressed entries keep direct offsets");
+            } else {
+                assert!(located_off.is_none(), "compressed entries decline raw slice reads");
+            }
+        }
+        // Corrupting a byte inside a compressed entry fails closed.
+        let json_entry = segment.entry_for_block(json_id).unwrap();
+        assert!(json_entry.is_compressed());
+        let path = store.path(segment_id);
+        let mut file = vfs
+            .open(
+                &path,
+                OpenRequest {
+                    read: true,
+                    write: true,
+                    ..OpenRequest::default()
+                },
+            )
+            .unwrap();
+        let mut byte = [0_u8; 1];
+        file.read_exact_at(json_entry.payload_offset + 5, &mut byte)
+            .unwrap();
+        byte[0] ^= 0xFF;
+        file.write_all_at(json_entry.payload_offset + 5, &byte)
+            .unwrap();
+        drop(file);
+        assert_eq!(
+            segment.get(json_id).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }
 

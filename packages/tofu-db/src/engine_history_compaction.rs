@@ -1051,9 +1051,11 @@ mod promotion_tests {
             .map(|source| {
                 let mut payloads: Vec<_> = (0..16)
                     .map(|block| {
-                        let bytes = format!("source-{source}-block-{block:02}")
-                            .repeat(32)
-                            .into_bytes();
+                        let mut bytes = vec![0_u8; 512];
+                        blake3::Hasher::new()
+                            .update(format!("source-{source}-block-{block:02}").as_bytes())
+                            .finalize_xof()
+                            .fill(&mut bytes);
                         (BlockId::for_payload(&bytes), bytes)
                     })
                     .collect();

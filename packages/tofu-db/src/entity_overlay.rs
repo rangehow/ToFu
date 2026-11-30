@@ -27,9 +27,78 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::entity::invalid_data;
 
+/// Sentinel replacing the entry count in compressed overlay deltas. An
+/// uncompressed delta's count is bounded by `(payload.len() - 4) / 8`, which
+/// can never reach `u32::MAX`.
+const COMPRESSED_DELTA_SENTINEL: u32 = u32::MAX;
+const COMPRESSED_DELTA_HEADER_BYTES: usize = 8;
+
+thread_local! {
+    static DELTA_COMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { std::cell::RefCell::new(None) };
+    static DELTA_DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn compress_overlay_delta(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() < 128 {
+        return None;
+    }
+    let compressed = DELTA_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = zstd::bulk::Compressor::new(1).ok();
+        }
+        slot.as_mut().and_then(|comp| comp.compress(raw).ok())
+    })?;
+    if COMPRESSED_DELTA_HEADER_BYTES + compressed.len() >= raw.len() {
+        return None;
+    }
+    let mut framed = Vec::with_capacity(COMPRESSED_DELTA_HEADER_BYTES + compressed.len());
+    framed.extend_from_slice(&COMPRESSED_DELTA_SENTINEL.to_le_bytes());
+    framed.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    framed.extend_from_slice(&compressed);
+    Some(framed)
+}
+
+fn decompress_overlay_delta(payload: &[u8]) -> io::Result<Vec<u8>> {
+    if payload.len() <= COMPRESSED_DELTA_HEADER_BYTES {
+        return Err(invalid_data("compressed entity overlay delta is truncated"));
+    }
+    let logical_len = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+    if logical_len < 4 || logical_len > crate::transaction::MAX_INLINE_BYTES {
+        return Err(invalid_data(
+            "compressed entity overlay delta logical length is outside its bound",
+        ));
+    }
+    let decompressed = DELTA_DECOMPRESSOR
+        .with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = zstd::bulk::Decompressor::new().ok();
+            }
+            match slot.as_mut() {
+                Some(decomp) => decomp.decompress(&payload[8..], logical_len),
+                None => zstd::bulk::decompress(&payload[8..], logical_len),
+            }
+        })
+        .map_err(|_| invalid_data("compressed entity overlay delta failed to decompress"))?;
+    if decompressed.len() != logical_len {
+        return Err(invalid_data(
+            "compressed entity overlay delta decompressed length mismatch",
+        ));
+    }
+    if u32::from_le_bytes(decompressed[0..4].try_into().unwrap()) == COMPRESSED_DELTA_SENTINEL {
+        return Err(invalid_data(
+            "compressed entity overlay delta cannot nest compression headers",
+        ));
+    }
+    Ok(decompressed)
+}
+
 /// Wire encoding of one committed delta: a count-prefixed sorted run of
-/// (key, value-or-tombstone) entries. Bounded by
-/// The count field is u32; transaction staging validates representable counts.
+/// (key, value-or-tombstone) entries, transparently Zstd-compressed when
+/// strictly smaller.
 pub(crate) fn encode_overlay_delta(writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) -> Vec<u8> {
     let mut encoded = Vec::with_capacity(4 + writes.len() * 16);
     encoded.extend_from_slice(&(writes.len() as u32).to_le_bytes());
@@ -44,10 +113,24 @@ pub(crate) fn encode_overlay_delta(writes: &BTreeMap<Vec<u8>, Option<Vec<u8>>>) 
             None => encoded.extend_from_slice(&u32::MAX.to_le_bytes()),
         }
     }
-    encoded
+    compress_overlay_delta(&encoded).unwrap_or(encoded)
 }
 
 pub(crate) fn visit_overlay_delta(
+    payload: &[u8],
+    visit: impl FnMut(&[u8], Option<&[u8]>) -> io::Result<()>,
+) -> io::Result<()> {
+    if payload.len() < 4 {
+        return Err(invalid_data("entity overlay delta header is truncated"));
+    }
+    if u32::from_le_bytes(payload[0..4].try_into().unwrap()) == COMPRESSED_DELTA_SENTINEL {
+        let decompressed = decompress_overlay_delta(payload)?;
+        return visit_raw_overlay_delta(&decompressed, visit);
+    }
+    visit_raw_overlay_delta(payload, visit)
+}
+
+fn visit_raw_overlay_delta(
     payload: &[u8],
     mut visit: impl FnMut(&[u8], Option<&[u8]>) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -994,5 +1077,43 @@ mod tests {
             replayed.view(21).resolve_versioned(b"hot", 21),
             Some((21, Some(b"after-reopen".to_vec())))
         );
+    }
+
+    #[test]
+    fn compressed_overlay_delta_shrinks_and_rejects_truncation_trailing_and_forged_len() {
+        let mut writes = BTreeMap::new();
+        for index in 0..16u32 {
+            writes.insert(
+                format!("tenant/7/owner/11/turn/conv-0001/turn-{index:04}").into_bytes(),
+                Some(
+                    format!(
+                        "{{\"role\":\"assistant\",\"status\":\"completed\",\"content\":\"repeated payload {index} {}\"}}",
+                        "abcdefgh".repeat(16)
+                    )
+                    .into_bytes(),
+                ),
+            );
+        }
+        writes.insert(b"tenant/7/owner/11/dirty/conv-0001".to_vec(), None);
+        let encoded = encode_overlay_delta(&writes);
+        assert_eq!(
+            u32::from_le_bytes(encoded[0..4].try_into().unwrap()),
+            COMPRESSED_DELTA_SENTINEL
+        );
+        let logical_len = u32::from_le_bytes(encoded[4..8].try_into().unwrap()) as usize;
+        assert!(
+            encoded.len() * 3 < logical_len,
+            "expected >=3x compression (encoded={}, logical={})",
+            encoded.len(),
+            logical_len
+        );
+        assert_eq!(decode_overlay_delta(&encoded).unwrap(), writes);
+        assert!(decode_overlay_delta(&encoded[..encoded.len() - 1]).is_err());
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(decode_overlay_delta(&trailing).is_err());
+        let mut forged = encoded.clone();
+        forged[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_overlay_delta(&forged).is_err());
     }
 }

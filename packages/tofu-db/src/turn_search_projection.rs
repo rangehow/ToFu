@@ -1556,14 +1556,7 @@ impl OpenTurnSearchProjection {
             return Err(invalid_input("search projection budget must be positive"));
         }
         Ok(Self {
-            database: {
-                let mut database = AuthorityDatabase::initialize(data_dir)?;
-                // The projection is a derived index rebuilt in the
-                // background: the synchronous tree path serves it better
-                // than the foreground write overlay.
-                database.set_write_overlay_enabled(false);
-                database
-            },
+            database: AuthorityDatabase::initialize(data_dir)?,
             maximum_logical_bytes_per_owner,
             admission_source: None,
             admitted_owners: std::collections::BTreeSet::new(),
@@ -1585,19 +1578,12 @@ impl OpenTurnSearchProjection {
             return Err(invalid_input("search projection budget must be positive"));
         }
         Ok(Self {
-            database: {
-                let mut database =
-                    recovery::open_until(data_dir, should_stop).map_err(|error| {
-                        io::Error::new(
-                            error.kind(),
-                            format!("search projection startup failed: {error}"),
-                        )
-                    })?;
-                // Reopens use the same synchronous tree path as fresh indexes
-                // and the fault-injected VFS owner, never the source overlay.
-                database.set_write_overlay_enabled(false);
-                database
-            },
+            database: recovery::open_until(data_dir, should_stop).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("search projection startup failed: {error}"),
+                )
+            })?,
             maximum_logical_bytes_per_owner,
             admission_source: None,
             admitted_owners: std::collections::BTreeSet::new(),
@@ -1615,11 +1601,7 @@ impl OpenTurnSearchProjection {
             return Err(invalid_input("search projection budget must be positive"));
         }
         Ok(Self {
-            database: {
-                let mut database = AuthorityDatabase::initialize_with_vfs(data_dir, vfs)?;
-                database.set_write_overlay_enabled(false);
-                database
-            },
+            database: AuthorityDatabase::initialize_with_vfs(data_dir, vfs)?,
             maximum_logical_bytes_per_owner,
             admission_source: None,
             admitted_owners: std::collections::BTreeSet::new(),
@@ -1646,12 +1628,7 @@ impl OpenTurnSearchProjection {
             return Err(invalid_input("search projection budget must be positive"));
         }
         Ok(Self {
-            database: {
-                let mut database =
-                    AuthorityDatabase::open_with_vfs_until(data_dir, vfs, should_stop)?;
-                database.set_write_overlay_enabled(false);
-                database
-            },
+            database: AuthorityDatabase::open_with_vfs_until(data_dir, vfs, should_stop)?,
             maximum_logical_bytes_per_owner,
             admission_source: None,
             admitted_owners: std::collections::BTreeSet::new(),

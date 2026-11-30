@@ -40,7 +40,7 @@ const CHILD_ENV: &[&str] = &[
 ];
 const SECRET_ENV: &[&str] = &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"];
 
-pub fn capabilities() -> RuntimeCapabilities {
+pub fn capabilities(mcp: bool) -> RuntimeCapabilities {
     RuntimeCapabilities {
         context_authority: ContextAuthority::External,
         supports_model_round: false,
@@ -50,7 +50,7 @@ pub fn capabilities() -> RuntimeCapabilities {
         supports_native_fork: true,
         supports_native_compaction: true,
         supports_steering: true,
-        supports_mcp: false,
+        supports_mcp: mcp,
         supports_approvals: true,
         supports_usage: true,
         supports_background_execution: false,
@@ -89,6 +89,10 @@ impl CodexRuntime {
         &self.binding
     }
 
+    pub fn capabilities(&self) -> RuntimeCapabilities {
+        capabilities(self.binding.option_value("mcp_servers").is_some())
+    }
+
     pub fn request_cancel(&self) {
         if let Some(process) = &self.process {
             process.request_cancel();
@@ -122,7 +126,7 @@ impl CodexRuntime {
                     "unavailable".to_string()
                 },
                 driver: DRIVER.to_string(),
-                capabilities: Some(capabilities()),
+                capabilities: Some(self.capabilities()),
                 models: Vec::new(),
                 account: BTreeMap::new(),
                 issue: error.kind().to_string(),
@@ -132,7 +136,7 @@ impl CodexRuntime {
             Ok(models) => RuntimeProbe {
                 state: "ready".to_string(),
                 driver: DRIVER.to_string(),
-                capabilities: Some(capabilities()),
+                capabilities: Some(self.capabilities()),
                 models,
                 account: BTreeMap::new(),
                 issue: String::new(),
@@ -140,7 +144,7 @@ impl CodexRuntime {
             Err(error) => RuntimeProbe {
                 state: "unavailable".to_string(),
                 driver: DRIVER.to_string(),
-                capabilities: Some(capabilities()),
+                capabilities: Some(self.capabilities()),
                 models: Vec::new(),
                 account: BTreeMap::new(),
                 issue: error.kind().to_string(),
@@ -384,6 +388,9 @@ impl CodexRuntime {
             if !system_prompt.trim().is_empty() {
                 params["developerInstructions"] = Value::String(system_prompt.to_string());
             }
+        }
+        if let Some(mcp) = self.binding.option_value("mcp_servers") {
+            params["config"] = json!({"mcp_servers": mcp});
         }
         let result = self.request("thread/start", params)?;
         let thread_id = thread_id(&result)?;
@@ -657,7 +664,6 @@ impl CodexRuntime {
     }
 
     pub fn cancel(&mut self, session: &RuntimeSession, turn_id: &str) -> Result<(), RuntimeError> {
-        capabilities().require("supports_steering")?;
         self.request(
             "turn/interrupt",
             json!({"threadId": session.external_session_id, "turnId": turn_id}),
@@ -665,12 +671,35 @@ impl CodexRuntime {
         .map(|_| ())
     }
 
+    pub fn read_session(&mut self, thread_id: &str) -> Result<Value, RuntimeError> {
+        self.request(
+            "thread/read",
+            json!({"threadId": thread_id, "includeTurns": false}),
+        )
+        .map_err(|error| match error {
+            RuntimeError::Rpc { .. } => RuntimeError::unavailable("codex_thread_missing"),
+            other => other,
+        })
+    }
+
+    pub fn list_sessions(&mut self, params: Value) -> Result<Value, RuntimeError> {
+        self.request("thread/list", params)
+    }
+
     pub fn resume(&mut self, session: &RuntimeSession) -> Result<RuntimeSession, RuntimeError> {
-        capabilities().require("supports_native_resume")?;
-        let result = self.request(
-            "thread/resume",
-            json!({"threadId": session.external_session_id, "excludeTurns": true}),
-        )?;
+        self.capabilities().require("supports_native_resume")?;
+        // Prove the native thread still exists before claiming a resume. A
+        // missing thread must flow back as a handoff-triggering failure, not a
+        // blind `thread/resume` error later.
+        self.read_session(&session.external_session_id)?;
+        let mut params = json!({
+            "threadId": session.external_session_id,
+            "excludeTurns": true,
+        });
+        if let Some(mcp) = self.binding.option_value("mcp_servers") {
+            params["config"] = json!({"mcp_servers": mcp});
+        }
+        let result = self.request("thread/resume", params)?;
         let thread_id = thread_id(&result)?;
         let resumed = RuntimeSession {
             runtime_instance_id: session.runtime_instance_id.clone(),
@@ -686,7 +715,7 @@ impl CodexRuntime {
     }
 
     pub fn fork(&mut self, session: &RuntimeSession) -> Result<RuntimeSession, RuntimeError> {
-        capabilities().require("supports_native_fork")?;
+        self.capabilities().require("supports_native_fork")?;
         let result = self.request(
             "thread/fork",
             json!({"threadId": session.external_session_id, "excludeTurns": true}),
@@ -706,7 +735,7 @@ impl CodexRuntime {
     }
 
     pub fn compact(&mut self, session: &RuntimeSession) -> Result<bool, RuntimeError> {
-        capabilities().require("supports_native_compaction")?;
+        self.capabilities().require("supports_native_compaction")?;
         self.request(
             "thread/compact/start",
             json!({"threadId": session.external_session_id}),

@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tofu_agent_runtime::codex::CodexRuntime;
 use tofu_agent_runtime::contracts::{
-    EventKind, RuntimeBinding, RuntimeEvent, TurnRequest, TurnStatus,
+    EventKind, RuntimeBinding, RuntimeError, RuntimeEvent, TurnRequest, TurnStatus,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -51,6 +51,10 @@ fn binding(script: &Path, tmp: &Path, mode: &str) -> RuntimeBinding {
                     "FAKE_CODEX_MODE": mode,
                 }),
             ),
+            (
+                "mcp_servers".to_string(),
+                json!({"tofu": {"command": "/bin/tofu-mcp", "args": []}}),
+            ),
         ]),
     }
 }
@@ -73,7 +77,9 @@ fn codex_session_turn_usage_and_denied_approval() {
     let probe = runtime.probe();
     assert_eq!(probe.state, "ready");
     assert_eq!(probe.models[0].id, "gpt-x");
-    assert!(probe.capabilities.unwrap().supports_native_resume);
+    let capabilities = probe.capabilities.unwrap();
+    assert!(capabilities.supports_native_resume);
+    assert!(capabilities.supports_mcp);
 
     let metadata = BTreeMap::from([(
         "system_prompt".to_string(),
@@ -116,6 +122,14 @@ fn codex_session_turn_usage_and_denied_approval() {
         .iter()
         .all(|event| !event.payload.to_string().contains("echo secret")));
 
+    let listed = runtime.list_sessions(json!({})).unwrap();
+    assert_eq!(listed["data"][0]["id"].as_str(), Some("thread-1"));
+    let read = runtime.read_session("thread-1").unwrap();
+    assert_eq!(read["thread"]["id"].as_str(), Some("thread-1"));
+    assert!(matches!(
+        runtime.read_session("missing-thread"),
+        Err(RuntimeError::Unavailable { .. })
+    ));
     assert_eq!(
         runtime.resume(&session).unwrap().external_session_id,
         "thread-1"
@@ -138,6 +152,19 @@ fn codex_session_turn_usage_and_denied_approval() {
         start["params"]["developerInstructions"].as_str(),
         Some("operator policy")
     );
+    assert_eq!(
+        start["params"]["config"]["mcp_servers"]["tofu"]["command"].as_str(),
+        Some("/bin/tofu-mcp")
+    );
+    let read_index = rows
+        .iter()
+        .position(|row| row.get("method").and_then(Value::as_str) == Some("thread/read"))
+        .expect("resume checks native thread existence");
+    let resume_index = rows
+        .iter()
+        .position(|row| row.get("method").and_then(Value::as_str) == Some("thread/resume"))
+        .expect("resume request recorded");
+    assert!(read_index < resume_index);
     let turn = rows
         .iter()
         .find(|row| row.get("method").and_then(Value::as_str) == Some("turn/start"))
@@ -181,4 +208,31 @@ fn codex_adapter_reports_failed_turn_without_fake_success() {
         Some("usageLimitExceeded")
     );
     assert!(result.error.contains("limit reached"));
+}
+
+#[test]
+fn codex_resume_rejects_missing_native_thread_before_resume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = script(tmp.path(), "fake_codex.py");
+    let binding = binding(&script, tmp.path(), "ok");
+    let mut runtime = CodexRuntime::new(binding).unwrap();
+    let workspace = tmp.path().join("workspace");
+    let session = runtime
+        .open_session("conv-1", &workspace.to_string_lossy(), &BTreeMap::new())
+        .unwrap();
+    let missing = tofu_agent_runtime::contracts::RuntimeSession {
+        external_session_id: "missing-thread".to_string(),
+        ..session
+    };
+    assert!(matches!(
+        runtime.resume(&missing),
+        Err(RuntimeError::Unavailable { .. })
+    ));
+    let rows = trace(&tmp.path().join("trace.jsonl"));
+    assert!(rows
+        .iter()
+        .any(|row| row.get("method").and_then(Value::as_str) == Some("thread/read")));
+    assert!(!rows
+        .iter()
+        .any(|row| row.get("method").and_then(Value::as_str) == Some("thread/resume")));
 }

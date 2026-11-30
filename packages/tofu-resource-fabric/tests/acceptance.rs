@@ -148,6 +148,10 @@ fn acceptance_01_ssh_node_without_model_credentials() {
             default_policy: PlacementMode::WorkspaceAffinity,
         }],
         services: Vec::new(),
+        manifests: Vec::new(),
+        network_observations: Vec::new(),
+        network_exports: Vec::new(),
+        task_network_grants: Vec::new(),
     };
     let inventory = tofu_resource_fabric::inventory::build(&projection).unwrap();
 

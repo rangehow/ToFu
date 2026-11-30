@@ -33,6 +33,7 @@ class RoutePolicy:
     max_output_price: float | None = None
     price_currency: str = "USD"
     cache_affinity_connection_id: str = ""
+    location_reachability: Any = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -716,6 +717,22 @@ def _iter_candidates(
     account_quota: Mapping[str, Mapping[str, Any]] | None = None,
     streaming: bool = False,
 ) -> Iterator[RouteCandidate]:
+    policy = policy or RoutePolicy()
+    effective_excluded_connections = list(excluded_connection_ids)
+    if callable(policy.location_reachability):
+        excluded_set = set(effective_excluded_connections)
+        for conn_id, conn in idx["connections"].items():
+            if conn_id in excluded_set or not conn.get("location"):
+                continue
+            verdict = policy.location_reachability(conn)
+            reachable = verdict[0] if isinstance(verdict, tuple) else bool(verdict)
+            if not reachable:
+                effective_excluded_connections.append(conn_id)
+                excluded_set.add(conn_id)
+                if rejections is not None:
+                    rejections["remote_model_service_unreachable"] = (
+                        rejections.get("remote_model_service_unreachable", 0) + 1
+                    )
     # A test or embedder may instrument the credential gate; honoring the
     # replacement keeps that observability seam exact.
     if (_native is None or streaming
@@ -723,7 +740,7 @@ def _iter_candidates(
         yield from _python_iter_candidates(
             idx, selection, policy=policy, health=health,
             excluded_deployment_ids=excluded_deployment_ids,
-            excluded_connection_ids=excluded_connection_ids,
+            excluded_connection_ids=effective_excluded_connections,
             excluded_credential_ids=excluded_credential_ids,
             rejections=rejections,
             one_authorization_witness=one_authorization_witness,
@@ -755,7 +772,7 @@ def _iter_candidates(
         selection.preferred_provider_id or '',
         sorted(policy.required_capabilities), policy.required_context,
         sorted(policy.required_protocols), policy.cache_affinity_connection_id,
-        list(excluded_deployment_ids), list(excluded_connection_ids),
+        list(excluded_deployment_ids), effective_excluded_connections,
         list(excluded_credential_ids), one_authorization_witness,
         health_state, quota_ranks, rejections,
         policy.max_input_price, policy.max_output_price, policy.price_currency,

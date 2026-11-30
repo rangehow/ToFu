@@ -6,7 +6,12 @@
 //! nothing and the page reports the source as absent.
 
 use crate::access::AccessKind;
+use crate::discovery::{ComputeFacts, DiscoveryState};
 use crate::domain::{Inventory, NodeRole, ResourceKind};
+use crate::network::{
+    evaluate_export_permission, BridgeKind, NetworkTopology, ReachabilityCell, ReachabilityMatrix,
+};
+use crate::resource_graph::ResourceGraph;
 use crate::service::Environment;
 use crate::workspace::WorkspaceMode;
 use serde::{Deserialize, Serialize};
@@ -21,6 +26,22 @@ pub struct ResourceCounts {
     pub model_services: usize,
     pub workspaces: usize,
     pub services: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_exports: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_entities: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_edges: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedResourceSummary {
+    pub export_id: String,
+    pub provider_node_id: crate::ids::NodeId,
+    pub target: String,
+    pub bridge_kind: BridgeKind,
+    pub authorized: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +59,7 @@ pub struct ResourceSummary {
     pub filesystem_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeSummary {
     pub id: crate::ids::NodeId,
@@ -48,6 +69,16 @@ pub struct NodeSummary {
     pub labels: BTreeSet<String>,
     pub access: Vec<AccessKind>,
     pub resources: Vec<ResourceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<ComputeFacts>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtimes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reachability: Vec<ReachabilityCell>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_resources: Vec<SharedResourceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_state: Option<DiscoveryState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,19 +111,59 @@ pub struct ServiceSummary {
 }
 
 /// The resource-center payload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceCenter {
     pub counts: ResourceCounts,
     pub nodes: Vec<NodeSummary>,
     pub workspaces: Vec<WorkspaceSummary>,
     pub services: Vec<ServiceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachability_matrix: Option<ReachabilityMatrix>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_exports: Vec<SharedResourceSummary>,
 }
 
 pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
+    let topology = NetworkTopology::build(inventory, now).ok();
+    let graph = ResourceGraph::project(inventory, now).ok();
     let mut resources = 0;
     let mut model_services = 0;
     let mut nodes = Vec::with_capacity(inventory.nodes.len());
+    let has_v2 = !inventory.manifests.is_empty()
+        || !inventory.network_observations.is_empty()
+        || !inventory.network_exports.is_empty();
+
+    let all_exports: Vec<SharedResourceSummary> = inventory
+        .network_exports
+        .iter()
+        .filter(|exp| exp.belongs_to_home(&inventory.home.node_id))
+        .map(|exp| {
+            let (perm, _) = evaluate_export_permission(
+                exp,
+                &inventory.home.node_id,
+                &inventory.home.node_id,
+                None,
+                None,
+                &inventory.task_network_grants,
+                now,
+            );
+            let provider_online = inventory
+                .node(&exp.provider_node_id)
+                .is_some_and(|n| n.is_reachable());
+            SharedResourceSummary {
+                export_id: exp.id.clone(),
+                provider_node_id: exp.provider_node_id.clone(),
+                target: exp.target.clone(),
+                bridge_kind: exp.bridge_kind,
+                authorized: provider_online
+                    && perm.home_allowed
+                    && perm.node_exported
+                    && exp.resource_allowed,
+            }
+        })
+        .collect();
+
     for node in &inventory.nodes {
         let mut rows = Vec::with_capacity(node.resources.len());
         for resource in &node.resources {
@@ -118,6 +189,31 @@ pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
                     .map(|workspace| workspace.filesystem_id.clone()),
             });
         }
+        let manifest = inventory.manifest(&node.id);
+        let compute = manifest.and_then(|m| m.compute.clone());
+        let runtimes = manifest
+            .and_then(|m| m.runtime.as_ref())
+            .map(|rt| {
+                rt.toolchains
+                    .iter()
+                    .filter(|(_, fact)| fact.available)
+                    .map(|(name, fact)| match &fact.version {
+                        Some(v) => format!("{name} {v}"),
+                        None => name.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let reachability = topology
+            .as_ref()
+            .map(|t| t.cells_for_node(&node.id, now))
+            .unwrap_or_default();
+        let shared_resources: Vec<SharedResourceSummary> = all_exports
+            .iter()
+            .filter(|exp| exp.provider_node_id != node.id)
+            .cloned()
+            .collect();
+        let discovery_state = manifest.map(|m| m.inventory.discovery_state);
         nodes.push(NodeSummary {
             id: node.id.clone(),
             name: node.name.clone(),
@@ -126,6 +222,11 @@ pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
             labels: node.labels.clone(),
             access: node.access.iter().map(|access| access.kind).collect(),
             resources: rows,
+            compute,
+            runtimes,
+            reachability,
+            shared_resources,
+            discovery_state,
         });
     }
     let workspaces = inventory
@@ -158,6 +259,11 @@ pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
             dependencies: service.dependencies.clone(),
         })
         .collect();
+    let reachability_matrix = if has_v2 {
+        topology.as_ref().map(|t| t.matrix(inventory, now))
+    } else {
+        None
+    };
     ResourceCenter {
         counts: ResourceCounts {
             nodes: inventory.nodes.len(),
@@ -170,10 +276,15 @@ pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
             model_services,
             workspaces: inventory.workspaces.len(),
             services: inventory.services.len(),
+            network_exports: has_v2.then_some(all_exports.len()),
+            graph_entities: has_v2.then(|| graph.as_ref().map(|g| g.entities.len()).unwrap_or(0)),
+            graph_edges: has_v2.then(|| graph.as_ref().map(|g| g.edges.len()).unwrap_or(0)),
         },
         nodes,
         workspaces,
         services,
+        reachability_matrix,
+        network_exports: all_exports,
     }
 }
 

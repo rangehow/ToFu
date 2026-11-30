@@ -423,5 +423,9 @@ pub fn fixture_inventory() -> Inventory {
         grants,
         workspaces: vec![myproject, docs],
         services: Vec::new(),
+        manifests: Vec::new(),
+        network_observations: Vec::new(),
+        network_exports: Vec::new(),
+        task_network_grants: Vec::new(),
     }
 }

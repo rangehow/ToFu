@@ -174,6 +174,11 @@ export type ModelRoutingConnection = {
   "region"?: string;
   "gateway_namespace"?: string;
   "adapter"?: ModelRoutingDesktopAdapter;
+  "location"?: {
+  "node_id": string;
+  "service_id": string;
+  "transport": "direct" | "node_service" | "egress";
+};
   "extra_headers": {
   [key: string]: string;
 };

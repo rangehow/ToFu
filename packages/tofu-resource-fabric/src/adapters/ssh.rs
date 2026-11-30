@@ -71,6 +71,33 @@ c=$(printf %s "$2" | base64 -d) || exit 90
 cd -- "$r" || exit 91
 exec sh -c "$c""#;
 
+const LIST_DIR_SCRIPT: &str = r#"p=$(printf %s "$1" | base64 -d) || exit 90
+if [ ! -d "$p" ]; then exit 44; fi
+exec ls -1Ap -- "$p""#;
+
+const FIND_FILES_SCRIPT: &str = r#"r=$(printf %s "$1" | base64 -d) || exit 90
+pat=$(printf %s "$2" | base64 -d) || exit 90
+if [ ! -d "$r" ]; then exit 44; fi
+if [ -z "$pat" ]; then
+  exec find "$r" -maxdepth 6 -not -path "*/.git/*"
+else
+  exec find "$r" -maxdepth 6 -not -path "*/.git/*" -name "$pat"
+fi"#;
+
+/// Read-only POSIX discovery script for SSH-only (agentless) hosts.
+/// Reads OS/arch/CPU/RAM/toolchains via standard local OS commands only;
+/// never inspects credentials, environment variables or arbitrary user files.
+const DISCOVER_SCRIPT: &str = r#"os=$(uname -s 2>/dev/null | tr A-Z a-z)
+arch=$(uname -m 2>/dev/null)
+cpus=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo "")
+mem_kb=$(awk "/MemTotal:/ {print \$2; exit}" /proc/meminfo 2>/dev/null || echo "")
+printf "os=%s\narch=%s\ncpus=%s\nmem_kb=%s\n" "$os" "$arch" "$cpus" "$mem_kb"
+for tool in python3 python uv node npm git cargo rustc java docker nvidia-smi; do
+  if command -v "$tool" >/dev/null 2>&1; then
+    printf "tool=%s\n" "$tool"
+  fi
+done"#;
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case", tag = "op")]
 pub enum RemoteOp {
@@ -85,6 +112,13 @@ pub enum RemoteOp {
         /// Expected content digest; `None` means the file must not exist.
         expected_sha256: Option<String>,
     },
+    ListDir {
+        path: String,
+    },
+    FindFiles {
+        root: String,
+        pattern: String,
+    },
     Grep {
         root: String,
         pattern: String,
@@ -93,6 +127,7 @@ pub enum RemoteOp {
         root: String,
         command: String,
     },
+    Discover {},
 }
 
 impl RemoteOp {
@@ -119,6 +154,19 @@ impl RemoteOp {
                 ],
                 None,
             ),
+            Self::ListDir { path } => (
+                LIST_DIR_SCRIPT.to_string(),
+                vec![BASE64.encode(path.as_bytes())],
+                None,
+            ),
+            Self::FindFiles { root, pattern } => (
+                FIND_FILES_SCRIPT.to_string(),
+                vec![
+                    BASE64.encode(root.as_bytes()),
+                    BASE64.encode(pattern.as_bytes()),
+                ],
+                None,
+            ),
             Self::Grep { root, pattern } => (
                 GREP_SCRIPT.to_string(),
                 vec![
@@ -135,8 +183,132 @@ impl RemoteOp {
                 ],
                 None,
             ),
+            Self::Discover {} => (DISCOVER_SCRIPT.to_string(), Vec::new(), None),
         }
     }
+}
+
+/// Parse the key=value stdout emitted by `DISCOVER_SCRIPT` into a basic
+/// `NodeManifest` for an SSH-only (agentless) host.
+pub fn parse_discovery_output(
+    node_id: NodeId,
+    name: impl Into<String>,
+    stdout: &str,
+    collected_at: f64,
+    ttl_seconds: f64,
+) -> Result<crate::discovery::NodeManifest> {
+    use crate::discovery::{
+        AcceleratorFact, ComputeFacts, DiscoveryPolicy, DiscoveryScope, DiscoverySource,
+        DiscoveryState, InventoryMeta, ManifestNodeKind, NetworkExportPolicy, NodeIdentityFacts,
+        NodeManifest, RuntimeFacts, ToolchainFact, MANIFEST_SCHEMA,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut platform = String::from("linux");
+    let mut architecture = String::from("unknown");
+    let mut cpu_cores: Option<u32> = None;
+    let mut memory_gib: Option<f64> = None;
+    let mut toolchains: BTreeMap<String, ToolchainFact> = BTreeMap::new();
+    let mut has_gpu = false;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "os" if !value.is_empty() => platform = value.to_string(),
+            "arch" if !value.is_empty() => architecture = value.to_string(),
+            "cpus" => {
+                if let Ok(n) = value.parse::<u32>() {
+                    if n >= 1 {
+                        cpu_cores = Some(n);
+                    }
+                }
+            }
+            "mem_kb" => {
+                if let Ok(kb) = value.parse::<u64>() {
+                    if kb > 0 {
+                        memory_gib = Some(((kb as f64 / (1024.0 * 1024.0)) * 10.0).round() / 10.0);
+                    }
+                }
+            }
+            "tool" if !value.is_empty() => {
+                let canonical = match value {
+                    "python3" | "python" => "python",
+                    "nvidia-smi" => {
+                        has_gpu = true;
+                        "cuda"
+                    }
+                    other => other,
+                };
+                toolchains.insert(
+                    canonical.to_string(),
+                    ToolchainFact {
+                        available: true,
+                        version: None,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let mut accelerators = Vec::new();
+    if has_gpu {
+        accelerators.push(AcceleratorFact {
+            kind: "gpu".into(),
+            model: None,
+            count: 1,
+            memory_gib_per_device: None,
+        });
+    }
+    let manifest = NodeManifest {
+        schema: MANIFEST_SCHEMA.into(),
+        protocol: None,
+        node: NodeIdentityFacts {
+            id: node_id,
+            name: name.into(),
+            kind: ManifestNodeKind::SshHost,
+            platform,
+            architecture,
+            boot_id: None,
+            home_id: None,
+        },
+        inventory: InventoryMeta {
+            generation: 1,
+            discovery_state: DiscoveryState::Basic,
+            discovery_source: DiscoverySource::Ssh,
+            collected_at,
+            ttl_seconds,
+        },
+        compute: Some(ComputeFacts {
+            cpu_cores,
+            memory_gib,
+            accelerators,
+        }),
+        storage: None,
+        runtime: Some(RuntimeFacts {
+            toolchains,
+            shells: vec!["sh".into()],
+        }),
+        network: None,
+        models: Vec::new(),
+        services: Vec::new(),
+        interaction: None,
+        dynamic_state: None,
+        capabilities: BTreeSet::from([
+            crate::capability::capability(crate::capability::WORKSPACE_READ),
+            crate::capability::capability(crate::capability::WORKSPACE_SEARCH),
+        ]),
+        policy: Some(DiscoveryPolicy {
+            network_export: NetworkExportPolicy::Disabled,
+            discovery_scope: DiscoveryScope::RegisteredResources,
+        }),
+    };
+    manifest.validate()?;
+    Ok(manifest)
 }
 
 /// A fully built local invocation. `stdin` is the file body for a write.
@@ -474,6 +646,104 @@ impl WorkspaceTransport for SshTransport {
     }
 }
 
+impl SshTransport {
+    pub fn list_dir(
+        &self,
+        absolute_path: &str,
+    ) -> std::result::Result<Vec<String>, TransportError> {
+        checked_path(&self.root, absolute_path).map_err(|error| TransportError::Refused {
+            detail: error.message,
+        })?;
+        let (code, stdout, stderr) = self.run(
+            &RemoteOp::ListDir {
+                path: absolute_path.into(),
+            },
+            None,
+        )?;
+        map_exit(code, &stderr, false)?;
+        Ok(String::from_utf8_lossy(&stdout)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    pub fn find_files(
+        &self,
+        absolute_root: &str,
+        pattern: &str,
+    ) -> std::result::Result<Vec<String>, TransportError> {
+        checked_path(&self.root, absolute_root).map_err(|error| TransportError::Refused {
+            detail: error.message,
+        })?;
+        let (code, stdout, stderr) = self.run(
+            &RemoteOp::FindFiles {
+                root: absolute_root.into(),
+                pattern: pattern.into(),
+            },
+            None,
+        )?;
+        map_exit(code, &stderr, false)?;
+        Ok(String::from_utf8_lossy(&stdout)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect())
+    }
+
+    pub fn grep(
+        &self,
+        absolute_root: &str,
+        pattern: &str,
+    ) -> std::result::Result<String, TransportError> {
+        checked_path(&self.root, absolute_root).map_err(|error| TransportError::Refused {
+            detail: error.message,
+        })?;
+        let (code, stdout, stderr) = self.run(
+            &RemoteOp::Grep {
+                root: absolute_root.into(),
+                pattern: pattern.into(),
+            },
+            None,
+        )?;
+        map_exit(code, &stderr, true)?;
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    }
+
+    pub fn run_command(
+        &self,
+        absolute_root: &str,
+        command: &str,
+    ) -> std::result::Result<(i32, String, String), TransportError> {
+        checked_path(&self.root, absolute_root).map_err(|error| TransportError::Refused {
+            detail: error.message,
+        })?;
+        let (code, stdout, stderr) = self.run(
+            &RemoteOp::Run {
+                root: absolute_root.into(),
+                command: command.into(),
+            },
+            None,
+        )?;
+        Ok((code, String::from_utf8_lossy(&stdout).into_owned(), stderr))
+    }
+
+    pub fn discover(
+        &self,
+        name: &str,
+        collected_at: f64,
+        ttl_seconds: f64,
+    ) -> std::result::Result<crate::discovery::NodeManifest, TransportError> {
+        let (code, stdout, stderr) = self.run(&RemoteOp::Discover {}, None)?;
+        map_exit(code, &stderr, false)?;
+        let text = String::from_utf8_lossy(&stdout);
+        parse_discovery_output(self.node_id.clone(), name, &text, collected_at, ttl_seconds)
+            .map_err(|error| TransportError::Refused {
+                detail: error.message,
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -697,5 +967,51 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, codes::INVALID);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_list_and_find_scripts_work_without_tofu_client() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.py"), b"print(1)\n").unwrap();
+        let (code, stdout, stderr) = run_script(
+            LIST_DIR_SCRIPT,
+            &[BASE64.encode(dir.path().to_string_lossy().as_bytes())],
+            None,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stdout.contains("app.py"), "{stdout}");
+
+        let (code, stdout, stderr) = run_script(
+            FIND_FILES_SCRIPT,
+            &[
+                BASE64.encode(dir.path().to_string_lossy().as_bytes()),
+                BASE64.encode(b"*.py"),
+            ],
+            None,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stdout.contains("app.py"), "{stdout}");
+
+        let (code, stdout, stderr) = run_script(DISCOVER_SCRIPT, &[], None);
+        assert_eq!(code, 0, "{stderr}");
+        let manifest = parse_discovery_output(
+            NodeId::parse("ssh-box").unwrap(),
+            "SSH Box",
+            &stdout,
+            1000.0,
+            300.0,
+        )
+        .unwrap();
+        assert_eq!(manifest.node.id.as_str(), "ssh-box");
+        assert_eq!(
+            manifest.inventory.discovery_source,
+            crate::discovery::DiscoverySource::Ssh
+        );
+        assert_eq!(
+            manifest.inventory.discovery_state,
+            crate::discovery::DiscoveryState::Basic
+        );
+        assert!(manifest.protocol.is_none());
     }
 }

@@ -172,6 +172,10 @@ pub fn agent_frame(
     frame.insert("version".into(), product_version().into());
     frame.insert("capabilities".into(), permissions.capabilities());
     frame.insert("share_roots".into(), Value::Array(share_roots.to_vec()));
+    frame.insert(
+        "protocol_features".into(),
+        crate::inventory::protocol_features(),
+    );
     if let Some(system) = system_facts() {
         frame.insert("system".into(), system);
     }
@@ -465,6 +469,7 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
         &current(&permissions),
         &crate::config::share_roots(),
     );
+    let mut inventory_tracker = crate::inventory::InventoryTracker::new();
     let mut last_status: Option<Status> = None;
     let emit = |status: Status, last: &mut Option<Status>| {
         if last.as_ref() != Some(&status) {
@@ -511,19 +516,32 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
             let inner = runtime.lock();
             (inner.results.prefix(), inner.streams.prefix())
         };
+        let active_ids = runtime.active_command_ids();
+        let cur_perms = current(&permissions);
+        let cur_roots = crate::config::share_roots();
         frame.insert("execution_slots".into(), runtime.available_slots().into());
-        frame.insert("capabilities".into(), current(&permissions).capabilities());
-        frame.insert(
-            "active_command_ids".into(),
-            json!(runtime.active_command_ids()),
-        );
+        frame.insert("capabilities".into(), cur_perms.capabilities());
+        frame.insert("share_roots".into(), Value::Array(cur_roots.clone()));
+        frame.insert("active_command_ids".into(), json!(active_ids));
         if let Some(rtt) = rtt_ms {
             frame.insert("rtt_ms".into(), rtt.into());
         }
         let started = Instant::now();
         let endpoint = format!("{url}{}", contract::transport_path("poll_path"));
+        let active_count = active_ids.len();
         let mut payload_for = |route: &str| {
             frame.insert("route".into(), route.into());
+            inventory_tracker.attach_to_frame(
+                &mut frame,
+                &crate::inventory::PollFrameInput {
+                    agent_id,
+                    boot_id: boot_id(),
+                    permissions: &cur_perms,
+                    share_roots: &cur_roots,
+                    route,
+                    active_tasks: active_count,
+                },
+            );
             json!({"results": out_results, "streams": out_streams, "agent": Value::Object(frame.clone())})
         };
         // A present page is preferred over a direct route an SSO edge refuses.
@@ -660,6 +678,13 @@ pub fn run_link(agent_id: &str, permissions: SharedPermissions, options: LinkOpt
         *last_contact.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         if !out_results.is_empty() || !out_streams.is_empty() {
             rtt_ms = Some(started.elapsed().as_millis() as u64);
+        }
+        if data
+            .get("manifest_resync_required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            inventory_tracker.request_resync();
         }
         match data.get("node").filter(|n| n.is_object()) {
             Some(pending) => emit(

@@ -81,8 +81,13 @@ pub const WORKSPACE_ADVERTISE: &str = "workspace.advertise";
 pub const MODEL_SERVE: &str = "model.serve";
 pub const MODEL_INVOKE: &str = "model.invoke";
 pub const COMPUTE_GPU: &str = "compute.gpu";
+pub const COMPUTE_EXECUTE: &str = "compute.execute";
+pub const RUNTIME_EXECUTE: &str = "runtime.execute";
 pub const SERVICE_INVOKE: &str = "service.invoke";
 pub const BROWSER_CONTROL: &str = "browser.control";
+pub const NETWORK_EGRESS: &str = "network.egress";
+pub const NETWORK_SERVICE_RELAY: &str = "network.service_relay";
+pub const NETWORK_GATEWAY: &str = "network.gateway";
 
 pub const KNOWN: &[&str] = &[
     WORKSPACE_READ,
@@ -97,9 +102,88 @@ pub const KNOWN: &[&str] = &[
     MODEL_SERVE,
     MODEL_INVOKE,
     COMPUTE_GPU,
+    COMPUTE_EXECUTE,
+    RUNTIME_EXECUTE,
     SERVICE_INVOKE,
     BROWSER_CONTROL,
+    NETWORK_EGRESS,
+    NETWORK_SERVICE_RELAY,
+    NETWORK_GATEWAY,
 ];
+
+/// Seven unified resource dimensions (Resource Fabric 2.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceDimension {
+    Compute,
+    Storage,
+    Network,
+    Runtime,
+    Model,
+    Service,
+    Interaction,
+}
+
+/// Bidirectional permission evaluation:
+/// `P_effective = P_home ∩ P_node ∩ P_resource ∩ P_task`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BidirectionalPermission {
+    pub home_allowed: bool,
+    pub node_exported: bool,
+    pub resource_allowed: bool,
+    pub task_authorized: bool,
+    pub effective: bool,
+    pub reasons: Vec<String>,
+}
+
+impl BidirectionalPermission {
+    pub fn evaluate(
+        home_allowed: bool,
+        node_exported: bool,
+        resource_allowed: bool,
+        task_authorized: bool,
+    ) -> Self {
+        let mut reasons = Vec::new();
+        if !home_allowed {
+            reasons.push("home policy does not permit this network export".into());
+        }
+        if !node_exported {
+            reasons.push("provider node has not exported this service".into());
+        }
+        if !resource_allowed {
+            reasons.push("target resource does not allow shared access".into());
+        }
+        if !task_authorized {
+            reasons.push("current task lacks an active grant for this resource".into());
+        }
+        let effective = home_allowed && node_exported && resource_allowed && task_authorized;
+        Self {
+            home_allowed,
+            node_exported,
+            resource_allowed,
+            task_authorized,
+            effective,
+            reasons,
+        }
+    }
+}
+
+/// Contract-aligned capability view (`tofu.resource-capability/v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceCapabilityReport {
+    pub schema: String,
+    pub resource_id: crate::ids::ResourceId,
+    pub dimension: ResourceDimension,
+    pub declared: BTreeSet<Capability>,
+    pub granted: BTreeSet<Capability>,
+    pub available: BTreeSet<Capability>,
+    pub effective: BTreeSet<Capability>,
+    pub usable: BTreeSet<Capability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_permission: Option<BidirectionalPermission>,
+}
 
 pub fn capability(value: &str) -> Capability {
     Capability::parse(value).expect("static capability is valid")

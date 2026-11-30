@@ -656,6 +656,33 @@ def normalize_document(
                 field=f"connections[{index}].extra_headers",
             )
         connection["extra_headers"] = normalized_headers
+        location = connection.get("location")
+        if location is not None:
+            if not isinstance(location, Mapping) or set(location) != {
+                "node_id", "service_id", "transport",
+            }:
+                raise ModelRoutingError(
+                    f"connections[{index}].location must contain only "
+                    "node_id, service_id and transport",
+                    field=f"connections[{index}].location",
+                )
+            loc_node = _identifier(
+                location.get("node_id"), f"connections[{index}].location.node_id",
+            )
+            loc_service = _identifier(
+                location.get("service_id"), f"connections[{index}].location.service_id",
+            )
+            loc_transport = location.get("transport")
+            if loc_transport not in {"direct", "node_service", "egress"}:
+                raise ModelRoutingError(
+                    f"connections[{index}].location.transport must be direct, node_service or egress",
+                    field=f"connections[{index}].location.transport",
+                )
+            connection["location"] = {
+                "node_id": loc_node,
+                "service_id": loc_service,
+                "transport": loc_transport,
+            }
         adapter = connection.get("adapter")
         if adapter is not None:
             if not isinstance(adapter, Mapping) or set(adapter) != {

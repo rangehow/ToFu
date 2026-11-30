@@ -12,18 +12,29 @@ use std::io::Read;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_resource_fabric::access::SshAccess;
-use tofu_resource_fabric::adapters::ssh::{build_command, RemoteOp};
+use tofu_resource_fabric::adapters::ssh::{
+    build_command, parse_discovery_output, RemoteOp, SshTransport,
+};
+use tofu_resource_fabric::adapters::WorkspaceTransport;
+use tofu_resource_fabric::discovery::{apply_delta, InventoryDelta, NodeManifest};
 use tofu_resource_fabric::domain::Inventory;
 use tofu_resource_fabric::error::{codes, FabricError, Result};
 use tofu_resource_fabric::graph::ExecutionPlan;
 use tofu_resource_fabric::inventory::InventoryProjection;
+use tofu_resource_fabric::joint_placement::{place_joint, JointPlacementRequest};
+use tofu_resource_fabric::network::{
+    place_network, settle_task_grants, NetworkObservation, NetworkPlacementRequest,
+    NetworkTopology, ReachabilityTable, TaskNetworkGrant,
+};
+use tofu_resource_fabric::path::RootPath;
 use tofu_resource_fabric::placement::PlacementRequest;
 use tofu_resource_fabric::policy::OperationKind;
 use tofu_resource_fabric::receipt::{decide, ExecutionOutcome};
+use tofu_resource_fabric::resource_graph::ResourceGraph;
 use tofu_resource_fabric::service::{validate_services, ServiceEntry, Topology};
 use tofu_resource_fabric::summary::resource_center;
 use tofu_resource_fabric::versioning::{check_write, FileVersion};
-use tofu_resource_fabric::{place, resolve, resolve_uri, ResourceId};
+use tofu_resource_fabric::{place, resolve, resolve_uri, NodeId, ResourceId};
 
 const USAGE: &str = "\
 tofu-fabric <command> [--input FILE]
@@ -42,6 +53,16 @@ Commands:
   plan                {plan, inventory?, now?} -> order/groups/placements
   service-topology    {services, failed?} -> order/impacted
   ssh-argv            {access, op} -> local ssh argv (no body)
+  ssh-parse-discovery {node_id, name, stdout, now?, ttl_seconds?} -> NodeManifest
+  ssh-exec            {access, root, node_id, resource_id, filesystem_id, action, ...} -> live SSH result
+  apply-manifest      {manifest} -> validated NodeManifest
+  apply-delta         {current, delta, now?} -> Applied | ResyncRequired
+  network-observe     {existing?, incoming, now?} -> merged NetworkObservation[]
+  network-topology    {inventory, now?} -> ReachabilityMatrix
+  network-place       {inventory, request, now?} -> NetworkPlacementDecision
+  network-settle-task {grants, task_id, reason?} -> settled grants + ids
+  resource-graph      {inventory, now?} -> ResourceGraph
+  joint-place         {inventory, request, now?} -> JointPlacementDecision
 
 Input is JSON on stdin unless --input FILE is given.";
 
@@ -132,11 +153,19 @@ fn dispatch(command: &str, raw: &str) -> Result<Value> {
                 tofu_resource_fabric::CONTRACT,
                 tofu_resource_fabric::WORKSPACE_CONTRACT,
                 tofu_resource_fabric::SERVICE_CONTRACT,
+                tofu_resource_fabric::MANIFEST_CONTRACT,
+                tofu_resource_fabric::RESOURCE_GRAPH_CONTRACT,
+                tofu_resource_fabric::CAPABILITY_CONTRACT,
+                tofu_resource_fabric::NETWORK_OBSERVATION_CONTRACT,
+                tofu_resource_fabric::NETWORK_EXPORT_CONTRACT,
             ],
             "commands": [
                 "self-check", "build-inventory", "validate", "resource-center",
                 "resolve", "resolve-uri", "place", "capabilities", "version-check",
                 "retry", "plan", "service-topology", "ssh-argv",
+                "ssh-parse-discovery", "ssh-exec", "apply-manifest", "apply-delta",
+                "network-observe", "network-topology", "network-place",
+                "network-settle-task", "resource-graph", "joint-place",
             ],
         })),
         "build-inventory" => {
@@ -359,6 +388,294 @@ fn dispatch(command: &str, raw: &str) -> Result<Value> {
                 "argv": command.argv,
                 "stdin_bytes": command.stdin.map(|body| body.len()).unwrap_or(0),
             }))
+        }
+        "ssh-parse-discovery" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                node_id: NodeId,
+                name: String,
+                stdout: String,
+                #[serde(default)]
+                now: Option<f64>,
+                #[serde(default)]
+                ttl_seconds: Option<f64>,
+            }
+            let input: Input = parse(raw)?;
+            let now = clock(input.now)?;
+            let ttl = input.ttl_seconds.unwrap_or(300.0);
+            let manifest =
+                parse_discovery_output(input.node_id, input.name, &input.stdout, now, ttl)?;
+            Ok(json!({"ok": true, "manifest": manifest}))
+        }
+        "ssh-exec" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                access: SshAccess,
+                root: String,
+                node_id: NodeId,
+                resource_id: ResourceId,
+                filesystem_id: String,
+                action: String,
+                #[serde(default)]
+                path: Option<String>,
+                #[serde(default)]
+                pattern: Option<String>,
+                #[serde(default)]
+                command: Option<String>,
+                #[serde(default)]
+                content: Option<String>,
+                #[serde(default)]
+                expected_version: Option<FileVersion>,
+                #[serde(default)]
+                name: Option<String>,
+                #[serde(default)]
+                now: Option<f64>,
+                #[serde(default)]
+                ttl_seconds: Option<f64>,
+            }
+            let input: Input = parse(raw)?;
+            let root = RootPath::parse(&input.root)?;
+            let transport = SshTransport::new(
+                input.access,
+                root,
+                input.node_id,
+                input.resource_id,
+                input.filesystem_id,
+            )?;
+            let map_err = |err: tofu_resource_fabric::adapters::TransportError| match err {
+                tofu_resource_fabric::adapters::TransportError::VersionConflict {
+                    current_digest,
+                } => FabricError::new(
+                    codes::VERSION_CONFLICT,
+                    format!(
+                        "remote file changed concurrently (current digest: {})",
+                        current_digest.as_deref().unwrap_or("unknown")
+                    ),
+                ),
+                tofu_resource_fabric::adapters::TransportError::Refused { detail } => {
+                    FabricError::new(codes::INVALID, detail)
+                }
+                tofu_resource_fabric::adapters::TransportError::NotSent { detail, .. } => {
+                    FabricError::new(codes::NODE_OFFLINE, detail)
+                }
+                tofu_resource_fabric::adapters::TransportError::ExecutedThenFailed { detail } => {
+                    FabricError::new("remote_execution_failed", detail)
+                }
+                tofu_resource_fabric::adapters::TransportError::Unknown { detail } => {
+                    FabricError::new(codes::VERSION_UNKNOWN, detail)
+                }
+            };
+            match input.action.as_str() {
+                "read" => {
+                    let path = input.path.ok_or_else(|| {
+                        FabricError::new(codes::INVALID, "ssh-exec read requires path")
+                    })?;
+                    let bytes = transport.read(&path).map_err(map_err)?;
+                    let version = transport.stat(&path).map_err(map_err)?;
+                    Ok(json!({
+                        "ok": true,
+                        "content": String::from_utf8_lossy(&bytes),
+                        "version": version,
+                    }))
+                }
+                "stat" => {
+                    let path = input.path.ok_or_else(|| {
+                        FabricError::new(codes::INVALID, "ssh-exec stat requires path")
+                    })?;
+                    let version = transport.stat(&path).map_err(map_err)?;
+                    Ok(json!({"ok": true, "version": version}))
+                }
+                "write" => {
+                    let path = input.path.ok_or_else(|| {
+                        FabricError::new(codes::INVALID, "ssh-exec write requires path")
+                    })?;
+                    let content = input.content.ok_or_else(|| {
+                        FabricError::new(codes::INVALID, "ssh-exec write requires content")
+                    })?;
+                    let written = transport
+                        .write(&path, input.expected_version.as_ref(), content.as_bytes())
+                        .map_err(map_err)?;
+                    Ok(json!({
+                        "ok": true,
+                        "version": written.version,
+                        "created": written.created,
+                    }))
+                }
+                "list_dir" => {
+                    let path = input.path.unwrap_or_else(|| input.root.clone());
+                    let entries = transport.list_dir(&path).map_err(map_err)?;
+                    Ok(json!({"ok": true, "entries": entries}))
+                }
+                "find_files" => {
+                    let path = input.path.unwrap_or_else(|| input.root.clone());
+                    let pattern = input.pattern.unwrap_or_default();
+                    let files = transport.find_files(&path, &pattern).map_err(map_err)?;
+                    Ok(json!({"ok": true, "files": files}))
+                }
+                "grep" => {
+                    let path = input.path.unwrap_or_else(|| input.root.clone());
+                    let pattern = input.pattern.ok_or_else(|| {
+                        FabricError::new(codes::INVALID, "ssh-exec grep requires pattern")
+                    })?;
+                    let output = transport.grep(&path, &pattern).map_err(map_err)?;
+                    Ok(json!({"ok": true, "output": output}))
+                }
+                "run" => {
+                    let path = input.path.unwrap_or_else(|| input.root.clone());
+                    let cmd = input.command.ok_or_else(|| {
+                        FabricError::new(codes::INVALID, "ssh-exec run requires command")
+                    })?;
+                    let (exit_code, stdout, stderr) =
+                        transport.run_command(&path, &cmd).map_err(map_err)?;
+                    Ok(json!({
+                        "ok": true,
+                        "exit_code": exit_code,
+                        "stdout": stdout,
+                        "stderr": stderr,
+                    }))
+                }
+                "discover" => {
+                    let now = clock(input.now)?;
+                    let name = input.name.unwrap_or_else(|| "SSH Host".into());
+                    let manifest = transport
+                        .discover(&name, now, input.ttl_seconds.unwrap_or(300.0))
+                        .map_err(map_err)?;
+                    Ok(json!({"ok": true, "manifest": manifest}))
+                }
+                other => Err(FabricError::new(
+                    codes::INVALID,
+                    format!("unknown ssh-exec action {other:?}"),
+                )),
+            }
+        }
+        "apply-manifest" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                manifest: NodeManifest,
+            }
+            let input: Input = parse(raw)?;
+            input.manifest.validate()?;
+            Ok(json!({"ok": true, "manifest": input.manifest}))
+        }
+        "apply-delta" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                current: NodeManifest,
+                delta: InventoryDelta,
+                #[serde(default)]
+                now: Option<f64>,
+            }
+            let input: Input = parse(raw)?;
+            let now = clock(input.now)?;
+            let outcome = apply_delta(&input.current, &input.delta, now)?;
+            Ok(json!({"ok": true, "outcome": outcome}))
+        }
+        "network-observe" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                #[serde(default)]
+                existing: Vec<NetworkObservation>,
+                incoming: Vec<NetworkObservation>,
+                #[serde(default)]
+                now: Option<f64>,
+            }
+            let input: Input = parse(raw)?;
+            let now = clock(input.now)?;
+            let mut table = ReachabilityTable::from_observations(&input.existing, now)?;
+            let mut applied = 0usize;
+            for obs in input.incoming {
+                if table.ingest(obs, now)? {
+                    applied += 1;
+                }
+            }
+            let observations: Vec<NetworkObservation> = table.all().into_iter().cloned().collect();
+            Ok(json!({
+                "ok": true,
+                "applied": applied,
+                "observations": observations,
+            }))
+        }
+        "network-topology" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                inventory: Inventory,
+                #[serde(default)]
+                now: Option<f64>,
+            }
+            let input: Input = parse(raw)?;
+            input.inventory.validate()?;
+            let now = clock(input.now)?;
+            let topology = NetworkTopology::build(&input.inventory, now)?;
+            let matrix = topology.matrix(&input.inventory, now);
+            Ok(json!({"ok": true, "matrix": matrix}))
+        }
+        "network-place" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                inventory: Inventory,
+                request: NetworkPlacementRequest,
+                #[serde(default)]
+                now: Option<f64>,
+            }
+            let input: Input = parse(raw)?;
+            input.inventory.validate()?;
+            let now = clock(input.now)?;
+            let decision = place_network(&input.inventory, &input.request, now)?;
+            Ok(json!({"ok": true, "decision": decision}))
+        }
+        "network-settle-task" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                grants: Vec<TaskNetworkGrant>,
+                task_id: String,
+                #[serde(default)]
+                reason: Option<String>,
+            }
+            let mut input: Input = parse(raw)?;
+            let reason = input.reason.as_deref().unwrap_or("task_cancelled");
+            let settled_ids = settle_task_grants(&mut input.grants, &input.task_id, reason);
+            Ok(json!({
+                "ok": true,
+                "settled_ids": settled_ids,
+                "grants": input.grants,
+            }))
+        }
+        "resource-graph" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                inventory: Inventory,
+                #[serde(default)]
+                now: Option<f64>,
+            }
+            let input: Input = parse(raw)?;
+            input.inventory.validate()?;
+            let now = clock(input.now)?;
+            let graph = ResourceGraph::project(&input.inventory, now)?;
+            Ok(json!({"ok": true, "graph": graph}))
+        }
+        "joint-place" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                inventory: Inventory,
+                request: JointPlacementRequest,
+                #[serde(default)]
+                now: Option<f64>,
+            }
+            let input: Input = parse(raw)?;
+            input.inventory.validate()?;
+            let now = clock(input.now)?;
+            let decision = place_joint(&input.inventory, &input.request, now)?;
+            Ok(json!({"ok": true, "decision": decision}))
         }
         other => Err(FabricError::new(
             codes::INVALID,

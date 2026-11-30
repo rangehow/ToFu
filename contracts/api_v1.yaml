@@ -38346,6 +38346,231 @@ paths:
         documented: true
         owner: routes/api_v1/devices.py
         handler: update_device_defaults
+  /api/v4/devices/fabric:
+    get:
+      operationId: api_v1_devices_v4_device_fabric_4_get
+      tags:
+      - capabilities
+      summary: The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces, services,
+        graph)
+      description: Projects existing node registries, live manifests, SSH hosts, model services, distributed
+        workspaces, network observations and exports through the Rust tofu-fabric authority. Never returns secrets
+        or credentials.
+      parameters: []
+      responses:
+        '200':
+          description: Resource Center 2.0 projection
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value. Only
+                  a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains
+                  inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses
+                  retain their declared boundaries.
+        '503':
+          description: Resource Fabric binary or storage unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/devices/fabric
+        transport: http
+        responseContract: tofu.api/v4
+        summary: The caller's Resource Fabric 2.0 projection (nodes, manifests, reachability, workspaces, services,
+          graph)
+        tags:
+        - capabilities
+        scope: ''
+        public: false
+        requiredScopes: null
+        documented: true
+        owner: routes/api_v1/devices.py
+        handler: device_fabric
+  /api/v4/devices/fabric/config:
+    put:
+      operationId: api_v1_devices_v4_update_device_fabric_config_5_put
+      tags:
+      - capabilities
+      summary: Update the caller's Resource Fabric registrations (SSH hosts, distributed workspaces, grants,
+        services, network exports)
+      description: Validates the full resulting inventory through the Rust tofu-fabric authority before committing
+        via storage CAS and publishing devices.changed.
+      parameters: []
+      responses:
+        '200':
+          description: Committed Resource Fabric configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value. Only
+                  a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains
+                  inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses
+                  retain their declared boundaries.
+        '400':
+          description: Invalid fabric configuration or contract refusal
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+            X-RateLimit-Remaining-Requests:
+              schema:
+                type: integer
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Write outcome may be unknown; reread current policy, do not assume rollback.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/devices/fabric/config
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Update the caller's Resource Fabric registrations (SSH hosts, distributed workspaces, grants,
+          services, network exports)
+        tags:
+        - capabilities
+        scope: ''
+        public: false
+        requiredScopes: null
+        documented: true
+        owner: routes/api_v1/devices.py
+        handler: update_device_fabric_config
+  /api/v4/devices/fabric/ssh-hosts/{node_id}/discover:
+    post:
+      operationId: api_v1_devices_v4_discover_ssh_host_6_post
+      tags:
+      - capabilities
+      summary: Run basic read-only discovery on an owner-registered SSH host without installing ToFu
+      description: Executes the Rust tofu-fabric SSH discovery probe against the registered host, persists the
+        resulting NodeManifest snapshot and returns it.
+      parameters:
+      - name: node_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Discovered SSH host manifest
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - data
+                - meta
+                properties:
+                  data:
+                    type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+                description: Generic projected product JSON success. Data preserves the domain JSON value. Only
+                  a true handler transport ok sentinel is removed; an explicit logical-failure ok=false remains
+                  inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads and empty responses
+                  retain their declared boundaries.
+        '404':
+          description: SSH host not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: SSH host unreachable or tofu-fabric unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/devices/fabric/ssh-hosts/<node_id>/discover
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Run basic read-only discovery on an owner-registered SSH host without installing ToFu
+        tags:
+        - capabilities
+        scope: ''
+        public: false
+        requiredScopes: null
+        documented: true
+        owner: routes/api_v1/devices.py
+        handler: discover_ssh_host
   /api/v4/browser/status:
     get:
       operationId: api_v1_browser_v4_browser_status_0_get

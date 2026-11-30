@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tofu.resource-capability/v1",
+  "title": "ToFu resource capability and bidirectional permission contract v1",
+  "description": "Seven resource capability dimensions and explicit intersection rules: C_effective = C_declared ∩ C_granted ∩ C_available and P_effective = P_home ∩ P_node ∩ P_resource ∩ P_task.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "resource_id", "dimension", "declared", "granted", "available", "effective", "usable"],
+  "properties": {
+    "schema": {"const": "tofu.resource-capability/v1"},
+    "resource_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/resourceId"},
+    "dimension": {"$ref": "#/$defs/resourceDimension"},
+    "declared": {"$ref": "resource_fabric_v1.schema.json#/$defs/capabilitySet"},
+    "granted": {"$ref": "resource_fabric_v1.schema.json#/$defs/capabilitySet"},
+    "available": {"$ref": "resource_fabric_v1.schema.json#/$defs/capabilitySet"},
+    "effective": {"$ref": "resource_fabric_v1.schema.json#/$defs/capabilitySet"},
+    "usable": {"$ref": "resource_fabric_v1.schema.json#/$defs/capabilitySet"},
+    "network_permission": {"$ref": "#/$defs/bidirectionalPermission"}
+  },
+  "$defs": {
+    "resourceDimension": {
+      "enum": ["compute", "storage", "network", "runtime", "model", "service", "interaction"]
+    },
+    "bidirectionalPermission": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["home_allowed", "node_exported", "resource_allowed", "task_authorized", "effective", "reasons"],
+      "properties": {
+        "home_allowed": {"type": "boolean"},
+        "node_exported": {"type": "boolean"},
+        "resource_allowed": {"type": "boolean"},
+        "task_authorized": {"type": "boolean"},
+        "effective": {"type": "boolean"},
+        "reasons": {"type": "array", "items": {"type": "string", "maxLength": 512}}
+      }
+    }
+  }
+}

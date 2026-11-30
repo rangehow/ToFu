@@ -64,6 +64,29 @@ pub fn host_allowed(url: &str, target: &str) -> bool {
         let port = super::adapter::loopback_port();
         return port != 0 && parsed.explicit_port == Some(port);
     }
+    if target == "node_service" {
+        // Only forward to explicitly declared local model services in node config;
+        // never act as an arbitrary HTTP forwarder.
+        return crate::inventory::resources::allowed_declared_model_endpoints()
+            .iter()
+            .any(|endpoint| {
+                let Ok(declared) = wire::parse_url(endpoint) else {
+                    return false;
+                };
+                let parsed_path = parsed.target.split('?').next().unwrap_or(&parsed.target);
+                let declared_path = declared
+                    .target
+                    .split('?')
+                    .next()
+                    .unwrap_or(&declared.target);
+                declared.scheme == parsed.scheme
+                    && declared.host == parsed.host
+                    && declared.port() == parsed.port()
+                    && (parsed_path == declared_path
+                        || parsed_path
+                            .starts_with(&format!("{}/", declared_path.trim_end_matches('/'))))
+            });
+    }
     ALLOWED_HOSTS.contains(&parsed.host.as_str())
 }
 

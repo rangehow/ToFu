@@ -664,7 +664,23 @@ def _owner_devices_environment(request: ComposeRequest) -> str:
             + (' ' + availability['recovery_hint']
                if not availability['available'] else
                " Tool access still follows this round's task catalog.")
-            + _desktop_devices_context(request))
+            + _desktop_devices_context(request)
+            + _resource_fabric_context(request))
+
+
+def _resource_fabric_context(request: ComposeRequest) -> str:
+    """Compact Resource Fabric topology summary when a distributed workspace or cluster nodes exist."""
+    if request.user_id <= 0:
+        return ''
+    from lib.desktop.remote import distributed_workspace_binding
+    from lib.desktop import fabric
+    cfg = (request.task or {}).get('_cfg') if isinstance(request.task, dict) else None
+    ws_binding = distributed_workspace_binding(cfg) if isinstance(cfg, dict) else None
+    ws_id = ws_binding['workspace_id'] if ws_binding else None
+    try:
+        return fabric.compact_agent_summary(request.user_id, workspace_id=ws_id)
+    except Exception:
+        return ''
 
 
 def _desktop_devices_context(request: ComposeRequest) -> str:

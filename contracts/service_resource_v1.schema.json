@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tofu.service-resource/v1",
+  "title": "ToFu service resource and topology v1",
+  "description": "Service-level topology for cross-node integration (docs/modules/resource_fabric.md). A service entry names where a service runs, which workspace holds its source, the endpoint reference, environment, running revision and dependencies. Relationships come from owner configuration and registered node reports; nothing scans a network.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "node_id", "protocol", "environment", "health"],
+  "properties": {
+    "id": {"$ref": "#/$defs/serviceId"},
+    "node_id": {"$ref": "#/$defs/nodeId"},
+    "workspace_id": {"$ref": "#/$defs/workspaceId"},
+    "endpoint_ref": {"type": "string", "minLength": 1, "maxLength": 2048},
+    "protocol": {"type": "string", "minLength": 1, "maxLength": 64},
+    "environment": {"$ref": "#/$defs/environment"},
+    "revision": {"type": "string", "minLength": 1, "maxLength": 256},
+    "health": {"$ref": "#/$defs/health"},
+    "dependencies": {"type": "array", "items": {"$ref": "#/$defs/serviceId"}, "uniqueItems": true}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$"},
+    "serviceId": {"$ref": "#/$defs/id"},
+    "nodeId": {"$ref": "#/$defs/id"},
+    "workspaceId": {"$ref": "#/$defs/id"},
+    "environment": {"enum": ["development", "test", "production"]},
+    "health": {"enum": ["healthy", "degraded", "offline", "unknown"]},
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "node_id", "protocol", "environment", "health"],
+      "properties": {
+        "id": {"$ref": "#/$defs/serviceId"},
+        "node_id": {"$ref": "#/$defs/nodeId"},
+        "workspace_id": {"$ref": "#/$defs/workspaceId"},
+        "endpoint_ref": {"type": "string", "minLength": 1, "maxLength": 2048},
+        "protocol": {"type": "string", "minLength": 1, "maxLength": 64},
+        "environment": {"$ref": "#/$defs/environment"},
+        "revision": {"type": "string", "minLength": 1, "maxLength": 256},
+        "health": {"$ref": "#/$defs/health"},
+        "dependencies": {"type": "array", "items": {"$ref": "#/$defs/serviceId"}, "uniqueItems": true}
+      }
+    },
+    "revisionStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state"],
+      "properties": {
+        "state": {"enum": ["matches", "differs", "unknown"]},
+        "running": {"type": "string", "minLength": 1, "maxLength": 256},
+        "source": {"type": "string", "minLength": 1, "maxLength": 256}
+      }
+    }
+  }
+}

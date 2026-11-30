@@ -28,7 +28,7 @@
 #
 # ═══════════════════════════════════════════════════════════════
 
-.PHONY: lint static-check architecture-check contracts contracts-check rust-gate monorepo-check test test-plan test-deps test-affected test-full test-unit test-api test-api-core test-chaos test-slow test-visual test-e2e test-frontend test-all test-coverage healthcheck ci smoke help desktop desktop-icons stop vendor-mcp audit-tests suite-health
+.PHONY: lint static-check architecture-check contracts contracts-check rust-gate fabric-test monorepo-check test test-plan test-deps test-affected test-full test-unit test-api test-api-core test-chaos test-slow test-visual test-e2e test-frontend test-all test-coverage healthcheck ci smoke help desktop desktop-icons stop vendor-mcp audit-tests suite-health
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -77,6 +77,11 @@ contracts-check: ## Reject generated API client and server drift
 
 rust-gate: ## Measure the Rust rewrite phase gates the evidence document declares
 	python3 scripts/rust_phase_gate.py --check
+
+fabric-test: ## Test the resource-fabric authority, its contracts and acceptance checklist
+	cd packages/tofu-resource-fabric && $(CARGO) test --locked --offline
+	cd packages/tofu-resource-fabric && $(CARGO) clippy --locked --offline --all-targets -- -D warnings
+	cd packages/tofu-resource-fabric && $(CARGO) fmt --check
 
 monorepo-check: ## Validate first-party package, version and dependency boundaries
 	python3 scripts/check_monorepo.py

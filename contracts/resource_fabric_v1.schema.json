@@ -1,0 +1,527 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tofu.resource-fabric/v1",
+  "title": "ToFu resource fabric v1",
+  "description": "Normalized, ephemeral projection of the Home's authorized resources (docs/modules/resource_fabric.md). This contract describes decisions and receipts, not durable state: identity, pairing, model registration and task lifecycle remain with their existing owners. A node reports what it can do; a separate Grant decides what the Agent may do. Effective capability = declared ∩ granted ∩ available, further intersected with the usable access path's capability matrix.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["home", "nodes"],
+  "properties": {
+    "home": {"$ref": "#/$defs/home"},
+    "nodes": {"type": "array", "items": {"$ref": "#/$defs/node"}},
+    "grants": {"type": "array", "items": {"$ref": "#/$defs/grant"}},
+    "workspaces": {"type": "array", "items": {"$ref": "distributed_workspace_v1.schema.json#/$defs/workspace"}},
+    "services": {"type": "array", "items": {"$ref": "service_resource_v1.schema.json#/$defs/service"}}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$"},
+    "nodeId": {"$ref": "#/$defs/id"},
+    "resourceId": {"$ref": "#/$defs/id"},
+    "workspaceId": {"$ref": "#/$defs/id"},
+    "serviceId": {"$ref": "#/$defs/id"},
+    "accessId": {"$ref": "#/$defs/id"},
+    "grantId": {"$ref": "#/$defs/id"},
+    "stepId": {"$ref": "#/$defs/id"},
+    "callId": {"$ref": "#/$defs/id"},
+    "capability": {
+      "type": "string",
+      "pattern": "^[a-z0-9_-]+(\\.[a-z0-9_-]+)+$",
+      "maxLength": 64,
+      "description": "Namespaced operation. Known values: workspace.read, workspace.search, workspace.write, workspace.exec, workspace.test, workspace.stream, workspace.trace, workspace.gui, workspace.advertise, model.serve, model.invoke, compute.gpu, service.invoke, browser.control. An extension capability never satisfies a known requirement."
+    },
+    "capabilitySet": {"type": "array", "items": {"$ref": "#/$defs/capability"}, "uniqueItems": true},
+    "health": {"enum": ["healthy", "degraded", "offline", "unknown"]},
+    "accessKind": {"enum": ["local", "native", "ssh", "service"]},
+    "nodeRole": {"enum": ["home", "control", "execution", "model", "service", "storage"]},
+    "resourceKind": {"enum": ["workspace", "model_service", "compute", "service", "browser", "terminal"]},
+    "rootPlatform": {"enum": ["posix", "windows"]},
+    "placementMode": {"enum": ["pinned", "workspace_affinity", "preferred", "any_eligible"]},
+    "operation": {"enum": ["read", "write", "execute", "infer", "service_invoke"]},
+    "void": {"type": "null"},
+
+    "home": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "name"],
+      "properties": {
+        "node_id": {"$ref": "#/$defs/nodeId"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 128}
+      }
+    },
+
+    "rootPath": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "platform"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "platform": {"$ref": "#/$defs/rootPlatform"}
+      },
+      "description": "Advertised absolute root. The fabric normalizes and joins it; it never opens the path except through a declared transport."
+    },
+
+    "sshAccess": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["host", "port", "user", "known_hosts", "host_key_sha256", "connect_timeout_s"],
+      "properties": {
+        "host": {"type": "string", "minLength": 1, "maxLength": 255},
+        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+        "user": {"type": "string", "minLength": 1, "maxLength": 128},
+        "known_hosts": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "identity": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "host_key_sha256": {"type": "string", "pattern": "^SHA256:.+"},
+        "connect_timeout_s": {"type": "integer", "minimum": 1}
+      },
+      "description": "Owner-registered SSH host. StrictHostKeyChecking=yes with this known-hosts file; a reachable address is never treated as authorization."
+    },
+
+    "serviceAccess": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["endpoint_ref", "protocol"],
+      "properties": {
+        "endpoint_ref": {"type": "string", "minLength": 1, "maxLength": 2048},
+        "protocol": {"type": "string", "minLength": 1, "maxLength": 64}
+      }
+    },
+
+    "accessPath": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "enabled", "authorized", "health"],
+      "properties": {
+        "id": {"$ref": "#/$defs/accessId"},
+        "kind": {"$ref": "#/$defs/accessKind"},
+        "enabled": {"type": "boolean"},
+        "authorized": {"type": "boolean"},
+        "health": {"$ref": "#/$defs/health"},
+        "ssh": {"$ref": "#/$defs/sshAccess"},
+        "service": {"$ref": "#/$defs/serviceAccess"}
+      }
+    },
+
+    "nodePolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace_scope", "default_access"],
+      "properties": {
+        "workspace_scope": {"enum": ["registered_roots", "any_path"]},
+        "default_access": {"enum": ["read_only", "read_write"]}
+      }
+    },
+
+    "workspaceRoot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["root", "filesystem_id", "read_only"],
+      "properties": {
+        "root": {"$ref": "#/$defs/rootPath"},
+        "filesystem_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "read_only": {"type": "boolean"}
+      },
+      "description": "filesystem_id names the underlying storage. Two nodes that mount the same DolphinFS/NFS root declare the same value and are not independent file copies."
+    },
+
+    "modelService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service_id", "endpoint_ref", "protocols", "models"],
+      "properties": {
+        "service_id": {"$ref": "#/$defs/serviceId"},
+        "endpoint_ref": {"type": "string", "minLength": 1, "maxLength": 2048},
+        "protocols": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 256}},
+        "models": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 256}},
+        "credential_ref": {"type": "string", "minLength": 1, "maxLength": 256}
+      },
+      "description": "endpoint_ref and credential_ref are references into their existing owners; no secret and no raw forwarding surface."
+    },
+
+    "computeResource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["accelerators", "labels"],
+      "properties": {
+        "accelerators": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+        "labels": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}}
+      }
+    },
+
+    "serviceBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service_id"],
+      "properties": {"service_id": {"$ref": "#/$defs/serviceId"}}
+    },
+
+    "browserResource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["browser_id", "capabilities"],
+      "properties": {
+        "browser_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "capabilities": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+
+    "resource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "node_id", "kind", "name", "declared", "available", "health"],
+      "properties": {
+        "id": {"$ref": "#/$defs/resourceId"},
+        "node_id": {"$ref": "#/$defs/nodeId"},
+        "kind": {"$ref": "#/$defs/resourceKind"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "declared": {"$ref": "#/$defs/capabilitySet"},
+        "available": {"$ref": "#/$defs/capabilitySet"},
+        "health": {"$ref": "#/$defs/health"},
+        "workspace": {"$ref": "#/$defs/workspaceRoot"},
+        "model_service": {"$ref": "#/$defs/modelService"},
+        "compute": {"$ref": "#/$defs/computeResource"},
+        "service": {"$ref": "#/$defs/serviceBinding"},
+        "browser": {"$ref": "#/$defs/browserResource"}
+      }
+    },
+
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "labels", "roles", "access", "resources", "policy"],
+      "properties": {
+        "id": {"$ref": "#/$defs/nodeId"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "labels": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+        "roles": {"type": "array", "items": {"$ref": "#/$defs/nodeRole"}},
+        "access": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/accessPath"}},
+        "resources": {"type": "array", "items": {"$ref": "#/$defs/resource"}},
+        "policy": {"$ref": "#/$defs/nodePolicy"}
+      }
+    },
+
+    "grant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "node_id", "resource_id", "capabilities", "path_prefix", "revoked"],
+      "properties": {
+        "id": {"$ref": "#/$defs/grantId"},
+        "node_id": {"$ref": "#/$defs/nodeId"},
+        "resource_id": {"$ref": "#/$defs/resourceId"},
+        "capabilities": {"$ref": "#/$defs/capabilitySet"},
+        "path_prefix": {"type": "string", "maxLength": 4096},
+        "expires_at": {"type": "number", "minimum": 0},
+        "revoked": {"type": "boolean"}
+      },
+      "description": "Explicit owner authorization. Revoking every grant for a resource empties its usable capabilities even when another access path remains."
+    },
+
+    "accessRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind"],
+      "properties": {
+        "id": {"$ref": "#/$defs/accessId"},
+        "kind": {"$ref": "#/$defs/accessKind"},
+        "caveat": {"type": "string", "maxLength": 512}
+      }
+    },
+
+    "resourcePath": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "resource_id", "relative", "absolute", "filesystem_id", "read_only", "access"],
+      "properties": {
+        "node_id": {"$ref": "#/$defs/nodeId"},
+        "resource_id": {"$ref": "#/$defs/resourceId"},
+        "relative": {"type": "string", "maxLength": 4096},
+        "absolute": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "filesystem_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "read_only": {"type": "boolean"},
+        "access": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/accessRef"}}
+      }
+    },
+
+    "resolvedPath": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace_id", "alias", "node_id", "resource_id", "relative", "absolute", "filesystem_id", "read_only", "access"],
+      "properties": {
+        "workspace_id": {"$ref": "#/$defs/workspaceId"},
+        "alias": {"type": "string", "minLength": 1, "maxLength": 128},
+        "node_id": {"$ref": "#/$defs/nodeId"},
+        "resource_id": {"$ref": "#/$defs/resourceId"},
+        "relative": {"type": "string", "maxLength": 4096},
+        "absolute": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "filesystem_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "read_only": {"type": "boolean"},
+        "access": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/accessRef"}}
+      }
+    },
+
+    "placementPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": {"$ref": "#/$defs/placementMode"},
+        "node_id": {"$ref": "#/$defs/nodeId"},
+        "capability": {"$ref": "#/$defs/capability"}
+      }
+    },
+
+    "placementSignals": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "free_ratio": {"type": "number", "minimum": 0, "maximum": 1},
+        "cost_ratio": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    },
+
+    "placementRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["operation"],
+      "properties": {
+        "policy": {"$ref": "#/$defs/placementPolicy"},
+        "operation": {"$ref": "#/$defs/operation"},
+        "required_capabilities": {"$ref": "#/$defs/capabilitySet"},
+        "workspace_id": {"$ref": "#/$defs/workspaceId"},
+        "path": {"type": "string", "maxLength": 4096},
+        "resource_id": {"$ref": "#/$defs/resourceId"},
+        "preferred_nodes": {"type": "array", "items": {"$ref": "#/$defs/nodeId"}},
+        "required_labels": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+        "signals": {
+          "type": "object",
+          "additionalProperties": {"$ref": "#/$defs/placementSignals"}
+        }
+      },
+      "description": "Write and execute operations are refused under any_eligible. Hard constraints (workspace, grant, capabilities, access, labels, health) precede scoring."
+    },
+
+    "placementDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "resource_id", "access", "policy", "score", "signals", "reasons"],
+      "properties": {
+        "node_id": {"$ref": "#/$defs/nodeId"},
+        "resource_id": {"$ref": "#/$defs/resourceId"},
+        "access": {"$ref": "#/$defs/accessRef"},
+        "policy": {"$ref": "#/$defs/placementMode"},
+        "score": {"type": "number"},
+        "signals": {"$ref": "#/$defs/placementSignals"},
+        "reasons": {"type": "array", "items": {"type": "string", "maxLength": 512}}
+      }
+    },
+
+    "fileVersion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "resource_id", "filesystem_id", "relative", "size", "mtime_ms", "authority"],
+      "properties": {
+        "node_id": {"$ref": "#/$defs/nodeId"},
+        "resource_id": {"$ref": "#/$defs/resourceId"},
+        "filesystem_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "relative": {"type": "string", "maxLength": 4096},
+        "size": {"type": "integer", "minimum": 0},
+        "mtime_ms": {"type": "integer"},
+        "content_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+        "generation": {"type": "integer", "minimum": 0},
+        "authority": {"enum": ["local", "native", "ssh"]}
+      }
+    },
+
+    "versionState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state"],
+      "properties": {
+        "state": {"enum": ["fresh", "conflict", "unknown"]},
+        "strong": {"type": "boolean"},
+        "current": {"anyOf": [{"$ref": "#/$defs/fileVersion"}, {"type": "null"}]},
+        "reason": {"type": "string", "maxLength": 512}
+      }
+    },
+
+    "executionOutcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state"],
+      "properties": {
+        "state": {"enum": ["succeeded", "failed", "unknown", "refused"]},
+        "executed": {"type": "boolean"},
+        "retryable": {"type": "boolean"},
+        "detail": {"type": "string", "maxLength": 2048}
+      }
+    },
+
+    "executionReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["call_id", "node_id", "operation", "outcome"],
+      "properties": {
+        "call_id": {"$ref": "#/$defs/callId"},
+        "node_id": {"$ref": "#/$defs/nodeId"},
+        "resource_id": {"$ref": "#/$defs/resourceId"},
+        "access": {"$ref": "#/$defs/accessKind"},
+        "operation": {"$ref": "#/$defs/operation"},
+        "outcome": {"$ref": "#/$defs/executionOutcome"},
+        "started_at": {"type": "number", "minimum": 0},
+        "finished_at": {"type": "number", "minimum": 0},
+        "detail": {"type": "string", "maxLength": 2048}
+      }
+    },
+
+    "retryDecision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "reason", "requires_reconciliation"],
+      "properties": {
+        "action": {"enum": ["done", "retry", "reconcile", "stop"]},
+        "reason": {"type": "string", "maxLength": 512},
+        "requires_reconciliation": {"type": "boolean"}
+      }
+    },
+
+    "fabricError": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {"type": "string", "minLength": 1, "maxLength": 128},
+        "message": {"type": "string", "minLength": 1, "maxLength": 2048},
+        "reasons": {"type": "array", "items": {"type": "string", "maxLength": 1024}}
+      }
+    },
+
+    "workspaceMode": {"enum": ["read_only", "read_write"]},
+    "stepStatus": {"enum": ["pending", "running", "succeeded", "failed", "blocked"]},
+
+    "planStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "request", "status"],
+      "properties": {
+        "id": {"$ref": "#/$defs/stepId"},
+        "depends_on": {"type": "array", "items": {"$ref": "#/$defs/stepId"}},
+        "request": {"$ref": "#/$defs/placementRequest"},
+        "status": {"$ref": "#/$defs/stepStatus"},
+        "assigned_node": {"$ref": "#/$defs/nodeId"},
+        "assigned_resource": {"$ref": "#/$defs/resourceId"}
+      }
+    },
+
+    "executionPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["steps"],
+      "properties": {
+        "steps": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/planStep"}}
+      }
+    },
+
+    "stepPlacement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["step"],
+      "properties": {
+        "step": {"$ref": "#/$defs/stepId"},
+        "decision": {"$ref": "#/$defs/placementDecision"},
+        "error": {"$ref": "#/$defs/fabricError"}
+      }
+    },
+
+    "resourceSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "name", "health", "capabilities"],
+      "properties": {
+        "id": {"$ref": "#/$defs/resourceId"},
+        "kind": {"$ref": "#/$defs/resourceKind"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "health": {"$ref": "#/$defs/health"},
+        "capabilities": {"type": "array", "items": {"$ref": "#/$defs/capability"}},
+        "root": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "filesystem_id": {"type": "string", "minLength": 1, "maxLength": 128}
+      }
+    },
+
+    "nodeSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "online", "roles", "labels", "access", "resources"],
+      "properties": {
+        "id": {"$ref": "#/$defs/nodeId"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "online": {"type": "boolean"},
+        "roles": {"type": "array", "items": {"$ref": "#/$defs/nodeRole"}},
+        "labels": {"type": "array", "items": {"type": "string"}},
+        "access": {"type": "array", "items": {"$ref": "#/$defs/accessKind"}},
+        "resources": {"type": "array", "items": {"$ref": "#/$defs/resourceSummary"}}
+      }
+    },
+
+    "workspaceBindingSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alias", "node_id", "resource_id", "mode"],
+      "properties": {
+        "alias": {"type": "string", "minLength": 1, "maxLength": 128},
+        "node_id": {"$ref": "#/$defs/nodeId"},
+        "resource_id": {"$ref": "#/$defs/resourceId"},
+        "mode": {"$ref": "#/$defs/workspaceMode"}
+      }
+    },
+
+    "workspaceSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "bindings"],
+      "properties": {
+        "id": {"$ref": "#/$defs/workspaceId"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "bindings": {"type": "array", "items": {"$ref": "#/$defs/workspaceBindingSummary"}}
+      }
+    },
+
+    "serviceSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "node_id", "environment", "health", "dependencies"],
+      "properties": {
+        "id": {"$ref": "#/$defs/serviceId"},
+        "node_id": {"$ref": "#/$defs/nodeId"},
+        "environment": {"enum": ["development", "test", "production"]},
+        "health": {"$ref": "#/$defs/health"},
+        "revision": {"type": "string", "minLength": 1, "maxLength": 256},
+        "dependencies": {"type": "array", "items": {"$ref": "#/$defs/serviceId"}}
+      }
+    },
+
+    "resourceCounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nodes", "nodes_online", "resources", "model_services", "workspaces", "services"],
+      "properties": {
+        "nodes": {"type": "integer", "minimum": 0},
+        "nodes_online": {"type": "integer", "minimum": 0},
+        "resources": {"type": "integer", "minimum": 0},
+        "model_services": {"type": "integer", "minimum": 0},
+        "workspaces": {"type": "integer", "minimum": 0},
+        "services": {"type": "integer", "minimum": 0}
+      }
+    },
+
+    "resourceCenter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["counts", "nodes", "workspaces", "services"],
+      "properties": {
+        "counts": {"$ref": "#/$defs/resourceCounts"},
+        "nodes": {"type": "array", "items": {"$ref": "#/$defs/nodeSummary"}},
+        "workspaces": {"type": "array", "items": {"$ref": "#/$defs/workspaceSummary"}},
+        "services": {"type": "array", "items": {"$ref": "#/$defs/serviceSummary"}}
+      }
+    }
+  }
+}

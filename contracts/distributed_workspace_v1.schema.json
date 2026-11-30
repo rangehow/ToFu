@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tofu.distributed-workspace/v1",
+  "title": "ToFu distributed workspace v1",
+  "description": "One logical project over several nodes (docs/modules/resource_fabric.md). A workspace binds stable aliases to workspace resources; the file content stays on the node that owns it. Nothing is mounted, synchronized or copied. Stable resource addresses use tofu://node/<node>/workspace/<resource>/<relative> or tofu://home/workspace/<resource>/<relative>; every URI segment is percent-encoded, and the relative path is normalized before lookup ('..', absolute paths and drive prefixes are refused).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "bindings"],
+  "properties": {
+    "id": {"$ref": "#/$defs/workspaceId"},
+    "name": {"type": "string", "minLength": 1, "maxLength": 128},
+    "bindings": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/binding"}},
+    "default_policy": {"$ref": "#/$defs/placementMode"}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$"},
+    "workspaceId": {"$ref": "#/$defs/id"},
+    "nodeId": {"$ref": "#/$defs/id"},
+    "resourceId": {"$ref": "#/$defs/id"},
+    "accessId": {"$ref": "#/$defs/id"},
+    "placementMode": {"enum": ["pinned", "workspace_affinity", "preferred", "any_eligible"]},
+    "mode": {"enum": ["read_only", "read_write"]},
+
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["alias", "node_id", "resource_id", "mode", "primary"],
+      "properties": {
+        "alias": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9_.-]+$",
+          "not": {"enum": [".", ".."]}
+        },
+        "node_id": {"$ref": "#/$defs/nodeId"},
+        "resource_id": {"$ref": "#/$defs/resourceId"},
+        "mode": {"$ref": "#/$defs/mode"},
+        "primary": {"type": "boolean"}
+      },
+      "description": "An alias is the first logical-path component. With several bindings a path must name one; a single-binding workspace accepts a bare relative path."
+    },
+
+    "accessRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind"],
+      "properties": {
+        "id": {"$ref": "#/$defs/accessId"},
+        "kind": {"enum": ["local", "native", "ssh", "service"]},
+        "caveat": {"type": "string", "maxLength": 512}
+      }
+    },
+
+    "workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "bindings", "default_policy"],
+      "properties": {
+        "id": {"$ref": "#/$defs/workspaceId"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "bindings": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/binding"}},
+        "default_policy": {"$ref": "#/$defs/placementMode"}
+      }
+    },
+
+    "locatedPath": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace_id", "alias", "node", "resource", "relative", "absolute", "filesystem_id", "read_only"],
+      "properties": {
+        "workspace_id": {"$ref": "#/$defs/workspaceId"},
+        "alias": {"type": "string", "minLength": 1, "maxLength": 128},
+        "node": {"$ref": "#/$defs/nodeId"},
+        "resource": {"$ref": "#/$defs/resourceId"},
+        "relative": {"type": "string", "maxLength": 4096},
+        "absolute": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "filesystem_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "read_only": {"type": "boolean"}
+      }
+    },
+
+    "resolvedPath": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["workspace_id", "alias", "node_id", "resource_id", "relative", "absolute", "filesystem_id", "read_only", "access"],
+      "properties": {
+        "workspace_id": {"$ref": "#/$defs/workspaceId"},
+        "alias": {"type": "string", "minLength": 1, "maxLength": 128},
+        "node_id": {"$ref": "#/$defs/nodeId"},
+        "resource_id": {"$ref": "#/$defs/resourceId"},
+        "relative": {"type": "string", "maxLength": 4096},
+        "absolute": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "filesystem_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "read_only": {"type": "boolean"},
+        "access": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/accessRef"}}
+      }
+    },
+
+    "resourcePath": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "resource_id", "relative", "absolute", "filesystem_id", "read_only", "access"],
+      "properties": {
+        "node_id": {"$ref": "#/$defs/nodeId"},
+        "resource_id": {"$ref": "#/$defs/resourceId"},
+        "relative": {"type": "string", "maxLength": 4096},
+        "absolute": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "filesystem_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "read_only": {"type": "boolean"},
+        "access": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/accessRef"}}
+      }
+    }
+  }
+}

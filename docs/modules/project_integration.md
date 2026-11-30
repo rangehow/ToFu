@@ -1058,23 +1058,59 @@ landing (it would drop a newer submission). Specifications:
 `tests/project_mod/test_merge_queue.py`, `test_lane_sync.py`, the landing and
 landing-verification suites, and the lane CLI/binding suites.
 
-**Fast-land and asynchronous verification (owner decision 2026-11-30).**
+**Fast-land and asynchronous Green Spine verification (owner decision 2026-11-30).**
 Landing publication no longer waits for merged-result tests.
-`branch_landing.land` defaults `verify=False`; the merge queue calls it with
-`verify=False`, so a clean merge publishes immediately and only the delta-sized
-publication section holds `protected_step('git_land')` and Git's
-`index.lock`. Merged-result verification moves to the asynchronous Green Spine
-verifier (`refs/tofu/verified`): it batches landed tips, bisects a failing
-range in O(log N) and publishes auto-revert evidence. Passing `--verify` (or
-`verify=True`) opts into the older synchronous pre-publication check. This
-supersedes the blocking behavior of the 2026-11-28 decision; the 2026-11-28
-selection, attribution and reproduced-regression rules still govern the
-asynchronous verifier. **Alternatives rejected:** keeping every landing behind
-a multi-thousand-test selection (one slow suite blocks every other branch); a
-second merge implementation; a new daemon (the Green Spine runs in the existing
-integration worker). Specifications:
-`tests/project_mod/test_git_land_script.py`, `test_landing_verification.py`,
-`test_merge_queue.py`.
+`branch_landing.land` defaults `verify=False` and merges in-memory with Git
+2.43+ ORT (`git merge-tree --write-tree --no-messages -z`) plus sub-second
+object-only structural checks (Python syntax, JSON syntax, conflict markers)
+and private-index resolution for insertion/generated conflicts — superseding
+the Git 2.34 scratch-worktree requirement above. The merge queue calls
+`land(..., verify=False)`, so a clean merge publishes immediately and only the
+~50ms delta-sized publication section holds `protected_step('git_land')` and
+Git's `index.lock`; unrelated dirty lanes are skipped during hot landing sweeps
+(`save_dirty=False`). Merged-result verification moves to the asynchronous
+Green Spine verifier anchored at `refs/tofu/verified`:
+- **Rust single authority (`packages/tofu-workspace/src/green_spine.rs`, CLI
+  `tofu-land`)**: owns durable state (`<git-common-dir>/tofu-green-spine.json`,
+  `flock` + atomic write/fsync/rename), first-parent batch planning with
+  trailer provenance (`Tofu-Lane-Branch`, `Tofu-Lane-Owner`,
+  `Tofu-Lane-User-Id`, also stamped by reviewed Platform Worker deliveries in
+  `task_delta_delivery.py`), compare-and-swap `refs/tofu/verified` advancement,
+  the O(log N) first-parent bisect state machine (including `verify-base`
+  pre-existing/flaky protection), native libgit2 `in_memory_merge`, object-only
+  `mainline=1` auto-revert (`prepare-revert`) plus `repair/<branch>-<short8>`
+  recovery branch creation, and safe worktree orphan auditing (`worktree-audit`).
+- **Thin Python boundary (`lib/project_mod/green_spine.py`)**: wires `tofu-land`
+  into the existing `integration_control._worker_loop`, runs batch verification
+  and single-nodeid bisect probes in private warm slots via
+  `landing_verification`, publishes auto-reverts atomically through
+  `checkout_landing.publish`, dispatches one idempotent repair Turn to the
+  culprit owner, and exposes `lane.py green`.
+- **Test-selection & impact-cache fixes**: broke the `lib/__init__.py` lazy
+  `lib.search.search_runtime` and `tests/conftest.py` static import hubs that
+  exploded backend selections from ~12 to 5,370 tests; excluded doc-only files
+  from package whole-suite sweeps; scoped `test_jsdom_runner_structured.py` to
+  frontend inputs; canonicalized `_test_environment` to the resolved project
+  interpreter; exempted hermetic pytest session temp/interpreter/OS paths from
+  marking impact records `opaque=1`; and raised the local-block (ext4/xfs/apfs)
+  xdist ceiling from 4 to 16 (keeping 4 on FUSE/network mounts).
+
+Passing `--verify` (or `verify=True`) opts into the older synchronous
+pre-publication check. This supersedes the blocking behavior of the 2026-11-28
+decision; the 2026-11-28 selection, attribution and reproduced-regression rules
+still govern the asynchronous verifier. **Alternatives rejected:** keeping every
+landing behind a multi-thousand-test synchronous queue (one slow suite blocks
+every unrelated branch and holds restart-blocking `protected_step` for hours);
+putting a second state machine or bisect engine in Python (violates the
+2026-11-30 Rust-first backend policy); a new daemon (the Green Spine runs in
+the existing integration worker). Specifications:
+`packages/tofu-workspace/tests/green_spine.rs`,
+`tests/project_mod/test_green_spine.py`,
+`tests/project_mod/test_git_land_script.py`,
+`tests/project_mod/test_landing_verification.py`,
+`tests/project_mod/test_merge_queue.py`,
+`tests/meta/test_test_select.py`,
+`tests/meta/test_xdist_execution_policy.py`.
 
 **A mechanical checkpoint may not replay a branch state.** A lane checkpoint
 commits the working tree as it stands, so a checkout whose bytes are still at

@@ -749,6 +749,11 @@ def _commit_reviewed_delta(row, root, baseline, checkpoint, changed, claims, adm
                     return receipt
                 checkout_landing.publish(root, branch, head, commit, steps,
                                          f'tofu delivery: {task_id}')
+                try:
+                    from lib.project_mod import merge_queue
+                    merge_queue.register_repo(root)
+                except Exception:  # advisory Green Spine registration; delivery is durable
+                    pass
                 tip = ic._rev(root, branch)
                 if not _contains(root, commit, tip):
                     return save(locked=True, state='pending', phase='commit_adoption',
@@ -1256,4 +1261,16 @@ def _delivery_commit_message(root, row, baseline, checkpoint, head) -> str:
     lines += ['', f'Tofu-Task: {row["task_id"]}', f'Tofu-Checkpoint: {checkpoint}']
     if assignment:
         lines.append(f'Tofu-Assignment: {assignment}')
+    origin = row.get('origin') or {}
+    owner_conv = str(
+        row.get('conversation_id')
+        or origin.get('conversationId')
+        or (origin.get(KEY) or {}).get('leadConversationId')
+        or ''
+    ).strip()
+    if owner_conv:
+        lines.append(f'Tofu-Lane-Owner: {owner_conv}')
+    owner_uid = int(row.get('user_id') or 0)
+    if owner_uid > 0:
+        lines.append(f'Tofu-Lane-User-Id: {owner_uid}')
     return '\n'.join(lines) + '\n'

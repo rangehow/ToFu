@@ -30,6 +30,7 @@ mod client;
 pub mod contract;
 mod error;
 mod model_routing_secrets;
+pub mod policy;
 mod pool;
 pub mod redaction;
 pub mod semantics;
@@ -42,6 +43,12 @@ pub use client::{
 };
 pub use error::{StorageError, StorageResult};
 pub use model_routing_secrets::ModelRoutingKnownSecrets;
+pub use policy::{
+    compose_stage_budget, compose_stage_deadline, storage_write_deadline,
+    transient_retry_attempt_limit, transient_retry_backoff, AttemptDecision, AttemptFailure,
+    AttemptKind, FailureOrigin, StopReason, StorageServiceObservations, DEFAULT_TRANSIENT_DELAYS_S,
+    TRANSIENT_STORAGE_CODES,
+};
 pub use pool::PoolSnapshot;
 pub use redaction::{
     CredentialFiles, CredentialRedactor, KnownCredentialRedactor, OwnerCredentialSource,

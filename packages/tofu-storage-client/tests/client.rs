@@ -472,3 +472,44 @@ fn commit_watches_send_only_the_cursor_and_honor_their_deadline() {
         ("database_timeout", "Commit watch deadline elapsed")
     );
 }
+
+#[test]
+fn successful_calls_feed_the_observed_service_deadline() {
+    let daemon = FakeDaemon::start(|_, _| Action::Ok(json!(1)));
+    let storage = client(&daemon);
+    assert_eq!(
+        storage.storage_service_estimate("query", "conversation.count"),
+        None
+    );
+    assert_eq!(
+        storage.storage_write_deadline("conversation.count", "query", None, None),
+        1.0
+    );
+    for _ in 0..8 {
+        storage
+            .query("conversation.count", None, None, None)
+            .unwrap();
+    }
+    assert!(storage
+        .storage_service_estimate("query", "conversation.count")
+        .is_some());
+    assert!(storage.storage_write_deadline("conversation.count", "query", None, None) >= 1.0);
+    storage.reset_storage_service_observations();
+    assert_eq!(
+        storage.storage_service_estimate("query", "conversation.count"),
+        None
+    );
+}
+
+#[test]
+fn failed_calls_do_not_feed_the_service_window() {
+    let daemon = FakeDaemon::start(|_, _| Action::Error("database_conflict", "lost race", false));
+    let storage = client(&daemon);
+    assert!(storage
+        .query("conversation.count", None, None, None)
+        .is_err());
+    assert_eq!(
+        storage.storage_service_estimate("query", "conversation.count"),
+        None
+    );
+}

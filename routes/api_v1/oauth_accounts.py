@@ -59,6 +59,8 @@ def _error(error):
         return api_conflict(str(error))
     if kind in {'subscription_account_supply_unavailable',
                 'subscription_account_key_rejected',
+                'subscription_account_base_url_required',
+                'subscription_account_base_url_invalid',
                 'subscription_account_alias_invalid',
                 'subscription_tier_invalid'}:
         return api_bad_request(str(error))
@@ -222,8 +224,24 @@ def register_accounts(blueprint):
                      if 'alias' in body else None)
             if action in {'add', 'reauth'}:
                 method = require_str(body, 'method', max_len=16)
+                if method == 'api_credit':
+                    api_key = require_str(body, 'api_key', max_len=16384)
+                    base_url = (require_str(body, 'base_url', max_len=2048, allow_empty=True)
+                                if 'base_url' in body else None)
+                    if action == 'add':
+                        return api_ok(service.add_api_credit(
+                            boundary, provider, revision, api_key=api_key,
+                            base_url=base_url, alias=alias or ''))
+                    return api_ok(revision=service.rekey_api_credit(
+                        boundary, provider, account, revision, api_key=api_key,
+                        base_url=base_url, alias=alias))
+                if 'base_url' in body:
+                    return api_bad_request(
+                        'base_url is only accepted for companion API credit accounts',
+                        field='base_url')
                 if method == 'api_key':
-                    spec = plan_subscription(provider)
+                    target_plan = 'kimi_code' if provider == 'kimi' else provider
+                    spec = plan_subscription(target_plan)
                     if spec is None:
                         return api_bad_request(
                             'This subscription uses account sign-in, not an API key; '
@@ -231,10 +249,10 @@ def register_accounts(blueprint):
                     api_key = require_str(body, 'api_key', max_len=16384)
                     if action == 'add':
                         return api_ok(service.add_plan(
-                            boundary, provider, revision, api_key=api_key,
+                            boundary, target_plan, revision, api_key=api_key,
                             alias=alias or ''))
                     return api_ok(revision=service.rekey_plan(
-                        boundary, provider, account, revision, api_key=api_key,
+                        boundary, target_plan, account, revision, api_key=api_key,
                         alias=alias))
                 if method not in {'browser', 'device'}:
                     return api_bad_request('Invalid account login method', field='method')

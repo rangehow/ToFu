@@ -67,7 +67,7 @@
           "alias": {"type": "string", "maxLength": 128},
           "is_default": {"type": "boolean"},
           "expires_at": {"type": "number", "minimum": 0},
-          "method": {"enum": ["browser", "device", "api_key"]},
+          "method": {"enum": ["browser", "device", "api_key", "local_cli", "api_credit"]},
           "credential_id": {"type": "string", "maxLength": 256}
         }
       }

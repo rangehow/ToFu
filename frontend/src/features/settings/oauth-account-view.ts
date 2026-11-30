@@ -63,7 +63,7 @@ export type AccountCopyKey =
   | 'error' | 'waitingAuth' | 'save' | 'empty'
   | 'usageNote' | 'usageWindow' | 'usageUnavailable' | 'usage'
   | 'usageWithCost' | 'lastUsed' | 'unknownUsage' | 'accountDetailsReading'
-  | 'keyLabel' | 'keyHint' | 'keyPlaceholder' | 'aliasPlaceholder'
+  | 'keyLabel' | 'keyPlaceholder' | 'aliasPlaceholder'
   | 'connect' | 'replaceKey' | 'keyRejected' | 'methodOauth' | 'methodKey'
   | 'expires' | 'resetsAt' | 'quotaHeading' | 'quotaRemaining' | 'keyShort'
   | 'window5h' | 'window7d' | 'window30d'
@@ -522,15 +522,12 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
     const aliasInput = aliasField.control as HTMLInputElement;
     aliasInput.autocomplete = 'off';
     aliasInput.maxLength = 128;
-    const hint = doc.createElement('p');
-    hint.className = 'oauth-account-help';
-    hint.textContent = textFor('keyHint');
     const close = () => {
       form.remove();
       keyForm = null;
       (target ? buttons.get(`rekey:${target.id}`) : buttons.get('add'))?.focus();
     };
-    form.append(hint, keyField.el, aliasField.el);
+    form.append(keyField.el, aliasField.el);
     if (replacing) {
       aliasField.el.hidden = true;
     }

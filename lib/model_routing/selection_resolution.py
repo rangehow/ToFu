@@ -10,8 +10,17 @@ from collections.abc import Mapping
 from typing import Any
 
 from lib.model_catalog._creator_identity import canonical_key
+from lib.oauth.subscriptions import (
+    _COMPANION_PRESETS,
+    companion_credit_provider_id,
+)
 
 from .domain import ModelRef, ModelRoutingError, NativeModelSelection, ProviderOfferingRef, normalize_document
+
+_KNOWN_PLAN_SUBSCRIPTION_IDS = frozenset(
+    key for key in _COMPANION_PRESETS
+    if key not in {"codex", "claude", "kimi", "antigravity"}
+) | {"kimi_code"}
 
 
 def _indexes(document: Mapping[str, Any], *, normalized: bool = False) -> dict[str, Any]:
@@ -38,6 +47,22 @@ def _canonical_indexes(normalized: Mapping[str, Any]) -> dict[str, Any]:
     }
     for credential in normalized["credentials"]:
         credentials_by_access[credential["provider_access_id"]].append(credential)
+    plan_subscription_ids = set(_KNOWN_PLAN_SUBSCRIPTION_IDS)
+    accounts_by_credential: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in normalized.get("subscription_accounts", ()):
+        cred_id = row.get("credential_id")
+        if not cred_id:
+            continue
+        method = row.get("method")
+        if method == "api_key":
+            provider = row.get("provider")
+            if provider:
+                plan_subscription_ids.add(provider)
+                accounts_by_credential[(provider, cred_id)] = row
+        elif method == "api_credit":
+            credit_pid = companion_credit_provider_id(row.get("provider") or "")
+            if credit_pid:
+                accounts_by_credential[(credit_pid, cred_id)] = row
     return {
         "document": normalized,
         "models": {
@@ -56,11 +81,8 @@ def _canonical_indexes(normalized: Mapping[str, Any]) -> dict[str, Any]:
         "offerings_by_model": offerings_by_model,
         "deployments_by_offering": deployments_by_offering,
         "credentials_by_access": credentials_by_access,
-        "accounts_by_credential": {
-            (row.get("provider"), row.get("credential_id")): row
-            for row in normalized.get("subscription_accounts", ())
-            if row.get("credential_id") and row.get("method") == "api_key"
-        },
+        "accounts_by_credential": accounts_by_credential,
+        "plan_subscription_ids": frozenset(plan_subscription_ids),
         "revoked_grants": {
             (row["credential_id"], row["creator_id"], row["model_id"]): row
             for row in normalized.get("revocation_history", ())

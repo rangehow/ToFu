@@ -21,6 +21,7 @@ ProviderAccess resources, safe egress, charging, and rate limits. Identity lives
 | Storage-free run authority for child invocations | `lib/model_routing/request_authority.py` |
 | Caller-controlled egress policy | `lib/byo/byo_egress.py` |
 | Subscription OAuth | `lib/oauth/` |
+| Unified subscription identity, companion API credits, and channel tiers | `packages/tofu-model-routing/src/subscriptions.rs`, `subscriptions_py.rs` |
 | Kimi Code device sign-in and refresh | `lib/oauth/kimi.py` |
 | Device-code login loop (Codex, Kimi) | `lib/oauth/manager/_device.py` |
 | Coding-plan key templates (`subscription` category) | `lib/model_info/data/*.json`, `lib/provider/provider_template_recipes.py` |
@@ -34,6 +35,24 @@ ProviderAccess resources, safe egress, charging, and rate limits. Identity lives
 | Task-backed HTTP billing preparation | `routes/api_v1/_task_billing.py` |
 | Rate limiting | `lib/rate_limit/rate_limit_api.py`, `rate_limit_store.py` |
 | HTTP adapters | `routes/api_v1/auth.py`, `keys.py`, `providers.py`, `oauth.py`, `billing.py` |
+
+## Unified subscription & companion API credit ("API 增金") authority
+
+Problem: Subscriptions that grant companion/bonus API credits (e.g. OpenAI API credits beside ChatGPT Codex, Anthropic API credits beside Claude Pro/Max, Gemini API credits beside Antigravity, Moonshot API credits beside Kimi, DashScope/Volcengine API credits beside Coding Plans) had no unified slot. Primary subscription endpoints use OAuth cloaking, local CLI bindings, or coding-plan-only URLs that reject standard API keys; Kimi appeared as two separate entries (`kimi` and `kimi_code`); and routing treated manually added API keys as ordinary paid BYO providers rather than overflow capacity tied to the subscription.
+
+Decision: `packages/tofu-model-routing/src/subscriptions.rs` (exposed to Python via PyO3 in `subscriptions_py.rs` and used directly inside native `traversal_py.rs`) is the single backend semantic authority for:
+- **Canonical subscription identity & alias folding**: maps `oauth_<id>`, `sub_credit_<id>`, and `kimi_code` onto their canonical subscription ID (`kimi_code` folds into `kimi` as a single subscription supporting OAuth + plan-key + companion API credit).
+- **Companion API credit presets**: every built-in subscription declares its official companion API endpoint, discovery protocol, template key, console link, and optional custom `base_url` override (with custom-endpoint fallback for any future/custom subscription).
+- **Linked `sub_credit_<canonical>` provider lifecycle**: `method: "api_credit"` accounts on `/api/v4/oauth/accounts/commands` verify keys via `discover_models` after `validate_egress_url`, store secrets in the owner-scoped encrypted credential vault (`tofu.credential-secret/v1`), normalize companion offerings to default `priority = 100`, keep independent `api_credit` default-account selection from `primary` accounts (`account_default_scope`), preserve primary seat counts in `subscription_pricing.py`, and remove `sub_credit_<canonical>` cleanly when the last credit key is removed.
+- **Deterministic channel-tier routing**: candidate scoring places `subscription_primary` (tier 0) → `subscription_api_credit` (tier 1) → `standalone` BYO (tier 2) at equal owner priority, and when pinned to a subscription provider overflows to its linked `sub_credit_<canonical>` (`preferred_provider_rank = 1`, reason `subscription_credit_overflow`) before standalone providers. Explicit owner priority overrides (`priority < 100`) still win.
+- **Unified Settings UI**: Models, Providers, and Subscription Login share the theme-aware warm-paper design tokens across Tofu/Light/Dark themes with minimal explanatory prose; every subscription detail mounts the Companion API Credit panel (`frontend/src/features/settings/subscription-api-credit.ts`) sharing the single inventory read; Providers replaces `window.prompt` with a native dialog (`provider-custom-dialog.ts`) and adds source filters/badges (`provider-source.ts`) with one-click navigation to Subscription Login.
+
+Alternatives rejected:
+- Injecting companion API keys directly into primary `oauth_*` or coding-plan providers (fails upstream because OAuth-cloaked and coding-plan endpoints reject standard pay-as-you-go API keys, and breaks Antigravity which has no primary routing provider).
+- Authoring a new Python backend registry or parallel subscription-credit endpoint (violates the Rust-first backend decision and fragments revision CAS / account inventory semantics).
+- Requiring users to manually create standalone BYO providers and hand-tune numeric priorities (loses subscription linkage, fails automatic primary-to-credit overflow, and adds configuration friction).
+
+Specifications: `packages/tofu-model-routing` unit tests (`cargo test`), `tests/oauth/test_subscription_api_credits.py`, `tests/model_routing/test_candidate_traversal_native_parity.py`, `frontend/src/features/settings/subscription-api-credit.test.ts`, and `frontend/src/features/settings/provider-source.test.ts`.
 
 ## Personal Antigravity subscription login
 

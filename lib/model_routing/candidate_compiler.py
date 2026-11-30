@@ -15,6 +15,8 @@ from typing import Any
 from .domain import ModelRef, ModelRoutingError, NativeModelSelection
 from .health import RouteHealthRegistry
 from .selection_resolution import _indexes, _resolve_model_ref
+from lib.oauth.subscriptions import channel_tier as _channel_tier
+from lib.oauth.subscriptions import preferred_provider_rank as _preferred_provider_rank
 
 try:
     import tofu_model_routing as _native
@@ -544,10 +546,10 @@ def _python_iter_candidates(
                         continue
                     pricing = offering.get("actual_pricing") or {}
                     price_score = float(pricing.get("input") or 0.0) + float(pricing.get("output") or 0.0)
-                    preferred_rank = (
-                        0 if preferred_provider_id and provider["provider_id"] == preferred_provider_id
-                        else 1 if preferred_provider_id else 0
-                    )
+                    plan_ids = idx.get("plan_subscription_ids")
+                    preferred_rank = _preferred_provider_rank(
+                        provider["provider_id"], preferred_provider_id or "", plan_ids)
+                    tier_rank = _channel_tier(provider["provider_id"], plan_ids)
                     cache_rank = (
                         0 if policy.cache_affinity_connection_id == connection["connection_id"]
                         else 1
@@ -556,6 +558,7 @@ def _python_iter_candidates(
                         preferred_rank,
                         int(offering.get("priority", 100)),
                         health_penalty,
+                        tier_rank,
                         cache_rank,
                         int(connection.get("priority", 100)),
                         int(deployment.get("priority", 100)),
@@ -569,10 +572,14 @@ def _python_iter_candidates(
                         account_id,
                     )
                     reasons = [
-                        "preferred_provider" if preferred_rank == 0 and preferred_provider_id else "eligible_provider",
+                        ("preferred_provider" if preferred_rank == 0 and preferred_provider_id
+                         else "subscription_credit_overflow" if preferred_rank == 1
+                         else "eligible_provider"),
                         "cache_affinity" if cache_rank == 0 and policy.cache_affinity_connection_id else "score_ranked",
                         *health_reasons,
                     ]
+                    if tier_rank == 1:
+                        reasons.append("subscription_api_credit")
                     if account_id:
                         reasons.append("default_account" if account_default else "eligible_account")
                         if quota_rank:

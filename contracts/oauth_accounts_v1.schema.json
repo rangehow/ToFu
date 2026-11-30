@@ -4,13 +4,14 @@
   "description": "One vocabulary for every subscription login: OAuth account generations, plan-key accounts, and verified local-CLI profiles share inventory, aliasing, default selection and removal. Methods differ only in how an account is authorized; a local_cli row names a vendor-CLI-owned credential and stores no secret.",
   "$defs": {
     "provider": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"},
-    "method": {"enum": ["browser", "device", "api_key"]},
-    "accountMethod": {"enum": ["oauth", "api_key", "local_cli"]},
+    "method": {"enum": ["browser", "device", "api_key", "api_credit"]},
+    "accountMethod": {"enum": ["oauth", "api_key", "local_cli", "api_credit"]},
     "revision": {"type": "integer", "minimum": 0},
     "accountId": {"type": "string", "pattern": "^oa_[a-f0-9]{32}$"},
     "flowId": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
     "alias": {"type": "string", "maxLength": 128},
     "apiKey": {"type": "string", "minLength": 1, "maxLength": 16384},
+    "baseUrl": {"type": "string", "maxLength": 2048},
     "tier": {"type": "string", "minLength": 1, "maxLength": 128},
     "accountStatus": {"enum": ["authorized", "needs_reauth", "disabled"]},
     "flowStatus": {"enum": ["pending", "exchanging", "authorized", "error"]},
@@ -28,7 +29,8 @@
         "credential_id": {"type": "string", "maxLength": 256},
         "is_default": {"type": "boolean"},
         "key_hint": {"type": "string", "maxLength": 64},
-        "expires_at": {"type": "number", "minimum": 0}
+        "expires_at": {"type": "number", "minimum": 0},
+        "base_url": {"$ref": "#/$defs/baseUrl"}
       }
     },
     "usageBucket": {
@@ -92,6 +94,26 @@
         "availability": {"enum": ["available", "planned"]}
       }
     },
+    "apiCredit": {
+      "description": "Companion API credit channel attached to a subscription (consumes primary subscription quota first, then overflows here).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["supported", "provider_id", "label", "default_base_url", "protocol", "key_console_url", "requires_custom_base_url", "configured_base_url", "connected", "account_count", "ready_account_count", "model_count"],
+      "properties": {
+        "supported": {"type": "boolean"},
+        "provider_id": {"type": "string", "maxLength": 128},
+        "label": {"type": "string", "maxLength": 128},
+        "default_base_url": {"$ref": "#/$defs/baseUrl"},
+        "protocol": {"type": "string", "maxLength": 64},
+        "key_console_url": {"$ref": "#/$defs/baseUrl"},
+        "requires_custom_base_url": {"type": "boolean"},
+        "configured_base_url": {"$ref": "#/$defs/baseUrl"},
+        "connected": {"type": "boolean"},
+        "account_count": {"type": "integer", "minimum": 0},
+        "ready_account_count": {"type": "integer", "minimum": 0},
+        "model_count": {"type": "integer", "minimum": 0}
+      }
+    },
     "subscription": {
       "type": "object",
       "additionalProperties": false,
@@ -103,6 +125,7 @@
         "method": {"enum": ["oauth", "plan_key", "local_cli"]},
         "multi_account": {"type": "boolean"},
         "access_methods": {"type": "array", "items": {"$ref": "#/$defs/accessMethod"}},
+        "api_credit": {"$ref": "#/$defs/apiCredit"},
         "connected": {"type": "boolean"},
         "account_count": {"type": "integer", "minimum": 0},
         "ready_account_count": {"type": "integer", "minimum": 0},
@@ -171,6 +194,17 @@
         },
         {
           "type": "object", "additionalProperties": false,
+          "required": ["action", "provider", "method", "api_key", "expected_revision"],
+          "properties": {
+            "action": {"const": "add"}, "provider": {"$ref": "#/$defs/provider"},
+            "method": {"const": "api_credit"}, "api_key": {"$ref": "#/$defs/apiKey"},
+            "expected_revision": {"$ref": "#/$defs/revision"},
+            "alias": {"$ref": "#/$defs/alias"},
+            "base_url": {"$ref": "#/$defs/baseUrl"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
           "required": ["action", "provider", "method", "account_id", "expected_revision"],
           "properties": {
             "action": {"const": "reauth"}, "provider": {"$ref": "#/$defs/provider"},
@@ -190,6 +224,19 @@
             "api_key": {"$ref": "#/$defs/apiKey"},
             "expected_revision": {"$ref": "#/$defs/revision"},
             "alias": {"$ref": "#/$defs/alias"}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["action", "provider", "method", "account_id", "api_key", "expected_revision"],
+          "properties": {
+            "action": {"const": "reauth"}, "provider": {"$ref": "#/$defs/provider"},
+            "method": {"const": "api_credit"},
+            "account_id": {"$ref": "#/$defs/accountId"},
+            "api_key": {"$ref": "#/$defs/apiKey"},
+            "expected_revision": {"$ref": "#/$defs/revision"},
+            "alias": {"$ref": "#/$defs/alias"},
+            "base_url": {"$ref": "#/$defs/baseUrl"}
           }
         },
         {
@@ -251,8 +298,8 @@
     }
   },
   "x-commands": [
-    {"action": "add", "required": ["method", "expected_revision"], "optional": ["api_key", "alias"]},
-    {"action": "reauth", "required": ["method", "account_id", "expected_revision"], "optional": ["api_key", "alias"]},
+    {"action": "add", "required": ["method", "expected_revision"], "optional": ["api_key", "alias", "base_url"]},
+    {"action": "reauth", "required": ["method", "account_id", "expected_revision"], "optional": ["api_key", "alias", "base_url"]},
     {"action": "rename", "required": ["account_id", "alias", "expected_revision"], "optional": []},
     {"action": "default", "required": ["account_id", "expected_revision"], "optional": []},
     {"action": "remove", "required": ["account_id", "expected_revision"], "optional": []},

@@ -22,16 +22,27 @@ import re
 
 from .domain import ModelRoutingError
 
+try:
+    import tofu_model_routing as _native
+except ImportError:
+    _native = None
+
 ACCOUNT_FIELD = 'subscription_accounts'
 SECRET_PREFIX = 'oauth_'
 PROVIDER_PATTERN = r'[a-z0-9][a-z0-9_.-]{0,63}'
 _FIELDS = frozenset({'provider', 'account_id', 'subject_fingerprint', 'secret_reference',
                      'alias', 'is_default', 'expires_at', 'method', 'credential_id'})
-_METHODS = frozenset({'browser', 'device', 'api_key', 'local_cli'})
+_METHODS = frozenset({'browser', 'device', 'api_key', 'local_cli', 'api_credit'})
 _ACCOUNT_RE = re.compile(r'oa_[0-9a-f]{32}')
 _SUBJECT_RE = re.compile(r'[0-9a-f]{64}')
 _SECRET_RE = re.compile(r'oauth_[0-9a-f]{32}')
 _PROVIDER_RE = re.compile(PROVIDER_PATTERN)
+
+
+def account_default_scope(method: str) -> str:
+    if _native is not None and hasattr(_native, 'account_default_scope'):
+        return _native.account_default_scope(method)
+    return 'api_credit' if str(method or '').strip() == 'api_credit' else 'primary'
 
 
 def normalize_accounts(rows):
@@ -66,9 +77,9 @@ def normalize_accounts(rows):
                 or type(row['is_default']) is not bool or type(expiry) not in (int, float)
                 or not 0 <= expiry <= 32_503_680_000 or not math.isfinite(expiry)):
             raise invalid()
-        if method == 'api_key':
-            # A plan-key account is the routing credential; its secret lives
-            # there and must not be duplicated on the private row.
+        if method in {'api_key', 'api_credit'}:
+            # A plan-key or companion API-credit account is backed by a routing
+            # credential; its secret lives there and must not be duplicated here.
             if reference or not credential:
                 raise invalid()
         elif method == 'local_cli':
@@ -90,9 +101,10 @@ def normalize_accounts(rows):
         if credential:
             credentials.add((provider, credential))
         if row['is_default']:
-            if provider in defaults:
+            default_key = (provider, account_default_scope(method))
+            if default_key in defaults:
                 raise invalid()
-            defaults.add(provider)
+            defaults.add(default_key)
         normalized.append(row)
     return sorted(normalized, key=lambda row: (row['provider'], row['account_id']))
 

@@ -20,6 +20,7 @@ from lib.model_routing.domain import ModelRoutingError
 logger = get_logger(__name__)
 
 ACCOUNT_METHOD = 'api_key'
+CREDIT_ACCOUNT_METHOD = 'api_credit'
 
 
 def account_id_for_credential(provider: str, credential_id: str) -> str:
@@ -458,12 +459,298 @@ def credential_for_account(document, provider: str, account_id: str):
     return None
 
 
+# ── Companion API credit (API 增金) over the same routing aggregate ─────
+
+def credit_provider_id(provider: str) -> str:
+    from lib.oauth.subscriptions import companion_credit_provider_id
+
+    return companion_credit_provider_id(provider)
+
+
+def credit_account_id_for_credential(provider: str, credential_id: str) -> str:
+    return account_id_for_credential(credit_provider_id(provider), credential_id)
+
+
+def credit_subject_fingerprint(provider: str, api_key: str, base_url: str = '') -> str:
+    from lib.oauth.subscriptions import canonical_subscription_id
+
+    canonical = canonical_subscription_id(provider)
+    normalized_url = str(base_url or '').strip().rstrip('/')
+    return hashlib.sha256(
+        f'api_credit\0{canonical}\0{normalized_url}\0{api_key}'.encode()).hexdigest()
+
+
+def credit_access(document, provider: str):
+    pid = credit_provider_id(provider)
+    return plan_access(document, pid) if pid else None
+
+
+def credit_credentials(document, provider: str) -> list[dict]:
+    pid = credit_provider_id(provider)
+    return plan_credentials(document, pid) if pid else []
+
+
+def credit_base_url(document, provider: str) -> str:
+    access = credit_access(document, provider)
+    if access is None:
+        return ''
+    access_id = access['provider_access_id']
+    for connection in document.get('connections') or ():
+        if connection.get('provider_access_id') == access_id and connection.get('base_url'):
+            return str(connection['base_url'])
+    return ''
+
+
+def credit_credential_for_account(document, provider: str, account_id: str):
+    pid = credit_provider_id(provider)
+    if not pid:
+        return None
+    for credential in plan_credentials(document, pid):
+        if account_id_for_credential(pid, str(credential['credential_id'])) == account_id:
+            return credential
+    return None
+
+
+def verify_api_credit_key(provider: str, api_key: str, *, base_url: str | None = None) -> dict:
+    """Verify a companion API credit key against the preset or override endpoint.
+
+    Uses the shared discovery transport (which applies the use-time SSRF egress
+    guard) and ``eligible_catalog_rows`` admission.
+    """
+    from lib.byo.byo_egress import EgressDenied, validate_egress_url
+    from lib.llm_dispatch.discovery import discover_models
+    from lib.model_info.catalog_supply import eligible_catalog_rows
+    from lib.oauth.subscriptions import (
+        companion_api_preset, resolve_companion_base_url, subscription_spec)
+
+    spec = subscription_spec(provider)
+    if spec is None:
+        raise ModelRoutingError('Unknown subscription',
+                                kind='subscription_account_unavailable')
+    preset = companion_api_preset(provider)
+    try:
+        resolved_url = resolve_companion_base_url(provider, base_url)
+    except ValueError as exc:
+        code = str(exc)
+        if code == 'base_url_required':
+            raise ModelRoutingError(
+                'A companion API base URL is required for this subscription',
+                kind='subscription_account_base_url_required', field='base_url') from exc
+        raise ModelRoutingError(
+            'Invalid companion API base URL',
+            kind='subscription_account_base_url_invalid', field='base_url') from exc
+    try:
+        validate_egress_url(resolved_url)
+    except EgressDenied as exc:
+        raise ModelRoutingError(
+            str(exc), kind='subscription_account_base_url_invalid',
+            field='base_url') from exc
+    models, effective = discover_models(
+        resolved_url, api_key, protocol=preset['discovery_protocol'],
+        quiet_not_found=True, return_effective=True)
+    rows = eligible_catalog_rows(
+        [row for row in models or [] if isinstance(row, dict)])
+    if not rows:
+        raise ModelRoutingError(
+            'The companion API key was rejected or did not expose any models',
+            kind='subscription_account_key_rejected')
+    return {
+        'ok': True,
+        'model_count': len(rows),
+        'models': rows,
+        'source': 'probe',
+        'base_url': effective.rstrip('/'),
+        'url': effective.rstrip('/') + '/models',
+        'preset': preset,
+    }
+
+
+def _rekey_bundle_identity(bundle: dict, *, provider_id: str, display_name: str,
+                           brand: str, base_url: str) -> dict:
+    """Retarget a compiled template bundle onto a linked ``sub_credit_*`` provider."""
+    rekeyed = copy.deepcopy(bundle)
+    old_access_id = str((rekeyed.get('provider_access') or {}).get('provider_access_id') or '')
+    new_access_id = f'access_{provider_id}'
+    rekeyed['provider'] = {
+        **(rekeyed.get('provider') or {}),
+        'provider_id': provider_id,
+        'name': display_name,
+        'scope': 'owner',
+        'brand': brand,
+    }
+    rekeyed['provider_access'] = {
+        **(rekeyed.get('provider_access') or {}),
+        'provider_access_id': new_access_id,
+        'provider_id': provider_id,
+        'display_name': display_name,
+        'enabled': True,
+    }
+    conn_map: dict[str, str] = {}
+    new_connections = []
+    for index, conn in enumerate(rekeyed.get('connections') or ()):
+        old_id = str(conn.get('connection_id') or '')
+        new_id = f'conn_{provider_id}_{index}'
+        conn_map[old_id] = new_id
+        updated = dict(conn)
+        updated['connection_id'] = new_id
+        updated['provider_access_id'] = new_access_id
+        updated['priority'] = 100
+        if index == 0 and base_url:
+            updated['base_url'] = base_url
+        new_connections.append(updated)
+    rekeyed['connections'] = new_connections
+    offering_map: dict[str, str] = {}
+    new_offerings = []
+    for index, off in enumerate(rekeyed.get('offerings') or ()):
+        old_id = str(off.get('offering_id') or '')
+        new_id = f'off_{provider_id}_{index}'
+        offering_map[old_id] = new_id
+        updated = dict(off)
+        updated['offering_id'] = new_id
+        updated['provider_access_id'] = new_access_id
+        updated['priority'] = 100
+        new_offerings.append(updated)
+    rekeyed['offerings'] = new_offerings
+    new_deployments = []
+    for index, dep in enumerate(rekeyed.get('deployments') or ()):
+        updated = dict(dep)
+        updated['deployment_id'] = f'dep_{provider_id}_{index}'
+        updated['offering_id'] = offering_map.get(str(dep.get('offering_id') or ''), dep.get('offering_id'))
+        updated['connection_id'] = conn_map.get(str(dep.get('connection_id') or ''), dep.get('connection_id'))
+        updated['priority'] = 100
+        new_deployments.append(updated)
+    rekeyed['deployments'] = new_deployments
+    _ = old_access_id
+    return rekeyed
+
+
+def merge_api_credit_provider(document: dict, provider: str, *, base_url: str,
+                              probed_models) -> str:
+    """Create the linked companion API credit provider on a caller-owned candidate."""
+    from lib.model_routing.catalog_merge import merge_missing_catalog_entities
+    from lib.model_routing.discovered_provider import build_discovered_provider_bundle
+    from lib.oauth.subscriptions import companion_api_preset, subscription_spec
+    from lib.provider.provider_template_recipes import (
+        ProviderTemplateRecipeError, compile_provider_template_bundle)
+
+    spec = subscription_spec(provider)
+    if spec is None:
+        raise ModelRoutingError('Unknown subscription',
+                                kind='subscription_account_unavailable')
+    credit_pid = credit_provider_id(provider)
+    if plan_access(document, credit_pid) is not None:
+        raise ModelRoutingError('Companion API credit provider already exists',
+                                kind='subscription_account_exists')
+    preset = companion_api_preset(provider)
+    display_name = f'{spec.name} · API'
+    bundle = None
+    template_key = preset.get('template_key') or ''
+    if template_key:
+        try:
+            compiled = compile_provider_template_bundle(
+                template_key, official_directory=document.get('models') or [],
+                probed_models=probed_models)
+            if compiled.get('offerings'):
+                bundle = _rekey_bundle_identity(
+                    compiled, provider_id=credit_pid, display_name=display_name,
+                    brand=spec.brand or 'generic', base_url=base_url)
+        except ProviderTemplateRecipeError:
+            bundle = None
+    if bundle is None:
+        bundle = build_discovered_provider_bundle(
+            provider_id=credit_pid,
+            display_name=display_name,
+            brand=spec.brand or 'generic',
+            base_url=base_url,
+            models=probed_models,
+            protocol=preset.get('protocol') or 'openai_chat',
+            official_directory=document.get('models') or [],
+        )
+        for conn in bundle.get('connections') or ():
+            conn['priority'] = 100
+        for off in bundle.get('offerings') or ():
+            off['priority'] = 100
+        for dep in bundle.get('deployments') or ():
+            dep['priority'] = 100
+    document['providers'].append(dict(bundle['provider']))
+    document['provider_accesses'].append(dict(bundle['provider_access']))
+    document['connections'].extend(copy.deepcopy(bundle.get('connections') or []))
+    document['offerings'].extend(copy.deepcopy(bundle.get('offerings') or []))
+    document['deployments'].extend(copy.deepcopy(bundle.get('deployments') or []))
+    merge_missing_catalog_entities(document, bundle)
+    return str(bundle['provider_access']['provider_access_id'])
+
+
+def update_credit_base_url(document: dict, provider: str, base_url: str) -> None:
+    access = credit_access(document, provider)
+    if access is None or not base_url:
+        return
+    access_id = access['provider_access_id']
+    for connection in document.get('connections') or ():
+        if connection.get('provider_access_id') == access_id:
+            connection['base_url'] = base_url.rstrip('/')
+            return
+
+
+def build_credit_credential(document, provider: str, credential_id: str, *,
+                            secret_reference: str) -> dict:
+    return build_credential(
+        document, credit_provider_id(provider), credential_id,
+        secret_reference=secret_reference)
+
+
+def credit_account_rows(document, provider: str, account_rows) -> list[dict]:
+    """Project companion API credit credentials for one subscription."""
+    from lib.oauth.subscriptions import canonical_subscription_id
+
+    canonical = canonical_subscription_id(provider)
+    credit_pid = credit_provider_id(provider)
+    rows_by_credential = {
+        row.get('credential_id'): row for row in account_rows
+        if canonical_subscription_id(row.get('provider') or '') == canonical
+        and row.get('method') == CREDIT_ACCOUNT_METHOD
+        and row.get('credential_id')
+    }
+    base_url = credit_base_url(document, provider)
+    accounts = []
+    for credential in plan_credentials(document, credit_pid):
+        credential_id = str(credential.get('credential_id') or '')
+        if not credential_id:
+            continue
+        metadata = rows_by_credential.get(credential_id) or {}
+        accounts.append({
+            'account_id': metadata.get('account_id')
+            or account_id_for_credential(credit_pid, credential_id),
+            'alias': str(metadata.get('alias') or ''),
+            'status': 'authorized' if credential.get('enabled', True) else 'disabled',
+            'method': CREDIT_ACCOUNT_METHOD,
+            'credential_id': credential_id,
+            'is_default': bool(metadata.get('is_default')),
+            'key_hint': str(credential.get('key_hint') or ''),
+            'expires_at': 0,
+            'base_url': base_url,
+        })
+    accounts.sort(key=lambda row: (not row['is_default'], row['account_id']))
+    return accounts
+
+
 __all__ = [
     'ACCOUNT_METHOD',
+    'CREDIT_ACCOUNT_METHOD',
     'account_id_for_credential',
     'authored_plan_wires',
     'build_credential',
+    'build_credit_credential',
+    'credit_access',
+    'credit_account_id_for_credential',
+    'credit_account_rows',
+    'credit_base_url',
+    'credit_credential_for_account',
+    'credit_credentials',
+    'credit_provider_id',
+    'credit_subject_fingerprint',
     'credential_for_account',
+    'merge_api_credit_provider',
     'merge_plan_provider',
     'new_credential_id',
     'plan_access',
@@ -476,5 +763,7 @@ __all__ = [
     'refresh_plan_supply',
     'secret_payload',
     'subject_fingerprint',
+    'update_credit_base_url',
+    'verify_api_credit_key',
     'verify_plan_key',
 ]

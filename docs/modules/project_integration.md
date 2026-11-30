@@ -1058,6 +1058,24 @@ landing (it would drop a newer submission). Specifications:
 `tests/project_mod/test_merge_queue.py`, `test_lane_sync.py`, the landing and
 landing-verification suites, and the lane CLI/binding suites.
 
+**Fast-land and asynchronous verification (owner decision 2026-11-30).**
+Landing publication no longer waits for merged-result tests.
+`branch_landing.land` defaults `verify=False`; the merge queue calls it with
+`verify=False`, so a clean merge publishes immediately and only the delta-sized
+publication section holds `protected_step('git_land')` and Git's
+`index.lock`. Merged-result verification moves to the asynchronous Green Spine
+verifier (`refs/tofu/verified`): it batches landed tips, bisects a failing
+range in O(log N) and publishes auto-revert evidence. Passing `--verify` (or
+`verify=True`) opts into the older synchronous pre-publication check. This
+supersedes the blocking behavior of the 2026-11-28 decision; the 2026-11-28
+selection, attribution and reproduced-regression rules still govern the
+asynchronous verifier. **Alternatives rejected:** keeping every landing behind
+a multi-thousand-test selection (one slow suite blocks every other branch); a
+second merge implementation; a new daemon (the Green Spine runs in the existing
+integration worker). Specifications:
+`tests/project_mod/test_git_land_script.py`, `test_landing_verification.py`,
+`test_merge_queue.py`.
+
 **A mechanical checkpoint may not replay a branch state.** A lane checkpoint
 commits the working tree as it stands, so a checkout whose bytes are still at
 an earlier commit would otherwise become a commit that deletes everything the

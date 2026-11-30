@@ -257,9 +257,12 @@ after a landing and before a new lane: a bound lane waits for release or
 bytes stay restorable at the WIP ref (visible as a saved-only `lane.py list`
 row). `branch_landing.py` owns the landing command (`scripts/git_land.py` is its
 thin wrapper); `merge_queue.py` owns durable landing intents, condition-based
-retry, repair-Turn dispatch and the per-repository driver. A non-fast-forward
-landing verifies the merged result; a fast-forward uses the lane's verified
-tree. Contracts: "Landing verification", "Merge queue" and "Lanes" in
+retry, repair-Turn dispatch and the per-repository driver. Landing publishes
+fast by default (owner decision 2026-11-30): merged-result tests are decoupled
+to the asynchronous Green Spine verifier, `--verify` opts into synchronous
+pre-publication verification, and only the delta-sized publication section
+holds the protected step. A fast-forward uses the lane's verified tree.
+Contracts: "Landing verification", "Merge queue" and "Lanes" in
 `docs/modules/project_integration.md`. Verify
 `test_integration_radar.py`, `test_landing_verification.py`,
 `test_impact_selection.py`, `test_lane_cli.py`, `test_lane_cleanup.py`,

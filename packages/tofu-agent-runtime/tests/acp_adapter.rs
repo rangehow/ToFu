@@ -38,6 +38,10 @@ fn binding(script: &Path, tmp: &Path) -> RuntimeBinding {
                 "env".to_string(),
                 json!({"FAKE_ACP_TRACE": tmp.join("trace.jsonl").to_string_lossy()}),
             ),
+            (
+                "mcp_servers".to_string(),
+                json!([{"type": "http", "url": "http://127.0.0.1:9/mcp"}]),
+            ),
         ]),
     }
 }
@@ -52,7 +56,9 @@ fn acp_probe_prompt_denial_and_resume() {
     let probe = runtime.probe();
     assert_eq!(probe.state, "ready");
     assert_eq!(probe.models[0].id, "gemini-x");
-    assert!(probe.capabilities.unwrap().supports_native_resume);
+    let capabilities = probe.capabilities.unwrap();
+    assert!(capabilities.supports_native_resume);
+    assert!(capabilities.supports_mcp);
 
     let workspace = tmp.path().join("workspace");
     let metadata = BTreeMap::from([(
@@ -104,6 +110,10 @@ fn acp_probe_prompt_denial_and_resume() {
         row.get("method").and_then(Value::as_str) == Some("session/new")
             && row["params"]["_meta"]["antigravity"]["systemPrompt"]["append"].as_str()
                 == Some("operator policy")
+    }));
+    assert!(rows.iter().any(|row| {
+        row.get("method").and_then(Value::as_str) == Some("session/new")
+            && row["params"]["mcpServers"][0]["type"].as_str() == Some("http")
     }));
     assert!(rows.iter().any(|row| {
         row.get("reply")

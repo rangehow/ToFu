@@ -34,9 +34,11 @@ installed CLI owns its login, native history and native tools.
 - Child processes are owned process groups. Bound frames and notification
   buffers, fail the transport on malformed/oversized input, and reap on close.
   Stop cancels the active request and sends `turn/interrupt` or `session/cancel`.
-- `supports_mcp = false` means native runtime tools are not certified by ToFu's
-  tool gateway. A future bridge must mark ToFu calls `tofu_tool`, not
-  `runtime_native`.
+- `supports_mcp` is true only when the binding supplies `mcp_servers`; the
+  adapter passes those caller-owned server definitions into `thread/start`
+  (`config.mcp_servers`) or `session/new`/`session/resume` (`mcpServers`).
+  Native runtime tools are still not certified by ToFu's tool gateway; a future
+  ToFu tool bridge must mark its calls `tofu_tool`, not `runtime_native`.
 
 ## Protocol authority
 

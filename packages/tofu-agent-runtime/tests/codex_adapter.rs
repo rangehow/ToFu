@@ -51,6 +51,10 @@ fn binding(script: &Path, tmp: &Path, mode: &str) -> RuntimeBinding {
                     "FAKE_CODEX_MODE": mode,
                 }),
             ),
+            (
+                "mcp_servers".to_string(),
+                json!({"tofu": {"command": "/bin/tofu-mcp", "args": []}}),
+            ),
         ]),
     }
 }
@@ -73,7 +77,9 @@ fn codex_session_turn_usage_and_denied_approval() {
     let probe = runtime.probe();
     assert_eq!(probe.state, "ready");
     assert_eq!(probe.models[0].id, "gpt-x");
-    assert!(probe.capabilities.unwrap().supports_native_resume);
+    let capabilities = probe.capabilities.unwrap();
+    assert!(capabilities.supports_native_resume);
+    assert!(capabilities.supports_mcp);
 
     let metadata = BTreeMap::from([(
         "system_prompt".to_string(),
@@ -137,6 +143,10 @@ fn codex_session_turn_usage_and_denied_approval() {
     assert_eq!(
         start["params"]["developerInstructions"].as_str(),
         Some("operator policy")
+    );
+    assert_eq!(
+        start["params"]["config"]["mcp_servers"]["tofu"]["command"].as_str(),
+        Some("/bin/tofu-mcp")
     );
     let turn = rows
         .iter()

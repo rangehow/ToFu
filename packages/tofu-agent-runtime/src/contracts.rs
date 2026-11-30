@@ -263,6 +263,10 @@ impl RuntimeBinding {
             .and_then(|value| value.as_str())
             .map(|value| value.to_string())
     }
+
+    pub fn option_value(&self, name: &str) -> Option<&serde_json::Value> {
+        self.options.get(name)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

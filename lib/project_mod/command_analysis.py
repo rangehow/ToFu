@@ -3088,11 +3088,8 @@ def _pytest_arguments(parts):
     return None
 
 
-def _pytest_run_keeps_caches_out(arguments, env_values):
-    """The cache-suppressed pytest form; test code still runs and may write."""
-    if env_values.get('PYTHONDONTWRITEBYTECODE', '').strip().lower() \
-            not in _NO_BYTECODE_VALUES:
-        return False
+def _pytest_arguments_disable_outputs(arguments):
+    """True when pytest's own cache and report-file writers are disabled."""
     cache_disabled = False
     index = 0
     while index < len(arguments):
@@ -3122,14 +3119,21 @@ def _pytest_run_keeps_caches_out(arguments, env_values):
     return cache_disabled
 
 
+def _pytest_has_no_bytecode(env_values):
+    return env_values.get('PYTHONDONTWRITEBYTECODE', '').strip().lower() \
+        in _NO_BYTECODE_VALUES
+
+
 def _command_effect_verdict(command, *, allow_read_only_test_run=False):
     """Classify one shell command for read-only-root admission.
 
     ``'read-only'``: every segment is a known read-only command, a shell
-    directory move, or — when *allow_read_only_test_run* — a cache-suppressed
-    pytest run. ``'pytest'``: the only refused segments are pytest runs
-    lacking that suppression (the caller can show the admissible form).
-    ``'writes'``: another writer is present.
+    directory move, or — when *allow_read_only_test_run* — a fully
+    cache-suppressed pytest run. ``'pytest'``: a pytest run that disables its
+    own cache and report files but not Python bytecode; admission may allow it
+    by injecting ``PYTHONDONTWRITEBYTECODE=1``. ``'pytest-unsafe'``: a pytest
+    run that could write cache or report files (the caller shows the
+    admissible form). ``'writes'``: another writer is present.
 
     The default keeps the historical snapshot/approval judgment, in which any
     pytest run is destructive because it executes project code. This remains a
@@ -3216,10 +3220,17 @@ def _command_effect_verdict(command, *, allow_read_only_test_run=False):
 
         pytest_args = _pytest_arguments(parts)
         if pytest_args is not None:
-            if (allow_read_only_test_run
-                    and _pytest_run_keeps_caches_out(pytest_args, env_values)):
-                continue
-            verdict = 'pytest' if allow_read_only_test_run else 'writes'
+            if not allow_read_only_test_run:
+                return 'writes'
+            if not _pytest_arguments_disable_outputs(pytest_args):
+                verdict = 'pytest-unsafe'
+            elif 'PYTHONDONTWRITEBYTECODE' in env_values:
+                # An explicit assignment wins over an injected value, so a
+                # false one cannot be made safe by admission's injection.
+                if not _pytest_has_no_bytecode(env_values):
+                    verdict = 'pytest-unsafe'
+            elif verdict == 'read-only':
+                verdict = 'pytest'
             continue
 
         # ── Everything else → a write ──
@@ -3231,7 +3242,8 @@ def _command_effect_verdict(command, *, allow_read_only_test_run=False):
 
 
 def readonly_command_verdict(command):
-    """Read-only-root admission: ``'read-only'``, ``'pytest'`` or ``'writes'``."""
+    """Read-only-root admission: ``'read-only'``, ``'pytest'``,
+    ``'pytest-unsafe'`` or ``'writes'``."""
     return _command_effect_verdict(command, allow_read_only_test_run=True)
 
 

@@ -1026,10 +1026,16 @@ def _exec_run_command(fn_args, base_path, conv_id, task_id, kwargs):
     from lib.project_mod.config import is_readonly_path
     from lib.project_mod.git_command_scope import leading_cd_directory
     from lib.project_mod.command_analysis import readonly_command_verdict
+    env_overrides = None
     directory = leading_cd_directory(admission_str, cwd)
     if is_readonly_path(directory, conv_id=conv_id):
         verdict = readonly_command_verdict(admission_str)
         if verdict == 'pytest':
+            # The command disables pytest's own cache/report files. Keep the
+            # interpreter's bytecode out of the read-only root as well; the
+            # assignment also reaches Python children of the test run.
+            env_overrides = {'PYTHONDONTWRITEBYTECODE': '1'}
+        elif verdict == 'pytest-unsafe':
             writable_start = (
                 not is_readonly_path(cwd, conv_id=conv_id)
                 and os.path.realpath(cwd) != os.path.realpath(directory))
@@ -1037,13 +1043,12 @@ def _exec_run_command(fn_args, base_path, conv_id, task_id, kwargs):
                 f"; or run it from the writable start directory '{cwd}'"
                 if writable_start else '')
             return (
-                f"run_command refused: pytest executes project code and "
-                f"writes bytecode/caches by default, so it is not allowed "
-                f"in '{directory}', a READ-ONLY workspace root, in this "
-                f"form. Run it with `PYTHONDONTWRITEBYTECODE=1` before the "
-                f"interpreter and `-p no:cacheprovider` in its arguments, "
-                f"without report, coverage or snapshot-output options"
-                f"{alternative}.")
+                f"run_command refused: pytest may write cache and report "
+                f"files, so this form is not allowed in '{directory}', a "
+                f"READ-ONLY workspace root. Pass `-p no:cacheprovider`, keep "
+                f"`PYTHONDONTWRITEBYTECODE` unset or true, and remove report, "
+                f"coverage or snapshot-output options; bytecode writes are "
+                f"otherwise suppressed automatically{alternative}.")
         if verdict == 'writes':
             if (not is_readonly_path(cwd, conv_id=conv_id)
                     and os.path.realpath(cwd) != os.path.realpath(directory)):
@@ -1061,12 +1066,14 @@ def _exec_run_command(fn_args, base_path, conv_id, task_id, kwargs):
 
     return _exec_run_command_with_writer(
         cwd, command_str, fn_args=fn_args, base_path=base_path,
-        conv_id=conv_id, task_id=task_id, kwargs=kwargs)
+        conv_id=conv_id, task_id=task_id, kwargs=kwargs,
+        env_overrides=env_overrides)
 
 
 @_with_command_execution_source
 def _exec_run_command_with_writer(cwd, command_str, *, fn_args, base_path,
-                                  conv_id, task_id, kwargs):
+                                  conv_id, task_id, kwargs,
+                                  env_overrides=None):
     """Run one command and record its literal write targets for undo history.
 
     No workspace lease is taken: the command starts at once whatever other
@@ -1162,7 +1169,8 @@ def _exec_run_command_with_writer(cwd, command_str, *, fn_args, base_path,
 
                                   runtime_context=kwargs.get('runtime_context'),
                                   credentials=fn_args.get('credentials'),
-                                  environment_root=_command_environment_root(cwd, base_path, conv_id))
+                                  environment_root=_command_environment_root(cwd, base_path, conv_id),
+                                  env_overrides=env_overrides)
 
     if destructive:
         # Opaque shell commands can mutate files without going through the

@@ -109,16 +109,21 @@ def test_read_only_verdict_admits_only_cache_suppressed_pytest():
     # destructive: the admission form executes project code.
     assert _is_destructive_command(safe) is True
 
+    # pytest's own cache/report files are disabled, so admission may inject
+    # the bytecode suppression.
+    assert readonly_command_verdict(
+        'python3 -m pytest -p no:cacheprovider tests/x.py') == 'pytest'
+
     for unsafe in (
-        'python3 -m pytest -p no:cacheprovider tests/x.py',
         'pytest -q tests',
         'PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p no:cacheprovider '
         '--junitxml=out.xml',
         'PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p my_plugin '
         '-p no:cacheprovider',
+        'PYTHONDONTWRITEBYTECODE=0 python3 -m pytest -p no:cacheprovider',
         'cd docs && pytest -q',
     ):
-        assert readonly_command_verdict(unsafe) == 'pytest', unsafe
+        assert readonly_command_verdict(unsafe) == 'pytest-unsafe', unsafe
 
     assert readonly_command_verdict(
         'PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -p no:cacheprovider '

@@ -128,7 +128,7 @@ def test_read_only_root_admits_only_the_cache_suppressed_pytest_form(tmp_path):
     primary.mkdir()
     reference.mkdir()
     fake = reference / 'pytest'
-    fake.write_text('#!/bin/sh\nexit 0\n')
+    fake.write_text('#!/bin/sh\nprintf "bytecode=%s\\n" "$PYTHONDONTWRITEBYTECODE"\n')
     fake.chmod(0o755)
     conv_id = 'conv-start-directory-ro-pytest'
     set_conv_roots(conv_id, str(primary), extras=[str(reference)],
@@ -139,21 +139,26 @@ def test_read_only_root_admits_only_the_cache_suppressed_pytest_form(tmp_path):
                             conv_id=conv_id)
 
     try:
-        allowed = run(f'cd {reference} && PYTHONDONTWRITEBYTECODE=1 '
-                      f'./pytest -p no:cacheprovider')
-        missing_bytecode = run(f'cd {reference} && ./pytest -p no:cacheprovider')
+        injected = run(f'cd {reference} && ./pytest -p no:cacheprovider')
+        explicit = run(f'cd {reference} && PYTHONDONTWRITEBYTECODE=1 '
+                       f'./pytest -p no:cacheprovider')
         missing_cache = run(
             f'cd {reference} && PYTHONDONTWRITEBYTECODE=1 ./pytest -q')
         reports = run(
             f'cd {reference} && PYTHONDONTWRITEBYTECODE=1 ./pytest '
             f'-p no:cacheprovider --junitxml=out.xml')
+        disabled = run(
+            f'cd {reference} && PYTHONDONTWRITEBYTECODE=0 ./pytest '
+            f'-p no:cacheprovider')
     finally:
         clear_conv_state(conv_id)
-    assert 'READ-ONLY' not in allowed
-    assert 'exit code: 0' in allowed
-    for refused in (missing_bytecode, missing_cache, reports):
+    for allowed in (injected, explicit):
+        assert 'READ-ONLY' not in allowed
+        assert 'bytecode=1' in allowed
+        assert 'exit code: 0' in allowed
+    for refused in (missing_cache, reports, disabled):
         assert 'READ-ONLY workspace root' in refused
-        assert 'PYTHONDONTWRITEBYTECODE=1' in refused
+        assert '`-p no:cacheprovider`' in refused
         assert f"writable start directory '{primary}'" in refused
 
 

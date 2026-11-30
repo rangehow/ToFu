@@ -1,0 +1,25 @@
+//! External agent runtime contracts, context handoff and vendor CLI adapters.
+//!
+//! A subscription is a purchased plan, an access method is how one account is
+//! authorized, a model is a model, and a runtime is the engine that executes an
+//! agent turn. This crate owns the runtime layer so model routing keeps one
+//! model identity whether reached through Tofu or through a vendor CLI.
+//!
+//! Entry points: [`contracts`], [`context`], [`routing`], [`session`],
+//! [`codex`] and [`acp`]. The binary is a local stdio JSON-RPC service used by
+//! the Python application boundary; it owns no conversation or storage
+//! authority and never reads vendor credential material.
+
+pub mod acp;
+pub mod codex;
+pub mod context;
+pub mod contracts;
+pub mod process;
+pub mod routing;
+pub mod session;
+
+pub use contracts::{
+    ContextAuthority, EventKind, ExecutionOrigin, RuntimeBinding, RuntimeCapabilities,
+    RuntimeError, RuntimeEvent, RuntimeModel, RuntimeProbe, RuntimeSession, RuntimeTurnResult,
+    RuntimeUsage, TurnRequest, TurnStatus,
+};

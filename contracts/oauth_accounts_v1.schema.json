@@ -76,6 +76,22 @@
         "usage": {"$ref": "#/$defs/usage"}
       }
     },
+    "accessMethod": {
+      "description": "One legitimate access path for a subscription. The primary `method` stays for older clients; `access_methods` exposes every path and the runtime that may execute it.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method", "supported_runtimes", "multi_account", "credential_owner", "availability"],
+      "properties": {
+        "method": {"enum": ["oauth", "plan_key", "local_cli"]},
+        "supported_runtimes": {
+          "type": "array", "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"}
+        },
+        "multi_account": {"type": "boolean"},
+        "credential_owner": {"enum": ["tofu", "vendor_cli", "plan_credential"]},
+        "availability": {"enum": ["available", "planned"]}
+      }
+    },
     "subscription": {
       "type": "object",
       "additionalProperties": false,
@@ -86,6 +102,7 @@
         "brand": {"type": "string"},
         "method": {"enum": ["oauth", "plan_key", "local_cli"]},
         "multi_account": {"type": "boolean"},
+        "access_methods": {"type": "array", "items": {"$ref": "#/$defs/accessMethod"}},
         "connected": {"type": "boolean"},
         "account_count": {"type": "integer", "minimum": 0},
         "ready_account_count": {"type": "integer", "minimum": 0},

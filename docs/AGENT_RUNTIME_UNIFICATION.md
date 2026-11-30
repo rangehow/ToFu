@@ -1,0 +1,200 @@
+# Agent runtime unification
+
+**Problem.** Subscription login exposed one `method` per subscription. A plan
+such as ChatGPT can legitimately be used through Tofu's own model loop (direct
+account authorization) or through the vendor's installed CLI (the CLI owns the
+login and its own agent loop). Treating the CLI as another OAuth exchange would
+either copy credentials Tofu must not own or disguise a whole agent turn as one
+model round. Both make context ownership, tool attribution, token accounting
+and Stop behavior false.
+
+**Decision.** Separate four concepts and keep one identity for each:
+
+| Concept | Meaning | Owner |
+|---|---|---|
+| Subscription | The purchased plan (`codex`, `claude`, `antigravity`, a plan-key template) | `lib/oauth/subscriptions.py` |
+| Account | One authorized credential or verified host-CLI profile | `lib/oauth/accounts.py` and the revisioned routing aggregate |
+| Model | The model identity used by routing and registration | `lib/model_routing/` |
+| Runtime | The engine that performs an agent turn (`tofu`, `codex_app_server`, `acp`) | `packages/tofu-agent-runtime/` (Rust) |
+
+`SubscriptionSpec.accesses` publishes every access method with
+`supported_runtimes`, `credential_owner` and `availability`. `method` remains
+the primary method for older clients; `access_methods` on the subscription
+directory exposes all of them. A vendor CLI account is a `local_cli` row with no
+`secret_reference` and no `credential_id`; adding it never creates a second
+subscription identity.
+
+**Rust ownership (owner decision 2026-11-30).** New backend runtime code is
+Rust. `lib/agent_runtime` was implemented as a behavioral prototype during this
+change and then removed; `packages/tofu-agent-runtime` is the production owner.
+Python remains the application and task engine; its boundary to this crate is
+the local stdio JSON service `tofu-agent-runtime`, not a second Python runtime
+implementation.
+
+## Runtime contract
+
+The crate defines `RuntimeBinding`, `RuntimeSession`, `TurnRequest`,
+`RuntimeTurnResult`, `RuntimeEvent`, `RuntimeUsage` and `RuntimeProbe` in
+`src/contracts.rs`. One operation is an **agent turn**, never a `messages[]`
+model call. `RuntimeCapabilities` records only verified behavior:
+
+| Capability | Meaning |
+|---|---|
+| `context_authority` | `tofu` (Tofu owns effective model context) or `external` (the native session does) |
+| `supports_model_round` | The runtime can serve one model-level request (title, embedding, structured output, L2 summary) |
+| `supports_system_prompt` | A dedicated system/developer instruction field is honoured |
+| `supports_context_injection` | A bounded ToFu projection is accepted when a session opens |
+| `supports_native_resume/fork/compaction` | The native protocol exposes that operation |
+| `supports_steering`, `supports_mcp`, `supports_approvals`, `supports_usage`, `supports_background_execution` | Verified protocol abilities |
+
+A runtime that can execute an agent turn is not automatically a model-round
+endpoint. `routing::require_runtime_for_purpose` refuses `ModelRound`,
+`SupportTask` and unauthorized `MultiAgentWorker` use, so logging into Codex CLI
+does not silently supply title generation, embeddings, ToFu L2 summaries or
+background workers. Unsupported operations return a typed
+`RuntimeUnsupported`/`RuntimeError`; nothing is simulated as success.
+
+## Context ownership
+
+Three layers stay explicit; these are ownership layers, not a rename of the
+existing L1/L2 compaction algorithms:
+
+* **Durable conversation** — ToFu owns the transcript, Turn history, memory,
+  project state, tool records and working facts.
+* **Portable handoff** — ToFu owns the selected, bounded summary sent when a
+  native session opens (`HandoffSummary`, `ContextHandoffRecord`).
+* **Effective model context** — the runtime owns the messages, system prompt,
+  native history and any vendor compaction inside its session.
+
+For a `tofu`-authority runtime the existing composer output may be used
+unchanged. For an `external`-authority runtime:
+
+* the composed static policy may be passed through a verified instruction field;
+* full history is **not** replayed; it is marked withheld and the handoff is
+  delivered once;
+* a resumed native session receives only the new user turn;
+* ToFu's local L2 compactor still owns durable summaries, recall, cross-runtime
+  migration and recovery of a lost native session, but it does not overwrite a
+  native session's history unless the vendor protocol explicitly supports that
+  and the adapter verifies it;
+* a Context Receipt distinguishes ToFu's estimate, the delivered projection and
+  the runtime's own reported usage. Sending bytes to a CLI stdin is not evidence
+  that a model consumed them.
+
+`src/context.rs` owns projection and content-addressed handoff records. A
+handoff id covers conversation, runtime instance, native session, generation,
+covered Turn ids and the delivered digest, so a stale or edited record fails
+verification instead of being trusted.
+
+## Adapters in this change
+
+### Codex app-server (`src/codex.rs`)
+
+Protocol facts come from `codex app-server generate-json-schema` and a live
+0.171.0 probe. The adapter starts the installed `codex app-server --listen
+stdio://`, calls `initialize`/`initialized`, `model/list`, `thread/start`,
+`thread/resume`, `thread/fork`, `turn/start`, `turn/interrupt`,
+`thread/compact/start` and `thread/unsubscribe`, and maps the v2 notification
+stream to portable events. It never reads, copies or refreshes OAuth token
+files; login and renewal stay with the CLI. Approval requests are denied by
+default (the adapter has no ToFu approval bridge yet), and raw command text is
+not copied into portable events.
+
+### Generic ACP (`src/acp.rs`)
+
+Verified against a live `agy acp --sandbox` handshake: protocolVersion 1,
+`sessionCapabilities.resume/close`, and
+`_meta.antigravity.systemPrompt.append`. The adapter starts the installed CLI,
+uses `session/new`, `session/prompt`, `session/cancel`, `session/resume` and
+`session/close`, streams `session/update` notifications into portable events,
+and selects `reject_once` for permission requests. It does not implement
+native compaction, fork, MCP bridging or background execution.
+
+### Local stdio service (`src/main.rs`)
+
+`tofu-agent-runtime` reads one JSON request per line and writes one response.
+Methods: `probe`, `open`/`open_session`, `run_turn`, `resume`, `fork`,
+`compact`, `cancel`, `request_cancel`, `close_session`, `close`, `shutdown`.
+It owns sessions for its own process lifetime. It performs no conversation,
+routing, storage or authorization decision; the caller supplies an explicit
+binding/session. This is the boundary a Python task adapter can call without
+reimplementing the runtime.
+
+## Tool, memory and multi-agent boundaries
+
+* A runtime's native file/terminal/network tools remain under the vendor
+  runtime's own policy and OS isolation. They are not retroactively certified
+  by Tofu's tool gateway.
+* Portable events carry `origin = runtime_native`; a future ToFu MCP bridge must
+  mark its calls `origin = tofu_tool`. Until the bridge exists, the adapters
+  advertise `supports_mcp = false` and do not claim ToFu tool effects.
+* ToFu Memory, My Context and project state survive because they are read before
+  projection; the runtime's private reasoning/tool history cannot be invented
+  into Memory evidence.
+* Multi-agent workers need an explicit model-round or background-capable
+  runtime. A personal Antigravity subscription path is interactive only.
+
+## Failure, usage and recovery
+
+* `RuntimeUnavailable` is retryable; `RuntimeAuthRequired` marks the vendor
+  login as needing re-login; `RuntimeProtocolError` means the peer broke its
+  declared protocol; `RuntimeCancelled` claims no result.
+* A failed or interrupted turn is returned as a typed status, not converted to
+  success. A completed turn commits the native turn id into the session binding;
+  a failed turn does not advance `last_committed_turn_id`.
+* Usage is reported only when the runtime supplies it. Unknown token counts stay
+  absent; subscription usage is never displayed as zero cost.
+* Stop cancels the active request locally and sends `turn/interrupt` or
+  `session/cancel`. A process that exits or emits an invalid/oversized frame
+  fails the transport and is reaped as an owned process group.
+* A lost native session is replaced through a new handoff; the caller records
+  `session_replaced` and does not claim exact continuation.
+
+## Alternatives rejected
+
+* **Put the CLI behind the HTTP model dispatcher.** It creates two nested agent
+  loops, loses tool attribution and token accounting, and can replay a turn with
+  file effects after a retry.
+* **Copy the CLI's OAuth token.** It violates vendor terms, duplicates secret
+  authority, and cannot refresh or revoke correctly.
+* **Replay the full ToFu transcript on every CLI turn.** It pollutes native
+  history, spends tokens and invalidates the runtime's prompt cache.
+* **Add a Python runtime package as the production owner.** The owner decision
+  requires Rust for new backend runtime code; retaining a second implementation
+  would create two state authorities.
+* **Treat a vendor CLI as a model-round runtime.** A turn-capable runtime is not
+  a title/embedding/L2-summary endpoint, and assuming otherwise would spend a
+  subscription silently.
+
+## Current gaps (explicit)
+
+Implemented and tested: contracts and capability gates, context projection and
+handoff records, session bindings, Codex and ACP stdio adapters, local stdio
+service, denied approvals, typed failure/status mapping.
+
+Not yet wired in this change:
+
+* Python task/Turn invocation still uses the existing ToFu model loop; a task
+  adapter that starts `tofu-agent-runtime` is the next integration step.
+* Durable runtime-session binding persistence belongs to the conversation
+  owner; only the record codec and a process-local store exist.
+* ToFu MCP tool bridge, approval forwarding, frontend runtime selector,
+  native-compaction UI and cross-runtime migration UI are not implemented.
+* No live signed-in Codex/Antigravity turn was executed in tests; protocol peers
+  are scripted fixtures. Real account entitlement and vendor policy remain
+  adapter acceptance criteria.
+
+## Verification
+
+```sh
+cargo test -p tofu-agent-runtime
+cargo clippy -p tofu-agent-runtime --all-targets -- -D warnings
+cargo fmt --check -p tofu-agent-runtime
+```
+
+Python subscription semantics:
+
+```sh
+.venv/bin/python3 -m pytest -q tests/oauth/test_subscription_account_lifecycle.py
+python3 scripts/gen_oauth_accounts.py --check
+```

@@ -107,7 +107,12 @@ fn workspace(
     }
 }
 
-fn grant(id: &str, node: &str, resource: &str, capabilities: BTreeSet<crate::capability::Capability>) -> Grant {
+fn grant(
+    id: &str,
+    node: &str,
+    resource: &str,
+    capabilities: BTreeSet<crate::capability::Capability>,
+) -> Grant {
     Grant {
         id: GrantId::parse(id).unwrap(),
         node_id: NodeId::parse(node).unwrap(),
@@ -318,7 +323,12 @@ pub fn fixture_inventory() -> Inventory {
             "grant-backend",
             "backend-server",
             "backend",
-            caps(&[WORKSPACE_READ, WORKSPACE_SEARCH, WORKSPACE_EXEC, WORKSPACE_TEST]),
+            caps(&[
+                WORKSPACE_READ,
+                WORKSPACE_SEARCH,
+                WORKSPACE_EXEC,
+                WORKSPACE_TEST,
+            ]),
         ),
         grant(
             "grant-frontend",

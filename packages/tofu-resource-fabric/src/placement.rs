@@ -24,6 +24,7 @@ const WEIGHT_COST: f64 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[derive(Default)]
 pub struct PlacementSignals {
     /// Caller-supplied free-capacity ratio in `0..=1`. This crate never probes
     /// hardware; absent means neutral.
@@ -34,18 +35,12 @@ pub struct PlacementSignals {
     pub cost_ratio: Option<f64>,
 }
 
-impl Default for PlacementSignals {
-    fn default() -> Self {
-        Self {
-            free_ratio: None,
-            cost_ratio: None,
-        }
-    }
-}
-
 impl PlacementSignals {
     fn validate(self) -> Result<Self> {
-        for (label, value) in [("free_ratio", self.free_ratio), ("cost_ratio", self.cost_ratio)] {
+        for (label, value) in [
+            ("free_ratio", self.free_ratio),
+            ("cost_ratio", self.cost_ratio),
+        ] {
             if let Some(value) = value {
                 if !value.is_finite() || !(0.0..=1.0).contains(&value) {
                     return Err(FabricError::new(
@@ -113,14 +108,6 @@ impl PlacementRequest {
                 "a location-bound operation requires workspace_id",
             ));
         }
-        if self.policy.mode == PlacementMode::WorkspaceAffinity
-            && self.workspace_id.is_none()
-            && !self.operation.is_location_bound()
-        {
-            // Inference and stateless reads have no workspace to be affine
-            // to; the caller's default policy degrades to any_eligible.
-            return Ok(());
-        }
         for (node, signals) in &self.signals {
             if !node.as_str().is_empty() {
                 signals.validate()?;
@@ -152,12 +139,17 @@ struct Candidate<'a> {
 }
 
 /// Resolve a request to one authorized resource, or refuse with every reason.
-pub fn place(inventory: &Inventory, request: &PlacementRequest, now: f64) -> Result<PlacementDecision> {
+pub fn place(
+    inventory: &Inventory,
+    request: &PlacementRequest,
+    now: f64,
+) -> Result<PlacementDecision> {
     request.validate()?;
     let mode = effective_mode(request);
     let required = request.required();
     let mut refusals: Vec<String> = Vec::new();
     let mut decisions: Vec<Candidate<'_>> = Vec::new();
+    let bound = workspace_binding_ids(inventory, request)?;
 
     match mode {
         PlacementMode::Pinned => {
@@ -165,9 +157,12 @@ pub fn place(inventory: &Inventory, request: &PlacementRequest, now: f64) -> Res
                 FabricError::new(codes::INVALID, "pinned placement requires node_id")
             })?;
             let node = inventory.node(node_id).ok_or_else(|| {
-                FabricError::new(codes::UNKNOWN_NODE, format!("node {node_id} is not registered"))
+                FabricError::new(
+                    codes::UNKNOWN_NODE,
+                    format!("node {node_id} is not registered"),
+                )
             })?;
-            let resources = narrow_resources(node, request, &mut refusals)?;
+            let resources = narrow_resources(node, request, &bound, &mut refusals)?;
             for resource in resources {
                 match evaluate(inventory, request, node, resource, &required, now) {
                     Ok(candidate) => decisions.push(candidate),
@@ -212,6 +207,12 @@ pub fn place(inventory: &Inventory, request: &PlacementRequest, now: f64) -> Res
                     {
                         continue;
                     }
+                    if bound
+                        .as_ref()
+                        .is_some_and(|ids| !ids.contains(&resource.id))
+                    {
+                        continue;
+                    }
                     if let Some(capability) = &preferred_capability {
                         let usable = inventory.usable_capabilities(resource, now);
                         if !usable.contains(capability) {
@@ -249,9 +250,32 @@ pub fn place(inventory: &Inventory, request: &PlacementRequest, now: f64) -> Res
     })
 }
 
+fn workspace_binding_ids(
+    inventory: &Inventory,
+    request: &PlacementRequest,
+) -> Result<Option<BTreeSet<ResourceId>>> {
+    let Some(workspace_id) = &request.workspace_id else {
+        return Ok(None);
+    };
+    let workspace = inventory.workspace(workspace_id).ok_or_else(|| {
+        FabricError::new(
+            codes::UNKNOWN_WORKSPACE,
+            format!("workspace {workspace_id} is not registered"),
+        )
+    })?;
+    Ok(Some(
+        workspace
+            .bindings
+            .iter()
+            .map(|binding| binding.resource_id.clone())
+            .collect(),
+    ))
+}
+
 fn narrow_resources<'a>(
     node: &'a Node,
     request: &PlacementRequest,
+    bound: &Option<BTreeSet<ResourceId>>,
     refusals: &mut Vec<String>,
 ) -> Result<Vec<&'a Resource>> {
     let mut out = Vec::new();
@@ -263,6 +287,12 @@ fn narrow_resources<'a>(
             .resource_id
             .as_ref()
             .is_some_and(|id| id != &resource.id)
+        {
+            continue;
+        }
+        if bound
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&resource.id))
         {
             continue;
         }
@@ -293,22 +323,25 @@ fn affinity_candidates<'a>(
     if let Some(path) = &request.path {
         let located = crate::workspace::locate(inventory, workspace_id, path)?;
         let mut out = Vec::new();
-        let (node, resource) = inventory
-            .resource(&located.resource)
-            .ok_or_else(|| {
-                FabricError::new(
-                    codes::UNKNOWN_RESOURCE,
-                    format!("resource {} disappeared", located.resource),
-                )
-            })?;
-        out.push((node, resource, format!("workspace binding {}", located.alias)));
+        let (node, resource) = inventory.resource(&located.resource).ok_or_else(|| {
+            FabricError::new(
+                codes::UNKNOWN_RESOURCE,
+                format!("resource {} disappeared", located.resource),
+            )
+        })?;
+        out.push((
+            node,
+            resource,
+            format!("workspace binding {}", located.alias),
+        ));
         // Shared storage: another binding that names the same filesystem and
         // absolute path is the same authority, not a relocated copy.
         for binding in &workspace.bindings {
             if binding.resource_id == located.resource {
                 continue;
             }
-            let Some((other_node, other_resource)) = inventory.resource(&binding.resource_id) else {
+            let Some((other_node, other_resource)) = inventory.resource(&binding.resource_id)
+            else {
                 continue;
             };
             let Some(other_root) = other_resource.workspace_root() else {
@@ -385,9 +418,7 @@ fn kind_matches(operation: OperationKind, kind: ResourceKind) -> bool {
         OperationKind::Read | OperationKind::Write | OperationKind::Execute => {
             kind == ResourceKind::Workspace
         }
-        OperationKind::Infer => {
-            kind == ResourceKind::ModelService || kind == ResourceKind::Service
-        }
+        OperationKind::Infer => kind == ResourceKind::ModelService || kind == ResourceKind::Service,
         OperationKind::ServiceInvoke => {
             kind == ResourceKind::Service || kind == ResourceKind::ModelService
         }
@@ -515,10 +546,7 @@ fn worst_health(node: &Node, resource: &Resource, access: Health) -> Health {
             return health;
         }
     }
-    if [node_health, resource.health, access]
-        .iter()
-        .any(|health| *health == Health::Degraded)
-    {
+    if [node_health, resource.health, access].contains(&Health::Degraded) {
         Health::Degraded
     } else {
         Health::Healthy
@@ -634,7 +662,7 @@ fn policy_word(mode: PlacementMode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capability::capability;
+    use crate::capability::{capability, WORKSPACE_READ};
     use crate::test_support::{fixture_inventory, now};
 
     fn workspace_id() -> WorkspaceId {
@@ -773,15 +801,17 @@ mod tests {
             .iter()
             .position(|node| node.id.as_str() == "backend-server")
             .unwrap();
-        inventory.nodes[index].access.push(crate::access::AccessPath {
-            id: crate::ids::AccessId::parse("backend-native").unwrap(),
-            kind: crate::access::AccessKind::Native,
-            enabled: true,
-            authorized: true,
-            health: Health::Healthy,
-            ssh: None,
-            service: None,
-        });
+        inventory.nodes[index]
+            .access
+            .push(crate::access::AccessPath {
+                id: crate::ids::AccessId::parse("backend-native").unwrap(),
+                kind: crate::access::AccessKind::Native,
+                enabled: true,
+                authorized: true,
+                health: Health::Healthy,
+                ssh: None,
+                service: None,
+            });
         // Keep the unrelated shared mount out of this case: it is a different
         // resource with its own grant, not a second path to the revoked one.
         let shared_index = inventory
@@ -825,12 +855,13 @@ mod tests {
             required_labels: BTreeSet::new(),
             signals: BTreeMap::new(),
         };
-        request
-            .signals
-            .insert(NodeId::parse("frontend-server").unwrap(), PlacementSignals {
+        request.signals.insert(
+            NodeId::parse("frontend-server").unwrap(),
+            PlacementSignals {
                 free_ratio: Some(0.95),
                 cost_ratio: Some(0.1),
-            });
+            },
+        );
         let first = place(&inventory, &request, now()).unwrap();
         let second = place(&inventory, &request, now()).unwrap();
         assert_eq!(first, second);
@@ -846,6 +877,62 @@ mod tests {
             node_id: Some(NodeId::parse("frontend-server").unwrap()),
             capability: None,
         };
+        let error = place(&inventory, &request, now()).unwrap_err();
+        assert_eq!(error.code, codes::NO_CANDIDATE);
+    }
+
+    #[test]
+    fn a_pinned_resource_must_belong_to_the_requested_workspace() {
+        let mut inventory = fixture_inventory();
+        for grant in &mut inventory.grants {
+            if grant.resource_id.as_str() == "frontend" {
+                grant.revoked = true;
+            }
+        }
+        let frontend_index = inventory
+            .nodes
+            .iter()
+            .position(|node| node.id.as_str() == "frontend-server")
+            .unwrap();
+        inventory.nodes[frontend_index]
+            .resources
+            .push(crate::domain::Resource {
+                id: ResourceId::parse("frontend-extra").unwrap(),
+                node_id: NodeId::parse("frontend-server").unwrap(),
+                kind: crate::domain::ResourceKind::Workspace,
+                name: "frontend-extra".into(),
+                declared: BTreeSet::from([capability(WORKSPACE_READ)]),
+                available: BTreeSet::from([capability(WORKSPACE_READ)]),
+                health: Health::Healthy,
+                workspace: Some(crate::domain::WorkspaceRoot {
+                    root: crate::path::RootPath::parse("/srv/frontend-extra").unwrap(),
+                    filesystem_id: "fs-frontend-extra".into(),
+                    read_only: false,
+                }),
+                model_service: None,
+                compute: None,
+                service: None,
+                browser: None,
+            });
+        inventory.grants.push(crate::domain::Grant {
+            id: crate::ids::GrantId::parse("grant-frontend-extra").unwrap(),
+            node_id: NodeId::parse("frontend-server").unwrap(),
+            resource_id: ResourceId::parse("frontend-extra").unwrap(),
+            capabilities: BTreeSet::from([capability(WORKSPACE_READ)]),
+            path_prefix: String::new(),
+            expires_at: None,
+            revoked: false,
+        });
+        let mut request = read_backend();
+        request.path = None;
+        request.resource_id = None;
+        request.policy = PlacementPolicy {
+            mode: PlacementMode::Pinned,
+            node_id: Some(NodeId::parse("frontend-server").unwrap()),
+            capability: None,
+        };
+        // The workspace's own frontend grant is revoked. A pinned node may not
+        // substitute an unrelated resource just because it is reachable.
         let error = place(&inventory, &request, now()).unwrap_err();
         assert_eq!(error.code, codes::NO_CANDIDATE);
     }

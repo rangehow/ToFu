@@ -136,7 +136,9 @@ pub fn check_write(
                 }
             }
             match (&expected.content_sha256, &current.content_sha256) {
-                (Some(left), Some(right)) if left == right => Ok(VersionState::Fresh { strong: true }),
+                (Some(left), Some(right)) if left == right => {
+                    Ok(VersionState::Fresh { strong: true })
+                }
                 (Some(_), Some(_)) => Ok(VersionState::Conflict {
                     current: Some(current.clone()),
                 }),
@@ -189,7 +191,11 @@ mod tests {
 
     #[test]
     fn equal_digests_are_a_strong_fresh_result() {
-        let state = check_write(Some(&version(Some(&"a".repeat(64)), 10, 100)), Some(&version(Some(&"a".repeat(64)), 10, 200))).unwrap();
+        let state = check_write(
+            Some(&version(Some(&"a".repeat(64)), 10, 100)),
+            Some(&version(Some(&"a".repeat(64)), 10, 200)),
+        )
+        .unwrap();
         assert_eq!(state, VersionState::Fresh { strong: true });
     }
 
@@ -228,7 +234,8 @@ mod tests {
         let mut other = version(Some(&"a".repeat(64)), 10, 100);
         other.node_id = NodeId::parse("frontend-server").unwrap();
         other.filesystem_id = "fs-frontend".into();
-        let state = check_write(Some(&version(Some(&"a".repeat(64)), 10, 100)), Some(&other)).unwrap();
+        let state =
+            check_write(Some(&version(Some(&"a".repeat(64)), 10, 100)), Some(&other)).unwrap();
         assert!(matches!(state, VersionState::Unknown { .. }));
     }
 
@@ -236,7 +243,8 @@ mod tests {
     fn a_shared_filesystem_is_comparable_across_nodes() {
         let mut other = version(Some(&"a".repeat(64)), 10, 100);
         other.node_id = NodeId::parse("shared-server").unwrap();
-        let state = check_write(Some(&version(Some(&"a".repeat(64)), 10, 100)), Some(&other)).unwrap();
+        let state =
+            check_write(Some(&version(Some(&"a".repeat(64)), 10, 100)), Some(&other)).unwrap();
         assert!(matches!(state, VersionState::Fresh { strong: true }));
     }
 

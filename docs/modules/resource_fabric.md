@@ -58,9 +58,10 @@ C_effective = C_declared ∩ C_granted ∩ C_available
 ```
 
 `C_usable` additionally intersects the capability matrix of every usable access
-path. A grant may be path-scoped inside a workspace. Revoking every grant for a
-resource empties the set even when another access path remains: access paths
-are not permissions. Node liveness and resource health are separate; a model
+path. A grant may be path-scoped inside a workspace; a path-scoped grant never
+contributes to a resource-wide capability set, so a request without a path
+cannot use it. Revoking every grant for a resource empties the set even when
+another access path remains: access paths are not permissions. Node liveness and resource health are separate; a model
 service can be reachable directly while its node's bridge is offline, and a
 model outage never empties a workspace resource.
 
@@ -134,14 +135,18 @@ The adapter uses the system OpenSSH client with:
   byte is interpolated into shell syntax;
 - writes that compare the expected digest first, then write a same-directory
   temp file and rename it over the target (atomic on that filesystem), keeping
-  the previous mode where the platform supports it.
+  the previous mode where the platform supports it. A symlink target is
+  refused rather than replacing the link with a regular file; the local and
+  native adapters can write through a symlink that resolves inside the root.
 
 Exit codes are part of the contract: `42` version conflict, `44` not found,
 `90` refused argument, `91`/`92` remote failure. A local `ssh` spawn failure is
 `NotSent` (safe retry); a lost reply after the request was sent is `Unknown`.
 The real `ssh` process is not exercised by the unit suite; command
-construction, operand escaping, path containment and exit mapping are. A live
-multi-host soak remains required before claiming production SSH behaviour.
+construction, operand escaping, path containment, exit mapping, and the exact
+remote scripts run under `sh` against a temporary directory (versioned atomic
+write, conflict, stat, read, grep) are. A live multi-host soak remains
+required before claiming production SSH behaviour.
 
 ## Model resources
 
@@ -183,7 +188,11 @@ network.
 | shared filesystem | comparable across nodes through `filesystem_id` |
 
 No global distributed transaction is claimed. Cross-node changes are staged,
-verified and compensated where necessary.
+verified and compensated where necessary. A local or SSH write compares its
+version immediately before a same-directory rename; a second writer that
+changes the file between that comparison and the rename can still win the race.
+A workspace-level lock or merge belongs to the caller/project layer; this crate
+reports the conflict it observed rather than promising an atomic CAS.
 
 ## Execution graph
 

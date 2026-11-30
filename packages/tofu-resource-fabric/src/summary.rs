@@ -106,7 +106,10 @@ pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
                 kind: resource.kind,
                 name: resource.name.clone(),
                 health: resource.health,
-                capabilities: usable.iter().map(|capability| capability.to_string()).collect(),
+                capabilities: usable
+                    .iter()
+                    .map(|capability| capability.to_string())
+                    .collect(),
                 root: resource
                     .workspace_root()
                     .map(|workspace| workspace.root.path.clone()),
@@ -158,7 +161,11 @@ pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
     ResourceCenter {
         counts: ResourceCounts {
             nodes: inventory.nodes.len(),
-            nodes_online: inventory.nodes.iter().filter(|node| node.is_reachable()).count(),
+            nodes_online: inventory
+                .nodes
+                .iter()
+                .filter(|node| node.is_reachable())
+                .count(),
             resources,
             model_services,
             workspaces: inventory.workspaces.len(),

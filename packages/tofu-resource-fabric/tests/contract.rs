@@ -25,9 +25,7 @@ use tofu_resource_fabric::receipt::{decide, ExecutionOutcome, ExecutionReceipt};
 use tofu_resource_fabric::service::ServiceEntry;
 use tofu_resource_fabric::summary::resource_center;
 use tofu_resource_fabric::versioning::{check_write, FileVersion, VersionAuthority};
-use tofu_resource_fabric::{
-    resolve, resolve_uri, ResourceId, WorkspaceId,
-};
+use tofu_resource_fabric::{resolve, resolve_uri, ResourceId, WorkspaceId};
 
 struct Validator {
     schemas: BTreeMap<String, Value>,
@@ -70,7 +68,14 @@ impl Validator {
         if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
             let (file, target) = self.resolve_ref(root_file, root_schema, reference);
             let target_schema = self.pointer(&file, &target);
-            self.validate(&target_schema, &file, self.schemas.get(&file).unwrap(), value, path, errors);
+            self.validate(
+                &target_schema,
+                &file,
+                self.schemas.get(&file).unwrap(),
+                value,
+                path,
+                errors,
+            );
             return;
         }
 
@@ -79,7 +84,14 @@ impl Validator {
             let mut last_errors = Vec::new();
             for option in options {
                 let mut option_errors = Vec::new();
-                self.validate(option, root_file, root_schema, value, path, &mut option_errors);
+                self.validate(
+                    option,
+                    root_file,
+                    root_schema,
+                    value,
+                    path,
+                    &mut option_errors,
+                );
                 if option_errors.is_empty() {
                     any_ok = true;
                     break;
@@ -97,7 +109,14 @@ impl Validator {
 
         if let Some(denied) = schema.get("not") {
             let mut denied_errors = Vec::new();
-            self.validate(denied, root_file, root_schema, value, path, &mut denied_errors);
+            self.validate(
+                denied,
+                root_file,
+                root_schema,
+                value,
+                path,
+                &mut denied_errors,
+            );
             if denied_errors.is_empty() {
                 errors.push(format!("{path}: matched a forbidden schema"));
             }
@@ -240,20 +259,24 @@ impl Validator {
         }
     }
 
-    fn resolve_ref(&self, root_file: &str, _root_schema: &Value, reference: &str) -> (String, String) {
+    fn resolve_ref(
+        &self,
+        root_file: &str,
+        _root_schema: &Value,
+        reference: &str,
+    ) -> (String, String) {
         match reference.split_once('#') {
-            Some((file, pointer)) if !file.is_empty() => {
-                (file.to_string(), pointer.to_string())
-            }
+            Some((file, pointer)) if !file.is_empty() => (file.to_string(), pointer.to_string()),
             Some((_, pointer)) => (root_file.to_string(), pointer.to_string()),
             None => (root_file.to_string(), String::new()),
         }
     }
 
     fn pointer(&self, file: &str, pointer: &str) -> Value {
-        let schema = self.schemas.get(file).unwrap_or_else(|| {
-            panic!("contract references unknown schema {file}")
-        });
+        let schema = self
+            .schemas
+            .get(file)
+            .unwrap_or_else(|| panic!("contract references unknown schema {file}"));
         if pointer.is_empty() {
             return schema.clone();
         }
@@ -305,7 +328,12 @@ fn validator() -> Validator {
 
 fn assert_valid(file: &str, value: &Value) {
     let errors = validator().validate_root(file, value);
-    assert!(errors.is_empty(), "contract {} rejected:\n{}", file, errors.join("\n"));
+    assert!(
+        errors.is_empty(),
+        "contract {} rejected:\n{}",
+        file,
+        errors.join("\n")
+    );
 }
 
 fn assert_valid_def(file: &str, def: &str, value: &Value) {
@@ -338,13 +366,22 @@ fn contract_ids_match_the_crate() {
         validator.schemas["service_resource_v1.schema.json"]["$id"],
         tofu_resource_fabric::SERVICE_CONTRACT
     );
+    // The service contract exposes the same shape at its root and as the
+    // cross-file `$defs/service` reference; they must not drift.
+    let service = &validator.schemas["service_resource_v1.schema.json"];
+    assert_eq!(service["required"], service["$defs"]["service"]["required"]);
+    assert_eq!(
+        service["properties"],
+        service["$defs"]["service"]["properties"]
+    );
 }
 
 #[test]
 fn every_cross_file_reference_resolves() {
     let validator = validator();
     for (file, reference) in validator.all_refs() {
-        let (target_file, pointer) = validator.resolve_ref(&file, &validator.schemas[&file], &reference);
+        let (target_file, pointer) =
+            validator.resolve_ref(&file, &validator.schemas[&file], &reference);
         let _ = validator.pointer(&target_file, &pointer);
     }
 }
@@ -542,12 +579,16 @@ fn the_guard_rejects_broken_shapes() {
     let mut missing = serde_json::to_value(fixture_inventory()).unwrap();
     missing.as_object_mut().unwrap().remove("nodes");
     let errors = validator.validate_root("resource_fabric_v1.schema.json", &missing);
-    assert!(errors.iter().any(|error| error.contains("missing required \"nodes\"")));
+    assert!(errors
+        .iter()
+        .any(|error| error.contains("missing required \"nodes\"")));
 
     let mut unexpected = serde_json::to_value(fixture_inventory()).unwrap();
     unexpected["extra"] = json!(true);
     let errors = validator.validate_root("resource_fabric_v1.schema.json", &unexpected);
-    assert!(errors.iter().any(|error| error.contains("unexpected property \"extra\"")));
+    assert!(errors
+        .iter()
+        .any(|error| error.contains("unexpected property \"extra\"")));
 
     let mut bad_id = serde_json::to_value(fixture_inventory()).unwrap();
     bad_id["nodes"][0]["id"] = json!("a/b");

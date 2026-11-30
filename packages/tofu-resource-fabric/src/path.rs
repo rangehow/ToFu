@@ -103,7 +103,10 @@ pub fn normalize_relative(text: &str) -> Result<String> {
             "logical path is longer than 4096 bytes",
         ));
     }
-    if text.bytes().any(|byte| byte == 0 || (byte < 0x20 && byte != b'\t')) {
+    if text
+        .bytes()
+        .any(|byte| byte == 0 || (byte < 0x20 && byte != b'\t'))
+    {
         return Err(FabricError::new(
             codes::PATH_INVALID,
             "logical path contains a control byte",
@@ -186,7 +189,13 @@ mod tests {
 
     #[test]
     fn refuses_traversal_and_absolute_paths() {
-        for bad in ["../etc/passwd", "a/../../b", "/etc/passwd", "C:/Windows", "a\0b"] {
+        for bad in [
+            "../etc/passwd",
+            "a/../../b",
+            "/etc/passwd",
+            "C:/Windows",
+            "a\0b",
+        ] {
             assert!(normalize_relative(bad).is_err(), "{bad:?} must be refused");
         }
     }
@@ -194,7 +203,10 @@ mod tests {
     #[test]
     fn joins_posix_and_windows_roots() {
         let posix = RootPath::parse("/projects/backend").unwrap();
-        assert_eq!(posix.join("src/main.py").unwrap(), "/projects/backend/src/main.py");
+        assert_eq!(
+            posix.join("src/main.py").unwrap(),
+            "/projects/backend/src/main.py"
+        );
         assert_eq!(posix.join("").unwrap(), "/projects/backend");
         let windows = RootPath::parse(r"C:\projects\frontend").unwrap();
         assert_eq!(

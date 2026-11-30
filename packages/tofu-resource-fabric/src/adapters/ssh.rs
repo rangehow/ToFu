@@ -39,6 +39,7 @@ printf "%s %s %s\n" "$h" "$size" "$m""#;
 
 const WRITE_SCRIPT: &str = r#"p=$(printf %s "$1" | base64 -d) || exit 90
 want=$(printf %s "$2" | base64 -d) || exit 90
+if [ -L "$p" ]; then printf "symlink_target_refused" >&2; exit 90; fi
 if [ -e "$p" ]; then
   got=$(sha256sum -- "$p" 2>/dev/null | cut -d" " -f1)
   [ -n "$got" ] || got=$(shasum -a 256 -- "$p" 2>/dev/null | cut -d" " -f1)
@@ -73,15 +74,25 @@ exec sh -c "$c""#;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case", tag = "op")]
 pub enum RemoteOp {
-    ReadFile { path: String },
-    StatFile { path: String },
+    ReadFile {
+        path: String,
+    },
+    StatFile {
+        path: String,
+    },
     WriteFile {
         path: String,
         /// Expected content digest; `None` means the file must not exist.
         expected_sha256: Option<String>,
     },
-    Grep { root: String, pattern: String },
-    Run { root: String, command: String },
+    Grep {
+        root: String,
+        pattern: String,
+    },
+    Run {
+        root: String,
+        command: String,
+    },
 }
 
 impl RemoteOp {
@@ -199,7 +210,17 @@ fn write_command(access: &SshAccess, op: &RemoteOp, body: &[u8]) -> Result<SshCo
 }
 
 fn checked_path(root: &RootPath, absolute_path: &str) -> Result<()> {
-    if !absolute_path.starts_with(&root.path) {
+    let root_path = root.path.trim_end_matches('/');
+    let inside = if root_path.is_empty() {
+        absolute_path.starts_with('/')
+    } else if absolute_path == root_path {
+        true
+    } else {
+        absolute_path
+            .strip_prefix(root_path)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    if !inside {
         return Err(FabricError::new(
             codes::PATH_ESCAPE,
             format!("{absolute_path:?} is outside the registered SSH root"),
@@ -288,12 +309,17 @@ impl SshTransport {
                 });
             }
         }
-        let output = child.wait_with_output().map_err(|error| TransportError::Unknown {
-            detail: format!("ssh exited without a readable result: {error}"),
-        })?;
-        let code = output.status.code().ok_or_else(|| TransportError::Unknown {
-            detail: "ssh was terminated by a signal".into(),
-        })?;
+        let output = child
+            .wait_with_output()
+            .map_err(|error| TransportError::Unknown {
+                detail: format!("ssh exited without a readable result: {error}"),
+            })?;
+        let code = output
+            .status
+            .code()
+            .ok_or_else(|| TransportError::Unknown {
+                detail: "ssh was terminated by a signal".into(),
+            })?;
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         Ok((code, output.stdout, stderr))
     }
@@ -328,7 +354,11 @@ impl SshTransport {
     }
 }
 
-fn map_exit(code: i32, stderr: &str, allowed_no_match: bool) -> std::result::Result<(), TransportError> {
+fn map_exit(
+    code: i32,
+    stderr: &str,
+    allowed_no_match: bool,
+) -> std::result::Result<(), TransportError> {
     match code {
         0 => Ok(()),
         EXIT_VERSION_CONFLICT => {
@@ -361,8 +391,9 @@ impl WorkspaceTransport for SshTransport {
     }
 
     fn read(&self, absolute_path: &str) -> std::result::Result<Vec<u8>, TransportError> {
-        checked_path(&self.root, absolute_path)
-            .map_err(|error| TransportError::Refused { detail: error.message })?;
+        checked_path(&self.root, absolute_path).map_err(|error| TransportError::Refused {
+            detail: error.message,
+        })?;
         let (code, stdout, stderr) = self.run(
             &RemoteOp::ReadFile {
                 path: absolute_path.into(),
@@ -377,8 +408,9 @@ impl WorkspaceTransport for SshTransport {
         &self,
         absolute_path: &str,
     ) -> std::result::Result<Option<FileVersion>, TransportError> {
-        checked_path(&self.root, absolute_path)
-            .map_err(|error| TransportError::Refused { detail: error.message })?;
+        checked_path(&self.root, absolute_path).map_err(|error| TransportError::Refused {
+            detail: error.message,
+        })?;
         let (code, stdout, stderr) = self.run(
             &RemoteOp::StatFile {
                 path: absolute_path.into(),
@@ -404,8 +436,9 @@ impl WorkspaceTransport for SshTransport {
         expected: Option<&FileVersion>,
         bytes: &[u8],
     ) -> std::result::Result<WriteResult, TransportError> {
-        checked_path(&self.root, absolute_path)
-            .map_err(|error| TransportError::Refused { detail: error.message })?;
+        checked_path(&self.root, absolute_path).map_err(|error| TransportError::Refused {
+            detail: error.message,
+        })?;
         if let Some(expected) = expected {
             if !crate::workspace::same_absolute(
                 &format!(
@@ -513,7 +546,9 @@ mod tests {
     fn exit_codes_map_to_receipt_classes() {
         assert!(matches!(
             map_exit(EXIT_VERSION_CONFLICT, "version_conflict abc", false),
-            Err(TransportError::VersionConflict { current_digest: Some(_) })
+            Err(TransportError::VersionConflict {
+                current_digest: Some(_)
+            })
         ));
         assert!(matches!(
             map_exit(EXIT_NOT_FOUND, "", false),
@@ -534,7 +569,121 @@ mod tests {
         let root = RootPath::parse("/projects/backend").unwrap();
         assert!(checked_path(&root, "/projects/backend/src/main.py").is_ok());
         assert!(checked_path(&root, "/projects/frontend/src/main.ts").is_err());
+        assert!(checked_path(&root, "/projects/backend-evil/main.py").is_err());
         assert!(checked_path(&root, "/projects/backend/../etc/passwd").is_err());
+    }
+
+    #[cfg(unix)]
+    fn run_script(script: &str, args: &[String], stdin: Option<&[u8]>) -> (i32, String, String) {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .arg("tofu-fabric")
+            .args(args)
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(body) = stdin {
+            child.stdin.as_mut().unwrap().write_all(body).unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_write_script_refuses_a_symlink_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("real.txt");
+        let link = dir.path().join("link.txt");
+        std::fs::write(&target, b"one").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (code, _stdout, stderr) = run_script(
+            WRITE_SCRIPT,
+            &[
+                BASE64.encode(link.to_string_lossy().as_bytes()),
+                BASE64.encode(b""),
+            ],
+            Some(b"two"),
+        );
+        assert_eq!(code, EXIT_BAD_ARGUMENT, "{stderr}");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"one");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_write_script_is_atomic_versioned_and_conflict_safe() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("main.py");
+        std::fs::write(&target, b"one").unwrap();
+        let digest = format!("{:x}", Sha256::digest(std::fs::read(&target).unwrap()));
+        let path_arg = BASE64.encode(target.to_string_lossy().as_bytes());
+
+        let (code, _stdout, stderr) = run_script(
+            WRITE_SCRIPT,
+            &[path_arg.clone(), BASE64.encode(digest.as_bytes())],
+            Some(b"two"),
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"two");
+
+        // The old digest is now stale: refuse without touching the file.
+        let (code, _stdout, stderr) = run_script(
+            WRITE_SCRIPT,
+            &[path_arg.clone(), BASE64.encode(digest.as_bytes())],
+            Some(b"three"),
+        );
+        assert_eq!(code, EXIT_VERSION_CONFLICT, "{stderr}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"two");
+
+        // create-new against an existing file conflicts.
+        let (code, _stdout, _stderr) =
+            run_script(WRITE_SCRIPT, &[path_arg, BASE64.encode(b"")], Some(b"four"));
+        assert_eq!(code, EXIT_VERSION_CONFLICT);
+        assert_eq!(std::fs::read(&target).unwrap(), b"two");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_stat_read_and_grep_scripts_work_on_a_real_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("notes.txt");
+        std::fs::write(&target, b"alpha\nbeta\n").unwrap();
+        let path_arg = BASE64.encode(target.to_string_lossy().as_bytes());
+
+        let (code, stdout, stderr) = run_script(STAT_SCRIPT, std::slice::from_ref(&path_arg), None);
+        assert_eq!(code, 0, "{stderr}");
+        let fields: Vec<&str> = stdout.split_whitespace().collect();
+        assert_eq!(fields.len(), 3, "{stdout}");
+        assert_eq!(fields[0].len(), 64);
+        assert_eq!(fields[1], "11");
+
+        let (code, stdout, stderr) = run_script(READ_SCRIPT, &[path_arg], None);
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(stdout, "alpha\nbeta\n");
+
+        let (code, stdout, stderr) = run_script(
+            GREP_SCRIPT,
+            &[
+                BASE64.encode(dir.path().to_string_lossy().as_bytes()),
+                BASE64.encode(b"beta"),
+            ],
+            None,
+        );
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stdout.contains("beta"), "{stdout}");
     }
 
     #[test]

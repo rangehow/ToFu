@@ -98,8 +98,7 @@ pub const SSH_WRITE_CAVEAT: &str =
      but transport failure after the request is sent is an unknown outcome";
 pub const SSH_TRACE_CAVEAT: &str =
     "SSH execution has no durable node journal; a lost reply requires reconciliation";
-pub const SSH_STREAM_CAVEAT: &str =
-    "SSH streaming depends on live output from the remote command";
+pub const SSH_STREAM_CAVEAT: &str = "SSH streaming depends on live output from the remote command";
 pub const SERVICE_ONLY_CAVEAT: &str =
     "service endpoints expose declared operations, never a host filesystem";
 
@@ -108,44 +107,22 @@ pub fn support(kind: AccessKind, capability: &Capability) -> Support {
     match (kind, capability.as_str()) {
         (
             AccessKind::Local,
-            WORKSPACE_READ
-            | WORKSPACE_SEARCH
-            | WORKSPACE_WRITE
-            | WORKSPACE_EXEC
-            | WORKSPACE_TEST
-            | WORKSPACE_STREAM
-            | WORKSPACE_TRACE
-            | WORKSPACE_GUI
-            | WORKSPACE_ADVERTISE
-            | MODEL_SERVE
-            | MODEL_INVOKE
-            | COMPUTE_GPU
-            | SERVICE_INVOKE,
+            WORKSPACE_READ | WORKSPACE_SEARCH | WORKSPACE_WRITE | WORKSPACE_EXEC | WORKSPACE_TEST
+            | WORKSPACE_STREAM | WORKSPACE_TRACE | WORKSPACE_GUI | WORKSPACE_ADVERTISE
+            | MODEL_SERVE | MODEL_INVOKE | COMPUTE_GPU | SERVICE_INVOKE,
         ) => Support::Supported,
         (AccessKind::Local, BROWSER_CONTROL) => Support::Unsupported,
 
         (
             AccessKind::Native,
-            WORKSPACE_READ
-            | WORKSPACE_SEARCH
-            | WORKSPACE_WRITE
-            | WORKSPACE_EXEC
-            | WORKSPACE_TEST
-            | WORKSPACE_STREAM
-            | WORKSPACE_TRACE
-            | WORKSPACE_GUI
-            | WORKSPACE_ADVERTISE
-            | MODEL_SERVE
-            | MODEL_INVOKE
-            | COMPUTE_GPU
-            | SERVICE_INVOKE,
+            WORKSPACE_READ | WORKSPACE_SEARCH | WORKSPACE_WRITE | WORKSPACE_EXEC | WORKSPACE_TEST
+            | WORKSPACE_STREAM | WORKSPACE_TRACE | WORKSPACE_GUI | WORKSPACE_ADVERTISE
+            | MODEL_SERVE | MODEL_INVOKE | COMPUTE_GPU | SERVICE_INVOKE,
         ) => Support::Supported,
         // The browser bridge is its own owner; a native desktop node is not it.
         (AccessKind::Native, BROWSER_CONTROL) => Support::Unsupported,
 
-        (AccessKind::Ssh, WORKSPACE_READ | WORKSPACE_SEARCH | WORKSPACE_EXEC) => {
-            Support::Supported
-        }
+        (AccessKind::Ssh, WORKSPACE_READ | WORKSPACE_SEARCH | WORKSPACE_EXEC) => Support::Supported,
         (AccessKind::Ssh, WORKSPACE_WRITE) => Support::Conditional(SSH_WRITE_CAVEAT),
         (AccessKind::Ssh, WORKSPACE_TEST) => Support::Conditional(
             "tests run only when the registered host has the project's toolchain",
@@ -160,10 +137,9 @@ pub fn support(kind: AccessKind, capability: &Capability) -> Support {
         }
         (AccessKind::Ssh, MODEL_INVOKE | SERVICE_INVOKE) => Support::Unsupported,
 
-        (
-            AccessKind::Service,
-            MODEL_SERVE | MODEL_INVOKE | SERVICE_INVOKE | COMPUTE_GPU,
-        ) => Support::Supported,
+        (AccessKind::Service, MODEL_SERVE | MODEL_INVOKE | SERVICE_INVOKE | COMPUTE_GPU) => {
+            Support::Supported
+        }
         (AccessKind::Service, _) => Support::Unsupported,
 
         // An extension capability is possible only where the adapter declares
@@ -214,7 +190,10 @@ impl SshAccess {
             ));
         }
         if self.port == 0 {
-            return Err(FabricError::new(codes::INVALID, "ssh port must be 1..=65535"));
+            return Err(FabricError::new(
+                codes::INVALID,
+                "ssh port must be 1..=65535",
+            ));
         }
         if self.connect_timeout_s == 0 {
             return Err(FabricError::new(
@@ -228,7 +207,10 @@ impl SshAccess {
 
 fn validate_host(host: &str) -> Result<()> {
     if host.is_empty() || host.len() > 255 {
-        return Err(FabricError::new(codes::INVALID, "ssh host must be 1..=255 bytes"));
+        return Err(FabricError::new(
+            codes::INVALID,
+            "ssh host must be 1..=255 bytes",
+        ));
     }
     if host.starts_with('-') {
         return Err(FabricError::new(
@@ -250,7 +232,10 @@ fn validate_host(host: &str) -> Result<()> {
 
 fn validate_user(user: &str) -> Result<()> {
     if user.is_empty() || user.len() > 128 {
-        return Err(FabricError::new(codes::INVALID, "ssh user must be 1..=128 bytes"));
+        return Err(FabricError::new(
+            codes::INVALID,
+            "ssh user must be 1..=128 bytes",
+        ));
     }
     if user.starts_with('-') {
         return Err(FabricError::new(
@@ -353,7 +338,10 @@ impl AccessPath {
                 let service = self.service.as_ref().ok_or_else(|| {
                     FabricError::new(
                         codes::INVALID,
-                        format!("access path {} is service but has no service block", self.id),
+                        format!(
+                            "access path {} is service but has no service block",
+                            self.id
+                        ),
                     )
                 })?;
                 if self.ssh.is_some() {
@@ -397,8 +385,8 @@ mod tests {
 
     #[test]
     fn ssh_has_no_gui_or_model_service() {
-        assert!(support(AccessKind::Ssh, &capability(WORKSPACE_GUI)).is_possible() == false);
-        assert!(support(AccessKind::Ssh, &capability(MODEL_SERVE)).is_possible() == false);
+        assert!(!support(AccessKind::Ssh, &capability(WORKSPACE_GUI)).is_possible());
+        assert!(!support(AccessKind::Ssh, &capability(MODEL_SERVE)).is_possible());
         assert_eq!(
             support(AccessKind::Ssh, &capability(WORKSPACE_WRITE)).caveat(),
             Some(SSH_WRITE_CAVEAT)
@@ -407,7 +395,12 @@ mod tests {
 
     #[test]
     fn service_never_offers_a_filesystem() {
-        for cap in [WORKSPACE_READ, WORKSPACE_WRITE, WORKSPACE_EXEC, WORKSPACE_GUI] {
+        for cap in [
+            WORKSPACE_READ,
+            WORKSPACE_WRITE,
+            WORKSPACE_EXEC,
+            WORKSPACE_GUI,
+        ] {
             assert!(!support(AccessKind::Service, &capability(cap)).is_possible());
         }
         assert!(support(AccessKind::Service, &capability(MODEL_INVOKE)).is_possible());

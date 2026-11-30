@@ -66,16 +66,17 @@ fn main() -> ExitCode {
 
 fn run() -> Result<Value> {
     let mut args = std::env::args().skip(1);
-    let command = args.next().ok_or_else(|| {
-        FabricError::new(codes::INVALID, "usage").with_reason(USAGE)
-    })?;
+    let command = args
+        .next()
+        .ok_or_else(|| FabricError::new(codes::INVALID, "usage").with_reason(USAGE))?;
     let mut input_path = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--input" => {
-                input_path = Some(args.next().ok_or_else(|| {
-                    FabricError::new(codes::INVALID, "--input requires a path")
-                })?);
+                input_path =
+                    Some(args.next().ok_or_else(|| {
+                        FabricError::new(codes::INVALID, "--input requires a path")
+                    })?);
             }
             "-h" | "--help" => return Ok(json!({"ok": true, "usage": USAGE})),
             other => {
@@ -104,9 +105,8 @@ fn run() -> Result<Value> {
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T> {
-    serde_json::from_str(raw).map_err(|error| {
-        FabricError::new(codes::INVALID, format!("invalid JSON input: {error}"))
-    })
+    serde_json::from_str(raw)
+        .map_err(|error| FabricError::new(codes::INVALID, format!("invalid JSON input: {error}")))
 }
 
 fn clock(value: Option<f64>) -> Result<f64> {
@@ -148,8 +148,7 @@ fn dispatch(command: &str, raw: &str) -> Result<Value> {
                 now: Option<f64>,
             }
             let input: Input = parse(raw)?;
-            let inventory =
-                tofu_resource_fabric::inventory::build(&input.projection)?;
+            let inventory = tofu_resource_fabric::inventory::build(&input.projection)?;
             let now = clock(input.now)?;
             Ok(json!({
                 "ok": true,
@@ -240,12 +239,15 @@ fn dispatch(command: &str, raw: &str) -> Result<Value> {
             }
             let input: Input = parse(raw)?;
             let now = clock(input.now)?;
-            let (_, resource) = input.inventory.resource(&input.resource_id).ok_or_else(|| {
-                FabricError::new(
-                    codes::UNKNOWN_RESOURCE,
-                    format!("resource {} is not registered", input.resource_id),
-                )
-            })?;
+            let (_, resource) = input
+                .inventory
+                .resource(&input.resource_id)
+                .ok_or_else(|| {
+                    FabricError::new(
+                        codes::UNKNOWN_RESOURCE,
+                        format!("resource {} is not registered", input.resource_id),
+                    )
+                })?;
             let granted = input
                 .inventory
                 .granted_capabilities(&input.resource_id, now);

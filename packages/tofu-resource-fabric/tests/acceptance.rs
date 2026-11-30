@@ -31,9 +31,7 @@ use tofu_resource_fabric::service::{Environment, RevisionStatus, ServiceEntry, T
 use tofu_resource_fabric::summary::resource_center;
 use tofu_resource_fabric::versioning::{check_write, FileVersion, VersionAuthority, VersionState};
 use tofu_resource_fabric::workspace::{same_storage, WorkspaceMode};
-use tofu_resource_fabric::{
-    resolve, resolve_uri, Grant, NodeId, ResourceId, WorkspaceId,
-};
+use tofu_resource_fabric::{resolve, Grant, NodeId, ResourceId, WorkspaceId};
 
 fn now() -> f64 {
     1_000.0
@@ -286,7 +284,10 @@ fn acceptance_05_same_absolute_path_is_not_confused() {
     let mirror = resolve(&inventory, &workspace(), "mirror/shared.py", now()).unwrap();
     assert_eq!(backend.absolute, mirror.absolute);
     assert_ne!(backend.filesystem_id, mirror.filesystem_id);
-    assert!(!same_storage(&backend.resource_path(), &mirror.resource_path()));
+    assert!(!same_storage(
+        &backend.resource_path(),
+        &mirror.resource_path()
+    ));
     assert_ne!(backend.uri(), mirror.uri());
 
     let expected = FileVersion {
@@ -365,7 +366,10 @@ fn acceptance_07_offline_node_does_not_move_writes() {
     }
     let error = place(&inventory, &write_request("backend/src/main.py"), now()).unwrap_err();
     assert_eq!(error.code, codes::NO_CANDIDATE);
-    assert!(error.reasons.iter().any(|reason| reason.contains("backend")));
+    assert!(error
+        .reasons
+        .iter()
+        .any(|reason| reason.contains("backend")));
     let mut plan = ExecutionPlan {
         steps: vec![PlanStep {
             id: tofu_resource_fabric::ids::StepId::parse("patch").unwrap(),
@@ -475,7 +479,10 @@ fn acceptance_11_shared_filesystem_is_one_authority() {
     let shared = resolve(&inventory, &workspace(), "shared/shared.py", now()).unwrap();
     assert_eq!(backend.absolute, shared.absolute);
     assert_eq!(backend.filesystem_id, shared.filesystem_id);
-    assert!(same_storage(&backend.resource_path(), &shared.resource_path()));
+    assert!(same_storage(
+        &backend.resource_path(),
+        &shared.resource_path()
+    ));
     let center = resource_center(&inventory, now());
     let backend_root = center
         .nodes
@@ -521,7 +528,11 @@ fn acceptance_12_home_restart_reconciles() {
     let placements = restored_plan.annotate(&restored, now());
     assert!(placements.is_empty());
     assert_eq!(
-        restored_plan.steps[0].assigned_node.as_ref().unwrap().as_str(),
+        restored_plan.steps[0]
+            .assigned_node
+            .as_ref()
+            .unwrap()
+            .as_str(),
         "backend-server"
     );
     // A pending unknown receipt is reconciled rather than re-executed.
@@ -610,8 +621,9 @@ fn acceptance_14_existing_owners_still_match() {
 
     // Local read/write keeps its versioned, atomic semantics.
     let dir = tempfile::tempdir().unwrap();
-    let root = tofu_resource_fabric::path::RootPath::parse(dir.path().to_string_lossy().to_string())
-        .unwrap();
+    let root =
+        tofu_resource_fabric::path::RootPath::parse(dir.path().to_string_lossy().to_string())
+            .unwrap();
     let transport = tofu_resource_fabric::adapters::local::LocalTransport::new(
         &root,
         NodeId::parse("home").unwrap(),
@@ -785,10 +797,13 @@ fn cli_resolve_place_and_refusals_are_stable() {
     assert_eq!(code, 2);
     assert_eq!(output["error"]["code"], codes::NO_CANDIDATE);
 
-    let (code, output) = run_cli("retry", &json!({
-        "operation": "write",
-        "outcome": {"state": "unknown", "detail": "reply lost"}
-    }));
+    let (code, output) = run_cli(
+        "retry",
+        &json!({
+            "operation": "write",
+            "outcome": {"state": "unknown", "detail": "reply lost"}
+        }),
+    );
     assert_eq!(code, 0);
     assert_eq!(output["decision"]["action"], "reconcile");
     assert_eq!(output["decision"]["requires_reconciliation"], true);

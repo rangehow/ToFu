@@ -16,9 +16,7 @@ use std::str::FromStr;
 
 macro_rules! identity {
     ($name:ident, $label:literal) => {
-        #[derive(
-            Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-        )]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(transparent)]
         pub struct $name(String);
 
@@ -101,14 +99,25 @@ mod tests {
 
     #[test]
     fn identities_accept_the_registry_charset() {
-        assert_eq!(NodeId::parse("gpu-server-01").unwrap().as_str(), "gpu-server-01");
+        assert_eq!(
+            NodeId::parse("gpu-server-01").unwrap().as_str(),
+            "gpu-server-01"
+        );
         assert!(ResourceId::parse("workspace.backend").is_ok());
         assert!(WorkspaceId::parse("01HX7Z").is_ok());
     }
 
     #[test]
     fn identities_reject_separators_and_control_bytes() {
-        for bad in ["", "a/b", "a:b", "a b", "a\nb", "../x", "x".repeat(129).as_str()] {
+        for bad in [
+            "",
+            "a/b",
+            "a:b",
+            "a b",
+            "a\nb",
+            "../x",
+            "x".repeat(129).as_str(),
+        ] {
             assert!(NodeId::parse(bad).is_err(), "{bad:?} must be refused");
         }
     }

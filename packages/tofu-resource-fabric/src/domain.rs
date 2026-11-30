@@ -212,14 +212,6 @@ impl Resource {
                 format!("resource {} name must be 1..=128 bytes", self.id),
             ));
         }
-        for capability in self.declared.iter().chain(self.available.iter()) {
-            if !capability.is_known() {
-                // An extension capability is allowed, but it can never satisfy
-                // a known requirement; refusing here would make future
-                // adapters impossible.
-                continue;
-            }
-        }
         let blocks = [
             self.workspace.is_some(),
             self.model_service.is_some(),
@@ -254,16 +246,25 @@ impl Resource {
             {
                 return Err(FabricError::new(
                     codes::INVALID,
-                    format!("workspace resource {} declares no workspace capability", self.id),
+                    format!(
+                        "workspace resource {} declares no workspace capability",
+                        self.id
+                    ),
                 ));
             }
-            if !self.declared.contains(&crate::capability::capability(crate::capability::WORKSPACE_READ)) {
+            if !self.declared.contains(&crate::capability::capability(
+                crate::capability::WORKSPACE_READ,
+            )) {
                 return Err(FabricError::new(
                     codes::INVALID,
                     format!("workspace resource {} must declare workspace.read", self.id),
                 ));
             }
-            if workspace.read_only && self.declared.contains(&crate::capability::capability(crate::capability::WORKSPACE_WRITE)) {
+            if workspace.read_only
+                && self.declared.contains(&crate::capability::capability(
+                    crate::capability::WORKSPACE_WRITE,
+                ))
+            {
                 return Err(FabricError::new(
                     codes::INVALID,
                     format!("read-only workspace {} declares workspace.write", self.id),
@@ -272,8 +273,12 @@ impl Resource {
         }
         if let Some(model) = &self.model_service {
             model.validate()?;
-            if !self.declared.contains(&crate::capability::capability(MODEL_SERVE))
-                && !self.declared.contains(&crate::capability::capability(MODEL_INVOKE))
+            if !self
+                .declared
+                .contains(&crate::capability::capability(MODEL_SERVE))
+                && !self
+                    .declared
+                    .contains(&crate::capability::capability(MODEL_INVOKE))
             {
                 return Err(FabricError::new(
                     codes::INVALID,
@@ -282,12 +287,19 @@ impl Resource {
             }
         }
         if self.service.is_some()
-            && !self.declared.contains(&crate::capability::capability(SERVICE_INVOKE))
-            && !self.declared.contains(&crate::capability::capability(MODEL_INVOKE))
+            && !self
+                .declared
+                .contains(&crate::capability::capability(SERVICE_INVOKE))
+            && !self
+                .declared
+                .contains(&crate::capability::capability(MODEL_INVOKE))
         {
             return Err(FabricError::new(
                 codes::INVALID,
-                format!("service resource {} declares no service capability", self.id),
+                format!(
+                    "service resource {} declares no service capability",
+                    self.id
+                ),
             ));
         }
         Ok(())
@@ -302,7 +314,9 @@ impl Resource {
     }
 
     pub fn is_read_only(&self) -> bool {
-        self.workspace.as_ref().is_some_and(|workspace| workspace.read_only)
+        self.workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.read_only)
     }
 
     pub fn model_service(&self) -> Option<&ModelService> {
@@ -365,13 +379,11 @@ impl Node {
             }
             resource.validate()?;
         }
-        if !self.roles.is_empty() && self.is_home() {
-            if !kinds.contains(&AccessKind::Local) {
-                return Err(FabricError::new(
-                    codes::INVALID,
-                    format!("Home node {} must have a local access path", self.id),
-                ));
-            }
+        if !self.roles.is_empty() && self.is_home() && !kinds.contains(&AccessKind::Local) {
+            return Err(FabricError::new(
+                codes::INVALID,
+                format!("Home node {} must have a local access path", self.id),
+            ));
         }
         Ok(())
     }
@@ -399,9 +411,17 @@ impl Node {
     }
 
     pub fn health(&self) -> Health {
-        if self.access.iter().any(|path| path.health == Health::Healthy && path.is_usable()) {
+        if self
+            .access
+            .iter()
+            .any(|path| path.health == Health::Healthy && path.is_usable())
+        {
             Health::Healthy
-        } else if self.access.iter().any(|path| path.health == Health::Degraded && path.is_usable()) {
+        } else if self
+            .access
+            .iter()
+            .any(|path| path.health == Health::Degraded && path.is_usable())
+        {
             Health::Degraded
         } else if self.access.is_empty() {
             Health::Unknown
@@ -524,7 +544,10 @@ impl Inventory {
         if !home.is_home() {
             return Err(FabricError::new(
                 codes::INVALID,
-                format!("node {} is named Home but lacks the home role", self.home.node_id),
+                format!(
+                    "node {} is named Home but lacks the home role",
+                    self.home.node_id
+                ),
             ));
         }
         if !home.supports_kind(AccessKind::Local) {
@@ -561,7 +584,10 @@ impl Inventory {
             let Some((node_id, resource)) = resources.get(&grant.resource_id) else {
                 return Err(FabricError::new(
                     codes::UNKNOWN_RESOURCE,
-                    format!("grant {} names unknown resource {}", grant.id, grant.resource_id),
+                    format!(
+                        "grant {} names unknown resource {}",
+                        grant.id, grant.resource_id
+                    ),
                 ));
             };
             if *node_id != &grant.node_id {
@@ -621,6 +647,40 @@ impl Inventory {
                         ),
                     ));
                 }
+                if binding.mode == crate::workspace::WorkspaceMode::ReadWrite
+                    && resource.is_read_only()
+                {
+                    return Err(FabricError::new(
+                        codes::INVALID,
+                        format!(
+                            "workspace {} requests write access to read-only resource {}",
+                            workspace.id, binding.resource_id
+                        ),
+                    ));
+                }
+            }
+        }
+
+        for service in &self.services {
+            if !nodes.contains_key(&service.node_id) {
+                return Err(FabricError::new(
+                    codes::UNKNOWN_NODE,
+                    format!(
+                        "service {} names unknown node {}",
+                        service.id, service.node_id
+                    ),
+                ));
+            }
+            if let Some(workspace_id) = &service.workspace_id {
+                if !workspace_ids.contains(workspace_id) {
+                    return Err(FabricError::new(
+                        codes::UNKNOWN_WORKSPACE,
+                        format!(
+                            "service {} names unknown workspace {}",
+                            service.id, workspace_id
+                        ),
+                    ));
+                }
             }
         }
 
@@ -649,12 +709,17 @@ impl Inventory {
         self.services.iter().find(|service| &service.id == id)
     }
 
-    /// Union of active grant capabilities for one resource. Revoking every
-    /// grant empties this set regardless of how many access paths remain.
+    /// Union of active **whole-resource** grants. A path-scoped grant is
+    /// deliberately excluded: treating it as resource-wide would leak the
+    /// capability outside its prefix. Revoking every grant empties this set
+    /// regardless of how many access paths remain.
     pub fn granted_capabilities(&self, resource_id: &ResourceId, now: f64) -> BTreeSet<Capability> {
         let mut out = BTreeSet::new();
         for grant in &self.grants {
-            if &grant.resource_id == resource_id && grant.active(now) {
+            if &grant.resource_id == resource_id
+                && grant.active(now)
+                && grant.path_prefix.is_empty()
+            {
                 out.extend(grant.capabilities.iter().cloned());
             }
         }
@@ -669,10 +734,7 @@ impl Inventory {
     ) -> Result<BTreeSet<Capability>> {
         let mut out = BTreeSet::new();
         for grant in &self.grants {
-            if grant.resource_id == resource.id
-                && grant.active(now)
-                && grant.covers(relative)?
-            {
+            if grant.resource_id == resource.id && grant.active(now) && grant.covers(relative)? {
                 out.extend(grant.capabilities.iter().cloned());
             }
         }
@@ -777,24 +839,100 @@ impl Inventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capability::WORKSPACE_READ;
     use crate::test_support::{fixture_inventory, now};
 
     #[test]
     fn effective_capabilities_are_the_three_way_intersection() {
         let inventory = fixture_inventory();
-        let (_, backend) = inventory.resource(&ResourceId::parse("backend").unwrap()).unwrap();
+        let (_, backend) = inventory
+            .resource(&ResourceId::parse("backend").unwrap())
+            .unwrap();
         let caps = inventory.effective_capabilities(backend, now());
-        assert!(caps.contains(&crate::capability::capability(crate::capability::WORKSPACE_READ)));
-        assert!(!caps.contains(&crate::capability::capability(crate::capability::WORKSPACE_WRITE)));
+        assert!(caps.contains(&crate::capability::capability(
+            crate::capability::WORKSPACE_READ
+        )));
+        assert!(!caps.contains(&crate::capability::capability(
+            crate::capability::WORKSPACE_WRITE
+        )));
     }
 
     #[test]
     fn access_matrix_removes_gui_from_an_ssh_only_resource() {
         let inventory = fixture_inventory();
-        let (_, backend) = inventory.resource(&ResourceId::parse("backend").unwrap()).unwrap();
+        let (_, backend) = inventory
+            .resource(&ResourceId::parse("backend").unwrap())
+            .unwrap();
         let usable = inventory.usable_capabilities(backend, now());
-        assert!(!usable.contains(&crate::capability::capability(crate::capability::WORKSPACE_GUI)));
-        assert!(usable.contains(&crate::capability::capability(crate::capability::WORKSPACE_READ)));
+        assert!(!usable.contains(&crate::capability::capability(
+            crate::capability::WORKSPACE_GUI
+        )));
+        assert!(usable.contains(&crate::capability::capability(
+            crate::capability::WORKSPACE_READ
+        )));
+    }
+
+    #[test]
+    fn a_path_scoped_grant_never_becomes_resource_wide() {
+        let mut inventory = fixture_inventory();
+        for grant in &mut inventory.grants {
+            if grant.resource_id.as_str() == "backend" {
+                grant.revoked = true;
+            }
+        }
+        inventory.grants.push(Grant {
+            id: GrantId::parse("grant-backend-src").unwrap(),
+            node_id: NodeId::parse("backend-server").unwrap(),
+            resource_id: ResourceId::parse("backend").unwrap(),
+            capabilities: BTreeSet::from([crate::capability::capability(WORKSPACE_READ)]),
+            path_prefix: "src".into(),
+            expires_at: None,
+            revoked: false,
+        });
+        let (_, backend) = inventory
+            .resource(&ResourceId::parse("backend").unwrap())
+            .unwrap();
+        assert!(inventory.effective_capabilities(backend, now()).is_empty());
+        assert!(!inventory
+            .usable_capabilities(backend, now())
+            .contains(&crate::capability::capability(WORKSPACE_READ)));
+        assert!(inventory
+            .usable_capabilities_for_path(backend, "src/main.py", now())
+            .unwrap()
+            .contains(&crate::capability::capability(WORKSPACE_READ)));
+        assert!(inventory
+            .usable_capabilities_for_path(backend, "tests/main.py", now())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn validation_refuses_write_access_to_a_read_only_resource() {
+        let mut inventory = fixture_inventory();
+        let resource = inventory.nodes[3].resources[0].workspace.as_mut().unwrap();
+        resource.read_only = true;
+        inventory.workspaces[0].bindings[2].mode = crate::workspace::WorkspaceMode::ReadWrite;
+        let error = inventory.validate().unwrap_err();
+        assert_eq!(error.code, codes::INVALID);
+        assert!(error.message.contains("read-only"));
+    }
+
+    #[test]
+    fn validation_refuses_a_service_on_an_unknown_node() {
+        let mut inventory = fixture_inventory();
+        inventory.services.push(crate::service::ServiceEntry {
+            id: ServiceId::parse("ghost").unwrap(),
+            node_id: NodeId::parse("ghost").unwrap(),
+            workspace_id: None,
+            endpoint_ref: None,
+            protocol: "http".into(),
+            environment: crate::service::Environment::Test,
+            revision: None,
+            health: crate::access::Health::Healthy,
+            dependencies: Vec::new(),
+        });
+        let error = inventory.validate().unwrap_err();
+        assert_eq!(error.code, codes::UNKNOWN_NODE);
     }
 
     #[test]

@@ -141,9 +141,7 @@ pub fn decide(operation: OperationKind, outcome: &ExecutionOutcome) -> RetryDeci
             reason: "the operation failed before execution and is not retryable".into(),
             requires_reconciliation: false,
         },
-        ExecutionOutcome::Failed {
-            executed: true, ..
-        } => RetryDecision {
+        ExecutionOutcome::Failed { executed: true, .. } => RetryDecision {
             action: RetryAction::Reconcile,
             reason: "the remote side executed before failing; observe its state before replay"
                 .into(),

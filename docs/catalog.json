@@ -88,6 +88,18 @@
       "guard": "tests/desktop/test_desktop_node_registry.py"
     },
     {
+      "path": "contracts/resource_fabric_v1.schema.json",
+      "guard": "packages/tofu-resource-fabric/tests/contract.rs"
+    },
+    {
+      "path": "contracts/distributed_workspace_v1.schema.json",
+      "guard": "packages/tofu-resource-fabric/tests/contract.rs"
+    },
+    {
+      "path": "contracts/service_resource_v1.schema.json",
+      "guard": "packages/tofu-resource-fabric/tests/contract.rs"
+    },
+    {
       "path": "contracts/swarm_messages_v1.json",
       "guard": "tests/swarm/test_run_messages.py"
     },
@@ -598,6 +610,7 @@
     "docs/modules/production.md",
     "docs/modules/project_integration.md",
     "docs/modules/remote_execution.md",
+    "docs/modules/resource_fabric.md",
     "docs/modules/scheduling_ops.md",
     "docs/modules/skills.md",
     "docs/modules/task_engine.md",

@@ -64,7 +64,10 @@ pub enum Reachability {
 ///
 /// `Direct` needs a healthy service access path even when the node's bridge is
 /// offline: a model endpoint and a filesystem are independent resources.
-pub fn resolve_model_location(inventory: &Inventory, location: &ModelLocation) -> Result<Reachability> {
+pub fn resolve_model_location(
+    inventory: &Inventory,
+    location: &ModelLocation,
+) -> Result<Reachability> {
     location.validate()?;
     let node = inventory.node(&location.node_id).ok_or_else(|| {
         FabricError::new(
@@ -77,10 +80,12 @@ pub fn resolve_model_location(inventory: &Inventory, location: &ModelLocation) -
         .and_then(|node| {
             node.resources
                 .iter()
-                .find(|resource| resource.kind == ResourceKind::ModelService
-                    && resource
-                        .model_service()
-                        .is_some_and(|service| service.service_id == location.service_id))
+                .find(|resource| {
+                    resource.kind == ResourceKind::ModelService
+                        && resource
+                            .model_service()
+                            .is_some_and(|service| service.service_id == location.service_id)
+                })
                 .map(|resource| (node, resource))
         })
         .ok_or_else(|| {
@@ -182,7 +187,10 @@ impl ModelCallRequest {
             .ok_or_else(|| {
                 FabricError::new(
                     codes::UNKNOWN_RESOURCE,
-                    format!("model service {} is not registered", self.location.service_id),
+                    format!(
+                        "model service {} is not registered",
+                        self.location.service_id
+                    ),
                 )
             })?;
         let service = resource.model_service().expect("filtered by service_id");

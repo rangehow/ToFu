@@ -12,21 +12,17 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum PlacementMode {
     /// Must run on the named node.
     Pinned,
     /// Must run where the workspace resource lives (the default).
+    #[default]
     WorkspaceAffinity,
     /// Prefer nodes granting a capability; still hard-filter the rest.
     Preferred,
     /// Any eligible resource. Inference and stateless reads only.
     AnyEligible,
-}
-
-impl Default for PlacementMode {
-    fn default() -> Self {
-        Self::WorkspaceAffinity
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,10 +48,18 @@ impl OperationKind {
 
     pub fn required_capability(self) -> Option<Capability> {
         match self {
-            Self::Read => Some(crate::capability::capability(crate::capability::WORKSPACE_READ)),
-            Self::Write => Some(crate::capability::capability(crate::capability::WORKSPACE_WRITE)),
-            Self::Execute => Some(crate::capability::capability(crate::capability::WORKSPACE_EXEC)),
-            Self::Infer => Some(crate::capability::capability(crate::capability::MODEL_INVOKE)),
+            Self::Read => Some(crate::capability::capability(
+                crate::capability::WORKSPACE_READ,
+            )),
+            Self::Write => Some(crate::capability::capability(
+                crate::capability::WORKSPACE_WRITE,
+            )),
+            Self::Execute => Some(crate::capability::capability(
+                crate::capability::WORKSPACE_EXEC,
+            )),
+            Self::Infer => Some(crate::capability::capability(
+                crate::capability::MODEL_INVOKE,
+            )),
             Self::ServiceInvoke => Some(crate::capability::capability(
                 crate::capability::SERVICE_INVOKE,
             )),

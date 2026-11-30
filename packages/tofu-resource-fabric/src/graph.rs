@@ -14,18 +14,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum StepStatus {
+    #[default]
     Pending,
     Running,
     Succeeded,
     Failed,
     Blocked,
-}
-
-impl Default for StepStatus {
-    fn default() -> Self {
-        Self::Pending
-    }
 }
 
 impl StepStatus {
@@ -163,8 +159,10 @@ impl ExecutionPlan {
                 .filter(|(_, degree)| **degree > 0)
                 .map(|(id, _)| id.to_string())
                 .collect();
-            return Err(FabricError::new(codes::CYCLE, "plan dependencies contain a cycle")
-                .with_reasons(cycle));
+            return Err(
+                FabricError::new(codes::CYCLE, "plan dependencies contain a cycle")
+                    .with_reasons(cycle),
+            );
         }
         Ok(order)
     }
@@ -181,7 +179,11 @@ impl ExecutionPlan {
             .steps
             .iter()
             .filter(|step| step.status == StepStatus::Pending)
-            .filter(|step| step.depends_on.iter().all(|dependency| succeeded.contains(dependency)))
+            .filter(|step| {
+                step.depends_on
+                    .iter()
+                    .all(|dependency| succeeded.contains(dependency))
+            })
             .map(|step| &step.id)
             .collect();
         ready.sort();
@@ -208,8 +210,9 @@ impl ExecutionPlan {
                 .iter()
                 .copied()
                 .filter(|id| {
-                    self.step(id)
-                        .is_some_and(|step| step.depends_on.iter().all(|dep| completed.contains(dep)))
+                    self.step(id).is_some_and(|step| {
+                        step.depends_on.iter().all(|dep| completed.contains(dep))
+                    })
                 })
                 .collect();
             if group.is_empty() {
@@ -401,10 +404,30 @@ mod tests {
     fn plan() -> ExecutionPlan {
         ExecutionPlan {
             steps: vec![
-                step("read-frontend", &[], OperationKind::Read, "frontend/src/api.ts"),
-                step("read-backend", &[], OperationKind::Read, "backend/src/main.py"),
-                step("patch-frontend", &["read-frontend"], OperationKind::Write, "frontend/src/api.ts"),
-                step("test", &["patch-frontend", "read-backend"], OperationKind::Execute, "frontend/tests"),
+                step(
+                    "read-frontend",
+                    &[],
+                    OperationKind::Read,
+                    "frontend/src/api.ts",
+                ),
+                step(
+                    "read-backend",
+                    &[],
+                    OperationKind::Read,
+                    "backend/src/main.py",
+                ),
+                step(
+                    "patch-frontend",
+                    &["read-frontend"],
+                    OperationKind::Write,
+                    "frontend/src/api.ts",
+                ),
+                step(
+                    "test",
+                    &["patch-frontend", "read-backend"],
+                    OperationKind::Execute,
+                    "frontend/tests",
+                ),
             ],
         }
     }
@@ -432,16 +455,15 @@ mod tests {
         assert_eq!(blocked, vec![StepId::parse("test").unwrap()]);
         let frontend = plan.step(&StepId::parse("read-frontend").unwrap()).unwrap();
         assert_eq!(frontend.status, StepStatus::Pending);
-        assert!(plan
-            .ready()
-            .iter()
-            .any(|id| id.as_str() == "read-frontend"));
+        assert!(plan.ready().iter().any(|id| id.as_str() == "read-frontend"));
     }
 
     #[test]
     fn a_cycle_is_refused() {
         let mut plan = plan();
-        plan.steps[0].depends_on.push(StepId::parse("test").unwrap());
+        plan.steps[0]
+            .depends_on
+            .push(StepId::parse("test").unwrap());
         let error = plan.validate().unwrap_err();
         assert_eq!(error.code, codes::CYCLE);
     }
@@ -485,9 +507,7 @@ mod tests {
         );
         let resumed = plan.node_available(&NodeId::parse("backend-server").unwrap());
         assert_eq!(resumed, vec![StepId::parse("read-backend").unwrap()]);
-        let backend = plan
-            .step(&StepId::parse("read-backend").unwrap())
-            .unwrap();
+        let backend = plan.step(&StepId::parse("read-backend").unwrap()).unwrap();
         assert_eq!(backend.status, StepStatus::Pending);
         assert_eq!(
             backend.assigned_node.as_ref().unwrap().as_str(),

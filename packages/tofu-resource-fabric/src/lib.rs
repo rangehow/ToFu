@@ -49,8 +49,8 @@ pub use ids::{NodeId, ResourceId, ServiceId, WorkspaceId};
 pub use placement::{place, PlacementDecision, PlacementRequest, PlacementSignals};
 pub use policy::{OperationKind, PlacementMode, PlacementPolicy};
 pub use receipt::{ExecutionOutcome, ExecutionReceipt, RetryAction, RetryDecision};
-pub use versioning::{check_write, FileVersion, VersionState};
 pub use summary::{resource_center, ResourceCenter};
+pub use versioning::{check_write, FileVersion, VersionState};
 pub use workspace::{resolve, resolve_uri, DistributedWorkspace, ResolvedPath, WorkspaceBinding};
 
 /// Contract identity this crate implements.

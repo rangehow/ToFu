@@ -30,7 +30,10 @@ pub struct LocalTransport {
     node_id: NodeId,
     resource_id: ResourceId,
     filesystem_id: String,
+    /// Canonical root used for containment checks.
     root: PathBuf,
+    /// Root as the owner configured it; it may be a symlink to `root`.
+    declared_root: PathBuf,
 }
 
 impl LocalTransport {
@@ -58,6 +61,7 @@ impl LocalTransport {
             resource_id,
             filesystem_id: filesystem_id.into(),
             root: canonical,
+            declared_root: path,
         })
     }
 
@@ -86,12 +90,19 @@ impl LocalTransport {
                 Component::Normal(part) => normalized.push(part),
             }
         }
-        if !normalized.starts_with(&self.root) {
+        let relative = normalized
+            .strip_prefix(&self.root)
+            .or_else(|_| normalized.strip_prefix(&self.declared_root));
+        let Ok(relative) = relative else {
             return Err(TransportError::Refused {
-                detail: format!("path {absolute_path:?} is outside {}", self.root.display()),
+                detail: format!(
+                    "path {absolute_path:?} is outside {} (or {})",
+                    self.root.display(),
+                    self.declared_root.display()
+                ),
             });
-        }
-        Ok(normalized)
+        };
+        Ok(self.root.join(relative))
     }
 
     /// Canonicalize the target (or its parent for a new file) and re-check
@@ -102,11 +113,10 @@ impl LocalTransport {
     ) -> std::result::Result<(PathBuf, bool), TransportError> {
         let normalized = self.checked(absolute_path)?;
         if normalized.exists() {
-            let canonical = std::fs::canonicalize(&normalized).map_err(|error| {
-                TransportError::Refused {
+            let canonical =
+                std::fs::canonicalize(&normalized).map_err(|error| TransportError::Refused {
                     detail: format!("cannot resolve {}: {error}", normalized.display()),
-                }
-            })?;
+                })?;
             if !canonical.starts_with(&self.root) {
                 return Err(TransportError::Refused {
                     detail: format!(
@@ -120,11 +130,10 @@ impl LocalTransport {
         let parent = normalized.parent().ok_or_else(|| TransportError::Refused {
             detail: "path has no parent directory".into(),
         })?;
-        let canonical_parent = std::fs::canonicalize(parent).map_err(|error| {
-            TransportError::Refused {
+        let canonical_parent =
+            std::fs::canonicalize(parent).map_err(|error| TransportError::Refused {
                 detail: format!("parent {} is not accessible: {error}", parent.display()),
-            }
-        })?;
+            })?;
         if !canonical_parent.starts_with(&self.root) {
             return Err(TransportError::Refused {
                 detail: format!("parent {} resolves outside the workspace", parent.display()),
@@ -136,11 +145,15 @@ impl LocalTransport {
     fn relative(&self, absolute_path: &str) -> String {
         let path = Path::new(absolute_path);
         path.strip_prefix(&self.root)
+            .or_else(|_| path.strip_prefix(&self.declared_root))
             .map(|rest| rest.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| absolute_path.to_string())
     }
 
-    fn version_for(&self, absolute_path: &str) -> std::result::Result<Option<FileVersion>, TransportError> {
+    fn version_for(
+        &self,
+        absolute_path: &str,
+    ) -> std::result::Result<Option<FileVersion>, TransportError> {
         let normalized = self.checked(absolute_path)?;
         let metadata = match std::fs::metadata(&normalized) {
             Ok(metadata) => metadata,
@@ -157,7 +170,10 @@ impl LocalTransport {
             });
         }
         let digest = sha256_file(&normalized).map_err(|error| TransportError::Refused {
-            detail: format!("cannot read {} for versioning: {error}", normalized.display()),
+            detail: format!(
+                "cannot read {} for versioning: {error}",
+                normalized.display()
+            ),
         })?;
         Ok(Some(FileVersion {
             node_id: self.node_id.clone(),
@@ -173,10 +189,7 @@ impl LocalTransport {
     }
 
     /// Run one already-approved shell command inside the root.
-    pub fn run_command(
-        &self,
-        command: &str,
-    ) -> std::result::Result<CommandOutput, TransportError> {
+    pub fn run_command(&self, command: &str) -> std::result::Result<CommandOutput, TransportError> {
         let output = std::process::Command::new("sh")
             .arg("-c")
             .arg(command)
@@ -233,8 +246,12 @@ impl WorkspaceTransport for LocalTransport {
     ) -> std::result::Result<WriteResult, TransportError> {
         let (path, exists) = self.checked_existing_or_parent(absolute_path)?;
         let current = self.version_for(absolute_path)?;
-        let state = crate::versioning::check_write(expected, current.as_ref())
-            .map_err(|error| TransportError::Refused { detail: error.message })?;
+        let state =
+            crate::versioning::check_write(expected, current.as_ref()).map_err(|error| {
+                TransportError::Refused {
+                    detail: error.message,
+                }
+            })?;
         if !matches!(state, VersionState::Fresh { .. }) {
             return Err(TransportError::VersionConflict {
                 current_digest: current.and_then(|version| version.content_sha256),
@@ -255,10 +272,7 @@ impl WorkspaceTransport for LocalTransport {
             detail: "write target has no parent directory".into(),
         })?;
         let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp = parent.join(format!(
-            ".tofu-write.{}.{counter}",
-            std::process::id()
-        ));
+        let temp = parent.join(format!(".tofu-write.{}.{counter}", std::process::id()));
         let result = (|| -> std::io::Result<()> {
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
@@ -341,7 +355,10 @@ mod tests {
             .write(target.to_string_lossy().as_ref(), None, b"one")
             .unwrap();
         assert!(written.created);
-        assert_eq!(transport.read(target.to_string_lossy().as_ref()).unwrap(), b"one");
+        assert_eq!(
+            transport.read(target.to_string_lossy().as_ref()).unwrap(),
+            b"one"
+        );
 
         let updated = transport
             .write(
@@ -351,7 +368,10 @@ mod tests {
             )
             .unwrap();
         assert!(!updated.created);
-        assert_eq!(transport.read(target.to_string_lossy().as_ref()).unwrap(), b"two");
+        assert_eq!(
+            transport.read(target.to_string_lossy().as_ref()).unwrap(),
+            b"two"
+        );
     }
 
     #[test]
@@ -377,7 +397,10 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(error, TransportError::VersionConflict { .. }));
-        assert_eq!(transport.read(target.to_string_lossy().as_ref()).unwrap(), b"two");
+        assert_eq!(
+            transport.read(target.to_string_lossy().as_ref()).unwrap(),
+            b"two"
+        );
     }
 
     #[test]
@@ -403,6 +426,26 @@ mod tests {
             .write(outside.to_string_lossy().as_ref(), None, b"x")
             .unwrap_err();
         assert!(matches!(error, TransportError::Refused { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_root_itself_is_supported() {
+        use std::os::unix::fs::symlink;
+        let real = tempdir().unwrap();
+        let parent = tempdir().unwrap();
+        let link = parent.path().join("project");
+        symlink(real.path(), &link).unwrap();
+        let transport = transport(&link);
+        let target = link.join("a.txt");
+        transport
+            .write(target.to_string_lossy().as_ref(), None, b"one")
+            .unwrap();
+        assert_eq!(
+            transport.read(target.to_string_lossy().as_ref()).unwrap(),
+            b"one"
+        );
+        assert!(real.path().join("a.txt").is_file());
     }
 
     #[cfg(unix)]

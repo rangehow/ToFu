@@ -187,11 +187,7 @@ fn default_filesystem(node: &NodeId, path: &str) -> String {
     format!("{node}:{path}")
 }
 
-fn resource_id_for(
-    node: &NodeId,
-    name: &str,
-    explicit: Option<&ResourceId>,
-) -> Result<ResourceId> {
+fn resource_id_for(node: &NodeId, name: &str, explicit: Option<&ResourceId>) -> Result<ResourceId> {
     match explicit {
         Some(id) => Ok(id.clone()),
         None => ResourceId::parse(format!("{node}.{name}")),
@@ -248,10 +244,7 @@ fn workspace_resource(
     })
 }
 
-fn model_resource(
-    node: &NodeId,
-    service: &ModelServiceProjection,
-) -> Result<Resource> {
+fn model_resource(node: &NodeId, service: &ModelServiceProjection) -> Result<Resource> {
     let resource_id = resource_id_for(node, &service.name, service.resource_id.as_ref())?;
     let model = ModelService {
         service_id: service.service_id.clone(),
@@ -381,7 +374,11 @@ impl InventoryBuilder {
         Ok(())
     }
 
-    fn native_defaults(tiers: &BTreeSet<String>, online: bool, read_write: bool) -> BTreeSet<Capability> {
+    fn native_defaults(
+        tiers: &BTreeSet<String>,
+        online: bool,
+        read_write: bool,
+    ) -> BTreeSet<Capability> {
         let mut caps = BTreeSet::from([
             cap(WORKSPACE_READ),
             cap(WORKSPACE_SEARCH),
@@ -419,11 +416,8 @@ impl InventoryBuilder {
         };
         let health = Health::Healthy;
         let node = self.ensure_node(&home.node_id, &home.name, NodeRole::Home, policy.clone())?;
-        node.roles.extend([
-            NodeRole::Control,
-            NodeRole::Execution,
-            NodeRole::Storage,
-        ]);
+        node.roles
+            .extend([NodeRole::Control, NodeRole::Execution, NodeRole::Storage]);
         node.labels.extend(home.labels.iter().cloned());
         Self::add_access(
             node,
@@ -516,13 +510,8 @@ impl InventoryBuilder {
             if root.read_only {
                 declared.remove(&cap(WORKSPACE_WRITE));
             }
-            let resource = workspace_resource(
-                &native.node_id,
-                root,
-                declared,
-                native.online,
-                health,
-            )?;
+            let resource =
+                workspace_resource(&native.node_id, root, declared, native.online, health)?;
             Self::add_resource(node, resource)?;
         }
         for service in &native.model_services {
@@ -555,11 +544,8 @@ impl InventoryBuilder {
             }
         }
         for compute in &native.compute {
-            let resource_id = resource_id_for(
-                &native.node_id,
-                &compute.name,
-                compute.resource_id.as_ref(),
-            )?;
+            let resource_id =
+                resource_id_for(&native.node_id, &compute.name, compute.resource_id.as_ref())?;
             let declared = BTreeSet::from([cap(COMPUTE_GPU)]);
             let available = if native.online {
                 declared.clone()
@@ -659,7 +645,12 @@ impl InventoryBuilder {
                         .model_services
                         .first()
                         .map(|service| service.endpoint_ref.clone())
-                        .or_else(|| service_node.services.first().map(|service| service.endpoint_ref.clone()))
+                        .or_else(|| {
+                            service_node
+                                .services
+                                .first()
+                                .map(|service| service.endpoint_ref.clone())
+                        })
                         .unwrap_or_else(|| format!("node:{}", service_node.node_id)),
                     protocol: service_node
                         .services
@@ -674,8 +665,11 @@ impl InventoryBuilder {
             Self::add_resource(node, resource)?;
         }
         for service in &service_node.services {
-            let resource_id =
-                resource_id_for(&service_node.node_id, &service.name, service.resource_id.as_ref())?;
+            let resource_id = resource_id_for(
+                &service_node.node_id,
+                &service.name,
+                service.resource_id.as_ref(),
+            )?;
             let declared = BTreeSet::from([cap(SERVICE_INVOKE)]);
             let available = if service.health.is_usable() {
                 declared.clone()
@@ -818,7 +812,11 @@ mod tests {
                     accelerators: BTreeSet::from(["cuda".to_string()]),
                     labels: BTreeSet::new(),
                 }],
-                tiers: BTreeSet::from(["read".to_string(), "write".to_string(), "exec".to_string()]),
+                tiers: BTreeSet::from([
+                    "read".to_string(),
+                    "write".to_string(),
+                    "exec".to_string(),
+                ]),
                 read_write: true,
             }],
             ssh_hosts: vec![SshHostProjection {
@@ -855,7 +853,11 @@ mod tests {
         let node = inventory
             .node(&NodeId::parse("gpu-server-01").unwrap())
             .unwrap();
-        let kinds: BTreeSet<ResourceKind> = node.resources.iter().map(|resource| resource.kind).collect();
+        let kinds: BTreeSet<ResourceKind> = node
+            .resources
+            .iter()
+            .map(|resource| resource.kind)
+            .collect();
         assert!(kinds.contains(&ResourceKind::Workspace));
         assert!(kinds.contains(&ResourceKind::ModelService));
         assert!(kinds.contains(&ResourceKind::Compute));
@@ -878,10 +880,7 @@ mod tests {
             id: GrantId::parse("owner-backend").unwrap(),
             node_id: NodeId::parse("backend-server").unwrap(),
             resource_id,
-            capabilities: BTreeSet::from([
-                capability(WORKSPACE_READ),
-                capability(WORKSPACE_WRITE),
-            ]),
+            capabilities: BTreeSet::from([capability(WORKSPACE_READ), capability(WORKSPACE_WRITE)]),
             path_prefix: String::new(),
             expires_at: None,
             revoked: false,

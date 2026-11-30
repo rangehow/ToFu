@@ -123,10 +123,8 @@ pub trait WorkspaceTransport {
 
     fn read(&self, absolute_path: &str) -> std::result::Result<Vec<u8>, TransportError>;
 
-    fn stat(
-        &self,
-        absolute_path: &str,
-    ) -> std::result::Result<Option<FileVersion>, TransportError>;
+    fn stat(&self, absolute_path: &str)
+        -> std::result::Result<Option<FileVersion>, TransportError>;
 
     /// Write `bytes` only when the remote state matches `expected` (`None`
     /// means "the file must not exist").

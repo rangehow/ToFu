@@ -17,6 +17,8 @@ import pytest
 
 from lib.desktop import fabric
 
+pytestmark = pytest.mark.unit
+
 
 def _script(tmp_path: Path, body: str) -> Path:
     path = tmp_path / 'tofu-fabric'
@@ -127,3 +129,48 @@ def test_the_real_binary_speaks_the_contract():
     )
     assert decision['action'] == 'reconcile'
     assert decision['requires_reconciliation'] is True
+
+
+@pytest.mark.skipif(fabric.binary_path() is None, reason='tofu-fabric is not built in this checkout')
+def test_the_real_binary_builds_and_resolves_a_workspace():
+    projection = {
+        'home': {
+            'node_id': 'home',
+            'name': 'Home',
+            'labels': [],
+            'roots': [{
+                'name': 'docs',
+                'path': '/srv/docs',
+                'read_only': False,
+            }],
+            'model_services': [],
+            'grant_roots': True,
+        },
+        'native_nodes': [],
+        'ssh_hosts': [],
+        'service_nodes': [],
+        'grants': [],
+        'workspaces': [{
+            'id': 'docs',
+            'name': 'Docs',
+            'bindings': [{
+                'alias': 'docs',
+                'node_id': 'home',
+                'resource_id': 'home.docs',
+                'mode': 'read_write',
+                'primary': True,
+            }],
+            'default_policy': 'workspace_affinity',
+        }],
+        'services': [],
+    }
+    built = fabric.build_inventory(projection, now=1000.0)
+    inventory = built['inventory']
+    assert built['summary']['nodes'] == 1
+    assert built['summary']['resources'] == 1
+    resolved = fabric.resolve_path(inventory, 'docs', 'docs/README.md', now=1000.0)
+    assert resolved['node_id'] == 'home'
+    assert resolved['absolute'] == '/srv/docs/README.md'
+    assert resolved['access'][0]['kind'] == 'local'
+    center = fabric.resource_center(inventory, now=1000.0)
+    assert center['resource_center']['counts']['workspaces'] == 1

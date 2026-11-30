@@ -95,7 +95,10 @@ impl DistributedWorkspace {
                 format!("workspace {} has more than one primary binding", self.id),
             ));
         }
-        if self.bindings.len() > 1 && primaries == 0 && self.default_policy == PlacementMode::WorkspaceAffinity {
+        if self.bindings.len() > 1
+            && primaries == 0
+            && self.default_policy == PlacementMode::WorkspaceAffinity
+        {
             // Multiple bindings without a primary are still resolvable by
             // alias; only a bare relative path is ambiguous. That is refused
             // at resolution time, not here.
@@ -233,7 +236,11 @@ fn encode_path(relative: &str) -> String {
     if relative.is_empty() {
         return String::new();
     }
-    relative.split('/').map(encode_segment).collect::<Vec<_>>().join("/")
+    relative
+        .split('/')
+        .map(encode_segment)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn encode_segment(segment: &str) -> String {
@@ -271,9 +278,8 @@ fn decode_segment(segment: &str) -> Result<String> {
             index += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| {
-        FabricError::new(codes::PATH_INVALID, "resource URI is not valid UTF-8")
-    })
+    String::from_utf8(out)
+        .map_err(|_| FabricError::new(codes::PATH_INVALID, "resource URI is not valid UTF-8"))
 }
 
 fn hex(byte: u8) -> Result<u8> {
@@ -312,7 +318,10 @@ pub fn locate(
     let (node, resource) = inventory.resource(&binding.resource_id).ok_or_else(|| {
         FabricError::new(
             codes::UNKNOWN_RESOURCE,
-            format!("workspace binding {} names a missing resource", binding.alias),
+            format!(
+                "workspace binding {} names a missing resource",
+                binding.alias
+            ),
         )
     })?;
     if node.id != binding.node_id {
@@ -327,7 +336,10 @@ pub fn locate(
     if resource.kind != ResourceKind::Workspace {
         return Err(FabricError::new(
             codes::INVALID,
-            format!("workspace binding {} does not name a workspace resource", binding.alias),
+            format!(
+                "workspace binding {} does not name a workspace resource",
+                binding.alias
+            ),
         ));
     }
     let root = resource.workspace_root().ok_or_else(|| {
@@ -446,7 +458,10 @@ fn missing_reasons(
     now: f64,
 ) -> Result<Vec<String>> {
     let mut reasons = Vec::new();
-    if !resource.available.contains(&crate::capability::capability(WORKSPACE_READ)) {
+    if !resource
+        .available
+        .contains(&crate::capability::capability(WORKSPACE_READ))
+    {
         reasons.push("capability is not available now".to_string());
     }
     let granted = inventory.granted_capabilities_for_path(resource, relative, now)?;
@@ -497,7 +512,10 @@ pub fn resolve_uri(inventory: &Inventory, uri: &str, now: f64) -> Result<Resourc
         ));
     }
     let root = resource.workspace_root().ok_or_else(|| {
-        FabricError::new(codes::INVALID, format!("resource {resource_id} has no root"))
+        FabricError::new(
+            codes::INVALID,
+            format!("resource {resource_id} has no root"),
+        )
     })?;
     Ok(ResourcePath {
         node_id: node.id.clone(),
@@ -513,8 +531,7 @@ pub fn resolve_uri(inventory: &Inventory, uri: &str, now: f64) -> Result<Resourc
 /// True when two paths name the same underlying file storage, even from
 /// different nodes. A shared DolphinFS/NFS root is one authority, not a copy.
 pub fn same_storage(left: &ResourcePath, right: &ResourcePath) -> bool {
-    left.filesystem_id == right.filesystem_id
-        && same_absolute(&left.absolute, &right.absolute)
+    left.filesystem_id == right.filesystem_id && same_absolute(&left.absolute, &right.absolute)
 }
 
 pub fn same_absolute(left: &str, right: &str) -> bool {
@@ -557,7 +574,11 @@ pub fn capability_access(
                 "resource {} cannot {} at {}",
                 path.resource_id,
                 capability,
-                if path.relative.is_empty() { "/" } else { &path.relative }
+                if path.relative.is_empty() {
+                    "/"
+                } else {
+                    &path.relative
+                }
             ),
         );
         if capability.as_str() == crate::capability::WORKSPACE_WRITE && path.read_only {
@@ -631,7 +652,10 @@ mod tests {
         assert_eq!(backend.absolute, "/srv/mirror/shared.py");
         assert_eq!(mirror.absolute, "/srv/mirror/shared.py");
         assert_ne!(backend.filesystem_id, mirror.filesystem_id);
-        assert!(!same_storage(&backend.resource_path(), &mirror.resource_path()));
+        assert!(!same_storage(
+            &backend.resource_path(),
+            &mirror.resource_path()
+        ));
     }
 
     #[test]
@@ -639,14 +663,22 @@ mod tests {
         let inventory = fixture_inventory();
         let backend = resolve(&inventory, &workspace_id(), "backend/shared.py", now()).unwrap();
         let shared = resolve(&inventory, &workspace_id(), "shared/shared.py", now()).unwrap();
-        assert!(same_storage(&backend.resource_path(), &shared.resource_path()));
+        assert!(same_storage(
+            &backend.resource_path(),
+            &shared.resource_path()
+        ));
     }
 
     #[test]
     fn traversal_is_refused_before_lookup() {
         let inventory = fixture_inventory();
-        let error = resolve(&inventory, &workspace_id(), "backend/../../etc/passwd", now())
-            .unwrap_err();
+        let error = resolve(
+            &inventory,
+            &workspace_id(),
+            "backend/../../etc/passwd",
+            now(),
+        )
+        .unwrap_err();
         assert_eq!(error.code, codes::PATH_ESCAPE);
     }
 
@@ -704,7 +736,10 @@ mod tests {
         let inventory = fixture_inventory();
         let path = resolve(&inventory, &workspace_id(), "frontend/src/a b.ts", now()).unwrap();
         let uri = path.uri();
-        assert_eq!(uri, "tofu://node/frontend-server/workspace/frontend/src/a%20b.ts");
+        assert_eq!(
+            uri,
+            "tofu://node/frontend-server/workspace/frontend/src/a%20b.ts"
+        );
         let resolved = resolve_uri(&inventory, &uri, now()).unwrap();
         assert_eq!(resolved.node_id.as_str(), "frontend-server");
         assert_eq!(resolved.relative, "src/a b.ts");

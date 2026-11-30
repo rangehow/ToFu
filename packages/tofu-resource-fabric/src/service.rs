@@ -68,7 +68,11 @@ impl ServiceEntry {
                 ));
             }
         }
-        if self.dependencies.iter().any(|dependency| dependency == &self.id) {
+        if self
+            .dependencies
+            .iter()
+            .any(|dependency| dependency == &self.id)
+        {
             return Err(FabricError::new(
                 codes::INVALID,
                 format!("service {} depends on itself", self.id),
@@ -188,11 +192,10 @@ impl<'a> Topology<'a> {
                 .filter(|(_, degree)| **degree > 0)
                 .map(|(id, _)| id.to_string())
                 .collect();
-            return Err(FabricError::new(
-                codes::CYCLE,
-                "service dependencies contain a cycle",
-            )
-            .with_reasons(cycle));
+            return Err(
+                FabricError::new(codes::CYCLE, "service dependencies contain a cycle")
+                    .with_reasons(cycle),
+            );
         }
         Ok(order)
     }
@@ -341,7 +344,7 @@ mod tests {
     #[test]
     fn a_healthy_service_on_an_offline_node_is_not_reachable() {
         let inventory = crate::test_support::fixture_inventory();
-        let mut services = vec![service("inference", &[], Health::Healthy)];
+        let mut services = [service("inference", &[], Health::Healthy)];
         assert!(services[0].is_reachable(&inventory));
         services[0].node_id = NodeId::parse("backend-server").unwrap();
         let index = inventory

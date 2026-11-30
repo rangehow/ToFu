@@ -24,6 +24,13 @@ use crate::FORMAT_VERSION;
 
 const MAGIC: &[u8; 8] = b"TDBBLK01";
 const HEADER_BYTES: usize = 8 + 4 + 4;
+/// Seekable chunked Zstd loose block format (`version = 2`). Each 64 KiB
+/// logical chunk is compressed independently with Zstd level 1 and indexed by
+/// a trailing `chunk_count * 4` byte seek table before the CRC32C/BlockId
+/// footer, preserving O(1) single-pread random access for `HistorySourceHandle`.
+const COMPRESSED_BLOCK_VERSION: u32 = 2;
+const V2_HEADER_BYTES: usize = 8 + 4 + 4 + 4;
+const V2_CHUNK_BYTES: usize = 64 * 1024;
 const FOOTER_BYTES: usize = 4 + 32;
 /// Smallest loose block file the read path accepts (an empty payload).
 pub(crate) const MIN_BLOCK_FILE_BYTES: u64 = (HEADER_BYTES + FOOTER_BYTES) as u64;
@@ -850,16 +857,71 @@ impl Drop for BackgroundPackerRegistration {
     }
 }
 
+enum HistorySourceEncoding {
+    Raw,
+    ChunkedZstd { chunk_ends: Box<[u32]> },
+}
+
 /// Immutable source framing is checked when opening. Each point read still
 /// verifies its exact content ID. Handles share the existing cache budget at
 /// one slot per maximum-sized history block, and never retain full sources.
 struct HistorySourceHandle {
     file: crate::vfs::SharedReadFile,
     source_bytes: u32,
+    encoding: HistorySourceEncoding,
 }
 impl HistorySourceHandle {
-    fn read_exact_at(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
-        read_history_source_at(&self.file, offset, bytes)
+    fn read_payload_slice(&self, offset: u32, bytes: &mut [u8]) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        match &self.encoding {
+            HistorySourceEncoding::Raw => {
+                read_history_source_at(&self.file, HEADER_BYTES as u64 + u64::from(offset), bytes)
+            }
+            HistorySourceEncoding::ChunkedZstd { chunk_ends } => {
+                let start = offset as usize;
+                let end = start + bytes.len();
+                let first_chunk = start / V2_CHUNK_BYTES;
+                let last_chunk = (end - 1) / V2_CHUNK_BYTES;
+                let comp_start = if first_chunk == 0 {
+                    0usize
+                } else {
+                    chunk_ends[first_chunk - 1] as usize
+                };
+                let comp_end = chunk_ends[last_chunk] as usize;
+                let mut comp_buf = vec![0_u8; comp_end - comp_start];
+                read_history_source_at(
+                    &self.file,
+                    V2_HEADER_BYTES as u64 + comp_start as u64,
+                    &mut comp_buf,
+                )?;
+                let mut dest_pos = 0usize;
+                for chunk_idx in first_chunk..=last_chunk {
+                    let c_start = if chunk_idx == 0 {
+                        0usize
+                    } else {
+                        chunk_ends[chunk_idx - 1] as usize
+                    };
+                    let c_end = chunk_ends[chunk_idx] as usize;
+                    let expected_chunk_len = (self.source_bytes as usize
+                        - chunk_idx * V2_CHUNK_BYTES)
+                        .min(V2_CHUNK_BYTES);
+                    let chunk = decompress_block_chunk(
+                        &comp_buf[c_start - comp_start..c_end - comp_start],
+                        expected_chunk_len,
+                    )?;
+                    let chunk_logical_start = chunk_idx * V2_CHUNK_BYTES;
+                    let slice_start = start.saturating_sub(chunk_logical_start);
+                    let slice_end = (end - chunk_logical_start).min(expected_chunk_len);
+                    let copy_len = slice_end - slice_start;
+                    bytes[dest_pos..dest_pos + copy_len]
+                        .copy_from_slice(&chunk[slice_start..slice_end]);
+                    dest_pos += copy_len;
+                }
+                Ok(())
+            }
+        }
     }
 }
 fn read_history_source_at(
@@ -1329,12 +1391,111 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+thread_local! {
+    static BLOCK_COMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { std::cell::RefCell::new(None) };
+    static BLOCK_DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn parse_v2_seek_table(raw_table: &[u8], compressed_bytes: usize) -> io::Result<Box<[u32]>> {
+    if raw_table.is_empty() || raw_table.len() % 4 != 0 {
+        return Err(invalid_data("compressed loose block seek table malformed"));
+    }
+    let chunk_count = raw_table.len() / 4;
+    let mut chunk_ends = Vec::with_capacity(chunk_count);
+    let mut prev_end = 0usize;
+    for slot in raw_table.as_chunks::<4>().0 {
+        let end = u32::from_le_bytes(*slot) as usize;
+        if end <= prev_end || end > compressed_bytes {
+            return Err(invalid_data(
+                "compressed loose block seek table offsets are not strictly increasing",
+            ));
+        }
+        chunk_ends.push(end as u32);
+        prev_end = end;
+    }
+    if prev_end != compressed_bytes {
+        return Err(invalid_data(
+            "compressed loose block seek table does not match compressed byte length",
+        ));
+    }
+    Ok(chunk_ends.into_boxed_slice())
+}
+
+fn decompress_block_chunk(compressed: &[u8], expected_len: usize) -> io::Result<Vec<u8>> {
+    let decompressed = BLOCK_DECOMPRESSOR
+        .with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = zstd::bulk::Decompressor::new().ok();
+            }
+            match slot.as_mut() {
+                Some(decomp) => decomp.decompress(compressed, expected_len),
+                None => zstd::bulk::decompress(compressed, expected_len),
+            }
+        })
+        .map_err(|_| invalid_data("compressed loose block chunk failed to decompress"))?;
+    if decompressed.len() != expected_len {
+        return Err(invalid_data("compressed loose block chunk length mismatch"));
+    }
+    Ok(decompressed)
+}
+
+fn try_encode_v2_seekable_block(id: BlockId, payload: &[u8]) -> Option<Vec<u8>> {
+    let should_compress = (payload.starts_with(b"TDBHIS01") && payload.len() >= 256)
+        || (payload.len() >= V2_CHUNK_BYTES
+            && !payload.starts_with(b"TDBHLP01")
+            && !payload.starts_with(b"TDBSEG01"));
+    if !should_compress {
+        return None;
+    }
+    let chunk_count = payload.len().div_ceil(V2_CHUNK_BYTES);
+    let mut comp_buf = Vec::with_capacity(payload.len() / 2);
+    let mut chunk_ends = Vec::with_capacity(chunk_count);
+    let ok = BLOCK_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = zstd::bulk::Compressor::new(1).ok();
+        }
+        let comp = slot.as_mut()?;
+        for chunk in payload.chunks(V2_CHUNK_BYTES) {
+            let compressed = comp.compress(chunk).ok()?;
+            comp_buf.extend_from_slice(&compressed);
+            chunk_ends.push(u32::try_from(comp_buf.len()).ok()?);
+        }
+        Some(())
+    });
+    ok?;
+    let v2_total = V2_HEADER_BYTES + comp_buf.len() + chunk_count * 4 + FOOTER_BYTES;
+    let v1_total = HEADER_BYTES + payload.len() + FOOTER_BYTES;
+    if v2_total >= v1_total {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(v2_total);
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&COMPRESSED_BLOCK_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&(chunk_count as u32).to_le_bytes());
+    bytes.extend_from_slice(&comp_buf);
+    for end in chunk_ends {
+        bytes.extend_from_slice(&end.to_le_bytes());
+    }
+    let crc = crc32c::crc32c(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    bytes.extend_from_slice(&id.0);
+    Some(bytes)
+}
+
 fn encoded_block(id: BlockId, payload: &[u8]) -> io::Result<Vec<u8>> {
     if payload.len() > MAX_BLOCK_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "block exceeds 4 MiB",
         ));
+    }
+    if let Some(compressed) = try_encode_v2_seekable_block(id, payload) {
+        return Ok(compressed);
     }
     let mut bytes = Vec::with_capacity(HEADER_BYTES + payload.len() + FOOTER_BYTES);
     bytes.extend_from_slice(MAGIC);
@@ -3773,22 +3934,63 @@ impl BlockStore {
             }
             opened => opened?,
         };
-        let expected = HEADER_BYTES as u64 + u64::from(source_bytes) + FOOTER_BYTES as u64;
-        if file.len()? != expected {
+        let file_len = file.len()?;
+        if file_len < MIN_BLOCK_FILE_BYTES || file_len > MAX_BLOCK_FILE_BYTES {
             return Err(invalid_data("history payload source size mismatch"));
         }
         let mut header = [0_u8; HEADER_BYTES];
         read_history_source_at(&file, 0, &mut header)?;
-        let mut source_id = [0_u8; 32];
-        read_history_source_at(&file, expected - 32, &mut source_id)?;
-        if &header[..8] != MAGIC
-            || u32::from_le_bytes(header[8..12].try_into().unwrap()) != FORMAT_VERSION
-            || u32::from_le_bytes(header[12..16].try_into().unwrap()) != source_bytes
-            || source_id != source.0
-        {
+        if &header[..8] != MAGIC {
             return Err(invalid_data("history payload source witness mismatch"));
         }
-        let handle = Arc::new(HistorySourceHandle { file, source_bytes });
+        let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        if u32::from_le_bytes(header[12..16].try_into().unwrap()) != source_bytes {
+            return Err(invalid_data("history payload source witness mismatch"));
+        }
+        let mut source_id = [0_u8; 32];
+        read_history_source_at(&file, file_len - 32, &mut source_id)?;
+        if source_id != source.0 {
+            return Err(invalid_data("history payload source witness mismatch"));
+        }
+        let encoding = match version {
+            FORMAT_VERSION => {
+                let expected =
+                    HEADER_BYTES as u64 + u64::from(source_bytes) + FOOTER_BYTES as u64;
+                if file_len != expected {
+                    return Err(invalid_data("history payload source size mismatch"));
+                }
+                HistorySourceEncoding::Raw
+            }
+            COMPRESSED_BLOCK_VERSION => {
+                let expected_chunks = (source_bytes as usize).div_ceil(V2_CHUNK_BYTES);
+                if expected_chunks == 0 {
+                    return Err(invalid_data("history payload source witness mismatch"));
+                }
+                let table_bytes = expected_chunks * 4;
+                let min_v2 = (V2_HEADER_BYTES + table_bytes + FOOTER_BYTES) as u64;
+                if file_len <= min_v2 {
+                    return Err(invalid_data("history payload source size mismatch"));
+                }
+                let mut count_bytes = [0_u8; 4];
+                read_history_source_at(&file, HEADER_BYTES as u64, &mut count_bytes)?;
+                let chunk_count = u32::from_le_bytes(count_bytes) as usize;
+                if chunk_count != expected_chunks {
+                    return Err(invalid_data("history payload source witness mismatch"));
+                }
+                let compressed_bytes = (file_len - min_v2) as usize;
+                let table_offset = V2_HEADER_BYTES as u64 + compressed_bytes as u64;
+                let mut raw_table = vec![0_u8; table_bytes];
+                read_history_source_at(&file, table_offset, &mut raw_table)?;
+                let chunk_ends = parse_v2_seek_table(&raw_table, compressed_bytes)?;
+                HistorySourceEncoding::ChunkedZstd { chunk_ends }
+            }
+            _ => return Err(invalid_data("history payload source witness mismatch")),
+        };
+        let handle = Arc::new(HistorySourceHandle {
+            file,
+            source_bytes,
+            encoding,
+        });
         let mut cache = self
             .history_source_handles
             .lock()
@@ -3830,10 +4032,7 @@ impl BlockStore {
         };
         match opened {
             Ok(handle) => {
-                let result = handle.read_exact_at(
-                    HEADER_BYTES as u64 + u64::from(location.offset),
-                    &mut payload,
-                );
+                let result = handle.read_payload_slice(location.offset, &mut payload);
                 if let Err(error) = result {
                     self.history_source_handles
                         .lock()
@@ -4674,23 +4873,77 @@ impl BlockStore {
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         let payload_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-        if version != FORMAT_VERSION || HEADER_BYTES + payload_len + FOOTER_BYTES != bytes.len() {
-            return Err(invalid_data("block version or length mismatch"));
+        match version {
+            FORMAT_VERSION => {
+                if HEADER_BYTES + payload_len + FOOTER_BYTES != bytes.len() {
+                    return Err(invalid_data("block version or length mismatch"));
+                }
+                let crc_offset = HEADER_BYTES + payload_len;
+                let stored_crc =
+                    u32::from_le_bytes(bytes[crc_offset..crc_offset + 4].try_into().unwrap());
+                let _verify = crate::fsync_stats::StageTimer::diagnostic(
+                    crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY,
+                );
+                if crc32c::crc32c(&bytes[..crc_offset]) != stored_crc {
+                    return Err(invalid_data("block CRC32C mismatch"));
+                }
+                let stored_id = BlockId(bytes[crc_offset + 4..].try_into().unwrap());
+                let payload = &bytes[HEADER_BYTES..crc_offset];
+                if stored_id != id || BlockId::for_payload(payload) != id {
+                    return Err(invalid_data("block content hash mismatch"));
+                }
+                Ok(payload.to_vec())
+            }
+            COMPRESSED_BLOCK_VERSION => {
+                if payload_len == 0 || payload_len > MAX_BLOCK_BYTES {
+                    return Err(invalid_data("block version or length mismatch"));
+                }
+                let expected_chunks = payload_len.div_ceil(V2_CHUNK_BYTES);
+                let table_bytes = expected_chunks * 4;
+                let min_v2 = V2_HEADER_BYTES + table_bytes + FOOTER_BYTES;
+                if bytes.len() <= min_v2 {
+                    return Err(invalid_data("block version or length mismatch"));
+                }
+                let chunk_count = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+                if chunk_count != expected_chunks {
+                    return Err(invalid_data("block version or length mismatch"));
+                }
+                let crc_offset = bytes.len() - FOOTER_BYTES;
+                let stored_crc =
+                    u32::from_le_bytes(bytes[crc_offset..crc_offset + 4].try_into().unwrap());
+                let _verify = crate::fsync_stats::StageTimer::diagnostic(
+                    crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY,
+                );
+                if crc32c::crc32c(&bytes[..crc_offset]) != stored_crc {
+                    return Err(invalid_data("block CRC32C mismatch"));
+                }
+                let stored_id = BlockId(bytes[crc_offset + 4..].try_into().unwrap());
+                if stored_id != id {
+                    return Err(invalid_data("block content hash mismatch"));
+                }
+                let table_offset = crc_offset - table_bytes;
+                let compressed_bytes = table_offset - V2_HEADER_BYTES;
+                let chunk_ends =
+                    parse_v2_seek_table(&bytes[table_offset..crc_offset], compressed_bytes)?;
+                let comp_slice = &bytes[V2_HEADER_BYTES..table_offset];
+                let mut payload = Vec::with_capacity(payload_len);
+                let mut prev_end = 0usize;
+                for (chunk_idx, &end) in chunk_ends.iter().enumerate() {
+                    let end = end as usize;
+                    let expected_chunk_len =
+                        (payload_len - chunk_idx * V2_CHUNK_BYTES).min(V2_CHUNK_BYTES);
+                    let chunk =
+                        decompress_block_chunk(&comp_slice[prev_end..end], expected_chunk_len)?;
+                    payload.extend_from_slice(&chunk);
+                    prev_end = end;
+                }
+                if payload.len() != payload_len || BlockId::for_payload(&payload) != id {
+                    return Err(invalid_data("block content hash mismatch"));
+                }
+                Ok(payload)
+            }
+            _ => Err(invalid_data("block version or length mismatch")),
         }
-        let crc_offset = HEADER_BYTES + payload_len;
-        let stored_crc = u32::from_le_bytes(bytes[crc_offset..crc_offset + 4].try_into().unwrap());
-        let _verify = crate::fsync_stats::StageTimer::diagnostic(
-            crate::fsync_stats::STAGE_BLOCK_CONTENT_VERIFY,
-        );
-        if crc32c::crc32c(&bytes[..crc_offset]) != stored_crc {
-            return Err(invalid_data("block CRC32C mismatch"));
-        }
-        let stored_id = BlockId(bytes[crc_offset + 4..].try_into().unwrap());
-        let payload = &bytes[HEADER_BYTES..crc_offset];
-        if stored_id != id || BlockId::for_payload(payload) != id {
-            return Err(invalid_data("block content hash mismatch"));
-        }
-        Ok(payload.to_vec())
     }
 
     fn packed_filter_may_contain(&self, id: BlockId) -> io::Result<bool> {
@@ -6145,6 +6398,7 @@ mod tests {
                 entered,
                 release: Arc::clone(&release),
             })),
+            encoding: HistorySourceEncoding::Raw,
         });
         store
             .history_source_handles
@@ -6182,6 +6436,96 @@ mod tests {
         assert!(
             first.is_ok() && second.is_ok(),
             "both reads must enter I/O without serial source ownership"
+        );
+    }
+
+    #[test]
+    fn seekable_v2_loose_block_compresses_history_source_and_supports_random_access() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = BlockStore::initialize(directory.path()).unwrap();
+        let mut source = Vec::with_capacity(200 * 1024);
+        source.extend_from_slice(b"TDBHIS01");
+        let chunk_pattern = b"{\"role\":\"assistant\",\"content\":\"structured agent transcript turn with repeated metadata keys\"}\n";
+        while source.len() < 200 * 1024 {
+            let take = (200 * 1024 - source.len()).min(chunk_pattern.len());
+            source.extend_from_slice(&chunk_pattern[..take]);
+        }
+        let source_len = source.len() as u32;
+        let source_id = store.put_loose(&source).unwrap();
+        let path = store.path(source_id);
+        let on_disk_len = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            on_disk_len < (source.len() as u64) / 4,
+            "expected >=4x compression on seekable v2 history block, got {on_disk_len} vs {}",
+            source.len()
+        );
+
+        // Cold reopen verifies full-block v2 decode and CRC32C + BlockId checks.
+        let reopened = BlockStore::open(directory.path()).unwrap();
+        assert_eq!(reopened.get(source_id).unwrap(), source);
+
+        // Random-access slices: single chunk, cross-boundary, multi-chunk, and final partial chunk.
+        let slices: &[(u32, u32)] = &[
+            (16, 4096),
+            (65_000, 2_048),
+            (60_000, 75_000),
+            (source_len - 4_096, 4_096),
+        ];
+        for &(offset, length) in slices {
+            let expected = &source[offset as usize..(offset + length) as usize];
+            let loc = crate::history_payload::PayloadLocation {
+                source: source_id,
+                source_bytes: source_len,
+                offset,
+                length,
+            };
+            let actual = reopened
+                .read_history_location(BlockId::for_payload(expected), loc)
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(
+            reopened.history_source_handles.lock().unwrap().entries.len(),
+            1,
+            "history source handle should be reused across slices"
+        );
+
+        // Corrupting a compressed byte fails closed on both whole-block and slice reads.
+        let mut corrupted = std::fs::read(&path).unwrap();
+        corrupted[V2_HEADER_BYTES + 2] ^= 0x5a;
+        std::fs::write(&path, &corrupted).unwrap();
+        let loc0 = crate::history_payload::PayloadLocation {
+            source: source_id,
+            source_bytes: source_len,
+            offset: 16,
+            length: 4096,
+        };
+        let err = reopened
+            .read_history_location(BlockId::for_payload(&source[16..4112]), loc0)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            reopened.history_source_handles.lock().unwrap().entries.is_empty(),
+            "corrupted handle must be evicted on read failure"
+        );
+        let cold = BlockStore::open(directory.path()).unwrap();
+        assert_eq!(
+            cold.get(source_id).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Truncating the v2 file fails closed on both open_history_source and whole-block read.
+        std::fs::write(&path, &corrupted[..V2_HEADER_BYTES + 8]).unwrap();
+        assert_eq!(
+            cold.open_history_source(source_id, source_len)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            cold.get(source_id).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
         );
     }
 

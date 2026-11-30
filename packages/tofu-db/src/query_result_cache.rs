@@ -2,11 +2,18 @@
 //! nonblocking and exact across scope, schema, operation, payload and snapshot.
 //! PublishedQueryView supplies the current health/generation proof; this module
 //! never reads storage, grants admission or pins a root. A miss changes no answer.
+//!
+//! Uses a shared `RwLock` over an O(1) `HashMap` + CLOCK ring with an atomic
+//! `hot` bit and atomic hit/miss counters so concurrent readers perform zero
+//! writer locks and never contend with each other on cache hits.
 use crate::{entity::EntitySnapshot, protocol::Request, transaction_ir::IrResponse};
 use std::{
-    collections::BTreeMap,
+    collections::{HashMap, VecDeque},
     hash::{Hash, Hasher},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, RwLock,
+    },
 };
 
 const PROBATION_BUDGET_DIVISOR: usize = 64;
@@ -59,7 +66,7 @@ struct Entry {
     snapshot: EntitySnapshot,
     response: Arc<IrResponse>,
     bytes: usize,
-    hot: bool,
+    hot: AtomicBool,
 }
 impl Entry {
     fn matches(&self, key: Lookup<'_>) -> bool {
@@ -72,12 +79,10 @@ impl Entry {
 }
 #[derive(Default)]
 struct State {
-    entries: BTreeMap<u64, Entry>,
+    entries: HashMap<u64, Entry>,
+    clock: VecDeque<u64>,
     capacity: usize,
     bytes: usize,
-    cursor: u64,
-    hits: u64,
-    misses: u64,
     evictions: u64,
     probation: Vec<u64>,
     probation_observations: usize,
@@ -140,35 +145,49 @@ impl State {
         // equality and immutable response proof still decide every answer.
         seen
     }
-    fn remove(&mut self, key: u64) {
+    fn remove(&mut self, key: u64) -> bool {
         if let Some(entry) = self.entries.remove(&key) {
             self.bytes -= entry.bytes;
             self.evictions = self.evictions.saturating_add(1);
+            true
+        } else {
+            false
         }
     }
 }
 pub(crate) struct QueryResultCache {
-    state: Mutex<State>,
+    state: RwLock<State>,
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 impl QueryResultCache {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
-            state: Mutex::new(State {
+            state: RwLock::new(State {
                 capacity,
                 ..State::default()
             }),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
         }
     }
     pub(crate) fn configure(&self, capacity: usize) {
-        if let Ok(mut state) = self.state.lock() {
+        if let Ok(mut state) = self.state.write() {
             state.capacity = capacity;
             state.probation = Vec::new();
             state.probation_observations = 0;
             while state.bytes > state.result_capacity() {
-                let Some(key) = state.entries.first_key_value().map(|(key, _)| *key) else {
+                if let Some(key) = state.clock.pop_front() {
+                    state.remove(key);
+                } else if let Some(&key) = state.entries.keys().next() {
+                    state.remove(key);
+                } else {
                     break;
-                };
-                state.remove(key);
+                }
+            }
+            if state.entries.is_empty() {
+                state.clock.clear();
+                state.clock.shrink_to_fit();
             }
         }
     }
@@ -176,27 +195,27 @@ impl QueryResultCache {
         if !key.within_frame_bounds() {
             return None;
         }
-        let mut state = self.state.try_lock().ok()?;
+        let state = self.state.try_read().ok()?;
         if key.payload.len().saturating_add(key.operation.len()) > state.capacity / 16 {
             return None;
         }
         // A streaming first-use workload has no admitted results; skip hashing.
         if state.entries.is_empty() {
-            state.misses = state.misses.saturating_add(1);
+            self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let found = state
             .entries
-            .get_mut(&key.hash_key())
+            .get(&key.hash_key())
             .filter(|entry| entry.matches(key))
             .map(|entry| {
-                entry.hot = true;
+                entry.hot.store(true, Ordering::Relaxed);
                 (entry.snapshot, Arc::clone(&entry.response))
             });
         if found.is_some() {
-            state.hits = state.hits.saturating_add(1);
+            self.hits.fetch_add(1, Ordering::Relaxed);
         } else {
-            state.misses = state.misses.saturating_add(1);
+            self.misses.fetch_add(1, Ordering::Relaxed);
         }
         found
     }
@@ -217,7 +236,7 @@ impl QueryResultCache {
         if !key.within_frame_bounds() || response_len > crate::protocol::MAX_PAYLOAD_BYTES {
             return;
         }
-        let Ok(mut state) = self.state.try_lock() else {
+        let Ok(mut state) = self.state.try_write() else {
             return;
         };
         let Some(bytes) = MINIMUM_RESULT_ACCOUNTED_BYTES
@@ -260,29 +279,21 @@ impl QueryResultCache {
         {
             return;
         }
-        state.remove(hash); // A hash collision can evict, never return another key.
-                            // At most eight CLOCK probes; inability to cache never rejects a query.
-        for _ in 0..8 {
-            if state.bytes <= state.result_capacity().saturating_sub(bytes) {
-                break;
-            }
-            let key = state
-                .entries
-                .range((
-                    std::ops::Bound::Excluded(state.cursor),
-                    std::ops::Bound::Unbounded,
-                ))
-                .next()
-                .or_else(|| state.entries.first_key_value())
-                .map(|(key, _)| *key);
-            let Some(key) = key else {
+        let replaced = state.remove(hash); // A hash collision can evict, never return another key.
+        // At most eight CLOCK probes; inability to cache never rejects a query.
+        let mut probes = 0;
+        while state.bytes > state.result_capacity().saturating_sub(bytes) && probes < 8 {
+            let Some(candidate_key) = state.clock.pop_front() else {
                 break;
             };
-            state.cursor = key;
-            if state.entries.get(&key).is_some_and(|entry| entry.hot) {
-                state.entries.get_mut(&key).unwrap().hot = false;
+            let Some(entry) = state.entries.get(&candidate_key) else {
+                continue;
+            };
+            probes += 1;
+            if entry.hot.swap(false, Ordering::Relaxed) {
+                state.clock.push_back(candidate_key);
             } else {
-                state.remove(key);
+                state.remove(candidate_key);
             }
         }
         if state.bytes > state.result_capacity().saturating_sub(bytes) {
@@ -297,13 +308,22 @@ impl QueryResultCache {
             snapshot,
             response: Arc::new(response),
             bytes,
-            hot: true,
+            hot: AtomicBool::new(true),
         };
         state.entries.insert(hash, entry);
+        if !replaced {
+            state.clock.push_back(hash);
+        }
         state.bytes += bytes;
     }
+    pub(crate) fn capacity(&self) -> usize {
+        self.state
+            .try_read()
+            .map(|state| state.capacity)
+            .unwrap_or(0)
+    }
     pub(crate) fn metrics(&self) -> serde_json::Value {
-        let Ok(state) = self.state.try_lock() else {
+        let Ok(state) = self.state.try_read() else {
             return serde_json::json!({"available": false});
         };
         serde_json::json!({"available": true, "capacityBytes": state.capacity,
@@ -311,7 +331,7 @@ impl QueryResultCache {
             "probationAccountedBytes": state.probation_bytes(), "probationObservations": state.probation_observations,
             "probationWindowRequests": state.probation_window_requests(),
             "admissionDeferrals": state.admission_deferrals, "entries": state.entries.len(),
-            "lookupHits": state.hits, "lookupMisses": state.misses, "evictions": state.evictions})
+            "lookupHits": self.hits.load(Ordering::Relaxed), "lookupMisses": self.misses.load(Ordering::Relaxed), "evictions": state.evictions})
     }
 }
 

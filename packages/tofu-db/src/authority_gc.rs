@@ -2135,8 +2135,13 @@ mod tests {
     #[test]
     fn victim_bytes_bound_requires_repeatable_rounds() {
         let (vfs, mut database, first, key) = authority_with_orphan();
+        let mut incompressible = vec![0_u8; 1024 * 1024];
+        blake3::Hasher::new()
+            .update(b"victim_bytes_bound_orphan")
+            .finalize_xof()
+            .fill(&mut incompressible);
         let second = database
-            .write_orphan_block_for_test(&vec![3; 1024 * 1024])
+            .write_orphan_block_for_test(&incompressible)
             .unwrap();
         let budget = AuthorityGarbageCollectionBudget {
             maximum_victim_bytes: 1024 * 1024 + 60,

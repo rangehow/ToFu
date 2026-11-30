@@ -14,7 +14,7 @@ use uuid::Uuid;
 #[path = "authority_query_view.rs"]
 mod query_view;
 pub use query_view::PublishedQueryObserver;
-pub(crate) use query_view::PublishedQueryView;
+pub(crate) use query_view::{CachedQueryResult, PublishedQueryView};
 
 use crate::authority_gc::{
     AuthorityGarbageCollectionBudget, AuthorityGarbageCollectionMetrics,
@@ -2602,7 +2602,32 @@ impl AuthorityDatabase {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn acknowledge_search_dirty(
+        &mut self,
+        tenant_id: u64,
+        owner_user_id: u64,
+        tokens: &[crate::search_dirty::DirtyToken],
+    ) -> io::Result<usize> {
+        if tokens.is_empty() || tokens.len() > 2 {
+            return Err(invalid_input("invalid search dirty acknowledgement batch"));
+        }
+        self.acknowledge_search_dirty_inner(tenant_id, owner_user_id, tokens)
+    }
+
+    pub(crate) fn acknowledge_search_dirty_batch(
+        &mut self,
+        tenant_id: u64,
+        owner_user_id: u64,
+        tokens: &[crate::search_dirty::DirtyToken],
+    ) -> io::Result<usize> {
+        if tokens.is_empty() || tokens.len() > crate::search_dirty::DIRTY_BATCH * 2 {
+            return Err(invalid_input("invalid search dirty acknowledgement batch"));
+        }
+        self.acknowledge_search_dirty_inner(tenant_id, owner_user_id, tokens)
+    }
+
+    fn acknowledge_search_dirty_inner(
         &mut self,
         tenant_id: u64,
         owner_user_id: u64,
@@ -2612,9 +2637,6 @@ impl AuthorityDatabase {
             CONVERSATION_SEARCH_DIRTY_NAMESPACE, TURN_SEARCH_DIRTY_NAMESPACE,
         };
 
-        if tokens.is_empty() || tokens.len() > 2 {
-            return Err(invalid_input("invalid search dirty acknowledgement batch"));
-        }
         let mut transaction = self.begin(tenant_id, owner_user_id)?;
         let mut acknowledged = 0usize;
         for token in tokens {

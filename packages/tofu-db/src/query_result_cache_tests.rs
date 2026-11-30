@@ -54,7 +54,7 @@ fn query_result_cache_exact_identity_generation_and_collision_proof() {
     let hash = Lookup::from(&request).hash_key();
     cache
         .state
-        .lock()
+        .write()
         .unwrap()
         .entries
         .get_mut(&hash)
@@ -117,7 +117,7 @@ fn query_result_cache_contention_and_poison_are_optional_misses() {
     let cache = Arc::new(QueryResultCache::new(65536));
     let request = request("key");
     put(&cache, &request, 1);
-    let lock = cache.state.lock().unwrap();
+    let lock = cache.state.write().unwrap();
     let worker_cache = cache.clone();
     let (done, result) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
@@ -135,9 +135,24 @@ fn query_result_cache_contention_and_poison_are_optional_misses() {
     drop(lock);
     worker.join().unwrap();
     assert!(answer.unwrap());
+    // Concurrent shared reads succeed while another reader holds the read lock.
+    let read_guard = cache.state.read().unwrap();
+    let hits: usize = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let cache = cache.clone();
+                scope.spawn(move || {
+                    usize::from(cache.get((&self::request("key")).into(), snapshot(1)).is_some())
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).sum()
+    });
+    drop(read_guard);
+    assert_eq!(hits, 8);
     let poisoned = cache.clone();
     assert!(std::thread::spawn(move || {
-        let _guard = poisoned.state.lock().unwrap();
+        let _guard = poisoned.state.write().unwrap();
         panic!("cache-only poison");
     })
     .join()
@@ -281,7 +296,7 @@ fn query_result_cache_probation_has_exact_capacity_and_false_positives_never_ans
     let cache = QueryResultCache::new(65536);
     let first = request("first");
     put(&cache, &first, 1);
-    cache.state.lock().unwrap().probation.fill(u64::MAX);
+    cache.state.write().unwrap().probation.fill(u64::MAX);
     let other = request("false-positive");
     assert!(cache.get((&other).into(), snapshot(1)).is_none());
     cache.insert(

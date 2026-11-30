@@ -592,6 +592,10 @@ impl MaintenanceScheduler {
         }
     }
 
+    pub(crate) fn signal_stop(&self) {
+        let _ = request_stop(&self.shared);
+    }
+
     pub fn stop_and_join(&self) -> io::Result<MaintenanceMetrics> {
         if !request_stop(&self.shared) {
             return Err(io::Error::other("maintenance scheduler state is poisoned"));

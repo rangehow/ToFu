@@ -214,6 +214,52 @@ pub struct AuthenticatedScope {
     pub tenant_id: Option<u64>,
 }
 
+/// Zero-allocation admission check for borrowed single-frame queries (cache hits
+/// and non-blocking inline published reads). Mirrors `admit_request` exactly.
+pub(crate) fn admit_borrowed_query<'a>(
+    owner_id: u64,
+    tenant_id: Option<u64>,
+    schema_id: u32,
+    operation: &'a str,
+    payload_len: usize,
+    deadline_unix_ms: u64,
+    negotiated: NegotiatedProtocol,
+    authenticated_scope: AuthenticatedScope,
+    now_unix_ms: u64,
+) -> Option<(AdmittedOperation<'a>, u64)> {
+    if operation.is_empty()
+        || operation.len() > crate::protocol::MAX_OPERATION_BYTES
+        || payload_len > crate::protocol::MAX_PAYLOAD_BYTES
+    {
+        return None;
+    }
+    if negotiated.protocol_version != PROTOCOL_VERSION
+        || schema_id != negotiated.schema_id
+        || schema_id != STORAGE_SCHEMA_VERSION
+        || owner_id != authenticated_scope.owner_id
+        || tenant_id != authenticated_scope.tenant_id
+    {
+        return None;
+    }
+    let mut remaining_millis = deadline_unix_ms
+        .checked_sub(now_unix_ms)
+        .filter(|remaining| *remaining > 0)?;
+    let admitted_op = match storage_operation(operation) {
+        Some(metadata) => AdmittedOperation::catalog(metadata),
+        None if is_plugin_row_operation(operation) => {
+            AdmittedOperation::synthetic_plugin(operation, false)
+        }
+        None => return None,
+    };
+    if admitted_op.kind != StorageOperationKind::Query {
+        return None;
+    }
+    if let Some(timeout_millis) = admitted_op.transaction_timeout_millis {
+        remaining_millis = remaining_millis.min(timeout_millis);
+    }
+    Some((admitted_op, remaining_millis))
+}
+
 pub fn admit_request<'request>(
     request: &'request Request,
     negotiated: NegotiatedProtocol,

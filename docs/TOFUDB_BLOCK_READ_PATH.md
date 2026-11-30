@@ -60,6 +60,15 @@ Source length, framed format and footer ID are checked on opening. Every
 payload still checks its offset/length bound and exact content ID. Truncation,
 read errors and corruption invalidate the cached source handle; routing still
 verifies published source membership and alternative-copy fallback.
+
+Loose blocks at or above 4 KiB may be written as `TDBBLK01` version 2 seekable
+64 KiB chunked Zstd files with a trailing seek table, and packed payload
+segments as `TDBSEG01` version 2 with per-entry Zstd level-1 compression
+(bit 31 length flag, skipping already-compressed `TDBHLP01` and nested
+`TDBSEG01`). `HistorySourceHandle` loads the v2 seek table at open and serves
+random sub-range reads by decompressing only the intersecting 64 KiB chunk(s)
+while keeping exact BLAKE3/CRC32C verification and full backward compatibility
+with v1 loose blocks and v1 payload segments.
 Positioned source-read timers also include the small framing reads at open;
 source-file wait timers belong only to the cursor fallback. Other VFS and
 caller admission bounds, prepared snapshot pins and authority fences remain.

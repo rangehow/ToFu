@@ -44,6 +44,7 @@ impl Template {
                 blocks: ReplicaBlockIo {
                     blocks: engine.block_store_shared(),
                     restart_required: engine.restart_flag(),
+                    cache_only: false,
                 },
                 captured: database.current_snapshot(),
                 authority_uuid: engine.state().authority_uuid,
@@ -95,11 +96,23 @@ impl Template {
         let _clone = crate::fsync_stats::StageTimer::diagnostic(
             crate::fsync_stats::STAGE_PUBLISHED_READ_CLONE,
         );
-        Ok(EntityDatabase {
+        Ok(self.build_with_pin(Some(Arc::new(pin)), false))
+    }
+
+    /// Builds a zero-pin, non-blocking cache-only view strictly bounded by a
+    /// `PublishedEntityReads::state` read guard. Any page miss or block read
+    /// returns `WouldBlock` without touching disk or taking blocking locks.
+    fn build_cache_only(&self) -> EntityDatabase {
+        self.build_with_pin(None, true)
+    }
+
+    fn build_with_pin(&self, replica_pin: Option<Arc<SnapshotPin>>, cache_only: bool) -> EntityDatabase {
+        EntityDatabase {
             persona: EntityPersona::Replica(ReplicaCore {
                 blocks: ReplicaBlockIo {
                     blocks: Arc::clone(&self.core.blocks.blocks),
                     restart_required: Arc::clone(&self.core.blocks.restart_required),
+                    cache_only,
                 },
                 captured: self.core.captured,
                 authority_uuid: self.core.authority_uuid,
@@ -110,7 +123,7 @@ impl Template {
             page_cache: Arc::clone(&self.page_cache),
             compaction_hints: Arc::clone(&self.compaction_hints),
             tombstone_reclaim_override: self.tombstone_reclaim_override,
-            replica_pin: Some(Arc::new(pin)),
+            replica_pin,
             query_publisher: None,
             overlay: Arc::new(RwLock::new(self.overlay.clone())),
             overlay_trigger_bytes: std::sync::atomic::AtomicUsize::new(self.overlay_trigger_bytes),
@@ -129,7 +142,7 @@ impl Template {
             background_merge_chunk_entries_adaptive: std::sync::atomic::AtomicUsize::new(
                 EntityDatabase::MERGE_CHUNK_ENTRIES_INITIAL,
             ),
-        })
+        }
     }
 }
 
@@ -196,6 +209,35 @@ impl PublishedEntityReads {
             return None;
         }
         Some(use_snapshot(template.core.captured))
+    }
+
+    /// Runs `use_db` against a zero-pin, non-blocking cache-only view of the
+    /// healthy current snapshot while holding the publication read guard.
+    /// Returns `None` if disabled, unhealthy, or any non-blocking lock contends.
+    pub(crate) fn with_healthy_cache_only<T>(
+        &self,
+        use_db: impl FnOnce(EntitySnapshot, EntityDatabase) -> T,
+    ) -> Option<T> {
+        if self.disabled.load(Ordering::Acquire) || !self.promote_acknowledged(false) {
+            return None;
+        }
+        let state = self.state.try_read().ok()?;
+        let template = state.as_ref()?;
+        if template.core.blocks.check_live().is_err()
+            || template.pins.is_poisoned()
+            || template
+                .wal_barrier
+                .as_ref()
+                .is_some_and(|barrier| !barrier.try_healthy())
+        {
+            return None;
+        }
+        let snapshot = template.core.captured;
+        let db = template.build_cache_only();
+        let out = use_db(snapshot, db);
+        drop(state);
+        self.successful_reads.fetch_add(1, Ordering::Relaxed);
+        Some(out)
     }
 
     pub(crate) fn try_build(&self) -> Option<io::Result<EntityDatabase>> {
@@ -272,12 +314,32 @@ impl PublishedEntityReads {
             return true;
         };
         let snapshot = template.core.captured;
-        let replaced = match self.state.write() {
-            Ok(mut state) => state.replace(template),
-            Err(_) => {
-                drop(staged);
-                self.disable();
-                return false;
+        let replaced = if blocking {
+            match self.state.write() {
+                Ok(mut state) => state.replace(template),
+                Err(_) => {
+                    drop(staged);
+                    self.disable();
+                    return false;
+                }
+            }
+        } else {
+            match self.state.try_write() {
+                Ok(mut state) => state.replace(template),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    // Put the newest back at the front so nothing is lost on
+                    // a contended non-blocking attempt.
+                    staged.pending.push_front((template, pin));
+                    for entry in superseded.into_iter().rev() {
+                        staged.pending.push_front(entry);
+                    }
+                    return false;
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    drop(staged);
+                    self.disable();
+                    return false;
+                }
             }
         };
         staged.readable = Some(snapshot);

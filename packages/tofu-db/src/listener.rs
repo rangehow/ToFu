@@ -292,6 +292,19 @@ impl LoopbackServer {
             authenticator.scope(),
             stopping.clone(),
         );
+        let published_search = search_projection
+            .as_ref()
+            .map(|projection| {
+                let guard = projection
+                    .lock()
+                    .map_err(|_| io::Error::other("search projection poisoned"))?;
+                let view = guard.published_view();
+                if let Some(queries) = &published_queries {
+                    view.configure_cache_capacity(queries.query_cache_capacity());
+                }
+                Ok::<_, io::Error>(view)
+            })
+            .transpose()?;
         loop {
             match parent_lease_alive() {
                 Ok(true) => {}
@@ -341,6 +354,7 @@ impl LoopbackServer {
                     let database = Arc::clone(&database);
                     let authority_admission = Arc::clone(&authority_admission);
                     let published_queries = published_queries.clone();
+                    let published_search = published_search.clone();
                     let search_projection = search_projection.clone();
                     let authenticator = Arc::clone(&authenticator);
                     let frame_budget = frame_budget.clone();
@@ -372,6 +386,10 @@ impl LoopbackServer {
                                     .with_rotation_barrier(rotation_barrier);
                                     let stores = match published_queries {
                                         Some(view) => stores.with_published_queries(view),
+                                        None => stores,
+                                    };
+                                    let stores = match published_search {
+                                        Some(view) => stores.with_published_search(view),
                                         None => stores,
                                     };
                                     match &wal_barrier {

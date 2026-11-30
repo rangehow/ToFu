@@ -48,10 +48,17 @@ bytes and non-increasing keys. Legacy input follows the same value, ordering
 and original version checks. Compression cannot admit an unbounded expanded
 key set into the decoded cache.
 
-Decoded-cache charge is the maximum of the preceding encoded-size estimate
-and the actual owned node, entry-vector, key, value and directory allocations,
-plus the existing entry overhead. Zero-capacity eviction still releases roots.
-No resident worker, queue, background sampler or durable namespace is added.
+Decoded pages materialize into two-allocation contiguous boxed arenas
+(`LeafPage { data: Box<[u8]>, slots: Box<[LeafSlot]> }` with 16-byte slots
+using `u16::MAX` as the tombstone sentinel, and
+`InternalPage { level, data: Box<[u8]>, slots: Box<[InternalSlot]> }`) via a
+single-pass decoder using `extend_from_within` and inline sort validation.
+Point lookups, forward/reverse range scans and OCC range version checks binary
+search directly over `slots`. Decoded-cache residency accounts for the actual
+contiguous arena bytes (`data.len() + slots_bytes + struct_size`) plus entry
+overhead (replacing the earlier 4x decoded-expansion overestimate).
+Zero-capacity eviction still releases roots. No resident worker, queue,
+background sampler or durable namespace is added.
 
 ## Durability, compatibility and lifecycle
 

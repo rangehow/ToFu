@@ -447,4 +447,61 @@ checkpoint、离线校验各阶段和嵌入式逐驱动关闭。解码另计尝�
 减少终态提交的跨语言/存储往返，但须保留旧状态索引、事务、FIFO、回执及
 提交后可见语义；不能仅凭少分配证明整体性能改善。
 
+## 核心引擎六阶段低层优化：存储效率、全场景性能与稳定性（2026-11-30）
+
+**问题。** 在同卷 ext4/tmpfs 严格持久化（`Strict` `fdatasync`）对照中，基线 TofuDB 相比 SQLite Sidecar 与原生进程内 SQLite（RawSQLite）仍存在六类结构性瓶颈：
+1. 关闭与恢复：后台驱动串行轮询 sleep 退出，权威库与检索投影串行 checkpoint，overlay 重放重复写入覆盖键；
+2. ext4 严格写放大与串行排队：WAL 每次追加触发 ext4 文件扩展元数据同步，无竞争写入仍入 FIFO 队列，检索索引逐会话 `fdatasync` 且批量 ACK 缺失，备份复制无节流线程风暴；
+3. 磁盘占用膨胀（基线 368.0 MiB ext4 / 290.5 MiB tmpfs）：检索投影关闭了写 overlay，payload segment 与大 loose/history block 未压缩；
+4. 内存数据结构与页解码：CoW AVL 树指针追逐深，实体页解码每条记录多次堆分配且缓存计费被 4× 虚高估计；
+5. 读热路径与序列化：`QueryResultCache` 使用互斥 `Mutex<BTreeMap>`，常规查询全部跨 watchdog worker 通道且 `conversation.list`/`get`/`count`、`record.list` 未纳入快照认证复用，JSON 编码重复 `to_vec` 测长；
+6. 检索热路径：`conversation.search` 独占粗粒度 `Mutex<TurnSearchProjection>`，每次翻页打开 3 个事务、为全部 bloom 拒绝的 header 分配 `String`、无快照认证复用。
+
+**决定（六阶段提交 `2d64136e..2dddcada`，实测发布构建 `source_sha256 = e91b406acf1289045885629c8233bd605474421817cf710c44cf5c4597ee4ab2`；后续仅补充测试夹具与 `#[cfg(test)]` 清理，最终交付构建 `source_sha256 = 4891ee4b4a4c436d49d4990d19cf6e2c4fe1e323a8f9972d3ee880a3aa6240cd`）。**
+1. **并发停机与快速重开**（`embed.rs`, `daemon.rs`, `wal.rs`, `maintenance.rs`, `entity_overlay.rs`）：全部后台驱动先并行 `signal_stop()` 再以 Condvar/park 退出；`authority_checkpoint` 与 `search_checkpoint` 通过 `std::thread::scope` 并行执行；overlay 重放改用零分配去重 `visit_overlay_delta` + `apply_replayed_latest`。
+2. **ext4 WAL 预分配与并发写路径**（`vfs.rs`, `wal.rs`, `authority_admission.rs`, `turn_search_worker.rs`, `backup_copy.rs`）：ext4 1–4 MiB 几何零预分配 WAL（封口/关闭时精确裁剪尾部），`AuthorityAdmission::try_enter_or_enqueue` 无竞争内联入队，检索批同步合并为单次覆盖 `Strict` `fdatasync` + `acknowledge_search_dirty_batch`，备份复制改为惰性限流池。
+3. **存储效率与向后兼容 v2 压缩**（`turn_search_projection.rs`, `payload_segment.rs`, `block.rs`, `entity_overlay.rs`）：重开检索投影写 overlay；`TDBSEG01` v2 按条 Zstd-1 压缩（跳过 `TDBHLP01`/`TDBSEG01`）；`TDBBLK01` v2 可寻址 64 KiB 分块 Zstd 压缩并附尾寻址表，保持 `HistorySourceHandle` O(1) 随机 `pread`；WAL overlay delta 在 >= 4 KiB 物理块阈值透明 Zstd-1 压缩（小事务免除写锁内压缩 CPU）。
+4. **CoW B-Tree overlay 与扁平竞技场实体页**（`entity_overlay_index.rs`, `entity.rs`, `entity_page_codec.rs`）：用持久化 CoW B-Tree（`B=16`，精确 `Index::node_bytes`）替代 AVL；解码实体页扁平化为 2 次分配的连续 `Box<[u8]>` + 16B `LeafSlot`/`InternalSlot` 竞技场，单遍 `extend_from_within` 解码、O(log N) 二分扫描与精确缓存计费。
+5. **无锁共享读缓存、非阻塞内联发布读与单遍 JSON 编码**（`query_result_cache.rs`, `embed.rs`, `embed_ffi.rs`, `entity_query_view.rs`, `transaction_ir.rs`, `turn.rs`, `response_json.rs`, `lib/agent_core/storage_json.py`）：`QueryResultCache` 升级为 `RwLock<HashMap + VecDeque CLOCK>` + 原子 `hot` 位与计数器；零分配 `admit_borrowed_query` 与内联非阻塞无 pin `try_inline_query_json` 覆盖 9 个热读操作（冷页/外部 blob/竞争时无损回退 watchdog worker）；`JsonByteCounter` 与 `EncodedArrayBuilder` 消除临时 `to_vec`。
+6. **并发发布检索与精确快照复用**（`turn_search_runtime.rs`, `turn_search_query.rs`, `semantic_executor.rs`, `server.rs`, `listener.rs`）：新增 `PublishedSearchView` 复用 `PublishedEntityReads` + `QueryResultCache`，以无锁 `SearchInvalidations::pending` 守卫保证任意新写立即失效并报告 `"indexing"`；冷检索合并覆盖度为单事务、增加零分配 `decode_header_with_bloom_precheck` 与 ASCII 零分配小写/摘要快路径。
+
+**被否决的替代方案。** 全部拒绝：放宽 `Strict` `fdatasync` 或跳过 CRC32C/BLAKE3 校验（破坏持久化与完整性）；放松 OCC 串行化或跳过 owner/tenant 边界（破坏隔离）；新增调优超参或按硬件限制并发（违反设计原则 3、5）；直接整块压缩 loose history block 导致随机读取 O(N) 全块解压（改为 64 KiB 可寻址分块 v2）；在无锁路径持有永久快照 pin（保留零 pin + 非阻塞回退）。
+
+**源指纹固定 Release 实测结果（`--scale small`，Strict 持久化，同一宿主机无重叠编译）。**
+
+1. **ext4 嵌入式三引擎对照（p50 / p99，单位 ms）：**
+
+| 工作负载 | 基线 TofuDB | 优化 TofuDB (V6) | SQLite Sidecar | RawSQLite | vs 基线 | vs SQLite | vs RawSQLite |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `record_put_burst` | 25.03 / 58.43 | **8.32 / 16.77** | 25.11 / 58.21 | 25.06 / 58.47 | **3.01×** | **3.02×** | **3.01× (p99 3.49×)** |
+| `record_get_points` | 0.073 / 0.139 | **0.039 / 0.081** | 0.443 / 0.700 | 0.021 / 0.061 | **1.88×** | **11.37×** | 0.53× |
+| `conversation_create_burst` | 25.08 / 125.4 | **8.33 / 41.40** | 16.83 / 83.34 | 8.36 / 21.36 | **3.01×** | **2.02×** | **1.00×** |
+| `sidebar_list_page` | 0.605 / 1.001 | **0.128 / 0.145** | 1.215 / 2.548 | 0.278 / 0.329 | **4.73×** | **9.49×** | **2.17× (p99 2.27×)** |
+| `conversation_open` | 0.088 / 0.132 | **0.020 / 0.253** | 0.481 / 0.998 | 0.039 / 0.057 | **4.32×** | **23.52×** | **1.93×** |
+| `turn_append_burst` | 25.06 / 75.20 | **8.33 / 26.26** | 17.03 / 100.2 | 8.48 / 62.41 | **3.01×** | **2.04×** | **1.02× (p99 2.38×)** |
+| `conversation_search` | 1.633 / 1.896 | **0.074 / 0.109** | 5.253 / 7.273 | 0.264 / 0.298 | **21.95×** | **70.62×** | **3.55× (p99 2.74×)** |
+| `mixed_80_10_10` | 0.146 / 61.26 | **0.051 / 7.23** | 0.443 / 11.40 | 0.020 / 7.90 | **2.89× (p99 8.48×)** | **8.75×** | p99 **1.09×** |
+| `open_windowed_long_history` | 0.121 / 0.198 | **0.115 / 0.141** | 1.235 / 2.783 | 0.061 / 0.078 | **1.06×** | **10.78×** | 0.53× |
+| `sidebar_with_history` | 0.731 / 1.122 | **0.051 / 0.114** | 1.232 / 2.491 | 0.124 / 0.297 | **14.24×** | **24.00×** | **2.41× (p99 2.62×)** |
+| `transcript_bulk_hydration` | 9.640 / 61.23 | **1.272 / 20.75** | 19.28 / 23.01 | 1.825 / 2.125 | **7.58×** | **15.16×** | **1.43×** |
+| `concurrent_read` (1W+4R) | 0.298 / 1.511 | **0.332 / 1.679** | 2.442 / 28.07 | 0.253 / 4.705 | 0.90× | **7.37× (p99 16.7×)** | p99 **2.80×** |
+| `swarm_write` (4W+2R) | 50.56 / 133.1 | **16.72 / 85.42 (199 agg op/s)** | 18.56 / 152.0 (148 agg op/s) | 10.44 / 860.5 (40 agg op/s) | **3.02×** | **1.34× 吞吐 / 1.78× p99** | **4.98× 吞吐 / 10.07× p99** |
+| `turn_append_large` (256 KiB) | 49.98 / 350.1 | **8.28 / 18.22** | 27.16 / 162.7 | 15.03 / 163.8 | **6.04× (p99 19.2×)** | **3.28× (p99 8.93×)** | **1.81× (p99 8.99×)** |
+| `maintenance_reopen` | 56.31 / 57.25 | **42.07 / 49.91** | 578.8 / 617.1 | 0.641 / 0.834 | **1.34×** | **13.76×** | 0.02× |
+| `crash_recovery` | 742.1 / 792.8 | **160.0 / 182.2** | 592.7 / 600.3 | 57.76 / 61.27 | **4.64×** | **3.71×** | 0.36× |
+
+2. **tmpfs 嵌入式三引擎对照关键点：** TofuDB 对 SQLite Sidecar **16/16 全胜**（1.57×–35.14×），其中 `conversation_search` 1.613 → **0.073 ms（22.1× vs 基线，33.3× vs SQLite，3.62× 快于 RawSQLite FTS5）**，`conversation_open` **0.014 ms（35.1× vs SQLite，4.21× 快于 RawSQLite）**，`sidebar_list_page` **0.126 ms（1.50× 快于 RawSQLite）**，`maintenance_reopen` **17.97 ms（关停 p50 4.32 ms vs SQLite 164.4 ms）**，`crash_recovery` 648.6 → **62.5 ms（10.38×）**。
+
+3. **ext4 守护进程（`--native-client application`）与真实 SIGKILL 宪章见证（`--charter-witnesses all`）：**
+   - 对 SQLite Sidecar **16/16 全胜**：真实进程 `SIGKILL` `crash_recovery` **92.4 ms** vs 636.7 ms（**6.89×**），`maintenance_reopen` **32.4 ms** vs 615.1 ms（**19.0×**，首读 3.99 ms vs 89.7 ms），`conversation_search` **0.697 ms（稳定耗时 0.8s）** vs 3.138 ms（稳定耗时 10.0s）。
+   - `volume_recovery`（3 轮真实 `SIGKILL`）：**603/603 已确认写入零丢失**，重开 `[55.3, 92.5, 56.6] ms`（中位 **56.6 ms**）vs SQLite `[501.3, 474.9, 569.1] ms`（**8.86×**）。
+   - `history_sweep`：`open_windowed_long_history` 400/800/1600 轮持平 `[0.326, 0.345, 0.333] ms`（O(1)），`sidebar_with_history` 10/20/40 轮持平 `[0.223, 0.246, 0.227] ms` vs SQLite 线性涨至 `1.922 ms`（**8.5×**）。
+   - `horizontal_scaling` & `distracted_cohorts`：4 并发读下写延迟稳定 `8.69–8.88 ms`（SQLite 退化至 `17.08 ms`），LLC 内存带宽压力下写入稳定 `8.34 ms`。
+
+4. **存储占用与独立进程物理写放大：**
+   - **磁盘占用**：ext4 **368.04 → 65.20 MiB（缩小 5.64×**，其中权威库 50.2M、投影 15.0M；SQLite Sidecar 59.54 MiB，RawSQLite 19.22 MiB）；tmpfs **290.49 → 53.10 MiB（缩小 5.47×，小于 SQLite Sidecar 57.33 MiB）**。
+   - **物理写放大（单引擎独立进程测量）**：ext4 嵌入式单引擎 TofuDB **319.9 MiB**（基线 1,481.7 MiB，降幅 **4.63×**），ext4 守护进程 TofuDB **202.7 MiB** vs SQLite Sidecar **632.6 MiB（少写 3.12×，逼近无备份无检索投影无收据的 RawSQLite 195.5 MiB）**。
+
+**验证范围与限制。** 全量原生测试通过：**2,725/2,725 单元测试**（55 现有忽略）+ **41/41 进程级集成测试**（含 10/10 确定性 VFS 故障矩阵明文+静态加密共 2,400+ 用例、`authority_gc_process`、`daemon_process`、`large_turn_restart_recovery`、`online_backup_process`、`online_gc_process`、`startup_integrity`、`verify_process`）以及 Python `tests/tofudb/`、`tests/storage/` 与 `tests/meta/test_hardware_never_limits_work.py`。单机基准与真实 SIGKILL 见证不冒充断电或跨主机容灾认证；RawSQLite 为进程内裸库对照（无内容寻址历史、备份、收据与独立检索投影）。
+
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

@@ -781,6 +781,35 @@ fn run_wal_barrier(vfs: Arc<dyn Vfs>, barrier: WalBarrier, interval: Duration) {
     run_wal_barrier_with_sync_hook(vfs, barrier, interval, || {});
 }
 
+/// Geometric pre-allocation target for an active WAL file: starts at 1 MiB and
+/// grows in 1..4 MiB steps so `fdatasync` on filesystems like ext4 flushes data
+/// blocks directly instead of forcing a metadata journal commit on every append.
+fn next_prealloc_target(current_allocated: u64, required_end: u64) -> u64 {
+    const MIN_CHUNK: u64 = 1024 * 1024;
+    const MAX_CHUNK: u64 = 4 * 1024 * 1024;
+    let step = current_allocated.clamp(MIN_CHUNK, MAX_CHUNK);
+    let mut target = current_allocated.saturating_add(step);
+    if target < required_end {
+        target = required_end.div_ceil(MIN_CHUNK).saturating_mul(MIN_CHUNK);
+    }
+    target
+}
+
+/// Best-effort zero-initialized pre-extension: failures (such as ENOSPC or VFSes
+/// that do not preallocate) leave the file untouched so ordinary exact-size
+/// writes proceed without weakening admission or fault guarantees.
+fn ensure_wal_preallocated(file: &mut dyn VfsFile, allocated_len: &mut u64, required_end: u64) {
+    if required_end <= *allocated_len {
+        return;
+    }
+    let target = next_prealloc_target(*allocated_len, required_end);
+    if let Ok(new_len) = file.preallocate_zeroed(target) {
+        if new_len > *allocated_len {
+            *allocated_len = new_len;
+        }
+    }
+}
+
 // The hook makes the notification window after a real sync deterministic in
 // tests. The production closure is empty and is eliminated during compilation.
 fn run_wal_barrier_with_sync_hook(
@@ -790,7 +819,7 @@ fn run_wal_barrier_with_sync_hook(
     mut after_sync: impl FnMut(),
 ) {
     crate::fsync_stats::set_current_component(crate::fsync_stats::COMPONENT_WAL_BARRIER);
-    let mut handle: Option<(PathBuf, Box<dyn VfsFile>)> = None;
+    let mut handle: Option<(PathBuf, Box<dyn VfsFile>, u64)> = None;
     loop {
         let (path, requested_len, synced_len, stop, failed, frames) = match barrier.state.lock() {
             Ok(mut state) => {
@@ -823,22 +852,24 @@ fn run_wal_barrier_with_sync_hook(
             let result = (|| -> io::Result<()> {
                 if handle
                     .as_ref()
-                    .is_none_or(|(handle_path, _)| *handle_path != path)
+                    .is_none_or(|(handle_path, _, _)| *handle_path != path)
                 {
-                    handle = Some((
-                        path.clone(),
-                        vfs.open(
-                            &path,
-                            OpenRequest {
-                                write: true,
-                                ..Default::default()
-                            },
-                        )?,
-                    ));
+                    let opened = vfs.open(
+                        &path,
+                        OpenRequest {
+                            write: true,
+                            ..Default::default()
+                        },
+                    )?;
+                    let physical_len = opened.len().unwrap_or(0);
+                    handle = Some((path.clone(), opened, physical_len));
                 }
-                let file = &mut handle.as_mut().expect("opened WAL worker handle").1;
+                let (_, file, allocated_len) = handle.as_mut().expect("opened WAL worker handle");
                 let started = std::time::Instant::now();
-                let written = write_buffer::write_frames(file.as_mut(), &frames);
+                if !frames.is_empty() {
+                    ensure_wal_preallocated(file.as_mut(), allocated_len, requested_len);
+                }
+                let written = write_frames_and_track(file.as_mut(), &frames, allocated_len);
                 write_nanos = started.elapsed().as_nanos() as u64;
                 batches_written = written?;
                 wrote = true;
@@ -894,12 +925,24 @@ fn run_wal_barrier_with_sync_hook(
     }
 }
 
+fn write_frames_and_track(
+    file: &mut dyn VfsFile,
+    frames: &std::collections::VecDeque<write_buffer::WriteFrame>,
+    allocated_len: &mut u64,
+) -> io::Result<usize> {
+    let batches = write_buffer::write_frames(file, frames)?;
+    if let Some(last) = frames.back() {
+        *allocated_len = (*allocated_len).max(last.offset + last.bytes.len() as u64);
+    }
+    Ok(batches)
+}
+
 /// Normal tier's physical writer: takes every queued frame, writes the
 /// contiguous runs and advances the written prefix that acknowledges. Frames
 /// are released after the write; the worker's later sync needs no copy.
 fn run_wal_writer(vfs: Arc<dyn Vfs>, barrier: WalBarrier) {
     crate::fsync_stats::set_current_component(crate::fsync_stats::COMPONENT_WAL_BARRIER);
-    let mut handle: Option<(PathBuf, Box<dyn VfsFile>)> = None;
+    let mut handle: Option<(PathBuf, Box<dyn VfsFile>, u64)> = None;
     loop {
         let (path, requested_len, frames) = {
             let Ok(mut state) = barrier.state.lock() else {
@@ -936,21 +979,21 @@ fn run_wal_writer(vfs: Arc<dyn Vfs>, barrier: WalBarrier) {
         let result = (|| -> io::Result<usize> {
             if handle
                 .as_ref()
-                .is_none_or(|(handle_path, _)| *handle_path != path)
+                .is_none_or(|(handle_path, _, _)| *handle_path != path)
             {
-                handle = Some((
-                    path.clone(),
-                    vfs.open(
-                        &path,
-                        OpenRequest {
-                            write: true,
-                            ..Default::default()
-                        },
-                    )?,
-                ));
+                let opened = vfs.open(
+                    &path,
+                    OpenRequest {
+                        write: true,
+                        ..Default::default()
+                    },
+                )?;
+                let physical_len = opened.len().unwrap_or(0);
+                handle = Some((path.clone(), opened, physical_len));
             }
-            let file = &mut handle.as_mut().expect("opened WAL writer handle").1;
-            write_buffer::write_frames(file.as_mut(), &frames)
+            let (_, file, allocated_len) = handle.as_mut().expect("opened WAL writer handle");
+            ensure_wal_preallocated(file.as_mut(), allocated_len, requested_len);
+            write_frames_and_track(file.as_mut(), &frames, allocated_len)
         })();
         let write_nanos = started.elapsed().as_nanos() as u64;
         drop(frames);
@@ -1659,6 +1702,20 @@ impl ActiveLog {
         self.len = end_offset;
         Ok(())
     }
+
+    /// Trims any unused zero-initialized preallocated tail past `self.len`
+    /// once all buffered writes are synced. Preserves exact logical length for
+    /// sealed predecessor WALs and cleanly closed authorities.
+    pub(crate) fn trim_preallocated_tail(&mut self) -> io::Result<()> {
+        if self.buffered_writes_enabled() {
+            self.sync_pending()?;
+        }
+        if self.file.len()? > self.len {
+            self.file.set_len(self.len)?;
+            sync_all_barrier(self.file.as_mut())?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn active_log_path(data_dir: &Path, generation: u64) -> io::Result<PathBuf> {
@@ -2144,6 +2201,71 @@ mod tests {
         assert_eq!(recovery.records.len(), 1);
         assert_eq!(recovery.records[0].sequence, 42);
         assert_eq!(recovery.records[0].record_hash, record_hash);
+    }
+
+    #[test]
+    fn preallocated_real_wal_recovers_after_crash_and_trims_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let vfs: Arc<dyn crate::vfs::Vfs> = Arc::new(crate::vfs::RealVfs);
+        let mut log = ActiveLog::initialize(dir.path()).unwrap();
+        let (barrier, driver) = WalBarrierDriver::start_with_write_buffer(
+            Arc::clone(&vfs),
+            log.path().to_path_buf(),
+            Duration::from_secs(1),
+            64 * 1024,
+        )
+        .unwrap();
+        log.attach_barrier(&barrier);
+        let h1 = log.append(1, [0; 32], b"first preallocated").unwrap();
+        let h2 = log.append(2, h1, b"second preallocated").unwrap();
+        let witness = barrier.witness(log.len()).unwrap();
+        barrier
+            .wait_witness(&witness, std::time::Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        let logical_len = log.len();
+        let physical_len = std::fs::metadata(log.path()).unwrap().len();
+        assert!(
+            physical_len >= 1024 * 1024 && physical_len > logical_len,
+            "barrier should preallocate zeroed extents (physical={physical_len}, logical={logical_len})"
+        );
+        // Simulate an ungraceful crash with the preallocated zero tail intact.
+        driver.stop_and_join().unwrap();
+        drop(log);
+        let mut crashed = ActiveLog::open(dir.path()).unwrap();
+        let recovery = crashed.recover(2).unwrap();
+        assert_eq!(recovery.records.len(), 2);
+        assert_eq!(recovery.records[0].payload, b"first preallocated");
+        assert_eq!(recovery.records[1].record_hash, h2);
+        assert_eq!(recovery.truncated_bytes, physical_len - logical_len);
+        assert_eq!(std::fs::metadata(crashed.path()).unwrap().len(), logical_len);
+        // Clean trim removes any unused preallocated tail before close or seal.
+        let (barrier2, driver2) = WalBarrierDriver::start_with_write_buffer(
+            Arc::clone(&vfs),
+            crashed.path().to_path_buf(),
+            Duration::from_secs(1),
+            64 * 1024,
+        )
+        .unwrap();
+        crashed.attach_barrier(&barrier2);
+        let h3 = crashed.append(3, h2, b"third after reopen").unwrap();
+        let w3 = barrier2.witness(crashed.len()).unwrap();
+        barrier2
+            .wait_witness(&w3, std::time::Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        assert!(std::fs::metadata(crashed.path()).unwrap().len() > crashed.len());
+        crashed.trim_preallocated_tail().unwrap();
+        let trimmed_len = crashed.len();
+        driver2.stop_and_join().unwrap();
+        drop(crashed);
+        assert_eq!(
+            std::fs::metadata(dir.path().join("active.wal")).unwrap().len(),
+            trimmed_len
+        );
+        let mut clean = ActiveLog::open(dir.path()).unwrap();
+        let scanned = clean.scan(0, [0; 32], 3).unwrap();
+        assert_eq!(scanned.truncated_bytes, 0);
+        assert_eq!(scanned.records.len(), 3);
+        assert_eq!(scanned.records[2].record_hash, h3);
     }
 }
 

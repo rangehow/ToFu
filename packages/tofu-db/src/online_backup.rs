@@ -475,8 +475,19 @@ pub struct OnlineBackupDriver {
     /// The owner's backup task: a stop also raises its interrupt, the stop
     /// flag of the running epoch (`scheduler::SystemTaskWatch`).
     watch: Option<Arc<crate::scheduler::SystemTaskWatch>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     observer: OnlineBackupObserver,
+}
+
+struct BackupExitSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for BackupExitSignal {
+    fn drop(&mut self) {
+        let (done, cvar) = &*self.0;
+        *done.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        cvar.notify_all();
+    }
 }
 
 /// The owner whose built-in scheduler task (`nativeOnlineBackup.schedulerSystemKey`
@@ -638,6 +649,7 @@ impl OnlineBackupDriver {
         shared.note_next_fallback(first_due);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
         // The owner's backup task holds automatic epochs, and disabling it
         // stops the running epoch (`scheduler::SystemTaskHolds`).
         let watch = match context.automatic_epoch_owner {
@@ -663,9 +675,11 @@ impl OnlineBackupDriver {
                 let shared = Arc::clone(&shared);
                 let stop = Arc::clone(&stop);
                 let stopped = Arc::clone(&stopped);
+                let done = Arc::clone(&done);
                 let database = Arc::clone(database);
                 let watch = watch.clone();
                 move || {
+                    let _exit_signal = BackupExitSignal(done);
                     crate::fsync_stats::set_current_component(crate::fsync_stats::COMPONENT_ONLINE_BACKUP);
                     let mut last_attempt = Instant::now();
                     let mut cadence = first_due;
@@ -805,6 +819,7 @@ impl OnlineBackupDriver {
         Ok(Self {
             stop,
             watch,
+            done,
             thread: Mutex::new(Some(thread)),
             observer: OnlineBackupObserver { shared, stopped },
         })
@@ -814,12 +829,21 @@ impl OnlineBackupDriver {
         self.observer.clone()
     }
 
-    pub fn stop_and_join(&self) -> io::Result<()> {
+    pub(crate) fn signal_stop(&self) {
         // Set before the interrupt: `SystemTaskWatch::begin_epoch` relies on it.
         self.stop.store(true, Ordering::SeqCst);
         if let Some(watch) = &self.watch {
             watch.raise_for_stop();
         }
+        if let Ok(guard) = self.thread.lock() {
+            if let Some(thread) = guard.as_ref() {
+                thread.thread().unpark();
+            }
+        }
+    }
+
+    pub fn stop_and_join(&self) -> io::Result<()> {
+        self.signal_stop();
         let thread = self
             .thread
             .lock()
@@ -830,18 +854,19 @@ impl OnlineBackupDriver {
             // Bounded join: every epoch phase is crash-safe at any
             // interruption point, and the copy checks the stop flag before
             // every block, so a slow phase never stalls shutdown.
-            let deadline = std::time::Instant::now() + DRIVER_STOP_JOIN_BUDGET;
-            loop {
-                if thread.is_finished() {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    // Detach: the thread exits at its next phase boundary
-                    // and takes nothing the shutdown path still needs.
-                    return Ok(());
-                }
-                std::thread::sleep(Duration::from_millis(50));
+            let (done, cvar) = &*self.done;
+            let guard = done
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (finished, _) = cvar
+                .wait_timeout_while(guard, DRIVER_STOP_JOIN_BUDGET, |finished| !*finished)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !*finished {
+                // Detach: the thread exits at its next phase boundary
+                // and takes nothing the shutdown path still needs.
+                return Ok(());
             }
+            drop(finished);
             thread
                 .join()
                 .map_err(|_| io::Error::other("online backup driver panicked"))?;

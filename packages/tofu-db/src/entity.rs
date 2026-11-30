@@ -207,6 +207,11 @@ pub trait EntityBlockIo {
     fn read_verified(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>>;
     fn write_fresh(&self, payload: &[u8]) -> io::Result<BlockId>;
     fn write_fresh_owned(&self, payload: Vec<u8>) -> io::Result<BlockId>;
+    /// When `true`, callers may only serve from in-memory decoded caches via
+    /// non-blocking `try_read` and must return `WouldBlock` on any cache miss.
+    fn is_cache_only(&self) -> bool {
+        false
+    }
 }
 
 impl EntityBlockIo for Engine {
@@ -229,6 +234,7 @@ impl EntityBlockIo for Engine {
 pub(crate) struct ReplicaBlockIo {
     blocks: Arc<crate::block::BlockStore>,
     restart_required: Arc<std::sync::atomic::AtomicBool>,
+    cache_only: bool,
 }
 
 impl ReplicaBlockIo {
@@ -247,8 +253,17 @@ impl ReplicaBlockIo {
 }
 
 impl EntityBlockIo for ReplicaBlockIo {
+    fn is_cache_only(&self) -> bool {
+        self.cache_only
+    }
     fn read_verified(&self, id: BlockId) -> io::Result<Arc<Vec<u8>>> {
         self.check_live()?;
+        if self.cache_only {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "inline cache-only miss",
+            ));
+        }
         self.blocks.get_shared(id)
     }
     fn write_fresh(&self, _payload: &[u8]) -> io::Result<BlockId> {
@@ -358,6 +373,7 @@ impl OverlayMergePreparation {
                 source: ReplicaBlockIo {
                     blocks: Arc::clone(&self.source.blocks),
                     restart_required: Arc::clone(&self.source.restart_required),
+                    cache_only: false,
                 },
                 state: Mutex::new(PrivateOverlayPageState {
                     pages: BTreeMap::new(),
@@ -591,10 +607,294 @@ struct Child {
     block_id: BlockId,
 }
 
+const TOMBSTONE_VALUE_LEN: u16 = u16::MAX;
+const _: () = assert!(MAX_ENTITY_INLINE_VALUE_BYTES < TOMBSTONE_VALUE_LEN as usize);
+
+/// Compact 16-byte slot indexing one entry in `LeafPage::data`.
+/// Key occupies `[key_offset..key_offset + key_len]`; non-tombstone value
+/// occupies `[key_offset + key_len..key_offset + key_len + value_len]`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LeafSlot {
+    key_offset: u32,
+    key_len: u16,
+    value_len: u16,
+    version: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LeafPage {
+    data: Box<[u8]>,
+    slots: Box<[LeafSlot]>,
+}
+
+impl LeafPage {
+    #[cfg(test)]
+    fn empty() -> Self {
+        Self {
+            data: Box::new([]),
+            slots: Box::new([]),
+        }
+    }
+
+    fn from_parts(data: Box<[u8]>, slots: Box<[LeafSlot]>) -> Self {
+        Self { data, slots }
+    }
+
+    #[cfg(test)]
+    fn from_entries(entries: Vec<(Vec<u8>, EntityValue)>) -> Self {
+        let total_bytes: usize = entries
+            .iter()
+            .map(|(k, v)| k.len() + v.value.as_ref().map_or(0, Vec::len))
+            .sum();
+        let mut data = Vec::with_capacity(total_bytes);
+        let mut slots = Vec::with_capacity(entries.len());
+        for (key, entity) in entries {
+            let key_offset = data.len() as u32;
+            let key_len = u16::try_from(key.len()).expect("test entity key exceeds u16");
+            data.extend_from_slice(&key);
+            let value_len = match entity.value {
+                None => TOMBSTONE_VALUE_LEN,
+                Some(ref val) => {
+                    data.extend_from_slice(val);
+                    u16::try_from(val.len()).expect("test entity value exceeds u16")
+                }
+            };
+            slots.push(LeafSlot {
+                key_offset,
+                key_len,
+                value_len,
+                version: entity.version,
+            });
+        }
+        Self {
+            data: data.into_boxed_slice(),
+            slots: slots.into_boxed_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[inline]
+    fn slot_key(&self, slot: &LeafSlot) -> &[u8] {
+        let start = slot.key_offset as usize;
+        &self.data[start..start + slot.key_len as usize]
+    }
+
+    #[inline]
+    fn slot_value(&self, slot: &LeafSlot) -> Option<&[u8]> {
+        if slot.value_len == TOMBSTONE_VALUE_LEN {
+            return None;
+        }
+        let start = slot.key_offset as usize + slot.key_len as usize;
+        Some(&self.data[start..start + slot.value_len as usize])
+    }
+
+    #[inline]
+    fn key_at(&self, index: usize) -> &[u8] {
+        self.slot_key(&self.slots[index])
+    }
+
+    #[inline]
+    fn value_at(&self, index: usize) -> Option<&[u8]> {
+        self.slot_value(&self.slots[index])
+    }
+
+    #[inline]
+    fn version_at(&self, index: usize) -> u64 {
+        self.slots[index].version
+    }
+
+    #[inline]
+    fn entity_value_at(&self, index: usize) -> EntityValue {
+        let slot = &self.slots[index];
+        EntityValue {
+            version: slot.version,
+            value: self.slot_value(slot).map(<[u8]>::to_vec),
+        }
+    }
+
+    fn first_key(&self) -> Option<&[u8]> {
+        self.slots.first().map(|slot| self.slot_key(slot))
+    }
+
+    fn last_key(&self) -> Option<&[u8]> {
+        self.slots.last().map(|slot| self.slot_key(slot))
+    }
+
+    #[inline]
+    fn find(&self, key: &[u8]) -> Option<usize> {
+        self.slots
+            .binary_search_by(|slot| self.slot_key(slot).cmp(key))
+            .ok()
+    }
+
+    fn get(&self, key: &[u8]) -> Option<EntityValue> {
+        self.find(key).map(|index| self.entity_value_at(index))
+    }
+
+    fn version_of(&self, key: &[u8]) -> Option<u64> {
+        self.find(key).map(|index| self.slots[index].version)
+    }
+
+    /// Returns `[lo..hi)` of entries with `start <= key < end` in O(log N).
+    fn range_bounds(&self, start: &[u8], end: &[u8]) -> (usize, usize) {
+        let lo = self.slots.partition_point(|slot| self.slot_key(slot) < start);
+        let hi = lo
+            + self.slots[lo..]
+                .partition_point(|slot| self.slot_key(slot) < end);
+        (lo, hi)
+    }
+
+    fn iter(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (&[u8], u64, Option<&[u8]>)> + ExactSizeIterator + '_ {
+        self.slots
+            .iter()
+            .map(|slot| (self.slot_key(slot), slot.version, self.slot_value(slot)))
+    }
+
+    #[cfg(test)]
+    fn to_entries(&self) -> Vec<(Vec<u8>, EntityValue)> {
+        self.iter()
+            .map(|(k, version, v)| {
+                (
+                    k.to_vec(),
+                    EntityValue {
+                        version,
+                        value: v.map(<[u8]>::to_vec),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn owned_allocation_bytes(&self) -> usize {
+        self.data
+            .len()
+            .saturating_add(self.slots.len().saturating_mul(std::mem::size_of::<LeafSlot>()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct InternalSlot {
+    key_offset: u32,
+    key_len: u16,
+    block_id: BlockId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct InternalPage {
+    level: u8,
+    data: Box<[u8]>,
+    slots: Box<[InternalSlot]>,
+}
+
+impl InternalPage {
+    fn from_parts(level: u8, data: Box<[u8]>, slots: Box<[InternalSlot]>) -> Self {
+        Self { level, data, slots }
+    }
+
+    fn from_children(level: u8, children: Vec<Child>) -> Self {
+        let total_bytes: usize = children.iter().map(|c| c.lower_bound.len()).sum();
+        let mut data = Vec::with_capacity(total_bytes);
+        let mut slots = Vec::with_capacity(children.len());
+        for child in children {
+            let key_offset = data.len() as u32;
+            let key_len =
+                u16::try_from(child.lower_bound.len()).expect("internal separator exceeds u16");
+            data.extend_from_slice(&child.lower_bound);
+            slots.push(InternalSlot {
+                key_offset,
+                key_len,
+                block_id: child.block_id,
+            });
+        }
+        Self {
+            level,
+            data: data.into_boxed_slice(),
+            slots: slots.into_boxed_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[inline]
+    fn slot_key(&self, slot: &InternalSlot) -> &[u8] {
+        let start = slot.key_offset as usize;
+        &self.data[start..start + slot.key_len as usize]
+    }
+
+    #[inline]
+    fn key_at(&self, index: usize) -> &[u8] {
+        self.slot_key(&self.slots[index])
+    }
+
+    #[inline]
+    fn block_id_at(&self, index: usize) -> BlockId {
+        self.slots[index].block_id
+    }
+
+    fn child_at(&self, index: usize) -> Child {
+        let slot = &self.slots[index];
+        Child {
+            lower_bound: self.slot_key(slot).to_vec(),
+            block_id: slot.block_id,
+        }
+    }
+
+    fn first_key(&self) -> Option<&[u8]> {
+        self.slots.first().map(|slot| self.slot_key(slot))
+    }
+
+    fn last_key(&self) -> Option<&[u8]> {
+        self.slots.last().map(|slot| self.slot_key(slot))
+    }
+
+    #[inline]
+    fn child_index_for(&self, key: &[u8]) -> usize {
+        self.slots
+            .partition_point(|slot| self.slot_key(slot) <= key)
+            .saturating_sub(1)
+    }
+
+    /// Returns `[lo..hi)` of child indices overlapping `[start, end)` in O(log M).
+    fn overlap_range(&self, start: &[u8], end: &[u8]) -> (usize, usize) {
+        if self.slots.is_empty() {
+            return (0, 0);
+        }
+        let lo = self
+            .slots
+            .partition_point(|slot| self.slot_key(slot) <= start)
+            .saturating_sub(1);
+        let hi = self.slots.partition_point(|slot| self.slot_key(slot) < end);
+        (lo, hi.max(lo))
+    }
+
+    fn owned_allocation_bytes(&self) -> usize {
+        self.data.len().saturating_add(
+            self.slots
+                .len()
+                .saturating_mul(std::mem::size_of::<InternalSlot>()),
+        )
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Page {
-    Leaf(Vec<(Vec<u8>, EntityValue)>),
-    Internal { level: u8, children: Vec<Child> },
+    Leaf(LeafPage),
+    Internal(InternalPage),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -620,20 +920,8 @@ enum RootNode {
 impl RootNode {
     fn owned_allocation_bytes(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(match self {
-            Self::Page(Page::Leaf(entries)) => entries
-                .capacity()
-                .saturating_mul(std::mem::size_of::<(Vec<u8>, EntityValue)>())
-                .saturating_add(entries.iter().fold(0usize, |total, (key, value)| {
-                    total
-                        .saturating_add(key.capacity())
-                        .saturating_add(value.value.as_ref().map_or(0, Vec::capacity))
-                })),
-            Self::Page(Page::Internal { children, .. }) => children
-                .capacity()
-                .saturating_mul(std::mem::size_of::<Child>())
-                .saturating_add(children.iter().fold(0usize, |total, child| {
-                    total.saturating_add(child.lower_bound.capacity())
-                })),
+            Self::Page(Page::Leaf(leaf)) => leaf.owned_allocation_bytes(),
+            Self::Page(Page::Internal(internal)) => internal.owned_allocation_bytes(),
             Self::Directory(directory) => directory
                 .mounts
                 .capacity()
@@ -654,12 +942,11 @@ impl RootNode {
     }
 }
 
-/// Default decoded entity-page cache budget.  Decoded pages expand to roughly
-/// four times their encoded size once per-entry Vec/String overhead lands, so
-/// 16 MiB resident covers the hot root-to-leaf paths of personal-mode
-/// authorities without leaving the personal resource budget.
+/// Default decoded entity-page cache budget. Flat contiguous pages store all
+/// keys and values in two boxed slices (no per-entry Vec overhead), so charging
+/// actual resident bytes lets 16 MiB cover ~3x more hot pages than the old
+/// pointer-chasing representation.
 const DEFAULT_PAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
-const PAGE_CACHE_DECODED_EXPANSION: usize = 4;
 const PAGE_CACHE_ENTRY_OVERHEAD_BYTES: usize = 256;
 
 /// Byte-bounded CLOCK cache over verified, decoded immutable tree nodes.
@@ -700,12 +987,8 @@ impl DecodedPageCache {
 
     fn insert(&mut self, id: BlockId, node: Arc<RootNode>, encoded_len: usize) {
         let charge = encoded_len
-            .saturating_mul(PAGE_CACHE_DECODED_EXPANSION)
-            .saturating_add(PAGE_CACHE_ENTRY_OVERHEAD_BYTES)
-            .max(
-                node.owned_allocation_bytes()
-                    .saturating_add(PAGE_CACHE_ENTRY_OVERHEAD_BYTES),
-            );
+            .max(node.owned_allocation_bytes())
+            .saturating_add(PAGE_CACHE_ENTRY_OVERHEAD_BYTES);
         if charge > self.capacity_bytes || self.entries.contains_key(&id) {
             return;
         }
@@ -1149,6 +1432,18 @@ impl SnapshotPin {
             retained_transaction_bytes: 0,
             registered: false,
             _registration: Some(Arc::clone(self)),
+        }
+    }
+
+    /// Zero-lock borrowed pin for an inline cache-only read whose lifetime is
+    /// strictly bounded by a `PublishedEntityReads::state` read guard.
+    fn borrowed_inline(snapshot: EntitySnapshot, state: Arc<SnapshotPinRegistry>) -> SnapshotPin {
+        SnapshotPin {
+            snapshot,
+            state,
+            retained_transaction_bytes: 0,
+            registered: false,
+            _registration: None,
         }
     }
     pub(crate) fn reserve_transaction_bytes(&mut self, bytes: usize) -> io::Result<()> {
@@ -1847,13 +2142,11 @@ impl RootDirectory {
 impl Page {
     fn first_key_ref(&self) -> io::Result<&[u8]> {
         match self {
-            Self::Leaf(entries) => entries
-                .first()
-                .map(|entry| entry.0.as_slice())
+            Self::Leaf(leaf) => leaf
+                .first_key()
                 .ok_or_else(|| invalid_data("empty entity leaf")),
-            Self::Internal { children, .. } => children
-                .first()
-                .map(|child| child.lower_bound.as_slice())
+            Self::Internal(internal) => internal
+                .first_key()
                 .ok_or_else(|| invalid_data("empty entity internal page")),
         }
     }
@@ -1861,19 +2154,17 @@ impl Page {
     fn level(&self) -> u8 {
         match self {
             Self::Leaf(_) => 0,
-            Self::Internal { level, .. } => *level,
+            Self::Internal(internal) => internal.level,
         }
     }
 
     fn last_key(&self) -> io::Result<&[u8]> {
         match self {
-            Self::Leaf(entries) => entries
-                .last()
-                .map(|entry| entry.0.as_slice())
+            Self::Leaf(leaf) => leaf
+                .last_key()
                 .ok_or_else(|| invalid_data("empty entity leaf")),
-            Self::Internal { children, .. } => children
-                .last()
-                .map(|child| child.lower_bound.as_slice())
+            Self::Internal(internal) => internal
+                .last_key()
                 .ok_or_else(|| invalid_data("empty entity internal page")),
         }
     }
@@ -1884,16 +2175,16 @@ impl Page {
 
     fn validate(&self) -> io::Result<()> {
         match self {
-            Self::Leaf(entries) => {
-                if entries.is_empty() || entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            Self::Leaf(leaf) => {
+                if leaf.is_empty()
+                    || (1..leaf.len()).any(|i| leaf.key_at(i - 1) >= leaf.key_at(i))
+                {
                     return Err(invalid_data("entity leaf keys are empty or unsorted"));
                 }
             }
-            Self::Internal { children, .. } => {
-                if children.is_empty()
-                    || children
-                        .windows(2)
-                        .any(|pair| pair[0].lower_bound >= pair[1].lower_bound)
+            Self::Internal(internal) => {
+                if internal.is_empty()
+                    || (1..internal.len()).any(|i| internal.key_at(i - 1) >= internal.key_at(i))
                 {
                     return Err(invalid_data("entity children are empty or unsorted"));
                 }
@@ -2151,38 +2442,36 @@ pub(crate) fn expand_entity_graph_node(
             "entity reachability level or key-range witness mismatch",
         ));
     }
-    if let Page::Leaf(entries) = &page {
-        for (key, entity) in entries {
-            if let Some(value) = entity.value.as_deref() {
-                visit_value(&EntityKey(key.clone()), value)?;
+    if let Page::Leaf(leaf) = &page {
+        for (key, _, value) in leaf.iter() {
+            if let Some(value) = value {
+                visit_value(&EntityKey(key.to_vec()), value)?;
             }
         }
     }
     match &page {
-        Page::Internal { level, children } => {
-            let child_level = level - 1;
-            for index in (0..children.len()).rev() {
-                let child = &children[index];
-                let upper_bound = children
-                    .get(index + 1)
-                    .map(|next| next.lower_bound.clone())
+        Page::Internal(internal) => {
+            let child_level = internal.level - 1;
+            for index in (0..internal.len()).rev() {
+                let upper_bound = (index + 1 < internal.len())
+                    .then(|| internal.key_at(index + 1).to_vec())
                     .or_else(|| node.upper_bound.clone());
                 reference(EntityGraphReference::Page(ReachabilityNode {
-                    block_id: child.block_id,
+                    block_id: internal.block_id_at(index),
                     expected_level: Some(child_level),
-                    lower_bound: Some(child.lower_bound.clone()),
+                    lower_bound: Some(internal.key_at(index).to_vec()),
                     upper_bound,
                     discover_persistent_roots: node.discover_persistent_roots,
                 }))?;
             }
         }
-        Page::Leaf(entries) if node.discover_persistent_roots => {
+        Page::Leaf(leaf) if node.discover_persistent_roots => {
             let persistent_pin_count_key = persistent_root_pin_count_key()?;
-            for (key, value) in entries {
-                let Some(encoded_value) = value.value.as_deref() else {
+            for (key, version, value) in leaf.iter() {
+                let Some(encoded_value) = value else {
                     continue;
                 };
-                if key.as_slice() == persistent_pin_count_key.encoded() {
+                if key == persistent_pin_count_key.encoded() {
                     tally.declare(encoded_value)?;
                     continue;
                 }
@@ -2191,7 +2480,7 @@ pub(crate) fn expand_entity_graph_node(
                 }
                 tally.discover(1)?;
                 let snapshot = decode_persistent_root_pin(encoded_value)?;
-                if snapshot.sequence >= value.version {
+                if snapshot.sequence >= version {
                     return Err(invalid_data("persistent entity root pin is not monotonic"));
                 }
                 reference(EntityGraphReference::Root(snapshot.root))?;
@@ -2708,6 +2997,14 @@ impl<'a> Tree<'a> {
             return Ok(node);
         }
         drop(cached.take());
+        if self.backend.is_cache_only() {
+            let hit = self
+                .page_cache
+                .and_then(|cache| cache.try_read().ok().and_then(|guard| guard.get(id)));
+            return hit.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::WouldBlock, "inline cache-only miss")
+            });
+        }
         if let Some(cache) = self.page_cache {
             let waiting = crate::fsync_stats::StageTimer::diagnostic(
                 crate::fsync_stats::STAGE_ENTITY_PAGE_CACHE_READ_WAIT,
@@ -2938,33 +3235,29 @@ impl<'a> Tree<'a> {
             return Err(invalid_data("entity tree exceeds maximum depth"));
         }
         match page {
-            Page::Leaf(entries) => {
+            Page::Leaf(leaf) => {
                 for (key, index) in targets {
                     if versions[*index].is_none() {
-                        versions[*index] = entries
-                            .binary_search_by(|entry| entry.0.as_slice().cmp(key))
-                            .ok()
-                            .map(|position| entries[position].1.version);
+                        versions[*index] = leaf.version_of(key);
                     }
                 }
                 Ok(())
             }
-            Page::Internal { children, .. } => {
+            Page::Internal(internal) => {
                 let mut first = 0;
                 while first < targets.len() {
-                    let child = children
-                        .partition_point(|child| child.lower_bound.as_slice() <= targets[first].0)
-                        .saturating_sub(1);
-                    let last = if let Some(next) = children.get(child + 1) {
+                    let child = internal.child_index_for(targets[first].0);
+                    let last = if child + 1 < internal.len() {
+                        let next_key = internal.key_at(child + 1);
                         first
                             + targets[first..]
-                                .partition_point(|(key, _)| *key < next.lower_bound.as_slice())
+                                .partition_point(|(key, _)| *key < next_key)
                     } else {
                         targets.len()
                     };
                     let group = &targets[first..last];
                     if group.iter().any(|(_, index)| versions[*index].is_none()) {
-                        match &*self.load_version_node(children[child].block_id, cached)? {
+                        match &*self.load_version_node(internal.block_id_at(child), cached)? {
                             RootNode::Page(page) => {
                                 self.versions_page(page, group, versions, depth + 1, cached)?
                             }
@@ -3020,13 +3313,10 @@ impl<'a> Tree<'a> {
             return Err(invalid_data("entity tree exceeds maximum depth"));
         }
         match page {
-            Page::Leaf(entries) => Ok(entries
-                .binary_search_by(|entry| entry.0.as_slice().cmp(key))
-                .ok()
-                .map(|index| entries[index].1.clone())),
-            Page::Internal { children, .. } => {
-                let index = children.partition_point(|child| child.lower_bound.as_slice() <= key);
-                match &*self.load_node(children[index.saturating_sub(1)].block_id)? {
+            Page::Leaf(leaf) => Ok(leaf.get(key)),
+            Page::Internal(internal) => {
+                let index = internal.child_index_for(key);
+                match &*self.load_node(internal.block_id_at(index))? {
                     RootNode::Page(child) => self.get_page(child, key, depth + 1),
                     RootNode::Directory(_) => Err(invalid_data("entity page magic mismatch")),
                 }
@@ -3120,7 +3410,7 @@ impl<'a> Tree<'a> {
     /// fact is preserved — the key leaves the tree — never a resurrection).
     fn append_merged_leaf_entries(
         &self,
-        entries: &[(Vec<u8>, EntityValue)],
+        leaf: &LeafPage,
         writes: &[VersionedWrite],
         reclaim_below: TombstoneReclaim<'_>,
         buffer: &mut LeafFrame,
@@ -3128,8 +3418,8 @@ impl<'a> Tree<'a> {
         written_block_ids: &mut Vec<BlockId>,
     ) -> io::Result<()> {
         let mut write_index = 0;
-        for (key, value) in entries {
-            while write_index < writes.len() && writes[write_index].0.as_slice() < key.as_slice() {
+        for (key, version, value) in leaf.iter() {
+            while write_index < writes.len() && writes[write_index].0.as_slice() < key {
                 let (write_key, write_value, write_version) = &writes[write_index];
                 if !Self::reclaimable_tombstone(
                     write_key,
@@ -3148,7 +3438,7 @@ impl<'a> Tree<'a> {
                 }
                 write_index += 1;
             }
-            if write_index < writes.len() && writes[write_index].0.as_slice() == key.as_slice() {
+            if write_index < writes.len() && writes[write_index].0.as_slice() == key {
                 let (write_key, write_value, write_version) = &writes[write_index];
                 if !Self::reclaimable_tombstone(
                     write_key,
@@ -3170,16 +3460,11 @@ impl<'a> Tree<'a> {
                 write_index += 1;
                 continue;
             }
-            if !Self::reclaimable_tombstone(
-                key,
-                value.value.as_deref(),
-                value.version,
-                reclaim_below,
-            ) {
+            if !Self::reclaimable_tombstone(key, value, version, reclaim_below) {
                 self.push_leaf_frame_entry(
                     key,
-                    value.version,
-                    value.value.as_deref(),
+                    version,
+                    value,
                     buffer,
                     pages,
                     written_block_ids,
@@ -3267,10 +3552,7 @@ impl<'a> Tree<'a> {
         let mut pages = Vec::with_capacity(groups.len());
         for group in groups {
             pages.push(self.store(
-                &Page::Internal {
-                    level,
-                    children: group,
-                },
+                &Page::Internal(InternalPage::from_children(level, group)),
                 written_block_ids,
             )?);
         }
@@ -3295,10 +3577,7 @@ impl<'a> Tree<'a> {
                     return Err(invalid_data("entity page magic mismatch"));
                 }
             };
-            let level = match root_page {
-                Page::Leaf(_) => 0,
-                Page::Internal { level, .. } => *level,
-            };
+            let level = root_page.level();
             (
                 self.apply_page(root_page, &writes, reclaim_below, 0, &mut written_block_ids)?,
                 level,
@@ -3347,11 +3626,11 @@ impl<'a> Tree<'a> {
             return Err(invalid_data("invalid entity batch recursion"));
         }
         match page {
-            Page::Leaf(entries) => {
+            Page::Leaf(leaf) => {
                 let mut pages = Vec::new();
                 let mut buffer = LeafFrame::new();
                 self.append_merged_leaf_entries(
-                    entries,
+                    leaf,
                     writes,
                     reclaim_below,
                     &mut buffer,
@@ -3361,35 +3640,36 @@ impl<'a> Tree<'a> {
                 self.flush_leaf_frame(&mut buffer, &mut pages, written_block_ids)?;
                 Ok(pages)
             }
-            Page::Internal { level, children } => {
+            Page::Internal(internal) => {
                 if depth == MAX_TREE_DEPTH {
                     return Err(invalid_data("invalid entity batch recursion"));
                 }
                 // The sorted write batch maps to a sparse, nondecreasing run
                 // of child indexes; only those children are reloaded and
                 // repacked, the rest pass through by reference.
-                let mut next_children = Vec::with_capacity(children.len());
+                let mut next_children = Vec::with_capacity(internal.len());
                 let mut leaf_buffer = LeafFrame::new();
                 let mut write_index = 0;
-                for (child_index, child) in children.iter().enumerate() {
+                for child_index in 0..internal.len() {
                     let group_start = write_index;
                     // Both runs are sorted: a child's writes end before the next
                     // child's lower bound (the first child also takes keys below
                     // its own). An untouched child costs one comparison, not a
                     // search of every child per write.
-                    write_index = match children.get(child_index + 1) {
-                        Some(next)
-                            if writes.get(group_start).is_some_and(|write| {
-                                write.0.as_slice() < next.lower_bound.as_slice()
-                            }) =>
+                    write_index = if child_index + 1 < internal.len() {
+                        let next_key = internal.key_at(child_index + 1);
+                        if writes
+                            .get(group_start)
+                            .is_some_and(|write| write.0.as_slice() < next_key)
                         {
                             group_start
-                                + writes[group_start..].partition_point(|write| {
-                                    write.0.as_slice() < next.lower_bound.as_slice()
-                                })
+                                + writes[group_start..]
+                                    .partition_point(|write| write.0.as_slice() < next_key)
+                        } else {
+                            group_start
                         }
-                        Some(_) => group_start,
-                        None => writes.len(),
+                    } else {
+                        writes.len()
                     };
                     if group_start == write_index {
                         self.flush_leaf_frame(
@@ -3397,23 +3677,23 @@ impl<'a> Tree<'a> {
                             &mut next_children,
                             written_block_ids,
                         )?;
-                        next_children.push(child.clone());
+                        next_children.push(internal.child_at(child_index));
                         continue;
                     }
-                    let child_node = self.load_node(child.block_id)?;
+                    let child_node = self.load_node(internal.block_id_at(child_index))?;
                     let child_page = match &*child_node {
                         RootNode::Page(page) => page,
                         RootNode::Directory(_) => {
                             return Err(invalid_data("entity page magic mismatch"));
                         }
                     };
-                    if let Page::Leaf(entries) = child_page {
+                    if let Page::Leaf(leaf) = child_page {
                         // Repack an adjacent modified run before storing pages.
                         // Sub-watermark tombstones are reclaimed here (see
                         // append_merged_leaf_entries); a run that reclaims
                         // down to nothing drops its child reference.
                         self.append_merged_leaf_entries(
-                            entries,
+                            leaf,
                             &writes[group_start..write_index],
                             reclaim_below,
                             &mut leaf_buffer,
@@ -3441,7 +3721,7 @@ impl<'a> Tree<'a> {
                     // reference to it.
                     return Ok(Vec::new());
                 }
-                self.pack_internal(*level, next_children, written_block_ids)
+                self.pack_internal(internal.level, next_children, written_block_ids)
             }
         }
     }
@@ -3484,20 +3764,12 @@ impl<'a> Tree<'a> {
             RootNode::Directory(_) => Err(invalid_data(
                 "tombstone compaction must be called on a base root page",
             )),
-            RootNode::Page(Page::Leaf(entries)) => {
+            RootNode::Page(Page::Leaf(leaf)) => {
                 budget.leaves_left -= 1;
-                let mut kept: Vec<(Vec<u8>, EntityValue)> = Vec::with_capacity(entries.len());
                 let mut reclaimed_here = 0_u32;
-                for (key, value) in entries {
-                    if Self::reclaimable_tombstone(
-                        key,
-                        value.value.as_deref(),
-                        value.version,
-                        reclaim_below,
-                    ) {
+                for (key, version, value) in leaf.iter() {
+                    if Self::reclaimable_tombstone(key, value, version, reclaim_below) {
                         reclaimed_here += 1;
-                    } else {
-                        kept.push((key.clone(), value.clone()));
                     }
                 }
                 if reclaimed_here == 0 {
@@ -3510,28 +3782,44 @@ impl<'a> Tree<'a> {
                     ));
                 }
                 budget.reclaimed = budget.reclaimed.saturating_add(reclaimed_here);
-                if kept.is_empty() {
+                if reclaimed_here as usize == leaf.len() {
                     return Ok((Vec::new(), true));
                 }
-                let children = self.pack_leaves(kept, written_block_ids)?;
-                Ok((children, true))
+                let mut pages = Vec::new();
+                let mut buffer = LeafFrame::new();
+                for (key, version, value) in leaf.iter() {
+                    if !Self::reclaimable_tombstone(key, value, version, reclaim_below) {
+                        self.push_leaf_frame_entry(
+                            key,
+                            version,
+                            value,
+                            &mut buffer,
+                            &mut pages,
+                            written_block_ids,
+                        )?;
+                    }
+                }
+                self.flush_leaf_frame(&mut buffer, &mut pages, written_block_ids)?;
+                Ok((pages, true))
             }
-            RootNode::Page(Page::Internal { level, children }) => {
-                let mut next_children = Vec::with_capacity(children.len());
+            RootNode::Page(Page::Internal(internal)) => {
+                let mut next_children = Vec::with_capacity(internal.len());
                 let mut changed = false;
-                for (index, child) in children.iter().enumerate() {
-                    let child_upper = children
-                        .get(index + 1)
-                        .map(|next| next.lower_bound.as_slice())
-                        .unwrap_or(end);
-                    let overlaps = child_upper > start && child.lower_bound.as_slice() < end;
+                for index in 0..internal.len() {
+                    let child_lower = internal.key_at(index);
+                    let child_upper = if index + 1 < internal.len() {
+                        internal.key_at(index + 1)
+                    } else {
+                        end
+                    };
+                    let overlaps = child_upper > start && child_lower < end;
                     if !overlaps {
-                        next_children.push(child.clone());
+                        next_children.push(internal.child_at(index));
                         continue;
                     }
                     let (replacements, child_changed) = self.reclaim_subtree(
-                        child.block_id,
-                        &child.lower_bound,
+                        internal.block_id_at(index),
+                        child_lower,
                         start,
                         end,
                         reclaim_below,
@@ -3553,7 +3841,7 @@ impl<'a> Tree<'a> {
                 if next_children.is_empty() {
                     return Ok((Vec::new(), true));
                 }
-                let packed = self.pack_internal(*level, next_children, written_block_ids)?;
+                let packed = self.pack_internal(internal.level, next_children, written_block_ids)?;
                 Ok((packed, true))
             }
         }
@@ -3687,10 +3975,10 @@ impl<'a> Tree<'a> {
             while fragment.level < target_level {
                 let level = fragment.level + 1;
                 fragment.child = self.store(
-                    &Page::Internal {
+                    &Page::Internal(InternalPage::from_children(
                         level,
-                        children: vec![fragment.child.clone()],
-                    },
+                        vec![fragment.child.clone()],
+                    )),
                     &mut written_block_ids,
                 )?;
                 fragment.level = level;
@@ -3750,48 +4038,49 @@ impl<'a> Tree<'a> {
             return Ok(Vec::new());
         }
         match page {
-            Page::Leaf(entries) => {
-                let retained = entries
-                    .into_iter()
-                    .filter(|(key, _)| {
-                        ranges.iter().any(|(start, end)| {
-                            key.as_slice() >= start.as_slice() && key.as_slice() < end.as_slice()
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                if retained.is_empty() {
-                    return Ok(Vec::new());
+            Page::Leaf(leaf) => {
+                let mut pages = Vec::new();
+                let mut buffer = LeafFrame::new();
+                for (key, version, value) in leaf.iter() {
+                    if ranges
+                        .iter()
+                        .any(|(start, end)| key >= start.as_slice() && key < end.as_slice())
+                    {
+                        self.push_leaf_frame_entry(
+                            key,
+                            version,
+                            value,
+                            &mut buffer,
+                            &mut pages,
+                            written_block_ids,
+                        )?;
+                    }
                 }
-                self.pack_leaves(retained, written_block_ids)
-                    .map(|children| {
-                        children
-                            .into_iter()
-                            .map(|child| PageFragment { child, level: 0 })
-                            .collect()
-                    })
+                self.flush_leaf_frame(&mut buffer, &mut pages, written_block_ids)?;
+                Ok(pages
+                    .into_iter()
+                    .map(|child| PageFragment { child, level: 0 })
+                    .collect())
             }
-            Page::Internal { children, .. } => {
+            Page::Internal(internal) => {
                 let mut fragments = Vec::new();
-                for (index, child) in children.iter().enumerate() {
-                    let child_upper = children
-                        .get(index + 1)
-                        .map(|next| next.lower_bound.as_slice())
+                for index in 0..internal.len() {
+                    let child_lower = internal.key_at(index);
+                    let child_upper = (index + 1 < internal.len())
+                        .then(|| internal.key_at(index + 1))
                         .or(upper_bound);
-                    if ranges_fully_cover(ranges, Some(child.lower_bound.as_slice()), child_upper) {
+                    if ranges_fully_cover(ranges, Some(child_lower), child_upper) {
                         fragments.push(PageFragment {
-                            child: child.clone(),
+                            child: internal.child_at(index),
                             level: level - 1,
                         });
-                    } else if ranges_overlap(
-                        ranges,
-                        Some(child.lower_bound.as_slice()),
-                        child_upper,
-                    ) {
+                    } else if ranges_overlap(ranges, Some(child_lower), child_upper) {
+                        let block_id = internal.block_id_at(index);
                         fragments.extend(self.extract_page(
-                            child.block_id,
-                            self.load(child.block_id)?,
+                            block_id,
+                            self.load(block_id)?,
                             ranges,
-                            Some(child.lower_bound.as_slice()),
+                            Some(child_lower),
                             child_upper,
                             depth + 1,
                             written_block_ids,
@@ -3830,54 +4119,71 @@ impl<'a> Tree<'a> {
             ));
         }
         match page {
-            Page::Leaf(entries) => {
-                let original_len = entries.len();
-                let retained = entries
-                    .into_iter()
-                    .filter(|(key, _)| {
-                        !ranges.iter().any(|(start, end)| {
-                            key.as_slice() >= start.as_slice() && key.as_slice() < end.as_slice()
-                        })
+            Page::Leaf(leaf) => {
+                let retained_count = leaf
+                    .iter()
+                    .filter(|(key, _, _)| {
+                        !ranges
+                            .iter()
+                            .any(|(start, end)| *key >= start.as_slice() && *key < end.as_slice())
                     })
-                    .collect::<Vec<_>>();
-                if retained.len() == original_len {
+                    .count();
+                if retained_count == leaf.len() {
                     return Ok((
                         vec![Child {
-                            lower_bound: retained[0].0.clone(),
+                            lower_bound: leaf.key_at(0).to_vec(),
                             block_id: id,
                         }],
                         false,
                     ));
                 }
-                if retained.is_empty() {
+                if retained_count == 0 {
                     Ok((Vec::new(), true))
                 } else {
-                    self.pack_leaves(retained, written_block_ids)
-                        .map(|children| (children, true))
+                    let mut pages = Vec::new();
+                    let mut buffer = LeafFrame::new();
+                    for (key, version, value) in leaf.iter() {
+                        if !ranges
+                            .iter()
+                            .any(|(start, end)| key >= start.as_slice() && key < end.as_slice())
+                        {
+                            self.push_leaf_frame_entry(
+                                key,
+                                version,
+                                value,
+                                &mut buffer,
+                                &mut pages,
+                                written_block_ids,
+                            )?;
+                        }
+                    }
+                    self.flush_leaf_frame(&mut buffer, &mut pages, written_block_ids)?;
+                    Ok((pages, true))
                 }
             }
-            Page::Internal { level, children } => {
+            Page::Internal(internal) => {
                 let mut next_children = Vec::new();
                 let mut changed = false;
-                for (index, child) in children.iter().enumerate() {
-                    let child_upper = children
-                        .get(index + 1)
-                        .map(|next| next.lower_bound.as_slice())
+                for index in 0..internal.len() {
+                    let child_lower = internal.key_at(index);
+                    let child_upper = (index + 1 < internal.len())
+                        .then(|| internal.key_at(index + 1))
                         .or(upper_bound);
-                    if ranges_fully_cover(ranges, Some(child.lower_bound.as_slice()), child_upper) {
+                    if ranges_fully_cover(ranges, Some(child_lower), child_upper) {
                         changed = true;
                         continue;
                     }
-                    if !ranges_overlap(ranges, Some(child.lower_bound.as_slice()), child_upper) {
-                        next_children.push(child.clone());
+                    if !ranges_overlap(ranges, Some(child_lower), child_upper) {
+                        next_children.push(internal.child_at(index));
                         continue;
                     }
-                    let child_page = self.load(child.block_id)?;
+                    let block_id = internal.block_id_at(index);
+                    let child_page = self.load(block_id)?;
                     let (replacements, child_changed) = self.retire_page(
-                        child.block_id,
+                        block_id,
                         child_page,
                         ranges,
-                        Some(&child.lower_bound),
+                        Some(child_lower),
                         child_upper,
                         depth + 1,
                         written_block_ids,
@@ -3897,7 +4203,7 @@ impl<'a> Tree<'a> {
                 if next_children.is_empty() {
                     Ok((Vec::new(), true))
                 } else {
-                    self.pack_internal(level, next_children, written_block_ids)
+                    self.pack_internal(internal.level, next_children, written_block_ids)
                         .map(|children| (children, true))
                 }
             }
@@ -3920,14 +4226,11 @@ impl<'a> Tree<'a> {
         for id in current_leaves {
             match &*self.load_node(*id)? {
                 RootNode::Directory(directory) if directory.mounts.is_empty() => {}
-                RootNode::Page(Page::Leaf(entries)) => {
+                RootNode::Page(Page::Leaf(leaf)) => {
                     // Include tombstones and the boundary leaf's whole range:
                     // inserts/updates/deletes after the snapshot still conflict.
-                    if entries.iter().any(|(key, value)| {
-                        key.as_slice() >= witness.start.as_slice()
-                            && key.as_slice() < witness.end.as_slice()
-                            && value.version > snapshot.sequence
-                    }) {
+                    let (lo, hi) = leaf.range_bounds(&witness.start, &witness.end);
+                    if (lo..hi).any(|index| leaf.version_at(index) > snapshot.sequence) {
                         return Ok(false);
                     }
                 }
@@ -3937,17 +4240,13 @@ impl<'a> Tree<'a> {
         for id in &witness.leaf_ids {
             match &*self.load_node(*id)? {
                 RootNode::Directory(directory) if directory.mounts.is_empty() => {}
-                RootNode::Page(Page::Leaf(entries)) => {
+                RootNode::Page(Page::Leaf(leaf)) => {
                     // Retire/replace may physically remove an old row. Check
                     // its original logical version too, with at most one
                     // page's key/version vectors live at a time.
-                    let keys: Vec<_> = entries
-                        .iter()
-                        .filter(|(key, _)| {
-                            key.as_slice() >= witness.start.as_slice()
-                                && key.as_slice() < witness.end.as_slice()
-                        })
-                        .map(|(key, value)| (key.as_slice(), value.version))
+                    let (lo, hi) = leaf.range_bounds(&witness.start, &witness.end);
+                    let keys: Vec<_> = (lo..hi)
+                        .map(|index| (leaf.key_at(index), leaf.version_at(index)))
                         .collect();
                     let raw_keys: Vec<_> = keys.iter().map(|(key, _)| *key).collect();
                     let current = self.versions(head.root, &raw_keys)?;
@@ -4177,23 +4476,22 @@ impl<'a> Tree<'a> {
             return Err(invalid_data("entity tree exceeds maximum depth"));
         }
         match &*self.load_node(id)? {
-            RootNode::Page(Page::Leaf(entries)) => {
+            RootNode::Page(Page::Leaf(leaf)) => {
                 leaves
                     .try_reserve(1)
                     .map_err(crate::resource_exhaustion::reservation_error)?;
                 leaves.push(id);
                 let mut tombstones_in_range = 0_u32;
                 let mut live_in_range = 0_u32;
-                for (key, value) in entries {
-                    if key.as_slice() >= start && key.as_slice() < end {
-                        if value.value.is_some() {
-                            live_in_range += 1;
-                            if rows.len() < limit {
-                                rows.push((key.clone(), value.clone()));
-                            }
-                        } else {
-                            tombstones_in_range += 1;
+                let (lo, hi) = leaf.range_bounds(start, end);
+                for index in lo..hi {
+                    if leaf.value_at(index).is_some() {
+                        live_in_range += 1;
+                        if rows.len() < limit {
+                            rows.push((leaf.key_at(index).to_vec(), leaf.entity_value_at(index)));
                         }
+                    } else {
+                        tombstones_in_range += 1;
                     }
                 }
                 // A leaf whose in-range entries are all tombstones is dead
@@ -4203,28 +4501,22 @@ impl<'a> Tree<'a> {
                     *dead_leaves = dead_leaves.saturating_add(1);
                 }
             }
-            RootNode::Page(Page::Internal { children, .. }) => {
-                for (index, child) in children.iter().enumerate() {
+            RootNode::Page(Page::Internal(internal)) => {
+                let (lo, hi) = internal.overlap_range(start, end);
+                for index in lo..hi {
                     if rows.len() == limit {
                         break;
                     }
-                    let upper = children
-                        .get(index + 1)
-                        .map(|next| next.lower_bound.as_slice());
-                    let overlaps = upper.is_none_or(|bound| bound > start)
-                        && child.lower_bound.as_slice() < end;
-                    if overlaps {
-                        self.scan_page(
-                            child.block_id,
-                            start,
-                            end,
-                            limit,
-                            rows,
-                            leaves,
-                            dead_leaves,
-                            depth + 1,
-                        )?;
-                    }
+                    self.scan_page(
+                        internal.block_id_at(index),
+                        start,
+                        end,
+                        limit,
+                        rows,
+                        leaves,
+                        dead_leaves,
+                        depth + 1,
+                    )?;
                 }
             }
             RootNode::Directory(_) => return Err(invalid_data("entity page magic mismatch")),
@@ -4267,51 +4559,44 @@ impl<'a> Tree<'a> {
             return Err(invalid_data("entity tree exceeds maximum depth"));
         }
         match &*self.load_node(id)? {
-            RootNode::Page(Page::Leaf(entries)) => {
+            RootNode::Page(Page::Leaf(leaf)) => {
                 leaves
                     .try_reserve(1)
                     .map_err(crate::resource_exhaustion::reservation_error)?;
                 leaves.push(id);
                 let mut tombstones_in_range = 0_u32;
                 let mut live_in_range = 0_u32;
-                for (key, value) in entries.iter().rev() {
-                    if key.as_slice() >= start && key.as_slice() < end {
-                        if value.value.is_some() {
-                            live_in_range += 1;
-                            if rows.len() < limit {
-                                rows.push((key.clone(), value.clone()));
-                            }
-                        } else {
-                            tombstones_in_range += 1;
+                let (lo, hi) = leaf.range_bounds(start, end);
+                for index in (lo..hi).rev() {
+                    if leaf.value_at(index).is_some() {
+                        live_in_range += 1;
+                        if rows.len() < limit {
+                            rows.push((leaf.key_at(index).to_vec(), leaf.entity_value_at(index)));
                         }
+                    } else {
+                        tombstones_in_range += 1;
                     }
                 }
                 if tombstones_in_range > 0 && live_in_range == 0 {
                     *dead_leaves = dead_leaves.saturating_add(1);
                 }
             }
-            RootNode::Page(Page::Internal { children, .. }) => {
-                for (index, child) in children.iter().enumerate().rev() {
+            RootNode::Page(Page::Internal(internal)) => {
+                let (lo, hi) = internal.overlap_range(start, end);
+                for index in (lo..hi).rev() {
                     if rows.len() == limit {
                         break;
                     }
-                    let upper = children
-                        .get(index + 1)
-                        .map(|next| next.lower_bound.as_slice());
-                    let overlaps = upper.is_none_or(|bound| bound > start)
-                        && child.lower_bound.as_slice() < end;
-                    if overlaps {
-                        self.scan_page_reverse(
-                            child.block_id,
-                            start,
-                            end,
-                            limit,
-                            rows,
-                            leaves,
-                            dead_leaves,
-                            depth + 1,
-                        )?;
-                    }
+                    self.scan_page_reverse(
+                        internal.block_id_at(index),
+                        start,
+                        end,
+                        limit,
+                        rows,
+                        leaves,
+                        dead_leaves,
+                        depth + 1,
+                    )?;
                 }
             }
             RootNode::Directory(_) => return Err(invalid_data("entity page magic mismatch")),
@@ -4605,6 +4890,7 @@ impl EntityDatabase {
                 blocks: ReplicaBlockIo {
                     blocks: engine.block_store_shared(),
                     restart_required: engine.restart_flag(),
+                    cache_only: false,
                 },
                 captured,
                 authority_uuid: engine.state().authority_uuid,
@@ -4710,9 +4996,14 @@ impl EntityDatabase {
             staged_reference_blocks: Vec::new(),
             writes: BTreeMap::new(),
             // Replica transactions lease the one root pin registered at
-            // build; writer transactions register their own handle.
+            // build; inline cache-only reads are bounded by the publication
+            // read guard and need no registry lock; writer transactions
+            // register their own handle.
             snapshot_pin: match self.replica_pin.as_ref() {
                 Some(pin) if pin.snapshot == snapshot => pin.lease(),
+                _ if matches!(&self.persona, EntityPersona::Replica(replica) if replica.blocks.cache_only) => {
+                    SnapshotPin::borrowed_inline(snapshot, Arc::clone(&self.snapshot_pins))
+                }
                 _ => pin_snapshot(&self.snapshot_pins, snapshot)?,
             },
         })
@@ -6292,7 +6583,7 @@ impl EntityDatabase {
     /// Called by scan/scan_reverse when a window crosses enough dead leaves;
     /// never on the error path and never blocking.
     fn record_compaction_hint(&self, start: &[u8], end: &[u8], dead_leaves: u32) {
-        let Ok(mut hints) = self.compaction_hints.lock() else {
+        let Ok(mut hints) = self.compaction_hints.try_lock() else {
             return;
         };
         hints.record(start, end, dead_leaves);
@@ -6600,6 +6891,7 @@ impl EntityDatabase {
             source: ReplicaBlockIo {
                 blocks: engine.block_store_shared(),
                 restart_required: engine.restart_flag(),
+                cache_only: false,
             },
             page_cache: Arc::clone(&self.page_cache),
             pin: Arc::new(pin),
@@ -7003,7 +7295,9 @@ impl EntityDatabase {
                     "materialization position is beyond durable head",
                 ));
             }
-            let mut deltas = Vec::new();
+            let mut latest: std::collections::HashMap<Vec<u8>, (u64, Option<Vec<u8>>)> =
+                std::collections::HashMap::new();
+            let mut max_sequence = 0_u64;
             if let Some(first) = position
                 .sequence
                 .checked_add(u64::from(position.key.is_none()))
@@ -7015,12 +7309,25 @@ impl EntityDatabase {
                     )? {
                         for record in records {
                             if record.kind == crate::transaction::FamilyRecordKind::EntityOverlay {
-                                let mut delta =
-                                    crate::entity_overlay::decode_overlay_delta(record.payload)?;
-                                delta.retain(|key, _| !position.covers(sequence, key));
-                                if !delta.is_empty() {
-                                    deltas.push((sequence, delta));
-                                }
+                                max_sequence = max_sequence.max(sequence);
+                                crate::entity_overlay::visit_overlay_delta(
+                                    record.payload,
+                                    |key, value| {
+                                        if position.covers(sequence, key) {
+                                            return Ok(());
+                                        }
+                                        if let Some(slot) = latest.get_mut(key) {
+                                            slot.0 = sequence;
+                                            slot.1 = value.map(<[u8]>::to_vec);
+                                        } else {
+                                            latest.insert(
+                                                key.to_vec(),
+                                                (sequence, value.map(<[u8]>::to_vec)),
+                                            );
+                                        }
+                                        Ok(())
+                                    },
+                                )?;
                             }
                         }
                     }
@@ -7032,9 +7339,7 @@ impl EntityDatabase {
                 .write()
                 .map_err(|_| io::Error::other("entity overlay lock is poisoned"))?;
             overlay.note_merged(position);
-            for (sequence, delta) in deltas {
-                overlay.apply_delta(sequence, delta);
-            }
+            overlay.apply_replayed_latest(max_sequence, latest);
             self.overlay_trigger_bytes
                 .store(overlay.bytes(), std::sync::atomic::Ordering::Release);
             self.overlay_trigger_entries

@@ -1747,8 +1747,22 @@ fn the_second_epoch_reclaims_every_confirmed_segment_in_every_window() {
 #[test]
 fn a_segment_is_rewritten_once_its_dead_bytes_reach_its_live_bytes() {
     let (_vfs, database) = authority();
-    let mostly_live = (vec![0x11_u8; 1_000], vec![0x22_u8; 3_000]);
-    let mostly_dead = (vec![0x33_u8; 2_500], vec![0x44_u8; 1_000]);
+    let incompressible = |tag: &[u8], len: usize| {
+        let mut bytes = vec![0_u8; len];
+        blake3::Hasher::new()
+            .update(tag)
+            .finalize_xof()
+            .fill(&mut bytes);
+        bytes
+    };
+    let mostly_live = (
+        incompressible(b"mostly-live-dead", 1_000),
+        incompressible(b"mostly-live-live", 3_000),
+    );
+    let mostly_dead = (
+        incompressible(b"mostly-dead-dead", 2_500),
+        incompressible(b"mostly-dead-live", 1_000),
+    );
     let ids = {
         let mut guard = database.lock().unwrap();
         let mut ids = Vec::new();

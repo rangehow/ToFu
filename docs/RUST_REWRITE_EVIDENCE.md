@@ -792,7 +792,14 @@ in.** The owner's model-routing keys are now read in Rust (read-only port)
 and `command()` fails closed without a redactor.
 `packages/tofu-storage-client` is the one client for P1c/P1d, P4 and P5;
 coverage, differential evidence and decisions are in
-[Phase 3a: Rust storage.v2 client](#phase-3a-rust-storagev2-client).
+[Phase 3a: Rust storage.v2 client](#phase-3a-rust-storagev2-client). The pure
+retry/deadline decision tables from `lib/storage/retry.py` and
+`lib/storage/deadline_policy.py` now have a Rust implementation in
+`packages/tofu-storage-client/src/policy.rs`, with the `tofu-storage-policy`
+oracle driver and `tests/storage/test_storage_policy_native_parity.py`
+(47 fixture cases across classic attempts, transient retry, v2 growth/replay
+and observed-service deadlines). Python remains the caller and the authority;
+there is no binding, selector, or live traffic change.
 
 **Phase 3b (Rust SQL authority): candidate evidence only; not on this tree.**
 The SQL `storage.v1` supervisor and online maintenance still launch the
@@ -2519,12 +2526,19 @@ machine (budget-bounded planning, error classification, bisection decisions,
 unknown-outcome reconciliation and result validation), including durable-row
 reconciliation and the callback-driven bisection/per-event execution loop.
 `lib/tasks_pkg/event_log` now pages and decodes durable task events, normalizes
-`event.bounds`, probes `event.latest` for a terminal envelope, and prepares the
+`lib/memory/relevance` now prefers `packages/tofu-memory` (PyO3 abi3) for its
+CJK bigram/Latin tokenizer, BM25 scoring, shortlist selection and retained-corpus
+index; each Python module keeps its `_python_*` oracle and fallback. The parity
+suite covers existing corpora and seeded CJK/Latin/mixed text (65 cases), and
+the fixed-input benchmark records 2.05x tokenizer, 2.98x
+`filter_relevant_memories`, 3.66x `score_items` and 16.02x retained-corpus
+index medians; the boundary-heavy streaming pass is the narrowest win at 1.36x.
+No tuning knob was added. `event.bounds`, probes `event.latest` for a terminal envelope, and prepares the
 durable append request (input/fence validation, batch/fallback payloads and
 stale rejection handling) in `packages/tofu-event-log` (PyO3), keeping the
 storage client, batcher, logger and `EventFormatError` policy in Python.
 `.github/workflows/native-python-extensions.yml` builds the native extensions and
-runs their fifty-three native parity suites (3142 tests) on every change to any
+runs their fifty-five native parity suites (3212 tests) on every change to any
 of these owners. The channel stdio link remains unwired. The Python
 owners remain the oracle and production path until their cutovers delete them.
 
@@ -2535,6 +2549,7 @@ owners remain the oracle and production path until their cutovers delete them.
 | Conversation-sync leaves (`lib/conversation_sync/`: cursor codec, cancellation envelope, attempt identity, public settings, execution-identity filters/binding, stored Turn-image decoding, incremental `DerivedRows` memo) | `packages/tofu-conversation-sync` (PyO3 abi3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (14); native parity (149); snapshot/turn-image/projection integration (405) |
 | Model-routing leaves (`lib/model_routing/wire_grants.py`, `offering_metadata.py`, `authorization_diff.py` cell derivation, ASCII `display_names.py` canonicalization, candidate-compiler eligibility/ranking helpers including credential authorization, traversal and score construction) | `packages/tofu-model-routing` (PyO3) | Each Python module prefers the native extension and retains its `_python_*` oracle | `cargo test` (11); native parity (977); inheritance/metadata suites (26); probe/automation suites (88 passed, 70 skipped); display rule (32 passed); candidate compiler suites (339 passed); credential authorization (8 passed); traversal parity (22 passed) |
 | LLM dispatch URL locality (`lib/llm_dispatch/discovery/_url.py`, `lib/model_routing/serving_locality.py`) | `packages/tofu-llm-dispatch` (PyO3) | `_url.py` keeps the Python CIDR environment/cache and non-ASCII fallback; `serving_locality.py` delegates | `cargo test` (5); native parity (574) |
+| Memory relevance (`lib/memory/relevance/_tokenize.py`, `_score.py`, `_search.py`: CJK bigram/Latin tokenizer, BM25 scoring, shortlist selection and retained-corpus index) | `packages/tofu-memory` (PyO3 abi3) | Each module prefers the native extension and retains its `_python_*` oracle | `cargo test` (8); native parity (65); relevance/search/prefetch (122); benchmark 2.05x tokenizer, 2.98x filter, 3.66x score_items, 16.02x retained index |
 | Scheduler cron/calendar/manager helpers (`lib/scheduler/cron.py`, `calendar.py`, `manager.py` validation, claim request, startup-queue, pending-rerun, claimed-task execution request/log helpers, thread registry, single-flight loop, run-and-record sequencing, predicate reconciliation, proactive request builders, command/python execution formatting, prompt dispatch, proactive poll/execution state, proactive turn dispatch, system-task result formatting, the system-service dispatch boundary, project-wake notice/subject/command/premise/outcome and complete callback-driven wake flow, the complete callback-driven watchdog-review flow (paging/count aggregation/record/wake/disposition), the complete callback-driven digest flow (delivery/silent selection, outbox result classification and in-app fallback dispatch) and digest name/stamp formatting, `authority.py` row scopes, canonical grant encode/decode/validation, attribution/creator audit fields and owner pause) | `packages/tofu-scheduler` (PyO3, chrono-tz) | Python keeps the section assembly, service I/O callbacks, channel enqueue/report publish, scheduler/dispatch side effects, authority actor/repository lookups, thread creation, bounded-process/LLM execution, durable client calls, `ZoneInfo` construction and oracle fallback | `cargo test` (17); native parity (1767) |
 | Durable task-event I/O (`lib/tasks_pkg/event_log.py`: `read_events` pagination/cursor/envelope filtering, `read_event_bounds` normalization, `has_terminal_event` probe, append input/fence validation, batch/fallback payloads, stale rejection handling and event-batcher pending payload/byte accounting, batch planning, response classification, prefix/barrier failure state, storage request-frame construction, committed-event envelope parsing and response protocol/correlation/error classification and one-attempt orchestration with timeout/OSError mapping, and native send/receive framing over a real loopback socket and the retry/deadline replay loop) | `packages/tofu-event-log` (PyO3) | Python keeps the session pool/transport callbacks, batcher thread/queue/spill, logger, `EventFormatError` policy and the `_python_*` oracles | native parity (132) |
 | Turn projection helpers (`lib/turn_lifecycle.py`: delta text, preview, injection lanes, provenance, progress classification, steer folding and committed authors, file-change blocks/undo, batch-progress folding, plain-dict row transforms, `_derive_history_rows` orchestration, `_task_projection` base + injection/file/API-round tail, evidence/payload/patch builders, storage-free projection state, frame-failure classification/abort stamping, projection-frame decisions, batch-entry preparation, chunk state machine, durable-row reconciliation and the retry/bisection loop) | `packages/tofu-turn-lifecycle` (PyO3) | Cost, timeline, trace, stable segments, storage calls/durable reads and the event-store oracle stay Python; native `DerivedRows` owns the row memo | `cargo test` (1); native parity (262) |

@@ -9,7 +9,12 @@ on:
       - 'packages/tofu-scheduler/**'
       - 'packages/tofu-turn-lifecycle/**'
       - 'packages/tofu-event-log/**'
+      - 'packages/tofu-memory/**'
+      - 'packages/tofu-storage-client/**'
       - 'lib/conversation_sync/**'
+      - 'lib/memory/relevance/**'
+      - 'lib/storage/retry.py'
+      - 'lib/storage/deadline_policy.py'
       - 'lib/model_routing/**'
       - 'lib/llm_dispatch/**'
       - 'lib/scheduler/**'
@@ -20,6 +25,8 @@ on:
       - 'tests/scheduler/test_*native_parity.py'
       - 'tests/turn_lifecycle/test_*native_parity.py'
       - 'tests/tasks_pkg/test_event_log_read_native_parity.py'
+      - 'tests/memory/test_*native_parity.py'
+      - 'tests/storage/test_storage_policy_native_parity.py'
       - '.github/workflows/native-python-extensions.yml'
   push:
     branches: [main, master]
@@ -30,7 +37,12 @@ on:
       - 'packages/tofu-scheduler/**'
       - 'packages/tofu-turn-lifecycle/**'
       - 'packages/tofu-event-log/**'
+      - 'packages/tofu-memory/**'
+      - 'packages/tofu-storage-client/**'
       - 'lib/conversation_sync/**'
+      - 'lib/memory/relevance/**'
+      - 'lib/storage/retry.py'
+      - 'lib/storage/deadline_policy.py'
       - 'lib/model_routing/**'
       - 'lib/llm_dispatch/**'
       - 'lib/scheduler/**'
@@ -41,6 +53,8 @@ on:
       - 'tests/scheduler/test_*native_parity.py'
       - 'tests/turn_lifecycle/test_*native_parity.py'
       - 'tests/tasks_pkg/test_event_log_read_native_parity.py'
+      - 'tests/memory/test_*native_parity.py'
+      - 'tests/storage/test_storage_policy_native_parity.py'
       - '.github/workflows/native-python-extensions.yml'
 
 permissions:
@@ -69,10 +83,18 @@ jobs:
           uv build --wheel --out-dir /tmp/native-dist packages/tofu-scheduler
           uv build --wheel --out-dir /tmp/native-dist packages/tofu-turn-lifecycle
           uv build --wheel --out-dir /tmp/native-dist packages/tofu-event-log
+          uv build --wheel --out-dir /tmp/native-dist packages/tofu-memory
       - name: Install application test dependencies and the native wheels
         run: |
           python -m pip install '.[test]'
           python -m pip install --no-deps /tmp/native-dist/*.whl
+      - name: Verify the native storage policy tables
+        env:
+          RUSTUP_TOOLCHAIN: '1.85.1'
+        run: |
+          cargo test --locked --offline --manifest-path packages/tofu-storage-client/Cargo.toml
+          cargo clippy --locked --offline --manifest-path packages/tofu-storage-client/Cargo.toml --all-targets -- -D warnings
+          cargo fmt --manifest-path packages/tofu-storage-client/Cargo.toml --check
       - name: Verify the native owners against their Python oracles
         run: |
           python -m pytest -q \
@@ -130,4 +152,6 @@ jobs:
             tests/tasks_pkg/test_event_batcher_native_parity.py \
             tests/tasks_pkg/test_storage_frame_commit_native_parity.py \
             tests/tasks_pkg/test_storage_socket_exchange_native_parity.py \
-            tests/tasks_pkg/test_storage_retry_loop_native_parity.py
+            tests/tasks_pkg/test_storage_retry_loop_native_parity.py \
+            tests/memory/test_relevance_native_parity.py \
+            tests/storage/test_storage_policy_native_parity.py

@@ -25,6 +25,8 @@ the same thing; the tool field keeps the name `device`.
 | Joining: redeem a pairing link, persist the attachment | `lib/desktop_agent/attachments.py`, `lib/desktop_agent/config.py` |
 | Agent permission policy | `lib/desktop_agent/_permissions.py` |
 | Remote project binding | `lib/desktop/remote.py`, `lib/conv_config/` |
+| Cross-node resource inventory, workspace resolution, placement, service topology, version and receipt decisions | `packages/tofu-resource-fabric/`; [resource fabric](resource_fabric.md) |
+| Thin Python boundary to the resource fabric | `lib/desktop/fabric.py` |
 | Waits for an offline device (`await_device`) | `lib/desktop/device_waits.py`, `contracts/device_waits_v1.schema.json` |
 | Remote project execution | `lib/tasks_pkg/handlers/project.py`, agent `_project.py`; [paper builds](../PAPER_BUILDS.md#desktop-execution) reuse the bridge and compiler via agent `_paper.py` |
 | Subscription egress routing | `lib/desktop/egress.py`, `egress_preferences.py`, Sidecar `desktop` domain, agent `_egress.py` |

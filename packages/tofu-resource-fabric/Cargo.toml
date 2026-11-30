@@ -1,0 +1,28 @@
+[package]
+name = "tofu-resource-fabric"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Resource fabric: nodes, capabilities, workspace bindings and cross-node placement"
+
+[lib]
+name = "tofu_resource_fabric"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tofu-fabric"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.151" }
+sha2 = "0.10"
+base64 = "=0.22.1"
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+regex = "1"
+
+[lints.rust]
+unsafe_code = "forbid"

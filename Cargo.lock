@@ -1374,6 +1374,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-resource-fabric"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "tofu-runtime"
 version = "0.1.0"
 dependencies = [

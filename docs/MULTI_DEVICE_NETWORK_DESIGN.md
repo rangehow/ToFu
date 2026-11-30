@@ -2,6 +2,9 @@
 
 Status: **proposal, awaiting owner decisions** (section 11), written
 2026-11-17. The owner accepted the design and all eight defaults (2026-11-17).
+The resource-fabric authority ([resource fabric](modules/resource_fabric.md))
+extends this design from device control to authorized-resource composition;
+its Home tool-execution and UI wiring are not landed yet.
 Device routing and permissions (decisions 6 and 7) are implemented; their
 current behavior lives in [remote execution](modules/remote_execution.md#device-routing-and-permissions).
 Phase 0 and the identity/pairing/trust half of phase 3 (section 10) are done;

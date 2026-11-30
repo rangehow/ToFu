@@ -199,20 +199,20 @@ def ensure_engine_binary(project_root: Path) -> Path | None:
     return None
 
 
-def ensure_storage_client_binary(
-        project_root: Path, binary: str, override_env: str) -> Path | None:
-    """Resolve one ``packages/tofu-storage-client`` bin as a stable copy.
+def ensure_storage_client_driver(project_root: Path) -> Path | None:
+    """The Rust storage.v2 client's differential driver (``tofu-storage-client-diff``).
 
-    Honors *override_env* first; otherwise builds the crate with the shared
-    toolchain discovery, lock, group retirement and stable-copy publication.
-    None when no cargo is available.
+    Honors TOFU_STORAGE_CLIENT_DIFF_BIN first; otherwise builds
+    ``packages/tofu-storage-client`` with the same toolchain discovery, lock,
+    group retirement and stable-copy publication as the engine. None when no
+    cargo is available.
     """
     import fcntl
 
-    override = os.environ.get(override_env, '').strip()
+    override = os.environ.get('TOFU_STORAGE_CLIENT_DIFF_BIN', '').strip()
     if override:
-        candidate = Path(override)
-        return candidate if candidate.is_file() and os.access(candidate, os.X_OK) else None
+        binary = Path(override)
+        return binary if binary.is_file() and os.access(binary, os.X_OK) else None
     cargo, environment = _discover_cargo(project_root)
     if cargo is None:
         return None
@@ -220,7 +220,7 @@ def ensure_storage_client_binary(
     from serverctl_pkg import native_engine
     target = native_engine.cargo_target_directory(project_root, 'target-storage-client', {
         name: value for name, value in os.environ.items() if name not in _SUITE_PLACEMENT_PINS})
-    stable = target / 'stable' / binary
+    stable = target / 'stable' / 'tofu-storage-client-diff'
     stable.parent.mkdir(parents=True, exist_ok=True)
 
     def build() -> Path:
@@ -229,22 +229,10 @@ def ensure_storage_client_binary(
             env = dict(environment, CARGO_TARGET_DIR=str(target))
             _run_build([str(cargo), 'build', '--locked', '--manifest-path', str(manifest)],
                        cwd=manifest.parent, env=env, timeout=_CARGO_BUILD_TIMEOUT_SECONDS)
-            built = target / 'debug' / binary
+            built = target / 'debug/tofu-storage-client-diff'
             if not (built.is_file() and os.access(built, os.X_OK)):
-                raise RuntimeError(f'tofu-storage-client build returned no {binary}')
+                raise RuntimeError('tofu-storage-client build returned no executable')
             _sync_stable_copy(built, stable)
         return stable
 
     return _outside_test_deadline(build)
-
-
-def ensure_storage_client_driver(project_root: Path) -> Path | None:
-    """The Rust storage.v2 client's differential driver (``tofu-storage-client-diff``)."""
-    return ensure_storage_client_binary(
-        project_root, 'tofu-storage-client-diff', 'TOFU_STORAGE_CLIENT_DIFF_BIN')
-
-
-def ensure_storage_client_policy(project_root: Path) -> Path | None:
-    """The pure retry/deadline oracle driver (``tofu-storage-policy``)."""
-    return ensure_storage_client_binary(
-        project_root, 'tofu-storage-policy', 'TOFU_STORAGE_POLICY_BIN')

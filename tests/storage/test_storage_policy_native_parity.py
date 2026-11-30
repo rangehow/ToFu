@@ -28,7 +28,7 @@ from lib.storage import retry as retry_module
 from lib.storage import v2_client as v2_module
 from lib.storage.errors import StorageError
 from lib.storage.v2_client import StorageV2Client
-from tests.support.tofudb_binary import ensure_storage_client_policy
+from tests.support.storage_policy_binary import ensure_storage_client_policy
 
 pytestmark = [pytest.mark.unit, pytest.mark.serial]
 

@@ -109,7 +109,9 @@ def test_read_only_guard_follows_a_cd_into_a_read_only_root(tmp_path):
     finally:
         clear_conv_state(conv_id)
     assert 'READ-ONLY workspace root' in refused
+    assert f"starts in the writable root '{primary}'" in refused
     assert 'READ-ONLY workspace root' in refused_via_link
+    assert f"starts in the writable root '{primary}'" in refused_via_link
     assert (reference / 'keep.txt').read_text() == 'reference'
     assert 'keep.txt' in listed
     # A heredoc body is file content: writing it never enters the root.
@@ -118,6 +120,21 @@ def test_read_only_guard_follows_a_cd_into_a_read_only_root(tmp_path):
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='POSIX shell shim')
+def test_read_only_refusal_without_a_cd_keeps_the_plain_text(tmp_path):
+    from lib.project_mod.config import clear_conv_state, set_conv_roots
+    from lib.project_mod.tools import execute_tool
+
+    conv_id = 'conv-start-directory-ro-plain'
+    set_conv_roots(conv_id, str(tmp_path), readonly_paths=[str(tmp_path)])
+    try:
+        refused = execute_tool('run_command', {'command': 'rm -f keep.txt'},
+                               str(tmp_path), conv_id=conv_id)
+    finally:
+        clear_conv_state(conv_id)
+    assert f"the command runs in '{tmp_path}'" in refused
+    assert 'starts in the writable root' not in refused
+
+
 def test_rm_shim_judges_a_relative_operand_by_the_shell_directory(tmp_path):
     from lib.project_mod.run_command import _maybe_wrap_rm_with_trash
 

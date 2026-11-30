@@ -17,17 +17,24 @@ from lib.memory.contracts import (
     lesson_trust_class,
     normalize_memory_search,
 )
-from lib.memory.relevance._score import _score_token_documents
+from lib.memory.relevance._score import _python_score_token_documents
 from lib.memory.relevance._tokenize import (
+    BM25_B,
+    BM25_K1,
     DEFAULT_TOP_K,
-    _build_memory_doc,
+    _python_build_memory_doc,
     _tokenize,
 )
 
 logger = get_logger(__name__)
 
+try:
+    import tofu_memory as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
 
-def filter_relevant_memories(
+
+def _python_filter_relevant_memories(
     memories: list[dict[str, Any]],
     query: str,
     top_k: int = DEFAULT_TOP_K,
@@ -53,8 +60,8 @@ def filter_relevant_memories(
 
     scores = [
         (score, index)
-        for index, score in _score_token_documents(
-            query, (_build_memory_doc(memory) for memory in memories))
+        for index, score in _python_score_token_documents(
+            query, (_python_build_memory_doc(memory) for memory in memories))
     ]
     if not scores:
         return memories
@@ -71,6 +78,38 @@ def filter_relevant_memories(
     return result
 
 
+def filter_relevant_memories(
+    memories: list[dict[str, Any]],
+    query: str,
+    top_k: int = DEFAULT_TOP_K,
+) -> list[dict[str, Any]]:
+    """Native shortlist selection, with the Python oracle as fallback."""
+    if not query or not memories:
+        return memories
+
+    n = len(memories)
+    if n <= top_k:
+        return memories
+
+    if (_native is not None and isinstance(query, str)
+            and isinstance(top_k, int) and isinstance(memories, list)):
+        try:
+            indices = _native.filter_relevant_memories(
+                memories, _tokenize(query), top_k, BM25_K1, BM25_B)
+        except UnicodeEncodeError:
+            return _python_filter_relevant_memories(memories, query, top_k)
+        if indices is not None:
+            result = [memories[index] for index in indices]
+            n_filtered = n - len(result)
+            if n_filtered > 0:
+                logger.debug(
+                    '[MemoryBM25] Filtered %d→%d memories for query (%.60s)',
+                    n, len(result), query)
+            return result
+
+    return _python_filter_relevant_memories(memories, query, top_k)
+
+
 # ═══════════════════════════════════════════════════════
 #  search_memories — Tool-callable search with body content
 # ═══════════════════════════════════════════════════════
@@ -78,7 +117,7 @@ def filter_relevant_memories(
 SEARCH_DEFAULT_TOP_K = MEMORY_SEARCH_TOP_K_DEFAULT
 
 
-def _score_corpus(
+def _python_score_corpus(
     query: str,
     memories: Iterable[dict[str, Any]],
     *,
@@ -100,19 +139,54 @@ def _score_corpus(
 
     def token_documents():
         for memory in memories:
-            tokens = _build_memory_doc(memory, include_body=include_body)
+            tokens = _python_build_memory_doc(memory, include_body=include_body)
             if include_body and not retain_body and memory.get('body'):
                 memory = dict(memory)
                 memory['body'] = ''
             retained_memories.append(memory)
             yield tokens
 
-    scores = _score_token_documents(query, token_documents())
+    scores = _python_score_token_documents(query, token_documents())
     scores.sort(key=lambda row: (-row[1], row[0]))
     return [
         (score, retained_memories[index])
         for index, score in scores
     ]
+
+
+def _score_corpus(
+    query: str,
+    memories: Iterable[dict[str, Any]],
+    *,
+    include_body: bool = True,
+    retain_body: bool = True,
+) -> list[tuple[float, dict[str, Any]]]:
+    """Native body-inclusive BM25 pass, with the Python oracle as fallback."""
+    if not query or not query.strip():
+        return []
+    if _native is not None and isinstance(query, str):
+        # The oracle tokenizes the query before consuming the corpus; keep the
+        # storage scan unstarted when the query has no usable term.
+        query_tokens = _tokenize(query)
+        if not query_tokens:
+            return []
+        retained_memories = list(memories)
+        try:
+            ranked = _native.score_memories(
+                retained_memories, query_tokens, include_body,
+                MEMORY_SEARCH_BODY_MAX_CHARS, BM25_K1, BM25_B)
+        except UnicodeEncodeError:
+            ranked = None
+        if ranked is not None:
+            if include_body and not retain_body:
+                retained_memories = [
+                    dict(memory, body='') if memory.get('body') else memory
+                    for memory in retained_memories]
+            return [(score, retained_memories[index])
+                    for index, score in ranked]
+        memories = retained_memories
+    return _python_score_corpus(
+        query, memories, include_body=include_body, retain_body=retain_body)
 
 
 def search_memories_scored(

@@ -15,6 +15,11 @@ from lib.memory.contracts import MEMORY_SEARCH_BODY_MAX_CHARS
 
 logger = get_logger(__name__)
 
+try:
+    import tofu_memory as _native
+except ImportError:  # source checkout / pure install: Python oracle below.
+    _native = None
+
 # ═══════════════════════════════════════════════════════
 #  Constants
 # ═══════════════════════════════════════════════════════
@@ -48,7 +53,7 @@ _CJK_RUN_RE = re.compile(r'[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff
 #  Tokenizer
 # ═══════════════════════════════════════════════════════
 
-def _cjk_tokens(text: str) -> list[str]:
+def _python_cjk_tokens(text: str) -> list[str]:
     """Tokenize CJK text into overlapping bigrams (segmenter-free).
 
     Chinese/Japanese has no word boundaries, so a pure word-split yields
@@ -66,7 +71,17 @@ def _cjk_tokens(text: str) -> list[str]:
     return tokens
 
 
-def _tokenize(text: str) -> list[str]:
+def _cjk_tokens(text: str) -> list[str]:
+    """Native CJK bigram tokenizer, with the Python oracle as fallback."""
+    if _native is not None and isinstance(text, str):
+        try:
+            return _native.cjk_tokens(text)
+        except UnicodeEncodeError:  # Lone surrogates: Python accepts them.
+            pass
+    return _python_cjk_tokens(text)
+
+
+def _python_tokenize(text: str) -> list[str]:
     """Tokenize text into lowercase tokens, removing stop words.
 
     Splits on whitespace and punctuation. Also splits snake_case and
@@ -79,8 +94,24 @@ def _tokenize(text: str) -> list[str]:
     lowered = lowered.replace('-', ' ').replace('_', ' ')
     tokens = _TOKENIZE_RE.split(lowered)
     out = [t for t in tokens if t and t not in _STOP_WORDS and len(t) > 1]
-    out.extend(_cjk_tokens(lowered))
+    out.extend(_python_cjk_tokens(lowered))
     return out
+
+
+def _tokenize(text: str) -> list[str]:
+    """Native tokenizer, with the Python oracle as fallback."""
+    if _native is not None and isinstance(text, str):
+        try:
+            return _native.tokenize(text)
+        except UnicodeEncodeError:  # Lone surrogates: Python accepts them.
+            pass
+    return _python_tokenize(text)
+
+
+def _python_build_memory_doc(
+        mem: dict[str, Any], include_body: bool = False) -> list[str]:
+    """The pure-Python token document used by the oracle paths."""
+    return _python_tokenize(_memory_document_text(mem, include_body=include_body))
 
 
 def _build_memory_doc(mem: dict[str, Any], include_body: bool = False) -> list[str]:

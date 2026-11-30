@@ -1,0 +1,30 @@
+[package]
+name = "tofu-memory"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "Native relevance kernels (CJK/Latin tokenizer and BM25) for Tofu memory"
+publish = false
+
+# Standalone like packages/tofu-scheduler: the wheel builds from this directory
+# and never joins a monorepo Cargo workspace.
+[workspace]
+
+[lib]
+name = "tofu_memory"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Matches maturin: the extension module is off for plain `cargo test`.
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

@@ -87,15 +87,18 @@ def _apply(task: dict, cfg: dict, *, canonical: Path, root: Path,
     from lib.tasks_pkg.workspace_delivery import execution_root_key
 
     root_text, canonical_text = str(root), str(canonical)
+    previous = task.get(_BINDING_KEY) or {}
+    leaving = {_resolved(previous['root'])} if previous.get('root') else set()
+    excluded = {_resolved(root), _resolved(canonical)} | leaving
     extras = _dedupe([
         canonical_text,
         *[value for value in (cfg.get('projectPaths') or [])
-          if _resolved(value) not in {_resolved(root), _resolved(canonical)}],
+          if _resolved(value) not in excluded],
     ])
     readonly = _dedupe([
         canonical_text,
         *[value for value in (cfg.get('readOnlyPaths') or [])
-          if _resolved(value) != _resolved(canonical)],
+          if _resolved(value) not in {_resolved(canonical)} | leaving],
     ])
     policy = build_root_policy(root_text, extras, readonly)
     cfg['projectPath'] = root_text
@@ -121,7 +124,7 @@ def _apply_canonical(task: dict, cfg: dict) -> dict:
     if not canonical or not canonical.is_dir():
         task.pop(_BINDING_KEY, None)
         return cfg
-    root = _resolved(current.get('root'))
+    root = _resolved(current.get('root')) if current.get('root') else ''
     canonical_text = str(canonical)
     extras = _dedupe([
         value for value in (cfg.get('projectPaths') or [])
@@ -141,6 +144,13 @@ def _apply_canonical(task: dict, cfg: dict) -> dict:
     register_root_policy(execution_root_key(task), policy)
     task.pop(_BINDING_KEY, None)
     return cfg
+
+
+def _needs_canonical(task: dict, cfg: dict) -> bool:
+    """Whether TASK's current root is a lane binding or a vanished path."""
+    current = str(cfg.get('projectPath') or '')
+    return (bool(task.get(_BINDING_KEY)) or not current
+            or not Path(current).expanduser().is_dir())
 
 
 def restore_task_binding(task: dict, cfg: dict | None = None, *,
@@ -171,7 +181,7 @@ def restore_task_binding(task: dict, cfg: dict | None = None, *,
         if path is not None and path.exists():
             clear_binding(canonical, conversation)
             task[_SIGNATURE_KEY] = _signature(path)
-        if task.get(_BINDING_KEY):
+        if _needs_canonical(task, cfg):
             return _apply_canonical(task, cfg)
         return cfg
     current = _resolved(cfg.get('projectPath'))
@@ -197,7 +207,7 @@ def restore_task_binding(task: dict, cfg: dict | None = None, *,
         logger.info('[WorkspaceBinding] retiring stale lane record for %s', canonical)
         clear_binding(canonical, conversation)
         task[_SIGNATURE_KEY] = _signature(path)
-        if task.get(_BINDING_KEY):
+        if _needs_canonical(task, cfg):
             return _apply_canonical(task, cfg)
         return cfg
     return _apply(task, cfg, canonical=canonical, root=binding.root,

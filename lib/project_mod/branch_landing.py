@@ -162,18 +162,29 @@ def _all_generated(top: Path, paths: list[str]) -> bool:
     return len(values) == len(paths) and all(value in ('true', 'set') for value in values)
 
 
-def _merge_tree(top: Path, head: str, source: str, *, verify: bool = False,
-                result: dict | None = None) -> str:
+def _merge_tree(top: Path, head: str, source: str, *, head_ref: str = '',
+                verify: bool = False, result: dict | None = None) -> str:
     """The merged tree: the branch's own for a fast-forward, else merged and
     regenerated in a private checkout.
 
     With VERIFY, the merged tree's affected tests run in that same private
     checkout before publication. A fast-forward is the lane's own verified
     tree, so it needs no rerun; a merge that includes new shared-branch content
-    or a resolution does.
+    or a resolution does. A mechanical checkpoint whose tree reproduces an
+    earlier tip of the shared branch is refused: that is a stale checkout or
+    a revert, not a verified lane tree.
     """
     if _is_ancestor(top, head, source):
+        from lib.project_mod import lanes
         tree = _git(top, 'rev-parse', f'{source}^{{tree}}').stdout.strip()
+        replayed = lanes.replayed_tree(top, head_ref, tree) if head_ref else None
+        if replayed is not None and replayed != head and lanes.is_checkpoint_commit(top, source):
+            raise Refused(
+                'the lane submission reproduces an earlier state of the shared branch',
+                [],
+                f'{source[:12]} has the tree of {replayed[:12]}; publishing it would '
+                f'revert the commits after that state. Commit the intended revert '
+                f'explicitly on the branch, then rerun.')
         if verify and result is not None:
             result['verification'] = {'status': 'skipped',
                                       'reason': 'fast-forward of the lane tip'}
@@ -360,7 +371,7 @@ def _cleanup(top: Path, source_ref: str, tip: str) -> list[str]:
     if worktree is not None:
         repo = lanes.repository(top)
         if lanes.is_lane(repo, worktree):
-            outcome = lanes.retire_lane(repo, worktree, tip)
+            outcome = lanes.retire_lane(repo, worktree, tip, release_bindings=True)
             if outcome == 'kept':
                 return [f'kept lane {worktree}: it has uncommitted or untracked files',
                         f'kept branch {name}: its lane remains']
@@ -399,6 +410,12 @@ def _checkpoint_lane(top: Path, branch: str) -> str | None:
         return None
     try:
         return lanes.commit_checkpoint(checkout, message=f'Lane submission: {branch}')
+    except lanes.StaleCheckoutError as error:
+        raise Refused(
+            'the lane working tree is stale and would revert its own history',
+            [str(checkout)], str(error),
+            'Restore the lane checkout to HEAD, or commit the intended revert '
+            'explicitly, then rerun.') from error
     except (lanes.LaneError, OSError) as error:
         detail = str(error)[:600]
         reason = ('the lane checkout has an operation in progress'
@@ -419,6 +436,8 @@ def _retriable(refusal: Refused) -> bool:
             or 'staged changes' in reason
             or 'operation is in progress' in reason
             or 'operation in progress' in reason
+            or 'working tree is stale' in reason
+            or 'reproduces an earlier state' in reason
             or 'could not be checkpointed' in reason
             or 'index.lock' in reason)
 
@@ -511,7 +530,8 @@ def _land_now(branch: str, *, into: str | None = None, keep: bool = False,
             break
         _refuse_task_input_snapshots(top, branch_ref, source)
         if merged_for != head:
-            tree = _merge_tree(top, head, source, verify=verify and not check, result=result)
+            tree = _merge_tree(top, head, source, head_ref=branch_ref,
+                               verify=verify and not check, result=result)
         merged_for = head
         if tree == _git(top, 'rev-parse', f'{head}^{{tree}}').stdout.strip():
             # The branch adds no content the shared branch lacks (already

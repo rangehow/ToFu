@@ -1,8 +1,10 @@
-//! Generic ACP agent runtime; Antigravity is the first verified vendor.
+//! Generic ACP agent runtime; Antigravity and OpenCode are verified vendors.
 //!
-//! Protocol facts come from a live `agy acp` handshake (protocolVersion 1,
-//! `sessionCapabilities.resume/close`, `_meta.antigravity.systemPrompt.append`).
-//! The vendor CLI owns its login and never hands Tofu a token.
+//! Protocol facts come from live `agy acp` and `opencode acp` handshakes
+//! (protocolVersion 1). Both advertise session resume/close; OpenCode also
+//! advertises fork/list/delete and returns its model catalog as
+//! `configOptions` instead of `models.availableModels`. The vendor CLI owns its
+//! login and never hands Tofu a token.
 
 use crate::contracts::{
     ContextAuthority, EventKind, RuntimeBinding, RuntimeCapabilities, RuntimeError, RuntimeEvent,
@@ -16,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub const DRIVER: &str = "acp";
+pub const OPENCODE_DRIVER: &str = "opencode_acp";
 const PROTOCOL: &str = "acp-v1";
 const AUTH_REQUIRED: i64 = -32000;
 const CHILD_ENV: &[&str] = &[
@@ -31,6 +34,10 @@ const CHILD_ENV: &[&str] = &[
     "LC_CTYPE",
     "DBUS_SESSION_BUS_ADDRESS",
     "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
@@ -39,15 +46,17 @@ const CHILD_ENV: &[&str] = &[
     "SSL_CERT_DIR",
 ];
 
-pub fn capabilities(resume: bool, system_prompt: bool) -> RuntimeCapabilities {
+pub fn capabilities(resume: bool, system_prompt: bool, fork: bool) -> RuntimeCapabilities {
     RuntimeCapabilities {
         context_authority: ContextAuthority::External,
         supports_model_round: false,
         supports_system_prompt: system_prompt,
         supports_context_injection: true,
         supports_native_resume: resume,
-        supports_native_fork: false,
+        supports_native_fork: fork,
         supports_native_compaction: false,
+        // ACP vendors may accept a second prompt as steering, but this adapter
+        // does not yet own concurrent turn control; do not claim the ability.
         supports_steering: false,
         supports_mcp: false,
         supports_approvals: true,
@@ -55,18 +64,26 @@ pub fn capabilities(resume: bool, system_prompt: bool) -> RuntimeCapabilities {
         supports_background_execution: false,
         protocol_version: PROTOCOL.to_string(),
         evidence: vec![
-            "agy acp initialize handshake".to_string(),
-            "ACP protocolVersion 1".to_string(),
+            "ACP protocolVersion 1 handshake".to_string(),
+            "vendor sessionCapabilities".to_string(),
         ],
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Handshake {
+    resume: bool,
+    fork: bool,
+    list: bool,
+    delete: bool,
+    system_prompt: bool,
 }
 
 pub struct AcpRuntime {
     binding: RuntimeBinding,
     process: Option<JsonLineProcess>,
     initialized: bool,
-    resume: bool,
-    system_prompt: bool,
+    handshake: Handshake,
     models: Vec<RuntimeModel>,
     sequence: u64,
     pending_events: Arc<Mutex<Vec<RuntimeEvent>>>,
@@ -74,16 +91,15 @@ pub struct AcpRuntime {
 
 impl AcpRuntime {
     pub fn new(binding: RuntimeBinding) -> Result<Self, RuntimeError> {
-        if binding.driver != DRIVER {
-            return Err(RuntimeError::invalid("expected acp driver"));
+        if !matches!(binding.driver.as_str(), DRIVER | OPENCODE_DRIVER) {
+            return Err(RuntimeError::invalid("expected acp or opencode_acp driver"));
         }
         binding.validate()?;
         Ok(Self {
             binding,
             process: None,
             initialized: false,
-            resume: false,
-            system_prompt: false,
+            handshake: Handshake::default(),
             models: Vec::new(),
             sequence: 0,
             pending_events: Arc::new(Mutex::new(Vec::new())),
@@ -95,7 +111,11 @@ impl AcpRuntime {
     }
 
     pub fn capabilities(&self) -> RuntimeCapabilities {
-        capabilities(self.resume, self.system_prompt)
+        capabilities(
+            self.handshake.resume,
+            self.handshake.system_prompt,
+            self.handshake.fork,
+        )
     }
 
     pub fn request_cancel(&self) {
@@ -113,11 +133,11 @@ impl AcpRuntime {
         let Some(executable) = resolve_executable(&self.binding) else {
             return RuntimeProbe {
                 state: "missing_cli".to_string(),
-                driver: DRIVER.to_string(),
+                driver: self.binding.driver.clone(),
                 capabilities: None,
                 models: Vec::new(),
                 account: BTreeMap::new(),
-                issue: "antigravity_cli_missing".to_string(),
+                issue: self.missing_issue().to_string(),
             };
         };
         if let Err(error) = self.ensure_ready(&executable, &environment) {
@@ -127,7 +147,7 @@ impl AcpRuntime {
                 } else {
                     "unavailable".to_string()
                 },
-                driver: DRIVER.to_string(),
+                driver: self.binding.driver.clone(),
                 capabilities: Some(self.capabilities()),
                 models: Vec::new(),
                 account: BTreeMap::new(),
@@ -141,7 +161,7 @@ impl AcpRuntime {
                 let _ = self.close_session(&session);
                 RuntimeProbe {
                     state: "ready".to_string(),
-                    driver: DRIVER.to_string(),
+                    driver: self.binding.driver.clone(),
                     capabilities: Some(self.capabilities()),
                     models,
                     account: BTreeMap::new(),
@@ -154,12 +174,28 @@ impl AcpRuntime {
                 } else {
                     "unavailable".to_string()
                 },
-                driver: DRIVER.to_string(),
+                driver: self.binding.driver.clone(),
                 capabilities: Some(self.capabilities()),
                 models: Vec::new(),
                 account: BTreeMap::new(),
                 issue: error.kind().to_string(),
             },
+        }
+    }
+
+    fn missing_issue(&self) -> &'static str {
+        if self.binding.driver == OPENCODE_DRIVER {
+            "opencode_cli_missing"
+        } else {
+            "antigravity_cli_missing"
+        }
+    }
+
+    fn launch_arguments(&self) -> Vec<String> {
+        if self.binding.driver == OPENCODE_DRIVER {
+            vec!["acp".to_string()]
+        } else {
+            vec!["acp".to_string(), "--sandbox".to_string()]
         }
     }
 
@@ -242,7 +278,7 @@ impl AcpRuntime {
             }
             Ok(json!({"outcome": outcome}))
         });
-        let arguments = vec!["acp".to_string(), "--sandbox".to_string()];
+        let arguments = self.launch_arguments();
         let process = JsonLineProcess::spawn(
             executable.to_str().unwrap_or_default(),
             &arguments,
@@ -295,22 +331,27 @@ impl AcpRuntime {
             .get("sessionCapabilities")
             .cloned()
             .unwrap_or(Value::Null);
-        self.resume = agent
-            .get("loadSession")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || agent
-                .get("load_session")
+        self.handshake = Handshake {
+            resume: agent
+                .get("loadSession")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
-            || sessions.get("resume").is_some();
-        self.system_prompt = agent
-            .get("_meta")
-            .and_then(|meta| meta.get("antigravity"))
-            .and_then(|antigravity| antigravity.get("systemPrompt"))
-            .and_then(|prompt| prompt.get("append"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+                || agent
+                    .get("load_session")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                || sessions.get("resume").is_some(),
+            fork: sessions.get("fork").is_some(),
+            list: sessions.get("list").is_some(),
+            delete: sessions.get("delete").is_some(),
+            system_prompt: agent
+                .get("_meta")
+                .and_then(|meta| meta.get("antigravity"))
+                .and_then(|antigravity| antigravity.get("systemPrompt"))
+                .and_then(|prompt| prompt.get("append"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        };
         self.initialized = true;
         Ok(())
     }
@@ -332,7 +373,7 @@ impl AcpRuntime {
     ) -> Result<RuntimeSession, RuntimeError> {
         let environment = self.child_environment();
         let executable = resolve_executable(&self.binding)
-            .ok_or_else(|| RuntimeError::unavailable("antigravity_cli_missing"))?;
+            .ok_or_else(|| RuntimeError::unavailable(self.missing_issue()))?;
         self.ensure_ready(&executable, &environment)?;
         let cwd = if !workspace.trim().is_empty() {
             workspace.to_string()
@@ -346,7 +387,7 @@ impl AcpRuntime {
         }
         let mut params = json!({"cwd": cwd, "mcpServers": []});
         if let Some(system_prompt) = metadata.get("system_prompt").and_then(Value::as_str) {
-            if self.system_prompt && !system_prompt.trim().is_empty() {
+            if self.handshake.system_prompt && !system_prompt.trim().is_empty() {
                 params["_meta"] = json!({
                     "antigravity": {"systemPrompt": {"append": system_prompt}}
                 });
@@ -356,7 +397,9 @@ impl AcpRuntime {
             Ok(result) => result,
             Err(RuntimeError::Rpc { code }) if code == AUTH_REQUIRED => {
                 return Err(RuntimeError::AuthRequired {
-                    kind: "antigravity_login_required".to_string(),
+                    kind: self
+                        .missing_issue()
+                        .replace("_cli_missing", "_login_required"),
                 })
             }
             Err(error) => return Err(error),
@@ -530,6 +573,52 @@ impl AcpRuntime {
         })
     }
 
+    pub fn fork(&mut self, session: &RuntimeSession) -> Result<RuntimeSession, RuntimeError> {
+        self.capabilities().require("supports_native_fork")?;
+        let cwd = session
+            .metadata
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or(&session.workspace_id);
+        let result = self.request(
+            "session/fork",
+            json!({"sessionId": session.external_session_id, "cwd": cwd}),
+        )?;
+        let session_id = result
+            .get("sessionId")
+            .or_else(|| {
+                result
+                    .get("session")
+                    .and_then(|session| session.get("sessionId"))
+            })
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| RuntimeError::protocol("ACP agent did not return a forked session"))?;
+        Ok(RuntimeSession {
+            external_session_id: session_id.to_string(),
+            generation: session.generation + 1,
+            ..session.clone()
+        })
+    }
+
+    pub fn list_sessions(&mut self) -> Result<Value, RuntimeError> {
+        if !self.handshake.list {
+            return Err(RuntimeError::unsupported("session/list"));
+        }
+        self.request("session/list", json!({}))
+    }
+
+    pub fn delete_session(&mut self, session: &RuntimeSession) -> Result<(), RuntimeError> {
+        if !self.handshake.delete {
+            return Err(RuntimeError::unsupported("session/delete"));
+        }
+        self.request(
+            "session/delete",
+            json!({"sessionId": session.external_session_id}),
+        )
+        .map(|_| ())
+    }
+
     pub fn compact(&mut self, _session: &RuntimeSession) -> Result<bool, RuntimeError> {
         self.capabilities().require("supports_native_compaction")?;
         Ok(false)
@@ -574,8 +663,13 @@ fn resolve_executable(binding: &RuntimeBinding) -> Option<PathBuf> {
     if let Ok(home) = std::env::var("HOME") {
         search.push(Path::new(&home).join(".local/bin"));
     }
+    let executable = if binding.driver == OPENCODE_DRIVER {
+        "opencode"
+    } else {
+        "agy"
+    };
     for directory in search {
-        let candidate = directory.join("agy");
+        let candidate = directory.join(executable);
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -643,28 +737,68 @@ fn notification(
 }
 
 fn parse_models(result: &Value) -> Vec<RuntimeModel> {
-    let Some(rows) = result
+    if let Some(rows) = result
         .get("models")
         .and_then(|models| models.get("availableModels"))
         .and_then(Value::as_array)
-    else {
+    {
+        let models: Vec<RuntimeModel> = rows
+            .iter()
+            .filter_map(|row| {
+                let id = row.get("modelId").and_then(Value::as_str)?;
+                Some(RuntimeModel {
+                    id: id.to_string(),
+                    name: row
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(id)
+                        .to_string(),
+                    is_default: false,
+                    hidden: false,
+                })
+            })
+            .collect();
+        if !models.is_empty() {
+            return models;
+        }
+    }
+    // OpenCode returns a generic config-option list; the model selector is the
+    // authoritative catalog for this session.
+    let Some(options) = result.get("configOptions").and_then(Value::as_array) else {
         return Vec::new();
     };
-    rows.iter()
-        .filter_map(|row| {
-            let id = row.get("modelId").and_then(Value::as_str)?;
-            Some(RuntimeModel {
-                id: id.to_string(),
-                name: row
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(id)
-                    .to_string(),
-                is_default: false,
-                hidden: false,
-            })
+    let Some(selector) = options.iter().find(|option| {
+        option.get("id").and_then(Value::as_str) == Some("model")
+            || option.get("category").and_then(Value::as_str) == Some("model")
+    }) else {
+        return Vec::new();
+    };
+    let current = selector
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    selector
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|choices| {
+            choices
+                .iter()
+                .filter_map(|choice| {
+                    let id = choice.get("value").and_then(Value::as_str)?;
+                    Some(RuntimeModel {
+                        id: id.to_string(),
+                        name: choice
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(id)
+                            .to_string(),
+                        is_default: id == current,
+                        hidden: false,
+                    })
+                })
+                .collect()
         })
-        .collect()
+        .unwrap_or_default()
 }
 
 fn parse_usage(result: &Value) -> Option<RuntimeUsage> {

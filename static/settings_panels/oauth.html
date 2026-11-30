@@ -2,9 +2,11 @@
           <p id="oauthStatusFeedback" class="oauth-provider-desc" role="status"></p>
           <div id="oauthSubscriptionOverview">
             <header class="oauth-subscription-intro">
-              <h2 data-i18n="settings.oauthTitle">订阅登录</h2>
-              <p data-i18n="settings.oauthPageDesc">连接一个订阅，管理它的账号、额度与用量。</p>
-              <p id="oauthDirectorySummary" class="oauth-directory-summary" role="status"></p>
+              <div class="oauth-subscription-intro-row">
+                <h2 data-i18n="settings.oauthTitle">订阅登录</h2>
+                <p id="oauthDirectorySummary" class="oauth-directory-summary" role="status"></p>
+              </div>
+              <p class="oauth-subscription-subtitle" data-i18n="settings.oauthPageDesc">连接一个订阅，管理它的账号、额度与用量。</p>
             </header>
             <section id="oauthSubscriptionValue" class="oauth-value" hidden>
               <header class="oauth-value-head">
@@ -47,7 +49,6 @@
                     <button class="btn-small btn-danger" id="oauthClaudeLogoutBtn" data-tofu-action="_oauthLogout('claude')" style="display:none" data-i18n="settings.oauthDisconnect">断开连接</button>
                   </div>
                 </div>
-                <p class="oauth-provider-desc" data-i18n="settings.oauthClaudeDesc">连接 Claude 订阅，使用 Sonnet / Opus 等模型。</p>
                 <div class="oauth-meta-row">
                   <div class="oauth-provider-info" id="oauthClaudeInfo" style="display:none">
                     <span class="oauth-email" id="oauthClaudeEmail"></span>
@@ -71,6 +72,7 @@
                   </div>
                 </div>
               </div>
+              <section class="oauth-credit-host" id="oauthClaudeCredit"></section>
             </section>
 
             <section id="oauthDetailCodex" data-subscription-brand="openai" data-subscription-method="oauth" hidden>
@@ -86,7 +88,6 @@
                     <button class="btn-small btn-danger" id="oauthCodexLogoutBtn" data-tofu-action="_oauthLogout('codex')" style="display:none" data-i18n="settings.oauthDisconnect">断开连接</button>
                   </div>
                 </div>
-                <p class="oauth-provider-desc" data-i18n="settings.oauthCodexDesc">连接 ChatGPT 订阅，使用 Codex 模型。</p>
                 <div class="oauth-meta-row">
                   <div class="oauth-provider-info" id="oauthCodexInfo" style="display:none">
                     <span class="oauth-email" id="oauthCodexEmail"></span>
@@ -121,6 +122,7 @@
               </div>
 
               <section class="oauth-provider-card oauth-account-panel" id="oauthCodexAccounts"></section>
+              <section class="oauth-credit-host" id="oauthCodexCredit"></section>
             </section>
 
             <section id="oauthDetailCatpaw" data-subscription-brand="catpaw" data-subscription-method="local" hidden>
@@ -135,7 +137,6 @@
                     <button class="btn-small btn-danger" id="oauthCatpawDisconnectBtn" data-tofu-action="_catpawDisconnect()" style="display:none" data-i18n="settings.oauthDisconnect">断开连接</button>
                   </div>
                 </div>
-                <p class="oauth-provider-desc" data-i18n="settings.oauthCatpawDesc">使用个人 Credit Hub 每日额度，自动读取本机 CatPaw CLI 凭证。</p>
                 <p class="oauth-manual-hint" id="oauthCatpawHint" style="display:none" data-i18n="settings.oauthCatpawHint">请先安装并登录 CatPaw CLI（mc --code）。</p>
               </div>
             </section>
@@ -152,7 +153,6 @@
                     <button class="btn-small btn-danger" id="oauthKimiLogoutBtn" data-tofu-action="_kimiLogout()" style="display:none" data-i18n="settings.oauthDisconnect">断开连接</button>
                   </div>
                 </div>
-                <p class="oauth-provider-desc" data-i18n="settings.oauthKimiDesc">连接 Kimi 会员（Plus 及以上）的 Kimi Code 权益，使用 K3.1 Pro、K3 等模型。</p>
                 <div class="oauth-meta-row">
                   <div class="oauth-provider-info" id="oauthKimiInfo" style="display:none">
                     <span class="oauth-email" id="oauthKimiExpiry"></span>
@@ -170,8 +170,12 @@
                   </div>
                 </div>
               </div>
+              <section class="oauth-provider-card oauth-account-panel" id="oauthKimiPlanAccounts"></section>
+              <section class="oauth-credit-host" id="oauthKimiCredit"></section>
             </section>
-            <section id="oauthDetailAntigravity" data-subscription-brand="antigravity" data-subscription-method="local_cli" hidden></section>
+            <section id="oauthDetailAntigravity" data-subscription-brand="antigravity" data-subscription-method="local_cli" hidden>
+              <section class="oauth-credit-host" id="oauthAntigravityCredit"></section>
+            </section>
             <div id="oauthPlanKeyCards"></div>
           </div>
         </div>

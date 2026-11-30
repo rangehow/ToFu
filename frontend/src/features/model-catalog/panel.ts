@@ -221,7 +221,6 @@ async function loadAa(): Promise<void> {
     if (generation !== aaRequestGeneration) return;
     activeAa = response.aa ?? null;
     aaLoaded = true;
-    if (activeAa?.status === 'no_key') aaGuideOpen = true;
   } catch (error) {
     if (generation !== aaRequestGeneration) return;
     aaLoaded = true;
@@ -281,7 +280,7 @@ async function persistAaKey(apiKey: string): Promise<void> {
 function renderAaSource(scored: number): HTMLElement {
   const status = aaStatusCopy(scored);
   const disclosure = element('details', `stg-mc-aa-source is-${status.state}`);
-  disclosure.open = aaGuideOpen || activeAa?.status === 'no_key';
+  disclosure.open = aaGuideOpen;
   disclosure.addEventListener('toggle', () => { aaGuideOpen = disclosure.open; });
 
   const summary = element('summary', 'stg-mc-aa-summary');
@@ -479,11 +478,6 @@ function renderModel(row: ModelCatalogRow, editors: Map<string, HTMLElement>): H
   // Media generators rarely reason; offer the editor only when the Model
   // declares reasoning support so image/speech rows stay free of noise.
   const reasoningApplies = !media || row.inferenceProfile?.reasoning?.support === 'supported';
-  if (reasoningApplies) {
-    const boundary = element('p', 'stg-mc-boundary');
-    boundary.textContent = t('modelCatalog.aa.modelBoundary');
-    detail.appendChild(boundary);
-  }
   if (stageReasoning && reasoningApplies) {
     const previous = editors.get(identity);
     const editor = previous?.dataset.profileStamp === JSON.stringify(row.inferenceProfile ?? {})
@@ -625,7 +619,7 @@ function renderVendorGroup(group: VendorGroup, remainingBudget: number, editors:
   for (const row of visible) list.appendChild(renderModel(row, editors));
   if (visible.length < group.models.length) {
     list.appendChild(element('p', 'stg-mc-limit-note',
-      `为控制浏览器资源，本次显示前 ${visible.length} 个模型；请使用搜索缩小范围。`));
+      `${visible.length} / ${group.models.length}`));
   }
   section.append(head, list);
   return section;
@@ -657,8 +651,10 @@ function render(): void {
   if (input && input.value !== searchQuery) input.value = searchQuery;
   // AA scores and the cost frontier describe conversation models.
   if (!searchQuery && (!kindFilter || kindFilter === 'chat')) {
-    root.appendChild(renderAaSource(countAaScoredModels(allGroups)));
-    if (allGroups.length) root.appendChild(renderParetoEntry(allGroups));
+    const topStrip = element('div', 'stg-mc-top-strip');
+    topStrip.appendChild(renderAaSource(countAaScoredModels(allGroups)));
+    if (allGroups.length) topStrip.appendChild(renderParetoEntry(allGroups));
+    root.appendChild(topStrip);
   }
   if (!allGroups.length) {
     root.appendChild(element('p', 'stg-mc-state', '尚未登记官方模型。'));

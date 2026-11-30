@@ -146,26 +146,66 @@ async function _addTemplateProvider(templateKey) {
   }
 }
 async function addProvider() {
-  var baseUrl = await showPrompt(
-    '输入 OpenAI 兼容 API Base URL；Tofu 会先探测模型，再创建 v2 接入配置。',
-    { placeholder: 'https://api.example.com/v1', title: '添加自定义服务商' });
-  if (!baseUrl) return;
-  var apiKey = await showPrompt(
-    '输入 API Key（本地无密钥服务可留空）',
-    { title: '接入凭证' });
-  if (apiKey == null) return;
-  try {
+  var commitCustom = async function(baseUrl, apiKey) {
     var result = await Api.providers.probe(String(baseUrl).trim(), String(apiKey).trim(), '');
     if (!result || !result.provider_bundle) {
       throw new Error(result && (result.error || result.message) || '接入点探测失败');
     }
-    await _stageModelRoutingProviderBundle(result.provider_bundle, String(apiKey).trim(), {
+    var ok = await _stageModelRoutingProviderBundle(result.provider_bundle, String(apiKey).trim(), {
       listed: Number(result.listed_model_count) || 0,
       imported: Number(result.model_count) || 0,
     });
+    if (!ok) throw new Error('未能保存该服务商');
+  };
+  if (typeof runtimeScope !== 'undefined' && typeof runtimeScope._openCustomProviderDialog === 'function') {
+    runtimeScope._openCustomProviderDialog({
+      onSubmit: function(payload) { return commitCustom(payload.baseUrl, payload.apiKey); },
+    });
+    return;
+  }
+  var baseUrl = await showPrompt(
+    'Base URL',
+    { placeholder: 'https://api.example.com/v1', title: '添加自定义服务商' });
+  if (!baseUrl) return;
+  var apiKey = await showPrompt(
+    'API Key',
+    { title: '接入凭证' });
+  if (apiKey == null) return;
+  try {
+    await commitCustom(baseUrl, apiKey);
   } catch (error) {
     showAlert('添加自定义服务商失败：' + String(error && error.message || error));
   }
+}
+
+var _stgProviderSourceFilter = 'all';
+
+function _setProviderSourceFilter(role) {
+  _stgProviderSourceFilter = role || 'all';
+  _renderProvidersTab();
+}
+
+function _jumpToSubscription(subscriptionId) {
+  if (!subscriptionId) return;
+  if (typeof runtimeScope !== 'undefined' && typeof runtimeScope._openSubscriptionFromProvider === 'function') {
+    runtimeScope._openSubscriptionFromProvider(subscriptionId);
+  }
+}
+
+function _providerSourceInfo(providerId) {
+  if (typeof runtimeScope !== 'undefined' && typeof runtimeScope._classifyProviderSource === 'function') {
+    return runtimeScope._classifyProviderSource(providerId);
+  }
+  var pid = String(providerId || '').trim();
+  if (pid.indexOf('sub_credit_') === 0 && pid.length > 11) {
+    var sub = pid.slice(11);
+    return { role: 'subscription_api_credit', subscriptionId: sub === 'kimi_code' ? 'kimi' : sub };
+  }
+  if (pid.indexOf('oauth_') === 0 && pid.length > 6) {
+    var osub = pid.slice(6);
+    return { role: 'subscription_primary', subscriptionId: osub === 'kimi_code' ? 'kimi' : osub };
+  }
+  return { role: 'standalone', subscriptionId: null };
 }
 
 // Retained event handlers need a fresh view of the live draft after each edit.
@@ -218,10 +258,44 @@ function _renderModelRoutingProvidersTab(list) {
     });
   }
   var projection = createProviderSettingsProjection(document);
-  var html = '';
+  var counts = { all: 0, standalone: 0, subscription_primary: 0, subscription_api_credit: 0 };
+  var entries = [];
   providers.forEach(function(provider) {
     var context = projection.context(provider.provider_id);
     if (!context) return;
+    var source = _providerSourceInfo(provider.provider_id);
+    counts.all += 1;
+    counts[source.role] = (counts[source.role] || 0) + 1;
+    entries.push({ provider: provider, context: context, source: source });
+  });
+  var showFilterBar = counts.subscription_primary > 0 || counts.subscription_api_credit > 0;
+  if (!showFilterBar || (_stgProviderSourceFilter !== 'all' && !counts[_stgProviderSourceFilter])) {
+    _stgProviderSourceFilter = 'all';
+  }
+  var html = '';
+  if (showFilterBar) {
+    var filterDefs = [
+      { key: 'all', label: t('settings.providerFilterAll'), count: counts.all },
+      { key: 'standalone', label: t('settings.providerFilterApi'), count: counts.standalone },
+      { key: 'subscription_primary', label: t('settings.providerFilterSubscription'), count: counts.subscription_primary },
+      { key: 'subscription_api_credit', label: t('settings.providerFilterApiCredit'), count: counts.subscription_api_credit },
+    ];
+    html += '<div class="stg-provider-filter-bar" role="group">';
+    filterDefs.forEach(function(item) {
+      if (item.key !== 'all' && !item.count) return;
+      var active = _stgProviderSourceFilter === item.key;
+      html += '<button type="button" class="stg-v2-filter-chip' + (active ? ' active' : '') +
+        '" aria-pressed="' + (active ? 'true' : 'false') +
+        '" data-tofu-action="_setProviderSourceFilter(\'' + item.key + '\')">' +
+        escapeHtml(item.label) + '<em>' + item.count + '</em></button>';
+    });
+    html += '</div>';
+  }
+  entries.forEach(function(entry) {
+    var provider = entry.provider;
+    var context = entry.context;
+    var source = entry.source;
+    if (_stgProviderSourceFilter !== 'all' && source.role !== _stgProviderSourceFilter) return;
     var access = context.access;
     var modelCount = new Set(context.offerings.filter(function(item) {
       return item.row.identity_state === 'confirmed' && !!item.row.model;
@@ -230,14 +304,26 @@ function _renderModelRoutingProvidersTab(list) {
       return row.model.creator_id + '::' + row.model.model_id;
     })).size;
     var providerBrand = _modelRoutingProviderBrand(context);
-    // Classic card head: base_url subtitle + credential/model badges; the red
-    // off badge is the only state chip, shown only when disabled.
     var primaryConnection = context.connections.find(function(item) {
       return item.row.enabled !== false && item.row.base_url;
     }) || context.connections.find(function(item) { return item.row.base_url; });
     var headSubtitle = primaryConnection ? primaryConnection.row.base_url : provider.provider_id;
+    var sourceBadge = source.role === 'subscription_api_credit'
+      ? '<span class="stg-badge stg-badge-credit">' + escapeHtml(t('settings.providerBadgeApiCredit')) + '</span>'
+      : source.role === 'subscription_primary'
+        ? '<span class="stg-badge stg-badge-sub">' + escapeHtml(t('settings.providerBadgeSubscription')) + '</span>'
+        : '';
+    var subJumpBar = source.subscriptionId
+      ? '<div class="stg-provider-sub-bar">' +
+          '<button type="button" class="stg-provider-sub-link" data-subscription-id="' +
+          escapeHtml(source.subscriptionId) + '" data-tofu-action="_jumpToSubscription(this.dataset.subscriptionId)">' +
+          escapeHtml(source.role === 'subscription_api_credit'
+            ? t('settings.providerManageApiCredit')
+            : t('settings.providerManageSubscription')) + ' →</button>' +
+        '</div>'
+      : '';
     html += '<details class="stg-provider-card stg-provider-card-v2" data-provider-id="' +
-      escapeHtml(provider.provider_id) + '"' +
+      escapeHtml(provider.provider_id) + '" data-provider-role="' + escapeHtml(source.role) + '"' +
       (expandedIds.has(String(provider.provider_id)) ? ' open' : '') + '>' +
       '<summary class="stg-provider-head stg-provider-head-v2 ui-disclosure">' +
         '<div class="stg-provider-icon">' + _brandSvg(providerBrand, 22) + '</div>' +
@@ -245,11 +331,13 @@ function _renderModelRoutingProvidersTab(list) {
           escapeHtml(_modelRoutingProviderName(context)) + '</div>' +
           '<div class="stg-provider-url">' + escapeHtml(headSubtitle) + '</div></div>' +
         '<div class="stg-provider-badges">' +
+          sourceBadge +
           '<span class="stg-badge">' + context.credentials.length + ' 个凭证</span>' +
           '<span class="stg-badge stg-badge-models">' + modelCount + ' 个模型</span>' +
           (access.enabled ? '' : '<span class="stg-badge off">已停用</span>') + '</div>' +
       '</summary>' +
       '<div class="stg-provider-body">' +
+        subJumpBar +
         '<div class="stg-field-grid">' +
           '<div class="stg-field"><label>显示名称</label>' +
             '<input type="text" value="' + escapeHtml(access.display_name || provider.name || '') + '" ' +

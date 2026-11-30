@@ -10,6 +10,7 @@ import {brandIconHtml} from '../../core/model-brand-icons';
 import {request} from '../../api/transport';
 import {createOAuthAccountClient, type directory, type subscription} from '../../api/oauth-accounts.generated';
 import {mountSubscriptionAccounts, unmountSubscriptionAccounts} from './oauth-accounts';
+import {mountSubscriptionApiCredit, unmountSubscriptionApiCredit} from './subscription-api-credit';
 
 interface Globals {
   _stgModelRouting?: {providers: Array<{provider_id: string}>; provider_accesses: Array<{provider_id: string; provider_access_id: string}>; offerings: Array<{provider_access_id: string; identity_state?: string; model?: {creator_id: string; model_id: string}}>};
@@ -23,7 +24,47 @@ export interface SubscriptionPlanPorts {
 
 let generation = 0;
 let specs: subscription[] = [];
+const directoryByProvider = new Map<string, subscription>();
+const directoryListeners = new Set<() => void>();
 let ports: SubscriptionPlanPorts | null = null;
+
+function notifyDirectory(): void {
+  for (const listener of [...directoryListeners]) {
+    try { listener(); } catch { /* ignore subscriber error */ }
+  }
+}
+
+export function getSubscriptionDirectoryEntry(provider: string): subscription | null {
+  return directoryByProvider.get(provider) ?? null;
+}
+
+export function onSubscriptionDirectoryChange(listener: () => void): () => void {
+  directoryListeners.add(listener);
+  return () => { directoryListeners.delete(listener); };
+}
+
+export function updateDirectoryCreditSummary(
+  provider: string,
+  update: {connected: boolean; accountCount: number; readyAccountCount: number; configuredBaseUrl: string},
+): void {
+  const existing = directoryByProvider.get(provider);
+  if (!existing) return;
+  const nextCredit = existing.api_credit
+    ? {
+        ...existing.api_credit,
+        connected: update.connected,
+        account_count: update.accountCount,
+        ready_account_count: update.readyAccountCount,
+        configured_base_url: update.configuredBaseUrl,
+      }
+    : undefined;
+  directoryByProvider.set(provider, {
+    ...existing,
+    connected: existing.account_count > 0 || update.connected,
+    ...(nextCredit ? {api_credit: nextCredit} : {}),
+  });
+  notifyDirectory();
+}
 
 function container(): HTMLElement | null { return document.getElementById('oauthPlanKeyCards'); }
 
@@ -95,12 +136,19 @@ function card(spec: subscription): HTMLElement {
   const accounts = document.createElement('div');
   accounts.className = 'oauth-plan-accounts';
   accounts.id = `oauthPlanAccounts-${spec.provider}`;
-  root.append(accounts);
+  const creditHost = document.createElement('div');
+  creditHost.className = 'oauth-credit-host';
+  creditHost.id = `oauthPlanCredit-${spec.provider}`;
+  root.append(accounts, creditHost);
   root.dataset.accountBadge = '1';
   // The inventory is mounted on first open, never for every card in the grid.
   (root as HTMLElement & {prepareAccounts?: () => void}).prepareAccounts = () => {
     if (accounts.dataset.mounted === '1') return;
     accounts.dataset.mounted = '1';
+    const creditHandle = mountSubscriptionApiCredit(creditHost, {
+      provider: spec.provider,
+      sharedInventory: true,
+    });
     mountSubscriptionAccounts(accounts, {
       provider: spec.provider, method: 'api_key', multiAccount: true, manage: true,
       onInventory(summary) {
@@ -108,6 +156,9 @@ function card(spec: subscription): HTMLElement {
         badge.className = 'oauth-status-badge'
           + (summary.ready ? ' authenticated' : summary.total ? ' error' : '');
         root.dataset.accountCount = String(summary.total);
+      },
+      onInventorySnapshot(snapshot) {
+        creditHandle?.syncSnapshot(snapshot);
       },
     });
   };
@@ -122,8 +173,11 @@ function render(next: subscription[]): void {
   const host = container();
   if (!host) return;
   for (const existing of host.querySelectorAll<HTMLElement>('[data-plan-key]')) {
+    const provider = existing.dataset.planKey || '';
     const accounts = existing.querySelector<HTMLElement>('.oauth-plan-accounts');
-    if (accounts) unmountSubscriptionAccounts(existing.dataset.planKey || '', accounts);
+    if (accounts) unmountSubscriptionAccounts(provider, accounts);
+    const creditHost = existing.querySelector<HTMLElement>('.oauth-credit-host');
+    if (creditHost) unmountSubscriptionApiCredit(provider, creditHost);
   }
   specs = next;
   host.replaceChildren(...next.map(card));
@@ -144,7 +198,10 @@ async function refresh(next?: SubscriptionPlanPorts): Promise<void> {
         }).directory();
     if (epoch !== generation) return;
     const all = data.subscriptions || [];
+    directoryByProvider.clear();
+    for (const row of all) directoryByProvider.set(row.provider, row);
     render(all.filter(row => row.method === 'plan_key'));
+    notifyDirectory();
     const summary = document.getElementById('oauthDirectorySummary');
     if (summary) {
       const connected = all.filter(row => row.connected).length;
@@ -162,12 +219,16 @@ async function refresh(next?: SubscriptionPlanPorts): Promise<void> {
 function close(): void {
   generation++;
   specs = [];
+  directoryByProvider.clear();
   ports = null;
   const host = container();
   if (host) {
     for (const existing of host.querySelectorAll<HTMLElement>('[data-plan-key]')) {
+      const provider = existing.dataset.planKey || '';
       const accounts = existing.querySelector<HTMLElement>('.oauth-plan-accounts');
-      if (accounts) unmountSubscriptionAccounts(existing.dataset.planKey || '', accounts);
+      if (accounts) unmountSubscriptionAccounts(provider, accounts);
+      const creditHost = existing.querySelector<HTMLElement>('.oauth-credit-host');
+      if (creditHost) unmountSubscriptionApiCredit(provider, creditHost);
     }
   }
   host?.replaceChildren();

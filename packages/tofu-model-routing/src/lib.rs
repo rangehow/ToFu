@@ -8,6 +8,7 @@
 pub mod candidate;
 pub mod display_names;
 pub mod offering;
+pub mod subscriptions;
 pub mod wire;
 
 #[cfg(feature = "python")]
@@ -16,7 +17,8 @@ mod python_api {
     use pyo3::types::PyModule;
 
     use crate::{
-        authorization_py, candidate_py, display_names_py, offering_py, traversal_py, wire_py,
+        authorization_py, candidate_py, display_names_py, offering_py, subscriptions_py,
+        traversal_py, wire_py,
     };
 
     #[pymodule]
@@ -70,6 +72,47 @@ mod python_api {
             traversal_py::iter_candidate_specs,
             module
         )?)?;
+        module.add_function(wrap_pyfunction!(
+            subscriptions_py::canonical_subscription_id,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(
+            subscriptions_py::is_folded_plan_template,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(
+            subscriptions_py::companion_credit_provider_id,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(
+            subscriptions_py::subscription_id_from_credit_provider,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(
+            subscriptions_py::primary_provider_id_for_subscription,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(
+            subscriptions_py::classify_provider,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(
+            subscriptions_py::companion_api_preset,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(
+            subscriptions_py::resolve_companion_base_url,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(
+            subscriptions_py::account_default_scope,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(
+            subscriptions_py::preferred_provider_rank,
+            module
+        )?)?;
+        module.add_function(wrap_pyfunction!(subscriptions_py::channel_tier, module)?)?;
         Ok(())
     }
 }
@@ -88,6 +131,9 @@ mod offering_py;
 
 #[cfg(feature = "python")]
 mod py_support;
+
+#[cfg(feature = "python")]
+mod subscriptions_py;
 
 #[cfg(feature = "python")]
 mod traversal_py;

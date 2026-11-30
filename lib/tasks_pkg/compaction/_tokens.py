@@ -806,19 +806,49 @@ def _observed_compaction_cadence_payback_horizon(
 def _coordinator_working_set(task: dict | None) -> int:
     """The role-scoped L2 target, or 0 for an ordinary conversation.
 
-    The pinned dispatch scope is the authoritative role witness. The provision
-    marker covers the first model round of a coordinator conversation, before
-    any tool admission has pinned that scope. A conversation name is never a
-    role test.
+    Uses the shared storage-free Coordinator witness, which covers both
+    ordinary Coordinator Turns (``_coordinatorDispatchScope``), bound
+    Coordinator continuation grants (``_projectDispatchRole``), and the
+    provision marker before first tool admission. A conversation name is never
+    a role test.
+    """
+    from lib.tasks_pkg.coordinator_policy import is_dispatch_only_coordinator
+    return _COORDINATOR_WORKING_SET_TOKENS if is_dispatch_only_coordinator(task) else 0
+
+
+def _pricing_tier_compaction_ceiling(task: dict | None) -> int:
+    """Return the active route's external provider pricing-tier cliff, or 0.
+
+    When the serving model/provider rate card declares a higher-priced prompt
+    tier (for example OpenAI's 272,000-token 2x/1.5x long-context cliff),
+    automatic L2 compacts before crossing that external pricing boundary
+    (owner decision 2026-11-30; docs/CONTEXT_BUDGET_POLICY.md). Tiers at or
+    below ``MICRO_HOT_TAIL_TOKENS`` (smaller than the uncompressed L1 tool hot
+    tail) are ignored so compaction cannot thrash below the active tool tail.
     """
     if not isinstance(task, dict):
         return 0
-    if task.get('_coordinatorDispatchScope'):
-        return _COORDINATOR_WORKING_SET_TOKENS
     config = task.get('config')
-    if isinstance(config, dict) and config.get('_coordinatorProvision'):
-        return _COORDINATOR_WORKING_SET_TOKENS
-    return 0
+    config = config if isinstance(config, dict) else {}
+    model = str(task.get('model') or config.get('model') or '').strip()
+    if not model:
+        return 0
+    provider_id = (
+        task.get('provider_id')
+        or config.get('provider_id')
+        or config.get('providerId')
+        or None
+    )
+    try:
+        from lib.pricing import first_pricing_increase_boundary
+        boundary = first_pricing_increase_boundary(model, provider_id)
+    except Exception:
+        return 0
+    if not isinstance(boundary, dict):
+        return 0
+    limit = int(boundary.get('maxPromptTokens') or 0)
+    from lib.tasks_pkg.compaction._constants import MICRO_HOT_TAIL_TOKENS
+    return limit if limit > MICRO_HOT_TAIL_TOKENS else 0
 
 
 def _compaction_trigger_threshold(
@@ -831,11 +861,19 @@ def _compaction_trigger_threshold(
         context_limit = _get_context_limit(task)
     usable = _usable_context(context_limit)
     window_threshold = int(usable * _SUMMARY_TRIGGER_RATIO)
-    working_set = _coordinator_working_set(task)
-    if working_set:
-        # A Coordinator keeps its physical safety ceiling but compacts at its
-        # smaller state working set; ordinary tasks keep the one window trigger.
-        return min(window_threshold, working_set), window_threshold, working_set
+    candidates = [
+        value for value in (
+            _coordinator_working_set(task),
+            _pricing_tier_compaction_ceiling(task),
+        )
+        if 0 < value < window_threshold
+    ]
+    if candidates:
+        # Both the Coordinator role working set and external provider pricing
+        # cliffs lower the L2 trigger while keeping the physical safety ceiling
+        # unchanged.
+        working_set = min(candidates)
+        return working_set, window_threshold, working_set
     return window_threshold, window_threshold, 0
 
 

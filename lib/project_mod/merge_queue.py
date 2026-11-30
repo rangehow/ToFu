@@ -96,6 +96,8 @@ class Record:
     attempts: int
     submitted_at: int
     updated_at: int
+    started_at: int = 0
+    heartbeat_at: int = 0
 
     def as_dict(self) -> dict:
         return dataclasses.asdict(self)
@@ -217,6 +219,8 @@ def _shape(record: dict, branch: str) -> Record:
         attempts=int(record.get('attempts') or 0),
         submitted_at=int(record.get('submittedAt') or 0),
         updated_at=int(record.get('updatedAt') or 0),
+        started_at=int(record.get('startedAt') or 0),
+        heartbeat_at=int(record.get('heartbeatAt') or 0),
     )
 
 
@@ -362,7 +366,17 @@ def branch_state(repo_path, branch: str) -> Record | None:
 
 
 def queue_summary(repo_path) -> list[dict]:
-    return [row.as_dict() for row in records(repo_path)]
+    """Queue rows plus age/progress facts for operators."""
+    now = int(time.time())
+    rows = []
+    for row in records(repo_path):
+        data = row.as_dict()
+        started = row.started_at or row.updated_at
+        data['elapsedSeconds'] = (max(0, now - started)
+                                  if row.state == 'processing' and started else 0)
+        data['ageSeconds'] = max(0, now - row.updated_at)
+        rows.append(data)
+    return rows
 
 
 # ─── Registry: which repositories have queue state ──────────────────────────
@@ -422,6 +436,7 @@ def _classify(result: dict) -> str:
     if ('index.lock' in reason or 'operation is in progress' in reason
             or 'an operation is in progress' in reason
             or 'operation in progress' in reason
+            or 'already being landed by another process' in reason
             or 'could not be checkpointed' in reason):
         return 'busy'
     if ('uncommitted work this landing would overwrite' in reason
@@ -505,13 +520,12 @@ def _request_repair(repo, record: dict, trunk_branch: str) -> dict:
 
 def _default_lander(repo, branch: str) -> dict:
     from lib.project_mod import branch_landing
-    from lib.runtime.protected_steps import protected_step
     try:
-        # A restart must not boot from a half-landed checkout; verification and
-        # publication hold the same protected step as the CLI.
-        with protected_step('git_land', detail=branch):
-            result = branch_landing.land(branch, into=str(repo.top), from_queue=True,
-                                         verify=True)
+        # Fast-land decoupled from slow test verification (owner decision
+        # 2026-11-30): protected_step('git_land') now wraps ONLY the ~50ms
+        # publish critical section inside branch_landing._publish.
+        result = branch_landing.land(branch, into=str(repo.top), from_queue=True,
+                                     verify=False)
         return dict(result or {'status': 'landed'})
     except branch_landing.Refused as refusal:
         return {'status': 'refused', 'reason': refusal.reason,
@@ -550,8 +564,10 @@ def _process(repo, branch: str, trunk_branch: str) -> None:
             _save(repo, branch, repair=repair)
         return
 
+    started = int(time.time())
     _save(repo, branch, state='processing', reason='', paths=[], fingerprint=fingerprint,
-          attempts=int(record.get('attempts') or 0) + 1)
+          attempts=int(record.get('attempts') or 0) + 1,
+          startedAt=started, heartbeatAt=started)
     try:
         result = _land(repo, branch)
     except Exception as error:  # a driver must keep the durable debt, never die on it
@@ -592,7 +608,9 @@ def _save(repo, branch: str, **changes) -> None:
         if not isinstance(record, dict):
             return False
         record.update(changes)
-        record['updatedAt'] = int(time.time())
+        now = int(time.time())
+        record['updatedAt'] = now
+        record['heartbeatAt'] = now
         return True
     _update(repo, change)
 

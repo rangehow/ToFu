@@ -467,6 +467,15 @@ def save_wip(checkout, *, capture=None) -> str | None:
     replayed = _replayed_checkpoint(checkout, branch, tree)
     if replayed is not None:
         raise StaleCheckoutError(replayed, branch)
+    existing = _git(checkout, 'rev-parse', '--verify', '--quiet', ref,
+                    check=False).stdout.strip()
+    if existing:
+        existing_parent = _git(checkout, 'rev-parse', '--verify', '--quiet', f'{existing}^',
+                               check=False).stdout.strip()
+        existing_tree = _git(checkout, 'rev-parse', '--verify', '--quiet', f'{existing}^{{tree}}',
+                             check=False).stdout.strip()
+        if existing_parent == head and existing_tree == tree:
+            return existing
     commit = _git(checkout, 'commit-tree', tree, '-p', head,
                   '-m', f'Uncommitted work of lane {branch}').stdout.strip()
     _git(checkout, 'update-ref', ref, commit)
@@ -547,8 +556,8 @@ def sync_lane_with_trunk(checkout) -> dict:
     merged = _git(checkout, 'merge', '-q', '--no-edit', trunk_tip, check=False)
     if merged.returncode == 0:
         return {'status': 'merged', 'tip': _git(checkout, 'rev-parse', 'HEAD').stdout.strip()}
-    unmerged = _git(checkout, 'diff', '--name-only', '--diff-filter=U', '-z', check=False)
-    paths = sorted(path for path in unmerged.stdout.split('\0') if path)
+    unmerged = _git(checkout, 'ls-files', '-u', '-z', check=False)
+    paths = sorted({entry.split('\t', 1)[1] for entry in unmerged.stdout.split('\0') if '\t' in entry})
     detail = (merged.stderr or merged.stdout).strip()[:400]
     _git(checkout, 'merge', '--abort', check=False)
     return {'status': 'conflict', 'tip': head, 'paths': paths, 'detail': detail}

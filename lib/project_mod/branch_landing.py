@@ -4,25 +4,31 @@
 is editing, uncommitted, in the shared checkout, so one conversation's
 in-flight edit locked every branch that shared a file with it. This command
 records the same ``--no-ff`` merge commit (first parent: the pre-integration
-tip) without that lock:
+tip) in sub-second time without blocking on slow test suites:
 
-1. Git's own merge machinery computes the merge in a private scratch worktree;
-   a real branch conflict refuses. Known generated outputs are rebuilt there.
-2. Every path the merge changes is compared with the shared checkout's
+1. Git's native in-memory ORT merge (``git merge-tree --write-tree``) computes
+   the merged tree without materializing a scratch worktree. Deterministic
+   insertion/append-only and known generated-output conflicts resolve in a
+   private index; real conflicts refuse immediately.
+2. A sub-second structural sanity check validates newly changed Python/JSON
+   blobs and conflict markers directly from Git objects.
+3. Every path the merge changes is compared with the shared checkout's
    current bytes. An unmodified file takes the merged content. A file with
    uncommitted concurrent edits gets a three-way source merge, so those edits
    stay in place, still uncommitted, on top of the new tip. Known generated
    outputs are rebuilt separately for the committed and working source views.
-3. Holding Git's own index.lock, the plan is revalidated, files are replaced
-   atomically, the index entries of exactly those paths move to the merge,
-   and the branch moves by compare-and-swap.
+4. Holding ``protected_step('git_land')`` and Git's own ``index.lock`` ONLY
+   for this delta-sized critical section, the plan is revalidated, files are
+   replaced atomically, the index entries of exactly those paths move to the
+   merge, and the branch moves by compare-and-swap.
 
 A lane's dirty working tree is checkpointed to its branch before the attempt,
-so uncommitted work is landable instead of invisible. A non-fast-forward merge
-runs the merged result's affected tests in the private merge checkout; a
-reproduced regression refuses with its evidence (owner decision 2026-11-28,
-superseding the 2026-11-08 no-tests rule for merged results). A fast-forward is
-the lane's own verified tip and needs no rerun.
+so uncommitted work is landable instead of invisible. By owner decision
+(2026-11-30), slow merged-result test verification is decoupled from
+synchronous landing and owned by the asynchronous Green Spine verifier
+(``refs/tofu/verified``) with batch verification, O(log N) bisect, and
+auto-revert; pass ``--verify`` only when explicitly requesting synchronous
+pre-publication test verification.
 
 The CLI submits a retriable refusal to the durable merge queue
 (``lib.project_mod.merge_queue``) and returns ``queued``; the queue retries when
@@ -46,22 +52,27 @@ branch's worktree is removed (``git worktree remove``, never forced) and the
 branch deleted (``git branch -d``) unless --keep is given.
 
 Usage:  python3 scripts/git_land.py BRANCH [--into CHECKOUT] [--keep] [--check]
-        [--json]
+        [--verify] [--json]
 Exit:   0 landed, already merged, or accepted by the merge queue; 1 refused,
         nothing changed; 2 Git or filesystem error (the message states what
         was written).
 Contract: docs/modules/project_integration.md, "Landing worktree branches".
-Planning and publication (steps 2 and 3) are the shared
+Planning and publication (steps 3 and 4) are the shared
 lib.project_mod.checkout_landing owner, which reviewed project deliveries also
 use; generation uses the shared lib.project_mod.generated_integration owner.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
+import tempfile
 import time
 
 # Direct CLI execution must find the same shared owners as imports do.
@@ -162,17 +173,212 @@ def _all_generated(top: Path, paths: list[str]) -> bool:
     return len(values) == len(paths) and all(value in ('true', 'set') for value in values)
 
 
+_JSONC_PATHS = frozenset({'tsconfig.json', 'pyrightconfig.json'})
+_CONFLICT_OPEN = re.compile(rb'^<{7} ', re.M)
+_CONFLICT_MID = re.compile(rb'^={7}$', re.M)
+_CONFLICT_CLOSE = re.compile(rb'^>{7} ', re.M)
+
+
+def _has_conflict_triplet(data: bytes) -> bool:
+    """True only when a full Git conflict block (<<< ... === ... >>>) appears."""
+    opened = _CONFLICT_OPEN.search(data)
+    if opened is None:
+        return False
+    mid = _CONFLICT_MID.search(data, opened.end())
+    if mid is None:
+        return False
+    return _CONFLICT_CLOSE.search(data, mid.end()) is not None
+
+
+def _is_jsonc_path(path: str) -> bool:
+    return path in _JSONC_PATHS or path.startswith('.vscode/')
+
+
+def _read_blobs(top: Path, oids: list[str]) -> dict[str, bytes]:
+    """Read Git blobs in one cat-file --batch invocation."""
+    unique = list(dict.fromkeys(oid for oid in oids if oid))
+    if not unique:
+        return {}
+    raw = _git(top, 'cat-file', '--batch', binary=True,
+               stdin=(''.join(oid + '\n' for oid in unique)).encode('ascii')).stdout
+    blobs: dict[str, bytes] = {}
+    offset = 0
+    for oid in unique:
+        end = raw.index(b'\n', offset)
+        header = raw[offset:end].decode('ascii', 'replace').split()
+        offset = end + 1
+        if len(header) >= 3 and header[1] == 'blob':
+            size = int(header[2])
+            blobs[oid] = raw[offset:offset + size]
+            offset += size + 1
+    return blobs
+
+
+def _blob_defect(path: str, data: bytes) -> str:
+    """Sub-second structural validation for one changed text blob."""
+    if b'\0' in data:
+        return ''
+    is_test = path.startswith('tests/') or '/tests/' in path
+    if not is_test and _has_conflict_triplet(data):
+        return 'unresolved merge conflict markers'
+    if path.endswith('.py'):
+        try:
+            text = data.decode('utf-8')
+        except UnicodeDecodeError as error:
+            return f'invalid UTF-8: {error}'
+        try:
+            compile(text, path, 'exec')
+        except SyntaxError as error:
+            return f'Python syntax error at line {error.lineno}: {error.msg}'
+    elif path.endswith('.json') and not _is_jsonc_path(path):
+        try:
+            json.loads(data.decode('utf-8'))
+        except (UnicodeDecodeError, ValueError) as error:
+            return f'invalid JSON: {error}'
+    return ''
+
+
+def _sanity_check_tree(top: Path, head: str, tree: str) -> None:
+    """Fast object-only sanity check on newly changed blobs (zero checkout)."""
+    tokens = _git(top, 'diff', '--raw', '-z', '--no-renames', '--no-abbrev',
+                  '--no-ext-diff', head, tree).stdout.split('\0')
+    candidates: list[tuple[str, str, str]] = []
+    for meta, path in zip(tokens[0::2], tokens[1::2]):
+        if not meta or not path:
+            continue
+        old_mode, new_mode, old_oid, new_oid, _status = meta.lstrip(':').split(' ')
+        if new_mode not in ('100644', '100755'):
+            continue
+        is_test = path.startswith('tests/') or '/tests/' in path
+        if path.endswith('.py') or (path.endswith('.json') and not _is_jsonc_path(path)) or not is_test:
+            candidates.append((path, '' if old_mode == '000000' else old_oid, new_oid))
+    if not candidates:
+        return
+    new_blobs = _read_blobs(top, [new_oid for _, _, new_oid in candidates])
+    broken: list[tuple[str, str, str]] = []
+    for path, old_oid, new_oid in candidates:
+        data = new_blobs.get(new_oid)
+        if data is None:
+            continue
+        defect = _blob_defect(path, data)
+        if defect:
+            broken.append((path, old_oid, defect))
+    if not broken:
+        return
+    # Never refuse a pre-existing defect on HEAD that this landing did not introduce.
+    old_blobs = _read_blobs(top, [old_oid for _, old_oid, _ in broken if old_oid])
+    newly_broken = []
+    for path, old_oid, defect in broken:
+        old_data = old_blobs.get(old_oid)
+        if old_data is not None and _blob_defect(path, old_data):
+            continue
+        newly_broken.append(f'{path}: {defect}')
+    if newly_broken:
+        raise Refused(
+            'the merged result failed fast structural checks',
+            newly_broken,
+            'Fix the syntax, JSON, or conflict-marker error in the branch, commit, and rerun.')
+
+
+def _resolve_in_memory_conflicts(top: Path, source: str, partial_tree: str,
+                                 stage_records: list[str]) -> str:
+    """Resolve deterministic merge conflicts in a private index (zero worktree)."""
+    paths = sorted({rec.split('\t', 1)[1] for rec in stage_records if '\t' in rec})
+    with tempfile.TemporaryDirectory(prefix='git-land-merge-idx-') as directory:
+        idx_env = {'GIT_INDEX_FILE': str(Path(directory) / 'index')}
+        _git(top, 'read-tree', partial_tree, env=idx_env)
+        zero = '0' * len(partial_tree)
+        removals = ''.join(f'0 {zero}\t{path}\0' for path in paths)
+        if removals:
+            _git(top, 'update-index', '-z', '--index-info', stdin=removals, env=idx_env)
+        if stage_records:
+            _git(top, 'update-index', '-z', '--index-info',
+                 stdin=''.join(rec + '\0' for rec in stage_records), env=idx_env)
+        if paths:
+            from lib.project_mod.insertion_conflicts import resolve_insertion_conflicts
+            paths = resolve_insertion_conflicts(
+                paths, lambda args: _git(top, *args, env=idx_env, check=False, binary=True))
+            if not paths:
+                return _git(top, 'write-tree', env=idx_env).stdout.strip()
+        if paths:
+            from lib.project_mod.generated_integration import (
+                GeneratedOutputError, resolve_generated_conflicts)
+
+            def idx_git(_root, args, env=None, **kwargs):
+                environment = dict(idx_env)
+                environment.update(env or {})
+                return _git(top, *args, env=environment, **kwargs)
+
+            try:
+                if resolve_generated_conflicts(
+                        top, paths, source, idx_git, source_root=top) is not None:
+                    return _git(top, 'write-tree', env=idx_env).stdout.strip()
+            except GeneratedOutputError as error:
+                raise Refused('generated outputs could not be rebuilt', paths, str(error)) from error
+        advice = ('Merge the current branch into the worktree branch, resolve and '
+                  'commit there, then rerun.')
+        if paths and _all_generated(top, paths):
+            advice = ('Only generated files conflict. Merge the current branch into the '
+                      'worktree branch, regenerate these files from the merged sources '
+                      'with their generators (never hand-merge them), run their checks, '
+                      'commit there, then rerun.')
+        raise Refused('the branch conflicts with the current branch', paths, advice)
+
+
+def _merge_tree_in_memory(top: Path, head: str, source: str) -> str | None:
+    """Compute a three-way merged tree entirely in memory via Git 2.38+ ORT merge-tree.
+
+    Returns None only when the installed Git predates ``merge-tree --write-tree``
+    so the caller can fall back to the scratch-checkout path.
+    """
+    merged = _git(top, 'merge-tree', '--write-tree', '--no-messages', '-z',
+                  head, source, check=False)
+    if merged.returncode == 0:
+        return merged.stdout.split('\0', 1)[0].strip()
+    if merged.returncode == 1:
+        tokens = [token for token in merged.stdout.split('\0') if token]
+        if not tokens:
+            raise LandingError('git merge-tree reported a conflict with empty output')
+        return _resolve_in_memory_conflicts(top, source, tokens[0].strip(), tokens[1:])
+    stderr = (merged.stderr or merged.stdout).strip()
+    lower = stderr.lower()
+    if 'unrelated histories' in lower:
+        raise Refused('the branch shares no history with the current branch')
+    if merged.returncode == 129 or 'unknown option' in lower:
+        return None
+    raise LandingError(f'git merge-tree failed: {stderr[:800]}')
+
+
+def _verify_tree(top: Path, head: str, source: str, tree: str, result: dict) -> None:
+    """Run synchronous merged-result verification only when explicitly requested."""
+    from lib.project_mod.landing_verification import invalidate_bytecode, merge_checkout, verify_merge
+    with merge_checkout(top, head) as scratch:
+        invalidate_bytecode(scratch, source)
+        _materialize_merged(scratch, tree)
+        verdict = verify_merge(top, head, source, scratch, tree)
+        result['verification'] = {
+            'status': verdict.status, 'reason': verdict.reason,
+            'regressions': list(verdict.regressions),
+            'preexisting': list(verdict.preexisting),
+            'flaky': list(verdict.flaky),
+            'selected': list(verdict.selected),
+            'seconds': verdict.seconds,
+            'evidence': verdict.evidence[-4000:],
+        }
+        if verdict.status == 'regressed':
+            raise VerificationRegressed(verdict)
+
+
 def _merge_tree(top: Path, head: str, source: str, *, head_ref: str = '',
                 verify: bool = False, result: dict | None = None) -> str:
-    """The merged tree: the branch's own for a fast-forward, else merged and
-    regenerated in a private checkout.
+    """The merged tree: the branch's own for a fast-forward, else computed in memory.
 
-    With VERIFY, the merged tree's affected tests run in that same private
-    checkout before publication. A fast-forward is the lane's own verified
-    tree, so it needs no rerun; a merge that includes new shared-branch content
-    or a resolution does. A mechanical checkpoint whose tree reproduces an
-    earlier tip of the shared branch is refused: that is a stale checkout or
-    a revert, not a verified lane tree.
+    Uses Git 2.38+ ``merge-tree --write-tree`` (zero worktree checkout) and
+    resolves insertion/generated conflicts in a private index. Falls back to
+    ``merge_checkout`` + ``merge-recursive`` only on older Git. With explicit
+    VERIFY, runs ``verify_merge`` on the merged tree; default landings run no
+    slow tests (async Green Spine owns merged-result verification, owner
+    decision 2026-11-30).
     """
     if _is_ancestor(top, head, source):
         from lib.project_mod import lanes
@@ -189,6 +395,11 @@ def _merge_tree(top: Path, head: str, source: str, *, head_ref: str = '',
             result['verification'] = {'status': 'skipped',
                                       'reason': 'fast-forward of the lane tip'}
         return tree
+    tree = _merge_tree_in_memory(top, head, source)
+    if tree is not None:
+        if verify and result is not None:
+            _verify_tree(top, head, source, tree, result)
+        return tree
     from lib.project_mod.landing_verification import invalidate_bytecode, merge_checkout
 
     bases = _git(top, 'merge-base', '--all', head, source, check=False)
@@ -196,11 +407,7 @@ def _merge_tree(top: Path, head: str, source: str, *, head_ref: str = '',
         raise Refused('the branch shares no history with the current branch')
     if bases.returncode:
         raise LandingError(f'git merge-base failed: {bases.stderr.strip()[:800]}')
-    # Merge and regeneration read a private working tree; never the canonical
-    # checkout's source or index. All Git state stays in that checkout.
     with merge_checkout(top, head) as scratch:
-        # Recorded test runs reuse this warm checkout: the sources the merge
-        # rewrites must not keep a same-size, same-second stale bytecode.
         invalidate_bytecode(scratch, source)
         tree = _merge_in(top, scratch, head, source, bases.stdout.split())
         if verify and result is not None:
@@ -336,23 +543,101 @@ def _busy_lock(lock_path: Path) -> tuple[Refused | None, bool]:
                '(Git requires the same manual step), and rerun.'), False
 
 
-def _publish(top: Path, branch_ref: str, head: str, commit: str, steps, reflog: str) -> None:
+@contextlib.contextmanager
+def _branch_land_lock(top: Path, label: str):
+    """Prevent duplicate concurrent landings of the exact same branch.
+
+    Different branches use distinct lock files and never block each other.
+    """
+    common = _common_dir(top)
+    locks_dir = common / 'tofu-land-locks'
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(label.encode('utf-8')).hexdigest()[:24]
+    lock_path = locks_dir / f'{digest}.lock'
+    handle = open(lock_path, 'a+')
     try:
-        _publish_plan(top, branch_ref, head, commit, steps, reflog)
-    except IndexBusy as busy:
-        refusal, live_holder = _busy_lock(busy.lock_path)
-        if refusal is None:
-            raise _Replan() from None
-        if not live_holder:
-            raise refusal from None
-        deadline = time.monotonic() + PUBLISH_LOCK_WAIT_SECONDS
-        while True:
-            if not busy.lock_path.exists():
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused(
+                f'branch {label} is already being landed by another process',
+                advice='Wait for the in-progress landing to finish.') from None
+        yield
+    finally:
+        handle.close()
+
+
+def _commit_message(top: Path, label: str, target: str, is_branch: bool,
+                    source_ref: str) -> str:
+    """Build the merge commit message with structured owner trailers for Green Spine bisect."""
+    subject = (f"Merge branch '{label}' into {target}" if is_branch
+               else f"Merge commit '{label}' into {target}")
+    if not is_branch:
+        return subject
+    owner = ''
+    owner_user_id = 0
+    checkout = _worktree_of(top, source_ref)
+    if checkout is not None:
+        try:
+            from lib.project_mod import workspace_binding
+            binding = workspace_binding.binding_for_root(top, checkout)
+            if binding is not None:
+                owner = binding.conversation
+                owner_user_id = binding.user_id
+        except Exception:
+            pass
+    if not owner:
+        try:
+            from lib.project_mod import merge_queue
+            queued = merge_queue.branch_state(top, label)
+            if queued is not None:
+                owner = queued.owner
+                owner_user_id = owner_user_id or queued.owner_user_id
+        except Exception:
+            pass
+    if not owner:
+        owner = str(os.environ.get('TOFU_CONV_ID') or '').strip()
+    if owner_user_id <= 0:
+        try:
+            owner_user_id = int(os.environ.get('TOFU_USER_ID') or 0)
+        except ValueError:
+            owner_user_id = 0
+    trailers = [f'Tofu-Lane-Branch: {label}']
+    if owner:
+        trailers.append(f'Tofu-Lane-Owner: {owner}')
+    if owner_user_id > 0:
+        trailers.append(f'Tofu-Lane-User-Id: {owner_user_id}')
+    return subject + '\n\n' + '\n'.join(trailers)
+
+
+def _publish(top: Path, branch_ref: str, head: str, commit: str, steps, reflog: str,
+             *, detail: str = '', on_wait=None) -> None:
+    """Publish delta files, index, and branch ref under a minimal protected step.
+
+    ``protected_step('git_land')`` guards ONLY this ~50ms checkout-mutation
+    critical section, never private merge computation or optional test runs, so
+    server restarts and landings never deadlock each other.
+    """
+    from lib.runtime.protected_steps import protected_step
+    while True:
+        try:
+            with protected_step('git_land', detail=detail, on_wait=on_wait):
+                _publish_plan(top, branch_ref, head, commit, steps, reflog)
+            return
+        except IndexBusy as busy:
+            refusal, live_holder = _busy_lock(busy.lock_path)
+            if refusal is None:
                 raise _Replan() from None
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if not live_holder:
                 raise refusal from None
-            time.sleep(min(0.05, remaining))
+            deadline = time.monotonic() + PUBLISH_LOCK_WAIT_SECONDS
+            while True:
+                if not busy.lock_path.exists():
+                    raise _Replan() from None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise refusal from None
+                time.sleep(min(0.05, remaining))
 
 
 def _cleanup(top: Path, source_ref: str, tip: str) -> list[str]:
@@ -439,20 +724,22 @@ def _retriable(refusal: Refused) -> bool:
             or 'working tree is stale' in reason
             or 'reproduces an earlier state' in reason
             or 'could not be checkpointed' in reason
+            or 'already being landed by another process' in reason
             or 'index.lock' in reason)
 
 
 def land(branch: str, *, into: str | None = None, keep: bool = False,
          check: bool = False, cwd: str | os.PathLike = '.',
          verify: bool = False, from_queue: bool = False,
-         submit_on_refusal: bool = False) -> dict:
+         submit_on_refusal: bool = False, on_wait=None) -> dict:
     """Land BRANCH; raises Refused (nothing changed) or LandingError.
 
-    VERIFY runs the merged result's affected tests when the merge is not a
-    fast-forward of the lane's own verified tip. SUBMIT_ON_REFUSAL records a
-    retriable refusal as a durable merge-queue intent and returns
-    ``status='queued'``; the CLI sets it, while the queue itself
-    (``FROM_QUEUE``) never resubmits.
+    By owner decision (2026-11-30), VERIFY defaults to False so landings
+    complete in <1s and asynchronous Green Spine verification certifies
+    ``refs/tofu/verified``. Pass ``verify=True`` only to opt into synchronous
+    pre-publication test verification. SUBMIT_ON_REFUSAL records a retriable
+    refusal as a durable merge-queue intent and returns ``status='queued'``;
+    the CLI sets it, while the queue itself (``FROM_QUEUE``) never resubmits.
     """
     top = (Path(_git(into, 'rev-parse', '--show-toplevel').stdout.strip()) if into
            else _main_checkout(Path(cwd)))
@@ -460,9 +747,11 @@ def land(branch: str, *, into: str | None = None, keep: bool = False,
                       check=False).stdout.strip()
     is_branch = source_ref.startswith('refs/heads/')
     label = source_ref.removeprefix('refs/heads/') if is_branch else str(branch)[:12]
+    lock = contextlib.nullcontext() if check else _branch_land_lock(top, label)
     try:
-        result = _land_now(branch, into=into, keep=keep, check=check, cwd=cwd,
-                           verify=verify)
+        with lock:
+            result = _land_now(branch, into=into, keep=keep, check=check, cwd=cwd,
+                               verify=verify, on_wait=on_wait)
     except Refused as refusal:
         if (not submit_on_refusal or check or from_queue or not is_branch
                 or not _retriable(refusal)):
@@ -495,7 +784,7 @@ def land(branch: str, *, into: str | None = None, keep: bool = False,
 
 def _land_now(branch: str, *, into: str | None = None, keep: bool = False,
               check: bool = False, cwd: str | os.PathLike = '.',
-              verify: bool = False) -> dict:
+              verify: bool = False, on_wait=None) -> dict:
     """One landing attempt; the CLI wrapper above owns queue submission."""
     top = (Path(_git(into, 'rev-parse', '--show-toplevel').stdout.strip()) if into
            else _main_checkout(Path(cwd)))
@@ -518,8 +807,7 @@ def _land_now(branch: str, *, into: str | None = None, keep: bool = False,
                       advice='Rerun after it finishes.')
     file_mode = _git(top, 'config', '--bool', 'core.fileMode', check=False).stdout.strip() != 'false'
     target = branch_ref.removeprefix('refs/heads/')
-    message = (f"Merge branch '{label}' into {target}" if is_branch
-               else f"Merge commit '{label}' into {target}")
+    message = _commit_message(top, label, target, is_branch, source_ref)
     result: dict = {'branch': label, 'into': target, 'checkout': str(top), 'source': source}
     merged_for = tree = None
     while True:
@@ -539,6 +827,7 @@ def _land_now(branch: str, *, into: str | None = None, keep: bool = False,
             # an empty merge would be noise; cleanup retires the branch.
             result['status'] = 'already-merged'
             break
+        _sanity_check_tree(top, head, tree)
         try:
             steps = _plan(top, head, tree, file_mode, residue=_stale_residue)
             result.update(paths=len(steps), carried=[step.path for step in steps if step.carried],
@@ -549,7 +838,8 @@ def _land_now(branch: str, *, into: str | None = None, keep: bool = False,
                 return result
             commit = _git(top, 'commit-tree', steps.tree, '-p', head, '-p', source, '-m', message).stdout.strip()
             _publish(top, branch_ref, head, commit, steps,
-                     f'merge {label}: landed by scripts/git_land.py')
+                     f'merge {label}: landed by scripts/git_land.py',
+                     detail=label, on_wait=on_wait)
         except _Replan:
             continue
         result.update(status='landed', commit=commit)
@@ -615,21 +905,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--check', action='store_true',
                         help='preview the landing: merge privately and report the paths '
                              'that would change; changes nothing')
+    parser.add_argument('--verify', action='store_true',
+                        help='opt in to synchronous merged-result test verification before '
+                             'publishing (default: fast-land, verified asynchronously by '
+                             'the Green Spine)')
     parser.add_argument('--json', action='store_true',
                         help='print the landing result as one JSON document')
     parser.add_argument('--from-queue', action='store_true',
                         help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    from contextlib import nullcontext
-    from lib.runtime.protected_steps import protected_step
     try:
-        # A restart must not boot from a half-landed checkout (restart protection).
-        with nullcontext() if args.check else protected_step(
-                'git_land', detail=args.branch,
-                on_wait=lambda message: print(message, file=sys.stderr, flush=True)):
-            result = land(args.branch, into=args.into, keep=args.keep, check=args.check,
-                          verify=not args.check, from_queue=args.from_queue,
-                          submit_on_refusal=not args.from_queue)
+        result = land(
+            args.branch, into=args.into, keep=args.keep, check=args.check,
+            verify=bool(args.verify and not args.check), from_queue=args.from_queue,
+            submit_on_refusal=not args.from_queue,
+            on_wait=lambda message: print(message, file=sys.stderr, flush=True))
     except Refused as refusal:
         print(f'Refused: {refusal.reason}. Nothing was changed.')
         for path in refusal.paths:

@@ -47,6 +47,28 @@ solely by language or using a faster microbenchmark to waive application,
 installation or robustness checks can ship a regression. Accelerate migration
 by landing independently verified slices and retiring redundant old paths.
 
+### New backend code is Rust
+
+**Problem:** “Rust is the preferred implementation direction” still left each
+change free to choose Python, so new backend surface kept enlarging the code
+that Phases 1–7 must later port and verify.
+
+**Decision (owner decision 2026-11-30):** “I want all backend code added from
+now on to be Rust rather than Python.” A new backend owner, module, service,
+route surface, or durable-state authority is authored in Rust in the existing
+Cargo workspace and advanced through the phase that owns it. An existing Python
+owner remains maintainable — fixes, tests, parity work and migration glue — but
+does not grow new backend surface; a necessary exception is named in the change
+and removed with its owner's phase. Python remains the language of behavioral
+oracles and fixtures that verify a Rust path, generators and build tooling, and
+thin glue at an already-declared boundary. No owner is implemented twice and no
+second state authority is introduced. The phased plan and parity gates in
+[`RUST_REWRITE_EVIDENCE.md`](RUST_REWRITE_EVIDENCE.md) are unchanged.
+
+**Alternatives rejected:** leaving language choice to each change keeps the
+migration backlog growing; freezing all Python edits blocks fixes and parity
+evidence without moving an owner.
+
 ### SSE framing comparison
 
 **Problem:** fewer allocations and faster ordinary text can hide slower fragmented

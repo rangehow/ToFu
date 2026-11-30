@@ -102,6 +102,17 @@ verification.
   explicit refusals, and the still-pending source-bound post-build oracles.
   Do not delete another user's targets or caches, and do not treat a local
   test as deployment or provenance certification.
+- New backend runtime code is Rust. Owner decision 2026-11-30: “I want all
+  backend code added from now on to be Rust rather than Python.” Author each new
+  backend owner, module, service, route surface, or durable-state authority in
+  the existing Cargo workspace, through the phase that owns it. Do not add a new
+  Python backend module or a second implementation/state authority for an
+  existing owner. Python remains allowed for behavioral oracles, tests, fixtures
+  and generators that verify or derive a Rust path, build/release and `debug/`
+  inspection tooling, and thin glue at an already-declared boundary; name any
+  exception in the change. `docs/MONOREPO.md` owns the decision;
+  `docs/RUST_REWRITE_EVIDENCE.md` owns the phased parity gates. A big-bang
+  rewrite stays rejected.
 - Use `docs/README.md` as the first-hop map to the owning module and contract;
   `docs/catalog.json` is the machine-readable documentation inventory. Change
   the authority first, then derive generated clients and bundles. Edit

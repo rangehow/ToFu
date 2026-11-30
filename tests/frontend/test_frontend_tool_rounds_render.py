@@ -227,9 +227,57 @@ check('batch_operations_use_designed_enum_pills',
 const failedSegment = batchHtml.slice(batchHtml.indexOf('ptool-batch-fail'));
 check('failed_batch_edit_does_not_invent_a_diff',
   failedSegment && !failedSegment.includes('bdiff-block'));
+const noReasonBatchHtml = presentation.renderWriteResultHtml({
+  roundNum: 24,
+  toolName: 'edit_file',
+  toolArgs: { edits: [{ operation: 'replace', search: 'a', content: 'b' }] },
+}, {
+  editSummaries: [{
+    path: 'x.py', status: 'fail', operation: 'replace', detail: '',
+  }],
+}, header);
 check('failed_edit_without_any_reason_explains_missing_evidence',
-  batchHtml.includes('ptool-batch-fail-detail')
-  && batchHtml.includes('tool.editFailureUnavailable'));
+  noReasonBatchHtml.includes('ptool-batch-fail-detail')
+  && noReasonBatchHtml.includes('tool.editFailureUnavailable'));
+
+const gateRefusedBatchHtml = presentation.renderWriteResultHtml({
+  roundNum: 24,
+  toolName: 'edit_file',
+  status: 'done',
+  toolArgs: { edits: [
+    { path: 'AGENTS.md', operation: 'replace', search: 'old', content: 'new' },
+  ] },
+}, {
+  writeOk: false,
+  refusal: { kind: 'read_first', paths: ['AGENTS.md'] },
+  editSummaries: [{
+    path: 'AGENTS.md', description: 'Edit AGENTS.md', status: 'fail',
+    operation: 'replace', detail: '',
+  }],
+}, header);
+check('gate_refusal_notice_replaces_repeated_missing_evidence',
+  gateRefusedBatchHtml.includes('data-gate="read_first"')
+  && gateRefusedBatchHtml.includes('ptool-batch-fail')
+  && !gateRefusedBatchHtml.includes('tool.editFailureUnavailable')
+  && !gateRefusedBatchHtml.includes('ptool-batch-fail-detail')
+  && !gateRefusedBatchHtml.includes('ptool-batch-fail-reason'));
+
+const gateRefusedErrorHtml = presentation.renderWriteResultHtml({
+  roundNum: 25,
+  toolName: 'edit_file',
+  status: 'error',
+  toolArgs: { edits: [{ path: 'AGENTS.md', operation: 'replace' }] },
+}, {
+  refusal: { kind: 'read_first', paths: ['AGENTS.md'] },
+  editSummaries: [{
+    path: 'AGENTS.md', status: 'fail', operation: 'replace', detail: '',
+  }],
+}, header);
+check('settled_gate_refusal_does_not_fabricate_row_evidence',
+  gateRefusedErrorHtml.includes('data-gate="read_first"')
+  && gateRefusedErrorHtml.includes('ptool-batch-fail')
+  && !gateRefusedErrorHtml.includes('tool.editFailureUnavailable')
+  && !gateRefusedErrorHtml.includes('ptool-batch-fail-detail'));
 
 const rejectedBatchHtml = presentation.renderWriteResultHtml({
   roundNum: 22,

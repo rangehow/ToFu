@@ -17,6 +17,16 @@ const presentation = createToolResultPresentation({
   translate: (key, ..._args) => messages[key] || key,
   writeGateRefusal: { resolveRefusal: () => null, renderNoticeHtml: () => '' },
 });
+const gatePresentation = createToolResultPresentation({
+  translate: (key, ..._args) => messages[key] || key,
+  writeGateRefusal: {
+    resolveRefusal: (_round, metadata) =>
+      (metadata as { refusal?: unknown }).refusal
+        ? { kind: 'read_first', paths: ['AGENTS.md'], skipped: 0, proceeded: 0 }
+        : null,
+    renderNoticeHtml: () => '<aside class="ptool-gate-note">Read AGENTS.md first</aside>',
+  },
+});
 const header = { iconHtml: '', queryHtml: 'Edit example.py', rootPillHtml: '', badgeHtml: 'failed' };
 const summaries = Array.from({ length: 6 }, () => ({
   path: 'example.py', operation: 'replace', status: 'fail', detail: '',
@@ -130,6 +140,23 @@ describe('batch edit failure evidence', () => {
       const bodies = document.querySelectorAll('.ptool-batch-fail-detail');
       expect(bodies).toHaveLength(6);
       for (const body of bodies) expect(body.textContent).toBe(messages['tool.editFailureUnavailable']);
+    });
+  });
+
+  it('lets a rendered gate notice replace fabricated missing-evidence rows', () => {
+    const metadata = {
+      refusal: { kind: 'read_first', paths: ['AGENTS.md'] },
+      editSummaries: [{
+        path: 'AGENTS.md', status: 'fail', operation: 'replace', detail: '',
+      }],
+    };
+    const value = { ...round, toolArgs: { edits: [{ path: 'AGENTS.md', operation: 'replace' }] } };
+    inspect(gatePresentation.renderWriteResultHtml(value, metadata, header), document => {
+      expect(document.querySelector('.ptool-gate-note')).not.toBeNull();
+      expect(document.querySelector('.ptool-batch-fail')).not.toBeNull();
+      expect(document.querySelectorAll('.ptool-batch-fail-detail')).toHaveLength(0);
+      expect(document.querySelector('.ptool-batch-fail-reason')).toBeNull();
+      expect(document.body.textContent).not.toContain(messages['tool.editFailureUnavailable']);
     });
   });
 

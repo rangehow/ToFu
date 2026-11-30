@@ -1058,6 +1058,18 @@ landing (it would drop a newer submission). Specifications:
 `tests/project_mod/test_merge_queue.py`, `test_lane_sync.py`, the landing and
 landing-verification suites, and the lane CLI/binding suites.
 
+**A mechanical checkpoint may not replay a branch state.** A lane checkpoint
+commits the working tree as it stands, so a checkout whose bytes are still at
+an earlier commit would otherwise become a commit that deletes everything the
+branch gained since then. `lanes.commit_checkpoint` and `save_wip` refuse a
+tree whose hash already appears in the lane branch's or checkout's reflog;
+`restore_lane` does not apply such saved work. `git_land` applies the same rule
+to a fast-forward of a checkpoint commit against the shared branch's reflog.
+The reflog is the authoritative record of states a ref has legitimately held;
+a replay is a stale checkout or a revert, never new work. An explicit commit
+remains the owner's way to revert; only the mechanical checkpoint form is
+refused. Specifications: `test_lane_sync.py` and `test_git_land_script.py`.
+
 **Problem:** a source branch could gain commits during a landing, and cleanup
 removed its clean checkout before branch deletion noticed those unlanded commits.
 **Decision:** check source ancestry before any checkout retirement; preserve both
@@ -2146,8 +2158,10 @@ model-facing `workspace` tool (a new schema/tool epoch and another call, when `l
 already the documented entry point); indexing `.tofu/worktrees` from the canonical root
 (duplicates every file and hides which checkout is authoritative); copying `.venv` and
 `node_modules` per lane (disk/time cost; the existing dependency links and `run_command`'s
-PYTHONPATH reset already select the lane). Specifications:
-`tests/project_mod/test_lane_workspace_binding.py` and
+PYTHONPATH reset already select the lane).
+A task whose current root disappeared returns to canonical even when no in-memory binding
+remains, and a rebind drops the previous lane root from `projectPaths`/`readOnlyPaths`.
+Specifications: `tests/project_mod/test_lane_workspace_binding.py` and
 `tests/tasks_pkg/test_workspace_binding.py`.
 
 **A merged lane retires itself; unmerged work is saved and surfaced (2026-11-28).** Problem:
@@ -2167,7 +2181,10 @@ ref remain and `lane.py list` shows the saved-only row (`checkout` empty), resto
 never touches the process's current checkout, and a lane bound to a conversation is never
 swept automatically: it is kept with `active-binding` until that conversation releases/lands
 or an explicit `lane.py cleanup --force` runs, so a sweep never yanks a checkout from an
-active writer. A conversation creating a new lane may release only its own old merged lane. The sweep is
+active writer. Landing the bound lane itself releases the record before `retire_lane` moves the
+checkout, and `lane.py remove` does the same, so no binding outlives its root. A dangling lane
+alias is residue, not an occupied path, and does not force the next lane onto a suffixed
+checkout. A conversation creating a new lane may release only its own old merged lane. The sweep is
 serialized by `<git-common-dir>/tofu-lanes-cleanup.lock`; a concurrent sweep reports `busy`.
 WIP-only refs are swept too. Alternatives rejected: relying on the 24h idle hygiene (manual and
 too late, and it cannot retire a WIP-bearing lane); auto-landing unmerged lanes (merging

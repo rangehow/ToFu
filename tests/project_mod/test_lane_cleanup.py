@@ -68,6 +68,20 @@ def test_merged_clean_lane_is_recycled_and_binding_cleared(tmp_path):
     assert records.read_binding(repo, 'conv-merged') is None
 
 
+def test_retire_lane_releases_a_conversation_binding(tmp_path):
+    repo = _repo(tmp_path)
+    lane, _ = lanes.create_lane(repo, 'feat/release')
+    records.write_binding(repo, 'conv-release', lane, 'feat/release')
+    repository = lanes.repository(repo)
+    tip = lanes._branch_tip(repository, 'feat/release')
+
+    outcome = lanes.retire_lane(repository, lane, tip, release_bindings=True)
+
+    assert outcome in ('spare', 'removed')
+    assert not lane.exists()
+    assert not records.record_path(repo, 'conv-release').exists()
+
+
 def test_bound_merged_lane_waits_for_an_explicit_force(tmp_path):
     repo = _repo(tmp_path)
     lane, _ = lanes.create_lane(repo, 'feat/bound')

@@ -311,6 +311,41 @@ def test_fast_forwardable_branch_still_records_a_merge_commit(shared, feature):
     assert feature.exists() and git(shared, 'branch', '--list', 'feature').strip()
 
 
+def test_a_checkpoint_replaying_an_earlier_shared_state_is_refused(shared, feature):
+    base = rev(shared)
+    (shared / 'main.txt').write_text('main work\n')
+    commit_all(shared, 'main work')
+    git(feature, 'merge', '-q', '--no-edit', 'main')
+    parent = rev(feature)
+    tree = rev(shared, f'{base}^{{tree}}')
+    replay = git(shared, 'commit-tree', tree, '-p', parent,
+                 '-m', 'Lane submission: replay').strip()
+    git(shared, 'branch', 'replay', replay)
+    before = state(shared)
+
+    with pytest.raises(land.Refused, match='reproduces an earlier state') as refused:
+        land.land('replay', cwd=shared)
+
+    assert state(shared) == before
+    assert 'explicitly' in refused.value.advice
+
+
+def test_landing_a_bound_lane_releases_the_conversation_binding(shared):
+    from lib.project_mod import lanes, workspace_binding as records
+
+    lane, _recycled = lanes.create_lane(shared, 'feature')
+    (lane / 'added.txt').write_text('new\n')
+    commit_all(lane, 'feature work')
+    records.write_binding(shared, 'conv-land', lane, 'feature')
+    assert records.record_path(shared, 'conv-land').exists()
+
+    result = land.land('feature', cwd=shared)
+
+    assert result['status'] == 'landed'
+    assert not records.record_path(shared, 'conv-land').exists()
+    assert not lane.exists()
+
+
 def test_already_merged_branch_is_only_cleaned_up(shared, feature):
     (feature / 'added.txt').write_text('new\n')
     commit_all(feature, 'feature work')

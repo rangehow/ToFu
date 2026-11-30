@@ -1,5 +1,5 @@
 /**
- * Grouped Turn reading layout. An assistant Turn reads as separate zones:
+ * Grouped Turn reading layout. An agent Turn reads as separate zones:
  * leading context, ONE reasoning disclosure, ONE tool panel, the prose, then
  * trailing receipts. The panel holds every tool call plus the process events
  * between them (failures, retries, interventions, injections) in authored
@@ -7,6 +7,9 @@
  * own outcome (accepted work, a terminal failure) is never hidden inside the
  * panel. Zone membership is presentation policy only: order inside a zone is
  * the projection's block order, and Turn authority is never rewritten.
+ * Role is not the predicate: an Autopilot virtual-user input or a critic input
+ * can own a full agent loop, and reads with the same zones as a reply. A plain
+ * input Turn with no process keeps its authored order.
  *
  * Entry points: groupedTurnLayout, groupedTurnEntries, turnLayoutZone,
  * interimNarrationIds.
@@ -170,10 +173,10 @@ function processErrorCount(block: ConversationBlockViewModel): number {
   return 0;
 }
 
-/* A completed reply with its own explicit answer and no pending command or
- * approval: its process folds by default. Without an explicit answer the
- * process is the reply's content, so it stays in view. */
-function replySettled(turn: ConversationTurnViewModel): boolean {
+/* A completed agent Turn with its own explicit answer and no pending command
+ * or approval: its process folds by default. Without an explicit answer the
+ * process is the Turn's content, so it stays in view. */
+function agentTurnSettled(turn: ConversationTurnViewModel): boolean {
   const answered = turn.blocks.some((block) => block.kind === 'text'
     && (block.terminal || block.deliverable) && Boolean(block.markdown.trim()));
   return turn.status === 'completed' && answered
@@ -213,11 +216,16 @@ function summarizePanel(
 
 const layouts = new WeakMap<ConversationTurnViewModel, GroupedTurnLayout | null>();
 
-/** Zones of an assistant Turn; null for input Turns, which keep their order. */
+/** An input Turn is agentic when it owns process evidence, not only prose. */
+function hasAgentProcess(turn: ConversationTurnViewModel): boolean {
+  return turn.blocks.some((block) => ZONE_BY_KIND[block.kind] === 'process');
+}
+
+/** Zones of an agent Turn; null only for plain input Turns (authored order). */
 export function groupedTurnLayout(turn: ConversationTurnViewModel): GroupedTurnLayout | null {
   if (layouts.has(turn)) return layouts.get(turn)!;
   let layout: GroupedTurnLayout | null = null;
-  if (turn.role === 'assistant') {
+  if (turn.role === 'assistant' || hasAgentProcess(turn)) {
     const zones: Record<TurnLayoutZone, ConversationBlockViewModel[]> = {
       lead: [], thinking: [], process: [], content: [], trail: [],
     };
@@ -229,7 +237,7 @@ export function groupedTurnLayout(turn: ConversationTurnViewModel): GroupedTurnL
       zones.content = [...zones.content.filter((block) => block.kind !== 'coordinator-report'), ...reports];
     }
     const thinking = zones.thinking as ThinkingBlockViewModel[];
-    const settled = replySettled(turn);
+    const settled = agentTurnSettled(turn);
     layout = {
       lead: zones.lead,
       thinking: thinking.length ? mergeThinkingBlocks(thinking) : null,

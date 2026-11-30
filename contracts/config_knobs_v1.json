@@ -237,6 +237,26 @@
       "owner": "",
       "status": "legacy"
     },
+    "FAKE_ACP_TRACE": {
+      "description": "Test-only scripted ACP peer trace path; never read by the product runtime.",
+      "owner": "packages/tofu-agent-runtime/tests/fixtures/fake_acp.py",
+      "status": "documented"
+    },
+    "FAKE_CODEX_MODE": {
+      "description": "Test-only scripted Codex peer behavior selector (ok|fail); never read by the product runtime.",
+      "owner": "packages/tofu-agent-runtime/tests/fixtures/fake_codex.py",
+      "status": "documented"
+    },
+    "FAKE_CODEX_TRACE": {
+      "description": "Test-only scripted Codex peer trace path; never read by the product runtime.",
+      "owner": "packages/tofu-agent-runtime/tests/fixtures/fake_codex.py",
+      "status": "documented"
+    },
+    "FAKE_OPENCODE_TRACE": {
+      "description": "Test-only scripted OpenCode ACP peer trace path; never read by the product runtime.",
+      "owner": "packages/tofu-agent-runtime/tests/fixtures/fake_opencode_acp.py",
+      "status": "documented"
+    },
     "FEISHU_DEFAULT_PROJECT": {
       "description": "",
       "owner": "",

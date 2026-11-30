@@ -49815,16 +49815,7 @@ pub type ApiV1RouterV4RouterWorkerModelRead2GetResponseN429 = Problem;
 pub type ApiV1RouterV4RouterWorkerModelRead2GetResponseN500 = Problem;
 
 /// JSON request body of `POST /api/v4/router/worker-model`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiV1RouterV4RouterWorkerModel3PostRequest {
-    /// Router home or project path of the bound coordinator.
-    #[serde(rename = "path")]
-    pub path: String,
-    /// Model for delegated Workers; null returns to the owner's default model.
-    #[serde(rename = "workerModel")]
-    pub worker_model: Option<String>,
-}
+pub type ApiV1RouterV4RouterWorkerModel3PostRequest = serde_json::Value;
 
 /// `200` JSON response of `POST /api/v4/router/worker-model`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

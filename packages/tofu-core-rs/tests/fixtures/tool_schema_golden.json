@@ -1893,6 +1893,13 @@
          }
         }
        },
+       "tier": {
+        "enum": [
+         "standard",
+         "fast"
+        ],
+        "description": "Optional owner-configured Worker model tier (default \"standard\"). Use \"fast\" for routine, mechanical, or bounded read/format/test tasks when the owner configured fastWorkerModel; falls back to the standard Worker model when unconfigured and always escalates to \"standard\" on rework_of. Models never choose arbitrary model IDs."
+       },
        "review": {
         "type": "object",
         "additionalProperties": false,
@@ -6814,6 +6821,21 @@
         "type": "string",
         "maxLength": 256,
         "description": "configure_router: the model its Workers run on (must be routable); empty returns to the owner's default. Omit to leave it unchanged."
+       },
+       "fast_worker_model": {
+        "type": "string",
+        "maxLength": 256,
+        "description": "configure_router: optional owner-authorized economical model for delegate_project_work(tier='fast'); empty clears it and falls back to worker_model. Omit to leave it unchanged."
+       },
+       "reviewer_model": {
+        "type": "string",
+        "maxLength": 256,
+        "description": "configure_router: optional owner-authorized model for independent review-loop reviewers; empty clears it and falls back to worker_model. Omit to leave it unchanged."
+       },
+       "worker_thinking_depth": {
+        "type": "string",
+        "maxLength": 32,
+        "description": "configure_router: optional thinking depth for delegated Workers ('off', 'low', 'medium', 'high', 'xhigh', 'max'); empty clears it so Workers inherit the Coordinator's thinkingDepth. Omit to leave it unchanged."
        },
        "reason": {
         "type": "string",
@@ -13554,6 +13576,13 @@
             }
            }
           },
+          "tier": {
+           "enum": [
+            "standard",
+            "fast"
+           ],
+           "description": "Optional owner-configured Worker model tier (default \"standard\"). Use \"fast\" for routine, mechanical, or bounded read/format/test tasks when the owner configured fastWorkerModel; falls back to the standard Worker model when unconfigured and always escalates to \"standard\" on rework_of. Models never choose arbitrary model IDs."
+          },
           "review": {
            "type": "object",
            "additionalProperties": false,
@@ -18119,6 +18148,18 @@
           "worker_model": {
            "type": "string",
            "description": "configure_router: the model its Workers run on (must be routable); empty returns to the owner's default. Omit to leave it unchanged."
+          },
+          "fast_worker_model": {
+           "type": "string",
+           "description": "configure_router: optional owner-authorized economical model for delegate_project_work(tier='fast'); empty clears it and falls back to worker_model. Omit to leave it unchanged."
+          },
+          "reviewer_model": {
+           "type": "string",
+           "description": "configure_router: optional owner-authorized model for independent review-loop reviewers; empty clears it and falls back to worker_model. Omit to leave it unchanged."
+          },
+          "worker_thinking_depth": {
+           "type": "string",
+           "description": "configure_router: optional thinking depth for delegated Workers ('off', 'low', 'medium', 'high', 'xhigh', 'max'); empty clears it so Workers inherit the Coordinator's thinkingDepth. Omit to leave it unchanged."
           },
           "reason": {
            "type": "string",
@@ -23936,8 +23977,8 @@
      "Bearer sk-golden"
     ]
    ],
-   "payload_sha256": "b88f0fc404afbab77c3bbd21cda1e104728d60c828f77c76a6bbf1f5b9072379",
-   "payload_len": 178836,
+   "payload_sha256": "d2ef99eedb56df3142e717e99d1326d7a86ca6b229c897be6fbd999ebca83248",
+   "payload_len": 179936,
    "tools": "builtin"
   },
   {
@@ -23956,8 +23997,8 @@
      "Bearer sk-golden"
     ]
    ],
-   "payload_sha256": "669614e691d30a3ed432965c6e577f9cc3b3804d4793988a0cba368385b0c65a",
-   "payload_len": 182219,
+   "payload_sha256": "c35065b12a474fdde63f8c69c3178f95ac14f4c1b7aafc487e8038b9d8b9cf19",
+   "payload_len": 183319,
    "tools": "builtin"
   },
   {
@@ -23984,8 +24025,8 @@
      "Bearer sk-golden"
     ]
    ],
-   "payload_sha256": "5ab3f8fb2c85b80d83ad195c1adb09c64f7196be4cc0547b5b3cba1107f7fcf9",
-   "payload_len": 193296,
+   "payload_sha256": "9ca144f09563b8db047b3ebcdf0d7e43b4a46e5212c1dd9159226a427ea91dc0",
+   "payload_len": 194443,
    "tools": "builtin"
   },
   {
@@ -24004,8 +24045,8 @@
      "Bearer sk-golden"
     ]
    ],
-   "payload_sha256": "860093e0e53b9f1757d31e8d043d6072ba8e3a473f08c5a406b7e81d404a08da",
-   "payload_len": 196689,
+   "payload_sha256": "c2ba8490ed35b4cd4c961127955a6747e383a43f869f47147b4398586fa728ea",
+   "payload_len": 197836,
    "tools": "builtin"
   },
   {

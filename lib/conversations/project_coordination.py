@@ -20,11 +20,21 @@ from lib.log import get_logger
 logger = get_logger(__name__)
 
 NAMESPACE = 'project.coordination.binding.v1'
-# Coordinator conversation setting (contracts/conversation_settings_v1.json):
-# the explicit model delegated Workers run on. Absent, they inherit (ROUTER.md R5).
+# Coordinator conversation settings (contracts/conversation_settings_v1.json):
+# owner-authorized Worker model tiers and Worker thinking depth. Absent, Workers
+# inherit from the Coordinator (docs/ROUTER.md R5).
 WORKER_MODEL_SETTING = 'workerModel'
+FAST_WORKER_MODEL_SETTING = 'fastWorkerModel'
+REVIEWER_MODEL_SETTING = 'reviewerModel'
+WORKER_THINKING_DEPTH_SETTING = 'workerThinkingDepth'
+_WORKER_POLICY_UNCHANGED = object()
 # Server-internal marker proving a deterministic provisioned identity is ours.
 PROVISION_SETTING = '_coordinatorProvision'
+
+
+def _valid_worker_thinking_depths() -> frozenset:
+    from lib.agent_core.run_contract import THINKING_DEPTHS
+    return THINKING_DEPTHS | {'off'}
 
 
 class ProjectCoordinationRepository:
@@ -180,16 +190,94 @@ class ProjectCoordinationRepository:
                                    expected_revision=current['revision'],
                                    command_id='provision:' + identity)
 
-    def worker_model(self, path: str) -> str:
-        """The bound coordinator's explicit Worker model, or '' when unset."""
+    def worker_policy_settings(self, path: str) -> dict:
+        """All owner-configured Worker model tiers and thinking depth for ``path`` in one read."""
+        empty = {
+            WORKER_MODEL_SETTING: '',
+            FAST_WORKER_MODEL_SETTING: '',
+            REVIEWER_MODEL_SETTING: '',
+            WORKER_THINKING_DEPTH_SETTING: '',
+        }
         binding = self.read(path)
         if binding['availability'] != 'available':
-            return ''
+            return empty
         target = self.conversations.get(binding['conversationId'], user_id=self.user_id,
                                         include_messages=False)
         settings = (target.metadata.get('settings') if target is not None else None) or {}
-        value = settings.get(WORKER_MODEL_SETTING) if isinstance(settings, Mapping) else None
-        return value if isinstance(value, str) else ''
+        if not isinstance(settings, Mapping):
+            return empty
+        return {
+            key: (settings.get(key) if isinstance(settings.get(key), str) else '')
+            for key in empty
+        }
+
+    def worker_model(self, path: str) -> str:
+        """The bound coordinator's explicit Worker model, or '' when unset."""
+        return self.worker_policy_settings(path)[WORKER_MODEL_SETTING]
+
+    def set_worker_policy(
+        self,
+        path: str,
+        *,
+        worker_model=_WORKER_POLICY_UNCHANGED,
+        fast_worker_model=_WORKER_POLICY_UNCHANGED,
+        reviewer_model=_WORKER_POLICY_UNCHANGED,
+        worker_thinking_depth=_WORKER_POLICY_UNCHANGED,
+        tenant_id: str | None = None,
+    ) -> dict:
+        """Owner choice of Worker model tiers and Worker thinking depth; None clears a key.
+
+        Every model passes the owner's ordinary route admission before storage;
+        models never write these settings directly.
+        """
+        path, _ = self._identity(path)
+        binding = self.read(path)
+        if binding['availability'] != 'available':
+            raise PermissionError('Coordinator is unavailable')
+        updates: dict[str, str | None] = {}
+        model_fields = (
+            (WORKER_MODEL_SETTING, worker_model),
+            (FAST_WORKER_MODEL_SETTING, fast_worker_model),
+            (REVIEWER_MODEL_SETTING, reviewer_model),
+        )
+        for field_name, candidate in model_fields:
+            if candidate is _WORKER_POLICY_UNCHANGED:
+                continue
+            if candidate is None:
+                updates[field_name] = None
+            else:
+                from lib.project_dispatch.delegation import admit_worker_model
+                if field_name == WORKER_MODEL_SETTING:
+                    updates[field_name] = admit_worker_model(
+                        self.user_id, candidate, tenant_id=tenant_id)
+                else:
+                    updates[field_name] = admit_worker_model(
+                        self.user_id, candidate, tenant_id=tenant_id, field=field_name)
+        if worker_thinking_depth is not _WORKER_POLICY_UNCHANGED:
+            if worker_thinking_depth is None or worker_thinking_depth == '':
+                updates[WORKER_THINKING_DEPTH_SETTING] = None
+            else:
+                depth = (worker_thinking_depth.strip()
+                         if isinstance(worker_thinking_depth, str) else '')
+                valid = _valid_worker_thinking_depths()
+                if depth not in valid:
+                    raise ValueError(
+                        f'workerThinkingDepth must be one of {", ".join(sorted(valid))}, '
+                        'or null to inherit the Coordinator thinkingDepth')
+                updates[WORKER_THINKING_DEPTH_SETTING] = depth
+        from lib.conversations.settings_store import update_conversation_settings
+
+        def apply(settings):
+            for key, value in updates.items():
+                if value is None:
+                    settings.pop(key, None)
+                else:
+                    settings[key] = value
+
+        if updates and update_conversation_settings(
+                binding['conversationId'], apply, user_id=self.user_id) is None:
+            raise PermissionError('Coordinator conversation is unavailable')
+        return {**self.read(path), **self.worker_policy_settings(path)}
 
     def set_worker_model(self, path: str, model: str | None, *,
                          tenant_id: str | None = None) -> dict:
@@ -198,25 +286,7 @@ class ProjectCoordinationRepository:
         The model must pass the owner's ordinary route resolution before it is
         stored. Models never write this setting: no model-facing tool calls it.
         """
-        path, _ = self._identity(path)
-        binding = self.read(path)
-        if binding['availability'] != 'available':
-            raise PermissionError('Coordinator is unavailable')
-        value = None
-        if model is not None:
-            from lib.project_dispatch.delegation import admit_worker_model
-            value = admit_worker_model(self.user_id, model, tenant_id=tenant_id)
-        from lib.conversations.settings_store import update_conversation_settings
-
-        def apply(settings):
-            if value is None:
-                settings.pop(WORKER_MODEL_SETTING, None)
-            else:
-                settings[WORKER_MODEL_SETTING] = value
-        if update_conversation_settings(binding['conversationId'], apply,
-                                        user_id=self.user_id) is None:
-            raise PermissionError('Coordinator conversation is unavailable')
-        return {**self.read(path), 'workerModel': value or ''}
+        return self.set_worker_policy(path, worker_model=model, tenant_id=tenant_id)
 
     def bind(self, path: str, conversation_id: str, *, expected_revision: int,
              command_id: str) -> dict:

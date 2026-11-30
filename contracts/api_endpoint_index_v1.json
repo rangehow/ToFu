@@ -11016,7 +11016,7 @@
       "path": "/api/v4/router/worker-model",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "Set or clear the Worker model of a bound Router (Global or Project)",
+      "summary": "Set or clear the Worker model tiers or thinking depth of a bound Router (Global or Project)",
       "tags": [
         "router"
       ],

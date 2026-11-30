@@ -69,7 +69,7 @@ def _router_state(owner: int, binding: dict) -> dict:
     from lib.conversations.project_coordination import ProjectCoordinationRepository
     state = {key: binding[key] for key in ('projectPath', 'conversationId', 'revision',
                                            'availability', 'capabilities')}
-    state['workerModel'] = ProjectCoordinationRepository(owner).worker_model(binding['projectPath'])
+    state.update(ProjectCoordinationRepository(owner).worker_policy_settings(binding['projectPath']))
     return validate(state, 'routerState')
 
 
@@ -136,18 +136,28 @@ def router_worker_model_read():
 
 @api_v1_router_bp.route('/api/v1/router/worker-model', methods=['POST'])
 @require_scope('conversations')
-@api_meta(summary="Set or clear the Worker model of a bound Router (Global or Project)", tags=['router'],
-          scope='conversations', request_body=request_body('workerModelRequest'))
+@api_meta(summary="Set or clear the Worker model tiers or thinking depth of a bound Router (Global or Project)",
+          tags=['router'], scope='conversations', request_body=request_body('workerModelRequest'))
 def router_worker_model():
     try:
         _idempotency_key()
         data = parse('workerModelRequest')
         from lib.conversations.project_coordination import ProjectCoordinationRepository
         owner = _owner()
-        result = ProjectCoordinationRepository(owner).set_worker_model(
-            data['path'], data['workerModel'], tenant_id=request_principal().tenant_id)
+        policy_kwargs = {}
+        if 'workerModel' in data:
+            policy_kwargs['worker_model'] = data['workerModel']
+        if 'fastWorkerModel' in data:
+            policy_kwargs['fast_worker_model'] = data['fastWorkerModel']
+        if 'reviewerModel' in data:
+            policy_kwargs['reviewer_model'] = data['reviewerModel']
+        if 'workerThinkingDepth' in data:
+            policy_kwargs['worker_thinking_depth'] = data['workerThinkingDepth']
+        result = ProjectCoordinationRepository(owner).set_worker_policy(
+            data['path'], tenant_id=request_principal().tenant_id, **policy_kwargs)
         return api_ok(validate({key: result[key] for key in (
-            'projectPath', 'conversationId', 'revision', 'availability', 'capabilities', 'workerModel')},
+            'projectPath', 'conversationId', 'revision', 'availability', 'capabilities',
+            'workerModel', 'fastWorkerModel', 'reviewerModel', 'workerThinkingDepth')},
             'routerState'))
     except _TYPED_FAILURES as error:
         return _typed_error(error)

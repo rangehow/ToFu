@@ -658,3 +658,19 @@ def test_impasse_reasons_distinguish_explicit_impasse_noncompleted_and_missing_v
         review_loops.advance(loop, ports)
         assert loop['outcome']['status'] == 'impasse'
         assert expected_fragment in loop['outcome']['reason']
+
+
+def test_review_loop_reviewer_uses_configured_reviewer_model_apart_from_author(run, monkeypatch):
+    r = run
+    monkeypatch.setattr(review_loops, '_client', Records())
+    r.c.conversations.rows['coordinator']['settings'].update(
+        workerModel='author-strong-model', reviewerModel='independent-reviewer-model')
+    result = r.call('delegate_project_work', **{**r.args, 'idempotency_key': 'paper-rev-model', 'review': {
+        'reviewers': [{'role': 'correctness'}], 'subject': 'paper/main.tex'}})
+    loop_id = result['review_loop_id']
+    author = r.c.repo.read(result['assignment_id'])
+    assert author['request']['model'] == 'author-strong-model'
+    end(r, author)
+    status = r.call('poll', ids=[loop_id])['review_loops'][0]
+    reviewer = r.c.repo.read(status['rounds'][0]['reviewers']['correctness'])
+    assert reviewer['request']['model'] == 'independent-reviewer-model'

@@ -130,6 +130,7 @@ enum Original {
     Entry(Entry),
 }
 
+pub mod green_spine;
 mod service;
 pub use service::{CaptureResult, NativeWorkspaceService, RevisionInfo, WorkspaceService};
 

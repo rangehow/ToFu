@@ -849,6 +849,11 @@ def _land_now(branch: str, *, into: str | None = None, keep: bool = False,
     if result['status'] == 'landed':
         result['notified'] = _notify_concurrent_writers(top, head, result['commit'], label,
                                                         source_ref if is_branch else '')
+        try:
+            from lib.project_mod import merge_queue
+            merge_queue.register_repo(top)
+        except Exception:  # registration is advisory; landing is already durable
+            pass
     if not keep and is_branch:
         result['cleanup'] = _cleanup(top, source_ref, result.get('commit') or head)
     result['laneSweep'] = _sweep_lanes(top, skip={label} if keep else ())

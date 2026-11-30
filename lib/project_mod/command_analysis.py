@@ -3144,10 +3144,15 @@ def _command_effect_verdict(command, *, allow_read_only_test_run=False):
 
     cmd = command.strip()
 
-    # Shell expansion can execute writes before any nominally readonly verb.
-    # Conservatively reject even quoted expansion markers; token-only parsing
-    # is not evidence that a command substitution or variable is harmless.
-    if shell_source_has_expansion(cmd, pathname=False):
+    # A command substitution or process substitution executes a program while
+    # the shell expands, so it can write before any nominally readonly verb.
+    # Parameter expansions (``$VAR``, ``$?``, ``${VAR}``) and inert arithmetic
+    # only produce words; they do not execute. The snapshot/index heuristic
+    # keeps the stricter all-expansion test, because it cannot know the words.
+    if allow_read_only_test_run:
+        if command_segment_executes_substitution(cmd):
+            return 'writes'
+    elif shell_source_has_expansion(cmd, pathname=False):
         return 'writes'
 
     # Output redirection → always a write. Strip harmless redirects to

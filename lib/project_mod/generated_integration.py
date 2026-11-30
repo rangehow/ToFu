@@ -43,14 +43,16 @@ OUTPUT_PATTERNS = {
     'styles': (*STYLE_OUTPUTS, 'frontend/src/styles/*/*.generated.css'),
 }
 
-# Storage contract generators (Python, rustfmt-formatted Rust). They resolve a
-# conflict confined to their outputs, but are never rebuilt merely because a
-# source changed: that would make every contract landing depend on a Rust
-# toolchain in the publisher, while today the committed outputs land as merged.
+# Storage contract generators (rustfmt-formatted Rust; storage.v2 delegates its
+# rendering to the in-tree tofu-xtask crate, which the private tree therefore
+# carries). They resolve a conflict confined to their outputs, but are never
+# rebuilt merely because a source changed: that would make every contract
+# landing depend on a Rust toolchain in the publisher, while today the committed
+# outputs land as merged.
 CONFLICT_GENERATORS = {
     'tofudb_contract': ('scripts/gen_tofudb_ir_contract.py', 'scripts/tofudb_contract_codegen',
                         'scripts/generated_rust.py'),
-    'storage_v2': ('scripts/gen_storage_v2_contract.py', 'scripts/generated_rust.py'),
+    'storage_v2': ('scripts/gen_storage_v2_contract.py', 'packages/tofu-xtask'),
     # The Vite manifests are generated delivery artifacts: a worktree build
     # records checkout-local node_modules ids and every source change moves
     # chunk hashes, so a three-way merge of their bytes is never meaningful.

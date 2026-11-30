@@ -7,7 +7,8 @@ Tofu delegate one agent turn to a vendor runtime: `contracts.rs` (capabilities,
 binding, session, turn, events, usage), `context.rs` (projection and handoff
 records), `routing.rs` (purpose gates), `session.rs` (conversation-to-native
 binding records), `process.rs` (bounded JSON-RPC line transport), `codex.rs`
-(Codex app-server) and `acp.rs` (generic ACP, verified on Antigravity).
+(Codex app-server) and `acp.rs` (generic ACP, verified on Antigravity and
+OpenCode).
 `src/main.rs` is the local stdio JSON service used by the Python boundary.
 
 This crate owns no conversation, storage, routing, account or billing
@@ -36,10 +37,12 @@ installed CLI owns its login, native history and native tools.
 ## Protocol authority
 
 Codex facts follow `codex app-server generate-json-schema` (v2) and a live
-0.171.0 probe. ACP facts follow a live `agy acp --sandbox` handshake
-(protocolVersion 1, `sessionCapabilities`, `_meta.antigravity.systemPrompt`).
-Update the adapter and its scripted protocol fixture together; a fixture is a
-behavioral oracle, not proof of a signed-in account or vendor entitlement.
+0.171.0 probe. ACP facts follow live `agy acp --sandbox` and `opencode acp`
+handshakes (protocolVersion 1, `sessionCapabilities`, Antigravity
+`_meta.antigravity.systemPrompt`, OpenCode `configOptions` models). Update the
+adapter and its scripted protocol fixture together; a fixture is a behavioral
+oracle, not proof of a signed-in account or vendor entitlement. Real probes are
+opt-in: `cargo test -p tofu-agent-runtime --test real_cli_probe -- --ignored`.
 
 ## Verification
 
@@ -50,7 +53,7 @@ cargo clippy -p tofu-agent-runtime --all-targets -- -D warnings
 cargo fmt --check -p tofu-agent-runtime
 ```
 
-Fixtures `tests/fixtures/fake_codex.py`, `fake_acp.py` and `fake_codex_slow.py`
-are scripted peers. They verify framing, event mapping, usage, denied approvals,
-failure status, resume/close and the stdio service's concurrent
-`request_cancel` path without a real login.
+Fixtures `tests/fixtures/fake_codex.py`, `fake_acp.py`, `fake_opencode_acp.py`
+and `fake_codex_slow.py` are scripted peers. They verify framing, event
+mapping, usage, denied approvals, failure status, resume/fork/list/delete and
+the stdio service's concurrent `request_cancel` path without a real login.
